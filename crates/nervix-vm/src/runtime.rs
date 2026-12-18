@@ -2587,7 +2587,7 @@ fn execute_builtin(
             &column(0)?,
             &column(1)?,
         )?)),
-        BuiltinLowering::Slice => Ok(execute_list_slice(&column(0)?, count(1)?, count(2)?)?),
+        BuiltinLowering::ListRange => Ok(execute_list_range(&column(0)?, count(1)?, count(2)?)?),
         BuiltinLowering::ListMin => Ok(execute_list_extremum(&column(0)?, ListExtremum::Min)?),
         BuiltinLowering::ListMax => Ok(execute_list_extremum(&column(0)?, ListExtremum::Max)?),
         BuiltinLowering::Mean(result) => execute_list_mean(&column(0)?, result, row_errors, span),
@@ -3549,7 +3549,7 @@ fn execute_list_overlap(
     Ok(BooleanArray::from(output))
 }
 
-fn execute_list_slice(
+fn execute_list_range(
     input: &TypedArray,
     start: CountOperand<'_>,
     length: CountOperand<'_>,
@@ -3579,7 +3579,7 @@ fn execute_list_slice(
                 let remaining = range.len() - start;
                 let end = start
                     .checked_add(length.min(remaining))
-                    .assured("the slice end is bounded by the list row's length");
+                    .assured("the range end is bounded by the list row's length");
                 Some((start, end))
             }
             _ => None,
@@ -3587,7 +3587,7 @@ fn execute_list_slice(
         let Some((begin, end)) = bounds else {
             validity.push(false);
             identity = false;
-            offsets.push(*offsets.last().verified("slice offsets start at zero"));
+            offsets.push(*offsets.last().verified("range offsets start at zero"));
             continue;
         };
         validity.push(true);
@@ -3595,16 +3595,16 @@ fn execute_list_slice(
         let first = range
             .start
             .checked_add(begin)
-            .assured("the slice start is bounded by the child range");
+            .assured("the range start is bounded by the child range");
         let last = range
             .start
             .checked_add(end)
-            .assured("the slice end is bounded by the child range");
+            .assured("the range end is bounded by the child range");
         for index in first..last {
             selected.push(u64::try_from(index).assured("an Arrow child index fits a u64"));
         }
         let next = i32::try_from(selected.len())
-            .map_err(|_| collection_too_large("slice", CollectionLimit::VectorOffsets))?;
+            .map_err(|_| collection_too_large("list_range", CollectionLimit::VectorOffsets))?;
         offsets.push(next);
     }
     if identity && let ListColumn::Variable(_) = list {
@@ -3612,7 +3612,7 @@ fn execute_list_slice(
     }
     let indices = UInt64Array::from_iter_values(selected);
     let child = take(list.values().as_ref(), &indices, None)
-        .map_err(|error| collection_arrow_error("list slice take", error))?;
+        .map_err(|error| collection_arrow_error("list range take", error))?;
     let field = StdArc::new(Field::new("item", list.element_data_type().clone(), false));
     let nulls = validity
         .iter()
@@ -3624,7 +3624,7 @@ fn execute_list_slice(
         child,
         nulls,
     )
-    .map_err(|error| collection_arrow_error("list slice construction", error))?;
+    .map_err(|error| collection_arrow_error("list range construction", error))?;
     Ok(TypedArray::Generic(StdArc::new(result)))
 }
 
@@ -6434,6 +6434,10 @@ mod list_shape;
 #[cfg(test)]
 #[path = "runtime_list_cast_tests.rs"]
 mod list_cast_tests;
+
+#[cfg(test)]
+#[path = "runtime_list_range_tests.rs"]
+mod list_range_tests;
 
 #[cfg(test)]
 #[path = "runtime_admission_tests.rs"]

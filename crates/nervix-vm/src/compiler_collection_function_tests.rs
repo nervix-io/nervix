@@ -150,7 +150,7 @@ fn collection_calls_have_exact_shapes_and_result_types() {
         ("vec()", vector.clone()),
         ("concat(input.left, input.right)", vector.clone()),
         ("concat(input.right, input.right)", fixed_four),
-        ("slice(input.right, 0, 1)", vector),
+        ("list_range(input.right, 0, 1)", vector),
         ("contains(input.left, input.index)", DataType::Boolean),
         ("overlap(input.left, input.right)", DataType::Boolean),
         ("min(input.left)", DataType::Int64),
@@ -172,7 +172,10 @@ fn collection_calls_reject_implicit_element_casts_and_invalid_indices() {
         ("contains(input.left, input.name)", "type_mismatch"),
         ("overlap(input.left, input.other)", "type_mismatch"),
         ("dot(input.left, input.other)", "type_mismatch"),
-        ("slice(input.left, input.name, 1)", "unsupported_function"),
+        (
+            "list_range(input.left, input.name, 1)",
+            "unsupported_function",
+        ),
         ("mean::<F64>(input.name)", "unsupported_function"),
         ("vec()", "type_mismatch"),
     ];

@@ -2064,7 +2064,7 @@ including for binary functions when either container is null.
 | `list_transpose(list)` | any innermost type, fixed arrays of rank two or more | `ARRAY` | Exchanges the two outermost dimensions and preserves every deeper dimension |
 | `contains(list, element)` | any scalar | `BOOL` | Whether `element`, of exactly the element type, occurs in the list. Empty lists return `false`; a null `element` returns null |
 | `overlap(left, right)` | any scalar | `BOOL` | Whether two lists of the same exact element type share an element. An empty list returns `false` |
-| `slice(list, start, length)` | any | `VEC<element>` | Selects up to `length` elements from the zero-based `start`; negative bounds act as zero and bounds past the end are clipped. Null bounds return null |
+| `list_range(list, start, length)` | any | `VEC<element>` | Selects up to `length` consecutive elements, counting `start` from `0`: `list_range([10, 20, 30, 40], 1, 2)` is `[20, 30]`. A negative bound acts as zero, a `start` at or past the end or a zero `length` gives an empty `VEC`, and a `length` past the end stops there. A null bound returns null. Both bounds may be any integer type |
 | `concat(list, ...)` | any | `ARRAY` or `VEC` | Concatenates lists with one exact element type. All fixed arrays produce a fixed array whose width is their sum; any vector input produces a vector |
 | `min(list)`, `max(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION` | optional element type | Least or greatest element. Empty lists return null |
 | `mean(list)` | numeric | optional chosen `F32` or `F64` | Arithmetic mean. An empty list returns null; integer inputs round to `F64` for the calculation, and an `F32` result is the `F64` mean rounded to the closest `F32` |
@@ -2074,9 +2074,10 @@ including for binary functions when either container is null.
 | `list_add_scalar(list, value)`, `list_sub_scalar(list, value)`, `list_mul_scalar(list, value)`, `list_div_scalar(list, value)` | numeric, including fixed nested `ARRAY`s | same list type | Apply the exact numeric scalar to every leaf element |
 | `list_abs(list)` | numeric, including fixed nested `ARRAY`s | same list type | Apply scalar absolute value to every numeric leaf |
 
-`nth` counts from `0`, unlike string positions: `nth(input.values, 0)` is the same element as
-`first(input.values)`. Selecting from `ARRAY<F32, 64, 8>` with `first`, `last`, or `nth` returns an
-optional `ARRAY<F32, 8>`; selecting from `VEC<VEC<I64>>` returns an optional `VEC<I64>`.
+`nth` and `list_range` count from `0`, unlike string positions: `nth(input.values, 0)` is the same
+element as `first(input.values)`, and `list_range(input.values, 2, 1)` holds only the third
+element. Selecting from `ARRAY<F32, 64, 8>` with `first`, `last`, or `nth` returns an optional
+`ARRAY<F32, 8>`; selecting from `VEC<VEC<I64>>` returns an optional `VEC<I64>`.
 `first`, `last`, `nth`, `min`, and `max` do not take `BYTES` elements. A function whose elements the
 table narrows rejects other element types when the statement is validated.
 
@@ -2246,7 +2247,7 @@ admission, as `FIRST` and `LAST` are. It preserves the argument's exact type: co
 argument must be required, because list elements are never null. An optional argument is refused
 when the processor is applied; use `coalesce` to choose its explicit value. A collecting route
 requires a message `WIDTH` or `MAX STATE SIZE`; a duration alone does not bound its retained values.
-List functions such as `nth`, `mean`, `slice`, `dot`, and the [list statistics](#list-statistics)
+List functions such as `nth`, `mean`, `list_range`, `dot`, and the [list statistics](#list-statistics)
 can consume the result in the same route.
 
 `COLLECT_ARRAY` uses the same required argument, order, sensitivity and retained sequence. It is
@@ -2543,7 +2544,7 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | `date_trunc`, `date_bin`, `date_add`, `from_unix`, `parse_datetime` | `DATETIME` | [Datetime Functions](#datetime-functions) |
 | `format_datetime` | `STRING` | [Datetime Formats](#datetime-formats) |
 | `[...]`, `array` | `ARRAY` | [Array And Vector Functions](#array-and-vector-functions) |
-| `vec`, `slice` | `VEC` | [Array And Vector Functions](#array-and-vector-functions) |
+| `vec`, `list_range` | `VEC` | [Array And Vector Functions](#array-and-vector-functions) |
 | `concat` over lists | `ARRAY` or `VEC` | [Array And Vector Functions](#array-and-vector-functions) |
 | `list_reshape`, `list_transpose` | `ARRAY` | [Array And Vector Functions](#array-and-vector-functions) |
 | `list_flatten` | `ARRAY` or `VEC` | [Array And Vector Functions](#array-and-vector-functions) |

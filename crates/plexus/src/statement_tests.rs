@@ -492,7 +492,7 @@ fn collection_expression_body_preserves_route_completion_context() {
         "[input.first, input.second]",
         "array(input.first, input.second)",
         "vec(input.first, input.second)",
-        "slice(input.items, 0, 2)",
+        "list_range(input.items, 0, 2)",
     ] {
         let input = format!(
             "CREATE JUNCTION merge FROM orders UNPARAMETRIZED TO routed SET result = {expression} "

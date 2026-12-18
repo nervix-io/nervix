@@ -799,12 +799,13 @@ fn compile_fixed_collection() -> Arc<CompiledProgram> {
 fn compile_ragged_collection() -> Arc<CompiledProgram> {
     let item = StdArc::new(Field::new("item", DataType::Int64, false));
     compile_numeric_program(
-        "SET sliced = slice(input.values, 0, 2), member = contains(input.values, input.index), \
-         shared = overlap(input.values, input.values), least = min(input.values), average = \
-         mean::<F64>(input.values), distance_value = distance(input.values, input.values)",
+        "SET ranged = list_range(input.values, 0, 2), member = contains(input.values, \
+         input.index), shared = overlap(input.values, input.values), least = min(input.values), \
+         average = mean::<F64>(input.values), distance_value = distance(input.values, \
+         input.values)",
         collection_schema(),
         &[
-            ("sliced", DataType::List(item)),
+            ("ranged", DataType::List(item)),
             ("member", DataType::Boolean),
             ("shared", DataType::Boolean),
             ("least", DataType::Int64),

@@ -25,7 +25,7 @@ use super::*;
 use crate::ErrorCode;
 
 #[test]
-fn construction_and_identity_slice_reuse_child_buffers() {
+fn construction_and_whole_list_ranges_reuse_child_buffers() {
     let source = Int64Array::from(vec![Some(2), Some(3), None]);
     let input = TypedArray::Int64(source.clone());
     let array = ListConstruction::Fixed
@@ -58,19 +58,19 @@ fn construction_and_identity_slice_reuse_child_buffers() {
     let input = TypedArray::Generic(StdArc::new(list));
     let starts = Int64Array::from(vec![0, 0, 0]);
     let lengths = Int64Array::from(vec![3, 3, 3]);
-    let sliced = execute_list_slice(
+    let ranged = execute_list_range(
         &input,
         CountOperand::Int64(Operand::Column(&starts)),
         CountOperand::Int64(Operand::Column(&lengths)),
     )
-    .verified("the whole-list slice is valid");
-    let TypedArray::Generic(sliced) = sliced else {
-        panic!("slice must yield a list");
+    .verified("the whole-list range is valid");
+    let TypedArray::Generic(ranged) = ranged else {
+        panic!("list_range must yield a list");
     };
     let TypedArray::Generic(original) = &input else {
         panic!("input must be a list");
     };
-    assert!(StdArc::ptr_eq(&sliced, original));
+    assert!(StdArc::ptr_eq(&ranged, original));
     let concatenated = execute_list_concat(std::slice::from_ref(&input))
         .verified("one compatible list is a valid concatenation");
     let TypedArray::Generic(concatenated) = concatenated else {
@@ -279,7 +279,7 @@ fn membership_uses_ieee_float_equality_over_child_values() {
 }
 
 #[test]
-fn slice_clips_bounds_and_keeps_null_containers() {
+fn list_range_clips_bounds_and_keeps_null_containers() {
     let lists = ListArray::from_iter_primitive::<Int64Type, _, _>([
         Some(vec![Some(1), Some(2), Some(3)]),
         Some(vec![Some(4)]),
@@ -288,21 +288,21 @@ fn slice_clips_bounds_and_keeps_null_containers() {
     let input = TypedArray::Generic(StdArc::new(lists));
     let starts = Int64Array::from(vec![-2, 5, 0]);
     let lengths = Int64Array::from(vec![2, -1, 1]);
-    let sliced = execute_list_slice(
+    let ranged = execute_list_range(
         &input,
         CountOperand::Int64(Operand::Column(&starts)),
         CountOperand::Int64(Operand::Column(&lengths)),
     )
-    .verified("signed bounds are valid slice operands");
-    let TypedArray::Generic(sliced) = sliced else {
-        panic!("slice yields a vector");
+    .verified("signed bounds are valid list_range operands");
+    let TypedArray::Generic(ranged) = ranged else {
+        panic!("list_range yields a vector");
     };
-    let sliced = sliced
+    let ranged = ranged
         .as_any()
         .downcast_ref::<ListArray>()
-        .verified("slice always yields a variable-length list");
+        .verified("list_range always yields a variable-length list");
     assert_eq!(
-        sliced
+        ranged
             .value(0)
             .as_any()
             .downcast_ref::<Int64Array>()
@@ -311,8 +311,8 @@ fn slice_clips_bounds_and_keeps_null_containers() {
             .as_ref(),
         &[1, 2]
     );
-    assert_eq!(sliced.value(1).len(), 0);
-    assert!(sliced.is_null(2));
+    assert_eq!(ranged.value(1).len(), 0);
+    assert!(ranged.is_null(2));
 }
 
 #[test]

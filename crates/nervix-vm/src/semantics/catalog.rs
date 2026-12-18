@@ -50,7 +50,7 @@ pub fn builtin_descriptor(function: &FunctionName) -> Option<BuiltinDescriptor> 
         FunctionName::Array => BuiltinLowering::ArrayConstruct,
         FunctionName::Vec => BuiltinLowering::VecConstruct,
         FunctionName::Overlap => BuiltinLowering::Overlap,
-        FunctionName::Slice => BuiltinLowering::Slice,
+        FunctionName::ListRange => BuiltinLowering::ListRange,
         FunctionName::Min => BuiltinLowering::ListMin,
         FunctionName::Max => BuiltinLowering::ListMax,
         FunctionName::ListAdd => BuiltinLowering::ListArithmetic(ListArithmetic::Add),

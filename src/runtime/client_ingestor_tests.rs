@@ -73,36 +73,40 @@ async fn runtime_report_chain_admitted_client_batch_log() {
         nervix_models::IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer),
     );
     let intake = ClientIntake {
-        handles,
         runtime: runtime.clone(),
-        domain: domain.clone(),
-        ingestor: ingestor.clone(),
         schema,
-        timestamp_source: None,
-        output_routes: Arc::new(BoundIngestorRoutes {
-            routes: vec![BoundEntryRoute {
-                relay: named("orders"),
-                program: route,
-                parametrization: BoundRouteParametrization::Unparametrized,
-            }],
-            metadata: IngestMetadataProjection::none(),
-        }),
-        filter_where: None,
-        parametrized_senders: HashMap::default(),
-        metrics: metrics.resolve_global_node_message_metrics(
-            &domain,
-            ModelKind::Ingestor,
-            &ModelName::from(&ingestor),
-            None,
-            "received",
-        ),
-        quiesce: Arc::new(IngestorQuiesceControl::new(
-            IngestQuiesceMode::Suspend,
-            metrics,
-            labels,
-        )),
-        trackers: IngestorAckRootTrackers::detached(),
+        request: RequestIntake {
+            context: IngestGroupContext {
+                handles,
+                domain: domain.clone(),
+                ingestor: ingestor.clone(),
+                timestamp_source: None,
+                output_routes: Arc::new(BoundIngestorRoutes {
+                    routes: vec![BoundEntryRoute {
+                        relay: named("orders"),
+                        program: route,
+                        parametrization: BoundRouteParametrization::Unparametrized,
+                    }],
+                    metadata: IngestMetadataProjection::none(),
+                }),
+                filter_where: None,
+            },
+            parametrized_senders: HashMap::default(),
+            metrics: metrics.resolve_global_node_message_metrics(
+                &domain,
+                ModelKind::Ingestor,
+                &ModelName::from(&ingestor),
+                None,
+                "received",
+            ),
+            quiesce: Arc::new(IngestorQuiesceControl::new(
+                IngestQuiesceMode::Suspend,
+                metrics,
+                labels,
+            )),
+        },
         ack_timeout: WAIT,
+        allowance: None,
     };
     let body = test_runtime_row([("id".into(), RuntimeValue::U64(1))])
         .one_row_batch()
@@ -198,7 +202,7 @@ impl Fixture {
             attachments: IndexMap::with_hasher(RandomState::default()),
             cursor: 0,
             window_used: 0,
-            in_worker: None,
+            in_intake: None,
             gauges: gauges.clone(),
             published: ClientIngestorGauges::default(),
         };
@@ -787,7 +791,7 @@ async fn a_batch_a_stopped_worker_never_took_is_refused_and_so_is_every_later_on
     // The worker stops with the first batch handed over and never taken: it refuses that batch,
     // and the endpoint refuses the next one the closed channel no longer takes.
     let (stop, shutdown) = watch::channel(false);
-    let mut mailbox = WorkerMailbox {
+    let mut mailbox = ClientSubmissions {
         jobs: std::mem::replace(&mut fixture.jobs, mpsc::channel(1).1),
         reports: fixture.commands.clone(),
         shutdown,
