@@ -82,6 +82,9 @@ const TESTCONTAINERS_REUSABLE_LABEL: &str = "com.nervix.testcontainers.reusable"
 const KAFKA_KEYSTORE_PASSWORD: &str = "nervix-test-kafka";
 const OTEL_COLLECTOR_CONFIG: &[u8] =
     include_bytes!("../../../docker/opentelemetry-collector/config.yaml");
+/// The AWS KMS emulator's image: moto, pinned by digest, started through its fidelity launcher.
+const MOTO_KMS_DOCKERFILE: &[u8] = include_bytes!("../../../docker/moto-kms/Dockerfile");
+const MOTO_KMS_FIDELITY: &[u8] = include_bytes!("../../../docker/moto-kms/kms_fidelity.py");
 const DEPENDENCY_CONFIGURATION_SOURCE: &[u8] = include_bytes!("lib.rs");
 const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("http_readiness.rs"),
@@ -92,6 +95,8 @@ const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("../../../docker/clickhouse/https.xml"),
     include_bytes!("../../../docker/mock-server/Dockerfile"),
     include_bytes!("../../../docker/mock-server/app.py"),
+    MOTO_KMS_DOCKERFILE,
+    MOTO_KMS_FIDELITY,
     include_bytes!("../../../docker/nats/nats-tls.conf"),
     include_bytes!("../../../docker/nats/nats-token.conf"),
     include_bytes!("../../../docker/nats/nats-nkey.conf"),
@@ -209,6 +214,14 @@ pub const NATS_CREDENTIALS_ADDR: &str = "nats_credentials_addr";
 pub const NATS_PERMISSIONS_ADDR: &str = "nats_permissions_addr";
 pub const SQS_ENDPOINT: &str = "sqs_endpoint";
 pub const SQS_TLS_ENDPOINT: &str = "sqs_tls_endpoint";
+/// The AWS KMS emulator over plain HTTP, for the test setup that provisions its keys, and its
+/// request recording at `/moto-api/recorder/download-recording`.
+pub const AWS_KMS_ENDPOINT: &str = "aws_kms_endpoint";
+/// The same emulator behind a TLS front that presents the dev CA's node certificate for
+/// `127.0.0.1`: the endpoint a product client trusts through that CA.
+pub const AWS_KMS_TLS_ENDPOINT: &str = "aws_kms_tls_endpoint";
+/// The account every key the emulator's default credentials create belongs to.
+pub const AWS_KMS_ACCOUNT: &str = "123456789012";
 pub const CLICKHOUSE_ADDR: &str = "clickhouse_addr";
 pub const CLICKHOUSE_TLS_ADDR: &str = "clickhouse_tls_addr";
 pub const POSTGRES_ADDR: &str = "postgres_addr";
@@ -1277,6 +1290,92 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         self.endpoints
             .insert(SQS_TLS_ENDPOINT, format!("https://127.0.0.1:{tls_port}"));
         self.containers.push(RunningContainer::Generic(elasticmq));
+        self.containers.push(RunningContainer::Generic(proxy));
+        Ok(())
+    }
+
+    /// The AWS KMS and STS emulator, moto with its fidelity launcher, over plain HTTP for test setup
+    /// and behind a TLS front for the clients under test.
+    ///
+    /// Moto serves every region and account from one process: a request signed for a region uses
+    /// that region's keys, and an STS role's credentials act in the role's account. It records each
+    /// request it receives, headers included, which a test reads to see how a client signed it.
+    pub async fn start_aws_kms(&mut self) -> io::Result<()> {
+        if !self.mark_starting("aws-kms").await? {
+            return Ok(());
+        }
+        let tls = self.ensure_tls()?.clone();
+        let mut image_hasher = blake3::Hasher::new();
+        image_hasher.update(MOTO_KMS_DOCKERFILE);
+        image_hasher.update(MOTO_KMS_FIDELITY);
+        let image_tag = image_hasher.finalize().to_hex().to_string();
+        let workspace_root = workspace_root();
+        let image = GenericBuildableImage::new("nervix-cucumber-moto-kms", short_hash(&image_tag))
+            .with_dockerfile(workspace_root.join("docker/moto-kms/Dockerfile"))
+            .with_file(
+                workspace_root.join("docker/moto-kms/kms_fidelity.py"),
+                "docker/moto-kms/kms_fidelity.py",
+            )
+            .build_image_with(BuildImageOptions::new().with_skip_if_exists(true))
+            .await
+            .map_err(testcontainers_error("AWS KMS emulator image build"))?;
+        let network = self.network_name("aws-kms-stack");
+        let moto_name = self.container_name("moto-kms");
+        let moto = self
+            .start_container("moto-kms", 5000.tcp(), "AWS KMS emulator", || {
+                image
+                    .clone()
+                    .with_exposed_port(5000.tcp())
+                    .with_wait_for(WaitFor::message_on_either_std("Running on"))
+                    .with_env_var("MOTO_ENABLE_RECORDING", "True")
+                    .with_env_var("MOTO_RECORDER_FILEPATH", "/tmp/moto-recording")
+                    .with_container_name(&moto_name)
+                    .with_network(&network)
+                    .with_startup_timeout(STARTUP_TIMEOUT)
+            })
+            .await?;
+        let port = mapped_port(&moto, 5000, "AWS KMS emulator").await?;
+
+        let nginx_config = format!(
+            "server {{\n  listen 4443 ssl;\n  server_name localhost;\n  ssl_certificate \
+             /etc/nginx/certs/node.pem;\n  ssl_certificate_key \
+             /etc/nginx/certs/node-key.pem;\n  location / {{\n    proxy_pass \
+             http://{moto_name}:5000;\n    proxy_set_header Host $host;\n    \
+             proxy_set_header X-Forwarded-Proto https;\n  }}\n}}\n"
+        );
+        let proxy = self
+            .start_container(
+                "moto-kms-tls",
+                4443.tcp(),
+                "AWS KMS emulator TLS proxy",
+                || {
+                    GenericImage::new("nginx", "1.27-alpine")
+                        .with_exposed_port(4443.tcp())
+                        .with_wait_for(WaitFor::message_on_either_std("start worker processes"))
+                        .with_network(&network)
+                        .with_copy_to(
+                            "/etc/nginx/conf.d/default.conf",
+                            nginx_config.clone().into_bytes(),
+                        )
+                        .with_copy_to("/etc/nginx/certs/ca.pem", tls.ca_pem.clone())
+                        .with_copy_to("/etc/nginx/certs/node.pem", tls.node_pem.clone())
+                        .with_copy_to(
+                            CopyTargetOptions::new("/etc/nginx/certs/node-key.pem")
+                                .with_mode(0o600),
+                            tls.node_key_pem.clone(),
+                        )
+                        .with_startup_timeout(STARTUP_TIMEOUT)
+                },
+            )
+            .await?;
+        let tls_port = mapped_port(&proxy, 4443, "AWS KMS emulator TLS").await?;
+        self.endpoints
+            .insert(AWS_KMS_ENDPOINT, format!("http://127.0.0.1:{port}"));
+        self.endpoints.insert(
+            AWS_KMS_TLS_ENDPOINT,
+            format!("https://127.0.0.1:{tls_port}"),
+        );
+        self.containers.push(RunningContainer::Generic(moto));
         self.containers.push(RunningContainer::Generic(proxy));
         Ok(())
     }

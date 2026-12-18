@@ -5,7 +5,7 @@
 //! - **Owns.** The [`WrappingAuthority`] trait, its refusals, the secret an authority generates and
 //!   the [`Authority`] that dispatches to each supported kind.
 //! - **Depends on.** The crypto boundary's randomness and fixed-width secrets, the wrapped
-//!   document's records and the local authority.
+//!   document's records and the local and AWS KMS authorities.
 //! - **Must not know.** Documents on disk, configuration files, command lines or runtime policy.
 //!
 //! A key service joins by implementing [`WrappingAuthority`] and a variant of [`Authority`]; the
@@ -19,6 +19,7 @@ use nervix_crypto::secret::SecretBytes;
 use thiserror::Error;
 
 use super::{
+    aws_kms::AwsKmsAuthority,
     local::LocalAuthority,
     wrapped::{Association, AuthorityRecord, WrappedSecret},
 };
@@ -87,12 +88,14 @@ pub trait WrappingAuthority: Send + Sync {
 /// Every authority this build supports, one variant per kind.
 pub enum Authority {
     Local(LocalAuthority),
+    AwsKms(AwsKmsAuthority),
 }
 
 impl WrappingAuthority for Authority {
     fn record(&self) -> AuthorityRecord {
         match self {
             Self::Local(local) => local.record(),
+            Self::AwsKms(aws) => aws.record(),
         }
     }
 
@@ -103,6 +106,7 @@ impl WrappingAuthority for Authority {
     ) -> Result<WrappedSecret, AuthorityError> {
         match self {
             Self::Local(local) => local.wrap(secret, association).await,
+            Self::AwsKms(aws) => aws.wrap(secret, association).await,
         }
     }
 
@@ -113,12 +117,14 @@ impl WrappingAuthority for Authority {
     ) -> Result<SecretBytes<SECRET_LEN>, AuthorityError> {
         match self {
             Self::Local(local) => local.unwrap(wrapped, association).await,
+            Self::AwsKms(aws) => aws.unwrap(wrapped, association).await,
         }
     }
 
     async fn generate(&self, association: &Association) -> Result<GeneratedSecret, AuthorityError> {
         match self {
             Self::Local(local) => local.generate(association).await,
+            Self::AwsKms(aws) => aws.generate(association).await,
         }
     }
 }

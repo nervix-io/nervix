@@ -87,8 +87,21 @@ const fn base64_len(bytes: usize) -> usize {
     }
 }
 
+/// The longest AWS KMS key ARN a document records, in bytes.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "an AWS KMS key ARN is arn:<partition>:kms:<region>:<12-digit \
+                  account>:key/<36-character key ID>, under 128 bytes in every partition and \
+                  region AWS names"
+    )
+)]
+pub const MAX_KEY_ARN_BYTES: usize = 256;
+
 /// The largest document the encoder writes: three names of which every byte may be escaped as two,
-/// the base64 of the longest wrapped secret and of the binding, and the frame around them.
+/// a key ARN, whose characters JSON writes as they are, the base64 of the longest wrapped secret and
+/// of the binding, and the frame around them.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -98,6 +111,7 @@ const fn base64_len(bytes: usize) -> usize {
     )
 )]
 const LARGEST_DOCUMENT_BYTES: usize = 3 * 2 * MAX_NAME_BYTES
+    + MAX_KEY_ARN_BYTES
     + base64_len(MAX_WRAPPED_SECRET_BYTES)
     + base64_len(BINDING_LEN)
     + DOCUMENT_FRAME_BYTES;
@@ -121,12 +135,17 @@ const _: () = assert!(LARGEST_DOCUMENT_BYTES <= MAX_DOCUMENT_BYTES);
 pub enum AuthorityKind {
     /// A local key-encryption key a provider of kind `local` declares.
     Local,
+    /// A customer-managed symmetric AWS KMS key a provider of kind `aws_kms` declares.
+    AwsKms,
 }
 
 impl AuthorityKind {
+    /// The kind's tag in the canonical encoding, one per kind for every kind any build knows: 1
+    /// local, 2 Vault, 3 AWS KMS, 4 Google Cloud KMS, 5 Azure Key Vault.
     fn tag(self) -> u8 {
         match self {
             Self::Local => 1,
+            Self::AwsKms => 3,
         }
     }
 }
@@ -149,6 +168,74 @@ impl LocalAlgorithm {
     }
 }
 
+/// The algorithm an AWS KMS key wraps with.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, strum::IntoStaticStr, strum::EnumString, strum::Display,
+)]
+pub enum AwsKmsAlgorithm {
+    /// AWS KMS's symmetric encryption, `SYMMETRIC_DEFAULT`: AES-256-GCM inside the service, with
+    /// the encryption context as additional authenticated data.
+    #[strum(serialize = "symmetric-default")]
+    SymmetricDefault,
+}
+
+impl AwsKmsAlgorithm {
+    fn tag(self) -> u8 {
+        match self {
+            Self::SymmetricDefault => 1,
+        }
+    }
+}
+
+/// The ARN of one AWS KMS key, as AWS KMS names it: the immutable identity a document records, which
+/// stays the same through the key's automatic rotation and which no alias can move. 1 to
+/// [`MAX_KEY_ARN_BYTES`] bytes of ASCII letters, digits and `:`, `/`, `-`, `_` and `.`, the
+/// characters of every key ARN AWS writes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct KeyArn(String);
+
+/// Why text is not a key ARN a document can record.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum KeyArnError {
+    #[error("a key ARN of {length} bytes is outside the 1 to {MAX_KEY_ARN_BYTES}-byte bound")]
+    Length { length: usize },
+    #[error(
+        "a key ARN holds a character outside ASCII letters, digits, ':', '/', '-', '_' and '.'"
+    )]
+    Character,
+}
+
+impl KeyArn {
+    pub fn new(text: &str) -> Result<Self, KeyArnError> {
+        if text.is_empty() || text.len() > MAX_KEY_ARN_BYTES {
+            return Err(Report::new(KeyArnError::Length { length: text.len() }));
+        }
+        let allowed = |byte: &u8| byte.is_ascii_alphanumeric() || b":/-_.".contains(byte);
+        if !text.as_bytes().iter().all(allowed) {
+            return Err(Report::new(KeyArnError::Character));
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The ARN's length, which [`MAX_KEY_ARN_BYTES`] bounds to two bytes.
+    fn length_bytes(&self) -> [u8; 2] {
+        u16::try_from(self.0.len())
+            .assured("KeyArn::new refuses an ARN longer than MAX_KEY_ARN_BYTES, two bytes' range")
+            .to_be_bytes()
+    }
+}
+
+impl fmt::Display for KeyArn {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
 /// The authority that wrapped a metadata secret, as its document names it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AuthorityRecord {
@@ -158,6 +245,15 @@ pub enum AuthorityRecord {
         key: Name,
         algorithm: LocalAlgorithm,
     },
+    /// An AWS KMS key, by the provider that declares it, its name there and the ARN of the key it
+    /// named when it wrapped: the key that alone opens what it wrapped, wherever the name or an
+    /// alias points later.
+    AwsKms {
+        provider: Name,
+        key: Name,
+        key_arn: KeyArn,
+        algorithm: AwsKmsAlgorithm,
+    },
 }
 
 impl AuthorityRecord {
@@ -165,6 +261,7 @@ impl AuthorityRecord {
     pub fn kind(&self) -> AuthorityKind {
         match self {
             Self::Local { .. } => AuthorityKind::Local,
+            Self::AwsKms { .. } => AuthorityKind::AwsKms,
         }
     }
 
@@ -172,7 +269,7 @@ impl AuthorityRecord {
     #[must_use]
     pub fn provider(&self) -> &Name {
         match self {
-            Self::Local { provider, .. } => provider,
+            Self::Local { provider, .. } | Self::AwsKms { provider, .. } => provider,
         }
     }
 
@@ -180,7 +277,7 @@ impl AuthorityRecord {
     #[must_use]
     pub fn key(&self) -> &Name {
         match self {
-            Self::Local { key, .. } => key,
+            Self::Local { key, .. } | Self::AwsKms { key, .. } => key,
         }
     }
 
@@ -189,6 +286,7 @@ impl AuthorityRecord {
     pub fn algorithm(&self) -> &'static str {
         match self {
             Self::Local { algorithm, .. } => <&'static str>::from(*algorithm),
+            Self::AwsKms { algorithm, .. } => <&'static str>::from(*algorithm),
         }
     }
 
@@ -204,6 +302,18 @@ impl AuthorityRecord {
             } => {
                 push_name(&mut encoded, provider);
                 push_name(&mut encoded, key);
+                encoded.push(algorithm.tag());
+            }
+            Self::AwsKms {
+                provider,
+                key,
+                key_arn,
+                algorithm,
+            } => {
+                push_name(&mut encoded, provider);
+                push_name(&mut encoded, key);
+                encoded.extend_from_slice(&key_arn.length_bytes());
+                encoded.extend_from_slice(key_arn.as_str().as_bytes());
                 encoded.push(algorithm.tag());
             }
         }
@@ -383,6 +493,8 @@ pub enum WrappedMetadataError {
     },
     #[error("the wrapped metadata document's {member} is not a valid name")]
     InvalidName { member: Member },
+    #[error("the wrapped metadata document's authority's key ARN is not a valid AWS KMS key ARN")]
+    InvalidKeyArn,
     #[error(
         "the wrapped metadata document names authority kind {kind:?}, which this build does not \
          support"
@@ -417,13 +529,33 @@ struct RawDocument {
     binding: String,
 }
 
+/// The authority's members, which its kind selects.
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawAuthority {
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RawAuthority {
+    Local {
+        provider: String,
+        key: String,
+        algorithm: String,
+    },
+    AwsKms {
+        provider: String,
+        key: String,
+        key_arn: String,
+        algorithm: String,
+    },
+}
+
+/// The first reading: only the authority's kind, so a kind this build does not know is refused by
+/// name whatever members it brings.
+#[derive(Deserialize)]
+struct RawKindOfDocument {
+    authority: RawKindOfAuthority,
+}
+
+#[derive(Deserialize)]
+struct RawKindOfAuthority {
     kind: String,
-    provider: String,
-    key: String,
-    algorithm: String,
 }
 
 /// A wrapped metadata secret with everything needed to open it and to check that it is the secret
@@ -465,12 +597,7 @@ impl WrappedMetadata {
         let engine = base64::engine::general_purpose::STANDARD;
         let raw = RawDocument {
             scope: self.association.scope.as_str().to_owned(),
-            authority: RawAuthority {
-                kind: self.association.authority.kind().as_ref().to_owned(),
-                provider: self.association.authority.provider().as_str().to_owned(),
-                key: self.association.authority.key().as_str().to_owned(),
-                algorithm: self.association.authority.algorithm().to_owned(),
-            },
+            authority: RawAuthority::of(&self.association.authority),
             wrapped: engine.encode(self.wrapped.as_bytes()),
             binding: engine.encode(self.binding.0),
         };
@@ -508,18 +635,30 @@ impl WrappedMetadata {
                     .assured("every supported target addresses memory with at most 64 bits"),
             }));
         }
+        let kind = match serde_json::from_slice::<RawKindOfDocument>(bytes) {
+            Ok(probe) => probe.authority.kind,
+            Err(error) => return Err(document_syntax(&error)),
+        };
+        if let Err(error) = AuthorityKind::from_str(&kind) {
+            return Err(
+                Report::new(error).change_context(WrappedMetadataError::UnsupportedKind { kind })
+            );
+        }
         let raw = match serde_json::from_slice::<RawDocument>(bytes) {
             Ok(raw) => raw,
-            Err(error) => {
-                return Err(Report::new(WrappedMetadataError::Syntax {
-                    category: SyntaxCategory::of(&error),
-                    line: error.line(),
-                    column: error.column(),
-                }));
-            }
+            Err(error) => return Err(document_syntax(&error)),
         };
         raw.validate()
     }
+}
+
+/// A document serde_json refused, described by its category and position alone.
+fn document_syntax(error: &serde_json::Error) -> Report<WrappedMetadataError> {
+    Report::new(WrappedMetadataError::Syntax {
+        category: SyntaxCategory::of(error),
+        line: error.line(),
+        column: error.column(),
+    })
 }
 
 fn name(text: &str, member: Member) -> Result<Name, WrappedMetadataError> {
@@ -563,34 +702,74 @@ impl RawDocument {
     }
 }
 
+/// The algorithm `text` names for an authority of `kind`.
+fn algorithm<A: std::str::FromStr<Err = strum::ParseError>>(
+    kind: AuthorityKind,
+    text: String,
+) -> Result<A, WrappedMetadataError> {
+    match A::from_str(&text) {
+        Ok(algorithm) => Ok(algorithm),
+        Err(error) => Err(Report::new(error).change_context(
+            WrappedMetadataError::UnsupportedAlgorithm {
+                kind,
+                algorithm: text,
+            },
+        )),
+    }
+}
+
 impl RawAuthority {
+    fn of(record: &AuthorityRecord) -> Self {
+        match record {
+            AuthorityRecord::Local {
+                provider,
+                key,
+                algorithm,
+            } => Self::Local {
+                provider: provider.as_str().to_owned(),
+                key: key.as_str().to_owned(),
+                algorithm: <&'static str>::from(*algorithm).to_owned(),
+            },
+            AuthorityRecord::AwsKms {
+                provider,
+                key,
+                key_arn,
+                algorithm,
+            } => Self::AwsKms {
+                provider: provider.as_str().to_owned(),
+                key: key.as_str().to_owned(),
+                key_arn: key_arn.as_str().to_owned(),
+                algorithm: <&'static str>::from(*algorithm).to_owned(),
+            },
+        }
+    }
+
     fn validate(self) -> Result<AuthorityRecord, WrappedMetadataError> {
-        let kind = match AuthorityKind::from_str(&self.kind) {
-            Ok(kind) => kind,
-            Err(error) => {
-                return Err(Report::new(error)
-                    .change_context(WrappedMetadataError::UnsupportedKind { kind: self.kind }));
-            }
-        };
-        let provider = name(&self.provider, Member::Provider)?;
-        let key = name(&self.key, Member::Key)?;
-        match kind {
-            AuthorityKind::Local => {
-                let algorithm = match LocalAlgorithm::from_str(&self.algorithm) {
-                    Ok(algorithm) => algorithm,
-                    Err(error) => {
-                        return Err(Report::new(error).change_context(
-                            WrappedMetadataError::UnsupportedAlgorithm {
-                                kind,
-                                algorithm: self.algorithm,
-                            },
-                        ));
-                    }
-                };
-                Ok(AuthorityRecord::Local {
+        match self {
+            Self::Local {
+                provider,
+                key,
+                algorithm: text,
+            } => Ok(AuthorityRecord::Local {
+                provider: name(&provider, Member::Provider)?,
+                key: name(&key, Member::Key)?,
+                algorithm: algorithm(AuthorityKind::Local, text)?,
+            }),
+            Self::AwsKms {
+                provider,
+                key,
+                key_arn,
+                algorithm: text,
+            } => {
+                let provider = name(&provider, Member::Provider)?;
+                let key = name(&key, Member::Key)?;
+                let key_arn = KeyArn::new(&key_arn)
+                    .map_err(|report| report.change_context(WrappedMetadataError::InvalidKeyArn))?;
+                Ok(AuthorityRecord::AwsKms {
                     provider,
                     key,
-                    algorithm,
+                    key_arn,
+                    algorithm: algorithm(AuthorityKind::AwsKms, text)?,
                 })
             }
         }

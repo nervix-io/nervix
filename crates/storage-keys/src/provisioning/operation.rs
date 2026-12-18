@@ -5,14 +5,16 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** Wrapping a secret into its document, opening a document and checking its binding,
 //!   rewrapping, reading the secret a file supplies, and the refusals of each step.
-//! - **Depends on.** The authority contract, the wrapped document, the providers configuration and
-//!   the bounded reads of secret sources.
+//! - **Depends on.** The authority contract, the wrapped document, the providers configuration, the
+//!   run's outward services and the bounded reads of secret sources.
 //! - **Must not know.** Where a document is written, command lines or runtime policy.
 //!
 //! Opening refuses a document unless the secret its authority returns is the one its binding ties
 //! to its scope, authority and algorithm, so a changed document or an exchanged wrapped secret
 //! never passes for the original, and a rewrapped document holds exactly the secret, scope and
-//! therefore the lookup tokens of the document it came from.
+//! therefore the lookup tokens of the document it came from. A document is opened through the
+//! authority its record names, which for a key service is the key it records, wherever the
+//! configuration's name for that key points now.
 
 use std::path::{Path, PathBuf};
 
@@ -21,8 +23,9 @@ use nervix_crypto::secret::SecretBytes;
 use thiserror::Error;
 
 use super::{
-    authority::WrappingAuthority,
+    authority::{Authority, WrappingAuthority},
     config::ProvidersConfig,
+    outward::Outward,
     wrapped::{Association, AuthorityRecord, Binding, WrappedMetadata},
 };
 use crate::{
@@ -155,12 +158,14 @@ impl WrappedMetadata {
 #[derive(Debug)]
 pub struct Provisioner {
     config: ProvidersConfig,
+    outward: Outward,
 }
 
 impl Provisioner {
+    /// The provisioner of `config`, whose key services it reaches through `outward`.
     #[must_use]
-    pub fn new(config: ProvidersConfig) -> Self {
-        Self { config }
+    pub fn new(config: ProvidersConfig, outward: Outward) -> Self {
+        Self { config, outward }
     }
 
     #[must_use]
@@ -173,9 +178,9 @@ impl Provisioner {
         provider: &Name,
         key: &Name,
         role: ProvisioningError,
-    ) -> Result<super::authority::Authority, ProvisioningError> {
+    ) -> Result<Authority, ProvisioningError> {
         self.config
-            .authority(provider, key)
+            .authority(provider, key, &self.outward)
             .await
             .map_err(|report| report.change_context(role))
     }
@@ -223,10 +228,11 @@ impl Provisioner {
                 configured: self.config.scope().clone(),
             }));
         }
-        let named = association.authority();
         let source = self
-            .authority(named.provider(), named.key(), ProvisioningError::Source)
-            .await?;
+            .config
+            .opening_authority(association.authority(), &self.outward)
+            .await
+            .map_err(|report| report.change_context(ProvisioningError::Source))?;
         let target = self
             .authority(provider, key, ProvisioningError::Target)
             .await?;

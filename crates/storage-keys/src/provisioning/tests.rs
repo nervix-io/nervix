@@ -20,8 +20,9 @@ use super::{
     local::LocalAuthority,
     operation::{Provisioner, ProvisioningError},
     output::{Existing, Output, OutputError},
+    outward::Outward,
     wrapped::{
-        Association, AuthorityRecord, Binding, LocalAlgorithm, MAX_DOCUMENT_BYTES,
+        Association, AuthorityKind, AuthorityRecord, Binding, LocalAlgorithm, MAX_DOCUMENT_BYTES,
         MAX_WRAPPED_SECRET_BYTES, Member, WrappedMetadata, WrappedMetadataError, WrappedSecret,
     },
 };
@@ -37,6 +38,14 @@ const LIMITS: DocumentLimits = DocumentLimits {
 
 fn name(text: &str) -> Name {
     Name::new(text).assured("test names follow the name rule")
+}
+
+/// The outward services of a run that reaches no key service: local keys never load the resolver.
+fn outward() -> Outward {
+    Outward::new(
+        nervix_dns::DnsConfiguration::system(),
+        nervix_dns::DnsSettings::default(),
+    )
 }
 
 fn secret(byte: u8) -> SecretBytes<SECRET_LEN> {
@@ -697,6 +706,7 @@ async fn a_configuration_declares_local_keys_by_name_and_refuses_what_it_cannot_
         (
             r#"{"scope": "s", "providers": {"p": {"kind": "local", "keys": {}}}}"#,
             Some(ProvidersConfigError::NoKeys {
+                kind: AuthorityKind::Local,
                 location: ConfigLocation::Provider {
                     name: "p".to_owned(),
                 },
@@ -782,13 +792,16 @@ async fn the_provisioner_generates_wraps_and_rewraps_by_name() {
     let primary = site.write_secret("primary.kek", 1);
     let secondary = site.write_secret("secondary.kek", 2);
     let metadata = site.write_secret("metadata.secret", 42);
-    let provisioner = Provisioner::new(site.config(
-        "acme-prod",
-        &[
-            ("site", "primary", &primary),
-            ("site", "secondary", &secondary),
-        ],
-    ));
+    let provisioner = Provisioner::new(
+        site.config(
+            "acme-prod",
+            &[
+                ("site", "primary", &primary),
+                ("site", "secondary", &secondary),
+            ],
+        ),
+        outward(),
+    );
 
     let generated = provisioner
         .generate(&name("site"), &name("primary"))
@@ -829,14 +842,17 @@ async fn the_provisioner_refuses_unknown_names_unusable_material_and_another_sco
         format!("{}\n", base64_text(&[1; 31])).as_bytes(),
     );
     let missing = site.path("missing.kek");
-    let provisioner = Provisioner::new(site.config(
-        "acme-prod",
-        &[
-            ("site", "primary", &primary),
-            ("site", "short", &short),
-            ("site", "missing", &missing),
-        ],
-    ));
+    let provisioner = Provisioner::new(
+        site.config(
+            "acme-prod",
+            &[
+                ("site", "primary", &primary),
+                ("site", "short", &short),
+                ("site", "missing", &missing),
+            ],
+        ),
+        outward(),
+    );
     let lookup = |result: Result<WrappedMetadata, ProvisioningError>| match result {
         Ok(_) => None,
         Err(report) => report.downcast_ref::<LookupError>().cloned(),
@@ -904,7 +920,10 @@ async fn the_provisioner_refuses_unknown_names_unusable_material_and_another_sco
         );
     }
 
-    let elsewhere = Provisioner::new(site.config("acme-staging", &[("site", "primary", &primary)]));
+    let elsewhere = Provisioner::new(
+        site.config("acme-staging", &[("site", "primary", &primary)]),
+        outward(),
+    );
     let document = provisioner
         .generate(&name("site"), &name("primary"))
         .await
@@ -1190,6 +1209,7 @@ fn a_configuration_refuses_an_invalid_provider_or_key_name_and_says_where() {
     );
     assert_eq!(
         ProvidersConfigError::NoKeys {
+            kind: AuthorityKind::Local,
             location: ConfigLocation::Provider {
                 name: "p".to_owned()
             }

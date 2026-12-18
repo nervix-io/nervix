@@ -135,7 +135,7 @@ struct Args {
     /// PEM certificate authority used to verify the server certificate
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
-    /// Resolv.conf-format file used by native session hostname resolution
+    /// Resolv.conf-format file used by native session and key service hostname resolution
     #[arg(long, env = "NERVIX_DNS_RESOLVER_CONFIG", default_value = nervix_dns::SYSTEM_RESOLVER_CONFIGURATION)]
     dns_resolver_config: PathBuf,
     /// Hosts-format file consulted before DNS
@@ -522,7 +522,9 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
             return Ok(RunEnd::Completed);
         }
         Some(Command::CryptoModule) => return crypto_module::report(),
-        Some(Command::StorageKeys { command }) => return Ok(storage_keys::run(command).await),
+        Some(Command::StorageKeys { command }) => {
+            return Ok(storage_keys::run(command, dns_configuration(&args)).await);
+        }
         Some(Command::Subscribe {
             name,
             relay,
@@ -1355,6 +1357,20 @@ fn print_completions(shell: Shell) {
     generate(shell, &mut command, bin_name, &mut std::io::stdout());
 }
 
+/// The resolver configuration the CLI's DNS options name, for sessions and key services alike.
+fn dns_configuration(args: &Args) -> DnsConfiguration {
+    let name_servers = if args.dns_name_servers.is_empty() {
+        NameServers::ResolverConfiguration
+    } else {
+        NameServers::Explicit(args.dns_name_servers.clone())
+    };
+    DnsConfiguration {
+        resolver_configuration: args.dns_resolver_config.clone(),
+        hosts_file: args.dns_hosts_file.clone(),
+        name_servers,
+    }
+}
+
 fn connect_options_from_args(args: &Args) -> Result<ConnectOptions, StackReport<ClientError>> {
     let mut options = args.connection.connect_options();
     nervix_client_core::ClientCapabilities::from_options(&options)
@@ -1369,15 +1385,7 @@ fn connect_options_from_args(args: &Args) -> Result<ConnectOptions, StackReport<
             .map_err(|cause| StackReport::new(cause).change_context(ClientError::ReadPassword))?,
     };
     options = ConnectOptions {
-        dns: ConnectDns::Configuration(DnsConfiguration {
-            resolver_configuration: args.dns_resolver_config.clone(),
-            hosts_file: args.dns_hosts_file.clone(),
-            name_servers: if args.dns_name_servers.is_empty() {
-                NameServers::ResolverConfiguration
-            } else {
-                NameServers::Explicit(args.dns_name_servers.clone())
-            },
-        }),
+        dns: ConnectDns::Configuration(dns_configuration(args)),
         tls_requirement: Some(match args.tls {
             CliTlsRequirement::Preferred => TlsRequirement::Preferred,
             CliTlsRequirement::Required => TlsRequirement::Required,

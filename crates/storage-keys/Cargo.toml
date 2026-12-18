@@ -16,24 +16,37 @@ conformance = []
 deloxide = ["nervix-primitives/deloxide"]
 loom = ["nervix-primitives/loom", "nervix-model-harness/loom"]
 shuttle = ["nervix-primitives/shuttle", "nervix-model-harness/shuttle"]
-turmoil = ["nervix-primitives/turmoil"]
+turmoil = ["nervix-dns/turmoil", "nervix-primitives/turmoil"]
 
 [dependencies]
+# The AWS KMS authority's credentials chain, timeouts and KMS client. The SDK crates disable their
+# TLS defaults; the authority selects AWS-LC on its own Smithy client, as the SQS connector does.
+aws-config = { workspace = true }
+aws-credential-types = { workspace = true }
+aws-sdk-kms = { workspace = true }
+aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 base64 = { workspace = true }
 error-stack = { workspace = true }
 meticulous = { workspace = true }
 nervix-crypto = { workspace = true }
+nervix-dns = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-recovery = { workspace = true }
+# Parses a CA file the same way Smithy's TLS context will, before Smithy reads it.
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util"] }
+url = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
 bolero = { workspace = true }
 nervix-model-harness = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native", "test-util"] }
+# The AWS KMS emulator the AWS KMS authority's conformance runs against.
+nervix-test-environment = { workspace = true }
 tempfile = { workspace = true }

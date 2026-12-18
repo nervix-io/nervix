@@ -41,7 +41,7 @@ server options and their environment variables.
 | `--server <URL>` | | `http://127.0.0.1:47391` | session gRPC endpoint; the scheme selects TLS |
 | `--tls <preferred\|required>` | | `preferred` | `required` refuses to connect over a non-`https` URL |
 | `--tls-ca-cert <PATH>` | | | PEM certificate authority used to verify the server |
-| `--dns-resolver-config <PATH>` | `NERVIX_DNS_RESOLVER_CONFIG` | `/etc/resolv.conf` | resolver configuration for native hostname connections |
+| `--dns-resolver-config <PATH>` | `NERVIX_DNS_RESOLVER_CONFIG` | `/etc/resolv.conf` | resolver configuration for native hostname connections and the key services of `storage-keys metadata` |
 | `--dns-hosts-file <PATH>` | `NERVIX_DNS_HOSTS_FILE` | `/etc/hosts` | hosts file consulted before DNS |
 | `--dns-name-server <ADDRESS:PORT>` | `NERVIX_DNS_NAME_SERVER` | from resolver configuration | replacement name server; repeatable or comma-separated |
 | `--domain <NAME>` | | `default` | domain the session starts in |
@@ -824,9 +824,11 @@ nervix-cli storage-keys metadata rewrap --config providers.json --input metadata
 
 These subcommands prepare a deployment's metadata secret offline: `generate` makes a fresh one,
 `wrap` protects one read from a file, and `rewrap` moves the exact same secret under another
-wrapping key. They contact no server and need no license, so they work before a cluster exists.
-Each writes one wrapped document, readable only by its owner, and refuses an existing output unless
-`--replace` is given. Ctrl-C before the document is complete cancels the command with status `130`
+wrapping key, a local key or a key in AWS KMS. They contact no Nervix server and need no license, so
+they work before a cluster exists. With an AWS KMS key they call AWS KMS with the credentials the AWS
+SDK's default chain finds, resolving every host through the `--dns-*` options. Each writes one
+wrapped document, readable only by its owner, and refuses an existing output unless `--replace` is
+given. Ctrl-C before the document is complete cancels the command with status `130`
 and writes nothing. [Protecting The Metadata Secret](storage-keys.md#protecting-the-metadata-secret)
 describes the providers configuration, the document and every refusal.
 

@@ -302,6 +302,8 @@ class InventoryTests(unittest.TestCase):
             "storage-keys-providers-config",
             "storage-keys-providers-config-malformed",
             "storage-keys-association-encoding",
+            "storage-keys-aws-kms-answers",
+            "storage-keys-aws-kms-descriptions",
             "nats-user-authentication",
             "nats-authentication-malformed",
             "nats-subject-grammar",

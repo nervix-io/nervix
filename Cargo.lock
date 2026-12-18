@@ -997,6 +997,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-sdk-kms"
+version = "1.132.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96819b38404e0d0ebcd87a5b64b1e0be02aa0bfe5e9a0ed45558e45380b1a915"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
+]
+
+[[package]]
 name = "aws-sdk-sqs"
 version = "1.121.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8293,6 +8316,7 @@ dependencies = [
  "async-nats",
  "aws-config",
  "aws-credential-types",
+ "aws-sdk-kms",
  "aws-sdk-sqs",
  "aws-smithy-http-client",
  "base64 0.22.1",
@@ -8577,20 +8601,29 @@ dependencies = [
 name = "nervix-storage-keys"
 version = "0.1.0-dev"
 dependencies = [
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-kms",
+ "aws-smithy-http-client",
  "base64 0.22.1",
  "bolero",
  "error-stack",
  "meticulous",
  "nervix-crypto",
+ "nervix-dns",
  "nervix-model-harness",
  "nervix-primitives",
  "nervix-recovery",
+ "nervix-test-environment",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "strum 0.26.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "url",
  "zeroize",
 ]
 

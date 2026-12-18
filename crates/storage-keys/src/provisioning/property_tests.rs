@@ -1,15 +1,18 @@
 //! Bounded properties of provisioning's representations: the wrapped metadata document round trips
 //! exactly and refuses malformed input without panicking, the providers configuration reads back
-//! every declared key exactly and refuses malformed input, and two associations share an encoding
-//! exactly when they are equal.
+//! every declared provider and key exactly and refuses malformed input, and two associations share
+//! an encoding exactly when they are equal. Every generator covers each kind of authority.
+
+use std::{path::PathBuf, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 
 use super::{
+    aws_kms::{AwsKmsProvider, AwsTrust},
     config::{ProviderDeclaration, ProvidersConfig},
     wrapped::{
-        Association, AuthorityRecord, Binding, LocalAlgorithm, MAX_DOCUMENT_BYTES,
-        MAX_WRAPPED_SECRET_BYTES, WrappedMetadata, WrappedSecret,
+        Association, AuthorityRecord, AwsKmsAlgorithm, Binding, KeyArn, LocalAlgorithm,
+        MAX_DOCUMENT_BYTES, MAX_WRAPPED_SECRET_BYTES, WrappedMetadata, WrappedSecret,
     },
 };
 use crate::{DocumentLimits, Name, document::SecretSource};
@@ -19,24 +22,68 @@ const LIMITS: DocumentLimits = DocumentLimits {
     max_entries: 1000,
 };
 
-fn record(provider: &str, key: &str) -> Option<AuthorityRecord> {
-    Some(AuthorityRecord::Local {
-        provider: Name::new(provider).ok()?,
-        key: Name::new(key).ok()?,
-        algorithm: LocalAlgorithm::Aes256Kw,
-    })
+/// The characters a key ARN is written in.
+const ARN_CHARACTERS: &[u8] =
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:/-_.";
+
+/// `bytes` as text of `alphabet`'s characters, one for each byte.
+fn spelled(bytes: &[u8], alphabet: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| {
+            let index = usize::from(*byte) % alphabet.len();
+            char::from(
+                *alphabet
+                    .get(index)
+                    .verified("an index below the alphabet's length"),
+            )
+        })
+        .collect()
 }
 
-fn association(scope: &str, provider: &str, key: &str) -> Option<Association> {
+/// Which kind of authority a generated record names, with what that kind records beyond its names.
+#[derive(Debug, Clone, bolero::TypeGenerator)]
+enum GeneratedKind {
+    Local,
+    AwsKms { key_arn: Vec<u8> },
+}
+
+impl GeneratedKind {
+    fn record(&self, provider: &str, key: &str) -> Option<AuthorityRecord> {
+        let provider = Name::new(provider).ok()?;
+        let key = Name::new(key).ok()?;
+        match self {
+            Self::Local => Some(AuthorityRecord::Local {
+                provider,
+                key,
+                algorithm: LocalAlgorithm::Aes256Kw,
+            }),
+            Self::AwsKms { key_arn } => Some(AuthorityRecord::AwsKms {
+                provider,
+                key,
+                key_arn: KeyArn::new(&spelled(key_arn, ARN_CHARACTERS)).ok()?,
+                algorithm: AwsKmsAlgorithm::SymmetricDefault,
+            }),
+        }
+    }
+}
+
+fn association(
+    scope: &str,
+    kind: &GeneratedKind,
+    provider: &str,
+    key: &str,
+) -> Option<Association> {
     Some(Association::new(
         Name::new(scope).ok()?,
-        record(provider, key)?,
+        kind.record(provider, key)?,
     ))
 }
 
 #[derive(Debug, bolero::TypeGenerator)]
 struct GeneratedDocument {
     scope: String,
+    kind: GeneratedKind,
     provider: String,
     key: String,
     wrapped: Vec<u8>,
@@ -50,9 +97,12 @@ fn bolero_wrapped_documents_round_trip_exactly() {
         .with_iterations(256)
         .with_max_len(MAX_DOCUMENT_BYTES)
         .for_each(|generated| {
-            let Some(association) =
-                association(&generated.scope, &generated.provider, &generated.key)
-            else {
+            let Some(association) = association(
+                &generated.scope,
+                &generated.kind,
+                &generated.provider,
+                &generated.key,
+            ) else {
                 return;
             };
             let Ok(wrapped) = WrappedSecret::new(generated.wrapped.clone()) else {
@@ -126,10 +176,208 @@ struct GeneratedKey {
     source: GeneratedSource,
 }
 
+/// The characters an AWS region code is written in.
+const REGION_CHARACTERS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-";
+
+/// Hosts an endpoint can name: AWS KMS's standard, FIPS and VPC endpoint forms and addresses.
+const ENDPOINT_HOSTS: [&str; 5] = [
+    "kms.eu-central-1.amazonaws.com",
+    "kms-fips.us-east-1.amazonaws.com",
+    "vpce-0a1b2c3d-kms.kms.us-east-1.vpce.amazonaws.com",
+    "127.0.0.1",
+    "[::1]",
+];
+
+/// The visible ASCII characters a key ID is written in.
+fn key_id_text(bytes: &[u8]) -> String {
+    let graphic: Vec<u8> = (b'!'..=b'~').collect();
+    spelled(bytes, &graphic)
+}
+
+#[derive(Debug, bolero::TypeGenerator)]
+struct GeneratedEndpoint {
+    host: u8,
+    port: Option<u16>,
+}
+
+impl GeneratedEndpoint {
+    fn host(&self) -> &'static str {
+        let index = usize::from(self.host) % ENDPOINT_HOSTS.len();
+        ENDPOINT_HOSTS
+            .get(index)
+            .verified("an index below the hosts' count")
+    }
+
+    /// The endpoint as a configuration writes it.
+    fn written(&self) -> String {
+        match self.port {
+            Some(port) => format!("https://{}:{port}", self.host()),
+            None => format!("https://{}", self.host()),
+        }
+    }
+
+    /// The endpoint as the declaration reads it back: HTTPS's own port is the default one, which
+    /// the URL parser leaves out.
+    fn read(&self) -> String {
+        match self.port {
+            Some(port) if port != 443 => format!("https://{}:{port}", self.host()),
+            _ => format!("https://{}", self.host()),
+        }
+    }
+}
+
+#[derive(Debug, bolero::TypeGenerator)]
+struct GeneratedAwsKey {
+    name: String,
+    key_id: Vec<u8>,
+}
+
+#[derive(Debug, bolero::TypeGenerator)]
+struct GeneratedAwsProvider {
+    region: Vec<u8>,
+    account: u64,
+    profile: Option<String>,
+    endpoint: Option<GeneratedEndpoint>,
+    ca_file: Option<String>,
+    timeout_ms: Option<u64>,
+    keys: Vec<GeneratedAwsKey>,
+}
+
+impl GeneratedAwsProvider {
+    fn region(&self) -> String {
+        spelled(&self.region, REGION_CHARACTERS)
+    }
+
+    fn account(&self) -> String {
+        format!("{:012}", self.account % 1_000_000_000_000)
+    }
+
+    /// The declaration's members, when every one is valid and every key name unique.
+    fn valid_json(&self) -> Option<serde_json::Value> {
+        super::aws_kms::AwsRegion::new(&self.region()).ok()?;
+        if let Some(profile) = &self.profile {
+            Name::new(profile).ok()?;
+        }
+        if self.keys.is_empty() || self.ca_file.as_deref() == Some("") || self.timeout_ms == Some(0)
+        {
+            return None;
+        }
+        let mut keys = serde_json::Map::new();
+        for key in &self.keys {
+            Name::new(&key.name).ok()?;
+            let key_id = key_id_text(&key.key_id);
+            super::aws_kms::AwsKeyId::new(&key_id).ok()?;
+            if keys
+                .insert(key.name.clone(), serde_json::json!({"key_id": key_id}))
+                .is_some()
+            {
+                return None;
+            }
+        }
+        let mut members = serde_json::Map::new();
+        members.insert("kind".to_owned(), serde_json::json!("aws_kms"));
+        members.insert("region".to_owned(), serde_json::json!(self.region()));
+        members.insert("account".to_owned(), serde_json::json!(self.account()));
+        if let Some(profile) = &self.profile {
+            members.insert("profile".to_owned(), serde_json::json!(profile));
+        }
+        if let Some(endpoint) = &self.endpoint {
+            members.insert("endpoint".to_owned(), serde_json::json!(endpoint.written()));
+        }
+        if let Some(ca_file) = &self.ca_file {
+            members.insert("trust".to_owned(), serde_json::json!({"ca_file": ca_file}));
+        }
+        if let Some(timeout_ms) = self.timeout_ms {
+            members.insert("timeout_ms".to_owned(), serde_json::json!(timeout_ms));
+        }
+        members.insert("keys".to_owned(), serde_json::Value::Object(keys));
+        Some(serde_json::Value::Object(members))
+    }
+
+    /// Asserts that `declared` holds every member and key this provider was written with.
+    fn assert_read_back(&self, declared: &AwsKmsProvider) {
+        assert_eq!(declared.region().as_str(), self.region());
+        assert_eq!(declared.account().as_str(), self.account());
+        assert_eq!(
+            declared.profile().map(Name::as_str),
+            self.profile.as_deref()
+        );
+        assert_eq!(
+            declared.endpoint().map(ToString::to_string),
+            self.endpoint.as_ref().map(GeneratedEndpoint::read)
+        );
+        let trust = match &self.ca_file {
+            Some(path) => AwsTrust::CaFile(PathBuf::from(path)),
+            None => AwsTrust::Platform,
+        };
+        assert_eq!(declared.trust(), &trust);
+        assert_eq!(
+            declared.timeout(),
+            self.timeout_ms.map(Duration::from_millis)
+        );
+        assert_eq!(declared.keys().len(), self.keys.len());
+        for key in &self.keys {
+            let read = declared
+                .keys()
+                .get(&Name::new(&key.name).assured("checked by valid_json"))
+                .verified("every generated key was written");
+            assert_eq!(read.as_str(), key_id_text(&key.key_id));
+        }
+    }
+}
+
+#[derive(Debug, bolero::TypeGenerator)]
+enum GeneratedDeclaration {
+    Local { keys: Vec<GeneratedKey> },
+    AwsKms(GeneratedAwsProvider),
+}
+
+impl GeneratedDeclaration {
+    /// The declaration's members, when every one is valid and every key name unique.
+    fn valid_json(&self) -> Option<serde_json::Value> {
+        let keys = match self {
+            Self::Local { keys } => keys,
+            Self::AwsKms(aws) => return aws.valid_json(),
+        };
+        if keys.is_empty() {
+            return None;
+        }
+        let mut declared = serde_json::Map::new();
+        for key in keys {
+            Name::new(&key.name).ok()?;
+            let secret = serde_json::json!({"secret": key.source.json()});
+            if declared.insert(key.name.clone(), secret).is_some() {
+                return None;
+            }
+        }
+        Some(serde_json::json!({"kind": "local", "keys": declared}))
+    }
+
+    /// Asserts that `declared` is this declaration, with every member and key it was written with.
+    fn assert_read_back(&self, declared: &ProviderDeclaration) {
+        match (self, declared) {
+            (Self::Local { keys }, ProviderDeclaration::Local { keys: read }) => {
+                assert_eq!(read.len(), keys.len());
+                for key in keys {
+                    let source = read
+                        .get(&Name::new(&key.name).assured("checked by valid_json"))
+                        .verified("every generated key was written");
+                    assert!(
+                        key.source.matches(source),
+                        "the key's source returns unchanged"
+                    );
+                }
+            }
+            (Self::AwsKms(aws), ProviderDeclaration::AwsKms(read)) => aws.assert_read_back(read),
+            (written, read) => panic!("{written:?} was read back as {read:?}"),
+        }
+    }
+}
+
 #[derive(Debug, bolero::TypeGenerator)]
 struct GeneratedProvider {
     name: String,
-    keys: Vec<GeneratedKey>,
+    declaration: GeneratedDeclaration,
 }
 
 #[derive(Debug, bolero::TypeGenerator)]
@@ -139,28 +387,17 @@ struct GeneratedConfig {
 }
 
 impl GeneratedConfig {
-    /// The configuration's text, when every name is valid and unique and every provider declares
-    /// a key: the configurations that read back exactly.
+    /// The configuration's text, when every name and member is valid, every name unique and every
+    /// provider declares a key: the configurations that read back exactly.
     fn valid_text(&self) -> Option<String> {
         Name::new(&self.scope).ok()?;
         let mut providers = serde_json::Map::new();
         for provider in &self.providers {
             Name::new(&provider.name).ok()?;
-            if provider.keys.is_empty() || providers.contains_key(&provider.name) {
+            if providers.contains_key(&provider.name) {
                 return None;
             }
-            let mut declared = serde_json::Map::new();
-            for key in &provider.keys {
-                Name::new(&key.name).ok()?;
-                let secret = serde_json::json!({"secret": key.source.json()});
-                if declared.insert(key.name.clone(), secret).is_some() {
-                    return None;
-                }
-            }
-            providers.insert(
-                provider.name.clone(),
-                serde_json::json!({"kind": "local", "keys": declared}),
-            );
+            providers.insert(provider.name.clone(), provider.declaration.valid_json()?);
         }
         Some(serde_json::json!({"scope": self.scope, "providers": providers}).to_string())
     }
@@ -185,17 +422,7 @@ fn bolero_providers_configurations_read_back_every_key_exactly() {
                     .providers()
                     .get(&Name::new(&provider.name).assured("checked by valid_text"))
                     .verified("every generated provider was written");
-                let ProviderDeclaration::Local { keys: declared } = declared;
-                assert_eq!(declared.len(), provider.keys.len());
-                for key in &provider.keys {
-                    let read = declared
-                        .get(&Name::new(&key.name).assured("checked by valid_text"))
-                        .verified("every generated key was written");
-                    assert!(
-                        key.source.matches(read),
-                        "the key's source returns unchanged"
-                    );
-                }
+                provider.declaration.assert_read_back(declared);
             }
         });
 }
@@ -211,11 +438,11 @@ fn bolero_malformed_providers_configurations_are_refused_without_panicking() {
                 return;
             };
             for declaration in config.providers().values() {
-                let ProviderDeclaration::Local { keys } = declaration;
-                assert!(
-                    !keys.is_empty(),
-                    "an accepted local provider declares a key"
-                );
+                let declares_a_key = match declaration {
+                    ProviderDeclaration::Local { keys } => !keys.is_empty(),
+                    ProviderDeclaration::AwsKms(aws) => !aws.keys().is_empty(),
+                };
+                assert!(declares_a_key, "an accepted provider declares a key");
             }
         });
 }
@@ -227,6 +454,8 @@ struct DecodedAssociation {
     kind: u8,
     provider: String,
     key: String,
+    /// The key ARN an AWS KMS record, kind 3, carries.
+    key_arn: Option<String>,
     algorithm: u8,
 }
 
@@ -242,11 +471,25 @@ fn decode(mut encoded: &[u8]) -> Option<DecodedAssociation> {
         let length = usize::from(*take(encoded, 1)?.first()?);
         Some(std::str::from_utf8(take(encoded, length)?).ok()?.to_owned())
     }
+    fn long_text(encoded: &mut &[u8]) -> Option<String> {
+        let length: [u8; 2] = take(encoded, 2)?.try_into().ok()?;
+        let length = usize::from(u16::from_be_bytes(length));
+        Some(std::str::from_utf8(take(encoded, length)?).ok()?.to_owned())
+    }
+    let scope = text(&mut encoded)?;
+    let kind = *take(&mut encoded, 1)?.first()?;
+    let provider = text(&mut encoded)?;
+    let key = text(&mut encoded)?;
+    let key_arn = match kind {
+        3 => Some(long_text(&mut encoded)?),
+        _ => None,
+    };
     let decoded = DecodedAssociation {
-        scope: text(&mut encoded)?,
-        kind: *take(&mut encoded, 1)?.first()?,
-        provider: text(&mut encoded)?,
-        key: text(&mut encoded)?,
+        scope,
+        kind,
+        provider,
+        key,
+        key_arn,
         algorithm: *take(&mut encoded, 1)?.first()?,
     };
     if !encoded.is_empty() {
@@ -258,13 +501,48 @@ fn decode(mut encoded: &[u8]) -> Option<DecodedAssociation> {
 #[derive(Debug, bolero::TypeGenerator)]
 struct GeneratedAssociation {
     scope: String,
+    kind: GeneratedKind,
     provider: String,
     key: String,
 }
 
 impl GeneratedAssociation {
     fn association(&self) -> Option<Association> {
-        association(&self.scope, &self.provider, &self.key)
+        association(&self.scope, &self.kind, &self.provider, &self.key)
+    }
+}
+
+/// The fields `association`'s encoding must carry, with the tags the derivation table assigns: kind
+/// 1 local and 3 AWS KMS, algorithm 1 `aes-256-kw` and 1 `symmetric-default`.
+fn expected_fields(association: &Association) -> DecodedAssociation {
+    let authority = association.authority();
+    let scope = association.scope().as_str().to_owned();
+    let provider = authority.provider().as_str().to_owned();
+    let key = authority.key().as_str().to_owned();
+    match authority {
+        AuthorityRecord::Local {
+            algorithm: LocalAlgorithm::Aes256Kw,
+            ..
+        } => DecodedAssociation {
+            scope,
+            kind: 1,
+            provider,
+            key,
+            key_arn: None,
+            algorithm: 1,
+        },
+        AuthorityRecord::AwsKms {
+            key_arn,
+            algorithm: AwsKmsAlgorithm::SymmetricDefault,
+            ..
+        } => DecodedAssociation {
+            scope,
+            kind: 3,
+            provider,
+            key,
+            key_arn: Some(key_arn.as_str().to_owned()),
+            algorithm: 1,
+        },
     }
 }
 
@@ -278,16 +556,9 @@ fn bolero_associations_share_an_encoding_exactly_when_equal() {
             let (Some(left), Some(right)) = (left.association(), right.association()) else {
                 return;
             };
-            let expected = DecodedAssociation {
-                scope: left.scope().as_str().to_owned(),
-                kind: 1,
-                provider: left.authority().provider().as_str().to_owned(),
-                key: left.authority().key().as_str().to_owned(),
-                algorithm: 1,
-            };
             assert_eq!(
                 decode(&left.encoded()),
-                Some(expected),
+                Some(expected_fields(&left)),
                 "the encoding returns every field"
             );
             assert_eq!(
