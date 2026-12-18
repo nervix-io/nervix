@@ -403,7 +403,7 @@ fn EntityOptionEditor(signals: CreateSignals, option: OptionDeclaration) -> impl
                                 data-session=(keywords == "SESSION").then_some(key.clone())
                                 data-qos=(keywords == "QOS").then_some(key)
                                 class:active=move || signals.ingestor.get().source.chosen_option(keywords) == Some(choice.name)
-                                disabled=move || signals.progress.get().is_pending()
+                                disabled=move || signals.progress.get().is_pending() || !signals.ingestor.get().source.choice_enabled(keywords, choice.name)
                                 on:click=move |_| {
                                     signals.ingestor.update(|draft| draft.source.choose_option(keywords, choice.name));
                                     signals.edit();

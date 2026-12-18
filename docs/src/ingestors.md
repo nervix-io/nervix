@@ -1819,7 +1819,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Options in statement order | `OFFSET BY DOMAIN` (keyword choice); `OFFSET BY CONSUMER GROUP 'readers' START AT EARLIEST` (string literal checked by kafka_consumer_group); `OFFSET BY CONSUMER GROUP 'readers' START AT LATEST` (string literal checked by kafka_consumer_group); required<br>`INSTANCES 2` (positive count); `INSTANCES PER TRANSPORT PARTITION` (keyword choice); optional; default 1 |
 | Headers | `read_header`, `read_headers`; `ordered_repeats`, exact names: every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included. Nervix reads values as UTF-8, replacing each invalid sequence with U+FFFD. A null value reads as an empty string. Both keep the header in its original position. |
 | Connector events | None declared. |
-| Instancing | per_transport_partition |
+| Instancing | per_transport_partition (requires OFFSET BY DOMAIN) |
 | External partitions | Enumerable; native coordinate from metadata.partition |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
 | RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
@@ -4810,7 +4810,7 @@ The following entities declare `INSTANCES`; presence and defaults follow the voc
 <!-- connector-matrix:instancing:start -->
 | Entity | Capability | INSTANCES |
 | --- | --- | --- |
-| KAFKA TOPIC | per_transport_partition | optional; default 1 |
+| KAFKA TOPIC | per_transport_partition (requires OFFSET BY DOMAIN) | optional; default 1 |
 | PULSAR TOPIC | per_transport_partition | optional; default 1 |
 | MQTT TOPIC | instances | optional; default 1 |
 | NATS SUBJECT | instances | required |
@@ -4864,7 +4864,12 @@ without reading, until the leader has observed the topic's partitions, and a lat
 count deals the partition topics again. An unpartitioned topic is one transport partition, read by
 instance `0`.
 
-For Kafka, `PER TRANSPORT PARTITION` requires `OFFSET BY DOMAIN`. Each unit owns the offsets of the
+For Kafka, `PER TRANSPORT PARTITION` requires `OFFSET BY DOMAIN`, as the `KAFKA TOPIC` declaration
+states. Completion and the console's ingestor form offer the form only after `OFFSET BY DOMAIN`, and
+the statement grammar refuses it after `OFFSET BY CONSUMER GROUP`, naming the offsets the form needs
+and the offsets the statement writes. An alteration that would leave the two together, such as
+`SET OFFSET BY CONSUMER GROUP` on an ingestor that runs `INSTANCES PER TRANSPORT PARTITION`, is
+refused with the same message. Each unit owns the offsets of the
 topic partitions dealt to its global index, and commits through the originator on that unit's
 primary. An `OFFSET BY DOMAIN` unit that starts before the leader has committed the topic's
 partitions for it waits, asking the broker nothing, until its node installs the change that commits

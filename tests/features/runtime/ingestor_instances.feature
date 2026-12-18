@@ -697,7 +697,7 @@ Feature: Ingestor instances are independent placement units
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       """
-    When these Plexus statements fail with "KAFKA TOPIC INSTANCES PER TRANSPORT PARTITION requires OFFSET BY DOMAIN"
+    When these Plexus statements fail with "KAFKA TOPIC ingestors write INSTANCES PER TRANSPORT PARTITION only with OFFSET BY DOMAIN; the statement writes OFFSET BY CONSUMER GROUP START AT EARLIEST"
       """
       CREATE KAFKA TOPIC INGESTOR bad_ingestor FROM broker TOPIC 'events'
         OFFSET BY CONSUMER GROUP 'readers' START AT EARLIEST INSTANCES PER TRANSPORT PARTITION
@@ -705,6 +705,28 @@ Feature: Ingestor instances are independent placement units
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE KAFKA TOPIC INGESTOR spread_ingestor FROM broker TOPIC 'events'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus commands fail with "KAFKA TOPIC ingestors write INSTANCES PER TRANSPORT PARTITION only with OFFSET BY DOMAIN; the statement writes OFFSET BY CONSUMER GROUP START AT LATEST"
+      """
+      ALTER KAFKA TOPIC INGESTOR spread_ingestor
+        SET OFFSET BY CONSUMER GROUP 'readers' START AT LATEST;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE INGESTOR spread_ingestor;
+      """
+    Then the last command output contains
+      """
+      OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
       """
 
     Examples:
