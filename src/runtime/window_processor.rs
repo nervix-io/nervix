@@ -293,10 +293,9 @@ pub(super) async fn flush_ready_window_processor(
     }
     let mut changed = state.purge_timeouts(now);
     while window_width_met(state, bounds.width_messages, bounds.width_duration, now) {
-        let Some(first_entry) = state.entries.front() else {
+        if state.entries.is_empty() {
             break;
-        };
-        let key = &first_entry.key;
+        }
         let output_metadata = window_output_metadata(state, execution_now)
             .verified("a window with a first row has an ingestion watermark");
         for (output_index, compiled_aggregate) in compiled_aggregates.iter().enumerate() {
@@ -316,7 +315,6 @@ pub(super) async fn flush_ready_window_processor(
                 state,
                 &output_routes.routes[output_index].relay,
                 compiled_aggregate,
-                key,
                 &output_metadata,
                 result_roots,
             )
@@ -333,14 +331,8 @@ pub(super) async fn flush_ready_window_processor(
                     }
                 }
                 Err(error) => {
-                    report_failed_window_output(
-                        &dispatch,
-                        key,
-                        &output_metadata,
-                        output_index,
-                        &error,
-                    )
-                    .await;
+                    report_failed_window_output(&dispatch, &output_metadata, output_index, &error)
+                        .await;
                 }
             }
         }

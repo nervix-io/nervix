@@ -61,6 +61,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
+| Partition declarations, execution units, ingestor and emitter instances, hop classes and repartitioning | `Partitioned Branches` |
 | Execution-unit colocation, spreading preferences, path-gated rules, and named domain-wide placement | `Placement Policies` and `Control Plane` |
 | Hash maps and lookup expressions | `Lookups` |
 | Session subscriptions and domain clock attachment | `Sessions` |
@@ -331,9 +332,10 @@ connection, retry and deadline limits.
   share, so it must be at least the partition count; `ALTER PARAMETRIZER <parametrizer> SET MAX
   BRANCHES <n>` changes it, and `DESCRIBE PARAMETRIZER` shows each partition's share; read `Streams
   And State` → `The Branch Maximum`.
-  For automatic or grouped external partition inheritance, source agreement and Kafka/Pulsar
-  reader placement, read `Inherited Partitions` before choosing a declaration. Do not invent a
-  count while discovery is pending or choose an external partition with a branch key expression.
+  For automatic or grouped transport partition inheritance, source agreement and Kafka/Pulsar
+  reader placement, read `Partitioned Branches` → `Inherited Partitions` before choosing a
+  declaration. Do not invent a count while discovery is pending or choose a transport partition
+  with a branch key expression.
   On native 64-bit targets, its positive integer range ends at `18446744073709551615`, and stored,
   replicated, and restarted definitions retain the exact accepted capacity.
 - Every ordinary processor input/output uses the same parametrizer, or all are unparametrized.
