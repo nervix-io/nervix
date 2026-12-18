@@ -26,6 +26,10 @@ resolve through it keep their own facts, and this chapter links to them rather t
   committed request budget; a notification connection introduces no separate resolver.
 - [Client Session Protocol](./client-session-protocol.md#leader-discovery-redirect-and-reconnect)
   owns native session connections, their seeds, redirects and reconnection.
+- [Storage Keys](./storage-keys.md#google-cloud-kms-keys) owns how `nervix-cli storage-keys
+  metadata` reaches a Cloud KMS endpoint and its metadata server: it loads the resolver from the
+  CLI's `--dns-*` options only when a command opens a Cloud KMS key, and its gRPC channel and token
+  requests dial through `hyper-util`'s `HttpConnector` hook.
 - [Errors And Diagnostics](./errors-and-diagnostics.md) owns the error types that carry a failed
   lookup through each owner.
 - [Shutdown And Recovery](./shutdown.md#stopping-intake) owns how a stopping node ends a pending
@@ -60,6 +64,7 @@ port and a time budget, and receives addresses or a typed failure.
 | Each connector crate | Installing the resolver it takes from its host handle at its driver's hook, or resolving and dialling itself; its TLS, framing, protocol handshake, and the error it reports |
 | The host data plane | Retry, acknowledgement, intake, quiesce and shutdown decisions around a connection that could not be opened |
 | `nervix-client-core` | The native session client's resolver and the Tonic connector that dials through it |
+| `nervix-storage-keys` | The resolver a Cloud KMS wrapping key loads from the configuration its caller names, and the Tonic and metadata-token connectors that dial through it |
 
 Connector crates take the resolver from their
 [host handle](./connector-contract.md#host-handles-and-declared-services), so a connector never

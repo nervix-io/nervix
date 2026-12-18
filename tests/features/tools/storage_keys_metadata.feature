@@ -25,11 +25,12 @@ Feature: Preparing and moving the metadata secret offline
     And wrapped document "second.json" opens under key "primary" of provider "site"
     And wrapped documents "metadata.json" and "second.json" hold different secrets
     And no metadata secret appears in the CLI's output or in a wrapped document
-    And the provisioning directory holds exactly "metadata.json, providers.json, second.json, site-primary.key"
+    And the provisioning directory holds exactly "<files>"
 
     Examples:
-      | kind  |
-      | local |
+      | kind             | files                                                        |
+      | local            | metadata.json, providers.json, second.json, site-primary.key |
+      | google_cloud_kms | metadata.json, providers.json, second.json                   |
 
   Scenario Outline: An existing metadata secret is wrapped under a <kind> wrapping key and keeps its lookup tokens
     Given a <kind> wrapping key "primary" in provider "site"
@@ -43,8 +44,9 @@ Feature: Preparing and moving the metadata secret offline
     And no metadata secret appears in the CLI's output or in a wrapped document
 
     Examples:
-      | kind  |
-      | local |
+      | kind             |
+      | local            |
+      | google_cloud_kms |
 
   Scenario Outline: A metadata secret moves from a <from> to a <to> wrapping key unchanged
     Given a <from> wrapping key "old" in provider "before"
@@ -61,8 +63,11 @@ Feature: Preparing and moving the metadata secret offline
     And no metadata secret appears in the CLI's output or in a wrapped document
 
     Examples:
-      | from  | to    |
-      | local | local |
+      | from             | to               |
+      | local            | local            |
+      | local            | google_cloud_kms |
+      | google_cloud_kms | local            |
+      | google_cloud_kms | google_cloud_kms |
 
   Scenario Outline: A wrapped document does not open under another <kind> key that took its key's name
     Given a <kind> wrapping key "primary" in provider "site"
@@ -71,12 +76,13 @@ Feature: Preparing and moving the metadata secret offline
     Then the CLI metadata command succeeds
     When <kind> wrapping key "primary" of provider "site" is replaced by a different key
     And the CLI rewraps "metadata.json" under key "secondary" of provider "site" into "next.json"
-    Then the CLI metadata command fails with 'the wrapped metadata secret did not open through key "primary" of'
+    Then the CLI metadata command fails with 'the wrapped metadata secret did not open through key "<primary>" of'
     And file "next.json" does not exist
 
     Examples:
-      | kind  |
-      | local |
+      | kind             | primary                                                                    |
+      | local            | primary                                                                    |
+      | google_cloud_kms | projects/acme-prod/locations/europe-west3/keyRings/site/cryptoKeys/primary |
 
   Scenario Outline: A wrapped document changed to name another scope is refused when its <kind> key opens it
     Given a <kind> wrapping key "primary" in provider "site"
@@ -86,12 +92,15 @@ Feature: Preparing and moving the metadata secret offline
     When wrapped document "metadata.json" is changed to name scope "acme-staging"
     And the providers configuration changes to scope "acme-staging"
     And the CLI rewraps "metadata.json" under key "secondary" of provider "site" into "next.json"
-    Then the CLI metadata command fails with 'the document was changed or its wrapped secret exchanged'
+    Then the CLI metadata command fails with '<refusal>'
     And file "next.json" does not exist
 
+    # A local key binds nothing to what it wraps, so the document's binding refuses the change.
+    # Cloud KMS binds the scope as additional authenticated data and refuses to open it first.
     Examples:
-      | kind  |
-      | local |
+      | kind             | refusal                                                  |
+      | local            | the document was changed or its wrapped secret exchanged |
+      | google_cloud_kms | the wrapped metadata secret did not open through key     |
 
   Scenario: A wrapped document of another deployment is refused
     Given a local wrapping key "primary" in provider "site"
@@ -159,11 +168,12 @@ Feature: Preparing and moving the metadata secret offline
     Then the CLI metadata command succeeds
     And wrapped document "metadata.json" opens under key "primary" of provider "site"
     And wrapped document "metadata.json" is readable only by its owner
-    And the provisioning directory holds exactly "metadata.json, providers.json, site-primary.key"
+    And the provisioning directory holds exactly "<files>"
 
     Examples:
-      | kind  |
-      | local |
+      | kind             | files                                           |
+      | local            | metadata.json, providers.json, site-primary.key |
+      | google_cloud_kms | metadata.json, providers.json                   |
 
   Scenario: An output whose directory does not exist is refused before any key is read
     Given a local wrapping key "primary" in provider "site"
@@ -190,3 +200,104 @@ Feature: Preparing and moving the metadata secret offline
     Then the CLI metadata command is cancelled
     And file "metadata.json" still holds "an earlier document"
     And the provisioning directory holds exactly "metadata.json, metadata.secret, providers.json, site-primary.key"
+
+  Rule: A Google Cloud KMS key wraps under its primary version and opens what any version wrapped
+
+    Scenario: A Cloud KMS document names the version that wrapped it, and still opens after the primary version changes
+      Given a google_cloud_kms wrapping key "primary" in provider "site"
+      When the CLI generates a metadata secret under key "primary" of provider "site" into "first.json"
+      Then the CLI metadata command succeeds
+      And wrapped document "first.json" names version 1 of key "primary" of provider "site"
+      When the primary version of google_cloud_kms key "primary" of provider "site" changes
+      And the CLI generates a metadata secret under key "primary" of provider "site" into "second.json"
+      Then the CLI metadata command succeeds
+      And wrapped document "second.json" names version 2 of key "primary" of provider "site"
+      And wrapped document "first.json" opens under key "primary" of provider "site"
+      And wrapped document "second.json" opens under key "primary" of provider "site"
+      And no access token appears in the CLI's output or in a wrapped document
+
+    Scenario: A Cloud KMS key passes the wrapping authority conformance suite
+      Given a google_cloud_kms wrapping key "primary" in provider "site"
+      And a google_cloud_kms wrapping key "secondary" in provider "site"
+      Then the google_cloud_kms keys "primary" and "secondary" of provider "site" pass the wrapping authority conformance suite
+
+    Scenario: The workload's own token from the metadata server wraps and opens
+      Given a google_cloud_kms wrapping key "primary" in provider "site"
+      And google_cloud_kms provider "site" obtains its tokens from a metadata server
+      When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+      Then the CLI metadata command succeeds
+      And the metadata server issued the token the CLI used
+      And wrapped document "metadata.json" opens under key "primary" of provider "site"
+
+  Rule: Only a full CryptoKey resource name of the provider's project is used
+
+    Scenario: A key of another project is refused before any request
+      Given a google_cloud_kms wrapping key "primary" in provider "site"
+      When the CLI generates a metadata secret under key "projects/other-project/locations/europe-west3/keyRings/site/cryptoKeys/primary" of provider "site" into "metadata.json"
+      Then the CLI metadata command fails with 'belongs to project other-project, but provider "site" reaches only project acme-prod'
+      And the Cloud KMS front received 0 encrypt requests
+      And file "metadata.json" does not exist
+
+    Scenario: A key named by anything but its full resource name is refused before any request
+      Given a google_cloud_kms wrapping key "primary" in provider "site"
+      When the CLI generates a metadata secret under key "ledger-b9" of provider "site" into "metadata.json"
+      Then the CLI metadata command fails with "is not a Cloud KMS CryptoKey's full resource name"
+      And the Cloud KMS front received 0 encrypt requests
+      And file "metadata.json" does not exist
+
+  Rule: Cloud KMS's refusals are typed, and only transient failures are tried again within the attempts
+
+    Scenario: A token that may not use the key is refused as access denied
+      Given a google_cloud_kms wrapping key "primary" in provider "site"
+      And a google_cloud_kms wrapping key "secondary" in provider "site"
+      And the scenario's Cloud KMS token may use only key "secondary" of provider "site"
+      When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+      Then the CLI metadata command fails with 'the wrapping key is unavailable: access denied'
+      And the Cloud KMS front received 1 encrypt request
+      And file "metadata.json" does not exist
+
+    Scenario: An expired token is refused as access denied
+      Given a google_cloud_kms wrapping key "primary" in provider "site"
+      And the scenario's Cloud KMS token has expired
+      When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+      Then the CLI metadata command fails with 'the wrapping key is unavailable: access denied'
+      And file "metadata.json" does not exist
+
+    Scenario Outline: An answer damaged on its way is tried again, and a damage that lasts is refused
+      Given a google_cloud_kms wrapping key "primary" in provider "site"
+      And the Cloud KMS front answers the next <damaged> encrypt requests with damage
+      When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+      Then <outcome>
+      And the Cloud KMS front received <requests> encrypt requests
+
+      Examples:
+        | damaged | requests | outcome                                                                  |
+        | 1       | 2        | the CLI metadata command succeeds                                        |
+        | 3       | 3        | the CLI metadata command fails with 'answer failed its integrity checks' |
+
+    Scenario Outline: An answer whose <check> is missing is refused at once
+      Given a google_cloud_kms wrapping key "primary" in provider "site"
+      And the Cloud KMS front answers the next 1 encrypt request with <fault>
+      When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+      Then the CLI metadata command fails with '<refusal>'
+      And the Cloud KMS front received 1 encrypt request
+      And file "metadata.json" does not exist
+
+      Examples:
+        | check                         | fault               | refusal                                           |
+        | verification of the checksums | no-verification     | answer failed its integrity checks                |
+        | software or HSM protection    | external-protection | the wrapping key is unavailable: invalid material |
+
+    Scenario Outline: A <failure> that passes within the attempts is tried again, and one that lasts is unreachable
+      Given a google_cloud_kms wrapping key "primary" in provider "site"
+      And the Cloud KMS front answers the next <failing> encrypt requests with <failure>
+      When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+      Then <outcome>
+      And the Cloud KMS front received <requests> encrypt requests
+
+      Examples:
+        | failure          | failing | requests | outcome                                                                                   |
+        | unavailability   | 2       | 3        | the CLI metadata command succeeds                                                         |
+        | quota-exhaustion | 1       | 2        | the CLI metadata command succeeds                                                         |
+        | unavailability   | 3       | 3        | the CLI metadata command fails with 'the wrapping key is unavailable: source unreachable' |
+        | quota-exhaustion | 3       | 3        | the CLI metadata command fails with 'the wrapping key is unavailable: source unreachable' |

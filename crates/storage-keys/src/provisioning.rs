@@ -8,8 +8,9 @@
 //!   open and rewrap operations, publishing a document safely and the conformance suite every
 //!   authority runs.
 //! - **Depends on.** The crypto boundary's randomness, key wrapping, derivation and fixed-width
-//!   secrets, validated names, secret sources and their bounded reads, serde_json and the
-//!   maintained base64 implementation.
+//!   secrets, validated names, secret sources and their bounded reads, serde_json, the maintained
+//!   base64 implementation, and for a remote authority its maintained client, the governed
+//!   resolver and the outward TLS policy.
 //! - **Must not know.** Nodes, sessions, licensing, saved state, command lines or runtime policy.
 //!
 //! Nothing here needs a node, a cluster session, an activation or a license. An authority sees the
@@ -21,21 +22,26 @@ pub mod authority;
 pub mod config;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
+pub mod google_cloud_kms;
 pub mod local;
 pub mod operation;
 pub mod output;
+pub mod outward;
 pub mod wrapped;
 
 pub use authority::{Authority, AuthorityError, GeneratedSecret, WrappingAuthority};
 pub use config::{
     ConfigLocation, LookupError, ProviderDeclaration, ProvidersConfig, ProvidersConfigError,
 };
+pub use google_cloud_kms::{CryptoKeyName, GoogleCloudKmsAuthority, GoogleCloudKmsDeclaration};
 pub use local::LocalAuthority;
 pub use operation::{Provisioner, ProvisioningError, read_secret_file};
 pub use output::{Existing, Output, OutputError};
+pub use outward::Outward;
 pub use wrapped::{
-    Association, AuthorityKind, AuthorityRecord, Binding, LocalAlgorithm, WrappedMetadata,
-    WrappedMetadataError, WrappedSecret, WrappedSecretError,
+    Association, AuthorityKind, AuthorityRecord, Binding, GoogleAlgorithm, KeyVersion,
+    KeyVersionError, LocalAlgorithm, WrappedMetadata, WrappedMetadataError, WrappedSecret,
+    WrappedSecretError,
 };
 
 #[cfg(all(test, not(feature = "shuttle")))]

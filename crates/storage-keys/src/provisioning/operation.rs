@@ -23,6 +23,7 @@ use thiserror::Error;
 use super::{
     authority::WrappingAuthority,
     config::ProvidersConfig,
+    outward::Outward,
     wrapped::{Association, AuthorityRecord, Binding, WrappedMetadata},
 };
 use crate::{
@@ -84,7 +85,7 @@ impl WrappedMetadata {
                 authority: association.authority().clone(),
             })
         })?;
-        let binding = Binding::derive(&generated.secret, &association);
+        let binding = Binding::derive(&generated.secret, &association, generated.wrapped.version());
         Ok(Self::new(association, generated.wrapped, binding))
     }
 
@@ -103,7 +104,7 @@ impl WrappedMetadata {
                     authority: association.authority().clone(),
                 })
             })?;
-        let binding = Binding::derive(secret, &association);
+        let binding = Binding::derive(secret, &association, wrapped.version());
         Ok(Self::new(association, wrapped, binding))
     }
 
@@ -129,7 +130,10 @@ impl WrappedMetadata {
                     authority: given.clone(),
                 })
             })?;
-        if !self.binding().binds(&secret, association) {
+        if !self
+            .binding()
+            .binds(&secret, association, self.wrapped().version())
+        {
             return Err(Report::new(ProvisioningError::BindingMismatch {
                 scope: association.scope().clone(),
                 authority: given,
@@ -155,12 +159,14 @@ impl WrappedMetadata {
 #[derive(Debug)]
 pub struct Provisioner {
     config: ProvidersConfig,
+    outward: Outward,
 }
 
 impl Provisioner {
+    /// A provisioner of the keys `config` declares, reaching a key service through `outward`.
     #[must_use]
-    pub fn new(config: ProvidersConfig) -> Self {
-        Self { config }
+    pub fn new(config: ProvidersConfig, outward: Outward) -> Self {
+        Self { config, outward }
     }
 
     #[must_use]
@@ -175,7 +181,7 @@ impl Provisioner {
         role: ProvisioningError,
     ) -> Result<super::authority::Authority, ProvisioningError> {
         self.config
-            .authority(provider, key)
+            .authority(provider, key, &self.outward)
             .await
             .map_err(|report| report.change_context(role))
     }

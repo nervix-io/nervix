@@ -1,11 +1,13 @@
 //! The providers configuration: the deployment's scope and the providers whose keys may wrap its
-//! metadata secret, each declared by name with its kind and, for a local provider, its keys.
+//! metadata secret, each declared by name with its kind: a local provider with its keys, or a Google
+//! Cloud KMS provider with its endpoint, project, credentials and bounds.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Decoding the configuration with serde_json, its bounds and validation, and reading
 //!   one declared key into the authority it names.
-//! - **Depends on.** serde_json, validated names, secret sources and their bounded reads, and the
-//!   authorities this build supports.
+//! - **Depends on.** serde_json, validated names, secret sources and their bounded reads, the
+//!   authorities this build supports and the outward services a remote one reaches its key
+//!   service through.
 //! - **Must not know.** The documents it wraps, command lines or runtime policy.
 //!
 //! The configuration keeps the key document's rules: its names, secret forms and byte and entry
@@ -20,7 +22,16 @@ use serde::Deserialize;
 use strum::VariantNames as _;
 use thiserror::Error;
 
-use super::{authority::Authority, local::LocalAuthority, wrapped::AuthorityKind};
+use super::{
+    authority::Authority,
+    google_cloud_kms::{
+        CryptoKeyName, GoogleCloudKmsAuthority, GoogleCloudKmsDeclaration, ProjectId,
+        RawGoogleCloudKmsProvider,
+    },
+    local::LocalAuthority,
+    outward::Outward,
+    wrapped::AuthorityKind,
+};
 use crate::{
     document::{DocumentLimits, Members, RawSecretHolder, SecretSource, SyntaxCategory},
     names::Name,
@@ -33,6 +44,8 @@ use crate::{
 pub enum ProviderDeclaration {
     /// Local key-encryption keys, by name, each with where its secret lives.
     Local { keys: BTreeMap<Name, SecretSource> },
+    /// Cloud KMS CryptoKeys of one project, each named by its full resource name.
+    GoogleCloudKms(Box<GoogleCloudKmsDeclaration>),
 }
 
 /// A validated providers configuration whose secrets are still references.
@@ -93,6 +106,8 @@ pub enum ProvidersConfigError {
     Duplicate { location: ConfigLocation },
     #[error("the local {location} declares no keys")]
     NoKeys { location: ConfigLocation },
+    #[error("the {location} is not a valid declaration of its kind")]
+    InvalidDeclaration { location: ConfigLocation },
 }
 
 /// Why a declared key could not be read into its authority.
@@ -102,6 +117,20 @@ pub enum LookupError {
     UnknownProvider { provider: Name },
     #[error("provider {provider:?} declares no key {key:?}")]
     UnknownKey { provider: Name, key: Name },
+    #[error(
+        "key {key:?} of provider {provider:?} is not a Cloud KMS CryptoKey's full resource name"
+    )]
+    NotACryptoKey { provider: Name, key: Name },
+    #[error(
+        "key {key:?} belongs to project {key_project}, but provider {provider:?} reaches only \
+         project {project}"
+    )]
+    OutsideProject {
+        provider: Name,
+        key: Name,
+        key_project: ProjectId,
+        project: ProjectId,
+    },
     #[error("key {key:?} of provider {provider:?} cannot be used: {class}")]
     Unavailable {
         provider: Name,
@@ -129,21 +158,21 @@ struct RawKind {
 struct RawConfig {
     scope: String,
     #[serde(default)]
-    providers: Members<RawLocalProvider>,
+    providers: Members<RawProvider>,
+}
+
+/// One provider as the configuration writes it, by its kind.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RawProvider {
+    Local(RawLocalProvider),
+    GoogleCloudKms(RawGoogleCloudKmsProvider),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawLocalProvider {
-    kind: LocalKind,
     keys: Members<RawSecretHolder>,
-}
-
-/// The one kind the second reading accepts.
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum LocalKind {
-    Local,
 }
 
 fn syntax(error: &serde_json::Error) -> Report<ProvidersConfigError> {
@@ -212,14 +241,23 @@ impl ProvidersConfig {
         &self.providers
     }
 
-    /// Read key `key` of provider `provider` into the authority it declares.
-    pub async fn authority(&self, provider: &Name, key: &Name) -> Result<Authority, LookupError> {
+    /// Read key `key` of provider `provider` into the authority it declares, which reaches a key
+    /// service through `outward`.
+    pub async fn authority(
+        &self,
+        provider: &Name,
+        key: &Name,
+        outward: &Outward,
+    ) -> Result<Authority, LookupError> {
         let Some(declaration) = self.providers.get(provider) else {
             return Err(Report::new(LookupError::UnknownProvider {
                 provider: provider.clone(),
             }));
         };
         match declaration {
+            ProviderDeclaration::GoogleCloudKms(declaration) => {
+                Self::google_cloud_kms(provider, key, declaration, outward).await
+            }
             ProviderDeclaration::Local { keys } => {
                 let Some(source) = keys.get(key) else {
                     return Err(Report::new(LookupError::UnknownKey {
@@ -241,6 +279,44 @@ impl ProvidersConfig {
                     }
                 };
                 Ok(Authority::Local(local))
+            }
+        }
+    }
+}
+
+impl ProvidersConfig {
+    /// The CryptoKey `key` names, of the project `declaration` reaches, as an authority.
+    async fn google_cloud_kms(
+        provider: &Name,
+        key: &Name,
+        declaration: &GoogleCloudKmsDeclaration,
+        outward: &Outward,
+    ) -> Result<Authority, LookupError> {
+        let crypto_key = CryptoKeyName::new(key.clone()).map_err(|report| {
+            report.change_context(LookupError::NotACryptoKey {
+                provider: provider.clone(),
+                key: key.clone(),
+            })
+        })?;
+        if crypto_key.project() != declaration.project() {
+            return Err(Report::new(LookupError::OutsideProject {
+                provider: provider.clone(),
+                key: key.clone(),
+                key_project: crypto_key.project().clone(),
+                project: declaration.project().clone(),
+            }));
+        }
+        match GoogleCloudKmsAuthority::open(provider.clone(), crypto_key, declaration, outward)
+            .await
+        {
+            Ok(authority) => Ok(Authority::GoogleCloudKms(Box::new(authority))),
+            Err(report) => {
+                let class = *report.current_context();
+                Err(report.change_context(LookupError::Unavailable {
+                    provider: provider.clone(),
+                    key: key.clone(),
+                    class,
+                }))
             }
         }
     }
@@ -279,6 +355,10 @@ impl RawConfig {
     fn entry_count(&self) -> u64 {
         let mut count = 0_u64;
         for (_, provider) in &self.providers.0 {
+            // A remote provider names its keys on the command line, never in the configuration.
+            let RawProvider::Local(provider) = provider else {
+                continue;
+            };
             let keys = u64::try_from(provider.keys.0.len())
                 .assured("every supported target addresses memory with at most 64 bits");
             count = count.checked_add(keys).assured(
@@ -289,12 +369,27 @@ impl RawConfig {
     }
 }
 
+impl RawProvider {
+    fn validate(self, provider: &str) -> Result<ProviderDeclaration, ProvidersConfigError> {
+        match self {
+            Self::Local(local) => local.validate(provider),
+            Self::GoogleCloudKms(google) => google
+                .validate()
+                .map(|declaration| ProviderDeclaration::GoogleCloudKms(Box::new(declaration)))
+                .map_err(|report| {
+                    report.change_context(ProvidersConfigError::InvalidDeclaration {
+                        location: ConfigLocation::Provider {
+                            name: provider.to_owned(),
+                        },
+                    })
+                }),
+        }
+    }
+}
+
 impl RawLocalProvider {
     fn validate(self, provider: &str) -> Result<ProviderDeclaration, ProvidersConfigError> {
-        let Self {
-            kind: LocalKind::Local,
-            keys: declared,
-        } = self;
+        let Self { keys: declared } = self;
         if declared.0.is_empty() {
             return Err(Report::new(ProvidersConfigError::NoKeys {
                 location: ConfigLocation::Provider {

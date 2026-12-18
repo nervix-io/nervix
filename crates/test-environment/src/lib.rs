@@ -49,6 +49,7 @@ use testcontainers::{
 };
 use thiserror::Error;
 
+pub mod cloud_kms;
 pub mod collector_exports;
 pub mod collector_output;
 pub mod counting_redis;
@@ -234,6 +235,9 @@ pub const ICEBERG_REST_ADDR: &str = "iceberg_rest_addr";
 /// client certificate rules.
 pub const ICEBERG_REST_TLS_ADDR: &str = "iceberg_rest_tls_addr";
 pub const GCS_ADDR: &str = "gcs_addr";
+/// The Cloud KMS emulator's gRPC origin, without TLS: a scenario reaches it through its own
+/// [`cloud_kms::CloudKmsFront`].
+pub const CLOUD_KMS_ADDR: &str = "cloud_kms_addr";
 pub const AZURITE_ADDR: &str = "azurite_addr";
 pub const QUICKWIT_ADDR: &str = "quickwit_addr";
 pub const OTLP_ADDR: &str = "otlp_addr";
@@ -1455,6 +1459,25 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         self.containers.push(RunningContainer::Generic(rustfs));
         self.containers.push(RunningContainer::Generic(iceberg));
         self.containers.push(RunningContainer::Generic(tls_front));
+        Ok(())
+    }
+
+    pub async fn start_cloud_kms(&mut self) -> io::Result<()> {
+        if !self.mark_starting("cloud-kms").await? {
+            return Ok(());
+        }
+        let container = self
+            .start_container(
+                "cloud-kms",
+                cloud_kms::EMULATOR_PORT.tcp(),
+                "Cloud KMS emulator",
+                cloud_kms::emulator_image,
+            )
+            .await?;
+        let port = mapped_port(&container, cloud_kms::EMULATOR_PORT, "Cloud KMS emulator").await?;
+        self.endpoints
+            .insert(CLOUD_KMS_ADDR, format!("http://127.0.0.1:{port}"));
+        self.containers.push(RunningContainer::Generic(container));
         Ok(())
     }
 

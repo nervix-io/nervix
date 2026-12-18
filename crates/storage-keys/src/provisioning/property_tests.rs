@@ -1,14 +1,15 @@
-//! Bounded properties of provisioning's representations: the wrapped metadata document round trips
-//! exactly and refuses malformed input without panicking, the providers configuration reads back
-//! every declared key exactly and refuses malformed input, and two associations share an encoding
-//! exactly when they are equal.
+//! Bounded properties of provisioning's representations: the wrapped metadata document of a local or
+//! a Cloud KMS key round trips exactly and refuses malformed input without panicking, the providers
+//! configuration reads back every declared key exactly and refuses malformed input, and two
+//! associations share an encoding exactly when they are equal.
 
 use meticulous::{OptionExt as _, ResultExt as _};
 
 use super::{
     config::{ProviderDeclaration, ProvidersConfig},
+    google_cloud_kms::{CryptoKeyName, property_tests::GeneratedCryptoKey},
     wrapped::{
-        Association, AuthorityRecord, Binding, LocalAlgorithm, MAX_DOCUMENT_BYTES,
+        Association, AuthorityRecord, Binding, GoogleAlgorithm, LocalAlgorithm, MAX_DOCUMENT_BYTES,
         MAX_WRAPPED_SECRET_BYTES, WrappedMetadata, WrappedSecret,
     },
 };
@@ -27,6 +28,14 @@ fn record(provider: &str, key: &str) -> Option<AuthorityRecord> {
     })
 }
 
+fn google_record(provider: &str, key: CryptoKeyName) -> Option<AuthorityRecord> {
+    Some(AuthorityRecord::GoogleCloudKms {
+        provider: Name::new(provider).ok()?,
+        key,
+        algorithm: GoogleAlgorithm::GoogleSymmetricEncryption,
+    })
+}
+
 fn association(scope: &str, provider: &str, key: &str) -> Option<Association> {
     Some(Association::new(
         Name::new(scope).ok()?,
@@ -39,8 +48,33 @@ struct GeneratedDocument {
     scope: String,
     provider: String,
     key: String,
+    /// A Cloud KMS key in place of the local `key`, and the version that wrapped the secret.
+    google: Option<(GeneratedCryptoKey, u64)>,
     wrapped: Vec<u8>,
     binding: [u8; 32],
+}
+
+impl GeneratedDocument {
+    /// The association and wrapped secret the generated members describe, when they are valid.
+    fn parts(&self) -> Option<(Association, Result<WrappedSecret, usize>)> {
+        let length = self.wrapped.len();
+        let Some((key, version)) = &self.google else {
+            let association = association(&self.scope, &self.provider, &self.key)?;
+            let wrapped = WrappedSecret::new(self.wrapped.clone()).map_err(|_| length);
+            return Some((association, wrapped));
+        };
+        let key = key.name()?;
+        let version = key
+            .version(&GeneratedCryptoKey::version_name(&key, *version))
+            .ok()?;
+        let association = Association::new(
+            Name::new(&self.scope).ok()?,
+            google_record(&self.provider, key)?,
+        );
+        let wrapped =
+            WrappedSecret::with_version(self.wrapped.clone(), version).map_err(|_| length);
+        Some((association, wrapped))
+    }
 }
 
 #[test]
@@ -50,17 +84,15 @@ fn bolero_wrapped_documents_round_trip_exactly() {
         .with_iterations(256)
         .with_max_len(MAX_DOCUMENT_BYTES)
         .for_each(|generated| {
-            let Some(association) =
-                association(&generated.scope, &generated.provider, &generated.key)
-            else {
+            let Some((association, wrapped)) = generated.parts() else {
                 return;
             };
-            let Ok(wrapped) = WrappedSecret::new(generated.wrapped.clone()) else {
-                assert!(
-                    generated.wrapped.is_empty()
-                        || generated.wrapped.len() > MAX_WRAPPED_SECRET_BYTES
-                );
-                return;
+            let wrapped = match wrapped {
+                Ok(wrapped) => wrapped,
+                Err(length) => {
+                    assert!(length == 0 || length > MAX_WRAPPED_SECRET_BYTES);
+                    return;
+                }
             };
             let document =
                 WrappedMetadata::new(association, wrapped, Binding::from_bytes(generated.binding));
@@ -185,7 +217,9 @@ fn bolero_providers_configurations_read_back_every_key_exactly() {
                     .providers()
                     .get(&Name::new(&provider.name).assured("checked by valid_text"))
                     .verified("every generated provider was written");
-                let ProviderDeclaration::Local { keys: declared } = declared;
+                let ProviderDeclaration::Local { keys: declared } = declared else {
+                    panic!("every generated provider is a local one");
+                };
                 assert_eq!(declared.len(), provider.keys.len());
                 for key in &provider.keys {
                     let read = declared
@@ -211,11 +245,12 @@ fn bolero_malformed_providers_configurations_are_refused_without_panicking() {
                 return;
             };
             for declaration in config.providers().values() {
-                let ProviderDeclaration::Local { keys } = declaration;
-                assert!(
-                    !keys.is_empty(),
-                    "an accepted local provider declares a key"
-                );
+                if let ProviderDeclaration::Local { keys } = declaration {
+                    assert!(
+                        !keys.is_empty(),
+                        "an accepted local provider declares a key"
+                    );
+                }
             }
         });
 }
@@ -260,11 +295,19 @@ struct GeneratedAssociation {
     scope: String,
     provider: String,
     key: String,
+    /// A Cloud KMS key in place of the local `key`.
+    google: Option<GeneratedCryptoKey>,
 }
 
 impl GeneratedAssociation {
     fn association(&self) -> Option<Association> {
-        association(&self.scope, &self.provider, &self.key)
+        let Some(key) = &self.google else {
+            return association(&self.scope, &self.provider, &self.key);
+        };
+        Some(Association::new(
+            Name::new(&self.scope).ok()?,
+            google_record(&self.provider, key.name()?)?,
+        ))
     }
 }
 
@@ -278,9 +321,13 @@ fn bolero_associations_share_an_encoding_exactly_when_equal() {
             let (Some(left), Some(right)) = (left.association(), right.association()) else {
                 return;
             };
+            let kind = match left.authority() {
+                AuthorityRecord::Local { .. } => 1,
+                AuthorityRecord::GoogleCloudKms { .. } => 4,
+            };
             let expected = DecodedAssociation {
                 scope: left.scope().as_str().to_owned(),
-                kind: 1,
+                kind,
                 provider: left.authority().provider().as_str().to_owned(),
                 key: left.authority().key().as_str().to_owned(),
                 algorithm: 1,

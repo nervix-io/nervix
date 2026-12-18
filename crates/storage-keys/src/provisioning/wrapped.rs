@@ -13,6 +13,10 @@
 //! A document holds nothing secret: the wrapped secret opens only through its authority, and the
 //! binding is a derivation of the secret with a purpose of its own, as a generation's identity is.
 //! A refusal quotes no text of the document beyond the kind or algorithm it does not support.
+//!
+//! A key service that names the key version it used only in its answer, as Cloud KMS does, reports
+//! that version with the wrapped secret. The document keeps it, and the binding covers it, so the
+//! version a document names is the one its authority reported.
 
 use std::{fmt, path::Path, str::FromStr as _};
 
@@ -23,6 +27,7 @@ use nervix_crypto::secret::SecretBytes;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::google_cloud_kms::{CryptoKeyName, MAX_VERSION_NAME_BYTES};
 use crate::{
     derivation::{Context, derive},
     document::SyntaxCategory,
@@ -67,14 +72,14 @@ pub const BINDING_LEN: usize = 32;
 )]
 pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
 
-/// What the encoder writes beyond the names, the wrapped secret and the binding: member names,
-/// punctuation, indentation, the authority's kind and its algorithm.
+/// What the encoder writes beyond the names, the key version, the wrapped secret and the binding:
+/// member names, punctuation, indentation, the authority's kind and its algorithm.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the encoder's fixed members, punctuation and indentation take under 200 bytes \
-                  and each kind and algorithm name under 32"
+        reason = "the encoder's fixed members, the version member included, punctuation and \
+                  indentation take under 220 bytes and each kind and algorithm name under 32"
     )
 )]
 const DOCUMENT_FRAME_BYTES: usize = 512;
@@ -87,17 +92,19 @@ const fn base64_len(bytes: usize) -> usize {
     }
 }
 
-/// The largest document the encoder writes: three names of which every byte may be escaped as two,
-/// the base64 of the longest wrapped secret and of the binding, and the frame around them.
+/// The largest document the encoder writes: three names and a key version of which every byte may
+/// be escaped as two, the base64 of the longest wrapped secret and of the binding, and the frame
+/// around them.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
         reason = "JSON escapes a name's quote or backslash as two bytes, and a document holds \
-                  three names"
+                  three names and at most one key version"
     )
 )]
 const LARGEST_DOCUMENT_BYTES: usize = 3 * 2 * MAX_NAME_BYTES
+    + 2 * MAX_VERSION_NAME_BYTES
     + base64_len(MAX_WRAPPED_SECRET_BYTES)
     + base64_len(BINDING_LEN)
     + DOCUMENT_FRAME_BYTES;
@@ -121,12 +128,25 @@ const _: () = assert!(LARGEST_DOCUMENT_BYTES <= MAX_DOCUMENT_BYTES);
 pub enum AuthorityKind {
     /// A local key-encryption key a provider of kind `local` declares.
     Local,
+    /// A Cloud KMS CryptoKey, reached through a provider of kind `google_cloud_kms`.
+    GoogleCloudKms,
 }
 
 impl AuthorityKind {
     fn tag(self) -> u8 {
         match self {
             Self::Local => 1,
+            Self::GoogleCloudKms => 4,
+        }
+    }
+
+    /// Whether an authority of this kind reports the key version it wrapped under, which its
+    /// documents then name.
+    #[must_use]
+    pub fn reports_version(self) -> bool {
+        match self {
+            Self::Local => false,
+            Self::GoogleCloudKms => true,
         }
     }
 }
@@ -149,6 +169,25 @@ impl LocalAlgorithm {
     }
 }
 
+/// The algorithm of a Cloud KMS CryptoKey that wraps with Encrypt and opens with Decrypt.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, strum::IntoStaticStr, strum::EnumString, strum::Display,
+)]
+pub enum GoogleAlgorithm {
+    /// Cloud KMS's symmetric `GOOGLE_SYMMETRIC_ENCRYPTION`, AES-256-GCM under a key version Cloud
+    /// KMS holds in software or in its HSMs.
+    #[strum(serialize = "google-symmetric-encryption")]
+    GoogleSymmetricEncryption,
+}
+
+impl GoogleAlgorithm {
+    fn tag(self) -> u8 {
+        match self {
+            Self::GoogleSymmetricEncryption => 1,
+        }
+    }
+}
+
 /// The authority that wrapped a metadata secret, as its document names it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AuthorityRecord {
@@ -158,6 +197,12 @@ pub enum AuthorityRecord {
         key: Name,
         algorithm: LocalAlgorithm,
     },
+    /// A Cloud KMS CryptoKey, by the provider that reaches it and its full resource name.
+    GoogleCloudKms {
+        provider: Name,
+        key: CryptoKeyName,
+        algorithm: GoogleAlgorithm,
+    },
 }
 
 impl AuthorityRecord {
@@ -165,6 +210,7 @@ impl AuthorityRecord {
     pub fn kind(&self) -> AuthorityKind {
         match self {
             Self::Local { .. } => AuthorityKind::Local,
+            Self::GoogleCloudKms { .. } => AuthorityKind::GoogleCloudKms,
         }
     }
 
@@ -172,15 +218,16 @@ impl AuthorityRecord {
     #[must_use]
     pub fn provider(&self) -> &Name {
         match self {
-            Self::Local { provider, .. } => provider,
+            Self::Local { provider, .. } | Self::GoogleCloudKms { provider, .. } => provider,
         }
     }
 
-    /// The key's name within its provider.
+    /// The key as its provider names it: a local key's name, or a CryptoKey's full resource name.
     #[must_use]
     pub fn key(&self) -> &Name {
         match self {
             Self::Local { key, .. } => key,
+            Self::GoogleCloudKms { key, .. } => key.as_name(),
         }
     }
 
@@ -189,6 +236,7 @@ impl AuthorityRecord {
     pub fn algorithm(&self) -> &'static str {
         match self {
             Self::Local { algorithm, .. } => <&'static str>::from(*algorithm),
+            Self::GoogleCloudKms { algorithm, .. } => <&'static str>::from(*algorithm),
         }
     }
 
@@ -204,6 +252,15 @@ impl AuthorityRecord {
             } => {
                 push_name(&mut encoded, provider);
                 push_name(&mut encoded, key);
+                encoded.push(algorithm.tag());
+            }
+            Self::GoogleCloudKms {
+                provider,
+                key,
+                algorithm,
+            } => {
+                push_name(&mut encoded, provider);
+                push_name(&mut encoded, key.as_name());
                 encoded.push(algorithm.tag());
             }
         }
@@ -264,9 +321,68 @@ impl Association {
     }
 }
 
-/// An authority's opaque wrapped form of one secret, 1 to [`MAX_WRAPPED_SECRET_BYTES`] bytes.
+/// The key version an authority reports it wrapped under, such as the CryptoKeyVersion Cloud KMS
+/// names in its answer: 1 to [`MAX_VERSION_NAME_BYTES`] bytes of text with no control characters.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct KeyVersion(Box<str>);
+
+/// Why text is not a key version a document can hold.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum KeyVersionError {
+    #[error(
+        "a key version of {length} bytes is outside the 1 to {MAX_VERSION_NAME_BYTES}-byte bound"
+    )]
+    Length { length: usize },
+    #[error("a key version must not contain control characters")]
+    ControlCharacter,
+}
+
+impl KeyVersion {
+    pub fn new(text: &str) -> Result<Self, KeyVersionError> {
+        if text.is_empty() || text.len() > MAX_VERSION_NAME_BYTES {
+            return Err(Report::new(KeyVersionError::Length { length: text.len() }));
+        }
+        if text.chars().any(char::is_control) {
+            return Err(Report::new(KeyVersionError::ControlCharacter));
+        }
+        Ok(Self(Box::from(text)))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The version as the binding encodes it: its length in two big-endian bytes, then its text.
+    fn push_encoded(&self, encoded: &mut Vec<u8>) {
+        let length = u16::try_from(self.0.len()).assured(
+            "KeyVersion::new refuses a version longer than MAX_VERSION_NAME_BYTES, within two \
+             bytes' range",
+        );
+        encoded.extend_from_slice(&length.to_be_bytes());
+        encoded.extend_from_slice(self.0.as_bytes());
+    }
+}
+
+impl fmt::Debug for KeyVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, formatter)
+    }
+}
+
+impl fmt::Display for KeyVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// An authority's opaque wrapped form of one secret, 1 to [`MAX_WRAPPED_SECRET_BYTES`] bytes, with
+/// the key version the authority reports it wrapped under when its kind reports one.
 #[derive(Clone, PartialEq, Eq)]
-pub struct WrappedSecret(Box<[u8]>);
+pub struct WrappedSecret {
+    bytes: Box<[u8]>,
+    version: Option<KeyVersion>,
+}
 
 /// Why bytes are not a wrapped secret a document can hold.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -279,24 +395,50 @@ pub enum WrappedSecretError {
 }
 
 impl WrappedSecret {
+    /// A wrapped secret whose authority reports no key version.
     pub fn new(bytes: Vec<u8>) -> Result<Self, WrappedSecretError> {
+        Self::bounded(bytes, None)
+    }
+
+    /// A wrapped secret and the key version its authority reports it wrapped under.
+    pub fn with_version(bytes: Vec<u8>, version: KeyVersion) -> Result<Self, WrappedSecretError> {
+        Self::bounded(bytes, Some(version))
+    }
+
+    fn bounded(bytes: Vec<u8>, version: Option<KeyVersion>) -> Result<Self, WrappedSecretError> {
         if bytes.is_empty() || bytes.len() > MAX_WRAPPED_SECRET_BYTES {
             return Err(Report::new(WrappedSecretError::Length {
                 length: bytes.len(),
             }));
         }
-        Ok(Self(bytes.into_boxed_slice()))
+        Ok(Self {
+            bytes: bytes.into_boxed_slice(),
+            version,
+        })
     }
 
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    /// The key version the authority reports it wrapped under, for a kind that reports one.
+    #[must_use]
+    pub fn version(&self) -> Option<&KeyVersion> {
+        self.version.as_ref()
     }
 }
 
 impl fmt::Debug for WrappedSecret {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "WrappedSecret({} bytes)", self.0.len())
+        match &self.version {
+            Some(version) => write!(
+                formatter,
+                "WrappedSecret({} bytes under {version:?})",
+                self.bytes.len()
+            ),
+            None => write!(formatter, "WrappedSecret({} bytes)", self.bytes.len()),
+        }
     }
 }
 
@@ -306,10 +448,18 @@ impl fmt::Debug for WrappedSecret {
 pub struct Binding([u8; BINDING_LEN]);
 
 impl Binding {
-    /// The binding of `secret` to `association`.
+    /// The binding of `secret` to `association` and to the key version its authority reported, for
+    /// a kind that reports one.
     #[must_use]
-    pub fn derive(secret: &SecretBytes<SECRET_LEN>, association: &Association) -> Self {
-        let authority = association.authority.encoded();
+    pub fn derive(
+        secret: &SecretBytes<SECRET_LEN>,
+        association: &Association,
+        version: Option<&KeyVersion>,
+    ) -> Self {
+        let mut authority = association.authority.encoded();
+        if let Some(version) = version {
+            version.push_encoded(&mut authority);
+        }
         let derived = derive::<BINDING_LEN>(
             secret,
             &association.scope,
@@ -320,10 +470,16 @@ impl Binding {
         Self(*derived.expose())
     }
 
-    /// Whether this binding ties `secret` to `association`, compared in constant time.
+    /// Whether this binding ties `secret` to `association` and to `version`, compared in constant
+    /// time.
     #[must_use]
-    pub fn binds(&self, secret: &SecretBytes<SECRET_LEN>, association: &Association) -> bool {
-        nervix_crypto::digest::equal(&self.0, &Self::derive(secret, association).0)
+    pub fn binds(
+        &self,
+        secret: &SecretBytes<SECRET_LEN>,
+        association: &Association,
+        version: Option<&KeyVersion>,
+    ) -> bool {
+        nervix_crypto::digest::equal(&self.0, &Self::derive(secret, association, version).0)
     }
 
     #[must_use]
@@ -358,6 +514,8 @@ pub enum Member {
     Key,
     #[strum(serialize = "wrapped secret")]
     Wrapped,
+    #[strum(serialize = "key version")]
+    Version,
     #[strum(serialize = "binding")]
     Binding,
 }
@@ -383,6 +541,17 @@ pub enum WrappedMetadataError {
     },
     #[error("the wrapped metadata document's {member} is not a valid name")]
     InvalidName { member: Member },
+    #[error("the wrapped metadata document's {member} is not a valid name for a {kind} authority")]
+    InvalidResource { kind: AuthorityKind, member: Member },
+    #[error(
+        "the wrapped metadata document names no key version, which a {kind} authority always \
+         reports"
+    )]
+    MissingVersion { kind: AuthorityKind },
+    #[error(
+        "the wrapped metadata document names a key version, which a {kind} authority never reports"
+    )]
+    UnexpectedVersion { kind: AuthorityKind },
     #[error(
         "the wrapped metadata document names authority kind {kind:?}, which this build does not \
          support"
@@ -414,6 +583,8 @@ struct RawDocument {
     scope: String,
     authority: RawAuthority,
     wrapped: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
     binding: String,
 }
 
@@ -472,6 +643,10 @@ impl WrappedMetadata {
                 algorithm: self.association.authority.algorithm().to_owned(),
             },
             wrapped: engine.encode(self.wrapped.as_bytes()),
+            version: self
+                .wrapped
+                .version()
+                .map(|version| version.as_str().to_owned()),
             binding: engine.encode(self.binding.0),
         };
         let mut encoded =
@@ -539,9 +714,14 @@ impl RawDocument {
     fn validate(self) -> Result<WrappedMetadata, WrappedMetadataError> {
         let scope = name(&self.scope, Member::Scope)?;
         let authority = self.authority.validate()?;
+        let version = version(&authority, self.version)?;
         let wrapped = decode(&self.wrapped, Member::Wrapped)?;
         let length = wrapped.len();
-        let wrapped = WrappedSecret::new(wrapped).map_err(|report| {
+        let wrapped = match version {
+            Some(version) => WrappedSecret::with_version(wrapped, version),
+            None => WrappedSecret::new(wrapped),
+        };
+        let wrapped = wrapped.map_err(|report| {
             report.change_context(WrappedMetadataError::WrappedSecretLength { length })
         })?;
         let binding = decode(&self.binding, Member::Binding)?;
@@ -593,6 +773,61 @@ impl RawAuthority {
                     algorithm,
                 })
             }
+            AuthorityKind::GoogleCloudKms => {
+                let algorithm = match GoogleAlgorithm::from_str(&self.algorithm) {
+                    Ok(algorithm) => algorithm,
+                    Err(error) => {
+                        return Err(Report::new(error).change_context(
+                            WrappedMetadataError::UnsupportedAlgorithm {
+                                kind,
+                                algorithm: self.algorithm,
+                            },
+                        ));
+                    }
+                };
+                let key = CryptoKeyName::new(key).map_err(|report| {
+                    report.change_context(WrappedMetadataError::InvalidResource {
+                        kind,
+                        member: Member::Key,
+                    })
+                })?;
+                Ok(AuthorityRecord::GoogleCloudKms {
+                    provider,
+                    key,
+                    algorithm,
+                })
+            }
+        }
+    }
+}
+
+/// The key version a document names, which its authority's kind requires or refuses, and which
+/// must be a version of the key the authority names.
+fn version(
+    authority: &AuthorityRecord,
+    written: Option<String>,
+) -> Result<Option<KeyVersion>, WrappedMetadataError> {
+    let kind = authority.kind();
+    let Some(written) = written else {
+        if kind.reports_version() {
+            return Err(Report::new(WrappedMetadataError::MissingVersion { kind }));
+        }
+        return Ok(None);
+    };
+    match authority {
+        AuthorityRecord::Local { .. } => {
+            Err(Report::new(WrappedMetadataError::UnexpectedVersion {
+                kind,
+            }))
+        }
+        AuthorityRecord::GoogleCloudKms { key, .. } => {
+            let version = key.version(&written).map_err(|report| {
+                report.change_context(WrappedMetadataError::InvalidResource {
+                    kind,
+                    member: Member::Version,
+                })
+            })?;
+            Ok(Some(version))
         }
     }
 }

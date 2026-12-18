@@ -522,7 +522,9 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
             return Ok(RunEnd::Completed);
         }
         Some(Command::CryptoModule) => return crypto_module::report(),
-        Some(Command::StorageKeys { command }) => return Ok(storage_keys::run(command).await),
+        Some(Command::StorageKeys { command }) => {
+            return Ok(storage_keys::run(command, dns_configuration(&args)).await);
+        }
         Some(Command::Subscribe {
             name,
             relay,
@@ -1355,6 +1357,20 @@ fn print_completions(shell: Shell) {
     generate(shell, &mut command, bin_name, &mut std::io::stdout());
 }
 
+/// The resolver configuration the `--dns-*` options name, which every connection the CLI makes
+/// dials through.
+fn dns_configuration(args: &Args) -> DnsConfiguration {
+    DnsConfiguration {
+        resolver_configuration: args.dns_resolver_config.clone(),
+        hosts_file: args.dns_hosts_file.clone(),
+        name_servers: if args.dns_name_servers.is_empty() {
+            NameServers::ResolverConfiguration
+        } else {
+            NameServers::Explicit(args.dns_name_servers.clone())
+        },
+    }
+}
+
 fn connect_options_from_args(args: &Args) -> Result<ConnectOptions, StackReport<ClientError>> {
     let mut options = args.connection.connect_options();
     nervix_client_core::ClientCapabilities::from_options(&options)
@@ -1369,15 +1385,7 @@ fn connect_options_from_args(args: &Args) -> Result<ConnectOptions, StackReport<
             .map_err(|cause| StackReport::new(cause).change_context(ClientError::ReadPassword))?,
     };
     options = ConnectOptions {
-        dns: ConnectDns::Configuration(DnsConfiguration {
-            resolver_configuration: args.dns_resolver_config.clone(),
-            hosts_file: args.dns_hosts_file.clone(),
-            name_servers: if args.dns_name_servers.is_empty() {
-                NameServers::ResolverConfiguration
-            } else {
-                NameServers::Explicit(args.dns_name_servers.clone())
-            },
-        }),
+        dns: ConnectDns::Configuration(dns_configuration(args)),
         tls_requirement: Some(match args.tls {
             CliTlsRequirement::Preferred => TlsRequirement::Preferred,
             CliTlsRequirement::Required => TlsRequirement::Required,

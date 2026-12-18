@@ -601,6 +601,9 @@ futures-channel = "0.3"
 futures-util = "0.3"
 globwalk = "0.9.1"
 gloo-net = "0.7"
+# The generated Cloud KMS gRPC messages and client, for the storage keys' Google Cloud KMS
+# authority. It enables tonic's code generation only, so the channel's TLS stays the workspace's.
+googleapis-tonic-google-cloud-kms-v1 = "0.46.0"
 governor = "0.10.4"
 h2 = "0.4.21"
 hdrhistogram = "7.5.4"
@@ -939,6 +942,7 @@ tonic = { version = "0.14.10", features = [
   "tls-aws-lc",
   "tls-webpki-roots",
 ] }
+tonic-prost = "0.14"
 tonic-types = "0.14"
 tracing = "0.1"
 tracing-opentelemetry = "0.32"
@@ -966,6 +970,13 @@ wat = "1.263"
 web-sys = "0.3"
 webpki-roots = "1"
 x509-parser = "0.18"
+# Google authentication for the storage keys' Google Cloud KMS authority, on a hyper client the
+# authority builds over the governed resolver. `service-account` is the feature that exposes the
+# metadata server's flow; `aws-lc-rs` gives rustls, which that feature needs, its AWS-LC provider.
+yup-oauth2 = { version = "12.1.2", default-features = false, features = [
+  "aws-lc-rs",
+  "service-account",
+] }
 zeroize = "1.9"
 zeromq = "0.4"
 

@@ -3,10 +3,12 @@
 //! it checks of the documents, of the files left behind and of everything the CLI printed.
 //!
 //! Layer: test harness.
-//! - **Owns.** The scenario's provisioning directory, its keys and secrets, the CLI runs and their
-//!   output, and opening the documents through the provisioning library.
-//! - **Depends on.** The scenario world, the CLI the build left beside the scenario executable and
-//!   the public contract of the provisioning library and the key set.
+//! - **Owns.** The scenario's provisioning directory, its keys and secrets, its Cloud KMS front,
+//!   tokens and metadata server, the CLI runs and their output, and opening the documents through
+//!   the provisioning library.
+//! - **Depends on.** The scenario world, the CLI the build left beside the scenario executable, the
+//!   environment's Cloud KMS emulator and front, and the public contract of the provisioning
+//!   library, its conformance suite and the key set.
 //! - **Must not know.** How the CLI reads, wraps or publishes.
 
 #![cfg_attr(
@@ -26,13 +28,23 @@ use std::{
 use base64::Engine as _;
 use cucumber::{given, then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_dns::DnsConfiguration;
+use nervix_primitives::sync::StdArc;
 use nervix_recovery::Discarded as _;
 use nervix_storage_keys::{
     DocumentLimits, Name, Selector, SelectorComponent, SelectorValue,
     document::Document,
     keyset::{KeySet, Resolved},
-    provisioning::{ProvidersConfig, WrappedMetadata},
+    provisioning::{
+        Authority, Outward, ProvidersConfig, WrappedMetadata,
+        conformance::{self, Fixture},
+    },
 };
+use nervix_test_environment::{
+    CLOUD_KMS_ADDR,
+    cloud_kms::{CloudKmsFront, Fault, MetadataServer, Method},
+};
+use nervix_tls::OutwardTlsPolicy;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
 
@@ -52,6 +64,46 @@ const LIMITS: DocumentLimits = DocumentLimits {
 struct KeyName {
     provider: String,
     key: String,
+}
+
+/// The kind of a Google Cloud KMS wrapping key, as a scenario and a document name it.
+const GOOGLE_CLOUD_KMS: &str = "google_cloud_kms";
+
+/// The project every Cloud KMS key of a scenario belongs to.
+const GOOGLE_PROJECT: &str = "acme-prod";
+
+/// How long one Cloud KMS request of a scenario may take, its attempts and the pause between them.
+const GOOGLE_TIMEOUT_MS: u64 = 20_000;
+const GOOGLE_ATTEMPTS: u32 = 3;
+const GOOGLE_RETRY_DELAY_MS: u64 = 50;
+
+/// The full resource name of the Cloud KMS key a scenario calls `key` in provider `provider`.
+fn google_key_name(key: &KeyName) -> String {
+    format!(
+        "projects/{GOOGLE_PROJECT}/locations/europe-west3/keyRings/{}/cryptoKeys/{}",
+        key.provider, key.key
+    )
+}
+
+/// A scenario's Cloud KMS: its front over the shared emulator, the token its providers present,
+/// and the metadata server that issues a workload's tokens once a scenario starts one.
+struct GoogleKms {
+    front: StdArc<CloudKmsFront>,
+    token: String,
+    metadata: Option<MetadataServer>,
+    /// The front's certificate authority and every provider's token file, outside the provisioning
+    /// directory.
+    credentials: TempDir,
+}
+
+impl GoogleKms {
+    fn token_file(&self) -> PathBuf {
+        self.credentials.path().join("access.token")
+    }
+
+    fn ca_file(&self) -> PathBuf {
+        self.credentials.path().join("front-ca.pem")
+    }
 }
 
 /// A CLI started in the background, with what it printed to standard error so far.
@@ -77,6 +129,9 @@ pub(super) struct MetadataProvisioning {
     /// Everything every CLI run printed.
     outputs: Vec<Output>,
     running: Option<RunningCli>,
+    /// What each scenario key is called on the CLI's command line, where it differs from its name.
+    cli_keys: BTreeMap<KeyName, String>,
+    google: Option<GoogleKms>,
 }
 
 impl Drop for MetadataProvisioning {
@@ -149,6 +204,83 @@ impl MetadataProvisioning {
         self.wrapping_keys.insert(key.clone(), bytes);
     }
 
+    /// The `--key` a command names scenario key `key` of `provider` with.
+    fn cli_key(&self, provider: &str, key: &str) -> String {
+        let named = KeyName {
+            provider: provider.to_owned(),
+            key: key.to_owned(),
+        };
+        match self.cli_keys.get(&named) {
+            Some(cli_key) => cli_key.clone(),
+            None => key.to_owned(),
+        }
+    }
+
+    fn google(&self) -> &GoogleKms {
+        self.google
+            .as_ref()
+            .verified("a preceding step declared a google_cloud_kms wrapping key")
+    }
+
+    /// Start the scenario's Cloud KMS front over the emulator at `emulator`, once.
+    async fn start_google(&mut self, emulator: &str) {
+        if self.google.is_some() {
+            return;
+        }
+        let front = CloudKmsFront::start(emulator)
+            .await
+            .unwrap_or_else(|error| panic!("the Cloud KMS front starts: {error}"));
+        let credentials = tempfile::Builder::new()
+            .prefix("nervix-metadata-provisioning-credentials-")
+            .tempdir()
+            .assured("a temporary directory");
+        let token = format!(
+            "ya29.scenario-{}",
+            base64_text(&random_bytes(18)).replace(['+', '/', '='], "")
+        );
+        front.grant(&token, None, None);
+        let google = GoogleKms {
+            front: StdArc::new(front),
+            token,
+            metadata: None,
+            credentials,
+        };
+        std::fs::write(google.ca_file(), google.front.ca_pem()).assured("writable");
+        std::fs::write(google.token_file(), format!("{}\n", google.token)).assured("writable");
+        self.google = Some(google);
+    }
+
+    /// Declare provider `provider` of kind google_cloud_kms, reaching the scenario's front with the
+    /// scenario's token.
+    fn declare_google_provider(&mut self, provider: &str) {
+        let google = self.google();
+        let declaration = serde_json::json!({
+            "kind": GOOGLE_CLOUD_KMS,
+            "endpoint": google.front.endpoint(),
+            "project": GOOGLE_PROJECT,
+            "credentials": {"access_token": {"file": google.token_file()}},
+            "ca_file": google.ca_file(),
+            "timeout_ms": GOOGLE_TIMEOUT_MS,
+            "attempts": GOOGLE_ATTEMPTS,
+            "retry_delay_ms": GOOGLE_RETRY_DELAY_MS,
+        });
+        self.providers
+            .entry(provider.to_owned())
+            .or_insert(declaration);
+        self.write_providers();
+    }
+
+    async fn declare_google_key(&mut self, key: KeyName) {
+        let name = google_key_name(&key);
+        self.google()
+            .front
+            .create_key(&name)
+            .await
+            .unwrap_or_else(|error| panic!("the Cloud KMS key {name} is created: {error}"));
+        self.declare_google_provider(&key.provider);
+        self.cli_keys.insert(key, name);
+    }
+
     fn declare_key(&mut self, kind: &str, key: KeyName, length: usize) {
         if kind != "local" {
             panic!(
@@ -217,7 +349,11 @@ impl MetadataProvisioning {
         let configuration = ProvidersConfig::parse(&configuration, &LIMITS)
             .unwrap_or_else(|report| panic!("the configuration is valid: {report:?}"));
         let authority = configuration
-            .authority(&name(provider), &name(key))
+            .authority(
+                &name(provider),
+                &name(&self.cli_key(provider, key)),
+                &self.outward(),
+            )
             .await
             .unwrap_or_else(|report| panic!("the key is usable: {report:?}"));
         let secret = document
@@ -227,6 +363,12 @@ impl MetadataProvisioning {
         let secret = *secret.expose();
         self.secrets.insert(file.to_owned(), secret);
         secret
+    }
+
+    /// The resolver and TLS policy the fixture opens a key service's documents through, as the CLI
+    /// does by default.
+    fn outward(&self) -> Outward {
+        Outward::new(DnsConfiguration::system(), OutwardTlsPolicy::default())
     }
 
     fn secret_of(&self, file: &str) -> [u8; 32] {
@@ -280,8 +422,37 @@ fn given_provisioning_directory(world: &mut ScenarioWorld, scope: String) {
     world.metadata_provisioning = Some(fixture);
 }
 
+/// Start the suite's Cloud KMS emulator and the scenario's front over it.
+async fn start_google(world: &mut ScenarioWorld) {
+    super::initialize_scenario_identity(world);
+    world
+        .dependencies
+        .start_cloud_kms(&world.test_id)
+        .await
+        .expect("the Cloud KMS emulator container should start");
+    let emulator = world
+        .dependencies
+        .endpoints()
+        .get(CLOUD_KMS_ADDR)
+        .expect("the Cloud KMS emulator publishes its endpoint")
+        .to_owned();
+    provisioning(world).start_google(&emulator).await;
+}
+
 #[given(expr = "a {word} wrapping key {string} in provider {string}")]
-fn given_wrapping_key(world: &mut ScenarioWorld, kind: String, key: String, provider: String) {
+async fn given_wrapping_key(
+    world: &mut ScenarioWorld,
+    kind: String,
+    key: String,
+    provider: String,
+) {
+    if kind == GOOGLE_CLOUD_KMS {
+        start_google(world).await;
+        provisioning(world)
+            .declare_google_key(KeyName { provider, key })
+            .await;
+        return;
+    }
     provisioning(world).declare_key(&kind, KeyName { provider, key }, 32);
 }
 
@@ -297,17 +468,29 @@ fn given_wrapping_key_of_length(
 }
 
 #[when(expr = "{word} wrapping key {string} of provider {string} is replaced by a different key")]
-fn when_wrapping_key_replaced(
+async fn when_wrapping_key_replaced(
     world: &mut ScenarioWorld,
     kind: String,
     key: String,
     provider: String,
 ) {
+    let fixture = provisioning(world);
+    let key = KeyName { provider, key };
+    if kind == GOOGLE_CLOUD_KMS {
+        let name = google_key_name(&key);
+        fixture
+            .google()
+            .front
+            .replace_key(&name)
+            .await
+            .unwrap_or_else(|error| panic!("the Cloud KMS key {name} is replaced: {error}"));
+        return;
+    }
     assert_eq!(
         kind, "local",
-        "only a local key's material is replaced by the fixture"
+        "only a local or Cloud KMS key is replaced by the fixture"
     );
-    provisioning(world).write_key(&KeyName { provider, key }, 32);
+    fixture.write_key(&key, 32);
 }
 
 #[given(expr = "{word} wrapping key {string} of provider {string} may not be read")]
@@ -409,10 +592,14 @@ fn when_document_scope_changes(world: &mut ScenarioWorld, file: String, scope: S
     .assured("the document is the scenario's own");
 }
 
-fn target(provider: &str, key: &str) -> [(&'static str, OsString); 2] {
+fn target(
+    fixture: &MetadataProvisioning,
+    provider: &str,
+    key: &str,
+) -> [(&'static str, OsString); 2] {
     [
         ("--provider", OsString::from(provider)),
-        ("--key", OsString::from(key)),
+        ("--key", OsString::from(fixture.cli_key(provider, key))),
     ]
 }
 
@@ -424,7 +611,7 @@ async fn generate(
     replace: bool,
 ) {
     let fixture = provisioning(world);
-    let mut rest = target(provider, key).to_vec();
+    let mut rest = target(fixture, provider, key).to_vec();
     rest.push(("--output", fixture.path(output).into_os_string()));
     let arguments = fixture.arguments("generate", &rest, replace);
     fixture.run(arguments).await;
@@ -459,7 +646,7 @@ fn wrap_arguments(
     output: &str,
     replace: bool,
 ) -> Vec<OsString> {
-    let mut rest = target(provider, key).to_vec();
+    let mut rest = target(fixture, provider, key).to_vec();
     rest.push(("--input-file", fixture.path(file).into_os_string()));
     rest.push(("--output", fixture.path(output).into_os_string()));
     fixture.arguments("wrap", &rest, replace)
@@ -491,7 +678,7 @@ async fn when_rewraps(
 ) {
     let fixture = provisioning(world);
     let mut rest = vec![("--input", fixture.path(&input).into_os_string())];
-    rest.extend(target(&provider, &key));
+    rest.extend(target(fixture, &provider, &key));
     rest.push(("--output", fixture.path(&output).into_os_string()));
     let arguments = fixture.arguments("rewrap", &rest, false);
     fixture.run(arguments).await;
@@ -647,14 +834,18 @@ fn then_document_names(
     kind: String,
     provider: String,
 ) {
-    let path = provisioning(world).path(&file);
+    let fixture = provisioning(world);
+    let path = fixture.path(&file);
     let document = WrappedMetadata::parse(&std::fs::read(path).assured("the CLI wrote it"))
         .unwrap_or_else(|report| panic!("{file} is a wrapped document: {report:?}"));
     let association = document.association();
     assert_eq!(association.scope().as_str(), scope);
     assert_eq!(association.authority().kind().as_ref(), kind);
     assert_eq!(association.authority().provider().as_str(), provider);
-    assert_eq!(association.authority().key().as_str(), key);
+    assert_eq!(
+        association.authority().key().as_str(),
+        fixture.cli_key(&provider, &key)
+    );
 }
 
 #[then(expr = "wrapped document {string} is readable only by its owner")]
@@ -816,5 +1007,204 @@ fn then_no_secret_text(world: &mut ScenarioWorld, file: String) {
                 "the CLI printed {fragment:?} of the secret file: {printed}"
             );
         }
+    }
+}
+
+#[given(expr = "google_cloud_kms provider {string} obtains its tokens from a metadata server")]
+async fn given_metadata_credentials(world: &mut ScenarioWorld, provider: String) {
+    let fixture = provisioning(world);
+    let google = fixture
+        .google
+        .as_mut()
+        .verified("a preceding step declared a google_cloud_kms wrapping key");
+    if google.metadata.is_none() {
+        let server = MetadataServer::start(google.front.clone(), Duration::from_secs(3600))
+            .await
+            .unwrap_or_else(|error| panic!("the metadata server starts: {error}"));
+        google.metadata = Some(server);
+    }
+    let endpoint = google
+        .metadata
+        .as_ref()
+        .verified("started above")
+        .endpoint();
+    fixture.providers[&provider]["credentials"] =
+        serde_json::json!({"metadata": {"endpoint": endpoint}});
+    fixture.write_providers();
+}
+
+#[then("the metadata server issued the token the CLI used")]
+fn then_metadata_issued(world: &mut ScenarioWorld) {
+    let google = provisioning(world).google();
+    let issued = google
+        .metadata
+        .as_ref()
+        .verified("a preceding step started the metadata server")
+        .issued();
+    assert!(issued >= 1, "the metadata server issued {issued} tokens");
+}
+
+fn method(text: &str) -> Method {
+    match text {
+        "encrypt" => Method::Encrypt,
+        "decrypt" => Method::Decrypt,
+        other => panic!("no Cloud KMS method {other:?}"),
+    }
+}
+
+#[given(expr = "the Cloud KMS front answers the next {int} {word} request(s) with {word}")]
+fn given_fault(world: &mut ScenarioWorld, count: usize, operation: String, fault: String) {
+    let fault = match fault.as_str() {
+        "unavailability" => Fault::Unavailable,
+        "quota-exhaustion" => Fault::QuotaExhausted,
+        "damage" => Fault::Damaged,
+        "no-verification" => Fault::Unverified,
+        "external-protection" => Fault::ExternalKey,
+        other => panic!("no Cloud KMS fault {other:?}"),
+    };
+    provisioning(world)
+        .google()
+        .front
+        .inject(method(&operation), fault, count);
+}
+
+#[then(expr = "the Cloud KMS front received {int} {word} request(s)")]
+fn then_front_received(world: &mut ScenarioWorld, count: u64, operation: String) {
+    let received = provisioning(world).google().front.calls(method(&operation));
+    assert_eq!(received, count, "{operation} requests");
+}
+
+#[given(expr = "the scenario's Cloud KMS token may use only key {string} of provider {string}")]
+fn given_token_scoped(world: &mut ScenarioWorld, key: String, provider: String) {
+    let fixture = provisioning(world);
+    let name = google_key_name(&KeyName { provider, key });
+    let google = fixture.google();
+    google
+        .front
+        .grant(&google.token, Some(&[name.as_str()]), None);
+}
+
+#[given("the scenario's Cloud KMS token has expired")]
+fn given_token_expired(world: &mut ScenarioWorld) {
+    let google = provisioning(world).google();
+    google
+        .front
+        .grant(&google.token, None, Some(Duration::ZERO));
+}
+
+#[when(expr = "the primary version of google_cloud_kms key {string} of provider {string} changes")]
+async fn when_primary_changes(world: &mut ScenarioWorld, key: String, provider: String) {
+    let name = google_key_name(&KeyName { provider, key });
+    provisioning(world)
+        .google()
+        .front
+        .rotate_key(&name)
+        .await
+        .unwrap_or_else(|error| panic!("the Cloud KMS key {name} rotates: {error}"));
+}
+
+#[then(expr = "wrapped document {string} names version {int} of key {string} of provider {string}")]
+fn then_document_version(
+    world: &mut ScenarioWorld,
+    file: String,
+    version: u64,
+    key: String,
+    provider: String,
+) {
+    let fixture = provisioning(world);
+    let document = WrappedMetadata::parse(
+        &std::fs::read(fixture.path(&file)).assured("the CLI wrote the document"),
+    )
+    .unwrap_or_else(|report| panic!("{file} is a wrapped document: {report:?}"));
+    let named = document
+        .wrapped()
+        .version()
+        .map(|version| version.as_str().to_owned());
+    let expected = format!(
+        "{}/cryptoKeyVersions/{version}",
+        fixture.cli_key(&provider, &key)
+    );
+    assert_eq!(named.as_deref(), Some(expected.as_str()));
+}
+
+#[then("no access token appears in the CLI's output or in a wrapped document")]
+fn then_no_token_appears(world: &mut ScenarioWorld) {
+    let fixture = provisioning(world);
+    let token = fixture.google().token.clone();
+    let mut places: Vec<(String, Vec<u8>)> = Vec::new();
+    for output in &fixture.outputs {
+        places.push(("the CLI's output".to_owned(), output.stdout.clone()));
+        places.push(("the CLI's errors".to_owned(), output.stderr.clone()));
+    }
+    for entry in std::fs::read_dir(fixture.directory().path()).assured("readable") {
+        let path = entry.assured("a directory entry").path();
+        places.push((
+            path.display().to_string(),
+            std::fs::read(&path).unwrap_or_default(),
+        ));
+    }
+    for (place, bytes) in &places {
+        assert!(
+            !bytes
+                .windows(token.len())
+                .any(|window| window == token.as_bytes()),
+            "the access token appears in {place}"
+        );
+    }
+}
+
+/// Two Cloud KMS keys of one provider, as the conformance suite exercises a kind.
+struct ProvidedKeys {
+    config: ProvidersConfig,
+    outward: Outward,
+    provider: Name,
+    first: Name,
+    second: Name,
+}
+
+impl ProvidedKeys {
+    async fn opened(&self, key: &Name) -> Authority {
+        self.config
+            .authority(&self.provider, key, &self.outward)
+            .await
+            .unwrap_or_else(|report| panic!("the key is usable: {report:?}"))
+    }
+}
+
+impl Fixture for ProvidedKeys {
+    type Authority = Authority;
+
+    fn authority(&self) -> impl std::future::Future<Output = Authority> + Send {
+        self.opened(&self.first)
+    }
+
+    fn other_authority(&self) -> impl std::future::Future<Output = Authority> + Send {
+        self.opened(&self.second)
+    }
+}
+
+#[then(
+    expr = "the google_cloud_kms keys {string} and {string} of provider {string} pass the \
+            wrapping authority conformance suite"
+)]
+async fn then_conformance(
+    world: &mut ScenarioWorld,
+    first: String,
+    second: String,
+    provider: String,
+) {
+    let fixture = provisioning(world);
+    let configuration =
+        std::fs::read(fixture.path("providers.json")).assured("the fixture wrote it");
+    let keys = ProvidedKeys {
+        config: ProvidersConfig::parse(&configuration, &LIMITS)
+            .unwrap_or_else(|report| panic!("the configuration is valid: {report:?}")),
+        outward: fixture.outward(),
+        provider: name(&provider),
+        first: name(&fixture.cli_key(&provider, &first)),
+        second: name(&fixture.cli_key(&provider, &second)),
+    };
+    if let Err(report) = conformance::run(&keys).await {
+        panic!("the Cloud KMS authority does not conform: {report:?}");
     }
 }

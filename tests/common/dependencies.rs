@@ -202,6 +202,7 @@ impl TestDependencies {
         start_mock_server => "mock-server",
         start_iceberg => "iceberg",
         start_gcs => "gcs",
+        start_cloud_kms => "cloud-kms",
         start_azurite => "azurite",
         start_quickwit => "quickwit",
         start_otel_collector => "otel-collector",

@@ -223,7 +223,9 @@ The maintained rustls connection-resolution seam and Tonic prebuilt-configuratio
 preserve the dependencies' handshake, protocol and connection machinery. The interconnect retains
 its independent fixed provider and TLS 1.3 mutual authentication under every outward policy.
 Client tools, client-core and native bindings use the boundary's explicit `fips` provider, independent
-of a provider an embedding host installed. Rustls's process default remains AWS-LC's default
+of a provider an embedding host installed. The storage keys' Google Cloud KMS client takes its
+algorithms from the outward policy its caller supplies, through Tonic's explicit provider; the
+command line supplies the default policy, whose algorithms are the `fips` provider's. Rustls's process default remains AWS-LC's default
 provider for SDKs that construct their own configurations; its first-installation ownership stays
 unchanged.
 
@@ -574,6 +576,16 @@ The maintained format-only [NKey fork](https://github.com/nervix-io/nkeys), call
 `crates/connectors/nats/src/client/authentication.rs`, uses CRC-16/XMODEM only to detect transcription
 errors in a seed or public-key encoding, as the [NATS nkeys format](https://github.com/nats-io/nkeys/blob/main/strkey.go)
 requires. It makes no authenticity decision from the checksum; AWS-LC signs the server nonce.
+
+The storage keys' Google Cloud KMS authority, in
+`crates/storage-keys/src/provisioning/google_cloud_kms/answer.rs`, computes CRC-32C (Castagnoli)
+through the maintained `crc` crate over the data each Encrypt and Decrypt request sends and each
+answer returns, as [Cloud KMS's data integrity
+guidelines](https://cloud.google.com/kms/docs/data-integrity-guidelines) ask. Its purpose is
+non-security: it detects data damaged between the client and Cloud KMS, and a mismatch is tried
+again or refused. Cloud KMS's authenticated encryption, bound to the document's scope and authority
+as additional authenticated data, and the wrapped document's binding, an AWS-LC HMAC-SHA-256
+derivation, authenticate. The site records this purpose.
 
 `tests/web_console_restore_faults/unrecorded_failure.rs` uses BLAKE3 only to check that its controlled
 test-generated archive bytes match the captured restore start. The fixture owns both inputs and
