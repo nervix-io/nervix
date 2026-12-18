@@ -476,10 +476,12 @@ impl VaultConnection {
         // serializing a secret cannot leave a copy in an earlier allocation.
         let envelope_bytes = br#"{"alg":"RSA-OAEP-256","value":""}"#.len();
         let mut encoded = Zeroizing::new(Vec::with_capacity(value.len() + envelope_bytes));
-        serde_json::to_writer(&mut *encoded, &payload).map_err(|source| {
-            let report = Report::new(Unavailability::InvalidMaterial).attach(source);
-            wrapping_failure(report)
-        })?;
+        if let Err(source) = serde_json::to_writer(&mut *encoded, &payload) {
+            return Err(Report::new(AuthorityError::Unavailable {
+                class: Unavailability::InvalidMaterial,
+            })
+            .attach(source));
+        }
         drop(value);
         let response = self
             .send(

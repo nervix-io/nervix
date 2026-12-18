@@ -281,11 +281,13 @@ impl ProvidersConfig {
                 let source = keys.get(key).ok_or_else(unknown_key)?;
                 let read =
                     LocalAuthority::read(provider.clone(), key.clone(), source.clone()).await;
-                let local = read.map_err(|report| {
-                    let class = *report.current_context();
-                    report.change_context(unavailable(class))
-                })?;
-                Ok(Authority::Local(local))
+                match read {
+                    Ok(local) => Ok(Authority::Local(local)),
+                    Err(report) => {
+                        let class = *report.current_context();
+                        Err(report.change_context(unavailable(class)))
+                    }
+                }
             }
             ProviderDeclaration::AzureKeyVault { vault, keys } => {
                 let remote_name = keys.get(key).ok_or_else(unknown_key)?;
@@ -313,11 +315,13 @@ impl ProvidersConfig {
                     }
                     Some(_) => return Err(Report::new(LookupError::WrongAuthority)),
                 };
-                let authority = authority.map_err(|report| {
-                    let class = *report.current_context();
-                    report.change_context(unavailable(class))
-                })?;
-                Ok(Authority::AzureKeyVault(Box::new(authority)))
+                match authority {
+                    Ok(authority) => Ok(Authority::AzureKeyVault(Box::new(authority))),
+                    Err(report) => {
+                        let class = *report.current_context();
+                        Err(report.change_context(unavailable(class)))
+                    }
+                }
             }
         }
     }
