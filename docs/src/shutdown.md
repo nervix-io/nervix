@@ -988,6 +988,19 @@ what its copy recorded. When no surviving node holds the lifecycle, every branch
 `SHOW CLUSTER STATUS` reports `state_recovery=reset` with `branch_lifecycle:missing_checkpoint` and
 `deduplicator:expired_branch_metadata` or `window_processor:expired_branch_metadata`.
 
+Some state a graph node keeps lives only in its owner's memory: nothing saves it and no replica
+copies it. It is the rows a reorderer holds, the records a correlator holds, the messages a
+`REQUIRED WAIT` retains, the records an emitter has not completed, the rows an Iceberg emitter
+staged for its next commit, and what an ingestor's `RATE LIMIT` still allows; [What Each Graph Node
+Keeps](control-plane.md#what-each-graph-node-keeps) lists them by kind. A forced recovery cannot
+continue any of them, whatever becomes of the replicated state, so the graph node starts without
+them. `SHOW CLUSTER STATUS` names each one the graph node keeps among the recovery's resets, with the
+cause `no_replica`: a reorderer whose replica continued its branch lifecycle and metrics reports
+`state_recovery=reset resets=reorderer_rows:no_replica`, and one that also lost those reports them
+beside it. The lost owner cannot say what it held, so the report claims no count, and a graph node
+that held nothing at that moment is reported the same way. A junction keeps no such state, so its
+recovery names none.
+
 ## Topology Cases
 
 | Case | Behavior |

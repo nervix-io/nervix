@@ -711,7 +711,10 @@ failure is a misconfiguration and how long remains before it gives up its oldest
 the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
 key counts, and the [drain exchange](#drain-exchange)'s questions of every kind, an entity gate's
 drain, a paused domain's with the revision that paused it, each step of a backup cut's and a
-drop's report, with their readings and answers. Peers must match it exactly.
+drop's report, with their readings and answers. It also covers the states a forced recovery reports
+it reset, among them those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with
+the `no_replica` cause, in the committed schedule's ownership transitions and in a destination's
+answer to the recovery's preparation. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external

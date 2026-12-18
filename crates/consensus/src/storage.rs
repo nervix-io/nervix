@@ -117,7 +117,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "c440b824d03fba51", "_", $role)
+        concat!("raft_", "d60f729340fd8099", "_", $role)
     };
 }
 

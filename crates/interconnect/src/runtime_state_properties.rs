@@ -59,6 +59,7 @@ enum Message {
     CaptureResponse(OwnershipHandoffResponse<Vec<OwnershipHandoffCheckpoint>>),
     Confirm(ConfirmOwnershipHandoffStateRequest),
     ForcedPrepare(crate::PrepareForcedOwnershipRecoveryRequest),
+    ForcedPrepared(OwnershipHandoffResponse<crate::ForcedOwnershipRecoveryPreparation>),
     ForcedDiscard(crate::DiscardForcedOwnershipRecoveryRequest),
     KafkaStart(crate::KafkaStartRequest),
     KafkaStartResponse(Result<crate::KafkaStartResponse, RemoteOperationFailure>),
@@ -531,6 +532,26 @@ impl<'a> Messages<'a> {
                 };
                 Message::KafkaStartResponse(result)
             }
+            16 => {
+                let response = if self.arbitrary.entropy().flag() {
+                    let state_recovery = self.arbitrary.entropy().pick([
+                        nervix_models::OwnershipStateRecoveryOutcome::Complete,
+                        nervix_models::OwnershipStateRecoveryOutcome::Unverified,
+                        nervix_models::OwnershipStateRecoveryOutcome::Reset,
+                    ]);
+                    let count = self.arbitrary.entropy().count(4);
+                    let resets = (0..count)
+                        .map(|_| self.arbitrary.ownership_state_reset())
+                        .collect();
+                    Ok(crate::ForcedOwnershipRecoveryPreparation {
+                        state_recovery,
+                        resets,
+                    })
+                } else {
+                    Err(self.handoff_failure())
+                };
+                Message::ForcedPrepared(response)
+            }
             _ => {
                 let nanos = self
                     .arbitrary
@@ -686,6 +707,16 @@ impl Message {
                 )
                 .await;
             }
+            Self::ForcedPrepared(m) => {
+                drop(
+                    round_trip(
+                        executor,
+                        crate::PrepareForcedOwnershipRecoveryRequest::CLASS,
+                        m,
+                    )
+                    .await,
+                );
+            }
             Self::ForcedDiscard(m) => {
                 round_trip(
                     executor,
@@ -729,6 +760,9 @@ impl Message {
             Self::Prepare(m) => damaged!(m, PrepareOwnershipHandoffStateRequest::CLASS),
             Self::Capture(m) => damaged!(m, CaptureOwnershipHandoffStateRequest::CLASS),
             Self::ForcedPrepare(m) => {
+                damaged!(m, crate::PrepareForcedOwnershipRecoveryRequest::CLASS)
+            }
+            Self::ForcedPrepared(m) => {
                 damaged!(m, crate::PrepareForcedOwnershipRecoveryRequest::CLASS)
             }
             Self::ForcedDiscard(m) => {

@@ -1663,8 +1663,12 @@ drops the retained old tasks and accepts completion.
 ### Checkpoint replication
 
 Every replicated runtime state owns its replication: the domain offsets of a Kafka ingestor, the
-state of a deduplicator, window or WASM processor branch, a materialized relay, an entity's
-branch-aggregated metrics, and the branch lifecycle of a branch-keyed entity. On the node that owns
+state of a deduplicator, window or WASM processor branch, the tensors of an inferencer branch, a
+materialized relay, an entity's branch-aggregated metrics, and the branch lifecycle of a
+branch-keyed entity. Which of them a graph node keeps comes from the one declaration of each kind's
+state, which [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps) describes.
+A state that declaration holds without a replica, such as the rows a reorderer holds, has no
+replication, and no task polls or offers it. On the node that owns
 a placement, the replication records the highest revision each replica reported holding on its
 stable storage, and offers the placement's newest checkpoint to the replicas that do not hold it
 yet. On a replica, it carries the owner's announcements to the task that keeps the replica's copy
@@ -2463,7 +2467,8 @@ and claims as part of the partition model. This section owns how they publish, w
 
 A committed change of a direct parametrizer's partition count begins the parametrizer's next partition epoch. The
 activation is an entity-level swap of every entity the parametrizer reaches: its relays, the processors
-it divides into units, and every producer into and consumer of its relays. The swap's gate drains
+it divides into units, and every node that reads rows from one of its relays, reads the materialized
+state of one, or writes rows into one, whichever way it writes them. The swap's gate drains
 and force-flushes those entities first, so no unit holds pending work for a key when producers start
 placing keys by the new count. Each relay of the parametrizer gets new boundary services for the new
 unit set; its fan-out, subscriptions and the unit audiences of the units both counts share are kept,
