@@ -609,21 +609,6 @@ pub fn schema_ref<'src>()
     parse_name("ref:schema", SchemaName::parse)
 }
 
-/// Clause keywords that follow a state table name and therefore never stand in the table position.
-const STATE_TABLE_RESERVED: &[Identifier] = &[
-    Identifier::For,
-    Identifier::Where,
-    Identifier::Limit,
-    Identifier::After,
-    Identifier::Format,
-];
-
-/// The required table name in `SHOW <kind> <name> [MATERIALIZED] STATE <table>`.
-pub fn state_table_ref<'src>()
--> impl Parser<'src, &'src [Token], FieldName, extra::Err<ParseError<'src>>> + Clone {
-    parse_name_excluding_reserved("ref:state_table", STATE_TABLE_RESERVED, FieldName::parse)
-}
-
 pub fn placement_name<'src>()
 -> impl Parser<'src, &'src [Token], PlacementName, extra::Err<ParseError<'src>>> + Clone {
     parse_name("placement_name", PlacementName::parse)
@@ -2176,7 +2161,7 @@ fn parse_name<'src, N: Clone + 'static>(
 }
 
 /// Parse one word as the named concept `N`, rejecting words the surrounding grammar reserves.
-fn parse_name_excluding_reserved<'src, N: Clone + 'static>(
+pub(crate) fn parse_name_excluding_reserved<'src, N: Clone + 'static>(
     label: &'static str,
     reserved: &'static [Identifier],
     parse: fn(&str) -> Result<N, Report<NameError>>,

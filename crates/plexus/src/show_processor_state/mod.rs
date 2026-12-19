@@ -23,10 +23,12 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, correlator_ref, deduplicator_ref,
-        inferencer_ref, into_parse_error, kw, kw_phrase2, lex_input, reorderer_ref,
-        state_table_ref, suggest_from, wasm_processor_ref, window_processor_ref,
+        inferencer_ref, into_parse_error, kw, kw_phrase2, lex_input, reorderer_ref, suggest_from,
+        wasm_processor_ref, window_processor_ref,
     },
-    state_inspection_clauses::{state_table_clauses, wasm_state_inspection_clauses},
+    state_inspection_clauses::{
+        state_table_clauses, state_table_ref, wasm_state_inspection_clauses,
+    },
 };
 
 fn inspected_processor<'src>()

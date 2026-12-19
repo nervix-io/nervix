@@ -6,9 +6,9 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         LexedInput, ParseError, ParseFromSourceError, into_parse_error, kw, lex_input, relay_ref,
-        state_table_ref, suggest_from,
+        suggest_from,
     },
-    state_inspection_clauses::state_table_clauses,
+    state_inspection_clauses::{state_table_clauses, state_table_ref},
 };
 
 pub fn show_stream_materialized_state_parser<'src>()

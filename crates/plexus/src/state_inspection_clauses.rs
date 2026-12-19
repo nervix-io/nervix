@@ -22,10 +22,25 @@ use nervix_models::{
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
-        ParseError, inspection_format, kw, nonzero_u64_value, state_table_ref, string_lit, tok,
-        where_expression,
+        ParseError, inspection_format, kw, nonzero_u64_value, parse_name_excluding_reserved,
+        string_lit, tok, where_expression,
     },
 };
+
+/// Clause keywords that follow a state table name and therefore never stand in the table position.
+const STATE_TABLE_RESERVED: &[Identifier] = &[
+    Identifier::For,
+    Identifier::Where,
+    Identifier::Limit,
+    Identifier::After,
+    Identifier::Format,
+];
+
+/// The required table name in `SHOW <kind> <name> [MATERIALIZED] STATE <table>`.
+pub(crate) fn state_table_ref<'src>()
+-> impl Parser<'src, &'src [Token], FieldName, extra::Err<ParseError<'src>>> + Clone {
+    parse_name_excluding_reserved("ref:state_table", STATE_TABLE_RESERVED, FieldName::parse)
+}
 
 /// What a state-table read asks for after `STATE`: the required table name, optional `WHERE`,
 /// optional page bounds and optional presentation format.
