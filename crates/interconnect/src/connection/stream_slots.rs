@@ -709,6 +709,12 @@ fn available_permits<const QUOTAS: usize>(quotas: [&StdArc<Semaphore>; QUOTAS]) 
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_checks;
 
+#[cfg(all(
+    test,
+    not(any(feature = "shuttle", feature = "loom", feature = "turmoil"))
+))]
+mod reset_memory_tests;
+
 /// h2's budget for the framing overhead of the small DATA frames a receiver holds, switched off on
 /// both ends of every node-to-node connection.
 ///
@@ -752,6 +758,73 @@ const UNLIMITED_DATA_FRAME_BUDGET: usize = usize::MAX;
 )]
 const EMPTY_DATA_FRAME_LIMIT: usize = 0;
 
+/// How long a node remembers a stream it reset, so that frames its peer sent before it learned of
+/// the reset are dropped rather than answered: five seconds, h2's own default, adopted as Nervix's.
+///
+/// h2 answers a frame for a stream it no longer remembers with `RST_STREAM(STREAM_CLOSED)` and
+/// counts that reset toward the connection's error-reset limit. Nothing about the interconnect calls
+/// for another value, so Nervix keeps h2's and declares it here, where an h2 upgrade that moves the
+/// default revises it rather than changing it unnoticed.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "h2's own default at the release Nervix pins, DEFAULT_RESET_STREAM_SECS in h2 \
+                  0.4.21, which the interconnect chapter's Declared Transport Policy adopts and \
+                  an h2 upgrade that moves it revises"
+    )
+)]
+const RESET_STREAM_DURATION: Duration = Duration::from_secs(5);
+
+/// How many reset streams a connection remembers for each stream its peer may open at once: two,
+/// h2's own default rule, adopted as Nervix's.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "h2's own default rule at the release Nervix pins, RESET_STREAM_LIMIT_MULTIPLIER \
+                  in h2 0.4.21, which the interconnect chapter's Declared Transport Policy adopts \
+                  and an h2 upgrade that moves it revises"
+    )
+)]
+const REMEMBERED_RESETS_PER_STREAM: usize = 2;
+
+/// The fewest reset streams a connection remembers, however few streams its peer may open: 50,
+/// h2's own default rule, adopted as Nervix's.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "h2's own default rule at the release Nervix pins, MIN_DEFAULT_RESET_STREAM_MAX \
+                  in h2 0.4.21, which the interconnect chapter's Declared Transport Policy adopts \
+                  and an h2 upgrade that moves it revises"
+    )
+)]
+const MIN_REMEMBERED_RESET_STREAMS: usize = 50;
+
+/// The HPACK header table each end lets its peer's encoder fill: 4,096 bytes, the size every
+/// HTTP/2 connection starts with, which both ends now announce rather than leave implicit.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "RFC 7541 section 4.2 and RFC 9113 section 6.5.2 start \
+                  SETTINGS_HEADER_TABLE_SIZE at 4,096 octets"
+    )
+)]
+const HEADER_TABLE_BYTES: u32 = 4096;
+
+/// The reset streams a connection whose peer may open `streams` streams at once remembers, so that
+/// frames the peer sent before it learned of a reset are dropped: twice `streams`, and at least
+/// [`MIN_REMEMBERED_RESET_STREAMS`], as h2 counts them by default. Past that number, h2 forgets the
+/// stream it reset longest ago.
+fn remembered_reset_streams(streams: usize) -> usize {
+    streams
+        .checked_mul(REMEMBERED_RESETS_PER_STREAM)
+        .assured("a connection's stream slots are a few dozen")
+        .max(MIN_REMEMBERED_RESET_STREAMS)
+}
+
 pub(super) fn configure_client_builder(
     builder: &mut client::Builder,
     state: &super::TransportState,
@@ -769,10 +842,13 @@ pub(super) fn configure_client_builder(
             u32::try_from(BODY_CHUNK_BYTES).assured("the default HTTP/2 frame fits u32"),
         )
         .max_header_list_size(state.options.max_header_bytes)
+        .header_table_size(HEADER_TABLE_BYTES)
         .max_concurrent_streams(streams)
         .initial_max_send_streams(stream_slots)
         .max_local_error_reset_streams(Some(RESET_LIMIT))
         .max_pending_accept_reset_streams(RESET_LIMIT)
+        .max_concurrent_reset_streams(remembered_reset_streams(stream_slots))
+        .reset_stream_duration(RESET_STREAM_DURATION)
         .max_send_buffer_size(BODY_CHUNK_BYTES)
         .data_frame_budget(UNLIMITED_DATA_FRAME_BUDGET)
         .max_empty_data_frames(EMPTY_DATA_FRAME_LIMIT);
@@ -796,9 +872,14 @@ pub(super) fn configure_server_builder(
             u32::try_from(BODY_CHUNK_BYTES).assured("the default HTTP/2 frame fits u32"),
         )
         .max_header_list_size(options.max_header_bytes)
+        .header_table_size(HEADER_TABLE_BYTES)
         .max_concurrent_streams(streams)
         .max_local_error_reset_streams(Some(RESET_LIMIT))
         .max_pending_accept_reset_streams(RESET_LIMIT)
+        .max_concurrent_reset_streams(remembered_reset_streams(
+            PoolClass::Management.stream_slots_per_connection(),
+        ))
+        .reset_stream_duration(RESET_STREAM_DURATION)
         .max_send_buffer_size(BODY_CHUNK_BYTES)
         .data_frame_budget(UNLIMITED_DATA_FRAME_BUDGET)
         .max_empty_data_frames(EMPTY_DATA_FRAME_LIMIT);
