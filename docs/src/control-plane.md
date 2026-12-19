@@ -1208,8 +1208,8 @@ no other grace. A voter that never returns is recorded lost when the timeout end
 loss still makes progress.
 
 Forced recovery stages the destination's checkpoint inventory under the destination process
-incarnation and the fingerprint of the unit's target ownership, which covers the definition of the
-unit's node and the record of the unit as the recovery commits it. Applying staged checkpoints accepts
+incarnation and the fingerprint of the unit's target ownership, which covers what the unit's node is
+declared as and the record of the unit as the recovery commits it. Applying staged checkpoints accepts
 only that exact preparation. A relay that only forwards records owns zero durable checkpoints. Its
 committed move can install with an empty inventory if a restart leaves its preparation absent or
 bound to the earlier process. A stateful move with missing or mismatched preparation fails and

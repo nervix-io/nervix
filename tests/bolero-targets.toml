@@ -1737,10 +1737,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/registry/__fuzz__/registry__execution_revision__tests__bolero_execution_revision_preserves_unit_placement_and_reassignment/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "execution-revision-units"
-invariant = "Planning copies every declared partition placement; moving one partition produces its exact unit-keyed reassignment, changes that partition's ownership base and target and preserves every sibling with its own."
+invariant = "Planning copies every declared partition placement; moving one partition produces its exact unit-keyed reassignment, changes that partition's ownership base and target and preserves every sibling with its own; another observed topology changes every partition's ownership base and none of their targets."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-server"
