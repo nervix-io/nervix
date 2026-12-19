@@ -696,7 +696,8 @@ writes](./consensus-storage-and-replication.md#domain-schedule-records), and tha
 layout, including the structured conversion function and its optional written result type, the `parametrizer` Model with a required positive branch maximum, rate-limit clauses on NATS subject, Redis pub/sub and WebSocket connection ingestors, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
 inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
 codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
-typed `payload` expression scope,
+typed `payload` expression scope, the `list_range` call that selects consecutive list items,
+the ordered `ON RESPONSE` arms and required `ANY` action of HTTP poll ingestors and emitters,
 typed materialized relay inspection, ingestor read interactions,
 corridor/domain-wide placement coverage, pace-only domain configuration, exact partition/instance
 relocation selections, ingestor acknowledgement and connector lifecycle observations, and the current
@@ -714,7 +715,10 @@ failure is a misconfiguration and how long remains before it gives up its oldest
 the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
 key counts, and the [drain exchange](#drain-exchange)'s questions of every kind, an entity gate's
 drain, a paused domain's with the revision that paused it, each step of a backup cut's and a
-drop's report, with their readings and answers. Peers must match it exactly.
+drop's report, with their readings and answers. It also covers the states a forced recovery reports
+it reset, among them those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with
+the `no_replica` cause, in the committed schedule's ownership transitions and in a destination's
+answer to the recovery's preparation. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -1169,7 +1173,7 @@ peers.
 
 A coordinator that waits for nodes to reach a state asks each node once, and asks them all at
 once, over the drain exchange: an ordered duplex stream it keeps to each peer while it has a
-question outstanding there. The exchange carries four kinds of question, each with its own
+question outstanding there. The exchange carries five kinds of question, each with its own
 coordination identity. A question either settles, and the node answers it once it reaches the
 asked state, or stands, and the node announces each new reading until the coordinator withdraws
 it:
@@ -1190,14 +1194,21 @@ it:
 - **Drop report.** Settles once the node applied the runtime revision that dropped entities, with
   what it discarded, as the DROP report described under [Remote Relay
   Delivery](#remote-relay-delivery) collects it.
+- **Partition transition.** Settles once every unit the question names, which the leader's
+  committed schedule runs on the node, publishes holdings in the parametrizer's epoch that hold,
+  claim and park no key outside their partition, with those holdings. The leader asks each node
+  that runs a unit of the parametrizer's keyed entities once per transition and retires the
+  transition when every node answered, as [Changing The Partition
+  Count](./relay.md#changing-the-partition-count) describes.
 
 The node holds each question registered with the owners of what it reads before it reads them, so
 the state changing between its read and its wait still wakes it, and it streams each new reading as
 progress. While it holds a paused domain's question or a cut's quiet step, it drives the force
 flushes that release the work it holds, including work another node's flush sends it after its
 own part drained; a standing question is how the coordinator keeps every node doing so until the
-last one drains. It takes a backup cut's or a drop report's question only from a coordinator it
-sees leading, and holds the question until it does. Answering never installs runtime state.
+last one drains. It takes a backup cut's, a drop report's or a partition transition's question
+only from a coordinator it sees leading, and holds the question until it does. Answering never
+installs runtime state.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a
 coordinator's questions to that peer, leaving the liveness subquota to probes. Cancelling or
@@ -2058,7 +2069,8 @@ acknowledgements, such as a detached send, completes at admission as before.
 
 ## Parametrizer Partition Decisions
 
-Each scheduled parametrizer partition has one owner. A route that computes a new branch key sends
+Each scheduled parametrizer partition has one owner; [Execution
+Units](partitioned-branches.md#execution-units) describes the unit. A route that computes a new branch key sends
 one typed place request to that owner while retaining its one source record and acknowledgement.
 The owner serializes these requests, chooses any capacity removal, persists its registry revision,
 and publishes the removal and creation in one immutable branch-table revision. Nodes running
@@ -2115,10 +2127,10 @@ gossip loop or its exchanges with healthy peers. A full destination queue drops 
 and the next gossip round retries. Closing the transport cancels queued work and exchanges in
 flight.
 
-The gossip server runs for as long as the node does. If it ends while the node is running, the node
-logs `stopping this node` at `error` with why, requests its own stop, runs the ordinary shutdown
-phases and returns `AppError::GossipStopped`, because a node without gossip no longer learns which of
-its peers are live.
+The node needs its gossip server to learn which peers are live. If the server ends before cluster
+teardown intentionally stops it, the node records whether it returned or failed. The end starts a
+[fatal shutdown](./shutdown.md#fatal-shutdown) with one deadline for the whole process, including
+when the node has already begun an ordinary stop.
 
 ### How Gossip Judges A Peer
 
@@ -2711,9 +2723,10 @@ replica task, which takes the newest announcement of each at the start of its ne
 fetches or acknowledges each announced revision then. The task also runs a round every replication
 poll interval, so a checkpoint whose announcement was lost reaches the replica within one interval.
 
-The owner publishes an empty final window checkpoint when it evicts a concrete window branch. A
-replica that installs that revision replaces the evicted branch's rows and sketch panes with the
-empty state. The branch lifecycle checkpoint records an incarnation for each branch;
+The owner publishes an empty final window checkpoint when it evicts a window branch, unless a later
+lifetime of the key published the checkpoint ([The lifetimes of a branch
+key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key)). A replica that installs that
+revision replaces the evicted branch's rows and sketch panes with the empty state. The branch lifecycle checkpoint records an incarnation for each branch;
 restoring a window checkpoint with a different incarnation starts an empty window. Reusing a branch
 key after eviction therefore cannot attach a prior lifetime's retained rows, even when the earlier
 checkpoint remains on a replica.
@@ -3838,6 +3851,18 @@ and closes the connection with `ENHANCE_YOUR_CALM` once the count passes the lim
 breaks the interconnect's framing therefore loses its connection at the first frame h2 counts. The
 frames carry no bytes, so flow control does not bound how many a peer sends, and the limit is never
 switched off.
+
+The builders set every other limit h2 would otherwise choose itself to h2's own default at the
+release Nervix pins (0.4.21), adopted as Nervix's: nothing about the interconnect calls for another
+value, and declaring each one means an h2 upgrade that moves a default revises it here rather than
+changing the interconnect unnoticed. A node remembers a stream it reset for five seconds, so that frames its peer
+sent before it learned of the reset are dropped, and answers a frame for a stream it no longer
+remembers with `RST_STREAM(STREAM_CLOSED)`, which counts toward the connection's reset limit. A
+connection remembers at most twice the streams its peer may open at once, and at least 50, and
+beyond that forgets the stream it reset longest ago: 128 on a management or relay connection and on
+every connection a node accepts, 66 on a commands connection and 50 on a replication or bulk
+connection. Each end announces a 4,096-byte HPACK header table, the size RFC 7541 gives every HTTP/2
+connection.
 
 Liveness uses the running committed unavailability policy. Existing connections receive an
 update through the primitive watch channel; an outstanding ping stays outstanding while its

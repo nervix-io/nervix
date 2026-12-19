@@ -267,8 +267,12 @@ mod held_batches;
 mod held_rows_journal;
 mod inferencer;
 mod inferencer_admission;
+#[cfg(test)]
+pub(crate) use inferencer::OnnxEnvironmentError;
 pub use inferencer::OnnxRuntimeTelemetry;
-pub(crate) use inferencer::{onnx_runtime_library_path, probe_onnx_runtime};
+#[cfg(any(test, feature = "benchmarks"))]
+pub(crate) use inferencer::loaded_onnx_environment;
+pub(crate) use inferencer::{OnnxRuntimeLoad, load_onnx_runtime};
 mod inferencer_archive;
 #[cfg(any(test, feature = "benchmarks"))]
 #[doc(hidden)]
@@ -561,8 +565,9 @@ use ingest_decoding::{
 };
 use ingest_group::{
     BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata, EntrypointInput,
-    IngestGroupDispatch, IngestRouteCollector, IngestRun, IngestorDependencies,
-    IngestorRouteRuntimes, PayloadRoot, RefusedPayloadBytes, prepare_parametrized_entrypoint_input,
+    IngestGroupContext, IngestGroupDispatch, IngestRouteCollector, IngestRun, IngestorDependencies,
+    IngestorRouteRuntimes, PayloadRoot, RefusedPayloadBytes, RequestIntake,
+    prepare_parametrized_entrypoint_input,
 };
 use ingest_metadata::{
     BRANCH_NAMESPACE, INGEST_METADATA_NAMESPACE, INGEST_PAYLOAD_NAMESPACE,
@@ -624,7 +629,7 @@ use message_error_program::MessageErrorProgramScope;
 use nervix_connector::DomainOffsetPosition;
 pub(in crate::runtime) use nervix_models::IngestorMetadataDeclaration;
 use nervix_models::{DeduplicatorName, ReingestorName};
-pub(in crate::runtime) use node::RuntimeInner;
+pub(in crate::runtime) use node::{RuntimeInner, WeakRuntime};
 use planning::{
     ProcessorPlanBindingContext, bind_published_processor_plans,
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,
@@ -1102,7 +1107,7 @@ pub(crate) use ingestors::{
     mqtt::{MqttSessionRetirementPayment, MqttSessionRetirementPaymentError},
 };
 pub(crate) use message_error_decode::{DecodeRefuser, DecodeRejection, TransportPosition};
-use message_error_decode::{DecodeRejections, RefusedPayload};
+use message_error_decode::{DecodeRejections, RefusedPayload, RefusedPoll};
 pub use nervix_models::{
     StateInspectionMaxRows, StateInspectionMaxSections, StateInspectionReadTimeout,
     StateInspectionSettings, StateInspectionSettingsError,

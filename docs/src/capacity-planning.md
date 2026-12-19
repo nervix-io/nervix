@@ -100,15 +100,15 @@ for concurrent backup and restore work, allow that buffer for each encoding job 
 checkpoint or tensor working memory. Persisted checkpoint segments are 64 KiB. The staging and
 installation charges are detailed in [Backup And Restore Architecture](backup-and-restore-architecture.md).
 
-An ONNX binding inspection reserves one bulk chunk (`--execution-bulk-chunk-bytes`, at most
-64 KiB by default) from the bulk budget for sequential native-image preparation. That buffer is
-read and released behind the control semaphore, with cancellation checked between reads. Its
-thirty-second deadline includes waiting for that memory, for a control permit, image preparation and the native session's build, metadata extraction and release. ONNX
-Runtime's own heap remains outside this buffer charge; the inspection's session keeps no working
-memory, since it never runs the model. Only an absolute `ORT_DYLIB_PATH` naming a
-regular file receives the read hint; other library discovery and load failures remain the external
-loader's responsibility. Kernel I/O and native calls cannot be preempted by dropping their awaiter;
-a running job retains its charge until it returns and checks cancellation between bounded reads.
+An ONNX binding inspection is admitted with a bulk admission token behind the control semaphore.
+Its thirty-second deadline includes waiting for that admission, for a control permit, and the
+native session's build, metadata extraction and release. ONNX Runtime's own heap remains outside
+the executor's charges; the inspection's session keeps no working memory, since it never runs the
+model. The inspection uses the ONNX Runtime the node loaded at startup and reads no library: at
+startup, the ONNX Runtime probe reads an `ORT_DYLIB_PATH` that names an absolute path to a regular
+file once, sequentially, through one bulk chunk (`--execution-bulk-chunk-bytes`, at most 64 KiB by
+default) charged to the bulk budget, before it opens the library. Native calls cannot be preempted
+by dropping their awaiter; a running job retains its charge until it returns.
 
 What an inferencer's charges cover: loading a branch's session behind the data-path semaphore is
 charged only an admission token of the bulk memory class, and each model run is charged its working set from the relay pool, the mapped
@@ -272,7 +272,7 @@ The claim does not itself resize executor pools or memory budgets.
   `PARTITIONS 4 MAX BRANCHES 2000` holds at most 2000 live branches, 500 in each partition, and
   adding partitions divides the same total rather than raising it. Partitions start empty. A
   parametrizer whose observed inherited partitions outnumber its `MAX BRANCHES` holds one branch per
-  partition; see [Inherited Partitions](partitioning.md#the-branch-maximum-of-an-observed-count). Use
+  partition; see [Inherited Partitions](partitioned-branches.md#the-branch-maximum-of-an-observed-count). Use
   the declared maximum to plan placement and the live branch metric to see how much of that
   population is present.
 - Parametrizer `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
@@ -280,7 +280,8 @@ The claim does not itself resize executor pools or memory budgets.
   scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through
   one node. Every node keeps routing state for each partition of a relay it produces into or
   observes, so choose a count near the number of cluster nodes or a small multiple of it rather
-  than the largest the language accepts. See [Relay Partitions](relay.md#relay-partitions).
+  than the largest the language accepts. See [Relay Partitions](relay.md#relay-partitions) and
+  [Partitioned Branches](partitioned-branches.md).
 - Relay `CAPACITY` trades burst absorption against Arrow batches in the owner buffer, which a
   partitioned relay has once per partition. Smaller capacity applies backpressure sooner. In
   addition to that buffer, each producer cluster node can hold one batch on its dispatch to the

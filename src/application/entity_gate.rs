@@ -348,8 +348,9 @@ pub(in crate::application) struct ClusterEntityGateScope<'a> {
     pub(in crate::application) participants: EntityGateParticipants<'a>,
 }
 
-/// What one phase of an alteration's hold engages of the subgraph pause `planned` requires: the
-/// nodes the phase drains and the boundaries it closes. Any other pause has no phases to report.
+/// What one phase of a hold, an alteration's or a planned move's, engages of the subgraph pause
+/// `planned` requires: the nodes the phase drains and the boundaries it closes. Any other pause has
+/// no phases to report.
 fn phase_requirement(
     planned: &PauseRequirement,
     phase: &EntityHoldPhase,
@@ -984,14 +985,15 @@ impl SessionServiceImpl {
             .change_context(EntityGateControlError::ProposalBarrier)
     }
 
-    /// Engages the hold of an alteration, which closes its relays in `order`.
+    /// Engages a hold that closes its relays in `order`: an alteration's, or a planned move's.
     ///
     /// Each phase of the order closes its relays, or suspends its ingestors, and then waits until
     /// its targets have drained before the next one closes more. A node therefore never delivers
     /// what it holds into a relay that already waits for the node. Every phase stays engaged until
     /// the whole hold is, so nothing a phase closed reopens in between, and they all share
-    /// `deadline`.
-    pub(in crate::application) async fn engage_cluster_alteration_gates(
+    /// `deadline`. A move's phases hold only the units it moves, and the whole hold, which this
+    /// returns, is the one whose drain freezes their state for capture.
+    pub(in crate::application) async fn engage_cluster_entity_gates_in_order(
         &self,
         scope: ClusterEntityGateScope<'_>,
         order: &EntityHoldOrder,
@@ -1014,12 +1016,12 @@ impl SessionServiceImpl {
                 ..scope
             };
             let held = self
-                .hold_alteration_phase(phase_scope, deadline, phase_impact)
+                .hold_entity_gate_phase(phase_scope, deadline, phase_impact)
                 .await;
             match held {
                 Ok(gate) => phases.push(gate),
                 Err(error) => {
-                    self.release_alteration_phases(phases, recorder).await;
+                    self.release_entity_gate_phases(phases, recorder).await;
                     return Err(error);
                 }
             }
@@ -1030,7 +1032,7 @@ impl SessionServiceImpl {
         {
             Ok(gate) => gate,
             Err(error) => {
-                self.release_alteration_phases(phases, recorder).await;
+                self.release_entity_gate_phases(phases, recorder).await;
                 return Err(error);
             }
         };
@@ -1043,7 +1045,7 @@ impl SessionServiceImpl {
                 .release_cluster_entity_gates_and_wait_recording(phase, recorder)
                 .await
             {
-                self.release_alteration_phases(phases, recorder).await;
+                self.release_entity_gate_phases(phases, recorder).await;
                 self.release_cluster_entity_gates_recording(gate, recorder)
                     .await;
                 return Err(error.change_context(DomainAlterError::EntityGate {
@@ -1056,9 +1058,9 @@ impl SessionServiceImpl {
         Ok(gate)
     }
 
-    /// Engages one phase of an alteration's hold and waits until its targets have drained. A phase
-    /// that does not drain is released before its failure is returned.
-    async fn hold_alteration_phase(
+    /// Engages one phase of a hold and waits until its targets have drained. A phase that does not
+    /// drain is released before its failure is returned.
+    async fn hold_entity_gate_phase(
         &self,
         scope: ClusterEntityGateScope<'_>,
         deadline: nervix_primitives::time::Instant,
@@ -1093,8 +1095,8 @@ impl SessionServiceImpl {
         Ok(gate)
     }
 
-    /// Releases the phases of an alteration's hold that did not come to be.
-    async fn release_alteration_phases(
+    /// Releases the phases of a hold that did not come to be: an alteration's, or a planned move's.
+    async fn release_entity_gate_phases(
         &self,
         phases: impl IntoIterator<Item = ClusterEntityGate>,
         recorder: Option<&TransactionStepImpactRecorder>,
@@ -2218,7 +2220,7 @@ mod tests {
         let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(30);
 
         let gate = service
-            .engage_cluster_alteration_gates(
+            .engage_cluster_entity_gates_in_order(
                 ClusterEntityGateScope {
                     domain: &domain,
                     relays: &relays,

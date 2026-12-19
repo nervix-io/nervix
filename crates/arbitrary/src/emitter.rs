@@ -264,6 +264,7 @@ impl Arbitrary<'_> {
                     .to_owned(),
                     path: format!("/fixture-{}'\"\\", self.entropy().byte()),
                     headers: self.http_request_headers(),
+                    responses: self.http_response_rules(),
                 }))
             }
             EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic) => {

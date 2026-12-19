@@ -236,6 +236,12 @@ impl UnitPartitionCounts {
     pub fn pending(&self) -> Option<u64> {
         self.held.checked_add(self.claiming)
     }
+
+    /// Whether the unit's part of the transition is over: it holds no key outside its partition,
+    /// claims none and parks no record while it finds or claims a key.
+    pub fn is_settled(&self) -> bool {
+        self.held == 0 && self.claiming == 0 && self.waiting == 0
+    }
 }
 
 /// The movement counts summed over every unit of a parametrizer in its current transition.

@@ -193,7 +193,7 @@ fn operands_outside_each_signature_are_rejected_when_the_program_is_compiled() {
         (
             "input.small IN (CAST::<U8>(255), CAST::<U8>(300))",
             "invalid_set_element",
-            "IN set element 2 cannot be evaluated: cannot cast value to UInt8",
+            "IN set element 2 cannot be evaluated: CAST number 300 does not fit U8",
         ),
         (
             "input.status IN (PARSE::<I64>('x'))",

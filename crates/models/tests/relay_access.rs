@@ -32,7 +32,7 @@ struct Example {
 
 struct StateRead {
     relay: &'static str,
-    way: RelayStateReadWay,
+    way: RelayStateReadWay<'static>,
 }
 
 struct Write {
@@ -111,11 +111,11 @@ fn dependencies() -> Vec<MaterializedStateDependency> {
 const DEPENDENCY_READS: &[StateRead] = &[
     StateRead {
         relay: "first_state",
-        way: RelayStateReadWay::Dependency,
+        way: RelayStateReadWay::Dependency(&MaterializedStatePolicy::RequiredSkip),
     },
     StateRead {
         relay: "second_state",
-        way: RelayStateReadWay::Dependency,
+        way: RelayStateReadWay::Dependency(&MaterializedStatePolicy::RequiredSkip),
     },
 ];
 

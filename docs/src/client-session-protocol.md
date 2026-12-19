@@ -2998,7 +2998,7 @@ backup download report the unavailable installation, staging or read through the
 failure outcomes. No transfer starts before this admission check and no wire shape changes.
 
 Producer and consumer session-byte admission uses the committed cluster limits. A producer's
-existing grant carries its exact row bound, which the admission worker enforces for that
+existing grant carries its exact row bound, which the producer's request intake enforces for that
 attachment. The compiled defaults are request preferences, not server admission ceilings.
 
 Placement-policy choices use `ChoiceTarget::PlacementPolicy` with no dependencies. They offer
@@ -3055,8 +3055,9 @@ names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holde
 
 Typed property choices preserve the differences between a detected value, no GPU device and an
 undetected value with its recorded reason. The GPU inventory retains its per-device model and
-memory detections and driver detection. The ONNX Runtime observation retains its version,
-execution-provider list and CUDA registration state. The decoder validates required flags and
+memory detections and driver detection. The ONNX Runtime observation is the runtime the node
+loaded at startup, which every running node has: it retains its version and execution-provider
+list, each detected or undetected with its reason, and its CUDA registration state. The decoder validates required flags and
 properties, declared choices, unique names, and the bounds of each record and of the reply. An
 empty successful result still carries its envelope. A selector that fails while evaluating one
 node's record excludes that node and includes its diagnostic with the successful outcome.

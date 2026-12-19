@@ -140,11 +140,12 @@ listener: accepting an inbound request is a host intake boundary, not a third en
 connector crate. The [HTTP emitter architecture](./http-emitter-architecture.md) traces these
 layers for an outbound request.
 
-The WebSockets connection ingestor lives in its connector crate. Its endpoint entity and the HTTP
-endpoint entity are concrete host-owned ingestors over a shared private intake binding mechanism.
-The binding ends its exact intake lifetime before withdrawal, including when an ingestor drops.
-Native client producer and consumer entities also remain host-owned. Shared implementation
-mechanisms preserve these distinct entity types and declarations.
+The WebSockets connection ingestor lives in its connector crate. HTTP endpoints, WebSocket endpoints
+and native client producers open as host-owned request connectors. A listener routes each HTTP
+request or WebSocket frame to its bound intake. A session gives each client batch a turn in the
+producer acknowledgement window. Both use the host's request intake to run the ingestor's filter
+and routes. The sender receives the outcome for its own request or batch. Native client consumers
+open through the emitter composer.
 
 ### Public names and adding an entity
 
@@ -237,7 +238,7 @@ interface: intake, quiesce, readiness and acknowledgement records stay with `Ing
 which no connector sees. An emitter is opened with its handle and keeps it.
 
 A partition inspector runs outside every ingestor instance. The leader opens one for each Kafka or
-Pulsar source whose partitions it observes, as [Inherited Partitions](./partitioning.md) describes,
+Pulsar source whose partitions it observes, as [Inherited Partitions](./partitioned-branches.md#inherited-partitions) describes,
 keeps it while it watches the source, and opens a new one after an observation fails. The host
 builds the inspector's `PartitionInspectorHost` from the node's bounded executor and committed
 outward TLS policy and hands it to the inspector's constructor: Kafka's
@@ -1278,7 +1279,9 @@ is declared as it behaves, and a buffer that nothing bounds yet is declared unbo
 shows each gap until its connector closes it. A `PROMETHEUS QUERY` or `HTTP REQUEST` response is
 bounded by its statement's `MAX BODY SIZE` (16 MiB where omitted). A successful response that exceeds
 the bound fails the poll, which the ingestor reports as its transient error, and the next poll reads
-again. An `HTTP REQUEST` ingestor whose codec reads its payloads value by value, which the decision
+again. The body of an `HTTP REQUEST` answer its `ON RESPONSE` arms refuse is read
+whole within the same bound for the refused poll's error payload; a larger one, or one that cannot
+be read, leaves the error without a payload (`OmitPayload`). An `HTTP REQUEST` ingestor whose codec reads its payloads value by value, which the decision
 layer reads from the codec into the ingestor's plan, bounds each value by `MAX BODY SIZE` instead:
 the poll answers once the final response head arrived, with the body still arriving
 (`IngestorPollAnswer::Arriving`), and the host reads the body only as its decoding needs bytes. It
@@ -2143,7 +2146,8 @@ entity whose transport keeps partitions that Nervix observes, KAFKA TOPIC and PU
 `PerTransportPartition`. Grammar, validation, console drafts, inspection and capability exports
 consume that declaration. Transport-partition ingestors bind instance `p` to each constructing
 destination's partition `p` and are dealt transport partition `k` by `k mod n`; Kafka requires
-domain offsets.
+domain offsets. [Instances](./partitioned-branches.md#instances) places both declarations, and the
+emitter's below, in the partition model.
 Before placement materializes fixed instances, the registry refuses a count whose execution-unit
 entry layout is unaddressable on the target. The connector receives only its validated unit plan.
 All constructing routes agree on key fields and partition count. A count change freezes the
@@ -2365,14 +2369,14 @@ Every host retains one scalar readiness handle and one intake buffer. Whole-enti
 select every current unit; ownership handoffs select only the units they transfer. Retiring a
 handle or buffer cannot modify a successor's lifetime.
 
-The host runs four ingestor loop families, with a listener using the broker loop:
+The host runs three ingestor loop families, with an external transport listener using the broker
+loop:
 
 | Family | Host behavior | Ingestor behavior |
 | --- | --- | --- |
 | Broker and listener | Open instances, manage readiness and quiesce, request batches and await each read to completion, cancelling a read that a quiesce change or a stop meets, decode and dispatch, wait for ACK roots when configured, then acknowledge or reject positions and pace retry. | Subscribe, receive and end a cancelled read with what it already took, expose transport positions and metadata, and perform transport ACK or rejection. Syslog is a listener with no broker ACK. |
 | Paced | Bind and wait on the domain cadence, hand the scheduled instant to one poll, admit its returned messages without broker ACKs in intake batches no larger than the bound its entity declares, each executed as its own ingest group, and report poll failures. | HTTP and Prometheus perform one transport poll; they do not bind a domain clock or choose the cadence. An HTTP poll answers one message; Prometheus declares 1024 samples per intake batch. |
-| Request scoped | Bind endpoint routes to request intake, admit and dispatch each request there, replay retained quiesce work, then unbind on close. | The endpoint ingestor has no polling transport or broker position. |
-| Client batches | Keep the producers of one client ingestor, admit their batches one at a time through one admission worker per execution, give each admitted batch one ACK root, and answer each batch with its outcome. | There is no ingestor connector: producers submit Arrow IPC batches through the session protocol. |
+| Request scoped | Bind the endpoint routes or the client producer execution to the host's intake. Dispatch the rows of each request through the bound filter and routes, and return its outcome to the sender. Replay any retained endpoint requests when the hold ends. | Endpoints supply HTTP bodies or WebSocket frames. Client producers submit Arrow batches, one at a time through the execution's intake, with one ACK root for each admitted batch. |
 
 The composition path opens every unit through `IngestorConnector::open`, handing over the plan it
 converted for that unit alone. A connector can move the parts it keeps for the life of its instance
@@ -4268,14 +4272,16 @@ otherwise, so no HTTP is written or parsed by the connector itself. hyper refuse
 response head of more than 100 fields or 417,792 bytes, or an HTTP/2 header list of 16,384 bytes
 or more as HTTP/2 counts it,
 and invalid final framing, before the status is classified, and the connector refuses a status
-above `599`. Complete valid final
-`2xx` headers deliver one request, without awaiting or interpreting its body. `408`, `425`, `429`,
-`5xx`, `401`, `407`, a proxy that cannot be reached or refuses its tunnel, and transport or
-header failures end the attempt as transient, with the current and later requests unresolved.
-The declared `403` outcome leaves the same work unresolved and reports a misconfiguration. All
-three authentication or authorization statuses retain their code. Other `3xx`/`4xx`, including a redirect the
-client does not follow, and `101` reject their one request with a structured external message
-error, then publication continues with the next request. The host applies delivered and rejected
+above `599`. The statement's `ON RESPONSE` arms then judge complete valid final headers, without
+awaiting or interpreting the body: the first arm naming the status decides, and `ON RESPONSE ANY`
+takes every other one, so the connector holds no status table of its own. `OK` delivers the one
+request. `RETRY` ends the attempt as transient, with the current and later requests unresolved.
+`MISCONFIGURED` leaves the same work unresolved and reports a misconfiguration. `REFUSED` and
+`REFUSED AS DESTINATION LIMIT` reject the one request with a structured external message error of
+class `refused` or `destination_limit` that keeps the status as its code, then publication
+continues with the next request. A proxy that cannot be reached or refuses its tunnel, and
+transport, TLS or header failures, never reach the arms: they end the attempt as transient. The
+host applies delivered and rejected
 members, branches and acknowledgements and keeps unresolved prepared bytes for retry.
 
 A failed attempt keeps its cause beneath the attempt's own error: the resolver's lookup failure,
@@ -4287,7 +4293,7 @@ request without reopening it, and the failure stays reported until the request r
 host's sent metrics count a delivered request's codec record as payload, or nothing for a request
 without a body; the method, target and headers are request metadata.
 
-When the final head of a retryable or authentication status carries a `Retry-After`, the
+When the final head of a status the arms call `RETRY` carries a `Retry-After`, the
 connector reads it through the contract's one reading, described in
 [Back-off hints](#back-off-hints), with the actual UTC the contract's physical-time owner reports
 as the response arrives, and attaches the hint to the attempt's failure. An interim head and a
@@ -4342,7 +4348,7 @@ field it was stated in, `BackoffHintSource`.
 
 | Source | Field | Read by |
 | --- | --- | --- |
-| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on transient statuses, the OTLP/HTTP emitter on transient `429` and `5xx` responses, the Sentry emitter on every transient status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
+| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter and ingestor on every status their `ON RESPONSE` arms call `RETRY`, the OTLP/HTTP emitter on transient `429` and `5xx` responses, the Sentry emitter on every transient status, and the PROMETHEUS QUERY ingestor on `429` and `503` |
 | `gRPC RetryInfo` | The `google.rpc.RetryInfo` detail of a gRPC status | The OTLP/gRPC emitter on `RESOURCE_EXHAUSTED` and the codes OTLP lists as retryable |
 | `X-Sentry-Rate-Limits` | Sentry's rate-limit field, the longest wait its quotas name | The Sentry emitter, beside `Retry-After`; the longer of the two is the hint |
 
@@ -4355,7 +4361,9 @@ does any other value (fractional seconds, a signed number, a date in a zone othe
 number beyond 64 bits, a date already past or after 2262, and a delay that would end after 2262.
 A wait of zero states no hint either. `BackoffHint::slow_down` reads the hint of an HTTP answer
 asking its client to slow down, a `429 Too Many Requests` or a `503 Service Unavailable`, and of no
-other status. No connector parses `Retry-After` itself.
+other status; the PROMETHEUS QUERY ingestor reads its answers' hints so. An HTTP REQUEST entity reads
+the hint of every status its `ON RESPONSE` arms call `RETRY` with `BackoffHint::retry_after`. No
+connector parses `Retry-After` itself.
 
 A connector attaches the hint to a transient failure report. The host applies it within the
 entity's own schedule.
@@ -4463,10 +4471,10 @@ scheduled, so a capped hint reads shorter there.
   cannot substitute its own positions for the start another instance already accepted.
   This handoff accepts one explicit start and then requires a canonical resume. A further explicit
   start ends that resume attempt with typed generation context, allowing the host to retry it.
-  The leader reconciles its partition watcher on the existing bounded cadence. If startup
-  admission fails and the watcher ends, the next reconciliation replaces that finished task,
-  retaining the full admission report for diagnostics; a matching configuration alone does not
-  establish that a watcher is still running.
+  The leader's partition watcher retries a connection that failed, a refused startup admission
+  included, at its broker poll, and reports the full failure for diagnostics; the failure does not
+  end the watcher. The leader starts and stops its watchers as the committed schedule and the
+  leadership announce, and a watcher that crashed is not started again.
   The domain offsets record only acknowledged positions and
   the start of each partition an instance took up without one, so whichever instance the schedule
   assigns a rejected partition resumes it at or before the rejected record. A partition without a

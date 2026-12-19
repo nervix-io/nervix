@@ -395,13 +395,11 @@ async fn a_read_of_several_sealed_windows_runs_again_within_the_share_they_need_
         .within_allowance(MemoryClass::RestoreMetadata, 0, |share| async move {
             let mut opened = Vec::new();
             for _ in 0..3 {
-                let (_, admitted) = WindowCheckpointLayout::open_owned(
-                    &share,
-                    sealed.clone(),
-                    |sealed| Some(sealed.as_slice()),
-                    WindowSnapshotLifetime::Recorded,
-                )
-                .await?;
+                let (_, admitted) =
+                    WindowCheckpointLayout::open_owned(&share, sealed.clone(), |sealed| {
+                        Some(sealed.as_slice())
+                    })
+                    .await?;
                 opened.push(admitted.expect("recorded branch lifetime"));
             }
             Ok::<_, Report<WindowSnapshotError>>(opened.len())

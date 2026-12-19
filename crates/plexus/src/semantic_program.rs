@@ -1272,7 +1272,7 @@ mod tests {
             "array(input.first, input.second)",
             "vec(input.first, input.second)",
             "vec()",
-            "slice(input.items, 0, 2)",
+            "list_range(input.items, 0, 2)",
         ] {
             assert!(matches!(
                 parse_expression(source).expect("collection call parses"),

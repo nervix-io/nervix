@@ -60,7 +60,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use http::{
-    HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri,
+    HeaderMap, HeaderValue, Method, Request, Response, Uri,
     header::{ACCEPT, CONNECTION, CONTENT_LENGTH, HOST, PROXY_AUTHORIZATION},
 };
 use http_body_util::Full;
@@ -77,8 +77,8 @@ use nervix_connector::{
 };
 use nervix_dns::{AddressAttempt, DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ExternalErrorCode, HttpHeaderLimits, HttpMethod,
-    HttpRequestHeader, HttpTarget,
+    ClientConfigEntry, ExternalErrorCode, HttpHeaderLimits, HttpMethod, HttpRequestHeader,
+    HttpResponseOutcome, HttpResponseRules, HttpTarget,
 };
 use nervix_primitives::{
     net::TcpStream,
@@ -93,13 +93,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 use url::{Host, Position, Url};
 
-use self::response::{Disposition, FinalResponse};
+use self::response::FinalResponse;
 use super::{
+    HTTP,
     headers::declared_headers,
     transport::{ClientTransport, RedirectAnswer, Redirects},
 };
-
-const HTTP_EMITTER: &str = "HTTP";
 
 /// How many times its name lookup's share goes into what a request has of its attempt's
 /// `timeout_ms`: the fixed share the HTTP REQUEST declaration publishes, so whatever the name
@@ -124,14 +123,16 @@ const HTTP2_PROTOCOL: &[u8] = b"h2";
 /// The ALPN identifier of HTTP/1.1.
 const HTTP1_PROTOCOL: &[u8] = b"http/1.1";
 
-/// What the emitter opens with, from its typed plan: its client's resolved settings and the head
-/// every request sends.
+/// What the emitter opens with, from its typed plan: its client's resolved settings, the head
+/// every request sends and the statement's arms that say what each answer means.
 ///
 /// The node-owned resolver every request resolves its endpoint or proxy through, and the outward
 /// TLS policy its handshakes take, reach the emitter through its host handle.
 pub struct HttpRequestEmitterConfig {
     pub config: Vec<ClientConfigEntry>,
     pub head: HttpRequestHead,
+    /// The statement's `ON RESPONSE` arms, which give every final status its outcome.
+    pub responses: HttpResponseRules,
     /// The cluster's application-header bounds when the emitter opens, which the declared headers
     /// keep to once their client secrets are rendered.
     pub header_limits: HttpHeaderLimits,
@@ -164,7 +165,7 @@ impl SentHead {
     ) -> EmitterStartResult<Self> {
         let headers = declared_headers(&head.headers, config, limits).change_context(
             EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             },
         )?;
         Ok(Self {
@@ -180,6 +181,8 @@ impl SentHead {
 /// response body can be reused.
 pub struct HttpRequestEmitter {
     head: SentHead,
+    /// What each final status means, as the statement's arms say.
+    responses: HttpResponseRules,
     dns: DnsResolver,
     places: Option<PooledClientLease<ClientPlaces>>,
     /// TLS to an endpoint, offering HTTP/2 and HTTP/1.1.
@@ -263,8 +266,9 @@ enum HttpAttemptError {
     /// A prepared field HTTP's own types refuse, which the vocabulary's rules already exclude.
     #[error("HTTP request field could not be sent")]
     Field,
-    #[error("HTTP endpoint answered with authentication or authorization status {status}")]
-    Authentication { status: u16 },
+    /// A status the statement's `ON RESPONSE` arms call a misconfiguration.
+    #[error("HTTP endpoint answered with misconfigured status {status}")]
+    MisconfiguredStatus { status: u16 },
     #[error("HTTP endpoint answered with retryable status {status}")]
     RetryableStatus { status: u16 },
     /// The client's declared proxy was not reached: its lookup, its connection or its TLS failed,
@@ -282,7 +286,7 @@ impl HttpAttemptError {
     /// The status the endpoint or the proxy answered the attempt with, where one answered.
     fn status(&self) -> Option<u16> {
         match self {
-            Self::Authentication { status }
+            Self::MisconfiguredStatus { status }
             | Self::RetryableStatus { status }
             | Self::TunnelRefused { status } => Some(*status),
             Self::Timeout
@@ -316,7 +320,7 @@ impl HttpRequestEmitter {
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
         let dns = host.dns().change_context(EmitterOpenError::Initialize {
-            connector: HTTP_EMITTER,
+            connector: HTTP.keyword(),
         })?;
         let tls_policy = host.tls_policy();
         let mut emitter = Self::prepare_client(config, dns, &tls_policy)?;
@@ -334,29 +338,26 @@ impl HttpRequestEmitter {
         tls_policy: &OutwardTlsPolicy,
     ) -> EmitterStartResult<Self> {
         let head = SentHead::open(config.head, &config.config, config.header_limits)?;
+        let responses = config.responses;
         let transport = ClientTransport::declared(&config.config).change_context(
             EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             },
         )?;
-        let proxy = HttpClientConfig::new(
-            &config.config,
-            ConnectorKind::Http.keyword(),
-            &dns,
-            tls_policy,
-        )
-        .proxy()
-        .change_context(EmitterOpenError::InvalidConfiguration {
-            connector: HTTP_EMITTER,
-        })?;
-        let http2_windows = Http2Windows::read(&config.config, ConnectorKind::Http.keyword())
+        let proxy = HttpClientConfig::new(&config.config, HTTP.keyword(), &dns, tls_policy)
+            .proxy()
             .change_context(EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             })?;
+        let http2_windows = Http2Windows::read(&config.config, HTTP.keyword()).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: HTTP.keyword(),
+            },
+        )?;
         let tls = RustlsClientConfigProvider::new(&config.config, tls_policy)
             .build_with_default_roots()
             .change_context(EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             })?;
         // rustls requires a standard Arc. An endpoint's TLS chooses the HTTP version among those
         // offered; a proxy's carries HTTP/1.1, which tunnels and forwarded requests speak.
@@ -366,6 +367,7 @@ impl HttpRequestEmitter {
         proxy_tls.alpn_protocols = vec![HTTP1_PROTOCOL.to_vec()];
         Ok(Self {
             head,
+            responses,
             dns,
             places: None,
             endpoint_tls: StdArc::new(endpoint_tls),
@@ -750,7 +752,7 @@ impl HttpRequestEmitter {
     fn server_name(url: &Url) -> HttpAttemptResult<ServerName<'static>> {
         match url.host() {
             Some(Host::Domain(domain)) => ServerName::try_from(domain.to_owned())
-                .map_err(|_| Report::new(HttpAttemptError::Destination)),
+                .map_err(|error| Report::new(error).change_context(HttpAttemptError::Destination)),
             Some(Host::Ipv4(address)) => Ok(ServerName::from(address)),
             Some(Host::Ipv6(address)) => Ok(ServerName::from(address)),
             None => Err(Report::new(HttpAttemptError::Destination)),
@@ -834,7 +836,7 @@ impl HttpRequestEmitter {
         Self::write_failure(
             error,
             EmitterWriteError::Publish {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             },
         )
     }
@@ -904,46 +906,34 @@ impl nervix_connector::HttpRequestEmitter for HttpRequestEmitter {
                     return outcome;
                 }
             };
-            let status = response.status();
-            // A delivered or rejected record is final, so its `Retry-After` is never read.
-            match status.disposition() {
-                Disposition::Delivered => outcome.deliver(request.id),
-                Disposition::Rejected => {
-                    let message = format!("HTTP endpoint answered with status {}", status.code());
-                    let code = status_code(status.code());
-                    // 413 Content Too Large: the endpoint refuses a request larger than it takes.
-                    outcome.reject(if status.code() == StatusCode::PAYLOAD_TOO_LARGE.as_u16() {
-                        request.over_destination_limit(message, code)
-                    } else {
-                        request.rejected(message, code)
-                    });
-                }
-                Disposition::AuthenticationFailure => {
-                    outcome.fail(Self::retryable_status_error(
-                        HttpAttemptError::Authentication {
-                            status: status.code(),
-                        },
-                        &response,
+            let status = response.status().code();
+            // A delivered or refused record is final, so its `Retry-After` is never read.
+            match self.responses.outcome_of(status) {
+                HttpResponseOutcome::Ok => outcome.deliver(request.id),
+                HttpResponseOutcome::Refused => outcome.reject(request.rejected(
+                    format!("HTTP endpoint answered with status {status}"),
+                    status_code(status),
+                )),
+                HttpResponseOutcome::RefusedAsDestinationLimit => {
+                    outcome.reject(request.over_destination_limit(
+                        format!("HTTP endpoint answered with status {status}"),
+                        status_code(status),
                     ));
-                    return outcome;
                 }
-                Disposition::Misconfigured => {
-                    let error = Report::new(HttpAttemptError::Authentication {
-                        status: status.code(),
-                    });
+                HttpResponseOutcome::Misconfigured => {
+                    // A wrong setup waits the retry policy's MAX, whatever the endpoint asks.
+                    let error = Report::new(HttpAttemptError::MisconfiguredStatus { status });
                     outcome.fail(Self::write_failure(
                         error,
                         EmitterWriteError::Misconfigured {
-                            connector: HTTP_EMITTER,
+                            connector: HTTP.keyword(),
                         },
                     ));
                     return outcome;
                 }
-                Disposition::RetryableFailure => {
+                HttpResponseOutcome::Retry => {
                     outcome.fail(Self::retryable_status_error(
-                        HttpAttemptError::RetryableStatus {
-                            status: status.code(),
-                        },
+                        HttpAttemptError::RetryableStatus { status },
                         &response,
                     ));
                     return outcome;

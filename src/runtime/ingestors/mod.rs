@@ -3,10 +3,8 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Starting an ingestor: preparing its quiescence, refusing a second start, compiling
-//!   its dependencies, and handing its input plan to the composition path that opens a transport's
-//!   connector, or to the client ingestor the node hosts.
-//! - **Depends on.** Ingestor start plans, the composition path, the host ingestor launcher, and the
-//!   client ingestor the server keeps.
+//!   its dependencies, and handing its input plan to the composition path that opens its connector.
+//! - **Depends on.** Ingestor start plans, the composition path and the host ingestor launcher.
 //! - **Must not know.** Plexus parsing, registry validation, or placement computation.
 
 #![cfg_attr(
@@ -21,8 +19,11 @@
     )
 )]
 
-use super::{ingestor_start::RetiringIngestorInput, *};
+use super::{
+    client_ingestor::ClientProducerConnectorPlan, ingestor_start::RetiringIngestorInput, *,
+};
 
+mod client;
 mod composition;
 #[cfg(test)]
 mod composition_fixture;
@@ -30,7 +31,7 @@ mod composition_fixture;
 mod composition_shuttle_tests;
 #[cfg(test)]
 mod composition_tests;
-mod connector;
+pub(in crate::runtime) mod connector;
 mod connector_host;
 mod domain_offsets;
 pub(in crate::runtime) mod endpoint;
@@ -373,15 +374,27 @@ impl Runtime {
             input,
             dependencies,
         } = self.ingestor_dependencies(ingestor, input).await?;
-        let (codec, entity) = match input {
-            BoundIngestorInput::Transport { codec, source } => (codec, source),
-            BoundIngestorInput::Client { plan, generation } => {
-                self.host_client_ingestor(ingestor, &plan, generation, quiesce, dependencies);
-                return Ok(());
+        match input {
+            BoundIngestorInput::Transport { codec, source } => {
+                let connector = self.compose_transport(source, ingestor).await?;
+                self.host_ingestor(ingestor, quiesce, dependencies, connector, |host| {
+                    connector::RuntimeIngestorHost::new(host, codec)
+                });
             }
-        };
-        let connector = self.compose_transport(entity, ingestor).await?;
-        self.host_ingestor(ingestor, quiesce, dependencies, codec, connector);
+            BoundIngestorInput::Client { plan, generation } => {
+                let plan = ClientProducerConnectorPlan { plan, generation };
+                let connector = self.compose_ingestor(plan, ingestor).await?;
+                self.host_ingestor(
+                    ingestor,
+                    quiesce,
+                    dependencies,
+                    connector,
+                    std::convert::identity,
+                );
+                // An opener woken by this announcement finds the installed execution.
+                self.inner.client_endpoint_starts.send_replace(());
+            }
+        }
         Ok(())
     }
 }
@@ -792,6 +805,9 @@ mod tests {
                 method: "GET".to_owned(),
                 headers: Vec::new(),
                 max_body_size: None,
+                responses: nervix_models::HttpResponseRules::every_status(
+                    nervix_models::HttpResponseOutcome::Retry,
+                ),
                 every: "1s"
                     .parse()
                     .assured("the fixture cadence is a positive duration"),
@@ -897,6 +913,9 @@ mod tests {
                     method: "GET".to_owned(),
                     headers: Vec::new(),
                     max_body_size: None,
+                    responses: nervix_models::HttpResponseRules::every_status(
+                        nervix_models::HttpResponseOutcome::Retry,
+                    ),
                     every: cadence,
                     mode: nervix_models::HttpRequestIngestMode::NoAck,
                     quiesce: IngestQuiesceMode::Suspend,
