@@ -5407,12 +5407,12 @@ fn append_runtime_value_to_arrow(
                 DecimalWidth::Bits128 => append_primitive!(
                     Decimal128Builder,
                     RuntimeValue::Decimal,
-                    |value: &Box<DecimalValue>| value.unscaled_i128()
+                    |value: &DecimalValue| value.unscaled_i128()
                 ),
                 DecimalWidth::Bits256 => append_primitive!(
                     Decimal256Builder,
                     RuntimeValue::Decimal,
-                    |value: &Box<DecimalValue>| Some(value.unscaled())
+                    |value: &DecimalValue| Some(value.unscaled())
                 ),
             }
         }

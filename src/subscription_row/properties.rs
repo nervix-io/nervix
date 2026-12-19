@@ -130,14 +130,11 @@ impl ArrowCase {
                 DecimalWidth::Bits128 => {
                     let mut narrow = Vec::with_capacity(values.len());
                     for value in values {
-                        narrow.push(match value {
-                            Some(value) => Some(
-                                value
-                                    .to_i128()
-                                    .assured("a value of up to 38 digits fits 128 bits"),
-                            ),
-                            None => None,
-                        });
+                        narrow.push(value.map(|value| {
+                            value
+                                .to_i128()
+                                .assured("a value of up to 38 digits fits 128 bits")
+                        }));
                     }
                     StdArc::new(
                         Decimal128Array::from(narrow).with_data_type(decimal.arrow_data_type()),
@@ -466,12 +463,12 @@ fn assert_arrow_cell(array: &dyn Array, row: usize, cell: CellView<'_>) {
         );
         return;
     }
-    let unscaled = if let Some(array) = array.as_any().downcast_ref::<Decimal128Array>() {
-        Some((i256::from_i128(array.value(row)), 16))
-    } else if let Some(array) = array.as_any().downcast_ref::<Decimal256Array>() {
-        Some((array.value(row), 32))
-    } else {
-        None
+    let unscaled = match array.as_any().downcast_ref::<Decimal128Array>() {
+        Some(array) => Some((i256::from_i128(array.value(row)), 16)),
+        None => array
+            .as_any()
+            .downcast_ref::<Decimal256Array>()
+            .map(|array| (array.value(row), 32)),
     };
     if let Some((unscaled, width)) = unscaled {
         let CellView::Decimal(decimal) = cell else {
