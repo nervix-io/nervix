@@ -101,7 +101,7 @@ jq -e -s '
 graph="${chaos_dir}/fixtures/relocate-leader-loss.plexus"
 for expected in 'BEGIN;' 'COMMIT;' 'MAX BRANCHES 64 EVICT LRU' "TOPIC 'chaos_move_acked_input'" \
     "TOPIC 'chaos_move_unacked_input'" "TOPIC 'chaos_move_output'" "TOPIC 'chaos_move_windows'" \
-    'MODE ACK SEQUENTIAL ACK TIMEOUT 5m' 'MODE NO ACK ON QUIESCE SUSPEND' 'DEDUPLICATE ON input.event_id' \
+    'MODE ACK SEQUENTIAL ACK TIMEOUT 5m' 'MODE NO ACK ON QUIESCE SUSPEND' 'DEDUPLICATE ON SCHEMA chaos_move_dedup_key INHERIT event_id' \
     "'enable.idempotence' = 'true'"; do
     grep -Fq -- "${expected}" "${graph}" || fail "the graph lacks ${expected}"
 done
