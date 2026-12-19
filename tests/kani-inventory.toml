@@ -55,6 +55,42 @@ timeout_seconds = 45
 witnesses = 3
 
 [[proof]]
+assumptions = "none: a branch's lifetime and the published state's lifetime are each any u64 or none, the incarnations a parametrizer partition numbers in the order its branches begin, or unparametrized work and state that names no lifetime"
+bound = "every pair of Option<u64> lifetimes"
+harness = "lifetime::kani_proofs::a_branch_continues_only_from_its_own_lifetime"
+id = "branch-lifetime-own"
+invariant = "a branch continues from published state, as it opens its state and once its partition has just created it, exactly when its own lifetime published the state: both name the same incarnation or neither names one"
+package = "nervix-branches"
+solver = "cadical"
+source = "crates/branches/src/lifetime/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
+assumptions = "none: a branch's lifetime and the published state's lifetime are each any u64 or none, the incarnations a parametrizer partition numbers in the order its branches begin, or unparametrized work and state that names no lifetime"
+bound = "every pair of Option<u64> lifetimes, compared widened to u128 by the reference"
+harness = "lifetime::kani_proofs::a_later_lifetimes_state_is_left_and_every_other_withdrawn"
+id = "branch-lifetime-order"
+invariant = "opening and removing a branch leave state exactly when a later incarnation of its key published it, and both withdraw the state of every incarnation that is neither the branch's own nor a later one, an earlier one included; a removal withdraws the branch's own state"
+package = "nervix-branches"
+solver = "cadical"
+source = "crates/branches/src/lifetime/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "none: a branch's lifetime and the published state's lifetime are each any u64 or none, the incarnations a parametrizer partition numbers in the order its branches begin, or unparametrized work and state that names no lifetime"
+bound = "every pair of Option<u64> lifetimes"
+harness = "lifetime::kani_proofs::a_created_branch_withdraws_every_other_lifetimes_state"
+id = "branch-lifetime-creation"
+invariant = "a branch its partition has just created withdraws the state of every lifetime other than its own, a later incarnation included, and never leaves any"
+package = "nervix-branches"
+solver = "cadical"
+source = "crates/branches/src/lifetime/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
 assumptions = "any valid buffer after at most two earlier writes, without a refusal; the new chunk fits"
 bound = "an arbitrary prefix of 0 to 8 bytes, an arbitrary chunk of 0 to 4 bytes, and a limit of 1 to 12 bytes"
 harness = "kani_proofs::a_fitting_write_appends_the_whole_chunk"

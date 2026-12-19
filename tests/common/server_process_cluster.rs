@@ -407,6 +407,34 @@ impl ServerProcessCluster {
         })
     }
 
+    /// Posts `payload` to the HTTP endpoints of `node_id` under `host` and `path`, as every member
+    /// serves them.
+    pub(crate) async fn publish_http(
+        &self,
+        node_id: &str,
+        host: &str,
+        path: &str,
+        payload: &str,
+    ) -> io::Result<()> {
+        self.member(node_id)?
+            .publish_http(host, path, payload)
+            .await
+    }
+
+    /// Posts `payload` to the HTTP endpoints of `node_id` until the member admits it, as a member
+    /// that has just restarted does once it serves its endpoints again.
+    pub(crate) async fn publish_http_eventually(
+        &mut self,
+        node_id: &str,
+        host: &str,
+        path: &str,
+        payload: &str,
+    ) -> io::Result<()> {
+        self.member_mut(node_id)?
+            .publish_http_eventually(host, path, payload)
+            .await
+    }
+
     pub(crate) async fn run_commands(&self, domain: &str, commands: &str) -> io::Result<String> {
         self.leader().await?.run_commands(domain, commands).await
     }
