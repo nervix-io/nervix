@@ -480,38 +480,49 @@ impl ProvidersConfig {
                 }
             }
             ProviderDeclaration::Vault(declaration) => {
-                if historical.is_some_and(|record| !matches!(record, AuthorityRecord::Vault { .. }))
-                {
-                    return Err(Report::new(LookupError::WrongAuthority));
-                }
-                let Some(outward) = outward else {
-                    return Err(Report::new(LookupError::NoNetwork {
+                Self::resolve_vault(provider, key, declaration, historical, outward).await
+            }
+        }
+    }
+
+    /// Key `key` of the Vault provider `provider`, declared as `declaration`. The provider
+    /// declares no keys: Vault resolves the key's name when the authority wraps, opens or
+    /// generates. A document another kind wrapped is refused before Vault is contacted.
+    async fn resolve_vault(
+        provider: &Name,
+        key: &Name,
+        declaration: &VaultDeclaration,
+        historical: Option<&AuthorityRecord>,
+        outward: Option<&Outward>,
+    ) -> Result<Authority, LookupError> {
+        if historical.is_some_and(|record| !matches!(record, AuthorityRecord::Vault { .. })) {
+            return Err(Report::new(LookupError::WrongAuthority));
+        }
+        let Some(outward) = outward else {
+            return Err(Report::new(LookupError::NoNetwork {
+                provider: provider.clone(),
+            }));
+        };
+        let prepared =
+            VaultAuthority::prepare(provider.clone(), key.clone(), declaration, outward).await;
+        match prepared {
+            Ok(vault) => Ok(Authority::Vault(Box::new(vault))),
+            Err(report) => {
+                let error = match report.current_context().clone() {
+                    VaultSetupError::Trust { path, class } => LookupError::Trust {
                         provider: provider.clone(),
-                    }));
+                        path,
+                        class,
+                    },
+                    VaultSetupError::Network { class } => LookupError::Network {
+                        provider: provider.clone(),
+                        class,
+                    },
+                    VaultSetupError::Client => LookupError::Client {
+                        provider: provider.clone(),
+                    },
                 };
-                let prepared =
-                    VaultAuthority::prepare(provider.clone(), key.clone(), declaration, outward)
-                        .await;
-                match prepared {
-                    Ok(vault) => Ok(Authority::Vault(Box::new(vault))),
-                    Err(report) => {
-                        let error = match report.current_context().clone() {
-                            VaultSetupError::Trust { path, class } => LookupError::Trust {
-                                provider: provider.clone(),
-                                path,
-                                class,
-                            },
-                            VaultSetupError::Network { class } => LookupError::Network {
-                                provider: provider.clone(),
-                                class,
-                            },
-                            VaultSetupError::Client => LookupError::Client {
-                                provider: provider.clone(),
-                            },
-                        };
-                        Err(report.change_context(error))
-                    }
-                }
+                Err(report.change_context(error))
             }
         }
     }
