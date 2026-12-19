@@ -2151,12 +2151,10 @@ fn reorderer_key_fields(
     let end = offset
         .checked_add(*count)
         .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
-    program
-        .output_schema
-        .fields()
-        .get(*offset..end)
-        .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))
-        .map(<[FieldRef]>::to_vec)
+    let Some(slice) = program.output_schema.fields().get(*offset..end) else {
+        return Err(Report::new(ProcessorStatePageError::Columns));
+    };
+    Ok(slice.to_vec())
 }
 
 fn measure_reorderer_routes(
@@ -2200,7 +2198,7 @@ async fn evaluate_branch_invariant(
     if !where_filter.filter.is_branch_only_invariant() {
         return Ok(None);
     }
-    where_filter
+    match where_filter
         .filter
         .matches_branch(
             executor,
@@ -2209,8 +2207,10 @@ async fn evaluate_branch_invariant(
             where_filter.now,
         )
         .await
-        .map(Some)
-        .map_err(map_processor_filter_error)
+    {
+        Ok(matched) => Ok(Some(matched)),
+        Err(error) => Err(map_processor_filter_error(error)),
+    }
 }
 
 fn record_filtered_branch_counts(

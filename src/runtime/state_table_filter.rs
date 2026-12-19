@@ -239,17 +239,21 @@ impl CompiledStateTableFilter {
     }
 
     /// Builds columns for each referenced `branch.<field>` across a chunk of mixed branches.
-    pub(crate) fn project_mixed_branch_columns(
+    pub(crate) fn project_mixed_branch_columns<'a, I>(
         &self,
-        branches: &[Option<&BranchKey>],
-    ) -> error_stack::Result<Vec<TypedArray>, StateTableFilterError> {
-        let row_count = branches.len();
+        branches: I,
+        row_count: usize,
+    ) -> error_stack::Result<Vec<TypedArray>, StateTableFilterError>
+    where
+        I: IntoIterator<Item = Option<&'a BranchKey>> + Clone,
+    {
         let mut columns = Vec::with_capacity(self.branch_fields.len());
         for field in &self.branch_fields {
             let arrow_field = field.arrow_field();
             let column = runtime_values_input_column(
                 branches
-                    .iter()
+                    .clone()
+                    .into_iter()
                     .map(|branch| branch.and_then(|key| key.field_value(field.name.as_str()))),
                 row_count,
                 &arrow_field,
@@ -595,7 +599,7 @@ fn full_bindings(
     branch_fields: &[SchemaField],
     state_fields: &[SchemaField],
 ) -> Vec<CompileBinding> {
-    let mut bindings = Vec::with_capacity(if parametrized { 3 } else { 1 });
+    let mut bindings = Vec::new();
     if parametrized {
         bindings.push(CompileBinding::readonly(
             "partition",
@@ -1044,12 +1048,10 @@ mod tests {
             );
 
             let branch_cols = combined
-                .project_mixed_branch_columns(&[
-                    Some(&beta),
-                    Some(&alpha),
-                    Some(&beta),
-                    Some(&beta),
-                ])
+                .project_mixed_branch_columns(
+                    [Some(&beta), Some(&alpha), Some(&beta), Some(&beta)],
+                    4,
+                )
                 .assured("mixed branch columns");
             let state_col = project_runtime_rows_column(&[&r0, &r1, &r2, &r3], 0)
                 .assured("interleaved state column");

@@ -908,14 +908,10 @@ impl PageSelection {
         if walk.max_rows == 0 {
             walk.full = true;
         }
-        let mut chunk: Vec<(
-            &MaterializedGenerationRecord,
-            Option<BranchKeyFingerprint>,
-            u64,
-            u64,
-        )> = Vec::with_capacity(STATE_TABLE_FILTER_CHUNK_ROWS);
+        let records = generation.records();
+        let mut chunk: Vec<(usize, u64, u64)> = Vec::with_capacity(STATE_TABLE_FILTER_CHUNK_ROWS);
         let mut visited = 0_usize;
-        for record in generation.records() {
+        for (record_pos, record) in records.iter().enumerate() {
             visited += 1;
             if visited >= STATE_TABLE_FILTER_CHUNK_ROWS {
                 visited = 0;
@@ -972,15 +968,23 @@ impl PageSelection {
                 return Err(Report::new(StatePageReadError::Position));
             }
             if !walk.full {
-                chunk.push((record, branch, bytes, index));
+                chunk.push((record_pos, bytes, index));
                 if chunk.len() >= STATE_TABLE_FILTER_CHUNK_ROWS {
-                    evaluate_materialized_chunk(executor, &where_filter, &chunk, &mut walk).await?;
+                    evaluate_materialized_chunk(
+                        executor,
+                        &where_filter,
+                        records,
+                        &chunk,
+                        &mut walk,
+                    )
+                    .await?;
                     chunk.clear();
                 }
             }
         }
         if !chunk.is_empty() && !walk.full {
-            evaluate_materialized_chunk(executor, &where_filter, &chunk, &mut walk).await?;
+            evaluate_materialized_chunk(executor, &where_filter, records, &chunk, &mut walk)
+                .await?;
             chunk.clear();
         }
         if !walk.full {
@@ -1001,23 +1005,21 @@ impl PageSelection {
 async fn evaluate_materialized_chunk(
     executor: &Executor,
     where_filter: &MaterializedStateTableFilter,
-    chunk: &[(
-        &MaterializedGenerationRecord,
-        Option<BranchKeyFingerprint>,
-        u64,
-        u64,
-    )],
+    records: &[MaterializedGenerationRecord],
+    chunk: &[(usize, u64, u64)],
     walk: &mut PageWalk,
 ) -> Result<(), Report<StatePageReadError>> {
-    let branches: Vec<Option<&super::BranchKey>> = chunk
-        .iter()
-        .map(|(record, _, _, _)| record.branch.as_ref())
-        .collect();
     let branch_columns = where_filter
         .filter
-        .project_mixed_branch_columns(&branches)
+        .project_mixed_branch_columns(
+            chunk
+                .iter()
+                .map(|&(pos, _, _)| records[pos].branch.as_ref()),
+            chunk.len(),
+        )
         .map_err(map_filter_error)?;
-    let rows: Vec<&super::RuntimeRow> = chunk.iter().map(|(record, _, _, _)| &record.row).collect();
+    let rows: Vec<&super::RuntimeRow> =
+        chunk.iter().map(|&(pos, _, _)| &records[pos].row).collect();
     let mut state_columns = Vec::with_capacity(where_filter.filter.state_columns().len());
     for &col_idx in where_filter.filter.state_columns() {
         let column = if col_idx < where_filter.payload_columns {
@@ -1025,8 +1027,8 @@ async fn evaluate_materialized_chunk(
         } else if col_idx == where_filter.low_watermark_col {
             let array: arrow_array::ArrayRef = nervix_primitives::sync::StdArc::new(
                 arrow_array::TimestampNanosecondArray::from_iter_values(chunk.iter().map(
-                    |(record, _, _, _)| {
-                        record
+                    |&(pos, _, _)| {
+                        records[pos]
                             .row
                             .metadata()
                             .ingested_at_low_watermark()
@@ -1039,8 +1041,8 @@ async fn evaluate_materialized_chunk(
         } else if col_idx == where_filter.high_watermark_col {
             let array: arrow_array::ArrayRef = nervix_primitives::sync::StdArc::new(
                 arrow_array::TimestampNanosecondArray::from_iter_values(chunk.iter().map(
-                    |(record, _, _, _)| {
-                        record
+                    |&(pos, _, _)| {
+                        records[pos]
                             .row
                             .metadata()
                             .ingested_at_high_watermark()
@@ -1068,7 +1070,9 @@ async fn evaluate_materialized_chunk(
         .await
         .map_err(map_filter_error)?;
     for idx in matched {
-        let (record, branch, bytes, examined_index) = chunk[idx];
+        let (pos, bytes, examined_index) = chunk[idx];
+        let record = &records[pos];
+        let branch = record.branch.as_ref().map(|branch| branch.fingerprint());
         walk.offer_filtered(record, branch, bytes, examined_index)?;
         if walk.full {
             break;
