@@ -1172,7 +1172,7 @@ peers.
 
 A coordinator that waits for nodes to reach a state asks each node once, and asks them all at
 once, over the drain exchange: an ordered duplex stream it keeps to each peer while it has a
-question outstanding there. The exchange carries four kinds of question, each with its own
+question outstanding there. The exchange carries five kinds of question, each with its own
 coordination identity. A question either settles, and the node answers it once it reaches the
 asked state, or stands, and the node announces each new reading until the coordinator withdraws
 it:
@@ -1193,14 +1193,21 @@ it:
 - **Drop report.** Settles once the node applied the runtime revision that dropped entities, with
   what it discarded, as the DROP report described under [Remote Relay
   Delivery](#remote-relay-delivery) collects it.
+- **Partition transition.** Settles once every unit the question names, which the leader's
+  committed schedule runs on the node, publishes holdings in the parametrizer's epoch that hold,
+  claim and park no key outside their partition, with those holdings. The leader asks each node
+  that runs a unit of the parametrizer's keyed entities once per transition and retires the
+  transition when every node answered, as [Changing The Partition
+  Count](./relay.md#changing-the-partition-count) describes.
 
 The node holds each question registered with the owners of what it reads before it reads them, so
 the state changing between its read and its wait still wakes it, and it streams each new reading as
 progress. While it holds a paused domain's question or a cut's quiet step, it drives the force
 flushes that release the work it holds, including work another node's flush sends it after its
 own part drained; a standing question is how the coordinator keeps every node doing so until the
-last one drains. It takes a backup cut's or a drop report's question only from a coordinator it
-sees leading, and holds the question until it does. Answering never installs runtime state.
+last one drains. It takes a backup cut's, a drop report's or a partition transition's question
+only from a coordinator it sees leading, and holds the question until it does. Answering never
+installs runtime state.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a
 coordinator's questions to that peer, leaving the liveness subquota to probes. Cancelling or
@@ -2715,9 +2722,10 @@ replica task, which takes the newest announcement of each at the start of its ne
 fetches or acknowledges each announced revision then. The task also runs a round every replication
 poll interval, so a checkpoint whose announcement was lost reaches the replica within one interval.
 
-The owner publishes an empty final window checkpoint when it evicts a concrete window branch. A
-replica that installs that revision replaces the evicted branch's rows and sketch panes with the
-empty state. The branch lifecycle checkpoint records an incarnation for each branch;
+The owner publishes an empty final window checkpoint when it evicts a window branch, unless a later
+lifetime of the key published the checkpoint ([The lifetimes of a branch
+key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key)). A replica that installs that
+revision replaces the evicted branch's rows and sketch panes with the empty state. The branch lifecycle checkpoint records an incarnation for each branch;
 restoring a window checkpoint with a different incarnation starts an empty window. Reusing a branch
 key after eviction therefore cannot attach a prior lifetime's retained rows, even when the earlier
 checkpoint remains on a replica.

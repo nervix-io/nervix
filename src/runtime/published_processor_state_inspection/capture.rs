@@ -369,14 +369,10 @@ pub(super) async fn open_sealed_window(
     generation: StdArc<Generation<Option<WindowPublishedSnapshot>>>,
     schemas: WindowSnapshotSchemas<'_>,
 ) -> ReadResult<AdmittedWindowSnapshot> {
-    let (generation, admitted) = WindowCheckpointLayout::open_owned(
-        executor,
-        generation,
-        sealed_publication,
-        WindowSnapshotLifetime::Recorded,
-    )
-    .await
-    .map_err(unopened_window)?;
+    let (generation, admitted) =
+        WindowCheckpointLayout::open_owned(executor, generation, sealed_publication)
+            .await
+            .map_err(unopened_window)?;
     let admitted = admitted.ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
     let payload = sealed_publication(&generation)
         .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;

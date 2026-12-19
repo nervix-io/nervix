@@ -240,6 +240,14 @@ Sensitivity is a compile-time property:
   never leaves Nervix. A predicate always compiles with it off.
 - **Unbound sensitivity.** A binding compiled without its sensitive fields enforces nothing. A
   caller whose output can leave Nervix must bind the sensitivity of every input it reads.
+- **Conversion errors.** Each compiled conversion records its operand's `Disclosure`, which
+  `expr_disclosure` decides from every field the operand reads. The value is `Shown` only when
+  each of those fields comes from a binding whose sensitivity was declared with
+  `CompileBinding::with_sensitivity` and is not sensitive, or when the operand is wrapped in
+  `leak_sensitive(...)`. A field the program assigns takes the disclosure of the expression
+  assigned to it, so a sensitive value written where leak checks are off is never shown. A
+  binding whose sensitivity was never declared discloses nothing, so a forgotten binding hides
+  a value rather than leaking it.
 
 For direct emitter `VALUES`, the registry lowers each mapping through the same route frontend and
 infers its type and sensitivity against the declared input schema. The inference result retains
@@ -474,7 +482,9 @@ All paths are relative to the repository root.
 | `crates/nervix-vm/src/semantics/temporal.rs` | `TemporalArithmetic`, the six binary forms of `DURATION` and `DATETIME` arithmetic that typing and dispatch both classify through |
 | `crates/nervix-vm/src/compiler.rs` | Type and sensitivity checking, folding, sharing, register allocation, instruction emission, and optimization |
 | `crates/nervix-vm/src/ir.rs` | `CompiledProgram`, `CompiledPredicate`, instructions, registers, and bindings |
-| `crates/nervix-vm/src/runtime.rs` | Execution, register banks, scalar sharing, conditional arms, the builtin dispatch, and the list, cast, and most string kernels |
+| `crates/nervix-vm/src/runtime.rs` | Execution, register banks, scalar sharing, conditional arms, the builtin dispatch, and the list and most string kernels |
+| `crates/nervix-vm/src/conversion.rs` and `conversion/` | Every `CAST` and `PARSE` rule: the accepted text, the ranges, the kernels for scalars, list elements and constants, and the reasons a value does not convert, with or without its value |
+| `crates/nervix-vm/src/cast.rs` | Which pairs of types convert, and the list conversion plan and kernel |
 | `crates/nervix-vm/src/batch.rs`, `operand.rs` | Typed batches and arrays; column versus scalar operands and broadcasting |
 | `crates/nervix-vm/src/error.rs` | `CompileError`, `RuntimeError`, `SideError`, error codes, and sparse `RowErrors` |
 | `crates/nervix-vm/src/numeric.rs` and `numeric/` | Checked numeric lanes, comparisons, math, bit operations, and decimal rounding |
@@ -726,8 +736,12 @@ actually failed. `RowErrors` is sparse. A batch without failures allocates nothi
 `push_failures` builds reasons only for the set bits of a kernel's failure bitmap. Reasons name the
 operation, the target type, or a position or length, never the value.
 
-There are two exceptions:
+There are three exceptions:
 
+- A `CAST` or `PARSE` reason shows the value that did not convert when its operand discloses
+  it, as [Types, Nullability, And Sensitivity](#types-nullability-and-sensitivity) describes. The
+  [Conversion Errors](./filter-map-functions.md#conversion-errors) section of the reference
+  says what a reason shows.
 - A regular-expression syntax error carries the regex crate's message, which quotes the pattern.
   A pattern read from a field can therefore appear in `error.message`, as
   [Regular Expressions](./filter-map-functions.md#regular-expressions) states.
@@ -861,16 +875,16 @@ about vector instructions it supports.
 
 | Class | Examples | Claim |
 | --- | --- | --- |
-| Arrow compute kernel | Boolean logic, `STRING`/`BYTES`/`DATETIME`/`DURATION` comparisons, `LIKE`/`ILIKE`, `contains`/`starts_with`/`ends_with`, casts, `CASE`/`coalesce`/`nullif` selection, filter/take/zip/interleave, UTC `date_part`, `bitwise_and`/`or`/`xor`, list `sum` per row | Whatever Arrow 58.4's kernels do; Nervix adds none of its own |
+| Arrow compute kernel | Boolean logic, `STRING`/`BYTES`/`DATETIME`/`DURATION` comparisons, `LIKE`/`ILIKE`, `contains`/`starts_with`/`ends_with`, `CASE`/`coalesce`/`nullif` selection, filter/take/zip/interleave, UTC `date_part`, `bitwise_and`/`or`/`xor`, list `sum` per row | Whatever Arrow 58.4's kernels do; Nervix adds none of its own |
 | Explicit SIMD lanes | Checked `+` and `-` over `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, and `U64`, and through the `I64` lanes over `DURATION` and `DATETIME`, checked `*` below 64 bits, integer column-by-scalar `/` and `%` below 64 bits, and `I64` column-by-scalar `/` | `nervix-simd-kernels` selects the vector instructions once per process, with a scalar fallback, and every level computes the same lanes; the [SIMD kernels 07 report](https://app.clickup.com/t/86bc85vc3) and [08 report](https://app.clickup.com/t/86bc85vcf) inspect the generated code |
-| One pass over value buffers | Integer division by a column, `U64` column-by-scalar `/` and `%` and `I64` column-by-scalar `%` with a prepared reciprocal, checked `*` over `I64` and `U64`, checked float arithmetic, numeric comparisons, fixed-width `IN`, `abs`/`sign`/negation, `ceil`/`floor`/`round`/`trunc`, `sqrt`, shifts, classification, fixed-unit `date_trunc`/`date_bin`/`date_add`/`date_diff`, `to_unix`/`from_unix`, `DURATION` negation, `duration_floor`/`duration_ceil`/`duration_round`/`to_duration`, `length`/`octet_length`/`bit_length`, ASCII `lower`/`upper`, list `count` | Written so LLVM may auto-vectorize the loop for the target CPU; no claim that it does |
+| One pass over value buffers | Conversions between numbers, `BOOL` and `DATETIME`, integer division by a column, `U64` column-by-scalar `/` and `%` and `I64` column-by-scalar `%` with a prepared reciprocal, checked `*` over `I64` and `U64`, checked float arithmetic, numeric comparisons, fixed-width `IN`, `abs`/`sign`/negation, `ceil`/`floor`/`round`/`trunc`, `sqrt`, shifts, classification, fixed-unit `date_trunc`/`date_bin`/`date_add`/`date_diff`, `to_unix`/`from_unix`, `DURATION` negation, `duration_floor`/`duration_ceil`/`duration_round`/`to_duration`, `length`/`octet_length`/`bit_length`, ASCII `lower`/`upper`, list `count` | Written so LLVM may auto-vectorize the loop for the target CPU; no claim that it does |
 | Library with runtime SIMD dispatch | JSON structure (simd-json), base64 (base64-simd), hexadecimal (faster-hex), `sha256` (AWS-LC through the [cryptography boundary](cryptography.md#digests-and-randomness), with CPU instruction detection) | The library selects instructions at run time; `xxh3_64` selects them when the binary is built |
-| Irregular, per row | Transcendental math, `round(value, digits)`, zoned and calendar datetimes, datetime formatting and parsing, Unicode case mapping and NFC, regular expressions, Aho-Corasick, substring and padding functions, `md5`, IP and URL parsing, JSON path walk and conversion, most list functions, UUIDs | Batch API with optimized substeps; scalar work per row |
+| Irregular, per row | Transcendental math, `round(value, digits)`, zoned and calendar datetimes, datetime formatting and parsing, conversions that read or write text, Unicode case mapping and NFC, regular expressions, Aho-Corasick, substring and padding functions, `md5`, IP and URL parsing, JSON path walk and conversion, most list functions, UUIDs | Batch API with optimized substeps; scalar work per row |
 
 ### Arrow Kernel Reuse
 
-The VM reuses Arrow kernels from `arrow-arith`, `arrow-ord`, `arrow-select`, `arrow-string`, and
-`arrow-cast` wherever their semantics are exactly Plexus's. It deliberately avoids them in these
+The VM reuses Arrow kernels from `arrow-arith`, `arrow-ord`, `arrow-select`, and `arrow-string`
+wherever their semantics are exactly Plexus's. It deliberately avoids them in these
 cases:
 
 - **Numeric comparisons.** Arrow's comparison kernels order floats by the IEEE 754 total order.
@@ -884,8 +898,13 @@ cases:
   checked lanes described below compute arithmetic instead.
 - **List `sum` and fixed-width float `dot`.** These keep ordered accumulation, checked integer
   overflow, and a finiteness check, rather than Arrow's wrapping sum.
-- **Three casts.** A float-to-`STRING` cast uses Rust formatting. A `STRING`-to-`DATETIME` cast
-  parses RFC 3339 through chrono. `BOOL`–`DATETIME` casts always yield null.
+- **Conversions.** No conversion calls Arrow's cast. `conversion.rs` owns the accepted text, the
+  ranges, the kernels and the reasons of every `CAST` and `PARSE`, for scalars, list elements and
+  constants, by the rules the reference's [Conversions](./filter-map-functions.md#conversions)
+  tables give. Numeric kernels reuse the checked lanes; text is written through the bounded
+  column builder. Turning checked digits into the closest float stays with `lexical-core`, the
+  reader Arrow's parsing used, integer text is written by `itoa`, and RFC 3339 instants are read
+  and written by chrono; the module checks each result's range.
 - **UTC `date_part`.** It reads the column as a zoneless timestamp, so Arrow does not convert every
   lane through an offset.
 
@@ -1016,9 +1035,11 @@ records the generated instructions and interleaved Criterion rounds of the expli
   produce a required Boolean for each lane. A prepared membership set records whether it includes
   null. The kernel selects the lookup strategy once per batch and adjusts the result bitmap in
   place for missing values.
-- **Cast failures.** A strict cast runs Arrow's safe cast, which nulls a value it cannot convert. It
-  then reports the rows that became null without being null in the input, and skips that check
-  when the null counts are equal. `TRY_CAST` and `TRY_PARSE` keep those nulls silently.
+- **Conversion failures.** A conversion checks each value before its column is built. A row whose
+  value does not convert is null above the default value of its type, and the kernel returns the
+  failed rows as a bitmap, so a batch whose values all convert allocates none. `CAST` and `PARSE`
+  build a reason for each failed row by reading that row's value again; `TRY_CAST` and
+  `TRY_PARSE` keep the nulls silently.
 - **NaN.** Comparisons are IEEE 754 everywhere except list `min` and `max`. An `IN` set stores
   floats by bit pattern after canonicalizing `-0.0`, and never matches NaN.
 - **Overflow.** Integer overflow, division by zero, and `MIN / -1` fail their lane. Datetime results
@@ -1145,14 +1166,16 @@ The reference owns each family's contract. These notes describe its implementati
   integer.
   - A network is a network and mask pair, so containment is one mask and compare.
   - URLs parse with the `url` crate, and the functions never resolve a host or fetch anything.
-- **Conversions.** All four functions share the compiled conversion kernels. `CAST` selects
-  value conversion and `PARSE` selects text reading during validation. A `STRING` read as a
-  number follows Arrow's parser.
+- **Conversions.** All four functions share the compiled conversion kernels of `conversion.rs`.
+  `CAST` selects value conversion and `PARSE` selects text reading during validation, and the
+  operand's type names the operation at run time, since only `PARSE` reads `STRING`.
   - `CastTarget::between` alone decides which pairs of types convert. Validation, compilation and
     constant set elements use its operation-specific pair check, so a refused pair has one `CastRefusal` with one message.
   - A list cast compiles to a `ListCast` plan prepared once from the validated pair. The plan holds
     each level's container change and the item field it converts to, and the element conversion.
-  - The kernel converts the innermost child values with the scalar conversion. It then rebuilds
+  - The kernel converts the innermost child values with the scalar conversion, and a row with a
+    failed element reports the first such element's reason, marked as a list element. It then
+    rebuilds
     each level from the input's offsets and validity, reusing the element values when their type
     is unchanged. It gathers by index only when a row fails or a null row's layout is one the
     target cannot keep, such as a `VEC` hiding elements that do not convert.
@@ -1498,7 +1521,10 @@ unrecognized frame fails validation, and stored state outside the current namesp
 recreated. The count contract is defined in [Archived Counts](./typed-states.md#archived-counts).
 
 A snapshot from an earlier incarnation of the branch restores an empty window and marks it for
-publication, so a late checkpoint of a previous lifetime cannot restore its panes. Otherwise,
+publication, so a late checkpoint of a previous lifetime cannot restore its panes. A snapshot from a
+later incarnation also restores an empty window, but stays published for the branch it belongs to;
+[The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) states
+when each happens. Its header alone names its incarnation, so neither opens its sections. Otherwise,
 restoring checks that the snapshot's sequences are consecutive, that its input schema matches, and
 that every row belongs to this branch. It then re-admits every row in order. That rebuilds every
 exact structure and every sketch pane from the rows themselves, then reapplies any delayed
@@ -1575,9 +1601,9 @@ refuse the type and carry it in a later change, as the codecs, WASM guests and U
    archive of an earlier variant is read as the new one.
 4. **The VM.** Add its register type and `TypedArray` variant through `with_typed_registers!`, its
    comparisons, its place in the ordered types if it orders, its set elements, list item
-   selection and extremes, window ordering, and the conversions it performs or refuses. Decide
-   every catch-all arm the type would otherwise fall into in silence: a generic array, the cast
-   kernel, a JSON target.
+   selection and extremes, window ordering, and the conversions it performs or refuses, with
+   their rules in `conversion.rs`. Decide every catch-all arm the type would otherwise fall into
+   in silence: a generic array, a conversion kernel, a JSON target.
 5. **Runtime values.** Add the `RuntimeValue` variant with its remote, serializable, backup and
    key-text forms, its retained size, the reverse Arrow mapping, the IPC field layouts a peer's
    stream is held to, the client Row encoder, deduplication and reorder key parts, and window
@@ -1661,7 +1687,8 @@ Treat this as the checklist for a new builtin, or for a new family.
 6. **Choose arm execution.** Use `SelectedRows` for work costing well above a few nanoseconds per
    row, and for any text sized by an argument. Use `WholeBatch` for vectorized kernels.
 7. **Keep errors typed.** Add a `SideErrorReason` variant with typed fields and its `ErrorCode`.
-   Format nothing per row, and never include an argument's value in a reason. A failure of the
+   Format nothing per row, and never include an argument's value in a reason; only a conversion's
+   reason shows a value, and only one its operand discloses. A failure of the
    batch as a whole extends `RuntimeError` and propagates through `error-stack`.
 8. **Preserve the invariants.**
    - no implicit conversion
