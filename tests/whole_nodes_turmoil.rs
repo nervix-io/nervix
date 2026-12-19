@@ -377,6 +377,22 @@ fn whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives()
 }
 
 #[test]
+fn whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost() {
+    Scenario {
+        name: "a failover names the rows and records no replica keeps",
+        fault_plan: "crash the node that owns a reorderer and a correlator holding rows of two \
+                     branches, and a junction beside them, while the leader and the third node \
+                     stay live",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::UnreplicatedState)
+    });
+}
+
+#[test]
 fn whole_nodes_complete_waiting_barriers_through_held_progress_exchanges() {
     for (fault, plan) in [
         (
@@ -478,6 +494,7 @@ enum Check {
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     BranchFollowing,
+    UnreplicatedState,
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
 }
@@ -726,6 +743,7 @@ impl Fixture {
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
+            | Check::UnreplicatedState
             | Check::Listener(_)
             | Check::ClockAttachment(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
@@ -915,6 +933,10 @@ async fn exercise(
         }
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
+        }
+        Check::UnreplicatedState => {
+            return unreplicated_state_plan(trace, [&first, &second, &third], &faults, &leader)
+                .await;
         }
         Check::Admission(_) => unreachable!("admission starts the newcomer after the fault"),
         Check::Barrier(fault) => {
@@ -2648,6 +2670,207 @@ async fn branch_following_plan(
         format!("{follower} deleted acme's row once the held removal arrived"),
     );
     Ok(())
+}
+
+/// A reorderer whose route holds every row it releases until an hourly flush, a correlator that
+/// holds every record until a partner that never comes, and a junction beside them. Detached, the
+/// two answer a row's share once they hold it, so a publication ends while they hold its rows.
+const HOLDING_GRAPH: &str = "
+    CREATE SCHEMA tenant_event ( tenant STRING, value I64 );
+    CREATE SCHEMA tenant_branch ( tenant STRING );
+    CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 16 EVICT LRU;
+    CREATE RELAY incoming SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY answers SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY ordered SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY paired SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY routed SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE CLIENT PRODUCER INGESTOR tenant_in FROM SCHEMA tenant_event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+    CREATE REORDERER held FROM incoming DETACHED BY input.value MAX TIME 10m
+        PARAMETRIZED BY by_tenant
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+    CREATE CORRELATOR pairs LEFT FROM incoming RIGHT FROM answers DETACHED
+        CORRELATE WHERE left.value = right.value MATCH EARLIEST MAX TIME 1h
+        ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY by_tenant
+        TO paired SET tenant = left.tenant, value = left.value FLUSH IMMEDIATE;
+    CREATE JUNCTION route FROM incoming PARAMETRIZED BY by_tenant
+        TO routed INHERIT ALL FLUSH IMMEDIATE;
+";
+
+/// The graph nodes of [`HOLDING_GRAPH`] the plan moves onto the node it loses, each as its
+/// `RELOCATE` names its kind and as `SHOW CLUSTER STATUS` does.
+const HOLDING_NODES: [(&str, &str, &str); 3] = [
+    ("REORDERER", "reorderer", "held"),
+    ("CORRELATOR", "correlator", "pairs"),
+    ("JUNCTION", "junction", "route"),
+];
+
+/// Loses the node that owns a reorderer, a correlator and a junction while the first two hold rows
+/// of two branches. The leader's status names the reorderer's rows and the correlator's records
+/// among the states the failover reset, because no replica keeps them, and names no such state for
+/// the junction, which keeps none.
+async fn unreplicated_state_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; 3],
+    faults: &mpsc::Sender<FaultRequest>,
+    leader: &ClusterNodeName,
+) -> io::Result<()> {
+    let Some(owner) = NODES.into_iter().find(|name| *name != leader.as_str()) else {
+        return Err(io::Error::other(
+            "the three simulated nodes leave none beside the leader",
+        ));
+    };
+    let leader_session = sessions[NODES
+        .into_iter()
+        .position(|name| name == leader.as_str())
+        .assured("the leader is one of the simulated nodes")];
+    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    for session in sessions {
+        session.set_domain(Some(domain())).await;
+    }
+    command(leader_session, "BEGIN;").await?;
+    command(leader_session, HOLDING_GRAPH).await?;
+    command(leader_session, "COMMIT;").await?;
+    command(leader_session, "START;").await?;
+    for (keyword, kind, name) in HOLDING_NODES {
+        command(
+            leader_session,
+            &format!("RELOCATE {keyword} {name} ONTO NODE {owner} IGNORE PREFERENCES;"),
+        )
+        .await?;
+        let placed = format!("owner={owner}");
+        wait_for_status_line(
+            leader_session,
+            kind,
+            name,
+            &format!("placed on {owner}"),
+            |fields| fields.contains(&placed.as_str()),
+        )
+        .await?;
+    }
+    for (tenant, value) in [("acme", 1), ("beta", 1), ("acme", 2), ("beta", 2)] {
+        publish_tenant(leader_session, tenant, value).await?;
+    }
+    wait_for_held_rows(leader_session, "REORDERER held", 4).await?;
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", 4).await?;
+    trace.record(
+        "observer",
+        format!("the reorderer and the correlator on {owner} hold the rows of acme and beta"),
+    );
+    request(faults, Fault::Crash(owner)).await?;
+    trace.record("observer", format!("crashed {owner}"));
+    let transition = format!("transition_from={owner}");
+    for (kind, name, reset) in [
+        ("reorderer", "held", "reorderer_rows:no_replica"),
+        ("correlator", "pairs", "correlator_records:no_replica"),
+    ] {
+        wait_for_status_line(
+            leader_session,
+            kind,
+            name,
+            &format!("taken over from {owner} resetting {reset}"),
+            |fields| {
+                fields.contains(&transition.as_str())
+                    && fields.contains(&"state_recovery=reset")
+                    && status_resets(fields).contains(&reset)
+            },
+        )
+        .await?;
+    }
+    let junction = wait_for_status_line(
+        leader_session,
+        "junction",
+        "route",
+        &format!("taken over from {owner}"),
+        |fields| fields.contains(&transition.as_str()),
+    )
+    .await?;
+    let fields = junction.split_whitespace().collect::<Vec<_>>();
+    let unreplicated = status_resets(&fields)
+        .into_iter()
+        .filter(|reset| reset.ends_with(":no_replica"))
+        .collect::<Vec<_>>();
+    if !unreplicated.is_empty() {
+        return Err(io::Error::other(format!(
+            "the junction's failover names state no replica keeps: {unreplicated:?}"
+        )));
+    }
+    trace.record(
+        "observer",
+        "the failover named the rows and records no replica kept, and nothing for the junction",
+    );
+    Ok(())
+}
+
+/// Waits until the leader's `SHOW CLUSTER STATUS` line of the scheduled graph node `kind` `name`
+/// satisfies `reported`, and returns that line. `expected` names what the wait is for.
+async fn wait_for_status_line(
+    client: &Client,
+    kind: &str,
+    name: &str,
+    expected: &str,
+    reported: impl Fn(&[&str]) -> bool,
+) -> io::Result<String> {
+    let domain_field = format!("domain={DOMAIN}");
+    let kind_field = format!("kind={kind}");
+    let name_field = format!("name={name}");
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, "SHOW CLUSTER STATUS;").await {
+                for line in outcome.message.lines() {
+                    let Some(line) = line.trim().strip_prefix("- ") else {
+                        continue;
+                    };
+                    let fields = line.split_whitespace().collect::<Vec<_>>();
+                    if fields.contains(&domain_field.as_str())
+                        && fields.contains(&kind_field.as_str())
+                        && fields.contains(&name_field.as_str())
+                        && reported(&fields)
+                    {
+                        return line.to_owned();
+                    }
+                }
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("the {kind} {name} was never reported {expected}")))
+}
+
+/// The `component:cause` entries of a status line's `resets=` field, none when it names no reset.
+fn status_resets<'a>(fields: &[&'a str]) -> Vec<&'a str> {
+    let Some(resets) = fields
+        .iter()
+        .find_map(|field| field.strip_prefix("resets="))
+    else {
+        return Vec::new();
+    };
+    resets.split(',').collect()
+}
+
+/// Waits until `node`, a kind and a name such as `REORDERER held`, reports holding `rows` rows.
+async fn wait_for_held_rows(client: &Client, node: &str, rows: u64) -> io::Result<()> {
+    let statement = format!("SHOW {node} STATE;");
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, &statement).await
+                && let Some(state) = outcome.state
+                && let StateInspectionResult::Page(page) = state.result
+                && page.counts.rows == rows
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("the {node} never held {rows} rows")))
 }
 
 async fn publish_tenant(client: &Client, tenant: &str, value: i64) -> io::Result<()> {

@@ -4,7 +4,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::Entropy;
 use nervix_models::{
     CreateGenerator, DomainSchedule, EntityGateTargets, Model, ModelKind, ModelName,
-    NodeParametrization, NodeRef, ProcessorOutputs, RelayName, ScheduledNode, SchemaFingerprint,
+    NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, ProcessorOutputs, RelayName,
+    ScheduledDomain, ScheduledNode, SchemaFingerprint, Unit,
 };
 use nonzero_ext::nonzero;
 
@@ -87,6 +88,47 @@ fn phase(closes: &[&str], drains: &[NodeRef]) -> EntityHoldPhase {
     EntityHoldPhase {
         relays: relays(closes),
         targets: EntityGateTargets::Entities(drains.to_vec()),
+    }
+}
+
+/// The domain `models` make up, its units placed on no node.
+fn scheduled_domain(domain: nervix_models::DomainName, models: Vec<Model>) -> ScheduledDomain {
+    ScheduledDomain::new(
+        domain,
+        models
+            .into_iter()
+            .map(|model| NodeSchedule::new(model, SchemaFingerprint::from_digest([0; 32]))),
+        Vec::new(),
+    )
+}
+
+/// The single unit of each of `nodes`.
+fn single_units(nodes: &[NodeRef]) -> Vec<NodeUnitRef> {
+    nodes
+        .iter()
+        .map(|node| NodeUnitRef::new(node.clone(), Unit::SINGLE))
+        .collect()
+}
+
+/// What a planned move of the single units of `moved` and of `reader` holds, and the order it
+/// closes it in, in a domain that runs `nodes`.
+fn move_hold(case: &str, nodes: &str, moved: &[NodeRef]) -> Hold {
+    let (domain, models) = example_graph_models(case, &format!("{BASE}{nodes}"));
+    let domain = scheduled_domain(domain, models);
+    let mut moved = moved.to_vec();
+    moved.push(node(ModelKind::Junction, "reader"));
+    let plan =
+        EntityGatePlan::for_ownership_handoff(Some(&domain), Some(&domain), single_units(&moved));
+    Hold {
+        relays: plan.relays().to_vec(),
+        order: plan.hold_order(Some(&domain.schedule)),
+    }
+}
+
+fn move_phase(closes: &[&str], drains: &[NodeRef]) -> EntityHoldPhase {
+    EntityHoldPhase {
+        relays: relays(closes),
+        targets: EntityGateTargets::Units(single_units(drains)),
     }
 }
 
@@ -308,13 +350,203 @@ fn a_generator_drains_once_the_relay_it_samples_is_closed() {
     );
 }
 
+#[test]
+fn a_move_closes_everything_at_once_when_no_moved_node_delivers_into_its_hold() {
+    let changed = node(ModelKind::Junction, "changed");
+
+    let hold = move_hold(
+        "apart",
+        "CREATE JUNCTION changed FROM input UNPARAMETRIZED TO aside INHERIT ALL FLUSH IMMEDIATE;",
+        &[changed],
+    );
+
+    assert_eq!(
+        hold.relays,
+        relays(&["input"]),
+        "only the moved `changed` writes into `aside`, so it stays open"
+    );
+    assert_eq!(hold.order, EntityHoldOrder::default());
+}
+
+/// A node the move leaves alone writes into `aside`, so the move holds it. The moved `changed`
+/// drains first, whichever way it writes into `aside`, and `aside` closes with the whole hold, since
+/// only `reader` reads it and the whole hold drains `reader`.
+#[test]
+fn a_relay_another_node_writes_into_closes_once_the_moved_node_has_drained_however_it_writes() {
+    for (way, kind, moved, closes) in [
+        (
+            "a route",
+            ModelKind::Junction,
+            "CREATE JUNCTION changed FROM input UNPARAMETRIZED
+               TO aside INHERIT ALL FLUSH IMMEDIATE;",
+            &["input"][..],
+        ),
+        (
+            "a route's error arm",
+            ModelKind::Junction,
+            "CREATE JUNCTION changed FROM input UNPARAMETRIZED
+               TO other INHERIT ALL FLUSH IMMEDIATE
+               ON ANY ERROR SEND TO aside SET k = input.k, v = input.v;",
+            &["input"][..],
+        ),
+        (
+            "the node's own error arm",
+            ModelKind::Junction,
+            "CREATE JUNCTION changed FROM input FILTER WHERE 10 / input.v > 0 UNPARAMETRIZED
+               ON EVALUATION ERROR SEND TO aside SET k = input.k, v = input.v
+               TO other INHERIT ALL FLUSH IMMEDIATE;",
+            &["input"][..],
+        ),
+        (
+            "an emitter's error arm",
+            ModelKind::Emitter,
+            "CREATE CLIENT CONSUMER EMITTER changed FROM input TO SCHEMA rec
+               MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+               INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
+               ON REJECTED ERROR SEND TO aside SET k = input.k, v = input.v;",
+            &["input"][..],
+        ),
+        (
+            "a correlation timeout",
+            ModelKind::Correlator,
+            "CREATE CORRELATOR changed LEFT FROM input RIGHT FROM second_input
+               CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+               ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
+               TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;",
+            &["input", "second_input"][..],
+        ),
+    ] {
+        let changed = node(kind, "changed");
+
+        let hold = move_hold(
+            way,
+            &format!("{KEPT}{moved}"),
+            std::slice::from_ref(&changed),
+        );
+
+        let mut held = vec!["aside"];
+        held.extend(closes);
+        assert_eq!(hold.relays, relays(&held), "{way}");
+        assert_eq!(
+            hold.order.phases(),
+            [move_phase(closes, &[changed])],
+            "{way}: what the moved node holds leaves it while `aside` is still open"
+        );
+    }
+}
+
+/// Only `late` reads `second_input`, and the whole hold drains `late`, so no phase closes it: a phase
+/// that closed it would fence it although none of the units the phase drains reads it.
+#[test]
+fn a_relay_closes_with_the_first_moved_node_that_reads_it() {
+    let changed = node(ModelKind::Junction, "changed");
+    let late = node(ModelKind::Junction, "late");
+    let nodes = format!(
+        "{KEPT}
+         CREATE JUNCTION changed FROM input UNPARAMETRIZED TO aside INHERIT ALL FLUSH IMMEDIATE;
+         CREATE JUNCTION late FROM second_input UNPARAMETRIZED TO other INHERIT ALL FLUSH \
+         IMMEDIATE;"
+    );
+
+    let moved = move_hold("late reader", &nodes, &[changed.clone(), late.clone()]);
+    assert_eq!(moved.relays, relays(&["aside", "input", "second_input"]));
+    assert_eq!(
+        moved.order.phases(),
+        [move_phase(&["input"], std::slice::from_ref(&changed))]
+    );
+
+    let altered = hold("late reader", &nodes, &[changed.clone(), late]);
+    assert_eq!(
+        altered.order.phases(),
+        [phase(&["input", "second_input"], &[changed])],
+        "an alteration still closes every relay as early as its order allows"
+    );
+}
+
+/// `source` writes `input`, which `changed` reads, and `changed` writes into `aside`, which `kept`
+/// writes into too.
+#[test]
+fn moved_ingestors_drain_first_only_when_their_rows_reach_the_hold() {
+    let source = node(ModelKind::Ingestor, "source");
+    let changed = node(ModelKind::Junction, "changed");
+    let nodes = format!(
+        "{KEPT}{SOURCE}
+         CREATE JUNCTION changed FROM input UNPARAMETRIZED TO aside INHERIT ALL FLUSH IMMEDIATE;"
+    );
+
+    let both = move_hold("source", &nodes, &[source.clone(), changed.clone()]);
+    assert_eq!(
+        both.relays,
+        relays(&["aside"]),
+        "only the moved `source` writes into `input`"
+    );
+    assert_eq!(
+        both.order.phases(),
+        [
+            move_phase(&[], std::slice::from_ref(&source)),
+            move_phase(&[], &[changed]),
+        ]
+    );
+
+    let source_alone = move_hold("source alone", &nodes, std::slice::from_ref(&source));
+    assert_eq!(source_alone.relays, relays(&["aside"]));
+    assert_eq!(
+        source_alone.order.phases(),
+        [move_phase(&[], std::slice::from_ref(&source))],
+        "the rows of `source` reach `aside` through `changed`, which stays where it is"
+    );
+
+    let apart = move_hold(
+        "source apart",
+        &format!("{KEPT}{SOURCE}"),
+        std::slice::from_ref(&source),
+    );
+    assert_eq!(apart.relays, relays(&["aside"]));
+    assert_eq!(
+        apart.order,
+        EntityHoldOrder::default(),
+        "no row of `source` reaches `aside`, so it drains under the whole hold"
+    );
+}
+
+#[test]
+fn a_move_phase_drains_only_the_units_the_move_moves() {
+    let changed = node(ModelKind::Junction, "changed");
+    let reader = node(ModelKind::Junction, "reader");
+    let (domain, models) = example_graph_models(
+        "partition",
+        &format!(
+            "{BASE}{KEPT}
+             CREATE JUNCTION changed FROM input UNPARAMETRIZED
+               TO aside INHERIT ALL FLUSH IMMEDIATE;"
+        ),
+    );
+    let schedule = scheduled(domain, models);
+    let moved = [
+        NodeUnitRef::new(changed.clone(), Unit::partition(1)),
+        NodeUnitRef::new(reader, Unit::SINGLE),
+    ];
+
+    let order = EntityHoldOrder::plan_move(&schedule, &moved, &relays(&["aside", "input"]));
+
+    assert_eq!(
+        order.phases(),
+        [EntityHoldPhase {
+            relays: relays(&["input"]),
+            targets: EntityGateTargets::Units(vec![NodeUnitRef::new(changed, Unit::partition(1))]),
+        }]
+    );
+}
+
 /// The relays a generated graph's nodes read and write. A node writes only into relays that come
 /// after every one it takes its work from, so no generated graph has a loop, and which relays a
 /// node reads has nothing to do with its name.
 const GENERATED_RELAYS: [&str; 6] = ["r0", "r1", "r2", "r3", "r4", "r5"];
 
-/// A running graph without a loop, and the nodes of it an alteration affects.
+/// A running graph without a loop, and the nodes of it an alteration affects, or a planned move
+/// moves.
 struct GeneratedAlteration {
+    domain: ScheduledDomain,
     schedule: DomainSchedule,
     affected: Vec<NodeRef>,
 }
@@ -358,8 +590,10 @@ impl GeneratedAlteration {
             }
             models.push(model);
         }
+        let domain = scheduled_domain(named("generated"), models);
         Self {
-            schedule: scheduled(named("generated"), models),
+            schedule: domain.schedule.clone(),
+            domain,
             affected,
         }
     }
@@ -443,13 +677,44 @@ impl GeneratedAlteration {
             .filter(|relay| !self.reached_from([relay.clone()].into()).is_disjoint(&held))
             .collect()
     }
+
+    /// Every node that writes rows into `relay`, whichever way it writes them.
+    fn writers_of(&self, relay: &RelayName) -> BTreeSet<NodeRef> {
+        let mut writers = BTreeSet::new();
+        for node in self.schedule.nodes.values() {
+            for write in node.config.relay_access().writes {
+                if write.relay == relay {
+                    writers.insert(node.identity());
+                }
+            }
+        }
+        writers
+    }
+
+    /// The relays a planned move of the affected nodes has to hold: a moved node takes its work from
+    /// each, and either a node the move leaves alone writes into it or nothing does. A relay only
+    /// moved nodes write into stays open, so what they still hold reaches it.
+    fn relays_a_move_holds(&self) -> BTreeSet<RelayName> {
+        let moved = self.affected.iter().cloned().collect::<BTreeSet<_>>();
+        let mut held = BTreeSet::new();
+        for node in &self.affected {
+            for relay in self.intake(node) {
+                let writers = self.writers_of(&relay);
+                if writers.is_empty() || !writers.is_subset(&moved) {
+                    held.insert(relay);
+                }
+            }
+        }
+        held
+    }
 }
 
 /// A hold empties every affected node without one of them ever waiting at a relay the hold has
 /// closed. Each phase drains nodes that can take nothing more in and whose rows reach no relay
 /// closed so far, and once the phases are over no affected node is left whose rows reach a relay
 /// the whole hold closes. No order needs fewer phases, since every later phase waits for a node of
-/// the phase before it.
+/// the phase before it. A planned move of the same nodes keeps that safety with its own held relays
+/// and narrower phases, which `check_move_of_the_same_nodes` states.
 #[test]
 fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay() {
     bolero::check!()
@@ -503,5 +768,76 @@ fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay()
                     "{node:?} would wait at a relay the whole hold closes after {order:?}"
                 );
             }
+            check_move_of_the_same_nodes(&alteration);
         });
+}
+
+/// A planned move of the affected nodes empties every one of them without one ever waiting at a
+/// relay its hold has closed, and no phase holds more than the move does. Each phase drains moved
+/// nodes that take nothing more in, from a closed relay or from one only moved nodes drained before
+/// write into, and whose rows reach no relay closed so far; it closes only relays one of those nodes
+/// reads, and only their moved units. Once the phases are over no moved node is left whose rows
+/// reach a relay the whole hold closes.
+fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
+    let units = single_units(&alteration.affected);
+    let plan = EntityGatePlan::for_ownership_handoff(
+        Some(&alteration.domain),
+        Some(&alteration.domain),
+        units.clone(),
+    );
+    let units = units.into_iter().collect::<BTreeSet<_>>();
+    let held = plan.relays().iter().cloned().collect::<BTreeSet<_>>();
+    assert_eq!(held, alteration.relays_a_move_holds());
+
+    let order = plan.hold_order(Some(&alteration.schedule));
+    let mut closed = BTreeSet::new();
+    let mut drained = BTreeSet::new();
+    for phase in order.phases() {
+        let EntityGateTargets::Units(targets) = phase.targets() else {
+            panic!("{order:?} holds whole nodes in a move of units");
+        };
+        let nodes = phase.targets().entities();
+        for target in targets {
+            assert!(
+                units.contains(target),
+                "{target:?} does not move in {order:?}"
+            );
+        }
+        for relay in phase.relays() {
+            assert!(held.contains(relay), "{order:?} closes {relay:?} unplanned");
+            assert!(closed.insert(relay.clone()), "{relay:?} closes twice");
+            let mut read = false;
+            for node in &nodes {
+                if alteration.intake(node).contains(relay) {
+                    read = true;
+                }
+            }
+            assert!(
+                read,
+                "{order:?} closes {relay:?} before a node it drains reads it"
+            );
+        }
+        for node in &nodes {
+            for relay in alteration.intake(node) {
+                let written_by_drained_alone = alteration.writers_of(&relay).is_subset(&drained);
+                assert!(
+                    closed.contains(&relay) || written_by_drained_alone,
+                    "{node:?} still takes rows in from {relay:?} in {order:?}"
+                );
+            }
+            assert!(
+                alteration.reached_by(node).is_disjoint(&closed),
+                "{node:?} waits at a relay {order:?} has closed"
+            );
+        }
+        for node in nodes {
+            assert!(drained.insert(node), "a node drains once in {order:?}");
+        }
+    }
+    for node in &alteration.affected {
+        assert!(
+            drained.contains(node) || alteration.reached_by(node).is_disjoint(&held),
+            "{node:?} would wait at a relay the whole hold closes after {order:?}"
+        );
+    }
 }
