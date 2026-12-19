@@ -779,7 +779,7 @@ impl SessionServiceImpl {
         let state = self.inner.consensus.current_runtime_state().await;
         let udf_signatures = match state.schedule.domain(domain) {
             Some(scheduled) => domain_udf_signatures(&scheduled.schedule),
-            None => UdfSignatures::default(),
+            None => Default::default(),
         };
         let layout = self
             .prepared_processor_layout(
