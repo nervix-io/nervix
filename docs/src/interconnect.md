@@ -1169,7 +1169,7 @@ peers.
 
 A coordinator that waits for nodes to reach a state asks each node once, and asks them all at
 once, over the drain exchange: an ordered duplex stream it keeps to each peer while it has a
-question outstanding there. The exchange carries six kinds of question, each with its own
+question outstanding there. The exchange carries seven kinds of question, each with its own
 coordination identity. A question either settles, and the node answers it once it reaches the
 asked state, or stands, and the node announces each new reading until the coordinator withdraws
 it:
@@ -1196,14 +1196,21 @@ it:
   Stop](./shutdown.md#a-domains-stop) owns the steps.
 - **Stop report.** Settles once the node's teardown of the stopped domain ended, with what it cut,
   or at once when the node holds no report for that stop.
+- **Partition transition.** Settles once every unit the question names, which the leader's
+  committed schedule runs on the node, publishes holdings in the parametrizer's epoch that hold,
+  claim and park no key outside their partition, with those holdings. The leader asks each node
+  that runs a unit of the parametrizer's keyed entities once per transition and retires the
+  transition when every node answered, as [Changing The Partition
+  Count](./relay.md#changing-the-partition-count) describes.
 
 The node holds each question registered with the owners of what it reads before it reads them, so
 the state changing between its read and its wait still wakes it, and it streams each new reading as
 progress. While it holds a paused domain's question, a cut's quiet step or a stop's release step, it
 drives the force flushes that release the work it holds, including work another node's flush sends
 it after its own part drained; a standing question is how the coordinator keeps every node doing so
-until the last one drains. It takes a backup cut's, a drop report's or a stop's question only from
-a coordinator it sees leading, and holds the question until it does. Answering never installs runtime state.
+until the last one drains. It takes a backup cut's, a drop report's, a stop's or a partition
+transition's question only from a coordinator it sees leading, and holds the question until it
+does. Answering never installs runtime state.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a
 coordinator's questions to that peer, leaving the liveness subquota to probes. Cancelling or

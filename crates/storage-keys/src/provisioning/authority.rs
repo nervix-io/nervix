@@ -5,7 +5,7 @@
 //! - **Owns.** The [`WrappingAuthority`] trait, its refusals, the secret an authority generates and
 //!   the [`Authority`] that dispatches to each supported kind.
 //! - **Depends on.** The crypto boundary's randomness and fixed-width secrets, the wrapped
-//!   document's records and the local, AWS KMS and Azure authorities.
+//!   document's records and the local, AWS KMS, Google Cloud KMS and Azure Key Vault authorities.
 //! - **Must not know.** Documents on disk, configuration files, command lines or runtime policy.
 //!
 //! A key service joins by implementing [`WrappingAuthority`] and a variant of [`Authority`]; the
@@ -21,6 +21,7 @@ use thiserror::Error;
 use super::{
     aws_kms::AwsKmsAuthority,
     azure::AzureAuthority,
+    google_cloud_kms::GoogleCloudKmsAuthority,
     local::LocalAuthority,
     wrapped::{Association, AuthorityRecord, WrappedSecret},
 };
@@ -41,6 +42,10 @@ pub enum AuthorityError {
     /// The wrapped secret is not of a form this authority produces.
     #[error("a wrapped secret of {length} bytes is not of a form this key's authority produces")]
     MalformedWrappedSecret { length: usize },
+    /// The key service's answer failed the checks of its integrity or of the key it names, and
+    /// trying again did not repair it.
+    #[error("the key service's answer failed its integrity checks")]
+    Unverified,
 }
 
 /// A fresh secret and its wrapped form.
@@ -90,6 +95,7 @@ pub trait WrappingAuthority: Send + Sync {
 pub enum Authority {
     Local(LocalAuthority),
     AwsKms(AwsKmsAuthority),
+    GoogleCloudKms(Box<GoogleCloudKmsAuthority>),
     AzureKeyVault(Box<AzureAuthority>),
 }
 
@@ -98,6 +104,7 @@ impl WrappingAuthority for Authority {
         match self {
             Self::Local(local) => local.record(),
             Self::AwsKms(aws) => aws.record(),
+            Self::GoogleCloudKms(google) => google.record(),
             Self::AzureKeyVault(azure) => azure.record(),
         }
     }
@@ -110,6 +117,7 @@ impl WrappingAuthority for Authority {
         match self {
             Self::Local(local) => local.wrap(secret, association).await,
             Self::AwsKms(aws) => aws.wrap(secret, association).await,
+            Self::GoogleCloudKms(google) => google.wrap(secret, association).await,
             Self::AzureKeyVault(azure) => azure.wrap(secret, association).await,
         }
     }
@@ -122,6 +130,7 @@ impl WrappingAuthority for Authority {
         match self {
             Self::Local(local) => local.unwrap(wrapped, association).await,
             Self::AwsKms(aws) => aws.unwrap(wrapped, association).await,
+            Self::GoogleCloudKms(google) => google.unwrap(wrapped, association).await,
             Self::AzureKeyVault(azure) => azure.unwrap(wrapped, association).await,
         }
     }
@@ -130,6 +139,7 @@ impl WrappingAuthority for Authority {
         match self {
             Self::Local(local) => local.generate(association).await,
             Self::AwsKms(aws) => aws.generate(association).await,
+            Self::GoogleCloudKms(google) => google.generate(association).await,
             Self::AzureKeyVault(azure) => azure.generate(association).await,
         }
     }

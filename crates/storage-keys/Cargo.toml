@@ -42,7 +42,15 @@ azure_core = { workspace = true, features = ["reqwest", "tokio"] }
 azure_identity = { workspace = true, features = ["tokio"] }
 base64 = { workspace = true }
 bytes = { workspace = true }
+crc = { workspace = true }
 error-stack = { workspace = true }
+googleapis-tonic-google-cloud-kms-v1 = { workspace = true }
+http = { workspace = true }
+hyper-util = { workspace = true, features = [
+  "client-legacy",
+  "http1",
+  "tokio",
+] }
 meticulous = { workspace = true }
 nervix-crypto = { workspace = true }
 nervix-dns = { workspace = true }
@@ -57,9 +65,12 @@ serde_json = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util"] }
+tonic = { workspace = true }
+tower-http = { workspace = true, features = ["auth"] }
 url = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }
 webpki-roots = { workspace = true }
+yup-oauth2 = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
