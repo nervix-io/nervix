@@ -1473,6 +1473,7 @@ CREATE HTTP REQUEST INGESTOR <name>
   (METHOD 'GET')
   [HEADERS { 'accept' = 'application/json' }]
   [MAX BODY SIZE 1MiB]
+  (ON RESPONSE 2xx OK ON RESPONSE ANY RETRY)
   (EVERY 1s)
   MODE <mode>
   ON QUIESCE <quiesce>
@@ -1487,7 +1488,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Reference | HTTP client |
 | Locator and validation rule | Not offered: The client's endpoint URL names the polled resource, its path and query included, so this body has no separate external-name locator. |
 | Modes (complete bodies after MODE) | NO ACK |
-| Options in statement order | `METHOD 'GET'` (string literal); required<br>`HEADERS { 'accept' = 'application/json' }` (named string literals or client secrets); optional; omitted when unset<br>`MAX BODY SIZE 1MiB` (byte size); optional; default 16MiB<br>`EVERY 1s` (duration); required |
+| Options in statement order | `METHOD 'GET'` (string literal); required<br>`HEADERS { 'accept' = 'application/json' }` (named string literals or client secrets); optional; omitted when unset<br>`MAX BODY SIZE 1MiB` (byte size); optional; default 16MiB<br>`ON RESPONSE 2xx OK ON RESPONSE ANY RETRY` (ordered status arms ending with ANY); required<br>`EVERY 1s` (duration); required |
 | Headers | `read_header`, `read_headers`; `repeats_by_name`, lowercase names: every value of a name, together and in the order written; the order of different names is not declared; a name is recorded in ASCII lowercase, so names that differ only in letter case are one name |
 | Connector events | None declared. |
 | Instancing | single |
@@ -1501,7 +1502,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | none |
 | Acknowledgement confirmation | none |
-| Buffers | response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>the response body, with a codec that reads it whole: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again<br>one value of the response body and the bytes the transport delivered after it, with a codec that reads it value by value: set by MAX BODY SIZE; when exceeded, ends the payload at that value as a decode rejection; the values before it stay sent and nothing after it is read<br>response bodies retained during a BUFFER pause, per node and ingestor, a body read value by value read whole while it fits: set by ON QUIESCE BUFFER MAX SIZE; when full, drops and counts what does not fit |
+| External outcomes | statement: the statement's arms name the outcome of every answer, in written order, the last arm every answer the others do not name; the entity declares no outcome of its own |
+| Buffers | response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>the response body, with a codec that reads it whole: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again<br>one value of the response body and the bytes the transport delivered after it, with a codec that reads it value by value: set by MAX BODY SIZE; when exceeded, ends the payload at that value as a decode rejection; the values before it stay sent and nothing after it is read<br>the body of an answer the ON RESPONSE arms refuse, read whole for its error's payload, with either codec: set by MAX BODY SIZE; when exceeded, the error reaches its arms without a payload<br>response bodies retained during a BUFFER pause, per node and ingestor, a body read value by value read whole while it fits: set by ON QUIESCE BUFFER MAX SIZE; when full, drops and counts what does not fit |
 | Network waits | a request and the redirects it follows: name resolution, connection, TLS and each response, up to the final response's head with a codec that reads the body value by value, and the whole body with one that reads it whole: `timeout_ms`; required<br>each next bytes of a body read value by value, not counting time Nervix is not reading: `idle_timeout_ms`; required |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused.<br>Redirects and proxies require the client's explicit opt-in. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER idle_timeout_ms` |
@@ -1541,6 +1543,10 @@ CREATE HTTP REQUEST INGESTOR order_status_poll
   METHOD 'GET'
   HEADERS { 'accept' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
   MAX BODY SIZE 1MiB
+  ON RESPONSE 2xx OK
+  ON RESPONSE 401, 403 MISCONFIGURED
+  ON RESPONSE 404 REFUSED
+  ON RESPONSE ANY RETRY
   EVERY 30s
   MODE NO ACK
   ON QUIESCE SUSPEND
@@ -1576,6 +1582,8 @@ Each poll sends one request, which the statement's options and its client descri
   `ingestor 'order_status_poll' in domain 'shop' cannot use its HEADERS: header 'X-Event' is set more than once`.
 - `MAX BODY SIZE <bytes>` bounds the response body; see
   [HTTP Polling Response Bound](#http-polling-response-bound).
+- `ON RESPONSE <status>, … <outcome>` arms, ending with `ON RESPONSE ANY <outcome>`, are required
+  and say what each answer means; see [HTTP Poll Responses](#http-poll-responses).
 - `EVERY <duration>` is required and sets the cadence; see
   [HTTP Polling Cadence](#http-polling-cadence).
 
@@ -1596,24 +1604,57 @@ open. A poll sends the value only to the client's origin, because it follows a r
 else. Complete serialization keeps the value, as it keeps every client secret, so a backup archive
 holds it; see [Backup And Restore](backup-and-restore.md).
 
-`ALTER HTTP REQUEST INGESTOR` changes the client, method, headers, response bound or cadence
-alone with `SET CLIENT`, `SET METHOD`, `SET|DROP HEADERS`, `SET|DROP MAX BODY SIZE` or `SET EVERY`,
-or all of them together with `SET FROM <complete body>`, and the next poll sends the new request.
+`ALTER HTTP REQUEST INGESTOR` changes the client, method, headers, response bound, response arms
+or cadence alone with `SET CLIENT`, `SET METHOD`, `SET|DROP HEADERS`, `SET|DROP MAX BODY SIZE`,
+`SET ON RESPONSE … ON RESPONSE ANY …` or `SET EVERY`, or all of them together with
+`SET FROM <complete body>`, and the next poll sends the new request. `SET ON RESPONSE` restates the
+whole list of arms.
 
 #### HTTP Poll Responses
 
-The final response of a poll decides what it delivers:
+Services use HTTP statuses differently, so the statement, not Nervix, says what each answer
+means. Its `ON RESPONSE` arms, written between `MAX BODY SIZE` and `EVERY`, are required:
 
-- A `2xx` status other than `204 No Content` delivers the response body as one payload, which the
-  ingestor's codec decodes. An empty body is an empty payload, which the codec decodes or refuses
-  like any other; see [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload). A
-  codec that reads value by value decodes each value of the body as soon as it arrived whole and
-  sends its messages on: a value that is malformed, or larger than `MAX BODY SIZE`, ends the answer
-  there as a decode rejection naming its position, the messages of the values before it stay sent,
-  and nothing after it is read. The poll itself succeeded.
-- `204 No Content` delivers nothing. The poll still succeeded.
-- Every other status fails the poll, a redirect the client does not follow included; see
-  [When An HTTP Poll Fails](#when-an-http-poll-fails).
+```plexus,ignore
+ON RESPONSE <status>[, <status>…] <outcome>
+…
+ON RESPONSE ANY <outcome>
+```
+
+A status is three digits from `100` to `599`, such as `404`, or a whole hundred, such as `4xx`. The
+arms are tried in written order and the first one that names the final status decides; the last
+arm names `ANY`, every status the arms above it leave, and no other arm can. `CREATE` and `ALTER`
+refuse a status outside that range and a status an earlier arm already names, which could never
+decide: write `404` before `4xx`, never after it. `SHOW CREATE` and `DESCRIBE INGESTOR` print the
+arms as written.
+
+| Outcome | What the poll does |
+| --- | --- |
+| `OK` | Delivers the response body as one payload, which the ingestor's codec decodes, whatever the status: an answer the arms call `OK` is data. A `204 No Content` has no body and delivers nothing. The poll succeeded. |
+| `RETRY` | Fails the poll as a transient failure; see [When An HTTP Poll Fails](#when-an-http-poll-fails). The next poll runs at the next due instant, sooner or later as one valid `Retry-After` asks. |
+| `MISCONFIGURED` | Fails the poll as a wrong setup: `DESCRIBE INGESTOR` shows it on its `misconfigured:` line and the next polls wait the ingestor's slowest reconnect backoff, whatever `Retry-After` asks, until a poll succeeds. |
+| `REFUSED` or `REFUSED AS DESTINATION LIMIT` | Raises an error of the class `refused` or `destination_limit` on the ingestor itself, for its own error arms, and takes in nothing; the next poll runs at the next due instant. |
+
+The error of a refused poll has the operation `poll`, a message such as
+`refused poll: the source of the HTTP ingestor refused its poll: HTTP ingestor returned status 404
+Not Found`, and the status as `error.external_code`, such as `404`. Its `error.payload` is the
+response body, read whole within `MAX BODY SIZE`, also with a codec that reads value by value, and
+always sensitive; a body above the bound, or one that could not be read, leaves it null and the
+error still reaches the arms. Its metadata fields and `read_header` read the refused response. An
+arm writes it aside like any other error of the ingestor's own:
+
+```plexus,ignore
+ON REJECTED ERROR SEND TO refused_polls
+  SET status = error.external_code, body = leak_sensitive(error.payload)
+```
+
+Only a final response reaches the arms. A request that could not be sent, its TLS handshake
+included, a response head that did not arrive and a body that failed fail the poll as transient
+failures. A redirect the client follows under its
+`follow_redirects` is never judged, and the response it leads to is; a redirect it does not follow
+is judged by its own status. With a codec that reads value by value, a value that is malformed or
+larger than `MAX BODY SIZE` ends an `OK` answer there as a decode rejection naming its position: the
+messages of the values before it stay sent, and nothing after it is read.
 
 A route reads what answered its payload. `read_header` and `read_headers` read the response's
 header fields under their lowercase names, every value of a repeated name together and in the
@@ -1640,13 +1681,14 @@ occurrences it missed into one poll at the newest due instant.
 
 A poll that cannot deliver its response fails as a whole. `DESCRIBE INGESTOR` shows the failure as
 the ingestor's transient error, in the form `transient error: failed to read from http ingestor:
-<failure>`, and every attached session receives it as a server error. The next poll that succeeds,
-one answered with `204` included, clears it. A failed poll is not sent again: the next poll runs at
+<failure>`, or, for an answer the arms call `MISCONFIGURED`, on its `misconfigured:` line, and every
+attached session receives it as a server error. The next poll that succeeds, one answered with
+`204` included, clears it. A failed poll is not sent again: the next poll runs at
 the next due instant, so the failed instant delivers nothing.
 
-An answer that asks the ingestor to slow down, a `429 Too Many Requests` or a
-`503 Service Unavailable` with one valid `Retry-After` in whole seconds or as an HTTP date, defers
-the next poll to the instant it names, by at most one `EVERY` interval. A poll whose instant
+An answer the arms call `RETRY` with one valid `Retry-After` in whole seconds or as an HTTP date,
+such as a `429 Too Many Requests` or a `503 Service Unavailable` asking the ingestor to slow down,
+defers the next poll to the instant it names, by at most one `EVERY` interval. A poll whose instant
 passed before its due instant runs as usual. One whose instant falls before the due instant after
 it runs at that instant, and its `metadata.polled_at` stays the instant it was due. One whose
 instant falls at or after the due instant after it is dropped, and the poll due then runs. With
@@ -1654,14 +1696,13 @@ instant falls at or after the due instant after it is dropped, and the poll due 
 12:00:15, and 12:00:20 polls as usual; with `Retry-After: 3600`, 12:00:10 is dropped and 12:00:20
 polls. `DESCRIBE INGESTOR` shows the wait on its `server back-off:` line, such as
 `server back-off: Retry-After 1h`, beside the failure whose answer stated it: the two clear
-together, and a later failure replaces both. Any other failing status, and a `Retry-After` read the
-one way [the connector contract](connector-contract.md#back-off-hints) states that reads as none,
-defers nothing.
+together, and a later failure replaces both. An answer the arms call `MISCONFIGURED`, and a
+`Retry-After` read the one way [the connector contract](connector-contract.md#back-off-hints) states
+that reads as none, defers nothing.
 
 | What the poll met | `<failure>` |
 | --- | --- |
-| A status that is neither `2xx` nor a redirect its client follows | `HTTP ingestor returned status 503 Service Unavailable` |
-| A redirect its client does not follow | `HTTP ingestor returned status 302 Found` |
+| A status the arms call `RETRY` or `MISCONFIGURED`, a redirect the client does not follow included | `HTTP ingestor returned status 503 Service Unavailable` |
 | A response above `MAX BODY SIZE`, with a codec that reads the body whole | `HTTP ingestor response exceeds MAX BODY SIZE 1MiB` |
 | A request that could not be sent: a name that did not resolve, a connection or TLS session that failed, or a response head that did not arrive within `timeout_ms` | `failed to send HTTP ingestor request: error sending request`, then the transport's causes, such as `client error (Connect): dns error: error resolving DNS: resolving 'api.example.com' failed: the name does not exist`, `client error (Connect): tcp connect error: Connection refused (os error 111)` or `operation timed out` |
 | With a codec that reads the body value by value, a final response head that did not arrive within `timeout_ms` | `failed to send HTTP ingestor request`, then `receiving the final response head did not finish within timeout_ms 5s` |

@@ -264,6 +264,11 @@ impl Materializer {
                 synthetic_name("label", occurrence)
             )));
         }
+        if label == "http_status" {
+            // Each status an ON RESPONSE arm list names is a new one: a status named twice can
+            // never match the second time, and the arms refuse it.
+            return Ok(Materialized::verbatim(&(404 + occurrence).to_string()));
+        }
         if let Some(filler) = self.literals.get(label) {
             return Ok(Materialized::verbatim(filler));
         }

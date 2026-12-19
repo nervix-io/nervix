@@ -5,8 +5,9 @@
 //!
 //! - **Owns.** Reporting the records a poll could not read, counting header values its connector
 //!   dropped, splitting the messages it did read into intake batches no larger than the bound the
-//!   ingestor's entity declares, starting an ingest group of its own for each batch, and handing an
-//!   answer that arrives as it is read to its arriving intake.
+//!   ingestor's entity declares, starting an ingest group of its own for each batch, handing an
+//!   answer that arrives as it is read to its arriving intake, and offering an answer the outside
+//!   system refused to the ingestor's own error arms.
 //! - **Depends on.** The connector ingestor contract's poll result and the ingestor host's
 //!   unacknowledged intake, quiesce control and ingest group flush.
 //! - **Must not know.** A connector driver, the domain cadence that schedules the poll, or the
@@ -17,7 +18,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_connector::{IngestorPollAnswer, IngestorPollMessage};
+use nervix_connector::{IngestorPollAnswer, IngestorPollMessage, RefusedPollAnswer};
 
 use super::*;
 
@@ -112,6 +113,15 @@ impl RuntimeIngestorHost {
         }
         let messages = match answer {
             IngestorPollAnswer::Messages(messages) => messages,
+            IngestorPollAnswer::Refused(refused) => {
+                // The outside system answered, so the poll is over: its refusal is an error of the
+                // ingestor's own, and nothing of it enters the graph.
+                self.consume_refused_poll(refused, observed_at).await;
+                return Ok(PollIntake {
+                    entered: false,
+                    arriving: None,
+                });
+            }
             IngestorPollAnswer::Arriving(arriving) => {
                 let intake = self.intake_arriving(arriving).await?;
                 self.interactions
@@ -144,6 +154,44 @@ impl RuntimeIngestorHost {
             entered,
             arriving: None,
         })
+    }
+
+    /// Offers the answer `refused` of a poll observed at `observed_at` to the ingestor's own arms,
+    /// as an error of the class the statement gives it and of the operation `poll`.
+    async fn consume_refused_poll(&self, refused: RefusedPollAnswer, observed_at: Timestamp) {
+        let RefusedPollAnswer {
+            class,
+            cause,
+            external_code,
+            payload,
+            headers,
+            metadata,
+        } = refused;
+        let error = RaisedMessageError {
+            reference: nervix_primitives::time::uuid_v7(),
+            class: MessageErrorClass::Rejected(class),
+            message: format!("refused poll: {cause:#}"),
+            operation: MessageErrorOperation::Poll,
+            operation_index: None,
+            fields: SortedSet::new(),
+            occurred_at: observed_at,
+            external_code,
+            retry_after: None,
+        };
+        let buffered = BufferedIngestMetadata::polled(metadata, headers);
+        let row = buffered.row();
+        self.decode_rejections
+            .consume_refused_poll(
+                &self.runtime,
+                &self.domain,
+                &self.ingestor,
+                error,
+                RefusedPoll {
+                    body: payload,
+                    row: &row,
+                },
+            )
+            .await;
     }
 
     /// Consumes one message a paced poll read and its connector could not decode, for the typed

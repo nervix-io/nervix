@@ -902,6 +902,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                     method,
                     target,
                     headers: request.headers.clone(),
+                    responses: request.responses.clone(),
                     max_requests: client.max_requests,
                 }))
             }
