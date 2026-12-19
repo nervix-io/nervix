@@ -1753,10 +1753,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/registry/__fuzz__/registry__entity_hold_order__tests__bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "registry-entity-hold-order"
-invariant = "The phases of an alteration's hold drain every affected node before its rows would meet a relay the hold has closed, close exactly the relays the alteration has to hold, and are as few as any such order needs; the phases of a planned move of the same nodes drain them as safely, hold exactly the relays the move has to hold, close each only with a moved node that reads it, and drain only the moved units."
+invariant = "The phases of an alteration's hold drain every affected node before its rows would meet a relay the hold has closed, its ingestors before any relay closes, close exactly the relays the alteration has to hold, and are as few as any such order needs; a planned move holds every running member of the placement group it moves and no node the change creates; its phases drain the same nodes as safely, hold exactly the relays the move has to hold, close each only with a moved node that reads it, and drain only the moved units."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-server"
