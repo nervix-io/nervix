@@ -661,7 +661,7 @@ impl SessionServiceImpl {
         nodes.insert(self.inner.consensus.local_node_id().clone());
 
         #[cfg(feature = "testing")]
-        if self.inner.runtime.take_forced_domain_drain_timeout(domain) {
+        if self.forced_domain_drain_timeout(domain).await {
             return Err(Report::new(DomainAlterError::QuiesceTimeout {
                 outstanding: DrainOutstanding {
                     domain: domain.clone(),
@@ -736,6 +736,23 @@ impl SessionServiceImpl {
                 _ = observed.changed() => {}
             }
         }
+    }
+
+    /// Whether a scenario forced the drain of the paused `domain` this coordinator begins to time
+    /// out. A forced timeout keeps refusing the domain's drain while the durable execution that
+    /// first met it owns the domain's mutation, which every run of one pending operation does, so
+    /// the domain's lease is read only while a forced timeout waits for or refuses a drain there.
+    #[cfg(feature = "testing")]
+    async fn forced_domain_drain_timeout(&self, domain: &DomainName) -> bool {
+        let faults = self.inner.runtime.fault_injection();
+        if !faults.domain_drain_timeout_is_forced(domain) {
+            return false;
+        }
+        let lease = self.inner.consensus.current_domain_mutation(domain).await;
+        let owner = lease
+            .as_ref()
+            .map(nervix_consensus::DomainMutationLease::owner);
+        faults.take_forced_domain_drain_timeout(domain, owner)
     }
 
     /// Asks `node`, once `ask_again` allows, to drain its part of the paused domain under
