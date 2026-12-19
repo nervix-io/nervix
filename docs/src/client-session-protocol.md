@@ -3055,8 +3055,9 @@ names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holde
 
 Typed property choices preserve the differences between a detected value, no GPU device and an
 undetected value with its recorded reason. The GPU inventory retains its per-device model and
-memory detections and driver detection. The ONNX Runtime observation retains its version,
-execution-provider list and CUDA registration state. The decoder validates required flags and
+memory detections and driver detection. The ONNX Runtime observation is the runtime the node
+loaded at startup, which every running node has: it retains its version and execution-provider
+list, each detected or undetected with its reason, and its CUDA registration state. The decoder validates required flags and
 properties, declared choices, unique names, and the bounds of each record and of the reply. An
 empty successful result still carries its envelope. A selector that fails while evaluating one
 node's record excludes that node and includes its diagnostic with the successful outcome.
