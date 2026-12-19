@@ -34,11 +34,12 @@ use crate::{
     resource::{ResourceMaxArchiveBytes, ResourceSettings},
 };
 
-/// Properties a test node reports in place of probing its host, so no test loads a native library.
+/// Properties a test node reports in place of probing its host, so no test probes the CPU model or
+/// the GPUs. A node that passes its preflight still loads ONNX Runtime, as every node does.
 fn supplied_properties() -> NodeDetection {
     use nervix_models::{
-        Detected, GpuInventory, NodeProperties, OnnxRuntimeDetection, PropertyText,
-        UndetectedReason,
+        CudaProviderRegistration, Detected, GpuInventory, NodeProperties, OnnxRuntime,
+        PropertyText, UndetectedReason,
     };
 
     NodeDetection::Supplied(NodeProperties {
@@ -46,7 +47,11 @@ fn supplied_properties() -> NodeDetection {
             .assured("a target architecture's name is short printable text"),
         cpu_model: Detected::Undetected(UndetectedReason::NotReported),
         gpus: GpuInventory::Undetected(UndetectedReason::LibraryUnavailable),
-        onnx: OnnxRuntimeDetection::Undetected(UndetectedReason::LibraryUnavailable),
+        onnx: OnnxRuntime {
+            version: Detected::Undetected(UndetectedReason::NotReported),
+            providers: Detected::Undetected(UndetectedReason::NotReported),
+            cuda: CudaProviderRegistration::NotInLibrary,
+        },
     })
 }
 

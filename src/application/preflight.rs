@@ -6,9 +6,10 @@
 //!   node's relay bounds against the smallest client link frame, its memory limit against its
 //!   memory budgets and its memory-pressure watermark, its database and temporary directories, the
 //!   quotas their volume must hold and the restore staging quota it resolves against that volume,
-//!   loading its resolver, and, once every check passed, detecting the node's properties, which
-//!   never refuses the start; then the checks of the selected bootstrap or committed policy
-//!   against this run's claim and health-probe interval.
+//!   loading its resolver, and, once every check passed, detecting the node's properties and
+//!   loading ONNX Runtime, which every node needs, so detection refuses the start only when that
+//!   library does not load or a probe does not answer; then the checks of the selected bootstrap or
+//!   committed policy against this run's claim and health-probe interval.
 //! - **Depends on.** The executor's configuration, the settings groups it checks, the client link
 //!   bounds, the capacity detection, the node's detection input, and the resolver's loader.
 //! - **Must not know.** What the node runs once it has started.
@@ -39,6 +40,7 @@ use super::process_exit::{ProcessExit as _, ServerProcess};
 use super::{
     NodeDetection, NodeSettings,
     client_link_bounds::ClientLinkBounds,
+    node_detection::NodeDetectionError,
     shutdown::{FatalCause, ShutdownCoordinator},
     startup::STORAGE_JOB_RESERVATION_BYTES,
 };
@@ -142,6 +144,8 @@ pub enum PreflightError {
         timeout = humantime::format_duration(*timeout)
     )]
     DetectionUnfinished { timeout: Duration },
+    #[error("this node cannot start without ONNX Runtime, which every node loads before it serves")]
+    OnnxRuntimeUnavailable,
     #[cfg(feature = "fips")]
     #[error("the AWS-LC module of this FIPS server failed its start-up verification")]
     CryptoModule,
@@ -371,6 +375,16 @@ impl Preflight<'_> {
             .await;
         let properties = match detected {
             Ok(properties) => properties,
+            // Every probe answered, so no probe holds the dynamic loader: the refusal returns as
+            // every other refusal does.
+            Err(unavailable)
+                if matches!(
+                    unavailable.current_context(),
+                    NodeDetectionError::OnnxRuntimeUnavailable
+                ) =>
+            {
+                return Err(unavailable.change_context(PreflightError::OnnxRuntimeUnavailable));
+            }
             Err(unfinished) => {
                 let refusal = unfinished.change_context(PreflightError::DetectionUnfinished {
                     timeout: detection_timeout,

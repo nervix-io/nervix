@@ -17,7 +17,6 @@ use nervix_primitives::sync::{StdArc, blocking::Mutex};
 use ort::{logging::LogLevel, session::builder::SessionBuilder};
 
 use super::OnnxSessionOptions;
-use crate::runtime::onnx_environment;
 
 /// The options ONNX Runtime reported applying to one session: the text of the report it logs at
 /// Info level when it creates the session, `Session Options { … }`.
@@ -119,7 +118,7 @@ impl AppliedOptions {
 }
 
 fn environment() -> &'static ort::environment::Environment {
-    onnx_environment().expect("the process creates its ONNX Runtime environment")
+    crate::runtime::loaded_onnx_environment()
 }
 
 #[test]

@@ -254,9 +254,9 @@ reason = "The build's embedded production anchors are parsed once per process an
 [[permission]]
 items = ["sync::OnceLock"]
 limit = "Creating the process's ONNX Runtime environment is outside every model."
-owner = "The ONNX inferencer's session loading and model inspection."
+owner = "The ONNX Runtime load a node's startup makes, which inference sessions and model inspection read."
 path = "src/runtime/inferencer.rs"
-reason = "ONNX Runtime allows one environment per process and refuses another even after the first is dropped, so every node and every model inspection the process runs shares the one created on first use."
+reason = "ONNX Runtime allows one environment per process and refuses another even after the first is dropped, so every node and every model inspection the process runs shares the one a node's startup created, and the cell keeps the outcome of that one load, a failure included."
 
 [[permission]]
 items = ["sync::OnceLock"]
