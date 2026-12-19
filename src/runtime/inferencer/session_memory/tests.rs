@@ -69,6 +69,8 @@ fn a_native_allocation_is_counted_by_the_process_allocator() {
     let bytes = 3 * MIB;
     // SAFETY: the block is released below and never read.
     let block = unsafe { libc::malloc(usize::try_from(bytes).assured("3 MiB fits a usize")) };
+    // An optimized build would otherwise remove a block nothing uses, and the count with it.
+    let block = std::hint::black_box(block);
     assert!(!block.is_null());
     let kept = count.kept();
     assert!((bytes..bytes + GRAPH).contains(&kept), "{kept}");
