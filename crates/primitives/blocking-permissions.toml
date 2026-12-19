@@ -390,6 +390,13 @@ path = "src/runtime/domain_routing_shuttle_tests.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
+bound = "Each test creates one thread, with the stack a node declares for each runtime worker, runs the test and the one emitter task it starts there, and joins the thread before it returns."
+items = ["thread::Builder"]
+owner = "The emitter task's drop tests."
+path = "src/runtime/emitter_task/drop_tests.rs"
+reason = "A node runs an emitter's task on its runtime workers, not on the bounded executor, and an unoptimized build needs more stack for that task than a test thread has; only a thread with a chosen stack size gives the test the room the node gives the task."
+
+[[permission]]
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
 items = ["thread::spawn"]
 owner = "Endpoint route publication Shuttle checks."
