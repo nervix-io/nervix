@@ -5,9 +5,9 @@
 //! - **Depends on.** The production inferencer branch fixture, Criterion and the primitive runtime.
 //! - **Must not know.** Model lowering, placement, transport or acknowledgement lifecycles.
 
-use std::num::NonZeroUsize;
+use std::{hint::black_box, num::NonZeroUsize};
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_server::runtime::inferencer_benchmark::{InferencerBenchmark, InferencerBenchmarkCase};
 

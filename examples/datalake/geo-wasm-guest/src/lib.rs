@@ -220,7 +220,7 @@ impl GeoIpResolver {
             };
             let geo = self.resolve(address);
             let (nearest, distance) = nearest_hub(geo.lat, geo.lon);
-            database.append_value(self.reader.metadata.database_type.as_str());
+            database.append_value(self.reader.metadata().database_type.as_str());
             continent.append_value(geo.continent.as_str());
             country.append_value(geo.country.as_str());
             region.append_value(geo.region.as_str());

@@ -1118,7 +1118,6 @@ mod tests {
             .assured("the ingestor opens");
         let server = async {
             let (stream, _) = listener.accept().await.assured("the ingestor connects");
-            #[expect(clippy::result_large_err, reason = "tungstenite requires an unboxed HTTP rejection response in its handshake callback")]
             let verify_upgrade = |request: &tokio_tungstenite::tungstenite::handshake::server::Request, mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
                 for (name, value) in &expected {
                     assert_eq!(request.headers().get(name).assured("the request contains every declared application field").as_bytes(), value.as_bytes());
@@ -1751,11 +1750,6 @@ mod tests {
     ) {
         let (stream, _) = listener.accept().await.assured("the ingestor connects");
         let mut offer = None;
-        #[expect(
-            clippy::result_large_err,
-            reason = "tungstenite requires an unboxed HTTP rejection response in its handshake \
-                      callback"
-        )]
         let answer_upgrade = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
                               mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
             if let Some(value) = request.headers().get("sec-websocket-protocol") {

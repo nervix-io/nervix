@@ -3838,7 +3838,7 @@ async fn then_otlp_receiver_captured_these_log_export_requests(
     use opentelemetry_proto::tonic::{
         collector::logs::v1::ExportLogsServiceRequest, common::v1::any_value,
     };
-    use otel_prost::Message as _;
+    use prost::Message as _;
 
     let expected = expand_placeholders(world, docstring(step))
         .lines()
@@ -3919,7 +3919,7 @@ async fn then_otlp_receiver_captured_export_requests_carrying_record_counts(
         },
         metrics::v1::metric,
     };
-    use otel_prost::Message as _;
+    use prost::Message as _;
 
     let mut expected = Vec::new();
     for line in docstring(step)
@@ -21068,7 +21068,9 @@ fn encode_avro_http_payload(
     optional_fields: &BTreeSet<String>,
     field_types: &BTreeMap<String, nervix_models::AvroType>,
 ) -> Vec<u8> {
-    use apache_avro::{Schema as AvroSchema, to_avro_datum, types::Value as AvroValue};
+    use apache_avro::{
+        Schema as AvroSchema, types::Value as AvroValue, writer::datum::GenericDatumWriter,
+    };
 
     let serde_json::Value::Object(object) = json_value else {
         panic!("avro http payload must be a JSON object");
@@ -21130,7 +21132,9 @@ fn encode_avro_http_payload(
     );
     let schema = AvroSchema::parse_str(&schema_json)
         .unwrap_or_else(|error| panic!("failed to build avro payload schema: {error}"));
-    to_avro_datum(&schema, AvroValue::Record(value_fields))
+    GenericDatumWriter::builder(&schema)
+        .build()
+        .and_then(|writer| writer.write_value_to_vec(AvroValue::Record(value_fields)))
         .unwrap_or_else(|error| panic!("failed to encode avro payload: {error}"))
 }
 

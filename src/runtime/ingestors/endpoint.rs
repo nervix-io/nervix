@@ -548,8 +548,13 @@ pub(super) mod tests {
         let runtime = runtime_with_endpoint_ingestor(&domain, &ingestor).await;
         let allocated = tikv_jemalloc_ctl::thread::allocatedp::read()
             .assured("the server test allocator uses jemalloc");
+        let allocated_bytes = || {
+            // SAFETY: The test future is driven by the test thread that opened the counter.
+            // This reads it during the test, before thread cleanup.
+            unsafe { allocated.get() }
+        };
         for sample in 0..5 {
-            let before = allocated.get();
+            let before = allocated_bytes();
             let started = nervix_primitives::time::Instant::now();
             for _ in 0..10_000 {
                 nervix_primitives::task::consume_budget().await;
@@ -563,8 +568,7 @@ pub(super) mod tests {
             println!(
                 "endpoint-routing sample={sample} ns_per_request={} allocated_bytes_per_request={}",
                 started.elapsed().as_nanos() / 10_000,
-                allocated
-                    .get()
+                allocated_bytes()
                     .checked_sub(before)
                     .assured("the sample allocation counter does not wrap")
                     / 10_000
@@ -575,7 +579,7 @@ pub(super) mod tests {
             .into_route()
             .assured("the benchmark route remains installed");
         for sample in 0..5 {
-            let before = allocated.get();
+            let before = allocated_bytes();
             let started = nervix_primitives::time::Instant::now();
             for _ in 0..10_000 {
                 nervix_primitives::task::consume_budget().await;
@@ -584,8 +588,7 @@ pub(super) mod tests {
             println!(
                 "endpoint-retained sample={sample} ns_per_frame={} allocated_bytes_per_frame={}",
                 started.elapsed().as_nanos() / 10_000,
-                allocated
-                    .get()
+                allocated_bytes()
                     .checked_sub(before)
                     .assured("the sample allocation counter does not wrap")
                     / 10_000

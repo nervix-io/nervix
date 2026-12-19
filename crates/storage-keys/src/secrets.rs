@@ -77,10 +77,10 @@ impl fmt::Display for MalformedBase64 {
                     "{length} base64 symbols, a length no base64 text has"
                 )
             }
-            base64::DecodeSliceError::DecodeError(base64::DecodeError::InvalidLastSymbol(
+            base64::DecodeSliceError::DecodeError(base64::DecodeError::InvalidLastSymbol {
                 offset,
-                _,
-            )) => write!(
+                ..
+            }) => write!(
                 formatter,
                 "a last symbol at offset {offset} that no whole number of bytes encodes to"
             ),
