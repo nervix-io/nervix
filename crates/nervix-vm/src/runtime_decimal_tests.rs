@@ -346,8 +346,8 @@ fn decimal_lists_take_the_type_generic_list_functions() {
     let TypedArray::Boolean(has) = column(&output, "has") else {
         panic!("contains answers a BOOL");
     };
-    assert_eq!(has.value(0), true);
-    assert_eq!(has.value(1), false);
+    assert!(has.value(0));
+    assert!(!has.value(1));
 }
 
 /// Compiles `source` over a price, a wide decimal, a float and a list of prices into one output of

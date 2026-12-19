@@ -48,10 +48,6 @@ pub unsafe extern "C" fn nx_decimal_text(
 /// # Safety
 ///
 /// As [`nx_decimal_text`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the C ABI passes each caller buffer as a pointer and a length"
-)]
 unsafe fn write_text(
     words: *const u8,
     words_len: usize,

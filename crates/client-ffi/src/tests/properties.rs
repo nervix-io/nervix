@@ -201,7 +201,7 @@ fn check(bytes: &[u8]) {
                     .assured("exact buffers fit");
                 assert_eq!(copied, content);
                 assert_eq!(actual_offsets, offsets);
-            } else if column < 12 || column >= DURATION_COLUMN {
+            } else if !(12..DURATION_COLUMN).contains(&column) {
                 let mut expected_bytes = Vec::new();
                 for cell in cells {
                     match cell {
