@@ -131,7 +131,8 @@ impl HeldRowsKind {
                 for (field, part) in key_fields.iter().zip(&row.key) {
                     if remote {
                         let values = memory::add(memory::slots::<u64>(1)?, part.value_bytes())?;
-                        body = memory::add(body, values)?;
+                        // A decimal's column is wider than the one slot any other scalar takes.
+                        body = memory::add(body, values.max(part.projected_bytes()))?;
                     }
                     columns =
                         memory::add(columns, memory::key_part(part, field.data_type(), first)?)?;

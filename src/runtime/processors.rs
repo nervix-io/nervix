@@ -8,6 +8,7 @@
 use std::{collections::VecDeque, num::NonZeroUsize, time::Duration};
 
 use ahash::HashMap;
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
@@ -1324,12 +1325,17 @@ impl ReorderKeyPart {
         }
     }
 
-    /// A field's contribution to the estimated Arrow payload when grouping archived keys: a
-    /// decimal's column holds 16 bytes a value up to 38 digits and 32 above, which the wider bounds.
+    /// What a present decimal adds to the estimated Arrow payload of archived keys. A part does not
+    /// know its column's digits, so the wider column's bytes bound the narrower one's.
+    pub(super) fn projected_decimal_bytes() -> u64 {
+        nervix_models::DecimalWidth::Bits256.bytes().arch_into()
+    }
+
+    /// A field's contribution to the estimated Arrow payload when grouping archived keys.
     pub(super) fn projected_bytes(&self) -> u64 {
         match self {
             Self::Utf8(_) | Self::Bytes(_) => self.value_bytes(),
-            Self::Decimal(_) => 32,
+            Self::Decimal(_) => Self::projected_decimal_bytes(),
             Self::List(values) => values
                 .iter()
                 .map(Self::projected_bytes)

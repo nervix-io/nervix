@@ -671,10 +671,11 @@ description and the room its conversions can take, opens the archive again and g
 
 So another operation that waits for the class, or another restore, is never held up by a restore that
 waits for it. The room is what the archive says the largest keyspace concerned can take: each key's
-entry, parts and resolver, the bytes of its groups, which bound its values, and the encoding of its
-largest entry. It is at most what the class holds beside the description. Keys that need more than
-that can never fit, so they refuse the restore at once while it is planned, before anything changes,
-with the bytes they need and the bytes the node has.
+entry, parts and resolver, the 32 bytes each of its decimal parts holds its value in, which a decimal
+column of up to 38 digits does not cover, the bytes of its groups, which bound its other values, and
+the encoding of its largest entry. It is at most what the class holds beside the description. Keys
+that need more than that can never fit, so they refuse the restore at once while it is planned,
+before anything changes, with the bytes they need and the bytes the node has.
 
 ## Planning
 
