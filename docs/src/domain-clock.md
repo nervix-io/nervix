@@ -159,12 +159,15 @@ node incarnation causes the leader to select and commit another eligible incarna
 eligible, the authority becomes unassigned and the paced clock is unavailable for execution until
 an owner is committed again; the mapping itself remains replicated.
 
-A reconciliation proposal that does not commit is proposed again 200 milliseconds later, for as
-long as the node remains leader, without waiting for another change in domain state, Raft topology
-or availability. A newly elected leader refuses writes until a quorum acknowledges its leadership,
-so the first proposal it makes on taking over can be refused. When the lost authority also held
-consensus leadership, the survivors first elect a leader, and that leader's reconciliation commits
-the replacement on a later attempt rather than when some unrelated state next changes.
+A reconciliation proposal that Raft refuses is proposed again when what refused it changes, never
+on a timer. A leader whose lease is unconfirmed proposes again once a majority confirms its lease
+in the same term. A leader that loses its term leaves the move to the node that leads next. A full
+log waits for the store to reclaim room, and a domain held for a mutation waits for the hold's
+release. A newly elected leader refuses writes until a quorum acknowledges its leadership, so the
+first proposal it makes on taking over can be refused, and it proposes again once its lease is
+confirmed. When the lost authority also held consensus leadership, the survivors first elect a
+leader, and that leader's reconciliation commits the replacement once it can write rather than
+when some unrelated state next changes.
 
 Application-health probes finish their bounded attempts despite concurrent gossip updates. This
 allows continuous failures to exclude a stopped authority even after its advertised endpoint has
