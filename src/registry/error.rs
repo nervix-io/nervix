@@ -614,6 +614,18 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         emitter: ModelName,
     },
+    /// The refusal of the arms is the frame beneath, rendered once in the chain.
+    #[error("ingestor '{ingestor}' in domain '{domain}' cannot use its ON RESPONSE arms")]
+    InvalidHttpIngestorResponseArms {
+        domain: DomainName,
+        ingestor: ModelName,
+    },
+    /// The refusal of the arms is the frame beneath, rendered once in the chain.
+    #[error("emitter '{emitter}' in domain '{domain}' cannot use its ON RESPONSE arms")]
+    InvalidHttpEmitterResponseArms {
+        domain: DomainName,
+        emitter: ModelName,
+    },
     /// The refusal of the client and codec pair is the frame beneath, rendered once in the chain.
     #[error("ingestor '{ingestor}' in domain '{domain}' cannot read its answers")]
     InvalidHttpRequestAnswers {

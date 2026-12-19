@@ -27,6 +27,7 @@ use super::{
     processor_draft::{StateDependencyDraft, StatePolicyDraft},
     processor_input_draft::InputDraft,
     processor_model_tests::error_arms,
+    response_arms::ResponseArmsDraft,
 };
 
 fn expression(value: &Expression) -> String {
@@ -77,6 +78,7 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
             draft.method = value.method.clone();
             draft.path = value.path.clone();
             draft.request_headers = value.headers.iter().map(RequestHeaderDraft::from).collect();
+            draft.responses = ResponseArmsDraft::from(&value.responses);
         }
         EmitterEntity::Kafka(KafkaEmitter::Topic(value)) => draft.locator = value.topic.to_string(),
         EmitterEntity::Pulsar(PulsarEmitter::Topic(value)) => {

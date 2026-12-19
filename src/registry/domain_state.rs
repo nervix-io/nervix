@@ -630,6 +630,12 @@ impl DomainState {
                                                 ingestor: identifier.clone(),
                                             },
                                         )?;
+                                        polled.responses.validate().change_context_lazy(|| {
+                                            RegistryError::InvalidHttpIngestorResponseArms {
+                                                domain: domain.clone(),
+                                                ingestor: identifier.clone(),
+                                            }
+                                        })?;
                                         // Validated against the client and codec this ingestor
                                         // reads through now, so changing either is refused too
                                         // when it leaves the pair unable to read its answers.

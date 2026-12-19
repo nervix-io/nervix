@@ -27,7 +27,7 @@ Feature: HTTP poll answers read value by value
         'endpoint' = '{{http_receiver.api}}/feed',
         'timeout_ms' = 5000
       } INGESTOR { 'idle_timeout_ms' = 60000 };
-      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' MAX BODY SIZE 64B EVERY 1s
+      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' MAX BODY SIZE 64B ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
@@ -83,7 +83,7 @@ Feature: HTTP poll answers read value by value
         'endpoint' = '{{http_receiver.api}}/feed',
         'timeout_ms' = 1000
       } INGESTOR { 'idle_timeout_ms' = 5000 };
-      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' EVERY 1h
+      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
@@ -133,7 +133,7 @@ Feature: HTTP poll answers read value by value
         'endpoint' = '{{http_receiver.api}}/feed',
         'timeout_ms' = 30000
       } INGESTOR { 'idle_timeout_ms' = 1000 };
-      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' EVERY 1h
+      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
@@ -179,7 +179,7 @@ Feature: HTTP poll answers read value by value
         'endpoint' = '{{http_receiver.api}}/feed',
         'timeout_ms' = 5000
       } INGESTOR { 'idle_timeout_ms' = 5000 };
-      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' MAX BODY SIZE 64B EVERY 1h
+      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' MAX BODY SIZE 64B ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
@@ -231,7 +231,7 @@ Feature: HTTP poll answers read value by value
         'endpoint' = '{{http_receiver.api}}/feed',
         'timeout_ms' = 5000
       } INGESTOR { 'idle_timeout_ms' = 5000 };
-      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' EVERY 1h
+      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
@@ -280,7 +280,7 @@ Feature: HTTP poll answers read value by value
       CREATE HTTP CLIENT feed CONFIG {
         'endpoint' = '{{http_receiver.api}}/feed', 'timeout_ms' = 5000
       } INGESTOR { 'idle_timeout_ms' = 5000 };
-      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' EVERY 1h
+      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         ON CODEC ERROR SEND TO undecodable SET body = leak_sensitive(error.payload)
         TO tenant_events INHERIT ALL UNPARAMETRIZED
@@ -321,7 +321,7 @@ Feature: HTTP poll answers read value by value
         'endpoint' = '{{http_receiver.api}}/feed',
         'timeout_ms' = 5000
       } INGESTOR { 'idle_timeout_ms' = 60000 };
-      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
@@ -381,7 +381,7 @@ Feature: HTTP poll answers read value by value
         'endpoint' = '{{http_receiver.api}}/feed',
         'timeout_ms' = 5000
       } INGESTOR { 'idle_timeout_ms' = 5000 };
-      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE BUFFER MAX SIZE 128B ON OVERFLOW DROP NEWEST
         DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
@@ -438,7 +438,7 @@ Feature: HTTP poll answers read value by value
       """
     When these Plexus statements fail
       """
-      CREATE HTTP REQUEST INGESTOR without_idle FROM silent_limit METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR without_idle FROM silent_limit METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
@@ -448,7 +448,7 @@ Feature: HTTP poll answers read value by value
       """
     When these Plexus statements fail
       """
-      CREATE HTTP REQUEST INGESTOR sized_reader FROM feed METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR sized_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO sized_events INHERIT ALL SET size = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE;
       """
@@ -458,7 +458,7 @@ Feature: HTTP poll answers read value by value
       """
     When these Plexus statements are executed on the leader node
       """
-      CREATE HTTP REQUEST INGESTOR whole_reader FROM silent_limit METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR whole_reader FROM silent_limit METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_whole_codec
         TO sized_events INHERIT ALL SET size = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE;
       """
