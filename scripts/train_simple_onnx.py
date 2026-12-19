@@ -7,10 +7,10 @@ The per-message model has `features: FLOAT[2] -> score: FLOAT[1]`.
 The alternate per-message model has the same signature and different parameters, so tests can
 tell which of two resource versions produced a score.
 The batch model has `features, mask: FLOAT[batch, 2] -> scores: FLOAT[batch, 2]`.
-The slow model has the per-message signature and keeps one CPU busy for about two seconds a run.
-The table model has the per-message signature, 4 MiB of weights and 4 MiB of working memory.
 Its outputs include a batch-wide feature mean so tests can distinguish one
 collected-batch invocation from repeated single-message invocations.
+The slow model has the per-message signature and keeps one CPU busy for about two seconds a run.
+The table model has the per-message signature, 4 MiB of weights and 4 MiB of working memory.
 """
 
 from __future__ import annotations

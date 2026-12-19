@@ -1079,17 +1079,18 @@ A `-` value means the derived value is not available. This is common for domain-
 ## Inferencer State
 
 Every inferencer execution unit registers its four state families and its two session families at
-zero when it starts, including a stateless unit. They use the processor label set with `target_kind="INFERENCER"`,
-`direction="state"`, and `relay`, `peer_kind` and `peer` set to `-`. The unit supplies `partition`
-and `instance`; branch keys are never labels. State replicas do not register another
-execution owner's series. The series are withdrawn when their unit and retained reporting handles
-end.
+zero when it starts, including a stateless unit. They use the processor label set with
+`target_kind="INFERENCER"`, `direction="state"`, and `relay`, `peer_kind` and `peer` set to `-`. The
+unit supplies `partition` and `instance`; branch keys are never labels. State replicas do not
+register another execution owner's series. The series are withdrawn when their unit and retained
+reporting handles end.
 
 `nervix_inferencer_state_bytes` counts declared native `F32` bytes once for each active branch's
 state session. Ending that session releases its count. It excludes ONNX session allocations, which
-`nervix_inferencer_session_bytes` counts, snapshot framing, temporary encoding buffers and stored replica snapshots. The initialization
-counters distinguish a branch restored from a matching generation from one started from `INITIAL`;
-the latter includes a fresh branch and a branch whose previous incarnation cannot be reused.
+`nervix_inferencer_session_bytes` counts, snapshot framing, temporary encoding buffers and stored
+replica snapshots. The initialization counters distinguish a branch restored from a matching
+generation from one started from `INITIAL`; the latter includes a fresh branch and a branch whose
+previous incarnation cannot be reused.
 
 `nervix_inferencer_sessions` counts the ONNX Runtime sessions the unit's branches have loaded, and
 `nervix_inferencer_session_bytes` the native memory they hold together: each loaded model and, under

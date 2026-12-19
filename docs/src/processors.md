@@ -770,10 +770,10 @@ noticeable only for a model made of many small operations, run on small batches:
 small operations, run one message at a time, measured about 9% slower per run released than
 retained. A model whose operators do substantial work, or whose batch sizes vary, gains nothing
 measurable from `RETAINED` and keeps the most memory with it. No executor budget limits the memory
-`RETAINED` keeps, and it is kept once per branch, so choose `RETAINED` only for a model
-you have measured. `DESCRIBE INFERENCER` reports what the loaded models hold, retained working memory
-included, as `session bytes`; see
-[What A Model Session Holds](capacity-planning.md#what-a-model-session-holds).
+`RETAINED` keeps, and it is kept once per branch, so choose `RETAINED` only for a model you have
+measured. `DESCRIBE INFERENCER` reports what the loaded models hold, retained working memory
+included, as `session bytes`; see [What A Model Session
+Holds](capacity-planning.md#what-a-model-session-holds).
 
 `SHOW CREATE INFERENCER` renders the clause after `FILE`, and `DESCRIBE INFERENCER` reports it as
 `working memory: released` or `working memory: retained`. Nervix also sets every other option of

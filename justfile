@@ -4374,8 +4374,8 @@ bench-admitted-work-executable executable *args:
     {{ quote(executable) }} {{ quote(args) }}
 
 # Measure one inferencer branch admitting a batch, from INPUTS through the model to its route's
-# dispatch: one message at a time, batched, and with STATE. Extra arguments are forwarded to
-# Criterion.
+# dispatch: one message at a time, batched, with STATE, and one message at a time in a session that
+# retains its working memory. Extra arguments are forwarded to Criterion.
 bench-inferencer *args: build-web-console download-onnxruntime generate-test-onnx
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo bench --package nervix-server --bench inferencer --features benchmarks -- {{ args }}
 

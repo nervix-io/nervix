@@ -116,11 +116,10 @@ impl LoadCount {
 /// not stand in for them: a thread keeps some scratch memory of its own after it ran a model.
 struct SessionPool {
     allocator: Allocator,
-    /// What the pool already kept for a later run when the session had loaded. The load took it, so
-    /// the load's count holds it.
-    idle_when_loaded: u64,
-    /// What the jobs since the pool was last read took from the process allocator. The pool grows
-    /// only by memory a job takes, so it has grown by no more than this since.
+    /// What the pool kept for a later run when it was last read.
+    idle: u64,
+    /// What the jobs since took from the process allocator. The pool grows only by memory a job
+    /// takes, so it has grown by no more than this.
     unread: u64,
 }
 
@@ -132,8 +131,8 @@ impl SessionPool {
         nervix_lint,
         nervix::constant(
             fixed,
-            reason = "the documented precision of a session's count, which nothing an operator \
-                      sets depends on"
+            reason = "the precision docs/src/capacity-planning.md states for a session's count, \
+                      under What A Model Session Holds"
         )
     )]
     const LAG: u64 = 64 * 1024;
@@ -152,23 +151,25 @@ impl SessionPool {
         .change_context(SessionPoolError::Open)?;
         let mut pool = Self {
             allocator: Allocator::new(session, memory).change_context(SessionPoolError::Open)?,
-            idle_when_loaded: 0,
+            idle: 0,
             unread: 0,
         };
-        pool.idle_when_loaded = pool.idle_bytes()?;
+        pool.read()?;
         Ok(pool)
     }
 
-    /// The bytes the pool keeps for a later run: what it has taken, less what is in use. In use are
-    /// the weights the library packed, which the load already counted, and the tensors the branch
-    /// carries, which its state counts.
-    fn idle_bytes(&self) -> error_stack::Result<u64, SessionPoolError> {
+    /// Reads what the pool keeps for a later run: what it has taken, less what is in use. In use are
+    /// the weights the library packed, which the load already counted, and the state tensors the
+    /// branch still holds, which are its state and not its session's.
+    fn read(&mut self) -> error_stack::Result<(), SessionPoolError> {
         let statistics = PoolStatistics::read(&self.allocator)?;
         let taken = statistics.bytes(Self::TAKEN)?;
         let in_use = statistics.bytes(Self::IN_USE)?;
-        taken
+        self.idle = taken
             .checked_sub(in_use)
-            .ok_or_else(|| Report::new(SessionPoolError::InUse { taken, in_use }))
+            .ok_or_else(|| Report::new(SessionPoolError::InUse { taken, in_use }))?;
+        self.unread = 0;
+        Ok(())
     }
 }
 
@@ -227,7 +228,8 @@ impl Drop for PoolStatistics {
 /// holds it, so the count leaves those figures whenever the session ends, with a panicked run
 /// included.
 pub(super) struct SessionMemory {
-    loaded: u64,
+    /// What the load left allocated beside the pool's idle memory. It stays as long as the session.
+    model: u64,
     /// Nothing for a session that releases its working memory: it keeps none between runs.
     pool: Option<SessionPool>,
     counted: InferencerSessionBytes,
@@ -253,8 +255,17 @@ impl SessionMemory {
                 }
             },
         };
+        let model = match &pool {
+            None => loaded,
+            Some(pool) => nervix_primitives::expect_lint!(
+                nervix::clamped_arithmetic,
+                "the thread counted the load and the library its pool, and a model holds no less \
+                 than nothing however the two disagree",
+                loaded.saturating_sub(pool.idle)
+            ),
+        };
         let memory = Self {
-            loaded,
+            model,
             pool,
             counted: metrics.track_session(loaded),
         };
@@ -289,19 +300,12 @@ impl SessionMemory {
         let Some(pool) = &mut self.pool else {
             return;
         };
-        match pool.idle_bytes() {
-            Ok(idle) => {
-                pool.unread = 0;
+        match pool.read() {
+            Ok(()) => {
                 let held = self
-                    .loaded
-                    .checked_add(idle)
+                    .model
+                    .checked_add(pool.idle)
                     .assured("one process never holds 2^64 bytes");
-                let held = nervix_primitives::expect_lint!(
-                    nervix::clamped_arithmetic,
-                    "the load is counted by its thread and the pool by the library, and a session \
-                     holds no less than nothing however the two disagree",
-                    held.saturating_sub(pool.idle_when_loaded)
-                );
                 self.counted.set(held);
             }
             Err(error) => {

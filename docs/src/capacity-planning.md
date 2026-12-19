@@ -77,7 +77,8 @@ their own are not in the size of the `.onnx` file. Load the model in one branch 
 The figure leaves out:
 
 - the tensors a run computes while it runs, unless the session retains them;
-- the state tensors a branch carries, which `state bytes:` reports;
+- the state tensors the branch held when the pool was read: the ones it carries, which
+  `state bytes:` reports, and the ones they had just replaced;
 - the pool's own index, about 3% of the memory the pool took;
 - scratch memory a data-path thread keeps for itself after it ran certain quantized models, tens of
   kilobytes for each thread.
