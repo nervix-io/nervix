@@ -231,6 +231,20 @@ path = "crates/crypto/src/jws.rs"
 reason = "The maintained library's provider is a process default that must outlive individual model executions; a foreign provider is refused."
 
 [[permission]]
+items = ["sync::OnceLock"]
+limit = "The process registration stays outside every model. The provider error path runs in an isolated process test."
+owner = "The crypto boundary's fatal generator failure handler."
+path = "crates/crypto/src/random.rs"
+reason = "A native executable installs one process handler. Other callers exit through the crypto boundary if an error is returned."
+
+[[permission]]
+items = ["sync::OnceLock"]
+limit = "Models exercise the coordinator's fatal transitions. The registration and exit are native process actions."
+owner = "The native process's fatal shutdown supervisor."
+path = "src/application/process_exit/fatal.rs"
+reason = "The process has one coordinator, installed before the native runtime starts so direct crypto failures can reach it."
+
+[[permission]]
 items = ["sync::LazyLock"]
 limit = "Parsing the embedded bundle stays outside every model; the value is immutable and no protocol assertion relies on when it is first read."
 owner = "The licensing protocol's production trust bundle."
@@ -240,9 +254,9 @@ reason = "The build's embedded production anchors are parsed once per process an
 [[permission]]
 items = ["sync::OnceLock"]
 limit = "Creating the process's ONNX Runtime environment is outside every model."
-owner = "The ONNX inferencer's session loading and model inspection."
+owner = "The ONNX Runtime load a node's startup makes, which inference sessions and model inspection read."
 path = "src/runtime/inferencer.rs"
-reason = "ONNX Runtime allows one environment per process and refuses another even after the first is dropped, so every node and every model inspection the process runs shares the one created on first use."
+reason = "ONNX Runtime allows one environment per process and refuses another even after the first is dropped, so every node and every model inspection the process runs shares the one a node's startup created, and the cell keeps the outcome of that one load, a failure included."
 
 [[permission]]
 items = ["sync::OnceLock"]

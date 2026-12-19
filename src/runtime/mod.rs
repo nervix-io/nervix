@@ -267,8 +267,12 @@ mod held_batches;
 mod held_rows_journal;
 mod inferencer;
 mod inferencer_admission;
+#[cfg(test)]
+pub(crate) use inferencer::OnnxEnvironmentError;
 pub use inferencer::OnnxRuntimeTelemetry;
-pub(crate) use inferencer::{onnx_runtime_library_path, probe_onnx_runtime};
+#[cfg(any(test, feature = "benchmarks"))]
+pub(crate) use inferencer::loaded_onnx_environment;
+pub(crate) use inferencer::{OnnxRuntimeLoad, load_onnx_runtime};
 mod inferencer_archive;
 #[cfg(any(test, feature = "benchmarks"))]
 #[doc(hidden)]
@@ -439,9 +443,8 @@ use branch_lru_state::{
 };
 use branch_runtime::{
     BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedBatchWaitContext,
-    MaterializedDomainHandles, ParkedMaterializedBatch, PendingMaterializedBatch, RouteStop,
-    branch_lru_placement, flush_branch_junction, persist_branch_lru_snapshot,
-    publish_branch_lru_snapshot,
+    MaterializedDomainHandles, PendingMaterializedBatch, RouteStop, branch_lru_placement,
+    flush_branch_junction, persist_branch_lru_snapshot, publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
 #[cfg(test)]

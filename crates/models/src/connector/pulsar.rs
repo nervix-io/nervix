@@ -598,7 +598,9 @@ impl IngestorDeclaration for PulsarTopicIngestor {
     const CAPABILITIES: IngestorEntityCapabilities = IngestorEntityCapabilities {
         external_partitions: crate::IngestorExternalPartitions::Enumerated(PARTITION_METADATA),
         events: crate::DeclaredEvents::NONE,
-        instancing: crate::IngestorInstancingCapability::PerTransportPartition,
+        // Every subscription type deals the partition topics among the instances, so a statement
+        // writes the transport-partition form beside any choice.
+        instancing: crate::IngestorInstancingCapability::PerTransportPartition { requires: &[] },
         // A Pulsar message carries its properties as a list, in the order the producer wrote them.
         headers: Some(HeaderModel::exact(HeaderLayout::OrderedRepeats)),
         metadata: PULSAR_TOPIC_METADATA,

@@ -706,7 +706,10 @@ The aggregates a window route can compute are `COUNT`, `COUNT_IF`, `BOOL_AND`, `
 `STDDEV_SAMP`, `COVAR_POP`, `COVAR_SAMP`, `CORR`, `PERCENTILE_LINEAR_HISTOGRAM`,
 `APPROX_COUNT_DISTINCT`, `APPROX_QUANTILE`, and `APPROX_TOP_K`. See
 [Window Aggregates](filter-map-functions.md#window-aggregates) for each one's arguments, result, and
-behavior. `DESCRIBE WINDOW PROCESSOR` lists the shared structures that answer them.
+behavior. `SUM` and `AVG` return the type of the field they fill or the type written after their
+name, as in `SUM::<I64>(input.small) > 1000`; see [Result Types Of
+Totals](filter-map-functions.md#result-types-of-totals). `DESCRIBE WINDOW PROCESSOR` lists the
+shared structures that answer them, each `SUM` and `AVG` with the type it settled on.
 
 A duration width begins at the first retained record's low watermark and becomes due when an input
 watermark or the bound domain clock reaches that logical target. A paced `TIME RATE` therefore
@@ -717,15 +720,14 @@ as its high watermark.
 
 ## Inferencer
 
-Commands that bind an ONNX model inspect its tensor metadata behind the node's control semaphore.
-Each inspection reserves a bulk buffer of one bulk chunk (`--execution-bulk-chunk-bytes`) and, once
-granted a control permit, reads an explicitly configured absolute native-library image sequentially
-before ONNX initialization and optimization. Its
-thirty-second bound covers memory admission, the wait for a control permit, image preparation, model
-loading, metadata extraction and session release. Image preparation is advisory; native library
-discovery and loading errors remain owned by ONNX Runtime. While every control permit is held, the
-inspection waits for one; once a permit frees, the same valid inferencer is created. Tensor names, element types and dimensions are checked before the
-model is committed.
+Commands that bind an ONNX model inspect its tensor metadata behind the node's control semaphore,
+in the ONNX Runtime environment the node loaded when it started: an inspection opens no native
+library ([Detected Properties](node-settings.md#detected-properties)). Each inspection is admitted
+with a bulk admission token, since ONNX Runtime allocates what it loads itself. Its thirty-second
+bound covers memory admission, the wait for a control permit, model loading, metadata extraction
+and session release. While every control permit is held, the inspection waits for one; once a permit
+frees, the same valid inferencer is created. Tensor names, element types and dimensions are checked
+before the model is committed.
 
 Inferencers keep the explicit tensor mapping surface. `INPUTS` expressions may read `input`; route
 construction cannot. Routes read immutable generated model fields, declared materialized state,
