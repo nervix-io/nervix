@@ -1222,8 +1222,12 @@ async fn evaluate_window_rows_chunk(
     let arg_refs: Vec<&crate::runtime::RuntimeRow> =
         chunk.iter().map(|entry| &entry.arguments).collect();
     let seq_col = input_cols;
-    let received_col = input_cols.saturating_add(1);
-    let first_arg_col = input_cols.saturating_add(2);
+    let received_col = input_cols
+        .checked_add(1)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
+    let first_arg_col = input_cols
+        .checked_add(2)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
     let mut state_columns = Vec::with_capacity(where_filter.filter.state_columns().len());
     for &col_idx in where_filter.filter.state_columns() {
         let column = if col_idx < input_cols {
@@ -1237,7 +1241,9 @@ async fn evaluate_window_rows_chunk(
             typed_array_from_arrow(timestamp_column(chunk.iter().map(|entry| entry.timestamp)))
                 .map_err(map_processor_filter_error)?
         } else {
-            let arg_idx = col_idx.saturating_sub(first_arg_col);
+            let arg_idx = col_idx
+                .checked_sub(first_arg_col)
+                .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
             project_runtime_rows_column(&arg_refs, arg_idx).map_err(map_processor_filter_error)?
         };
         state_columns.push(column);

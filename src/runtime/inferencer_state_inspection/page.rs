@@ -750,9 +750,10 @@ fn build_header_table(
         } else {
             None
         };
-        let identity = publication
-            .as_ref()
-            .map_or(branch, |retained| &retained.branch);
+        let identity = match &publication {
+            Some(retained) => &retained.branch,
+            None => branch,
+        };
         digest_inferencer_branch(&mut digest, fp, identity, &mut generation);
         if let Some(retained) = publication {
             headers.append(&retained, plan.bytes_per_branch)?;
@@ -841,9 +842,10 @@ fn build_tensor_table(
         } else {
             None
         };
-        let identity = publication
-            .as_ref()
-            .map_or(branch, |retained| &retained.branch);
+        let identity = match &publication {
+            Some(retained) => &retained.branch,
+            None => branch,
+        };
         digest_inferencer_branch(&mut digest, fp, identity, &mut generation);
         if let Some(retained) = publication {
             tensors.append(retained.value()?, binding, cancellation)?;

@@ -3545,30 +3545,30 @@ impl NumericLiteralKind {
             _ => self.default_type(),
         };
         match (self, &target) {
-            (Self::Integer(value), DataType::Int8) => i8::try_from(value)
-                .map(ScalarValue::Int8)
-                .map_err(|_| integer_literal_out_of_range(value, &target, span)),
-            (Self::Integer(value), DataType::Int16) => i16::try_from(value)
-                .map(ScalarValue::Int16)
-                .map_err(|_| integer_literal_out_of_range(value, &target, span)),
-            (Self::Integer(value), DataType::Int32) => i32::try_from(value)
-                .map(ScalarValue::Int32)
-                .map_err(|_| integer_literal_out_of_range(value, &target, span)),
-            (Self::Integer(value), DataType::Int64) => i64::try_from(value)
-                .map(ScalarValue::Int64)
-                .map_err(|_| integer_literal_out_of_range(value, &target, span)),
-            (Self::Integer(value), DataType::UInt8) => u8::try_from(value)
-                .map(ScalarValue::UInt8)
-                .map_err(|_| integer_literal_out_of_range(value, &target, span)),
-            (Self::Integer(value), DataType::UInt16) => u16::try_from(value)
-                .map(ScalarValue::UInt16)
-                .map_err(|_| integer_literal_out_of_range(value, &target, span)),
-            (Self::Integer(value), DataType::UInt32) => u32::try_from(value)
-                .map(ScalarValue::UInt32)
-                .map_err(|_| integer_literal_out_of_range(value, &target, span)),
-            (Self::Integer(value), DataType::UInt64) => u64::try_from(value)
-                .map(ScalarValue::UInt64)
-                .map_err(|_| integer_literal_out_of_range(value, &target, span)),
+            (Self::Integer(value), DataType::Int8) => {
+                resolve_integer_literal(value, ScalarValue::Int8, &target, span)
+            }
+            (Self::Integer(value), DataType::Int16) => {
+                resolve_integer_literal(value, ScalarValue::Int16, &target, span)
+            }
+            (Self::Integer(value), DataType::Int32) => {
+                resolve_integer_literal(value, ScalarValue::Int32, &target, span)
+            }
+            (Self::Integer(value), DataType::Int64) => {
+                resolve_integer_literal(value, ScalarValue::Int64, &target, span)
+            }
+            (Self::Integer(value), DataType::UInt8) => {
+                resolve_integer_literal(value, ScalarValue::UInt8, &target, span)
+            }
+            (Self::Integer(value), DataType::UInt16) => {
+                resolve_integer_literal(value, ScalarValue::UInt16, &target, span)
+            }
+            (Self::Integer(value), DataType::UInt32) => {
+                resolve_integer_literal(value, ScalarValue::UInt32, &target, span)
+            }
+            (Self::Integer(value), DataType::UInt64) => {
+                resolve_integer_literal(value, ScalarValue::UInt64, &target, span)
+            }
             (Self::Float(value), DataType::Float32) => {
                 let narrowed: f32 = value.approx_into();
                 if value.is_finite() && !narrowed.is_finite() {
@@ -3579,6 +3579,18 @@ impl NumericLiteralKind {
             (Self::Float(value), DataType::Float64) => Ok(ScalarValue::Float64(value)),
             _ => unreachable!("target was chosen from accepts_expected or default_type"),
         }
+    }
+}
+
+fn resolve_integer_literal<T: TryFrom<i128>>(
+    value: i128,
+    wrap: fn(T) -> ScalarValue,
+    target: &DataType,
+    span: Span,
+) -> error_stack::Result<ScalarValue, CompileError> {
+    match T::try_from(value) {
+        Ok(converted) => Ok(wrap(converted)),
+        Err(_) => Err(integer_literal_out_of_range(value, target, span)),
     }
 }
 

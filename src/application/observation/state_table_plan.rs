@@ -313,7 +313,7 @@ fn extract_branch_json_literal(expr: &Expression, expected: &ParseAsType) -> Opt
 
 fn extract_branch_integer_literal(inner: &Expression, expected: &ParseAsType) -> Option<JsonValue> {
     let value = extract_signed_integer(inner)?;
-    match expected {
+    let number = match expected {
         ParseAsType::I8 => i8::try_from(value).ok().map(JsonNumber::from),
         ParseAsType::I16 => i16::try_from(value).ok().map(JsonNumber::from),
         ParseAsType::I32 => i32::try_from(value).ok().map(JsonNumber::from),
@@ -323,8 +323,8 @@ fn extract_branch_integer_literal(inner: &Expression, expected: &ParseAsType) ->
         ParseAsType::U32 => u32::try_from(value).ok().map(JsonNumber::from),
         ParseAsType::U64 => u64::try_from(value).ok().map(JsonNumber::from),
         _ => None,
-    }
-    .map(JsonValue::Number)
+    }?;
+    Some(JsonValue::Number(number))
 }
 
 fn extract_branch_float_literal(inner: &Expression, expected: &ParseAsType) -> Option<JsonValue> {

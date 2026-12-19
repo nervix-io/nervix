@@ -1001,7 +1001,10 @@ impl CompletionSnapshot<'_> {
                 nervix_vm::window::lower_window_assignments(&output.construction, &output_schema)
             {
                 for demand in program.inner.demands() {
-                    count = count.saturating_add(demand.arguments.iter().count());
+                    let Some(next) = count.checked_add(demand.arguments.iter().count()) else {
+                        return usize::MAX;
+                    };
+                    count = next;
                 }
             }
         }

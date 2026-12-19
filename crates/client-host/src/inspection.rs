@@ -101,7 +101,10 @@ impl Inspection {
         self.table().map(|table| table.rows)
     }
     pub fn table_columns(&self) -> &[StateTableColumn] {
-        self.table().map_or(&[], |table| table.columns.as_slice())
+        match self.table() {
+            Some(table) => table.columns.as_slice(),
+            None => &[],
+        }
     }
     pub fn table_schema(&self) -> Result<Schema, Failure> {
         let table = self.table().ok_or_else(|| {
@@ -113,7 +116,10 @@ impl Inspection {
         Ok(Schema::new(Arc::new(table.row_schema())))
     }
     pub fn table_frame_count(&self) -> usize {
-        self.table().map_or(0, |table| table.frames.len())
+        match self.table() {
+            Some(table) => table.frames.len(),
+            None => 0,
+        }
     }
     pub fn table_frame(&self, frame: usize) -> Result<&StateRowFrame, Failure> {
         let table = self.table().ok_or_else(|| {

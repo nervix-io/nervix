@@ -48,6 +48,14 @@ pub(crate) const STATE_TABLE_FILTER_CHUNK_ROWS: usize = 1024;
 
 /// Why a state-table `WHERE` condition could not be lowered or compiled against the table's schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "state-table WHERE validation projects lowering and VM compilation failures into \
+                  a typed client-facing refusal"
+    )
+)]
 pub(crate) enum StateTableWhereError {
     /// A `branch.<field>` or `state.<column>` reference named a field the table does not offer.
     UnknownColumn { scope: &'static str, column: String },
@@ -92,19 +100,24 @@ impl CompiledStateTableFilter {
         udf_signatures: UdfSignatures,
     ) -> Result<(), StateTableWhereError> {
         let lowered =
-            lower_expression(where_clause, SemanticScopePolicy::state_table(parametrized))
-                .map_err(|error| StateTableWhereError::InvalidCondition {
-                    detail: error.current_context().kind.to_string(),
-                })?;
+            match lower_expression(where_clause, SemanticScopePolicy::state_table(parametrized)) {
+                Ok(lowered) => lowered,
+                Err(error) => {
+                    return Err(StateTableWhereError::InvalidCondition {
+                        detail: error.current_context().kind.to_string(),
+                    });
+                }
+            };
         check_referenced_columns(&lowered.inner, parametrized, branch_fields, state_fields)?;
         let bindings = full_bindings(parametrized, branch_fields, state_fields);
         let options = PredicateCompileOptions {
             udf_signatures,
             ..PredicateCompileOptions::default()
         };
-        compile_predicate_with_options_for_bindings(&lowered, bindings, options)
-            .map(|_| ())
-            .map_err(|error| map_compile_error(error.current_context()))
+        match compile_predicate_with_options_for_bindings(&lowered, bindings, options) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(map_compile_error(error.current_context())),
+        }
     }
 
     /// Compiles `where_clause` for owner-side execution, projecting only the columns referenced
@@ -329,7 +342,7 @@ pub(crate) fn project_runtime_rows_array(
 
     let contiguous = rows.iter().enumerate().all(|(offset, row)| {
         nervix_primitives::sync::Arc::as_ptr(row.batch()).addr() == first_ptr
-            && row.row_index() == first_row.saturating_add(offset)
+            && first_row.checked_add(offset) == Some(row.row_index())
     });
     if contiguous {
         let column = first_batch

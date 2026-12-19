@@ -916,8 +916,9 @@ impl PageSelection {
         )> = Vec::with_capacity(STATE_TABLE_FILTER_CHUNK_ROWS);
         let mut visited = 0_usize;
         for record in generation.records() {
-            visited = visited.saturating_add(1);
-            if visited.is_multiple_of(STATE_TABLE_FILTER_CHUNK_ROWS) {
+            visited += 1;
+            if visited >= STATE_TABLE_FILTER_CHUNK_ROWS {
+                visited = 0;
                 nervix_primitives::task::consume_budget().await;
             }
             if !runtime.materialized_stream_key_is_visible(

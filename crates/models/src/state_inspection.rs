@@ -100,6 +100,14 @@ impl StateTableColumn {
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "the inspection protocol returns a fixed typed read refusal with an optional \
+                  detail; internal causes are reported where the response is constructed"
+    )
+)]
 pub struct StateInspectionRefusal {
     pub reason: StateInspectionRejection,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -1968,9 +1968,15 @@ async fn evaluate_reorderer_chunk(
         .project_single_branch_columns(branch, chunk.len())
         .map_err(map_processor_filter_error)?;
     let output_col = payload_cols;
-    let first_key_col = payload_cols.saturating_add(1);
-    let received_col = first_key_col.saturating_add(key_fields.len());
-    let release_col = received_col.saturating_add(1);
+    let first_key_col = payload_cols
+        .checked_add(1)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
+    let received_col = first_key_col
+        .checked_add(key_fields.len())
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
+    let release_col = received_col
+        .checked_add(1)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
     let mut state_columns = Vec::with_capacity(where_filter.filter.state_columns().len());
     for &col_idx in where_filter.filter.state_columns() {
         let column = if col_idx < payload_cols {
@@ -2226,7 +2232,10 @@ fn record_filtered_branch_counts(
         .bytes
         .checked_add(branch_bytes)
         .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
-    let skip_in_branch = state.start.saturating_sub(branch_start);
+    let skip_in_branch = match state.start.checked_sub(branch_start) {
+        Some(skip) => skip,
+        None => 0,
+    };
     if state.start > branch_start && state.start <= state.counts.rows {
         state.previous_branch = fingerprint;
     }
@@ -2651,7 +2660,9 @@ async fn evaluate_correlator_chunk(
         .project_single_branch_columns(branch, chunk.len())
         .map_err(map_processor_filter_error)?;
     let received_col = payload_cols;
-    let timeout_col = payload_cols.saturating_add(1);
+    let timeout_col = payload_cols
+        .checked_add(1)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Filter))?;
     let mut state_columns = Vec::with_capacity(where_filter.filter.state_columns().len());
     for &col_idx in where_filter.filter.state_columns() {
         let column = if col_idx < payload_cols {

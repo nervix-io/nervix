@@ -578,12 +578,13 @@ impl ReplyProgress {
         if encoded.rows != 0 {
             let next_offset = if let Some(supplied) = filtered_supplied {
                 if encoded.rows < supplied {
-                    descriptor
-                        .examined_offsets
-                        .get(encoded.rows - 1)
-                        .copied()
-                        .and_then(|offset| offset.checked_add(1))
-                        .ok_or(StateInspectionRejection::ReplyTooLarge)?
+                    let Some(&offset) = descriptor.examined_offsets.get(encoded.rows - 1) else {
+                        return Err(StateInspectionRejection::ReplyTooLarge);
+                    };
+                    let Some(next) = offset.checked_add(1) else {
+                        return Err(StateInspectionRejection::ReplyTooLarge);
+                    };
+                    next
                 } else {
                     descriptor.offset
                 }
@@ -776,11 +777,10 @@ impl SessionServiceImpl {
     ) -> Result<ProcessorInspectionPlan, StateInspectionRefusal> {
         let processor = inspected_node(&show.processor);
         let state = self.inner.consensus.current_runtime_state().await;
-        let udf_signatures = state
-            .schedule
-            .domain(domain)
-            .map(|scheduled| domain_udf_signatures(&scheduled.schedule))
-            .unwrap_or_default();
+        let udf_signatures = match state.schedule.domain(domain) {
+            Some(scheduled) => domain_udf_signatures(&scheduled.schedule),
+            None => UdfSignatures::default(),
+        };
         let layout = self
             .prepared_processor_layout(
                 executor,
@@ -792,7 +792,7 @@ impl SessionServiceImpl {
             .await
             .map_err(StateInspectionRefusal::new)?;
         let inferencer_tensors = if processor.kind == ModelKind::Inferencer {
-            layout.sections.len().saturating_sub(1)
+            layout.sections.len().checked_sub(1).unwrap_or(0)
         } else {
             0
         };

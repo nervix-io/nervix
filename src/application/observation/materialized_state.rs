@@ -1469,12 +1469,13 @@ fn next_materialized_position(
     }
     let next_offset = if step.filtered {
         if step.returned < step.supplied {
-            step.descriptor
-                .examined_offsets
-                .get(step.returned - 1)
-                .copied()
-                .and_then(|offset| offset.checked_add(1))
-                .ok_or(StateInspectionRejection::ReplyTooLarge)?
+            let Some(&offset) = step.descriptor.examined_offsets.get(step.returned - 1) else {
+                return Err(StateInspectionRejection::ReplyTooLarge);
+            };
+            let Some(next) = offset.checked_add(1) else {
+                return Err(StateInspectionRejection::ReplyTooLarge);
+            };
+            next
         } else {
             step.descriptor.offset
         }
