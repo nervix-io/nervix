@@ -1,8 +1,12 @@
 @emitter_instances
 Feature: Emitter instances follow the partitions they serve
   An emitter declared with INSTANCES runs one placement unit, task, buffer, cadence, retry
-  schedule and sink per instance. Instance i serves the input partitions p with p mod n = i, so
-  one key lives in one partition and one instance, and each key keeps its order end to end.
+  schedule and open destination per instance. Instance i serves the input partitions p with
+  p mod n = i, so one key lives in one partition and one instance, which publishes the key's
+  records in the order its relay delivered them. A destination with partitions of its own keeps
+  that order only when it keeps a key's records in one of them: a Kafka topic does when the
+  emitter writes PARTITION FROM BRANCH or a KEY that is the same for all of a branch's records,
+  and otherwise spreads the records across its partitions.
 
   Background:
     Given Kafka is running
@@ -117,6 +121,120 @@ Feature: Emitter instances follow the partitions they serve
       | nodes | owners |
       | 1     | 1      |
       | 3     | 3      |
+
+  Scenario Outline: A PER PARTITION Kafka emitter keeps each key in order in one partition of a three-partition topic with <routing> on <nodes> nodes
+    Given a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "instances_out_{{test_id}}" exists with 3 partitions
+    And Kafka topic "instances_out_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (tenant STRING, seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE VHOST edge instances-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC EMITTER events_out FROM events INSTANCES PER PARTITION
+        TO broker TOPIC 'instances_out_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ENCODE USING event_codec <routing>
+        INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed through the client on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status lists 4 instances of emitter "events_out" on <owners> distinct owners
+    And within "60s" every instance of emitter "events_out" reports running on its scheduled owner
+    When http payload is posted to node "node-1" with host "instances-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"eta","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "instances-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "instances-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "instances-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "instances-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"eta","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "instances-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "instances-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "instances-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "instances-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"eta","seq":3}
+      """
+    And http payload is posted to node "node-1" with host "instances-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":3}
+      """
+    And http payload is posted to node "node-1" with host "instances-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":3}
+      """
+    And http payload is posted to node "node-1" with host "instances-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"lambda","seq":3}
+      """
+    Then within "30s" the observed broker receives payloads keeping the order of each key in one destination partition
+      """
+      "tenant":"eta" | "seq":1
+      "tenant":"eta" | "seq":2
+      "tenant":"eta" | "seq":3
+      "tenant":"acme" | "seq":1
+      "tenant":"acme" | "seq":2
+      "tenant":"acme" | "seq":3
+      "tenant":"beta" | "seq":1
+      "tenant":"beta" | "seq":2
+      "tenant":"beta" | "seq":3
+      "tenant":"lambda" | "seq":1
+      "tenant":"lambda" | "seq":2
+      "tenant":"lambda" | "seq":3
+      """
+    And the keys the observed broker received came from at least 2 destination partitions
+    And the observed broker does not receive a payload within "500ms"
+
+    # The keys eta, acme, beta and lambda fall into partitions 0, 3, 1 and 2 of the parametrizer.
+    # PARTITION FROM BRANCH writes them to destination partitions 0, 0, 1 and 2, and the producer's
+    # key routing of KEY sends them to partitions 0, 2, 1 and 0, so in both forms two branches
+    # interleave in one destination partition while the others use the rest of the topic.
+    Examples:
+      | nodes | owners | routing               |
+      | 1     | 1      | PARTITION FROM BRANCH |
+      | 3     | 3      | PARTITION FROM BRANCH |
+      | 1     | 1      | KEY branch.tenant     |
+      | 3     | 3      | KEY branch.tenant     |
 
   Scenario Outline: INSTANCES 2 serves alternate partitions and ALTER SET INSTANCES replaces the instances on <nodes> nodes
     Given a <nodes> node nervix cluster is started

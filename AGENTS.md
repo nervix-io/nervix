@@ -295,7 +295,9 @@ checklists.
   path does not perform.
 - Every failed external answer has one [connector outcome](docs/src/connector-contract.md#failure-and-observation):
   record rejection, transient failure or misconfiguration. Classify at the transport boundary
-  from the entity's declared table. Preserve typed codes and declare any required text match.
+  from the entity's declared table, or, where the entity declares that its statement writes the
+  table, as HTTP's `ON RESPONSE` arms do, from the statement's arms alone, with no fixed table or
+  fallback beside them. Preserve typed codes and declare any required text match.
   Use the contract's [typed local rejection helpers](docs/src/connector-contract.md#typed-local-rejections)
   before sending a record the connector cannot publish.
 - Route [back-off hints](docs/src/connector-contract.md#back-off-hints) through the shared parser
@@ -1342,9 +1344,16 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
 - Set every embedded-library bound, deadline, capacity and pool explicitly from a setting,
   derivation or fixed contract, including HTTP, gRPC, WebSocket, consensus, databases, WASM,
   ONNX and connector drivers. Review catches omitted options.
+- An embedded library's own default at the pinned release is the default of the Nervix value
+  that replaces it: copy it, rule and all, citing the release and the library's name for it.
+  That copy is not a hidden tunable. A setting that exists stays configurable; only its default
+  moves into Nervix. Depart from the library's default only for how Nervix drives the library on
+  one path, such as the interconnect, never for ingestors or emitters. A dependency upgrade that
+  moves a library default revises every Nervix default copied from it in the same change.
 - Declare fixed constants with `nervix::constant(fixed, reason = "...")` under
-  `cfg_attr(nervix_lint, ...)`. Name the wire format, RFC, persisted layout, ABI or invariant
-  that fixes the value. Use the maintained implementation's typed constant where it defines one.
+  `cfg_attr(nervix_lint, ...)`. Name the wire format, RFC, persisted layout, ABI, invariant or
+  adopted library default that fixes the value. Use the maintained implementation's typed
+  constant where it defines one.
   Cite the specification or owning chapter and add the contract there when needed.
 - The connector epic owns external-system-dependent values as Plexus clauses or declared client
   keys. Node settings own host policy.

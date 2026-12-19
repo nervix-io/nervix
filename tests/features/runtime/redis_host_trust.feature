@@ -20,7 +20,7 @@ Feature: Redis trust in the host's certificates
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
-      CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR poller FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
         TO polled INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REDIS CLIENT secure POOL SIZE MIN 0 MAX 1 CONFIG {
@@ -38,6 +38,11 @@ Feature: Redis trust in the host's certificates
         TO delivered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER observed FROM delivered
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING polled_codec
         INHERIT ALL FLUSH IMMEDIATE;
       START;

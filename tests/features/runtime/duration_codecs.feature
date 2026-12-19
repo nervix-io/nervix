@@ -53,6 +53,11 @@ Feature: Codecs carry DURATION values
       };
       CREATE HTTP REQUEST EMITTER timing_sink FROM timings
         TO json_durations METHOD 'POST' PATH '/timings'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING timing_codec
         INHERIT ALL
@@ -155,6 +160,11 @@ Feature: Codecs carry DURATION values
       };
       CREATE HTTP REQUEST EMITTER rounding_sink FROM roundings
         TO rounded_durations METHOD 'POST' PATH '/roundings'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING rounding_codec
         INHERIT ALL
@@ -217,6 +227,11 @@ Feature: Codecs carry DURATION values
       };
       CREATE HTTP REQUEST EMITTER waiting_sink FROM waitings
         TO whole_durations METHOD 'POST' PATH '/waitings'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING waiting_codec
         INHERIT ALL
@@ -287,6 +302,11 @@ Feature: Codecs carry DURATION values
       };
       CREATE HTTP REQUEST EMITTER waiting_sink FROM waitings
         TO listed_durations METHOD 'POST' PATH '/waitings'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING writing_codec
         INHERIT ALL
@@ -472,6 +492,11 @@ Feature: Codecs carry DURATION values
       };
       CREATE HTTP REQUEST EMITTER timing_sink FROM timings
         TO cbor_durations METHOD 'POST' PATH '/timings'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING timing_codec
         INHERIT ALL
@@ -545,6 +570,11 @@ Feature: Codecs carry DURATION values
       };
       CREATE HTTP REQUEST EMITTER timing_sink FROM timings
         TO avro_durations METHOD 'POST' PATH '/timings'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING timing_codec
         INHERIT ALL
@@ -598,6 +628,11 @@ Feature: Codecs carry DURATION values
       };
       CREATE HTTP REQUEST EMITTER timed_sink FROM timed_events
         TO jaq_durations METHOD 'POST' PATH '/timed'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING timed_codec
         INHERIT ALL
