@@ -17,8 +17,8 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{
     DescribeUnitResult, RowParametrization, RowSchema, SessionLimits, StateInspection,
-    StateInspectionPage, StateInspectionResult, StateInspectionSection, StateInspectionUnit,
-    StateRowsEncoder, StateWatermarkColumns,
+    StateInspectionRefusal, StateInspectionResult, StateRowFrame, StateRowsEncoder,
+    StateTableColumn, StateTablePage,
 };
 use nervix_consensus::ConsensusRuntimeState;
 use nervix_interconnect::{
@@ -27,11 +27,11 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CreateRelay, CreateSchema,
-    DomainName, DomainNodeRef, ModelKind, NodeRef, NodeSchedule, ParseAsType, RelayName,
-    ResolvedParametrization, ResolvedStateBranchSelection, ShowRelayMaterializedState,
-    StateBranchSelection, StateInspectionBranchSelection, StateInspectionCounts,
-    StateInspectionOrigin, StateInspectionPageRequest, StateInspectionPosition,
-    StateInspectionRejection, Unit, UnitKind,
+    DomainName, DomainNodeRef, Expression, FieldName, MATERIALIZED_RELAY_STATE_TABLE, ModelKind,
+    NodeRef, NodeSchedule, RelayName, ResolvedParametrization, ShowRelayMaterializedState,
+    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
+    StateInspectionPageRequest, StateInspectionPosition, StateInspectionRejection, Unit, UnitKind,
+    expression_to_plexus,
 };
 use nervix_primitives::{
     stream::wrappers::ReceiverStream,
@@ -42,11 +42,15 @@ use nervix_primitives::{
 use super::{
     describe_stream::{StreamedDescribe, SummaryPart, UnitSummary},
     inspection_pages::{
-        ReadAttempt, ReadMemory, add_counts, distinct_field, inspection_owner, inspection_refusal,
-        owner_page_refusal, rendered_inspection, resume_position, within_owner_page_shares,
-        within_read_memory,
+        ReadAttempt, ReadMemory, domain_udf_signatures, inspection_owner, inspection_refusal,
+        materialized_record_fields, owner_page_refusal, rendered_inspection, resume_position,
+        validate_state_table_where, within_owner_page_shares, within_read_memory,
     },
     processor_state::partition::{CensusCapture, PartitionInspection, RecordedCensus},
+    state_table_plan::{
+        DirectStateTableLookup, partition_number_of_unit, plan_direct_lookup, state_table_columns,
+        unknown_table_detail,
+    },
 };
 use crate::{
     application::{
@@ -59,8 +63,9 @@ use crate::{
     client_row::{ArrowRowBatch, write_runtime_value},
     runtime::{
         MaterializedGenerationRecord, MaterializedInspectionPage, MaterializedPageReply,
-        MaterializedStateCapture, StatePageReadError,
+        MaterializedStateCapture, MaterializedStateTableFilter, StatePageReadError,
         state_inspection_exchange::{receive_materialized_page, stream_materialized_page},
+        state_table_filter::CompiledStateTableFilter,
     },
     state_inspection_cursor::{ContinuationScope, InspectedState, StateInspectionCursor},
 };
@@ -83,15 +88,27 @@ fn resume_offset(after: Option<(Option<nervix_models::BranchKeyFingerprint>, u64
     }
 }
 
+struct MaterializedPlanRequest<'a> {
+    domain: &'a DomainName,
+    relay: &'a RelayName,
+    table: &'a FieldName,
+    where_clause: Option<&'a Expression>,
+    page: Option<&'a StateInspectionPageRequest>,
+    deadline: Option<nervix_primitives::time::Instant>,
+}
+
 struct InspectionPlan {
     domain: DomainName,
     relay: RelayName,
+    table: FieldName,
+    where_clause: Option<Expression>,
+    lookup: DirectStateTableLookup,
+    columns: Vec<StateTableColumn>,
     scheduled: NodeSchedule,
     control_revision: u64,
     schema: RowSchema,
     selection: StateInspectionBranchSelection,
     rows: usize,
-    sections: usize,
     cursor: Option<StateInspectionCursor>,
     /// The continuation secret this node applied when the read was planned, which seals the
     /// continuation the read issues.
@@ -119,6 +136,7 @@ impl InspectionPlan {
             control_revision: self.control_revision,
             schema: self.scheduled.node.schema_fingerprint,
             selection: self.selection,
+            where_clause: None,
             after: None,
             max_rows: 0,
             max_bytes,
@@ -136,13 +154,12 @@ struct NativeMaterializedCapture {
 /// The remaining capacity belongs to the entire reply, across all execution units.
 struct InspectionBudget {
     rows: usize,
-    sections: usize,
     bytes: usize,
 }
 
 impl InspectionBudget {
     fn allowed_rows(&self, closed: bool, skip: bool) -> usize {
-        if closed || skip || self.sections == 0 || self.bytes == 0 {
+        if closed || skip || self.bytes == 0 {
             0
         } else {
             self.rows
@@ -253,9 +270,11 @@ impl SessionServiceImpl {
         let state = StateInspection {
             entity: entity.into(),
             result: match result {
-                Ok(Ok(page)) => StateInspectionResult::Page(page),
-                Ok(Err(reason)) => StateInspectionResult::Rejected(reason),
-                Err(_) => StateInspectionResult::Rejected(StateInspectionRejection::Deadline),
+                Ok(Ok(table)) => StateInspectionResult::Table(table),
+                Ok(Err(refusal)) => StateInspectionResult::Rejected(refusal),
+                Err(_) => {
+                    StateInspectionResult::Rejected(StateInspectionRejection::Deadline.into())
+                }
             },
         };
         rendered_inspection(state, show.format, &self.inner.session_limits)
@@ -346,10 +365,22 @@ impl SessionServiceImpl {
         units: &[Unit],
         answers: &mpsc::Sender<SummaryPart>,
     ) {
-        let plan = match self.inspection_plan(state, domain, relay, None, None, None) {
+        let record_table = FieldName::parse(MATERIALIZED_RELAY_STATE_TABLE)
+            .assured("record is a valid state table name");
+        let plan = match self.inspection_plan(
+            state,
+            MaterializedPlanRequest {
+                domain,
+                relay,
+                table: &record_table,
+                where_clause: None,
+                page: None,
+                deadline: None,
+            },
+        ) {
             Ok(plan) => plan,
-            Err(reason) => {
-                send_refusals(units, reason, answers).await;
+            Err(refusal) => {
+                send_refusals(units, refusal.reason, answers).await;
                 return;
             }
         };
@@ -435,48 +466,46 @@ impl SessionServiceImpl {
     fn inspection_plan(
         &self,
         state: &ConsensusRuntimeState,
-        domain: &DomainName,
-        name: &RelayName,
-        selection: Option<&StateBranchSelection>,
-        page: Option<&StateInspectionPageRequest>,
-        deadline: Option<nervix_primitives::time::Instant>,
-    ) -> Result<InspectionPlan, StateInspectionRejection> {
+        request: MaterializedPlanRequest<'_>,
+    ) -> Result<InspectionPlan, StateInspectionRefusal> {
+        let MaterializedPlanRequest {
+            domain,
+            relay: name,
+            table,
+            where_clause,
+            page,
+            deadline,
+        } = request;
         let domain_schedule = state
             .schedule
             .domain(domain)
-            .ok_or(StateInspectionRejection::UnknownEntity)?;
+            .ok_or_else(|| StateInspectionRefusal::new(StateInspectionRejection::UnknownEntity))?;
         let relay = domain_schedule
             .scheduled::<CreateRelay>(name)
-            .ok_or(StateInspectionRejection::UnknownEntity)?;
+            .ok_or_else(|| StateInspectionRefusal::new(StateInspectionRejection::UnknownEntity))?;
         if relay.config.materialized_state.is_none() {
-            return Err(StateInspectionRejection::NotMaterialized);
+            return Err(StateInspectionRefusal::new(
+                StateInspectionRejection::NotMaterialized,
+            ));
+        }
+        if table.as_str() != MATERIALIZED_RELAY_STATE_TABLE {
+            return Err(StateInspectionRefusal::with_detail(
+                StateInspectionRejection::UnknownTable,
+                unknown_table_detail(ModelKind::Relay, table, 0),
+            ));
         }
         let schema = domain_schedule
             .schedule
             .configured::<CreateSchema>(&relay.config.schema)
-            .ok_or(StateInspectionRejection::NotReady)?;
+            .ok_or_else(|| StateInspectionRefusal::new(StateInspectionRejection::NotReady))?;
         let parametrization = relay
             .placed
             .node
             .resolved_parametrization
             .as_ref()
-            .ok_or(StateInspectionRejection::NotReady)?;
-        let selection = match selection {
-            None => StateInspectionBranchSelection::All,
-            Some(selection) => match selection.resolve(parametrization).map_err(|error| {
-                inspection_refusal(error, StateInspectionRejection::InvalidSelection)
-            })? {
-                ResolvedStateBranchSelection::AllBranches => StateInspectionBranchSelection::All,
-                ResolvedStateBranchSelection::Unparametrized => {
-                    StateInspectionBranchSelection::Unparametrized
-                }
-                ResolvedStateBranchSelection::Branch { fingerprint, .. } => {
-                    StateInspectionBranchSelection::Branch(fingerprint)
-                }
-            },
-        };
-        let row_parametrization = match parametrization {
-            ResolvedParametrization::Unparametrized => None,
+            .ok_or_else(|| StateInspectionRefusal::new(StateInspectionRejection::NotReady))?;
+        let (parametrized, branch_fields, row_parametrization) = match parametrization {
+            ResolvedParametrization::Unparametrized => (false, Vec::new(), None),
             ResolvedParametrization::Parametrized {
                 parametrizer,
                 schema,
@@ -485,57 +514,33 @@ impl SessionServiceImpl {
             | ResolvedParametrization::AwaitingTopology {
                 parametrizer,
                 schema,
-            } => Some(
-                RowParametrization::new(parametrizer.clone(), schema.fields.clone()).map_err(
-                    |error| inspection_refusal(error, StateInspectionRejection::NotReady),
-                )?,
-            ),
+            } => {
+                let row_param =
+                    RowParametrization::new(parametrizer.clone(), schema.fields.clone()).map_err(
+                        |error| {
+                            StateInspectionRefusal::new(inspection_refusal(
+                                error,
+                                StateInspectionRejection::NotReady,
+                            ))
+                        },
+                    )?;
+                (true, schema.fields.clone(), Some(row_param))
+            }
         };
-        let limits = self.inner.session_limits;
-        let settings = self.inner.runtime.state_inspection_settings();
-        let rows = match page {
-            Some(page) => usize::try_from(page.limit.get()).map_err(|error| {
-                inspection_refusal(error, StateInspectionRejection::InvalidLimit)
-            })?,
-            None => settings
-                .max_rows
-                .value()
-                .get()
-                .min(limits.collection_entries()),
-        };
-        if rows > settings.max_rows.value().get() || rows > limits.collection_entries() {
-            return Err(StateInspectionRejection::InvalidLimit);
-        }
-        let token = page.and_then(|page| page.after.as_deref());
-        let secret = self.inner.consensus.continuation_secret();
-        let scope = ContinuationScope::new(
-            InspectedState::MaterializedRelay,
-            domain.clone(),
-            NodeRef::new(ModelKind::Relay, name.clone()),
-            selection,
-        );
-        let cursor = match token {
-            Some(token) => Some(self.open_continuation::<StateInspectionCursor>(
-                secret.as_ref(),
-                &scope,
-                token,
-                limits.string_bytes(),
-            )?),
-            None => None,
-        };
-        // The seal bound the continuation to this domain, relay and selector.
-        if cursor.as_ref().is_some_and(|cursor| {
-            cursor.schema != relay.placed.node.schema_fingerprint
-                || cursor.control_revision != state.revision
-        }) {
-            return Err(StateInspectionRejection::StaleContinuation);
-        }
-        if cursor.as_ref().is_some_and(|cursor| {
-            let (StateInspectionPosition::AfterUnit(unit)
-            | StateInspectionPosition::Rows { unit, .. }) = &cursor.position;
-            relay.placed.placement.unit(*unit).is_none()
-        }) {
-            return Err(StateInspectionRejection::StaleContinuation);
+        let state_fields = materialized_record_fields(
+            &schema.fields,
+            &nervix_execution::Cancellation::cooperative(),
+        )
+        .map_err(StateInspectionRefusal::new)?;
+        if let Some(where_clause) = where_clause {
+            let udf_signatures = domain_udf_signatures(&domain_schedule.schedule);
+            validate_state_table_where(
+                where_clause,
+                parametrized,
+                &branch_fields,
+                &state_fields,
+                udf_signatures,
+            )?;
         }
         let moving_partitions = if let Some(parametrizer) =
             relay.placed.node.partition_parametrizer()
@@ -546,9 +551,85 @@ impl SessionServiceImpl {
         } else {
             None
         };
+        let lookup = plan_direct_lookup(where_clause, parametrization, moving_partitions.is_some());
+        let selection = lookup.owner_selection(parametrized);
+        let columns = state_table_columns(parametrized, &branch_fields, &state_fields);
+        let limits = self.inner.session_limits;
+        let settings = self.inner.runtime.state_inspection_settings();
+        let rows = match page {
+            Some(page) => usize::try_from(page.limit.get()).map_err(|error| {
+                StateInspectionRefusal::new(inspection_refusal(
+                    error,
+                    StateInspectionRejection::InvalidLimit,
+                ))
+            })?,
+            None => settings
+                .max_rows
+                .value()
+                .get()
+                .min(limits.collection_entries()),
+        };
+        if rows > settings.max_rows.value().get() || rows > limits.collection_entries() {
+            return Err(StateInspectionRefusal::new(
+                StateInspectionRejection::InvalidLimit,
+            ));
+        }
+        let token = page.and_then(|page| page.after.as_deref());
+        let secret = self.inner.consensus.continuation_secret();
+        let where_canonical = where_clause
+            .map(|expr| {
+                expression_to_plexus(expr).map_err(|error| {
+                    StateInspectionRefusal::new(inspection_refusal(
+                        error,
+                        StateInspectionRejection::InvalidCondition,
+                    ))
+                })
+            })
+            .transpose()?;
+        let scope = ContinuationScope::for_table(
+            InspectedState::MaterializedRelay,
+            domain.clone(),
+            NodeRef::new(ModelKind::Relay, name.clone()),
+            selection,
+            table.clone(),
+            where_canonical,
+        );
+        let cursor = match token {
+            Some(token) => Some(
+                self.open_continuation::<StateInspectionCursor>(
+                    secret.as_ref(),
+                    &scope,
+                    token,
+                    limits.string_bytes(),
+                )
+                .map_err(StateInspectionRefusal::new)?,
+            ),
+            None => None,
+        };
+        if cursor.as_ref().is_some_and(|cursor| {
+            cursor.schema != relay.placed.node.schema_fingerprint
+                || cursor.control_revision != state.revision
+        }) {
+            return Err(StateInspectionRefusal::new(
+                StateInspectionRejection::StaleContinuation,
+            ));
+        }
+        if cursor.as_ref().is_some_and(|cursor| {
+            let (StateInspectionPosition::AfterUnit(unit)
+            | StateInspectionPosition::Rows { unit, .. }) = &cursor.position;
+            relay.placed.placement.unit(*unit).is_none()
+        }) {
+            return Err(StateInspectionRefusal::new(
+                StateInspectionRejection::StaleContinuation,
+            ));
+        }
         Ok(InspectionPlan {
             domain: domain.clone(),
             relay: name.clone(),
+            table: table.clone(),
+            where_clause: where_clause.cloned(),
+            lookup,
+            columns,
             scheduled: relay.placed.cloned(),
             control_revision: state.revision,
             schema: RowSchema {
@@ -557,11 +638,6 @@ impl SessionServiceImpl {
             },
             selection,
             rows,
-            sections: settings
-                .max_sections
-                .value()
-                .get()
-                .min(limits.collection_entries()),
             cursor,
             secret,
             continuation_scope: scope,
@@ -576,22 +652,35 @@ impl SessionServiceImpl {
         domain: &DomainName,
         show: &ShowRelayMaterializedState,
         deadline: nervix_primitives::time::Instant,
-    ) -> Result<StateInspectionPage, StateInspectionRejection> {
+    ) -> Result<StateTablePage, StateInspectionRefusal> {
         let state = self.inner.consensus.current_runtime_state().await;
         let plan = &self.inspection_plan(
             &state,
-            domain,
-            &show.relay,
-            show.selection.as_ref(),
-            show.page.as_ref(),
-            Some(deadline),
+            MaterializedPlanRequest {
+                domain,
+                relay: &show.relay,
+                table: &show.table,
+                where_clause: show.where_clause.as_ref(),
+                page: show.page.as_ref(),
+                deadline: Some(deadline),
+            },
         )?;
+        if plan.lookup.is_empty() && plan.cursor.is_none() {
+            return Ok(StateTablePage {
+                table: plan.table.clone(),
+                columns: plan.columns.clone(),
+                frames: Vec::new(),
+                rows: 0,
+                continuation: None,
+            });
+        }
         let incarnations = &self.live_node_incarnations().await;
         let executor = self.inner.runtime.inspection_executor();
         within_read_memory(executor, |memory| {
             self.read_materialized_state(memory, plan, incarnations)
         })
         .await
+        .map_err(StateInspectionRefusal::new)
     }
 
     /// One attempt at the whole read `plan` describes, within `memory`.
@@ -600,7 +689,7 @@ impl SessionServiceImpl {
         memory: ReadMemory,
         plan: &InspectionPlan,
         incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
-    ) -> Result<ReadAttempt<StateInspectionPage>, StateInspectionRejection> {
+    ) -> Result<ReadAttempt<StateTablePage>, StateInspectionRejection> {
         let ReadMemory { pages, census } = memory;
         let captured = self
             .capture_materialized_partition_inspection(&pages, census, plan, incarnations)
@@ -611,20 +700,22 @@ impl SessionServiceImpl {
         };
         let local = self.inner.consensus.local_node_id();
         let units = &plan.scheduled.placement.units;
-        let mut output = Vec::new();
-        let mut counts = StateInspectionCounts::default();
+        let mut frames = Vec::new();
+        let mut returned_rows = 0_u64;
         let mut fingerprint = nervix_crypto::digest::Sha256::new();
         fingerprint.update(b"nervix/state-inspection/owners");
         fingerprint.update(plan.scheduled.node.schema_fingerprint.as_digest());
         let mut budget = InspectionBudget {
             rows: plan.rows,
-            sections: plan.sections,
             bytes: plan.limits.transfer_bytes(),
         };
         let mut closed = false;
         let mut more = false;
         let mut position = plan.cursor.as_ref().map(|cursor| cursor.position.clone());
         for (&unit, placement) in units {
+            if !plan.lookup.partition.matches_unit(unit) {
+                continue;
+            }
             let owner = inspection_owner(&plan.scheduled, unit, local)?;
             let incarnation = incarnations
                 .get(&owner)
@@ -640,6 +731,7 @@ impl SessionServiceImpl {
                 schema: plan.scheduled.node.schema_fingerprint,
                 control_revision: plan.control_revision,
                 selection: plan.selection,
+                where_clause: plan.where_clause.clone(),
                 after,
                 max_rows: u64::try_from(allowed).assured("a row limit fits u64"),
                 max_bytes: u64::try_from(budget.bytes).assured("the session byte limit fits u64"),
@@ -653,115 +745,46 @@ impl SessionServiceImpl {
             let (descriptor, records) = self
                 .inspection_unit_page(&pages, &request, plan, filter)
                 .await?;
-            let replicas = if plan.scheduled.node.executes_on_every_cluster_node() {
-                Vec::new()
-            } else {
-                placement
-                    .replica_nodes()
-                    .into_iter()
-                    .filter(|node| **node != owner)
-                    .cloned()
-                    .collect::<Vec<_>>()
-            };
-            let identity = serde_json::to_vec(&(
-                unit,
-                &owner,
-                &replicas,
-                &descriptor.origin,
-                descriptor.fence,
-            ))
-            .assured("captured identities are JSON values");
-            fingerprint.update(
-                &u64::try_from(identity.len())
-                    .assured("a bounded identity fits u64")
-                    .to_be_bytes(),
-            );
-            fingerprint.update(&identity);
-            add_counts(&mut counts, descriptor.counts)?;
+            let replicas = unit_replicas(plan, placement, &owner);
+            update_owner_fingerprint(&mut fingerprint, unit, &owner, &replicas, &descriptor);
             if closed || skip {
-                output.push(StateInspectionUnit {
-                    unit,
-                    owner,
-                    replicas,
-                    origin: descriptor.origin,
-                    counts: descriptor.counts,
-                    sections: Vec::new(),
-                    wasm: None,
-                });
                 continue;
             }
             let supplied = records.len();
             let mut returned = 0;
             let mut last_branch = None;
-            let mut sections = Vec::new();
             if supplied != 0 {
-                if budget.sections == 0 {
-                    return Err(StateInspectionRejection::NotReady);
-                }
-                let schema = plan.schema.clone();
-                let limits = plan.limits;
-                let total = descriptor.counts.rows;
-                let executor = self.inner.runtime.inspection_executor();
-                let admission = executor.charge_nothing(nervix_execution::MemoryClass::Bulk);
-                let encoded = executor
-                    .run(
-                        nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),
-                        admission,
-                        move |_charge, cancellation| {
-                            encode_records(
-                                &schema,
-                                &records,
-                                total,
-                                &limits,
-                                budget.bytes,
-                                cancellation,
-                            )
-                        },
-                    )
-                    .await
-                    .map_err(|error| {
-                        inspection_refusal(error, StateInspectionRejection::NotReady)
-                    })??;
+                let encoded = self
+                    .encode_materialized_table_unit(plan, unit, records, budget.bytes)
+                    .await?;
                 returned = encoded.rows;
                 last_branch = encoded.last_branch;
-                if let Some(section) = encoded.section {
-                    budget.bytes = budget
-                        .bytes
-                        .checked_sub(encoded.bytes)
-                        .ok_or(StateInspectionRejection::NotReady)?;
-                    sections.push(section);
-                    budget.sections -= 1;
-                }
+                budget.bytes = budget
+                    .bytes
+                    .checked_sub(encoded.bytes)
+                    .ok_or(StateInspectionRejection::NotReady)?;
+                frames.extend(encoded.frames);
+                returned_rows = returned_rows
+                    .checked_add(u64::try_from(returned).assured("bounded row counts fit u64"))
+                    .ok_or(StateInspectionRejection::ReplyTooLarge)?;
             }
             budget.rows = budget
                 .rows
                 .checked_sub(returned)
                 .ok_or(StateInspectionRejection::NotReady)?;
-            output.push(StateInspectionUnit {
-                unit,
-                owner,
-                replicas,
-                origin: descriptor.origin,
-                counts: descriptor.counts,
-                sections,
-                wasm: None,
-            });
             if descriptor.more || returned < supplied {
                 more = true;
                 closed = true;
-                position = if returned == 0 {
-                    position
-                } else {
-                    Some(StateInspectionPosition::Rows {
-                        unit,
-                        branch: last_branch,
-                        offset: resume_offset(after)
-                            .checked_add(
-                                u64::try_from(returned).assured("bounded row counts fit u64"),
-                            )
-                            .ok_or(StateInspectionRejection::ReplyTooLarge)?,
-                    })
-                };
+                position = next_materialized_position(MaterializedPositionStep {
+                    current: position,
+                    filtered: plan.where_clause.is_some(),
+                    unit,
+                    after,
+                    descriptor: &descriptor,
+                    supplied,
+                    returned,
+                    last_branch,
+                })?;
             } else {
                 position = Some(StateInspectionPosition::AfterUnit(unit));
             }
@@ -796,13 +819,44 @@ impl SessionServiceImpl {
         } else {
             None
         };
-        Ok(ReadAttempt::Finished(StateInspectionPage {
-            counts,
-            unit_count: u64::try_from(units.len()).assured("a bounded unit count fits u64"),
-            units: output,
+        Ok(ReadAttempt::Finished(StateTablePage {
+            table: plan.table.clone(),
+            columns: plan.columns.clone(),
+            frames,
+            rows: returned_rows,
             continuation,
-            wasm_binding: None,
         }))
+    }
+
+    async fn encode_materialized_table_unit(
+        &self,
+        plan: &InspectionPlan,
+        unit: Unit,
+        records: InspectionUnitRows,
+        byte_limit: usize,
+    ) -> Result<EncodedTableRows, StateInspectionRejection> {
+        let schema = plan.schema.clone();
+        let limits = plan.limits;
+        let partition = partition_number_of_unit(unit);
+        let executor = self.inner.runtime.inspection_executor();
+        let admission = executor.charge_nothing(nervix_execution::MemoryClass::Bulk);
+        executor
+            .run(
+                nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),
+                admission,
+                move |_charge, cancellation| {
+                    encode_table_records(
+                        &schema,
+                        partition,
+                        &records,
+                        &limits,
+                        byte_limit,
+                        cancellation,
+                    )
+                },
+            )
+            .await
+            .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?
     }
 
     /// One unit's owner page: read here when this node owns the unit, its charges taken through
@@ -979,6 +1033,56 @@ impl SessionServiceImpl {
         let rows = usize::try_from(request.max_rows)
             .map_err(|error| inspection_refusal(error, StateInspectionRejection::InvalidLimit))?
             .min(settings.max_rows.value().get());
+        let where_filter = if let Some(where_clause) = &request.where_clause {
+            let schema = domain
+                .schedule
+                .configured::<CreateSchema>(&relay.config.schema)
+                .ok_or(StateInspectionRejection::NotReady)?;
+            let parametrization = relay
+                .placed
+                .node
+                .resolved_parametrization
+                .as_ref()
+                .ok_or(StateInspectionRejection::NotReady)?;
+            let (parametrized, branch_fields) = match parametrization {
+                ResolvedParametrization::Unparametrized => (false, Vec::new()),
+                ResolvedParametrization::Parametrized { schema, .. }
+                | ResolvedParametrization::AwaitingTopology { schema, .. } => {
+                    (true, schema.fields.clone())
+                }
+            };
+            let state_fields = materialized_record_fields(
+                &schema.fields,
+                &nervix_execution::Cancellation::cooperative(),
+            )?;
+            let udfs = self.inner.runtime.udf_executor(&request.domain);
+            let filter = CompiledStateTableFilter::compile(
+                where_clause,
+                parametrized,
+                &branch_fields,
+                &state_fields,
+                udfs.as_ref(),
+            )
+            .map_err(|error| {
+                inspection_refusal(error, StateInspectionRejection::InvalidCondition)
+            })?;
+            let now = self
+                .inner
+                .runtime
+                .state_inspection_domain_time(&request.domain)
+                .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
+            let payload_columns = schema.fields.len();
+            Some(MaterializedStateTableFilter {
+                filter,
+                partition: partition_number_of_unit(request.unit),
+                now,
+                payload_columns,
+                low_watermark_col: payload_columns,
+                high_watermark_col: payload_columns + 1,
+            })
+        } else {
+            None
+        };
         let captured = match self
             .inner
             .runtime
@@ -999,6 +1103,7 @@ impl SessionServiceImpl {
                     },
                     catalog_requested: catalog,
                     filter: filter.clone(),
+                    where_filter,
                     reply,
                 },
             )
@@ -1030,6 +1135,7 @@ impl SessionServiceImpl {
             offset: page.offset,
             last_branch: page.last_branch,
             more: page.more,
+            examined_offsets: page.examined_offsets.clone(),
         };
         Ok(NativeMaterializedCapture {
             descriptor,
@@ -1232,42 +1338,21 @@ async fn send_refusals(
     }
 }
 
-struct EncodedInspectionRows {
-    section: Option<StateInspectionSection>,
+struct EncodedTableRows {
+    frames: Vec<StateRowFrame>,
     rows: usize,
     bytes: usize,
     last_branch: Option<nervix_models::BranchKeyFingerprint>,
 }
 
-fn encode_records(
+fn encode_table_records(
     payload_schema: &RowSchema,
+    partition: u32,
     records: &InspectionUnitRows,
-    total_rows: u64,
     limits: &SessionLimits,
     byte_limit: usize,
     cancellation: &nervix_execution::Cancellation,
-) -> Result<EncodedInspectionRows, StateInspectionRejection> {
-    let mut schema = payload_schema.clone();
-    let low = distinct_field(
-        &schema.fields,
-        "ingested_at_low_watermark",
-        ParseAsType::Datetime,
-        false,
-        false,
-        cancellation,
-    )?;
-    let low_index = schema.fields.len();
-    schema.fields.push(low);
-    let high = distinct_field(
-        &schema.fields,
-        "ingested_at_high_watermark",
-        ParseAsType::Datetime,
-        false,
-        false,
-        cancellation,
-    )?;
-    let high_index = schema.fields.len();
-    schema.fields.push(high);
+) -> Result<EncodedTableRows, StateInspectionRejection> {
     let mut frames = Vec::with_capacity(records.len());
     let mut frame_bytes = 0_usize;
     let mut last_branch = None;
@@ -1277,13 +1362,21 @@ fn encode_records(
             .map_err(|error| inspection_refusal(error, StateInspectionRejection::Deadline))?;
         let columns = ArrowRowBatch::new(payload_schema, record.row.batch().batch())
             .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
-        let mut encoder = match (&payload_schema.parametrization, &record.branch) {
-            (None, None) => StateRowsEncoder::unparametrized(limits),
-            (Some(parametrization), Some(key)) => {
-                key.conform_to(parametrization.fields()).map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::NotReady)
-                })?;
-                StateRowsEncoder::parametrized(limits, |writer| {
+        if let (Some(parametrization), Some(key)) =
+            (&payload_schema.parametrization, &record.branch)
+        {
+            key.conform_to(parametrization.fields())
+                .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
+        } else if payload_schema.parametrization.is_some() != record.branch.is_some() {
+            return Err(StateInspectionRejection::NotReady);
+        }
+        let mut encoder = StateRowsEncoder::unparametrized(limits);
+        encoder
+            .push_row(|writer| {
+                if let (Some(parametrization), Some(key)) =
+                    (&payload_schema.parametrization, &record.branch)
+                {
+                    writer.push_u32(partition)?;
                     for field in parametrization.fields() {
                         if field.sensitive {
                             writer.push_redacted()?;
@@ -1294,16 +1387,7 @@ fn encode_records(
                             write_runtime_value(value, writer)?;
                         }
                     }
-                    Ok(())
-                })
-                .map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::ReplyTooLarge)
-                })?
-            }
-            _ => return Err(StateInspectionRejection::NotReady),
-        };
-        encoder
-            .push_row(|writer| {
+                }
                 columns.write_row(record.row.row_index(), writer)?;
                 writer.push_datetime(record.row.metadata().ingested_at_low_watermark())?;
                 writer.push_datetime(record.row.metadata().ingested_at_high_watermark())
@@ -1323,34 +1407,85 @@ fn encode_records(
         frames.push(frame);
     }
     let rows = frames.len();
-    if rows == 0 {
-        return Ok(EncodedInspectionRows {
-            section: None,
-            rows: 0,
-            bytes: 0,
-            last_branch: None,
-        });
-    }
-    let returned = u64::try_from(rows).assured("bounded row counts fit u64");
-    Ok(EncodedInspectionRows {
+    Ok(EncodedTableRows {
+        frames,
         rows,
         bytes: frame_bytes,
         last_branch,
-        section: Some(StateInspectionSection {
-            name: "records".to_string(),
-            schema,
-            frames,
-            omitted_rows: total_rows
-                .checked_sub(returned)
-                .ok_or(StateInspectionRejection::NotReady)?,
-            watermarks: Some(StateWatermarkColumns {
-                low: u32::try_from(low_index).map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::ReplyTooLarge)
-                })?,
-                high: u32::try_from(high_index).map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::ReplyTooLarge)
-                })?,
-            }),
-        }),
     })
+}
+
+fn unit_replicas(
+    plan: &InspectionPlan,
+    placement: &nervix_models::ScheduledUnit,
+    owner: &ClusterNodeName,
+) -> Vec<ClusterNodeName> {
+    if plan.scheduled.node.executes_on_every_cluster_node() {
+        Vec::new()
+    } else {
+        placement
+            .replica_nodes()
+            .into_iter()
+            .filter(|node| **node != *owner)
+            .cloned()
+            .collect()
+    }
+}
+
+fn update_owner_fingerprint(
+    fingerprint: &mut nervix_crypto::digest::Sha256,
+    unit: Unit,
+    owner: &ClusterNodeName,
+    replicas: &[ClusterNodeName],
+    descriptor: &MaterializedStatePageDescriptor,
+) {
+    let identity =
+        serde_json::to_vec(&(unit, owner, replicas, &descriptor.origin, descriptor.fence))
+            .assured("captured identities are JSON values");
+    fingerprint.update(
+        &u64::try_from(identity.len())
+            .assured("a bounded identity fits u64")
+            .to_be_bytes(),
+    );
+    fingerprint.update(&identity);
+}
+
+struct MaterializedPositionStep<'a> {
+    current: Option<StateInspectionPosition>,
+    filtered: bool,
+    unit: Unit,
+    after: Option<(Option<nervix_models::BranchKeyFingerprint>, u64)>,
+    descriptor: &'a MaterializedStatePageDescriptor,
+    supplied: usize,
+    returned: usize,
+    last_branch: Option<nervix_models::BranchKeyFingerprint>,
+}
+
+fn next_materialized_position(
+    step: MaterializedPositionStep<'_>,
+) -> Result<Option<StateInspectionPosition>, StateInspectionRejection> {
+    if step.returned == 0 {
+        return Ok(step.current);
+    }
+    let next_offset = if step.filtered {
+        if step.returned < step.supplied {
+            step.descriptor
+                .examined_offsets
+                .get(step.returned - 1)
+                .copied()
+                .and_then(|offset| offset.checked_add(1))
+                .ok_or(StateInspectionRejection::ReplyTooLarge)?
+        } else {
+            step.descriptor.offset
+        }
+    } else {
+        resume_offset(step.after)
+            .checked_add(u64::try_from(step.returned).assured("bounded row counts fit u64"))
+            .ok_or(StateInspectionRejection::ReplyTooLarge)?
+    };
+    Ok(Some(StateInspectionPosition::Rows {
+        unit: step.unit,
+        branch: step.last_branch,
+        offset: next_offset,
+    }))
 }

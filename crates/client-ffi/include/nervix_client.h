@@ -748,17 +748,39 @@ size_t nx_entity_labels_count(const nx_entity_labels *labels);
 /* Entries are ordered lexicographically by exact key; an invalid index is InvalidArgument. */
 nx_error *nx_entity_labels_entry(const nx_entity_labels *labels, size_t index, const uint8_t **key, size_t *key_len, const uint8_t **value, size_t *value_len);
 
+/* Which scope a flat state-table column belongs to. */
+typedef enum nx_inspection_column_scope {
+    /* The U32 partition number (`partition`). */
+    NX_INSPECTION_COLUMN_PARTITION = 1,
+    /* A branch key field (`branch.<field>`). */
+    NX_INSPECTION_COLUMN_BRANCH = 2,
+    /* A column of the inspected state table (`state.<column>`). */
+    NX_INSPECTION_COLUMN_STATE = 3
+} nx_inspection_column_scope;
+
 /* Retain the typed state envelope independently of outcome. Free with nx_inspection_free. */
 nx_error *nx_outcome_inspection(const nx_outcome *outcome, nx_inspection **out);
 /* One lossless typed JSON document; borrowed until the inspection handle is freed. */
 void nx_inspection_json(const nx_inspection *inspection, const uint8_t **data, size_t *len);
-/* False for a typed refusal. Counts include rows omitted from this page. */
+/* False when the inspection is not a refusal or has no refusal detail. Bytes borrow inspection. */
+bool nx_inspection_rejection_detail(const nx_inspection *inspection, const uint8_t **data, size_t *len);
+/* False when the inspection has no continuation token (last page or refusal). Bytes borrow inspection. */
+bool nx_inspection_continuation(const nx_inspection *inspection, const uint8_t **data, size_t *len);
+/* False for a flat state table or a typed refusal. Counts include rows omitted from this page. */
 bool nx_inspection_counts(const nx_inspection *inspection, uint64_t *branches, uint64_t *rows, uint64_t *bytes);
 /* False when this inspection has no resident-state measurement. */
 bool nx_inspection_state_memory(const nx_inspection *inspection, uint64_t *private_bytes, uint64_t *shared_input_bytes);
 nx_error *nx_inspection_schema(const nx_inspection *inspection, size_t unit, size_t section, nx_schema **out);
 /* A verified NXRB RowBatch frame; borrowed until the inspection handle is freed. */
 nx_error *nx_inspection_row_frame(const nx_inspection *inspection, size_t unit, size_t section, size_t frame, const uint8_t **data, size_t *len);
+/* False for a unit-page inspection or a typed refusal. Table name bytes borrow inspection. */
+bool nx_inspection_table(const nx_inspection *inspection, const uint8_t **name, size_t *name_len, uint64_t *rows, size_t *column_count, size_t *frame_count);
+/* Scope and unmodified column name of one flat state-table column; bytes borrow inspection. */
+nx_error *nx_inspection_table_column(const nx_inspection *inspection, size_t index, nx_inspection_column_scope *scope, const uint8_t **name, size_t *name_len);
+/* Flat unparametrized schema matching the state table's columns positionally. Free with nx_schema_free. */
+nx_error *nx_inspection_table_schema(const nx_inspection *inspection, nx_schema **out);
+/* A verified NXRB RowBatch frame of a flat state table; borrowed until inspection is freed. */
+nx_error *nx_inspection_table_row_frame(const nx_inspection *inspection, size_t frame, const uint8_t **data, size_t *len);
 void nx_inspection_free(nx_inspection *inspection);
 
 /* ---- Drop and stop reports ---------------------------------------------------------------- */

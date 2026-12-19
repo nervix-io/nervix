@@ -30,7 +30,13 @@ use error_stack::ResultExt as _;
 use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::{ProcessorStateSection, StateInspectionBranchSelection, StateInspectionCounts};
 
-use super::*;
+use super::{
+    state_table_filter::{
+        CompiledStateTableFilter, STATE_TABLE_FILTER_CHUNK_ROWS, StateTableFilterError,
+        project_runtime_rows_column, typed_array_from_arrow,
+    },
+    *,
+};
 use crate::runtime_schema::batch_payload_bytes;
 
 pub(super) mod memory;
@@ -111,59 +117,11 @@ impl HeldRowsKind {
         counts: &HeldSectionRows,
         remote: bool,
     ) -> error_stack::Result<HeldRowCost, ProcessorStatePageError> {
-        let timing = memory::slots::<i64>(2)?;
         match self {
             Self::Reorderer { key_fields, rows } => {
-                let row = &rows[index];
-                let first = counts.pending == 0;
-                let metadata = memory::add(timing, memory::slots::<u32>(1)?)?;
-                let mut body = if remote {
-                    memory::add(held_row_bytes(&row.row), metadata)?
-                } else {
-                    0
-                };
-                let mut columns = memory::payload_row(&row.row, first)?;
-                columns = memory::add(columns, memory::fixed_columns(metadata, 3, first)?)?;
-                columns = memory::add(columns, memory::slots::<&HeldReordererRow>(1)?)?;
-                if key_fields.len() != row.key.len() {
-                    return Err(Report::new(ProcessorStatePageError::Columns));
-                }
-                for (field, part) in key_fields.iter().zip(&row.key) {
-                    if remote {
-                        let values = memory::add(memory::slots::<u64>(1)?, part.value_bytes())?;
-                        body = memory::add(body, values)?;
-                    }
-                    columns =
-                        memory::add(columns, memory::key_part(part, field.data_type(), first)?)?;
-                }
-                Ok(HeldRowCost {
-                    section: ProcessorStateSection::Pending,
-                    columns,
-                    body,
-                    first_in_section: first,
-                })
+                reorderer_row_cost(&rows[index], key_fields, counts, remote)
             }
-            Self::Correlator { rows, .. } => {
-                let row = &rows[index];
-                let (section, first) = match row.side {
-                    CorrelatorSide::Left => (ProcessorStateSection::Left, counts.left == 0),
-                    CorrelatorSide::Right => (ProcessorStateSection::Right, counts.right == 0),
-                };
-                let body = if remote {
-                    memory::add(held_row_bytes(&row.row), timing)?
-                } else {
-                    0
-                };
-                let columns = memory::payload_row(&row.row, first)?;
-                let columns = memory::add(columns, memory::fixed_columns(timing, 2, first)?)?;
-                let columns = memory::add(columns, memory::slots::<&HeldCorrelatorRow>(1)?)?;
-                Ok(HeldRowCost {
-                    section,
-                    columns,
-                    body,
-                    first_in_section: first,
-                })
-            }
+            Self::Correlator { rows, .. } => correlator_row_cost(&rows[index], counts, remote),
         }
     }
 
@@ -519,15 +477,14 @@ impl HeldRowsView {
         }
     }
 
-    /// Copies what `read` selects of the rows this view holds, with the complete counts of all of
-    /// them. The reader runs this on its own task.
-    pub(super) fn copy(
+    pub(super) fn copy_for_side(
         &self,
         read: BranchStateRead,
+        side: Option<CorrelatorSide>,
     ) -> error_stack::Result<HeldBranchRows, BranchStateReadError> {
         match self {
             Self::Reorderer(held) => held.copy(read),
-            Self::Correlator(held) => Ok(held.copy(read)),
+            Self::Correlator(held) => Ok(held.copy(read, side)),
             Self::Unsupported => Err(Report::new(BranchStateReadError::Unsupported)),
         }
     }
@@ -650,14 +607,18 @@ pub(super) fn copy_held_route(
 }
 
 impl CorrelatorHeldRows {
-    fn copy(&self, read: BranchStateRead) -> HeldBranchRows {
+    fn copy(&self, read: BranchStateRead, side: Option<CorrelatorSide>) -> HeldBranchRows {
         let left = self.left.entries();
         let right = self.right.entries();
         let left_rows = u64::try_from(left.len()).assured("an addressable count fits u64");
         let right_rows = u64::try_from(right.len()).assured("an addressable count fits u64");
-        let rows = left_rows
-            .checked_add(right_rows)
-            .assured("rows a node holds in memory are fewer than 2^64");
+        let rows = match side {
+            Some(CorrelatorSide::Left) => left_rows,
+            Some(CorrelatorSide::Right) => right_rows,
+            None => left_rows
+                .checked_add(right_rows)
+                .assured("rows a node holds in memory are fewer than 2^64"),
+        };
         // A waiting record is a view of the batch it arrived in and keeps that batch alive, so the
         // branch holds those batches' payload bytes, each counted once however many waiting records
         // share it, as a reorderer counts the batches its routes hold. The pass visits each waiting
@@ -678,10 +639,13 @@ impl CorrelatorHeldRows {
         }
         let mut budget = HeldRowsBudget::new(read);
         let mut copied = Vec::new();
-        for (side, held) in [
+        for (entry_side, held) in [
             (CorrelatorSide::Left, &left),
             (CorrelatorSide::Right, &right),
         ] {
+            if side.is_some_and(|wanted| wanted != entry_side) {
+                continue;
+            }
             let skipped = budget.skip(held.len());
             for entry in &held[skipped..] {
                 let row = entry.row.clone();
@@ -689,7 +653,7 @@ impl CorrelatorHeldRows {
                     break;
                 }
                 copied.push(HeldCorrelatorRow {
-                    side,
+                    side: entry_side,
                     row,
                     received_at: entry.received_at,
                     timeout_at: checked_add_duration_to_timestamp(entry.received_at, self.max_time),
@@ -702,7 +666,10 @@ impl CorrelatorHeldRows {
             memory: resident,
             copied_bytes: budget.copied_bytes,
             kind: HeldRowsKind::Correlator {
-                left: left_rows,
+                left: match side {
+                    Some(CorrelatorSide::Right) => 0,
+                    _ => left_rows,
+                },
                 rows: copied,
             },
         }
@@ -726,22 +693,37 @@ pub(super) struct BranchStateView {
 /// that ended, or that ends before it takes the request, drops the request: the read is then
 /// refused as [`BranchStateReadError::Ended`] rather than left waiting. The caller bounds the whole
 /// wait with the inspection read deadline.
-pub(super) async fn read_branch_state(
+async fn inspect_branch_view(
     task: &ProcessorBranchTask,
-    read: BranchStateRead,
-) -> error_stack::Result<BranchStateCopy, BranchStateReadError> {
+) -> error_stack::Result<BranchStateView, BranchStateReadError> {
     let (response, answer) = oneshot::channel();
     task.commands
         .send(ProcessorBranchCommand::Inspect { response })
         .await
         .map_err(|_| Report::new(BranchStateReadError::Ended))?;
-    let view = answer
+    answer
         .await
-        .map_err(|_| Report::new(BranchStateReadError::Ended))?;
+        .map_err(|_| Report::new(BranchStateReadError::Ended))
+}
+
+#[cfg(test)]
+pub(super) async fn read_branch_state(
+    branch: &ProcessorBranchTask,
+    read: BranchStateRead,
+) -> error_stack::Result<BranchStateCopy, BranchStateReadError> {
+    read_branch_state_for_side(branch, read, None).await
+}
+
+async fn read_branch_state_for_side(
+    task: &ProcessorBranchTask,
+    read: BranchStateRead,
+    side: Option<CorrelatorSide>,
+) -> error_stack::Result<BranchStateCopy, BranchStateReadError> {
+    let view = inspect_branch_view(task).await?;
     Ok(BranchStateCopy {
         incarnation: view.incarnation,
         events: view.events,
-        held: view.held.copy(read)?,
+        held: view.held.copy_for_side(read, side)?,
     })
 }
 
@@ -885,6 +867,25 @@ pub(crate) enum ProcessorStatePageError {
     Columns,
     #[error("a window's rows need more memory than the node could ever hold to read them")]
     TooLarge,
+    #[error("the state-table WHERE filter failed on the owner")]
+    Filter,
+}
+
+/// Compiled `WHERE` filter context for owner-side processor state-table reads.
+pub(crate) struct ProcessorStateTableFilter {
+    pub(crate) filter: CompiledStateTableFilter,
+    pub(crate) partition: u32,
+    pub(crate) now: Timestamp,
+}
+
+pub(super) fn map_processor_filter_error(
+    error: Report<StateTableFilterError>,
+) -> Report<ProcessorStatePageError> {
+    let context = match error.current_context() {
+        StateTableFilterError::Admission => ProcessorStatePageError::Admission,
+        _ => ProcessorStatePageError::Filter,
+    };
+    error.change_context(context)
 }
 
 /// One owner-side read of a processor unit's state page: the unit, what it selects, where it
@@ -894,6 +895,11 @@ pub(crate) struct ProcessorStatePageRead<'a> {
     pub(crate) processor: &'a NodeRef,
     pub(crate) unit: Unit,
     pub(crate) selection: ProcessorStateSelection,
+    /// The single table to read (`Some` for `SHOW ... STATE <table>`, `None` for count-only
+    /// `DESCRIBE`).
+    pub(crate) table: Option<ProcessorStateSection>,
+    /// Optional compiled `WHERE` predicate evaluated on the owner.
+    pub(crate) where_filter: Option<ProcessorStateTableFilter>,
     pub(crate) after: Option<(Option<BranchKeyFingerprint>, u64)>,
     pub(crate) bounds: ProcessorStatePageBounds,
 }
@@ -1070,6 +1076,9 @@ pub(crate) struct ProcessorStatePage {
     pub(crate) offset: u64,
     pub(crate) last_branch: Option<BranchKeyFingerprint>,
     pub(crate) more: bool,
+    /// Zero-based examined-row offsets of each returned row when a `WHERE` filter ran on the
+    /// owner; empty for unfiltered reads.
+    pub(crate) examined_offsets: Vec<u64>,
     /// The returned rows in the unit's row order, as runs of consecutive rows that share one
     /// section and one branch. A section's columns hold its rows in the order its runs list them.
     pub(crate) runs: Vec<ProcessorStateRun>,
@@ -1177,12 +1186,49 @@ impl Runtime {
             processor,
             unit,
             selection,
+            table,
+            where_filter,
             after,
             bounds,
         } = read;
         if selection.partition_exclusions.is_some() {
             return Err(Report::new(ProcessorStatePageError::Columns));
         }
+        let selected = self
+            .select_held_processor_branches(domain, processor, unit, selection.branch)
+            .await?;
+        if let Some(where_filter) = where_filter {
+            return self
+                .local_filtered_held_processor_state_page(
+                    executor,
+                    FilteredHeldPageInput {
+                        kind: processor.kind,
+                        selected,
+                        table,
+                        where_filter,
+                        after,
+                        bounds,
+                    },
+                )
+                .await;
+        }
+        let side = match table {
+            Some(ProcessorStateSection::Left) => Some(CorrelatorSide::Left),
+            Some(ProcessorStateSection::Right) => Some(CorrelatorSide::Right),
+            _ => None,
+        };
+        let copied = copy_unfiltered_held_branches(selected, side, after, bounds).await?;
+        self.held_rows_page(executor, processor.kind, table, bounds.reply, copied)
+            .await
+    }
+
+    async fn select_held_processor_branches(
+        &self,
+        domain: &DomainName,
+        processor: &NodeRef,
+        unit: Unit,
+        selection: StateInspectionBranchSelection,
+    ) -> error_stack::Result<SelectedStateBranches, ProcessorStatePageError> {
         let reads = {
             let execution = self
                 .inner
@@ -1199,45 +1245,75 @@ impl Runtime {
         let (response, selected) = oneshot::channel();
         reads
             .send(ProcessorUnitRead::SelectStateBranches {
-                selection: selection.branch,
+                selection,
                 response,
             })
             .await
             .map_err(|_| Report::new(ProcessorStatePageError::Unavailable))?;
-        let selected = match selected.await {
-            Ok(Ok(selected)) => selected,
+        match selected.await {
+            Ok(Ok(selected)) => Ok(selected),
             Ok(Err(error)) => {
                 let context = match error.current_context() {
                     BranchStateReadError::Unrestored => ProcessorStatePageError::Unrestored,
                     _ => ProcessorStatePageError::Branch,
                 };
-                return Err(error.change_context(context));
+                Err(error.change_context(context))
             }
-            Err(_) => return Err(Report::new(ProcessorStatePageError::Unavailable)),
-        };
+            Err(_) => Err(Report::new(ProcessorStatePageError::Unavailable)),
+        }
+    }
 
+    /// Reads one filtered page of a local reorderer or correlator unit, projecting referenced
+    /// Arrow columns in bounded chunks and applying the VM predicate behind `CpuSemaphore::DataPath`
+    /// while respecting `LIMIT`, byte limits, and bulk memory admission.
+    async fn local_filtered_held_processor_state_page(
+        &self,
+        executor: &Executor,
+        input: FilteredHeldPageInput,
+    ) -> error_stack::Result<ProcessorStatePage, ProcessorStatePageError> {
+        let FilteredHeldPageInput {
+            kind,
+            selected,
+            table,
+            where_filter,
+            after,
+            bounds,
+        } = input;
+        let side = match (kind, table) {
+            (ModelKind::Reorderer, Some(ProcessorStateSection::Pending) | None) => None,
+            (ModelKind::Correlator, Some(ProcessorStateSection::Left)) => {
+                Some(CorrelatorSide::Left)
+            }
+            (ModelKind::Correlator, Some(ProcessorStateSection::Right)) => {
+                Some(CorrelatorSide::Right)
+            }
+            _ => return Err(Report::new(ProcessorStatePageError::Columns)),
+        };
         let start = match after {
             Some((_, offset)) => offset,
             None => 0,
         };
-        let mut skip = start;
-        let mut rows_left = bounds.rows;
-        let mut bytes_left = bounds.bytes;
-        let mut counts = StateInspectionCounts::default();
-        let mut resident = super::state_memory::StateMemoryMeasure::default();
-        let mut previous_branch = None;
+        let mut state = FilteredHeldPageState {
+            counts: StateInspectionCounts::default(),
+            resident: super::state_memory::StateMemoryMeasure::default(),
+            previous_branch: None,
+            memory: HeldRowsMemory::new(executor, bounds.reply)?,
+            remote: matches!(bounds.reply, PageReply::Remote { .. }),
+            admitted: AdmittedRows::default(),
+            rows_left: bounds.rows,
+            bytes_left: bounds.bytes,
+            full: bounds.rows == 0,
+            examined_offsets: Vec::new(),
+            start,
+        };
         let mut digest = nervix_crypto::digest::Sha256::new();
         digest.update(b"nervix/state-inspection/processor-branches");
         let mut generation = 0_u64;
         let mut copies = Vec::with_capacity(selected.branches.len());
+
         for branch in selected.branches {
             nervix_primitives::task::consume_budget().await;
-            let read = BranchStateRead {
-                skip,
-                max_rows: rows_left,
-                max_bytes: bytes_left,
-            };
-            let copy = read_branch_state(branch.task(), read)
+            let view = inspect_branch_view(branch.task())
                 .await
                 .change_context(ProcessorStatePageError::Branch)?;
             let fingerprint = branch.key.as_ref().map(BranchKey::fingerprint);
@@ -1248,59 +1324,115 @@ impl Runtime {
                 }
                 None => digest.update(&[0]),
             }
-            digest.update(&copy.incarnation.to_be_bytes());
-            digest.update(&copy.events.to_be_bytes());
-            generation = generation.max(copy.incarnation);
-            let held = copy.held;
-            resident.include(&held.memory);
-            counts.rows = counts
-                .rows
-                .checked_add(held.rows)
-                .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
-            counts.bytes = counts
-                .bytes
-                .checked_add(held.bytes)
-                .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
-            counts.branches = counts
+            digest.update(&view.incarnation.to_be_bytes());
+            digest.update(&view.events.to_be_bytes());
+            generation = generation.max(view.incarnation);
+            state.counts.branches = state
+                .counts
                 .branches
                 .checked_add(u64::from(fingerprint.is_some()))
                 .assured("branches a node holds in memory are fewer than 2^64");
-            if skip > 0 && skip <= held.rows {
-                previous_branch = fingerprint;
-            }
-            let skipped = skip.min(held.rows);
-            skip = skip
-                .checked_sub(skipped)
-                .verified("skipped is the smaller of skip and the branch's rows");
-            let copied = held.kind.copied();
-            if copied > 0 {
-                // A branch copies within the rows and bytes it was asked for, so an answer beyond
-                // them breaks the read contract rather than the page bounds.
-                rows_left = rows_left
-                    .checked_sub(copied)
-                    .ok_or_else(|| Report::new(ProcessorStatePageError::Branch))?;
-                bytes_left = bytes_left
-                    .checked_sub(held.copied_bytes)
-                    .ok_or_else(|| Report::new(ProcessorStatePageError::Branch))?;
-            }
+
+            let held = match view.held {
+                HeldRowsView::Reorderer(held) => {
+                    filter_reorderer_branch(
+                        executor,
+                        &where_filter,
+                        branch.key.as_ref(),
+                        fingerprint,
+                        held,
+                        &mut state,
+                    )
+                    .await?
+                }
+                HeldRowsView::Correlator(held) => {
+                    let wanted_side =
+                        side.ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
+                    filter_correlator_branch(
+                        executor,
+                        &where_filter,
+                        branch.key.as_ref(),
+                        fingerprint,
+                        wanted_side,
+                        held,
+                        &mut state,
+                    )
+                    .await?
+                }
+                HeldRowsView::Unsupported => {
+                    return Err(Report::new(ProcessorStatePageError::Columns));
+                }
+            };
             copies.push(CopiedBranch {
                 key: branch.key,
                 held,
             });
         }
-        if start > counts.rows || after.is_some_and(|(expected, _)| expected != previous_branch) {
+        if start > state.counts.rows
+            || after.is_some_and(|(expected, _)| expected != state.previous_branch)
+        {
             return Err(Report::new(ProcessorStatePageError::Position));
         }
-        counts.resident_memory = Some(resident.report());
-        let copied = CopiedPage {
-            copies,
-            start,
-            counts,
-            generation,
-            digest,
+        state.counts.resident_memory = Some(state.resident.report());
+        let offset = if !state.full {
+            state.counts.rows
+        } else if let Some(&last_examined) = state.examined_offsets.last() {
+            last_examined
+                .checked_add(1)
+                .ok_or_else(|| Report::new(ProcessorStatePageError::Position))?
+        } else {
+            start
         };
-        self.held_rows_page(executor, processor.kind, bounds.reply, copied)
+        let HeldRowsMemory {
+            memory: charge,
+            reply,
+            bodies,
+        } = state.memory;
+        let admitted = state.admitted;
+        let last_branch = admitted.last_branch;
+        let (gathered, rows_memory, reply) = executor
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                charge,
+                move |charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(ProcessorStatePageError::Admission)?;
+                    let gathered = match kind {
+                        ModelKind::Reorderer => reorderer_sections(copies, &admitted)?,
+                        ModelKind::Correlator => correlator_sections(copies, &admitted, table)?,
+                        _ => return Err(Report::new(ProcessorStatePageError::Columns)),
+                    };
+                    memory::assert_buffers(&gathered.sections, admitted.columns);
+                    assert_eq!(gathered.runs.capacity(), admitted.runs);
+                    let memory = HeldRowsMemory {
+                        memory: charge,
+                        reply,
+                        bodies,
+                    };
+                    let (rows_memory, reply) = memory.finish()?;
+                    Ok::<_, Report<ProcessorStatePageError>>((gathered, rows_memory, reply))
+                },
+            )
             .await
+            .change_context(ProcessorStatePageError::Admission)??;
+        Ok(ProcessorStatePage {
+            partition_catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
+            fingerprint: digest.finish(),
+            generation,
+            counts: state.counts,
+            offset,
+            last_branch,
+            more: offset < state.counts.rows,
+            examined_offsets: state.examined_offsets,
+            runs: gathered.runs,
+            sections: gathered.sections,
+            memory: Some(ProcessorStatePageMemory {
+                _reservation: rows_memory,
+                _windows: Vec::new(),
+                reply,
+            }),
+        })
     }
 
     /// The page of the rows `copied` holds for a `kind` unit: admitted to the bulk memory the
@@ -1309,6 +1441,7 @@ impl Runtime {
         &self,
         executor: &Executor,
         kind: ModelKind,
+        table: Option<ProcessorStateSection>,
         reply: PageReply,
         copied: CopiedPage,
     ) -> error_stack::Result<ProcessorStatePage, ProcessorStatePageError> {
@@ -1321,7 +1454,7 @@ impl Runtime {
         } = copied;
         let memory = HeldRowsMemory::new(executor, reply)?;
         let held = self
-            .processor_state_sections(executor, kind, copies, memory)
+            .processor_state_sections(executor, kind, table, copies, memory)
             .await?;
         let offset = start
             .checked_add(held.admitted.returned)
@@ -1336,6 +1469,7 @@ impl Runtime {
             offset,
             last_branch: held.admitted.last_branch,
             more: offset < counts.rows,
+            examined_offsets: Vec::new(),
             runs: gathered.runs,
             sections: gathered.sections,
             memory: Some(ProcessorStatePageMemory {
@@ -1352,6 +1486,7 @@ impl Runtime {
         &self,
         executor: &Executor,
         kind: ModelKind,
+        table: Option<ProcessorStateSection>,
         mut copies: Vec<CopiedBranch>,
         memory: HeldRowsMemory,
     ) -> error_stack::Result<HeldSections, ProcessorStatePageError> {
@@ -1376,7 +1511,7 @@ impl Runtime {
                     let admitted = memory.admit_copies(&mut copies, cancellation)?;
                     let gathered = match kind {
                         ModelKind::Reorderer => reorderer_sections(copies, &admitted)?,
-                        ModelKind::Correlator => correlator_sections(copies, &admitted)?,
+                        ModelKind::Correlator => correlator_sections(copies, &admitted, table)?,
                         _ => return Err(Report::new(ProcessorStatePageError::Columns)),
                     };
                     memory::assert_buffers(&gathered.sections, admitted.columns);
@@ -1688,6 +1823,7 @@ fn reorderer_sections(
 fn correlator_sections(
     copies: Vec<CopiedBranch>,
     admitted: &AdmittedRows,
+    table: Option<ProcessorStateSection>,
 ) -> error_stack::Result<GatheredSections, ProcessorStatePageError> {
     let mut left_rows = 0_u64;
     let mut right_rows = 0_u64;
@@ -1731,6 +1867,9 @@ fn correlator_sections(
         (ProcessorStateSection::Left, left_rows, left),
         (ProcessorStateSection::Right, right_rows, right),
     ] {
+        if table.is_some_and(|wanted| wanted != section) {
+            continue;
+        }
         let payload = payload_columns(rows.iter().map(|row| &row.row))?;
         let appended = if rows.is_empty() {
             Vec::new()
@@ -1749,6 +1888,803 @@ fn correlator_sections(
         });
     }
     Ok(GatheredSections { runs, sections })
+}
+
+fn reorderer_row_cost(
+    row: &HeldReordererRow,
+    key_fields: &[FieldRef],
+    counts: &HeldSectionRows,
+    remote: bool,
+) -> error_stack::Result<HeldRowCost, ProcessorStatePageError> {
+    let timing = memory::slots::<i64>(2)?;
+    let first = counts.pending == 0;
+    let metadata = memory::add(timing, memory::slots::<u32>(1)?)?;
+    let mut body = if remote {
+        memory::add(held_row_bytes(&row.row), metadata)?
+    } else {
+        0
+    };
+    let mut columns = memory::payload_row(&row.row, first)?;
+    columns = memory::add(columns, memory::fixed_columns(metadata, 3, first)?)?;
+    columns = memory::add(columns, memory::slots::<&HeldReordererRow>(1)?)?;
+    if key_fields.len() != row.key.len() {
+        return Err(Report::new(ProcessorStatePageError::Columns));
+    }
+    for (field, part) in key_fields.iter().zip(&row.key) {
+        if remote {
+            let values = memory::add(memory::slots::<u64>(1)?, part.value_bytes())?;
+            body = memory::add(body, values)?;
+        }
+        columns = memory::add(columns, memory::key_part(part, field.data_type(), first)?)?;
+    }
+    Ok(HeldRowCost {
+        section: ProcessorStateSection::Pending,
+        columns,
+        body,
+        first_in_section: first,
+    })
+}
+
+fn correlator_row_cost(
+    row: &HeldCorrelatorRow,
+    counts: &HeldSectionRows,
+    remote: bool,
+) -> error_stack::Result<HeldRowCost, ProcessorStatePageError> {
+    let timing = memory::slots::<i64>(2)?;
+    let (section, first) = match row.side {
+        CorrelatorSide::Left => (ProcessorStateSection::Left, counts.left == 0),
+        CorrelatorSide::Right => (ProcessorStateSection::Right, counts.right == 0),
+    };
+    let body = if remote {
+        memory::add(held_row_bytes(&row.row), timing)?
+    } else {
+        0
+    };
+    let columns = memory::payload_row(&row.row, first)?;
+    let columns = memory::add(columns, memory::fixed_columns(timing, 2, first)?)?;
+    let columns = memory::add(columns, memory::slots::<&HeldCorrelatorRow>(1)?)?;
+    Ok(HeldRowCost {
+        section,
+        columns,
+        body,
+        first_in_section: first,
+    })
+}
+
+async fn evaluate_reorderer_chunk(
+    executor: &Executor,
+    where_filter: &ProcessorStateTableFilter,
+    branch: Option<&BranchKey>,
+    key_fields: &[FieldRef],
+    chunk: &[(HeldReordererRow, u64)],
+) -> error_stack::Result<Vec<usize>, ProcessorStatePageError> {
+    let Some((first, _)) = chunk.first() else {
+        return Ok(Vec::new());
+    };
+    let payload_cols = first.row.batch().batch().num_columns();
+    let row_refs: Vec<&RuntimeRow> = chunk.iter().map(|(row, _)| &row.row).collect();
+    let branch_columns = where_filter
+        .filter
+        .project_single_branch_columns(branch, chunk.len())
+        .map_err(map_processor_filter_error)?;
+    let output_col = payload_cols;
+    let first_key_col = payload_cols.saturating_add(1);
+    let received_col = first_key_col.saturating_add(key_fields.len());
+    let release_col = received_col.saturating_add(1);
+    let mut state_columns = Vec::with_capacity(where_filter.filter.state_columns().len());
+    for &col_idx in where_filter.filter.state_columns() {
+        let column = if col_idx < payload_cols {
+            project_runtime_rows_column(&row_refs, col_idx).map_err(map_processor_filter_error)?
+        } else if col_idx == output_col {
+            nervix_vm::TypedArray::UInt32(UInt32Array::from_iter_values(
+                chunk.iter().map(|(row, _)| row.output),
+            ))
+        } else if col_idx >= first_key_col && col_idx < received_col {
+            let key_pos = col_idx - first_key_col;
+            let field = &key_fields[key_pos];
+            let array = ReorderKeyPart::typed_column(
+                field.data_type(),
+                chunk.iter().map(|(row, _)| &row.key[key_pos]),
+                chunk.len(),
+            )
+            .change_context(ProcessorStatePageError::Columns)?;
+            typed_array_from_arrow(array).map_err(map_processor_filter_error)?
+        } else if col_idx == received_col {
+            typed_array_from_arrow(timestamp_column(
+                chunk.iter().map(|(row, _)| row.received_at),
+            ))
+            .map_err(map_processor_filter_error)?
+        } else if col_idx == release_col {
+            typed_array_from_arrow(timestamp_column(
+                chunk.iter().map(|(row, _)| row.release_at),
+            ))
+            .map_err(map_processor_filter_error)?
+        } else {
+            return Err(Report::new(ProcessorStatePageError::Filter));
+        };
+        state_columns.push(column);
+    }
+    where_filter
+        .filter
+        .evaluate_chunk(
+            executor,
+            where_filter.partition,
+            branch_columns,
+            state_columns,
+            chunk.len(),
+            where_filter.now,
+        )
+        .await
+        .map_err(map_processor_filter_error)
+}
+
+struct FilteredHeldPageInput {
+    kind: ModelKind,
+    selected: SelectedStateBranches,
+    table: Option<ProcessorStateSection>,
+    where_filter: ProcessorStateTableFilter,
+    after: Option<(Option<BranchKeyFingerprint>, u64)>,
+    bounds: ProcessorStatePageBounds,
+}
+
+struct FilteredHeldPageState {
+    counts: StateInspectionCounts,
+    resident: super::state_memory::StateMemoryMeasure,
+    previous_branch: Option<BranchKeyFingerprint>,
+    memory: HeldRowsMemory,
+    remote: bool,
+    admitted: AdmittedRows,
+    rows_left: usize,
+    bytes_left: u64,
+    full: bool,
+    examined_offsets: Vec<u64>,
+    start: u64,
+}
+
+async fn copy_unfiltered_held_branches(
+    selected: SelectedStateBranches,
+    side: Option<CorrelatorSide>,
+    after: Option<(Option<BranchKeyFingerprint>, u64)>,
+    bounds: ProcessorStatePageBounds,
+) -> error_stack::Result<CopiedPage, ProcessorStatePageError> {
+    let start = match after {
+        Some((_, offset)) => offset,
+        None => 0,
+    };
+    let mut skip = start;
+    let mut rows_left = bounds.rows;
+    let mut bytes_left = bounds.bytes;
+    let mut counts = StateInspectionCounts::default();
+    let mut resident = super::state_memory::StateMemoryMeasure::default();
+    let mut previous_branch = None;
+    let mut digest = nervix_crypto::digest::Sha256::new();
+    digest.update(b"nervix/state-inspection/processor-branches");
+    let mut generation = 0_u64;
+    let mut copies = Vec::with_capacity(selected.branches.len());
+    for branch in selected.branches {
+        nervix_primitives::task::consume_budget().await;
+        let read = BranchStateRead {
+            skip,
+            max_rows: rows_left,
+            max_bytes: bytes_left,
+        };
+        let copy = read_branch_state_for_side(branch.task(), read, side)
+            .await
+            .change_context(ProcessorStatePageError::Branch)?;
+        let fingerprint = branch.key.as_ref().map(BranchKey::fingerprint);
+        match fingerprint {
+            Some(fingerprint) => {
+                digest.update(&[1]);
+                digest.update(fingerprint.fingerprint());
+            }
+            None => digest.update(&[0]),
+        }
+        digest.update(&copy.incarnation.to_be_bytes());
+        digest.update(&copy.events.to_be_bytes());
+        generation = generation.max(copy.incarnation);
+        let held = copy.held;
+        resident.include(&held.memory);
+        counts.rows = counts
+            .rows
+            .checked_add(held.rows)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+        counts.bytes = counts
+            .bytes
+            .checked_add(held.bytes)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+        counts.branches = counts
+            .branches
+            .checked_add(u64::from(fingerprint.is_some()))
+            .assured("branches a node holds in memory are fewer than 2^64");
+        if skip > 0 && skip <= held.rows {
+            previous_branch = fingerprint;
+        }
+        let skipped = skip.min(held.rows);
+        skip = skip
+            .checked_sub(skipped)
+            .verified("skipped is the smaller of skip and the branch's rows");
+        let copied = held.kind.copied();
+        if copied > 0 {
+            rows_left = rows_left
+                .checked_sub(copied)
+                .ok_or_else(|| Report::new(ProcessorStatePageError::Branch))?;
+            bytes_left = bytes_left
+                .checked_sub(held.copied_bytes)
+                .ok_or_else(|| Report::new(ProcessorStatePageError::Branch))?;
+        }
+        copies.push(CopiedBranch {
+            key: branch.key,
+            held,
+        });
+    }
+    if start > counts.rows || after.is_some_and(|(expected, _)| expected != previous_branch) {
+        return Err(Report::new(ProcessorStatePageError::Position));
+    }
+    counts.resident_memory = Some(resident.report());
+    Ok(CopiedPage {
+        copies,
+        start,
+        counts,
+        generation,
+        digest,
+    })
+}
+
+struct ReordererBranchMetrics {
+    rows: u64,
+    bytes: u64,
+    resident: super::state_memory::StateMemoryMeasure,
+}
+
+fn reorderer_key_fields(
+    held: &ReordererHeldRows,
+) -> error_stack::Result<Vec<FieldRef>, ProcessorStatePageError> {
+    let Some((program, offset, count)) = &held.key else {
+        return Ok(Vec::new());
+    };
+    let end = offset
+        .checked_add(*count)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
+    program
+        .output_schema
+        .fields()
+        .get(*offset..end)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))
+        .map(<[FieldRef]>::to_vec)
+}
+
+fn measure_reorderer_routes(
+    pending_bytes: u64,
+    routes: &[Vec<&HeldReordererBatch>],
+) -> error_stack::Result<ReordererBranchMetrics, ProcessorStatePageError> {
+    let mut rows = 0_u64;
+    let mut bytes = 0_u64;
+    let mut resident = super::state_memory::StateMemoryMeasure::default();
+    resident.add_private(pending_bytes);
+    let mut orders: HashSet<usize> = HashSet::default();
+    let mut batches: HashSet<usize> = HashSet::default();
+    for batch in routes.iter().flatten() {
+        let n = u64::try_from(batch.batch.batch().num_rows())
+            .assured("an addressable row count fits u64");
+        rows = rows
+            .checked_add(n)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+        bytes = bytes
+            .checked_add(batch.batch.estimated_bytes())
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+        if batches.insert(Arc::as_ptr(&batch.batch).addr()) {
+            resident.include_input(&batch.batch);
+        }
+        if orders.insert(Arc::as_ptr(&batch.row_order).addr()) {
+            resident.add_private(batch.row_order.private_bytes());
+        }
+    }
+    Ok(ReordererBranchMetrics {
+        rows,
+        bytes,
+        resident,
+    })
+}
+
+async fn evaluate_branch_invariant(
+    executor: &Executor,
+    where_filter: &ProcessorStateTableFilter,
+    branch_key: Option<&BranchKey>,
+) -> error_stack::Result<Option<bool>, ProcessorStatePageError> {
+    if !where_filter.filter.is_branch_only_invariant() {
+        return Ok(None);
+    }
+    where_filter
+        .filter
+        .matches_branch(
+            executor,
+            where_filter.partition,
+            branch_key,
+            where_filter.now,
+        )
+        .await
+        .map(Some)
+        .map_err(map_processor_filter_error)
+}
+
+fn record_filtered_branch_counts(
+    state: &mut FilteredHeldPageState,
+    resident: &super::state_memory::StateMemoryMeasure,
+    branch_rows: u64,
+    branch_bytes: u64,
+    fingerprint: Option<BranchKeyFingerprint>,
+) -> error_stack::Result<(u64, u64), ProcessorStatePageError> {
+    let branch_start = state.counts.rows;
+    state.resident.include(resident);
+    state.counts.rows = state
+        .counts
+        .rows
+        .checked_add(branch_rows)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+    state.counts.bytes = state
+        .counts
+        .bytes
+        .checked_add(branch_bytes)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+    let skip_in_branch = state.start.saturating_sub(branch_start);
+    if state.start > branch_start && state.start <= state.counts.rows {
+        state.previous_branch = fingerprint;
+    }
+    Ok((branch_start, skip_in_branch))
+}
+
+struct ReordererChunkFlush<'a> {
+    executor: &'a Executor,
+    where_filter: &'a ProcessorStateTableFilter,
+    branch_key: Option<&'a BranchKey>,
+    fingerprint: Option<BranchKeyFingerprint>,
+    branch_matches: Option<bool>,
+    key_fields: &'a [FieldRef],
+}
+
+async fn flush_reorderer_chunk(
+    ctx: &ReordererChunkFlush<'_>,
+    chunk: &mut Vec<(HeldReordererRow, u64)>,
+    branch_opened_run: &mut bool,
+    state: &mut FilteredHeldPageState,
+    kept: &mut Vec<HeldReordererRow>,
+) -> error_stack::Result<(), ProcessorStatePageError> {
+    if chunk.is_empty() || state.full {
+        return Ok(());
+    }
+    let matched = match ctx.branch_matches {
+        Some(true) => (0..chunk.len()).collect(),
+        _ => {
+            evaluate_reorderer_chunk(
+                ctx.executor,
+                ctx.where_filter,
+                ctx.branch_key,
+                ctx.key_fields,
+                chunk,
+            )
+            .await?
+        }
+    };
+    admit_matched_reorderer_rows(
+        chunk.drain(..),
+        &matched,
+        ctx.key_fields,
+        ctx.fingerprint,
+        branch_opened_run,
+        state,
+        kept,
+    )
+}
+
+async fn filter_reorderer_branch(
+    executor: &Executor,
+    where_filter: &ProcessorStateTableFilter,
+    branch_key: Option<&BranchKey>,
+    fingerprint: Option<BranchKeyFingerprint>,
+    held: ReordererHeldRows,
+    state: &mut FilteredHeldPageState,
+) -> error_stack::Result<HeldBranchRows, ProcessorStatePageError> {
+    let key_fields = reorderer_key_fields(&held)?;
+    let views = held.routes.as_deref().unwrap_or_default();
+    let routes: Vec<Vec<&HeldReordererBatch>> =
+        views.iter().map(|route| route.batches.entries()).collect();
+    let metrics = measure_reorderer_routes(held.pending_bytes, &routes)?;
+    let (branch_start, skip_in_branch) = record_filtered_branch_counts(
+        state,
+        &metrics.resident,
+        metrics.rows,
+        metrics.bytes,
+        fingerprint,
+    )?;
+    let mut kept = Vec::new();
+    let mut branch_opened_run = false;
+    if !state.full && skip_in_branch < metrics.rows {
+        let branch_matches = evaluate_branch_invariant(executor, where_filter, branch_key).await?;
+        if branch_matches != Some(false) {
+            let ctx = ReordererChunkFlush {
+                executor,
+                where_filter,
+                branch_key,
+                fingerprint,
+                branch_matches,
+                key_fields: &key_fields,
+            };
+            let mut to_skip = skip_in_branch;
+            let mut examined = branch_start
+                .checked_add(skip_in_branch)
+                .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+            let mut chunk = Vec::with_capacity(STATE_TABLE_FILTER_CHUNK_ROWS);
+            'routes: for (route_idx, (route, route_batches)) in
+                views.iter().zip(&routes).enumerate()
+            {
+                let Some(first) = route_batches.first() else {
+                    continue;
+                };
+                let flush = route
+                    .flush
+                    .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
+                let release_at = flush.release_at(first.received_at, held.max_time, held.taken_at);
+                let output = u32::try_from(route_idx)
+                    .map_err(|_| Report::new(ProcessorStatePageError::Columns))?;
+                for batch in route_batches {
+                    let num_rows = batch.batch.batch().num_rows();
+                    let num_rows_u64 =
+                        u64::try_from(num_rows).assured("an addressable row count fits u64");
+                    if to_skip >= num_rows_u64 {
+                        to_skip -= num_rows_u64;
+                        continue;
+                    }
+                    let start_row =
+                        usize::try_from(to_skip).assured("skip within batch fits usize");
+                    to_skip = 0;
+                    for row_idx in start_row..num_rows {
+                        let row = build_held_reorderer_row(batch, row_idx, output, release_at)?;
+                        chunk.push((row, examined));
+                        examined = examined
+                            .checked_add(1)
+                            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+                        if chunk.len() >= STATE_TABLE_FILTER_CHUNK_ROWS {
+                            flush_reorderer_chunk(
+                                &ctx,
+                                &mut chunk,
+                                &mut branch_opened_run,
+                                state,
+                                &mut kept,
+                            )
+                            .await?;
+                            if state.full {
+                                break 'routes;
+                            }
+                        }
+                    }
+                }
+            }
+            flush_reorderer_chunk(&ctx, &mut chunk, &mut branch_opened_run, state, &mut kept)
+                .await?;
+        }
+    }
+    Ok(HeldBranchRows {
+        rows: metrics.rows,
+        bytes: metrics.bytes,
+        memory: metrics.resident,
+        copied_bytes: 0,
+        kind: HeldRowsKind::Reorderer {
+            key_fields,
+            rows: kept,
+        },
+    })
+}
+
+fn build_held_reorderer_row(
+    batch: &HeldReordererBatch,
+    row_idx: usize,
+    output: u32,
+    release_at: Timestamp,
+) -> error_stack::Result<HeldReordererRow, ProcessorStatePageError> {
+    let Some(order) = batch.row_order.get(row_idx) else {
+        return Err(Report::new(ProcessorStatePageError::Columns));
+    };
+    let Some(metadata) = batch.metadata.row(row_idx) else {
+        return Err(Report::new(ProcessorStatePageError::Columns));
+    };
+    let row = RuntimeRow::new(batch.batch.clone(), row_idx, metadata)
+        .change_context(ProcessorStatePageError::Columns)?;
+    Ok(HeldReordererRow {
+        row,
+        output,
+        key: order.key.clone(),
+        received_at: batch.received_at,
+        release_at,
+    })
+}
+
+fn measure_correlator_held(
+    held: &CorrelatorHeldRows,
+    left: &[&HeldCorrelatorRecord],
+    right: &[&HeldCorrelatorRecord],
+) -> (u64, super::state_memory::StateMemoryMeasure) {
+    let mut batches = HashSet::default();
+    let mut branch_bytes = 0_u64;
+    let mut branch_resident = super::state_memory::StateMemoryMeasure::default();
+    branch_resident.add_private(held.pending_bytes);
+    branch_resident.add_private(held.side_input_bytes);
+    for entry in left.iter().chain(right) {
+        let batch = entry.row.batch();
+        if batches.insert(Arc::as_ptr(batch).addr()) {
+            branch_bytes = branch_bytes
+                .checked_add(batch.estimated_bytes())
+                .assured("bytes a node holds in memory are fewer than 2^64");
+            branch_resident.include_input(batch);
+        }
+    }
+    (branch_bytes, branch_resident)
+}
+
+struct CorrelatorChunkAdmit<'a> {
+    slice: &'a [&'a HeldCorrelatorRecord],
+    matched: &'a [usize],
+    wanted_side: CorrelatorSide,
+    max_time: Duration,
+    examined: u64,
+    fingerprint: Option<BranchKeyFingerprint>,
+}
+
+fn admit_correlator_matched_chunk(
+    chunk: CorrelatorChunkAdmit<'_>,
+    branch_opened_run: &mut bool,
+    state: &mut FilteredHeldPageState,
+    kept: &mut Vec<HeldCorrelatorRow>,
+) -> error_stack::Result<(), ProcessorStatePageError> {
+    for &idx in chunk.matched {
+        let entry = chunk.slice[idx];
+        let row_bytes = held_row_bytes(&entry.row);
+        if state.rows_left == 0 || row_bytes > state.bytes_left {
+            state.full = true;
+            break;
+        }
+        let held_row = HeldCorrelatorRow {
+            side: chunk.wanted_side,
+            row: entry.row.clone(),
+            received_at: entry.received_at,
+            timeout_at: checked_add_duration_to_timestamp(entry.received_at, chunk.max_time),
+        };
+        let cost = correlator_row_cost(&held_row, &state.admitted.rows, state.remote)?;
+        let new_run = !*branch_opened_run;
+        if !state
+            .memory
+            .admit(&cost, new_run, state.admitted.returned == 0)?
+        {
+            state.full = true;
+            break;
+        }
+        if new_run {
+            state.admitted.runs = state
+                .admitted
+                .runs
+                .checked_add(1)
+                .assured("a page has at most one run per row");
+            *branch_opened_run = true;
+        }
+        state.admitted.rows.record(cost.section);
+        state.admitted.columns = memory::add(state.admitted.columns, cost.columns)?;
+        state.admitted.returned = state
+            .admitted
+            .returned
+            .checked_add(1)
+            .assured("a page returns fewer rows than its unit holds");
+        state.admitted.last_branch = chunk.fingerprint;
+        state.rows_left -= 1;
+        state.bytes_left -= row_bytes;
+        kept.push(held_row);
+        let row_offset = chunk
+            .examined
+            .checked_add(u64::try_from(idx).assured("chunk index fits u64"))
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+        state.examined_offsets.push(row_offset);
+        if state.rows_left == 0 {
+            state.full = true;
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn filter_correlator_branch(
+    executor: &Executor,
+    where_filter: &ProcessorStateTableFilter,
+    branch_key: Option<&BranchKey>,
+    fingerprint: Option<BranchKeyFingerprint>,
+    wanted_side: CorrelatorSide,
+    held: CorrelatorHeldRows,
+    state: &mut FilteredHeldPageState,
+) -> error_stack::Result<HeldBranchRows, ProcessorStatePageError> {
+    let left = held.left.entries();
+    let right = held.right.entries();
+    let entries = match wanted_side {
+        CorrelatorSide::Left => &left,
+        CorrelatorSide::Right => &right,
+    };
+    let branch_rows = u64::try_from(entries.len()).assured("an addressable count fits u64");
+    let (branch_bytes, branch_resident) = measure_correlator_held(&held, &left, &right);
+    let (branch_start, skip_in_branch) = record_filtered_branch_counts(
+        state,
+        &branch_resident,
+        branch_rows,
+        branch_bytes,
+        fingerprint,
+    )?;
+    let mut kept = Vec::new();
+    let mut branch_opened_run = false;
+    if !state.full && skip_in_branch < branch_rows {
+        let branch_matches = evaluate_branch_invariant(executor, where_filter, branch_key).await?;
+        if branch_matches != Some(false) {
+            let start_idx =
+                usize::try_from(skip_in_branch).assured("skip within branch fits usize");
+            let mut examined = branch_start
+                .checked_add(skip_in_branch)
+                .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+            for slice in entries[start_idx..].chunks(STATE_TABLE_FILTER_CHUNK_ROWS) {
+                let matched = match branch_matches {
+                    Some(true) => (0..slice.len()).collect(),
+                    _ => {
+                        evaluate_correlator_chunk(
+                            executor,
+                            where_filter,
+                            branch_key,
+                            slice,
+                            held.max_time,
+                        )
+                        .await?
+                    }
+                };
+                admit_correlator_matched_chunk(
+                    CorrelatorChunkAdmit {
+                        slice,
+                        matched: &matched,
+                        wanted_side,
+                        max_time: held.max_time,
+                        examined,
+                        fingerprint,
+                    },
+                    &mut branch_opened_run,
+                    state,
+                    &mut kept,
+                )?;
+                if state.full {
+                    break;
+                }
+                examined = examined
+                    .checked_add(u64::try_from(slice.len()).assured("chunk len fits u64"))
+                    .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+            }
+        }
+    }
+    Ok(HeldBranchRows {
+        rows: branch_rows,
+        bytes: branch_bytes,
+        memory: branch_resident,
+        copied_bytes: 0,
+        kind: HeldRowsKind::Correlator {
+            left: match wanted_side {
+                CorrelatorSide::Left => branch_rows,
+                CorrelatorSide::Right => 0,
+            },
+            rows: kept,
+        },
+    })
+}
+
+fn admit_matched_reorderer_rows(
+    chunk: impl Iterator<Item = (HeldReordererRow, u64)>,
+    matched: &[usize],
+    key_fields: &[FieldRef],
+    fingerprint: Option<BranchKeyFingerprint>,
+    branch_opened_run: &mut bool,
+    state: &mut FilteredHeldPageState,
+    kept: &mut Vec<HeldReordererRow>,
+) -> error_stack::Result<(), ProcessorStatePageError> {
+    let mut next_match = 0_usize;
+    for (idx, (row, examined_offset)) in chunk.enumerate() {
+        let Some(&wanted) = matched.get(next_match) else {
+            break;
+        };
+        if idx != wanted {
+            continue;
+        }
+        next_match += 1;
+        let row_bytes = held_row_bytes(&row.row);
+        if state.rows_left == 0 || row_bytes > state.bytes_left {
+            state.full = true;
+            break;
+        }
+        let cost = reorderer_row_cost(&row, key_fields, &state.admitted.rows, state.remote)?;
+        let new_run = !*branch_opened_run;
+        if !state
+            .memory
+            .admit(&cost, new_run, state.admitted.returned == 0)?
+        {
+            state.full = true;
+            break;
+        }
+        if new_run {
+            state.admitted.runs = state
+                .admitted
+                .runs
+                .checked_add(1)
+                .assured("a page has at most one run per row");
+            *branch_opened_run = true;
+        }
+        state.admitted.rows.record(cost.section);
+        state.admitted.columns = memory::add(state.admitted.columns, cost.columns)?;
+        state.admitted.returned = state
+            .admitted
+            .returned
+            .checked_add(1)
+            .assured("a page returns fewer rows than its unit holds");
+        state.admitted.last_branch = fingerprint;
+        state.rows_left -= 1;
+        state.bytes_left -= row_bytes;
+        kept.push(row);
+        state.examined_offsets.push(examined_offset);
+        if state.rows_left == 0 {
+            state.full = true;
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn evaluate_correlator_chunk(
+    executor: &Executor,
+    where_filter: &ProcessorStateTableFilter,
+    branch: Option<&BranchKey>,
+    chunk: &[&HeldCorrelatorRecord],
+    max_time: Duration,
+) -> error_stack::Result<Vec<usize>, ProcessorStatePageError> {
+    let Some(first) = chunk.first() else {
+        return Ok(Vec::new());
+    };
+    let payload_cols = first.row.batch().batch().num_columns();
+    let row_refs: Vec<&RuntimeRow> = chunk.iter().map(|entry| &entry.row).collect();
+    let branch_columns = where_filter
+        .filter
+        .project_single_branch_columns(branch, chunk.len())
+        .map_err(map_processor_filter_error)?;
+    let received_col = payload_cols;
+    let timeout_col = payload_cols.saturating_add(1);
+    let mut state_columns = Vec::with_capacity(where_filter.filter.state_columns().len());
+    for &col_idx in where_filter.filter.state_columns() {
+        let column = if col_idx < payload_cols {
+            project_runtime_rows_column(&row_refs, col_idx).map_err(map_processor_filter_error)?
+        } else if col_idx == received_col {
+            typed_array_from_arrow(timestamp_column(
+                chunk.iter().map(|entry| entry.received_at),
+            ))
+            .map_err(map_processor_filter_error)?
+        } else if col_idx == timeout_col {
+            typed_array_from_arrow(timestamp_column(
+                chunk
+                    .iter()
+                    .map(|entry| checked_add_duration_to_timestamp(entry.received_at, max_time)),
+            ))
+            .map_err(map_processor_filter_error)?
+        } else {
+            return Err(Report::new(ProcessorStatePageError::Filter));
+        };
+        state_columns.push(column);
+    }
+    where_filter
+        .filter
+        .evaluate_chunk(
+            executor,
+            where_filter.partition,
+            branch_columns,
+            state_columns,
+            chunk.len(),
+            where_filter.now,
+        )
+        .await
+        .map_err(map_processor_filter_error)
 }
 
 /// Takes the selected rows' payload values column by column from the shared batches they live in.

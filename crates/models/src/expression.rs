@@ -536,6 +536,7 @@ pub enum FieldScope {
     PartialOutput,
     Error,
     Node,
+    State,
 }
 
 #[derive(

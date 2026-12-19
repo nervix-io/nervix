@@ -671,6 +671,7 @@ pub enum CompileErrorCode {
     NonConstantSetElement,
     NullForRequiredField,
     NullableHeaderArgument,
+    NumericLiteralOutOfRange,
     SensitiveLeak,
     TypeMismatch,
     UnknownFunction,

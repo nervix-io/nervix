@@ -181,6 +181,8 @@ impl Runtime {
             processor,
             unit,
             selection,
+            table,
+            where_filter,
             after,
             bounds,
         } = read;
@@ -339,18 +341,39 @@ impl Runtime {
                 state,
             });
         }
+        if let Some(where_filter) = where_filter {
+            let mut page = PublishedPage::build_filtered(
+                &executor,
+                page::PublishedPageRequest {
+                    branches: opened,
+                    plan,
+                    table,
+                    now,
+                    after,
+                    bounds,
+                    memory,
+                },
+                where_filter,
+            )
+            .await?;
+            page.partition_catalog = partition_catalog;
+            return Ok(page);
+        }
         executor
             .run(
                 CpuForm::Behind(CpuSemaphore::Control),
                 memory,
                 move |memory, cancellation| {
                     let mut page = PublishedPage::build(
-                        opened,
-                        plan,
-                        now,
-                        after,
-                        bounds,
-                        memory,
+                        page::PublishedPageRequest {
+                            branches: opened,
+                            plan,
+                            table,
+                            now,
+                            after,
+                            bounds,
+                            memory,
+                        },
                         cancellation,
                     )?;
                     page.partition_catalog = partition_catalog;

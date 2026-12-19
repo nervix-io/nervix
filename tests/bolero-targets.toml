@@ -988,10 +988,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-host/src/tests/__fuzz__/tests__inspection__bolero_inspection_views_preserve_complete_envelopes/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "client-host-inspection-views"
-invariant = "The typed host inspection preserves the complete current envelope, JSON, unit kind/index, all section/schema metadata, exact shared verified frame bytes and lifetime, and every distinct refusal without a page."
+invariant = "The typed host inspection preserves the complete current envelope, JSON, unit kind/index, all section/schema metadata, flat state tables with scoped columns, exact shared verified frame bytes and lifetime, and every distinct refusal with optional detail."
 manifest = "Cargo.toml"
 max_input_bytes = 32
 package = "nervix-client-host"
@@ -1003,10 +1003,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-python/src/__fuzz__/tests__inspection__bolero_inspection_enum_round_trips/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "client-python-inspection-enums"
-invariant = "The new native inspection rejection, stage and unit-kind enum conversions round-trip the complete original variant; separate host-language vocabulary and refusal tests check their canonical names and stable codes."
+invariant = "The native inspection rejection, stage, unit-kind and state-table column-scope enum conversions round-trip the complete original variant; separate host-language vocabulary and refusal tests check their canonical names and stable codes."
 manifest = "Cargo.toml"
 max_input_bytes = 8
 package = "nervix-client-python"
@@ -1018,10 +1018,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_roundtrip_canonical_plexus/corpus"
-domain_version = 113
+domain_version = 114
 features = []
 id = "plexus-statement"
-invariant = "Canonical Plexus of every generated current statement form, session-only forms included, reparses through the client and server grammars to the complete statement. Deduplicator CREATE and ALTER preserve the named key construction and operation order."
+invariant = "Canonical Plexus of every generated current statement form, session-only forms and state-table SHOW ... STATE <table> [WHERE ...] forms included, reparses through the client and server grammars to the complete statement. Deduplicator CREATE and ALTER preserve the named key construction and operation order."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-plexus"
@@ -1078,7 +1078,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_text_is_canonical_or_rejected/corpus"
-domain_version = 111
+domain_version = 112
 features = []
 id = "plexus-statement-text"
 invariant = "Edited canonical text is either rejected with located diagnostics or read as statements whose canonical Plexus reparses to them."
@@ -1093,7 +1093,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatted_documents_keep_their_statements/corpus"
-domain_version = 110
+domain_version = 111
 features = []
 id = "plexus-format-document"
 invariant = "Formatting a generated document with gaps, comments and either line ending keeps its statements and comments and is idempotent."
@@ -1108,7 +1108,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatter_text_is_formatted_or_rejected/corpus"
-domain_version = 109
+domain_version = 110
 features = []
 id = "plexus-format-text"
 invariant = "Edited documents are either refused as unparseable or formatted without changing their statements, idempotently."
@@ -6404,10 +6404,10 @@ test_target = "test:fields"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/state_inspection/__fuzz__/state_inspection__tests__bolero_state_inspection_envelope_round_trips/corpus"
-domain_version = 31
+domain_version = 32
 features = []
 id = "client-state-inspection"
-invariant = "Every field of the current bounded inspection envelope, including exact typed Row cells, owner origins, source fingerprints, counts including optional resident bytes, omitted rows, continuation and typed refusal, survives the production session codec unchanged."
+invariant = "Every field of the current bounded inspection envelope, including flat StateTablePage with scoped columns, exact typed Row cells, owner origins, source fingerprints, counts including optional resident bytes, omitted rows, continuation and typed refusal with optional detail, survives the production session codec unchanged."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-client-wire"
@@ -6418,11 +6418,26 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/__fuzz__/state_inspection_cursor__sealing_tests__bolero_sealed_continuations_open_for_their_read_alone/corpus"
+corpus = "crates/client-wire/src/state_inspection/__fuzz__/state_inspection__tests__bolero_malformed_state_table_frames_fail_typed/corpus"
 domain_version = 1
+features = []
+id = "client-state-inspection-malformed"
+invariant = "Arbitrary or mutated flat state-table reply frames are verified and decoded with typed errors and never panic."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-client-wire"
+random_iterations = 256
+source = "crates/client-wire/src/state_inspection/tests.rs"
+test = "state_inspection::tests::bolero_malformed_state_table_frames_fail_typed"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/__fuzz__/state_inspection_cursor__sealing_tests__bolero_sealed_continuations_open_for_their_read_alone/corpus"
+domain_version = 2
 features = ["testing"]
 id = "state-inspection-sealed-continuation"
-invariant = "A continuation sealed by any node under any secret generation and bytes opens for exactly the read it was sealed for, under that secret, with its complete cursor, and a shortened token, another secret or another read is refused."
+invariant = "A continuation sealed by any node under any secret generation and bytes opens for exactly the read (including table name and canonical WHERE condition) it was sealed for, under that secret, with its complete cursor, and a shortened token, another secret or another read is refused."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-server"
@@ -6449,7 +6464,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/__fuzz__/state_inspection_cursor__tests__bolero_state_inspection_cursor_round_trips/corpus"
-domain_version = 31
+domain_version = 32
 features = ["testing"]
 id = "state-inspection-cursor"
 invariant = "A sealed continuation keeps every schema, captured-generation fingerprint and unit/branch/offset position of its cursor through the production seal and opening, within its bound, and opens for no other read."
@@ -6464,10 +6479,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/state_inspection__tests__bolero_materialized_inspection_page_messages_round_trip/corpus"
-domain_version = 31
+domain_version = 32
 features = []
 id = "interconnect-state-inspection"
-invariant = "Every field of the bounded native owner-page request and typed descriptor or refusal survives the production admitted rkyv codec unchanged, including selectors, positions, the caller's remaining time, source identity, complete counts including resident state memory, body digest, the container's record count and every group's section lengths in order, and bounds."
+invariant = "Every field of the bounded native owner-page request (including WHERE condition) and typed descriptor (including examined offsets) or refusal survives the production admitted rkyv codec unchanged, including selectors, positions, the caller's remaining time, source identity, complete counts including resident state memory, body digest, the container's record count and every group's section lengths in order, and bounds."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-interconnect"
@@ -6494,16 +6509,31 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/state_inspection__tests__bolero_processor_inspection_page_messages_round_trip/corpus"
-domain_version = 30
+domain_version = 31
 features = []
 id = "interconnect-processor-state-inspection"
-invariant = "Every field of the bounded processor owner-page request and typed descriptor or refusal survives the production admitted rkyv codec bit for bit, including inference kinds and tensor-index sections, the inspected name, selectors, partition exclusions and complete catalogs, positions, the caller's remaining time, source identity, complete counts including resident state memory, row runs with typed branch keys, section fields and every body identity in order."
+invariant = "Every field of the bounded processor owner-page request (including table and WHERE condition) and typed descriptor (including examined offsets) or refusal survives the production admitted rkyv codec bit for bit, including inference kinds and tensor-index sections, the inspected name, selectors, partition exclusions and complete catalogs, positions, the caller's remaining time, source identity, complete counts including resident state memory, row runs with typed branch keys, section fields and every body identity in order."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-interconnect"
 random_iterations = 128
 source = "crates/interconnect/src/state_inspection.rs"
 test = "state_inspection::tests::bolero_processor_inspection_page_messages_round_trip"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/interconnect/src/__fuzz__/state_inspection__tests__bolero_malformed_inspection_page_messages_fail_typed/corpus"
+domain_version = 1
+features = []
+id = "interconnect-state-inspection-malformed"
+invariant = "Arbitrary bytes decoded as materialized or processor state-inspection page requests or replies fail with a typed rkyv error or round-trip canonically without panicking."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-interconnect"
+random_iterations = 256
+source = "crates/interconnect/src/state_inspection.rs"
+test = "state_inspection::tests::bolero_malformed_inspection_page_messages_fail_typed"
 test_target = "lib"
 
 [[target]]

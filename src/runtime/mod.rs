@@ -389,6 +389,7 @@ mod schedule_apply;
 mod snapshot_staging;
 pub(crate) mod state_inspection_exchange;
 mod state_inspection_read;
+pub(crate) mod state_table_filter;
 mod swap_stops;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
@@ -649,7 +650,7 @@ use processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches};
 pub(crate) use processor_state_inspection::{
     BranchStateReadError, PageReply, ProcessorStatePageBounds, ProcessorStatePageError,
     ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateSectionColumns,
-    ProcessorStateSelection, ReplyMemory,
+    ProcessorStateSelection, ProcessorStateTableFilter, ReplyMemory,
 };
 use processor_state_inspection::{
     BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
@@ -1123,7 +1124,8 @@ pub use runtime_settings::{RestoreStagingMaxBytes, RuntimeSettings, StateSnapsho
 use state_assignment::{CheckpointOwners, ScheduledStateAssignment, SharedStateAssignment};
 pub(crate) use state_inspection_read::{
     MaterializedInspectionPage, MaterializedPageBounds, MaterializedPageQuery,
-    MaterializedPageReply, MaterializedStateCapture, StatePageReadError,
+    MaterializedPageReply, MaterializedStateCapture, MaterializedStateTableFilter,
+    StatePageReadError,
 };
 pub(crate) use state_replication::StateSyncAck;
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};

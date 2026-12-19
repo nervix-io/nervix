@@ -42,7 +42,7 @@ Feature: Bounded typed inferencer state inspection
     Given client "reader" is connected to node "node-1"
     When client "reader" executes these Plexus commands
       """
-      SHOW INFERENCER running STATE FORMAT JSON;
+      SHOW INFERENCER running STATE tensor_1 FORMAT JSON;
       """
     Then the last processor state counts 0 rows in 0 branches
     And every node eventually reports held memory "state" between 0 and 0 bytes
@@ -75,7 +75,7 @@ Feature: Bounded typed inferencer state inspection
       """
     When client "reader" executes these Plexus commands
       """
-      SHOW INFERENCER running STATE FORMAT JSON;
+      SHOW INFERENCER running STATE tensor_1 FORMAT JSON;
       """
     Then the last processor state counts 2 rows in 2 branches
     And the last inference headers identify each returned tensor publication
@@ -100,7 +100,7 @@ Feature: Bounded typed inferencer state inspection
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW INFERENCER running STATE FOR BRANCH KEY { tenant = 'beta' } LIMIT 1 FORMAT JSON;
+      SHOW INFERENCER running STATE tensor_1 WHERE branch.tenant = 'beta' LIMIT 1 FORMAT JSON;
       """
     Then the last processor state counts 1 rows in 1 branches
     And the typed inspection used its unit owner and a remote page when the cluster permits it
@@ -122,7 +122,7 @@ Feature: Bounded typed inferencer state inspection
     Then the typed inspection refuses the read with "stale_continuation"
     When client "reader" submits this Plexus command request
       """
-      SHOW INFERENCER absent STATE FORMAT JSON;
+      SHOW INFERENCER absent STATE tensor_1 FORMAT JSON;
       """
     Then the typed inspection refuses the read with "unknown_entity"
     When these Plexus commands are executed on the leader node

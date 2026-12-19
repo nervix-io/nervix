@@ -336,18 +336,20 @@ The error comes before any route, as [Message errors](#message-errors) describes
 ### Inspect Remembered Keys
 
 ```plexus
-SHOW DEDUPLICATOR unique_notifications STATE
-  FOR BRANCH KEY { tenant = 'alpha' } LIMIT 100 FORMAT JSON;
+SHOW DEDUPLICATOR unique_notifications STATE keys
+  WHERE branch.tenant = 'alpha' LIMIT 100 FORMAT JSON;
 ```
 
-`SHOW DEDUPLICATOR <name> STATE` reads one immutable publication per selected branch through the
-[shared inspection envelope](state-inspection.md#the-envelope). Its `keys` section contains
-the declared fields in schema order with their exact types. Sensitive values are redacted. The
-last column is the time the key was first seen. It uses `seen_at` when available, then the first
-free name among `seen_at_1`, `seen_at_2` and so on. Keys are listed oldest first within each branch. Expired keys are excluded using one
-domain-clock reading, including when no new input has caused the branch task to prune them.
+`SHOW DEDUPLICATOR <name> STATE keys` reads one immutable publication per selected branch through
+the [shared state-table envelope](state-inspection.md#the-envelope). Its `keys` table contains
+`partition` and `branch.<field>` (when parametrized), followed by the declared key fields in schema
+order with their exact types. Sensitive values are redacted in returned cells while still usable in
+`WHERE`. The last column is the time the key was first seen. It uses `seen_at` when available, then
+the first free name among `seen_at_1`, `seen_at_2` and so on. Keys are listed oldest first within
+each branch. Expired keys are excluded using one domain-clock reading, including when no new input
+has caused the branch task to prune them.
 
-The ordered `FOR`, `LIMIT ... AFTER` and `FORMAT` clauses, owner routing and typed refusals are
+The ordered `WHERE`, `LIMIT ... AFTER` and `FORMAT` clauses, owner routing and typed refusals are
 shared with materialized-state inspection. A page also ends before a key whose columns the owner's
 bulk memory cannot hold, as a [window page](#inspect-retained-window-state) does. A continuation is
 refused as `stale_continuation` when its publication or visible expiry prefix changes. Reading state does not refresh a key's expiry.
@@ -443,15 +445,15 @@ pause.
 ### Inspect Held Rows
 
 ```plexus
-SHOW REORDERER ordered_notifications STATE
-  FOR ALL BRANCHES LIMIT 100 FORMAT JSON;
-SHOW REORDERER ordered_notifications STATE
-  FOR BRANCH KEY { tenant = 'alpha' } FORMAT TEXT;
+SHOW REORDERER ordered_notifications STATE pending
+  LIMIT 100 FORMAT JSON;
+SHOW REORDERER ordered_notifications STATE pending
+  WHERE branch.tenant = 'alpha' FORMAT TEXT;
 ```
 
-`SHOW REORDERER <name> STATE` reads the rows the reorderer holds back, as one `pending` section per
-execution unit. It takes the same ordered `FOR`, `LIMIT ... AFTER` and `FORMAT` clauses, typed
-envelope, redaction, continuation and refusals as
+`SHOW REORDERER <name> STATE pending` reads the rows the reorderer holds back as one flat table. It
+takes the same ordered `WHERE`, `LIMIT ... AFTER` and `FORMAT` clauses, typed envelope, redaction,
+continuation and refusals as
 [`SHOW RELAY ... MATERIALIZED STATE`](relay.md#inspect-materialized-state). A row holds the input
 relay's fields, then `output`, the route it waits on numbered from `0` in declaration order as
 `DESCRIBE REORDERER` numbers its outputs; `order_key_1` onwards, one column per `BY` expression in
@@ -642,17 +644,19 @@ counts these reports.
 ### Inspect Retained Window State
 
 ```plexus
-SHOW WINDOW PROCESSOR latency_windows STATE FOR ALL BRANCHES LIMIT 100 FORMAT JSON;
+SHOW WINDOW PROCESSOR latency_windows STATE rows
+  WHERE state.latency > 1000 LIMIT 100 FORMAT JSON;
 ```
 
-`SHOW WINDOW PROCESSOR <name> STATE` reads one published generation per selected branch. The
-`rows` section contains the retained input fields, followed by `sequence`, `received_at`, and
-`argument_0` onwards: the saved argument columns in flattened aggregate-demand order. Input fields
-and argument expressions retain their declared sensitivity and are redacted before encoding.
-Rows are listed by branch and then sequence. Sealed publications use bounded native decoding under
-bulk admission; a read never changes, emits or steps the live window.
+`SHOW WINDOW PROCESSOR <name> STATE <table>` reads one published generation per selected branch and
+returns one flat table (`rows`, `header`, or `accumulators`). The `rows` table contains the retained
+input fields, followed by `sequence`, `received_at`, and `argument_0` onwards: the saved argument
+columns in flattened aggregate-demand order. Input fields and argument expressions retain their
+declared sensitivity and are redacted before encoding. Rows are listed by branch and then sequence.
+Sealed publications use bounded native decoding under bulk admission; a read never changes, emits or
+steps the live window.
 
-Two additional typed sections describe each selected branch, including an empty published window:
+Two additional tables describe each selected branch, including an empty published window:
 
 - `header`: `publication_revision`, `rows`, nullable `first_sequence`, `next_sequence`, nullable
   `incarnation`, nullable `due_at`, and `state_bytes`. The due deadline is the earlier of the oldest
@@ -963,15 +967,16 @@ bytes, snapshot failures and branch initialization on each execution owner.
 ### Inspect Carried Inference State
 
 ```plexus
-SHOW INFERENCER running STATE
-  FOR BRANCH KEY { tenant = 'alpha' } LIMIT 100 FORMAT JSON;
+SHOW INFERENCER running STATE tensor_1
+  WHERE branch.tenant = 'alpha' LIMIT 100 FORMAT JSON;
 ```
 
-`SHOW INFERENCER <name> STATE` reads the immutable tensor generation published by each selected
-branch. It uses the [shared state inspection envelope](state-inspection.md#the-envelope),
-owner routing, ordered selection and paging clauses, declared read bounds and typed refusals.
+`SHOW INFERENCER <name> STATE <table>` reads the immutable tensor generation published by each
+selected branch and returns one flat table (`header` or `tensor_1`, `tensor_2`, ... in `STATE`
+declaration order). It uses the [shared state-table envelope](state-inspection.md#the-envelope),
+owner routing, ordered `WHERE` and paging clauses, declared read bounds and typed refusals.
 An inferencer without `STATE` returns `not_materialized`. A stateful inferencer with no live
-branches returns zero counts and no sections.
+branches returns zero rows and no continuation.
 
 Each branch has a `header` row with its fingerprint, incarnation, publication revision, persisted
 revision, tensor bytes, confirmed and assigned replica counts, and persistence stage. Stages are
@@ -1179,16 +1184,15 @@ branch until its own `MAX TIME` passes.
 ### Inspect Pending Records
 
 ```plexus
-SHOW CORRELATOR correlate_orders STATE FOR ALL BRANCHES LIMIT 100 FORMAT JSON;
+SHOW CORRELATOR correlate_orders STATE left LIMIT 100 FORMAT JSON;
 ```
 
-`SHOW CORRELATOR <name> STATE` reads the records the correlator holds waiting for a match: a `left`
-section with the left side's fields and a `right` section with the right side's fields, each
+`SHOW CORRELATOR <name> STATE <left | right>` reads the records the correlator holds waiting for a
+match: `left` carries the left side's fields and `right` carries the right side's fields, each
 followed by `received_at`, when the record arrived, and `timeout_at`, `MAX TIME` later, when its
-`ON CORRELATION TIMEOUT` action applies unless a match arrives first. A side with no row on a page
-has no section. Each branch lists its left records, then its right records, each side in arrival
-order. The clauses, envelope, counts, redaction, continuation and refusals are those of
-[`SHOW REORDERER ... STATE`](#inspect-held-rows). A pending record keeps the batch it arrived in
+`ON CORRELATION TIMEOUT` action applies unless a match arrives first. Each branch lists its pending
+records on the requested side in arrival order. The clauses, envelope, redaction, continuation and
+refusals are those of [`SHOW REORDERER ... STATE`](#inspect-held-rows). A pending record keeps the batch it arrived in
 alive, so the byte count is the logical Arrow bytes of the batches the held records belong to, each
 batch counted once however many of its records are pending.
 

@@ -389,7 +389,7 @@ impl Arbitrary<'_> {
 
     /// A reference to a field in any scope.
     pub fn field_reference(&mut self) -> FieldReference {
-        let scope = match self.entropy.byte() % 13 {
+        let scope = match self.entropy.byte() % 14 {
             0 => FieldScope::Bare,
             1 => FieldScope::Message,
             2 => FieldScope::Input,
@@ -404,7 +404,8 @@ impl Arbitrary<'_> {
             9 => FieldScope::Payload,
             10 => FieldScope::PartialOutput,
             11 => FieldScope::Error,
-            _ => FieldScope::Node,
+            12 => FieldScope::Node,
+            _ => FieldScope::State,
         };
         FieldReference {
             scope,

@@ -53,16 +53,19 @@ async fn page(
             memory,
             move |memory, cancellation| {
                 PublishedPage::build(
-                    branches,
-                    plan,
-                    now,
-                    after,
-                    ProcessorStatePageBounds {
-                        rows,
-                        bytes: 1024 * 1024,
-                        reply: PageReply::Local,
+                    PublishedPageRequest {
+                        branches,
+                        plan,
+                        table: None,
+                        now,
+                        after,
+                        bounds: ProcessorStatePageBounds {
+                            rows,
+                            bytes: 1024 * 1024,
+                            reply: PageReply::Local,
+                        },
+                        memory,
                     },
-                    memory,
                     cancellation,
                 )
             },
@@ -593,16 +596,19 @@ async fn a_window_page_beyond_the_bulk_class_ends_where_it_runs_out_and_the_rest
                 memory,
                 move |memory, cancellation| {
                     PublishedPage::build(
-                        vec![branch],
-                        read,
-                        Timestamp::from_unix_nanos(43),
-                        after,
-                        ProcessorStatePageBounds {
-                            rows: 1024,
-                            bytes: 64 * 1024 * 1024,
-                            reply: PageReply::Local,
+                        PublishedPageRequest {
+                            branches: vec![branch],
+                            plan: read,
+                            table: None,
+                            now: Timestamp::from_unix_nanos(43),
+                            after,
+                            bounds: ProcessorStatePageBounds {
+                                rows: 1024,
+                                bytes: 64 * 1024 * 1024,
+                                reply: PageReply::Local,
+                            },
+                            memory,
                         },
-                        memory,
                         cancellation,
                     )
                 },
@@ -684,16 +690,19 @@ async fn a_page_another_node_reads_sets_aside_its_reply_and_ends_sooner() {
                 memory,
                 move |memory, cancellation| {
                     PublishedPage::build(
-                        vec![branch],
-                        read,
-                        Timestamp::from_unix_nanos(43),
-                        None,
-                        ProcessorStatePageBounds {
-                            rows: 1024,
-                            bytes: 64 * 1024 * 1024,
-                            reply,
+                        PublishedPageRequest {
+                            branches: vec![branch],
+                            plan: read,
+                            table: None,
+                            now: Timestamp::from_unix_nanos(43),
+                            after: None,
+                            bounds: ProcessorStatePageBounds {
+                                rows: 1024,
+                                bytes: 64 * 1024 * 1024,
+                                reply,
+                            },
+                            memory,
                         },
-                        memory,
                         cancellation,
                     )
                 },

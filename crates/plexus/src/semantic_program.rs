@@ -113,6 +113,7 @@ fn parse_scope<'src>(name: &str, span: Span) -> Result<FieldScope, ParseError<'s
         nervix_models::NODE_SCOPE => Ok(FieldScope::Node),
         "partial_output" => Ok(FieldScope::PartialOutput),
         "error" => Ok(FieldScope::Error),
+        "state" => Ok(FieldScope::State),
         _ => Err(Rich::custom(
             span,
             format!("'{name}' is not an expression scope; relay names cannot qualify fields"),

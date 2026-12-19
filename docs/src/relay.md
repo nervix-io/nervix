@@ -514,50 +514,46 @@ owners.
 ### Inspect Materialized State
 
 ```plexus
-SHOW RELAY events MATERIALIZED STATE
-  FOR ALL BRANCHES LIMIT 100 FORMAT JSON;
-SHOW RELAY events MATERIALIZED STATE
-  FOR BRANCH KEY { tenant = 'alpha' } LIMIT 10 FORMAT TEXT;
+SHOW RELAY events MATERIALIZED STATE record LIMIT 100 FORMAT JSON;
+SHOW RELAY events MATERIALIZED STATE record
+  WHERE branch.tenant = 'alpha' LIMIT 10 FORMAT TEXT;
 ```
 
-The clauses are ordered: optional `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED` or
-`FOR BRANCH KEY { field = literal, ... }`; optional `LIMIT n` with optional
-`AFTER 'continuation'`; optional `FORMAT TEXT` or `FORMAT JSON`. The default selector reads all
-branches and the default format is text. `LIMIT` is positive and cannot exceed the serving node's
-inspection row capability. Branch key fields follow the same typed, complete-key rules as state reset: string, boolean, signed
-64-bit integer, finite 64-bit float and `DURATION` literals match their declared field types exactly. `FOR ALL
-BRANCHES` reads every branch regardless of its key field types. Every `SHOW ... STATE` statement
-shares these clauses, the envelope, the continuation rules and the refusals described here;
-[State Inspection](state-inspection.md) describes how a read is answered across them.
+The table name `record` is required. The optional clauses are ordered: `WHERE <condition>`,
+`LIMIT n` with optional `AFTER 'continuation'`, and `FORMAT TEXT` or `FORMAT JSON`. The default
+format is text. `LIMIT` is positive and cannot exceed the serving node's inspection row capability.
+`WHERE` filters across `partition` (`U32`, parametrized relays only), `branch.<field>` (the
+parametrizer's key fields), and `state.<column>` (the relay's fields plus its appended
+`ingested_at_low_watermark` and `ingested_at_high_watermark` columns). Every non-WASM
+`SHOW ... STATE` statement shares these clauses, the flat `StateTablePage` envelope, continuation
+fencing and refusals; [State Inspection](state-inspection.md) describes how a read is answered
+across them.
 
-Every successful read carries `CommandOutcome.state`, a typed `StateInspection` envelope. It names
-the domain and relay, complete selected branch/row/Arrow-byte counts, and each execution unit's
-owner, replicas and read origin. Branch counts count branch keys; unparametrized state has
-zero branches even when it has a row. Each origin includes the serving process incarnation, a captured-cut
-fingerprint, generation and revision high-watermarks, and the `live` or `stored` stage. The
-fingerprint includes every captured branch-local state lifetime and its generation/revision; the
-high-watermarks alone do not identify a multi-branch cut. Stopped-state inspection reads stored
-state without starting the domain.
+Every successful read carries `CommandOutcome.state`, a typed `StateInspection` envelope holding
+`StateTablePage`. For a parametrized relay, its columns begin with `partition` (`U32`) and each
+`branch.<field>`, followed by the `state.<column>` payload fields and the two `Datetime` ingestion
+watermark columns. For an unparametrized relay, `partition` and `branch.` columns are absent and
+referencing them in `WHERE` is refused as `invalid_condition`. A user payload field with a
+watermark-like name retains its name and type; the appended watermark receives a distinct name.
+`WHERE` may test a sensitive field or branch key, while returned sensitive cells remain `Redacted`
+(rendered as `"<masked>"` in text). Stopped-state inspection reads stored state without starting
+the domain and filters stored copies identically. Empty results carry `rows: 0`, no frames and no
+continuation. Unfiltered totals, owner placement and resident memory remain in `DESCRIBE RELAY`.
 
-Each unit's rows form one `records` section, which carries its name, the existing `RowSchema`,
-verified Row batches, omitted-row count and positional low/high watermark column identities. The
-watermark columns follow the relay's fields as `ingested_at_low_watermark` and
-`ingested_at_high_watermark`. A user payload field with a watermark-like name retains its name and
-type; metadata receives a distinct name. Typed branch keys accompany each
-parametrized batch. Sensitive payload and branch cells are `Redacted`, exactly as for subscriptions;
-text renders them as `"<masked>"`. Empty state has zero counts, no row sections and no continuation.
+Text prints the entity header, `table: record`, `rows: <n>`, one compact JSON line per row keyed by
+column display name (`partition`, `branch.<field>`, `state.<column>`), and any `continuation`. JSON
+is one document containing the same envelope with `outcome: "table"`; cells carry their types,
+floating-point bits, datetime nanoseconds and base64 bytes, preserving values that ordinary JSON
+numbers cannot express exactly. Programs should read the typed envelope rather than parse text.
 
-Text prints owner and origin headers followed by the shared subscription Row presentation, one
-line per row. JSON is one document containing the same envelope; cells carry their types, floating
-point bits, datetime nanoseconds and base64 bytes, preserving values that ordinary JSON numbers
-cannot express exactly. Programs should read the typed envelope rather than parse text.
-
-Rows are ordered by unit and canonical branch key, with the unparametrized execution first. A bounded reply may include a continuation even
-when fewer than `LIMIT` rows fit. Resume with the same relay and selector, `LIMIT n AFTER 'token'`.
-Complete counts remain counts of the selected state, not just this page. Tokens bind the committed
-control revision, schema, all captured source lifetimes/origins and the last branch/offset. A changed
-cut is refused as `stale_continuation`; obtain a fresh first page. Inspection retains no historical
-cursor cache and does not provide a snapshot spanning independent requests.
+Rows are ordered by unit and canonical branch key, with the unparametrized execution first. A bounded
+reply may include a continuation even when fewer than `LIMIT` rows fit; the continuation position
+counts examined rows and binds the table name and canonical `WHERE` condition. Resume with the same
+relay, table and `WHERE` condition, `LIMIT n AFTER 'token'`. Tokens bind the committed control
+revision, schema, all captured source lifetimes/origins and the last examined branch/offset. A
+changed cut or mismatched table/`WHERE` is refused as `stale_continuation`; obtain a fresh first
+page. Inspection retains no historical cursor cache and does not provide a snapshot spanning
+independent requests.
 
 A token is sealed with a secret only the cluster keeps: a client passes it back verbatim and can
 neither read the position inside it nor change it. It continues the read through any node and after

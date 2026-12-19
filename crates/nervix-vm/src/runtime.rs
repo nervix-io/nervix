@@ -2286,15 +2286,17 @@ fn execute_select(
     }
 }
 
-/// A literal is one value every row shares, so it is written as a scalar and never expanded into a
-/// column unless a kernel without a scalar form, or an output field, reads it.
-fn write_literal(
-    registers: &mut RegisterBank,
-    dst: RegisterRef,
-    value: &ScalarValue,
-) -> error_stack::Result<(), RuntimeError> {
-    let scalar = match value {
+pub(crate) fn scalar_to_typed_array(value: &ScalarValue) -> TypedArray {
+    match value {
+        ScalarValue::Int8(value) => TypedArray::Int8(Int8Array::from_value(*value, 1)),
+        ScalarValue::Int16(value) => TypedArray::Int16(Int16Array::from_value(*value, 1)),
+        ScalarValue::Int32(value) => TypedArray::Int32(Int32Array::from_value(*value, 1)),
         ScalarValue::Int64(value) => TypedArray::Int64(Int64Array::from_value(*value, 1)),
+        ScalarValue::UInt8(value) => TypedArray::UInt8(UInt8Array::from_value(*value, 1)),
+        ScalarValue::UInt16(value) => TypedArray::UInt16(UInt16Array::from_value(*value, 1)),
+        ScalarValue::UInt32(value) => TypedArray::UInt32(UInt32Array::from_value(*value, 1)),
+        ScalarValue::UInt64(value) => TypedArray::UInt64(UInt64Array::from_value(*value, 1)),
+        ScalarValue::Float32(value) => TypedArray::Float32(Float32Array::from_value(*value, 1)),
         ScalarValue::Float64(value) => TypedArray::Float64(Float64Array::from_value(*value, 1)),
         ScalarValue::Boolean(value) => TypedArray::Boolean(BooleanArray::from(vec![*value])),
         ScalarValue::Utf8(value) => {
@@ -2303,8 +2305,17 @@ fn write_literal(
         ScalarValue::Duration(value) => {
             TypedArray::Duration(DurationNanosecondArray::from_value(*value, 1))
         }
-    };
-    registers.set(dst, scalar, Shape::Scalar)
+    }
+}
+
+/// A literal is one value every row shares, so it is written as a scalar and never expanded into a
+/// column unless a kernel without a scalar form, or an output field, reads it.
+fn write_literal(
+    registers: &mut RegisterBank,
+    dst: RegisterRef,
+    value: &ScalarValue,
+) -> error_stack::Result<(), RuntimeError> {
+    registers.set(dst, scalar_to_typed_array(value), Shape::Scalar)
 }
 
 fn write_null_literal(

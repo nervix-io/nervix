@@ -369,6 +369,7 @@ pub fn expression_to_plexus(
                 FieldScope::PartialOutput => Some("partial_output".to_string()),
                 FieldScope::Error => Some("error".to_string()),
                 FieldScope::Node => Some(crate::NODE_SCOPE.to_string()),
+                FieldScope::State => Some("state".to_string()),
             };
             let field = reference.field.as_str();
             Ok(match prefix {
@@ -1103,9 +1104,10 @@ impl Statement {
             Self::ShowIngestors(_) => Ok("SHOW INGESTORS;".to_string()),
             Self::ShowEmitters(_) => Ok("SHOW EMITTERS;".to_string()),
             Self::ShowPlacements(_) => Ok("SHOW PLACEMENTS;".to_string()),
-            Self::ShowRelayMaterializedState(show) => state_inspection_text(
+            Self::ShowRelayMaterializedState(show) => state_table_text(
                 format!("SHOW RELAY {} MATERIALIZED STATE", show.relay.as_str()),
-                show.selection.as_ref(),
+                &show.table,
+                show.where_clause.as_ref(),
                 show.page.as_ref(),
                 show.format.as_ref(),
             ),
@@ -1127,9 +1129,10 @@ impl Statement {
                         format!("SHOW WINDOW PROCESSOR {} STATE", name.as_str())
                     }
                 };
-                state_inspection_text(
+                state_table_text(
                     head,
-                    show.selection.as_ref(),
+                    &show.table,
+                    show.where_clause.as_ref(),
                     show.page.as_ref(),
                     show.format.as_ref(),
                 )
@@ -1172,6 +1175,33 @@ impl Statement {
             Self::DescribeTransaction(describe) => Ok(describe.to_canonical_plexus()),
         }
     }
+}
+
+/// A state-table inspection statement's head followed by its required table name, optional `WHERE`,
+/// optional `LIMIT`/`AFTER`, and always-written `FORMAT`.
+fn state_table_text(
+    mut text: String,
+    table: &crate::FieldName,
+    where_clause: Option<&Expression>,
+    page: Option<&crate::StateInspectionPageRequest>,
+    format: &str,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    text.push(' ');
+    text.push_str(table.as_str());
+    if let Some(condition) = where_clause {
+        text.push_str(" WHERE ");
+        text.push_str(&expression_to_plexus(condition)?);
+    }
+    if let Some(page) = page {
+        text.push_str(&format!(" LIMIT {}", page.limit));
+        if let Some(after) = &page.after {
+            text.push_str(&format!(" AFTER {}", string_literal(after)));
+        }
+    }
+    text.push_str(" FORMAT ");
+    text.push_str(format);
+    text.push(';');
+    Ok(text)
 }
 
 /// A state inspection statement's head followed by the clauses every such statement takes, in

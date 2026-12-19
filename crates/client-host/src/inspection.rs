@@ -13,10 +13,11 @@
 use arch_into::ArchInto as _;
 use nervix_client_core::wire::{
     StateInspection, StateInspectionCounts, StateInspectionEntity, StateInspectionResult,
-    StateInspectionSection, StateInspectionUnit, StateRowFrame,
+    StateInspectionSection, StateInspectionUnit, StateRowFrame, StateTableColumn, StateTablePage,
 };
 pub use nervix_client_core::wire::{
     StateInspectionRejection as InspectionRejection, StateInspectionStage as InspectionStage,
+    StateTableColumnScope as InspectionColumnScope,
 };
 use nervix_models::UnitKind;
 use nervix_primitives::sync::Arc;
@@ -76,27 +77,101 @@ impl Inspection {
             .map(|entity| entity.node.identifier.as_str())
     }
     pub fn rejection(&self) -> Option<InspectionRejection> {
-        match self.state.result {
-            StateInspectionResult::Page(_) => None,
-            StateInspectionResult::Rejected(reason) => Some(reason),
+        match &self.state.result {
+            StateInspectionResult::Page(_) | StateInspectionResult::Table(_) => None,
+            StateInspectionResult::Rejected(refusal) => Some(refusal.reason),
         }
+    }
+    pub fn rejection_detail(&self) -> Option<&str> {
+        match &self.state.result {
+            StateInspectionResult::Page(_) | StateInspectionResult::Table(_) => None,
+            StateInspectionResult::Rejected(refusal) => refusal.detail.as_deref(),
+        }
+    }
+    pub fn table(&self) -> Option<&StateTablePage> {
+        match &self.state.result {
+            StateInspectionResult::Table(table) => Some(table),
+            StateInspectionResult::Page(_) | StateInspectionResult::Rejected(_) => None,
+        }
+    }
+    pub fn table_name(&self) -> Option<&str> {
+        self.table().map(|table| table.table.as_str())
+    }
+    pub fn table_rows(&self) -> Option<u64> {
+        self.table().map(|table| table.rows)
+    }
+    pub fn table_columns(&self) -> &[StateTableColumn] {
+        self.table().map_or(&[], |table| table.columns.as_slice())
+    }
+    pub fn table_schema(&self) -> Result<Schema, Failure> {
+        let table = self.table().ok_or_else(|| {
+            Failure::new(
+                FailureKind::InvalidArgument,
+                "the inspection is not a flat state table",
+            )
+        })?;
+        Ok(Schema::new(Arc::new(table.row_schema())))
+    }
+    pub fn table_frame_count(&self) -> usize {
+        self.table().map_or(0, |table| table.frames.len())
+    }
+    pub fn table_frame(&self, frame: usize) -> Result<&StateRowFrame, Failure> {
+        let table = self.table().ok_or_else(|| {
+            Failure::new(
+                FailureKind::InvalidArgument,
+                "the inspection is not a flat state table",
+            )
+        })?;
+        table.frames.get(frame).ok_or_else(|| {
+            Failure::new(
+                FailureKind::InvalidArgument,
+                "the state table has no frame at that index",
+            )
+        })
+    }
+    /// Retain precisely one verified Row frame and its flat schema for a native host view.
+    pub fn table_row_frame(&self, frame: usize) -> Result<InspectionFrame, Failure> {
+        let table = self.table().ok_or_else(|| {
+            Failure::new(
+                FailureKind::InvalidArgument,
+                "the inspection is not a flat state table",
+            )
+        })?;
+        let rows = table.frames.get(frame).ok_or_else(|| {
+            Failure::new(
+                FailureKind::InvalidArgument,
+                "the state table has no frame at that index",
+            )
+        })?;
+        let schema = table.row_schema();
+        if let Err(error) = rows.conform(&schema) {
+            return Err(Failure::new(
+                FailureKind::Protocol,
+                format!("a state table frame does not conform to its table schema: {error:#}"),
+            ));
+        }
+        Ok(InspectionFrame {
+            frame: rows.clone(),
+            schema: Schema::new(Arc::new(schema)),
+        })
     }
     pub fn unit_count(&self) -> Option<u64> {
         match &self.state.result {
             StateInspectionResult::Page(page) => Some(page.unit_count),
-            StateInspectionResult::Rejected(_) => None,
+            StateInspectionResult::Table(_) | StateInspectionResult::Rejected(_) => None,
         }
     }
     pub fn continuation(&self) -> Option<&str> {
         match &self.state.result {
             StateInspectionResult::Page(page) => page.continuation.as_deref(),
+            StateInspectionResult::Table(table) => table.continuation.as_deref(),
             StateInspectionResult::Rejected(_) => None,
         }
     }
     pub fn units(&self) -> &[StateInspectionUnit] {
         match &self.state.result {
             StateInspectionResult::Page(page) => &page.units,
-            StateInspectionResult::Rejected(_) => &[],
+            StateInspectionResult::Table(_) | StateInspectionResult::Rejected(_) => &[],
         }
     }
     pub fn unit(&self, index: usize) -> Result<&StateInspectionUnit, Failure> {
@@ -123,14 +198,14 @@ impl Inspection {
     pub fn counts(&self) -> Option<StateInspectionCounts> {
         match &self.state.result {
             StateInspectionResult::Page(page) => Some(page.counts),
-            StateInspectionResult::Rejected(_) => None,
+            StateInspectionResult::Table(_) | StateInspectionResult::Rejected(_) => None,
         }
     }
     pub fn section(&self, unit: usize, section: usize) -> Result<&StateInspectionSection, Failure> {
         let StateInspectionResult::Page(page) = &self.state.result else {
             return Err(Failure::new(
                 FailureKind::InvalidArgument,
-                "the inspection was refused",
+                "the inspection has no unit sections",
             ));
         };
         let missing = || {

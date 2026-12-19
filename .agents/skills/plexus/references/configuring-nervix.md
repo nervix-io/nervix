@@ -827,8 +827,13 @@ Choose checks relevant to the configured graph:
   one owner line per partition of a partitioned relay;
   `DESCRIBE RELAY <relay> WHERE (...);` is owner-authoritative for branch state and names
   the key's partition and its owner.
-- `SHOW RELAY <relay> MATERIALIZED STATE;` inspects materialized data and placement, masking
-  `SENSITIVE` payload fields and branch-key fields on both the owner and other nodes.
+- `SHOW RELAY <relay> MATERIALIZED STATE record [WHERE <condition>] [LIMIT <n> [AFTER '<token>']] [FORMAT TEXT|JSON];`
+  and `SHOW <DEDUPLICATOR|REORDERER|CORRELATOR|WINDOW PROCESSOR|INFERENCER> <name> STATE <table> [WHERE <condition>] ...;`
+  inspect one flat state table (`record`, `keys`, `pending`, `left`/`right`, `rows`/`header`/`accumulators`,
+  `header`/`tensor_1..N`) with optional `WHERE` filtering over `partition` (`U32`), `branch.<field>`,
+  and `state.<column>`, masking `SENSITIVE` payload fields and branch-key fields in returned rows.
+  `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY` apply only to `SHOW WASM PROCESSOR`
+  and `RESET WASM PROCESSOR`.
 - `SHOW WASM PROCESSOR <processor> STATE;` reads guest-state lifetimes, resets, recoveries and
   every selected branch's checkpoint at each unit's owner, with the same selection and paging
   clauses, and the guest's own description of each committed checkpoint: section names, fields,
