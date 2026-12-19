@@ -14,97 +14,73 @@
 
 use std::future::{pending, ready};
 
-use nervix_primitives::sync::{CancellationToken, watch};
+use nervix_primitives::sync::CancellationToken;
 
-use super::{GossipFailure, GossipStopped, supervise};
+use super::supervise;
 use crate::{
-    application::{AppError, shutdown::ShutdownCoordinator},
+    application::shutdown::{FatalCause, ServiceEnd, ShutdownCoordinator},
     cluster::GossipServerEnd,
 };
 
 fn failed() -> GossipServerEnd {
-    GossipServerEnd::Failed("Chitchat server panicked".to_string())
+    GossipServerEnd::Failed("private diagnostic from the transport".to_string())
 }
 
 #[nervix_primitives::test]
 async fn the_end_of_a_running_node_s_gossip_server_stops_it_and_reports_why() {
     let coordinator = ShutdownCoordinator::default();
-    let (failure_sender, failure) = watch::channel(None);
 
     supervise(
         ready(failed()),
         CancellationToken::new(),
         coordinator.clone(),
-        failure_sender,
     )
     .await;
 
     assert!(coordinator.request().is_some());
-    let reported = GossipFailure { stopped: failure };
-    let report = reported
-        .result()
-        .expect_err("the node stopped for its gossip server");
-    assert!(matches!(report.current_context(), AppError::GossipStopped));
-    let stopped = reported
-        .stopped
-        .borrow()
-        .clone()
-        .expect("the reason is reported");
-    assert_eq!(stopped, GossipStopped { end: failed() });
+    let report = coordinator.fatal_report().expect("the reason is reported");
+    assert_eq!(report.primary, FatalCause::Gossip(ServiceEnd::Failed));
     assert_eq!(
-        stopped.to_string(),
-        "the gossip server stopped while the node was running: Chitchat server panicked"
+        report.primary.to_string(),
+        "gossip server ended unexpectedly (failed)"
     );
 }
 
 #[nervix_primitives::test]
-async fn the_end_of_the_gossip_server_of_a_node_that_is_stopping_is_ignored() {
+async fn the_end_of_the_gossip_server_is_ignored_after_the_cluster_requests_it() {
     let coordinator = ShutdownCoordinator::default();
     let shutdown = CancellationToken::new();
     shutdown.cancel();
-    let (failure_sender, failure) = watch::channel(None);
-
-    supervise(
-        ready(failed()),
-        shutdown,
-        coordinator.clone(),
-        failure_sender,
-    )
-    .await;
+    supervise(ready(failed()), shutdown, coordinator.clone()).await;
 
     assert!(coordinator.request().is_none());
-    let reported = GossipFailure { stopped: failure };
-    assert!(reported.result().is_ok());
+    assert_eq!(coordinator.fatal_report(), None);
 }
 
 #[nervix_primitives::test]
 async fn the_end_of_the_gossip_server_of_a_node_already_told_to_stop_is_reported_too() {
     let coordinator = ShutdownCoordinator::default();
     coordinator.request_stop();
-    let (failure_sender, failure) = watch::channel(None);
+    let ordinary_request = coordinator.request();
 
     supervise(
         ready(failed()),
         CancellationToken::new(),
-        coordinator,
-        failure_sender,
+        coordinator.clone(),
     )
     .await;
 
-    assert_eq!(*failure.borrow(), Some(GossipStopped { end: failed() }));
+    let report = coordinator.fatal_report().expect("the reason is reported");
+    assert_eq!(report.primary, FatalCause::Gossip(ServiceEnd::Failed));
+    assert_eq!(coordinator.request(), ordinary_request);
 }
 
 #[nervix_primitives::test]
 async fn a_gossip_server_that_runs_stops_nothing() {
     let coordinator = ShutdownCoordinator::default();
     let shutdown = CancellationToken::new();
-    let (failure_sender, failure) = watch::channel(None);
-    let supervision = nervix_primitives::task::spawn(supervise(
-        pending(),
-        shutdown.clone(),
-        coordinator.clone(),
-        failure_sender,
-    ));
+    let supervision =
+        nervix_primitives::task::spawn(supervise(pending(), shutdown.clone(), coordinator.clone()));
     nervix_primitives::task::yield_now().await;
     assert!(!supervision.is_finished());
 
@@ -114,5 +90,5 @@ async fn a_gossip_server_that_runs_stops_nothing() {
         .expect("the supervision ends with the node");
 
     assert!(coordinator.request().is_none());
-    assert_eq!(*failure.borrow(), None);
+    assert_eq!(coordinator.fatal_report(), None);
 }
