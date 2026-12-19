@@ -20,20 +20,21 @@ use meticulous::OptionExt as _;
 use nervix_models::{
     ChoiceRequirement, ClientIngestorEntity, ClientName, DomainClockPeriod, EndpointIngestMode,
     EndpointName, HttpEndpointIngestor, HttpIngestorEntity, HttpRequestHeader,
-    HttpRequestHeaderValue, HttpRequestIngestMode, HttpRequestIngestor, IngestDeliveryKind,
-    IngestQuiesceKind, IngestQuiesceMode, IngestQuiesceOverflow, IngestStartPosition,
-    IngestorEntity, IngestorEntityKind, KafkaConsumerGroupName, KafkaIngestMode,
-    KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicIngestor, KafkaTopicName, ModelName,
-    MqttIngestMode, MqttIngestorEntity, MqttQos, MqttSession, MqttTopicFilter, MqttTopicIngestor,
-    NatsConsumerName, NatsIngestMode, NatsIngestorEntity, NatsQueueGroupName, NatsStreamIngestMode,
-    NatsStreamIngestor, NatsStreamName, NatsSubjectIngestor, NatsSubjectName, NodeRef,
-    PayloadSizeLimit, PrometheusIngestMode, PrometheusIngestorEntity, PrometheusQueryIngestor,
-    PulsarIngestMode, PulsarIngestorEntity, PulsarSubscription, PulsarSubscriptionName,
-    PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicIngestor, PulsarTopicName,
-    RabbitMqIngestMode, RabbitMqIngestorEntity, RabbitMqQueueIngestor, RabbitMqQueueName,
-    RateLimit, RateLimitRefusal, RateLimits, RateQuantity, RedisChannelName, RedisChannelPattern,
-    RedisIngestorEntity, RedisPubSubIngestMode, RedisPubSubIngestor, RedisSubscriptionTarget,
-    RetryPolicy, SqsIngestMode, SqsIngestorEntity, SqsQueueIngestor, SqsQueueName, SqsReceiveMax,
+    HttpRequestHeaderValue, HttpRequestIngestMode, HttpRequestIngestor, HttpResponseRules,
+    IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceMode, IngestQuiesceOverflow,
+    IngestStartPosition, IngestorEntity, IngestorEntityKind, KafkaConsumerGroupName,
+    KafkaIngestMode, KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicIngestor, KafkaTopicName,
+    ModelName, MqttIngestMode, MqttIngestorEntity, MqttQos, MqttSession, MqttTopicFilter,
+    MqttTopicIngestor, NatsConsumerName, NatsIngestMode, NatsIngestorEntity, NatsQueueGroupName,
+    NatsStreamIngestMode, NatsStreamIngestor, NatsStreamName, NatsSubjectIngestor, NatsSubjectName,
+    NodeRef, PayloadSizeLimit, PrometheusIngestMode, PrometheusIngestorEntity,
+    PrometheusQueryIngestor, PulsarIngestMode, PulsarIngestorEntity, PulsarSubscription,
+    PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarSubscriptionType,
+    PulsarTopicIngestor, PulsarTopicName, RabbitMqIngestMode, RabbitMqIngestorEntity,
+    RabbitMqQueueIngestor, RabbitMqQueueName, RateLimit, RateLimitRefusal, RateLimits,
+    RateQuantity, RedisChannelName, RedisChannelPattern, RedisIngestorEntity,
+    RedisPubSubIngestMode, RedisPubSubIngestor, RedisSubscriptionTarget, RetryPolicy,
+    SqsIngestMode, SqsIngestorEntity, SqsQueueIngestor, SqsQueueName, SqsReceiveMax,
     SyslogIngestMode, SyslogIngestorEntity, SyslogListenerIngestor, WebsocketsConnectionIngestor,
     WebsocketsEndpointIngestor, WebsocketsIngestMode, WebsocketsIngestorEntity,
     WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders, ZeroMqIngestMode, ZeroMqIngestorEntity,
@@ -43,7 +44,10 @@ use nervix_plexus::parse_expression;
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
 
-use super::SelectedReference;
+use super::{
+    SelectedReference,
+    response_arms::{ResponseArmsDraft, ResponseArmsDraftError},
+};
 
 /// The `INSTANCES` choice of an entity whose transport keeps partitions, spelled as the vocabulary
 /// spells it.
@@ -176,6 +180,8 @@ pub(super) struct IngestorEntityDraft {
     pub(super) method: String,
     pub(super) request_headers: Vec<RequestHeaderDraft>,
     pub(super) max_body_size: String,
+    /// The `ON RESPONSE` arms that say what each answer to an HTTP request ingestor's poll means.
+    pub(super) responses: ResponseArmsDraft,
     pub(super) upgrade_headers: Vec<WebsocketsUpgradeHeader>,
     pub(super) every: String,
     pub(super) instances: String,
@@ -469,6 +475,7 @@ impl IngestorEntityDraft {
                     .map(HttpRequestHeader::from)
                     .collect(),
                 max_body_size: self.max_body_size()?,
+                responses: self.responses()?,
                 every: self.every()?,
                 mode: HttpRequestIngestMode::NoAck,
                 quiesce,
@@ -653,6 +660,11 @@ impl IngestorEntityDraft {
             })
         })?;
         Ok(EndpointName::from(reference))
+    }
+
+    /// The `ON RESPONSE` arms of an HTTP request ingestor, refused by the arm that is wrong.
+    fn responses(&self) -> error_stack::Result<HttpResponseRules, IngestorEntityDraftError> {
+        self.responses.build(IngestorEntityDraftError::ResponseArms)
     }
 
     fn required(
@@ -1017,6 +1029,8 @@ pub(super) enum IngestorEntityDraftError {
     Method,
     #[error("MAX BODY SIZE must be a positive supported byte size")]
     MaxBodySize,
+    #[error("{0}")]
+    ResponseArms(ResponseArmsDraftError),
     #[error("Enter valid literal upgrade headers")]
     UpgradeHeaders,
     #[error("EVERY must be a positive domain-clock duration")]
@@ -1093,6 +1107,7 @@ mod tests {
         SelectedReference,
         ingestor_draft::{IngestorDraft, TimestampDraft},
         ingestor_route_draft::{FlushDraft, InheritDraft},
+        response_arms::ResponseArmsDraft,
     };
 
     #[test]
@@ -1209,6 +1224,7 @@ mod tests {
                     .max_body_size
                     .map(|limit| limit.to_string())
                     .unwrap_or_default();
+                draft.responses = ResponseArmsDraft::from(&entity.responses);
                 draft.every = entity.every.to_string();
             }
             IngestorEntity::Websockets(WebsocketsIngestor::Connection(entity)) => {
