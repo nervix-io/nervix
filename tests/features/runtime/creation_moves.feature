@@ -165,8 +165,12 @@ Feature: Creating a graph node that brings running ones together moves them and 
   # of them. The Pulsar reader then brings both relays together, and they run apart.
   @creation_moves_default_scheduler
   Scenario Outline: The default scheduler answers the creation of Kafka and Pulsar ingestors with an instance for each partition in a <domain> domain on <nodes> nodes with <replicas> replicas
-    Given runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    Given Kafka is running
+    And Pulsar is running
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
     And a <nodes> node nervix cluster is started
+    And Kafka topic "creation_moves_{{test_id}}" exists with 4 partitions
+    And Pulsar topic "creation_moves_{{test_id}}" exists with 4 partitions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -177,8 +181,8 @@ Feature: Creating a graph node that brings running ones together moves them and 
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY audits SCHEMA event PARAMETRIZED BY by_tenant;
-      CREATE KAFKA CLIENT kafka_broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE PULSAR CLIENT pulsar_broker CONFIG { 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576 };
+      CREATE KAFKA CLIENT kafka_broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE PULSAR CLIENT pulsar_broker CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       <start>
       RELOCATE RELAY orders ONTO NODE <orders_node> IGNORE PREFERENCES;
       RELOCATE RELAY audits ONTO NODE <audits_node> IGNORE PREFERENCES;
@@ -186,7 +190,8 @@ Feature: Creating a graph node that brings running ones together moves them and 
     Then within "60s" these Plexus commands complete on the leader node
       """
       CREATE KAFKA TOPIC INGESTOR kafka_reader
-        FROM kafka_broker TOPIC 'events' OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        FROM kafka_broker TOPIC 'creation_moves_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
@@ -195,7 +200,8 @@ Feature: Creating a graph node that brings running ones together moves them and 
     And within "60s" these Plexus commands complete on the leader node
       """
       CREATE PULSAR TOPIC INGESTOR pulsar_reader
-        FROM pulsar_broker TOPIC 'events' SUBSCRIPTION 'readers' PROVISIONED
+        FROM pulsar_broker TOPIC 'creation_moves_{{test_id}}'
+        SUBSCRIPTION 'creation_moves_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST
         TYPE EXCLUSIVE INSTANCES PER TRANSPORT PARTITION
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
