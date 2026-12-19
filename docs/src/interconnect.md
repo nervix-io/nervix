@@ -697,6 +697,7 @@ layout, including the structured conversion function and its optional written re
 inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
 codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
 typed `payload` expression scope, the `list_range` call that selects consecutive list items,
+the ordered `ON RESPONSE` arms and required `ANY` action of HTTP poll ingestors and emitters,
 typed materialized relay inspection, ingestor read interactions,
 corridor/domain-wide placement coverage, pace-only domain configuration, exact partition/instance
 relocation selections, ingestor acknowledgement and connector lifecycle observations, and the current
@@ -2126,10 +2127,10 @@ gossip loop or its exchanges with healthy peers. A full destination queue drops 
 and the next gossip round retries. Closing the transport cancels queued work and exchanges in
 flight.
 
-The gossip server runs for as long as the node does. If it ends while the node is running, the node
-logs `stopping this node` at `error` with why, requests its own stop, runs the ordinary shutdown
-phases and returns `AppError::GossipStopped`, because a node without gossip no longer learns which of
-its peers are live.
+The node needs its gossip server to learn which peers are live. If the server ends before cluster
+teardown intentionally stops it, the node records whether it returned or failed. The end starts a
+[fatal shutdown](./shutdown.md#fatal-shutdown) with one deadline for the whole process, including
+when the node has already begun an ordinary stop.
 
 ### How Gossip Judges A Peer
 

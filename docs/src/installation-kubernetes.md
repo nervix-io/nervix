@@ -262,6 +262,20 @@ units did not all move within the shutdown timeout logs a cluster disruption and
 `1`; a node whose save never ends is killed when the grace period ends. If you change the shutdown
 timeout, change the grace period with it.
 
+After a vital service fails, a node gives its entire shutdown 30 seconds by default. To give each
+node process 45 seconds, apply the current `NervixCluster` CRD and use matching operator and Nervix
+images that support the override. Add the setting to your cluster manifest.
+
+```yaml
+spec:
+  fatalShutdownTimeoutSeconds: 45
+```
+
+The operator passes this whole-second value to every new Nervix pod in its environment. Use `0`
+for immediate exit, or omit the field to use the server default. An update to the setting rolls
+the node pods. `DESCRIBE CLUSTER` reports the resolved value after they start. The 600-second
+planned move timeout and 720-second termination grace period cover planned stops.
+
 Note that `/readyz` reports whether the node has finished initializing and currently knows a Raft
 leader; it does not turn negative when a node begins terminating. A stopping node is therefore not
 removed from Service endpoints by readiness alone. It stops accepting new client connections itself

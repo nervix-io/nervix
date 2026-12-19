@@ -160,6 +160,7 @@ const SETTING_NAMES: &[&str] = &[
     "memory-pressure-check-interval",
     "memory-pressure-resume-jitter",
     "shutdown-timeout",
+    "shutdown-fatal-timeout",
     "shutdown-task-grace-period",
     "resource-max-archive-bytes",
     "resource-max-extracted-bytes",

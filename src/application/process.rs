@@ -18,7 +18,7 @@ use error_stack::ResultExt as _;
 use meticulous::ResultExt as _;
 
 #[cfg(not(feature = "shuttle"))]
-use super::process_exit::{ExitBound, ExitStep, ServerProcess};
+use super::process_exit::{ExitBound, ExitStep, ProcessExit as _, ServerProcess, fatal};
 use super::{
     AppError, Application, Args, Command, ProcessSignals, TracingGuard,
     cli_completions::print_completions,
@@ -90,6 +90,9 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
         return Ok(());
     }
     let mut application = Application::try_from(args)?;
+    fatal::supervise(&application.shutdown)?;
+    #[cfg(feature = "testing")]
+    fatal::inject_startup_failure_if_asked();
     let cpus = application
         .settings
         .capacity
@@ -137,6 +140,10 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
             execution_thread_stack_bytes = %runtime_settings.thread_stack_size(),
             "the native runtime capacity was resolved"
         );
+        tracing::info!(
+            shutdown_fatal_timeout = %humantime::format_duration(application.settings.shutdown.fatal_shutdown_timeout()),
+            "the fatal shutdown timeout was resolved"
+        );
         termination_signals.supervise(
             application.shutdown.clone(),
             application.file_reloads.clone(),
@@ -145,6 +152,9 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
             .run_with_tracing(Some(&tracing_guard), Some(protected_blocking.clone()))
             .await
     });
+    if shutdown.fatal_report().is_some() {
+        ServerProcess.exit(libc::EXIT_FAILURE);
+    }
     // The node has stopped. Whatever the process still waits for shares the exit bound, which
     // ends the process with the status this run chose once the task grace period has passed.
     let exit = ExitBound::arm(
