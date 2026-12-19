@@ -12,8 +12,6 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::fs;
-
 use nervix_models::{
     AckMode, AckWindow, ClientConfigEntry, ClientConfigSchemaError, ClientName, CodecName,
     CodecWireFormat, CreateClientHttp, CreateClientPrometheus, CreateClientS3, CreateClientSqs,
@@ -35,15 +33,15 @@ use nonzero_ext::nonzero;
 
 use super::*;
 use crate::registry::{
-    storage::Registry,
     test_fixtures::{
         TOO_LONG_DURATION_TEXT, branch_schema, branch_schema_with_types, client_model, codec,
         emitter, emitter_retry_policy, endpoint, explicitly_unparametrized_relay,
         ingestor_statement, jaq_native_codec, named, parametrized_by, parametrizer,
         parametrizer_for_relay, protobuf_codec, relay, relay_parametrized_by,
-        relay_parametrized_by_relay_parametrizer, schema, signaling_protocol, temp_db_path,
+        relay_parametrized_by_relay_parametrizer, schema, signaling_protocol,
         unparametrized_transforming_outputs, vhost, wire_schema,
     },
+    view::Registry,
 };
 
 /// An emitter retry policy paced by `pacing` that never gives up, as most fixtures declare.
@@ -815,8 +813,7 @@ fn otel_mapping_contract_validates_signal_keys_before_runtime() {
 
 #[test]
 fn sqs_fifo_group_is_validated_at_emitter_creation() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     registry
         .apply_batch(
@@ -894,8 +891,6 @@ fn sqs_fifo_group_is_validated_at_emitter_creation() {
         .apply_batch(&domain, vec![Model::Emitter(wrong_type)])
         .expect_err("non-STRING FIFO expressions must be rejected");
     assert!(format!("{error:#}").contains("requires an exact non-sensitive STRING value"));
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
@@ -1187,8 +1182,7 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
 
 #[test]
 fn mqtt_instances_greater_than_one_are_valid() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let result = registry.apply_batch(
@@ -1236,14 +1230,11 @@ fn mqtt_instances_greater_than_one_are_valid() {
     );
 
     result.expect("MQTT multi-instance ingestors should not expose subscription mode");
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn ingestor_timestamp_field_must_use_rfc3339_schema_type() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let result = registry.apply_batch(
@@ -1325,8 +1316,6 @@ fn ingestor_timestamp_field_must_use_rfc3339_schema_type() {
         format!("{error:#}").contains("TIMESTAMP field 'occurred_at' must use DATETIME"),
         "unexpected error: {error:#}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 /// A client ingestor reading `event_schema` into `notifications` under `mode`.
@@ -1389,24 +1378,20 @@ fn apply_client_ingestor(
 
 #[test]
 fn a_client_ingestor_validates_against_its_schema_without_a_codec() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     apply_client_ingestor(&registry, true, client_mode("30s", "100ms", "5s"))
         .expect("a client ingestor of an existing schema is valid");
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn a_client_ingestor_needs_its_schema() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let error = apply_client_ingestor(&registry, false, client_mode("30s", "100ms", "5s"))
         .expect_err("a client ingestor of a missing schema is invalid");
     assert!(
         format!("{error:#}").contains("event_schema"),
         "unexpected error: {error:#}"
     );
-    let _ = fs::remove_dir_all(path);
 }
 
 /// Duration text that names no duration, with the reason each owner reports for it.
@@ -1668,15 +1653,13 @@ fn a_client_ingestor_says_why_its_policy_duration_names_no_duration() {
             (client_mode(value, "100ms", "5s"), "ACK TIMEOUT"),
             (client_mode("30s", value, "5s"), "RETRY POLICY BACKOFF"),
         ] {
-            let path = temp_db_path();
-            let registry = Registry::open(&path).expect("registry should open");
+            let registry = Registry::new();
             let error = apply_client_ingestor(&registry, true, mode)
                 .expect_err("the policy duration names no duration");
             assert_invalid_model_reason(
                 &error,
                 &format!("invalid {clause} duration '{value}': {why}"),
             );
-            let _ = fs::remove_dir_all(path);
         }
     }
 }
@@ -1697,22 +1680,19 @@ fn a_client_ingestor_needs_positive_bounded_durations_and_an_ordered_backoff() {
             "longer than the longest duration a producer is told",
         ),
     ] {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let error = apply_client_ingestor(&registry, true, mode)
             .expect_err("an invalid client mode is refused");
         assert!(
             format!("{error:#}").contains(expected),
             "expected {expected:?}, got: {error:#}"
         );
-        let _ = fs::remove_dir_all(path);
     }
 }
 
 #[test]
 fn ingestor_route_validation_accepts_explicit_projection() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     registry
@@ -1835,14 +1815,11 @@ fn ingestor_route_validation_accepts_explicit_projection() {
             ],
         )
         .expect("batch with valid FILTER-MAP should succeed");
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn ingestor_filter_map_compile_errors_are_reported_on_leader() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let result = registry.apply_batch(
@@ -1930,14 +1907,11 @@ fn ingestor_filter_map_compile_errors_are_reported_on_leader() {
         format!("{error:#}").contains("unknown input field 'missing'"),
         "unexpected error: {error:#}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn ingestor_inherit_all_except_rejects_required_uninitialized_field() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let result = registry.apply_batch(
@@ -2030,14 +2004,11 @@ fn ingestor_inherit_all_except_rejects_required_uninitialized_field() {
         format!("{error:#}").contains("required output field 'value' remains uninitialized"),
         "unexpected error: {error:#}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn emitter_accepts_same_schema_inputs_from_different_named_branches() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     let Model::Emitter(mut emitter) = emitter("emit", "source_a", "event_codec", "broker_out")
     else {
@@ -2102,14 +2073,11 @@ fn emitter_accepts_same_schema_inputs_from_different_named_branches() {
         None,
         "multi-input sent metrics must aggregate without a misleading relay label"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn emitter_rejects_inputs_with_different_declared_schema_names() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     let Model::Emitter(mut emitter) = emitter("emit", "source_a", "event_codec", "broker_out")
     else {
@@ -2140,14 +2108,11 @@ fn emitter_rejects_inputs_with_different_declared_schema_names() {
         ),
         "unexpected error: {error:#}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn emitter_materialized_state_must_match_every_input_branch() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     let Model::Emitter(mut emitter) = emitter("emit", "source_a", "event_codec", "broker_out")
     else {
@@ -2190,14 +2155,11 @@ fn emitter_materialized_state_must_match_every_input_branch() {
         ),
         "unexpected error: {error:#}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn sentry_emitter_rejects_http_client() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     let Model::Emitter(mut sentry_emitter) =
         emitter("emit", "notifications", "event_codec", "sentry_main")
@@ -2253,14 +2215,11 @@ fn sentry_emitter_rejects_http_client() {
         ),
         "unexpected error: {error:#}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn an_endpoint_ingestor_rejects_an_endpoint_of_the_other_type() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let error = registry
@@ -2323,14 +2282,11 @@ fn an_endpoint_ingestor_rejects_an_endpoint_of_the_other_type() {
         "HTTP ENDPOINT ingestor 'web_in' in domain 'default' requires a HTTP ENDPOINT, but \
          endpoint 'stream' is WEBSOCKETS ENDPOINT"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn an_iceberg_emitter_rejects_a_catalog_client_of_another_connector() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     let Model::Emitter(mut iceberg_emitter) =
         emitter("emit", "notifications", "event_codec", "lake")
@@ -2385,14 +2341,11 @@ fn an_iceberg_emitter_rejects_a_catalog_client_of_another_connector() {
         "ICEBERG TABLE emitter requires an ICEBERG_REST catalog client, found KAFKA client \
          'catalog'",
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn apply_batch_rejects_duplicate_vhost_hostnames() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let err = registry
@@ -2413,14 +2366,11 @@ fn apply_batch_rejects_duplicate_vhost_hostnames() {
         format!("{err}").contains("hostname 'api.example.com' is already assigned"),
         "unexpected error: {err}"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn a_prometheus_client_is_created_only_with_a_config_its_source_can_use() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     let prometheus_client = |config: &[(&str, &str)]| {
         Model::ClientPrometheus(CreateClientPrometheus {
@@ -2480,8 +2430,6 @@ fn a_prometheus_client_is_created_only_with_a_config_its_source_can_use() {
             ])],
         )
         .expect("a Prometheus client with an API root and a timeout must be created");
-
-    let _ = fs::remove_dir_all(path);
 }
 
 fn kafka_publication(

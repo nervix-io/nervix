@@ -378,6 +378,73 @@ expect_rejected 'admission before the isolation healed despite inert samples' ve
     "${tmp_dir}/admission-observed-early.json"
 jq -e '.failures == ["admitted_after_boundary"]' "${tmp_dir}/admission-observed-early.json" >/dev/null \
     || fail 'early admission after inert samples was not reported'
+
+# Reads of graph definitions sent to the isolated former owner wait through the isolation and answer
+# from the revision the majority wrote, and the node publishes its registry view only after its
+# admission, never loading Models of its own.
+cat >"${tmp_dir}/registry-node.log" <<'EOF'
+2026-10-05T16:06:04.395793Z  WARN nervix_server::application::runtime_admission: runtime execution is waiting for linearizable consensus catch-up error=failed to establish a linearizable consensus read
+2026-10-05T16:06:29.198981Z  INFO nervix_server::application::runtime_admission: runtime execution admitted after linearizable consensus catch-up committed_log_index=203
+2026-10-05T16:06:29.241000Z  INFO nervix_server::application::runtime_admission: published the registry view of an admitted revision revision=203 parameters_revision=1 domains=2 rebuilt=2 reused=0
+EOF
+heal_started_ms="$(date -d 2026-10-05T16:06:27.770Z +%s%3N)"
+registry_read() {
+    jq -nc --arg label "$1" --argjson started_ms "$2" --argjson ended_ms "$3" \
+        --argjson answered "$4" --arg cut "$5" \
+        '{label: $label, domain: "chaos_baseline", host: "nervix-2", started_ms: $started_ms,
+          ended_ms: $ended_ms, answered: $answered, cut: (if $cut == "" then null else $cut end)}'
+}
+verify_registry_reads() {
+    "${verify}" registry-reads --reads "$1" --expected-reads 2 --expected-cut after \
+        --heal-started-ms "${heal_started_ms}" --log "$2" --output "$3"
+}
+{
+    registry_read baseline "$((heal_started_ms - 40000))" "$((heal_started_ms + 1600))" true after
+    registry_read second "$((heal_started_ms - 39000))" "$((heal_started_ms + 1700))" true after
+} >"${tmp_dir}/registry-reads.ndjson"
+verify_registry_reads "${tmp_dir}/registry-reads.ndjson" "${tmp_dir}/registry-node.log" \
+    "${tmp_dir}/registry-reads.json"
+jq -e '.verdict == "pass" and (.reads | length) == 2' "${tmp_dir}/registry-reads.json" >/dev/null \
+    || fail 'reads that waited for admission and answered the current revision did not pass'
+# The base image answers at once, from the Models it stored before it stopped, and loads them
+# before its admission read.
+{
+    printf '2026-10-05T16:05:58.100000Z  INFO nervix_server::registry::storage: loaded persisted models from storage model_count=4\n'
+    grep -v 'published the registry view' "${tmp_dir}/registry-node.log"
+} >"${tmp_dir}/registry-node-base.log"
+{
+    registry_read baseline "$((heal_started_ms - 40000))" "$((heal_started_ms - 39800))" true before
+    registry_read second "$((heal_started_ms - 39000))" "$((heal_started_ms - 38800))" true before
+} >"${tmp_dir}/registry-reads-base.ndjson"
+expect_rejected 'stale answers from locally stored Models' verify_registry_reads \
+    "${tmp_dir}/registry-reads-base.ndjson" "${tmp_dir}/registry-node-base.log" \
+    "${tmp_dir}/registry-reads-base.json"
+jq -e '(.failures | sort) == (["answers_from_the_current_revision", "no_local_models_loaded",
+                               "none_ended_before_heal", "view_published_after_admission"] | sort)' \
+    "${tmp_dir}/registry-reads-base.json" >/dev/null \
+    || fail "stale answers were not reported: $(jq -c .failures "${tmp_dir}/registry-reads-base.json")"
+# One domain answered from the new revision and the other not: a mixed view fails as well.
+{
+    registry_read baseline "$((heal_started_ms - 40000))" "$((heal_started_ms + 1600))" true after
+    registry_read second "$((heal_started_ms - 39000))" "$((heal_started_ms + 1700))" true before
+} >"${tmp_dir}/registry-reads-mixed.ndjson"
+expect_rejected 'a view mixing two revisions' verify_registry_reads \
+    "${tmp_dir}/registry-reads-mixed.ndjson" "${tmp_dir}/registry-node.log" \
+    "${tmp_dir}/registry-reads-mixed.json"
+jq -e '.failures == ["answers_from_the_current_revision"]' "${tmp_dir}/registry-reads-mixed.json" >/dev/null \
+    || fail 'a mixed answer was not reported'
+# A read that never came back is missing evidence, not a pass.
+registry_read baseline "$((heal_started_ms - 40000))" "$((heal_started_ms + 1600))" true after \
+    >"${tmp_dir}/registry-reads-missing.ndjson"
+expect_rejected 'a read without its record' verify_registry_reads \
+    "${tmp_dir}/registry-reads-missing.ndjson" "${tmp_dir}/registry-node.log" \
+    "${tmp_dir}/registry-reads-missing.json"
+jq -e '.failures == ["every_read_recorded"]' "${tmp_dir}/registry-reads-missing.json" >/dev/null \
+    || fail 'a missing read was not reported'
+expect_setup_rejection 'registry reads need a positive count' '--expected-reads must be a positive count' \
+    "${verify}" registry-reads --reads "${tmp_dir}/registry-reads.ndjson" --expected-reads 0 \
+    --expected-cut after --heal-started-ms "${heal_started_ms}" --log "${tmp_dir}/registry-node.log" \
+    --output "${tmp_dir}/registry-reads-zero.json"
 jq --argjson start_ms "$((healed_ns / 1000000))" '.isolated_at_ms = $start_ms' \
     "${inert}" >"${tmp_dir}/isolation-too-late.json"
 expect_rejected 'isolation evidence sampled after the heal began' verify_admission "${tmp_dir}/node.log" \

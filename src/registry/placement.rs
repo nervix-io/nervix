@@ -943,7 +943,6 @@ fn placement_rule_claim_cmp(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use meticulous::ResultExt as _;
     use nervix_models::{
@@ -956,17 +955,16 @@ mod tests {
     use super::*;
     use crate::registry::{
         mutation::RegistryMutation,
-        storage::Registry,
         test_fixtures::{
             client_model, endpoint, full_graph_batch, ingestor, named, node_placement, placement,
-            relay, relay_parametrized_like, syslog_client, temp_db_path, vhost,
+            relay, relay_parametrized_like, syslog_client, vhost,
         },
+        view::Registry,
     };
 
     #[test]
     fn placement_corridor_claims_direct_hops_and_reports_witnesses() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("placement_corridor").expect("valid domain");
         let mut models = full_graph_batch();
         models.push(placement(
@@ -1023,14 +1021,11 @@ mod tests {
         }));
         assert_eq!(plan.require_groups.len(), 1);
         assert_eq!(plan.require_groups[0].members.len(), 5);
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn placement_disconnected_endpoint_pair_is_valid_with_empty_coverage() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("placement_disconnected").expect("valid domain");
         let mut models = full_graph_batch();
         models.extend([
@@ -1058,8 +1053,6 @@ mod tests {
         assert!(plan.rules[0].endpoint_pairs[0].corridor.is_empty());
         assert!(plan.rules[0].claims.is_empty());
         assert!(plan.require_groups.is_empty());
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
@@ -1069,8 +1062,7 @@ mod tests {
         use nervix_models::{ParametrizerPartitions, UnitKind};
 
         for target in ["p99", "emit"] {
-            let path = temp_db_path();
-            let registry = Registry::open(&path).assured("registry opens");
+            let registry = Registry::new();
             let domain = DomainName::parse("partition_bonds").assured("valid domain");
             let mut models = full_graph_batch();
             for model in &mut models {
@@ -1121,15 +1113,12 @@ mod tests {
                 assert_eq!(actual, expected);
                 assert_eq!(group.bonds.len(), expected.len());
             }
-            drop(registry);
-            fs::remove_dir_all(path).assured("remove test database");
         }
     }
 
     #[test]
     fn placement_stronger_rank_overrides_weaker_policy_without_conflict() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("placement_rank").expect("valid domain");
         let mut models = full_graph_batch();
         models.extend([
@@ -1176,14 +1165,11 @@ mod tests {
             .expect("weak rule should remain introspectable");
         assert!(!weak.claims[0].effective);
         assert_eq!(weak.claims[0].winning_rules, vec![named("strong_cut")]);
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn placement_equal_rank_different_policies_are_an_activation_conflict() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("placement_conflict").expect("valid domain");
         let mut models = full_graph_batch();
         models.extend([
@@ -1225,14 +1211,11 @@ mod tests {
             [left_identifier.as_str(), right_identifier.as_str()],
             ["ing", "notifications"]
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn placement_materialized_relay_member_uses_state_delivery_dependency() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("placement_materialized_state").expect("valid domain");
         let mut models = full_graph_batch();
         let Model::Relay(mut profiles) =
@@ -1279,14 +1262,11 @@ mod tests {
         assert_eq!(endpoint.destination.identifier, named("p99_proc"));
         assert_eq!(endpoint.corridor.len(), 2);
         assert_eq!(plan.require_groups[0].members.len(), 2);
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn placement_accepts_relay_and_rejects_cluster_wide_ingestor_members() {
-        let relay_path = temp_db_path();
-        let relay_registry = Registry::open(&relay_path).expect("registry should open");
+        let relay_registry = Registry::new();
         let relay_domain = DomainName::parse("placement_plain_relay").expect("valid domain");
         let mut relay_models = full_graph_batch();
         relay_models.push(placement(
@@ -1308,8 +1288,7 @@ mod tests {
             ModelKind::Relay
         );
 
-        let endpoint_path = temp_db_path();
-        let endpoint_registry = Registry::open(&endpoint_path).expect("registry should open");
+        let endpoint_registry = Registry::new();
         let endpoint_domain =
             DomainName::parse("placement_endpoint_ingestor").expect("valid domain");
         let mut endpoint_models = full_graph_batch();
@@ -1356,8 +1335,7 @@ mod tests {
             "unexpected endpoint error: {endpoint_error:#}"
         );
 
-        let syslog_path = temp_db_path();
-        let syslog_registry = Registry::open(&syslog_path).expect("registry should open");
+        let syslog_registry = Registry::new();
         let syslog_domain = DomainName::parse("placement_syslog_ingestor").expect("valid domain");
         let mut syslog_models = full_graph_batch();
         let ingestor = syslog_models
@@ -1395,10 +1373,6 @@ mod tests {
                 .contains("server-listener ingestors execute on every cluster node"),
             "unexpected syslog error: {syslog_error:#}"
         );
-
-        let _ = fs::remove_dir_all(relay_path);
-        let _ = fs::remove_dir_all(endpoint_path);
-        let _ = fs::remove_dir_all(syslog_path);
     }
 
     #[test]
@@ -1468,8 +1442,7 @@ mod tests {
 
     #[test]
     fn placement_members_are_pinned_by_every_referencing_rule() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("placement_pins").expect("valid domain");
         let mut models = full_graph_batch();
         models.extend([
@@ -1505,14 +1478,11 @@ mod tests {
             panic!("unexpected error: {error:#}");
         };
         assert_eq!(blockers, "pin_from, pin_to");
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn a_member_drop_is_judged_by_the_placements_the_run_leaves() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("placement_member_drop").expect("valid domain");
         let mut models = full_graph_batch();
         models.push(placement(
@@ -1567,14 +1537,11 @@ mod tests {
             };
             assert_eq!(blockers, "pin_ing");
         }
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn domain_wide_require_forms_a_connected_component_from_per_hop_claims() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("placement_domain_require").assured("valid domain");
         let mut models = full_graph_batch();
         models.push(Model::Placement(CreatePlacement::domain_wide(
@@ -1636,8 +1603,6 @@ mod tests {
             node_placement(&schedule, ModelKind::Emitter, "emit").assigned_single_node(),
             Some(owner)
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]

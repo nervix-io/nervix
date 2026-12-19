@@ -411,21 +411,14 @@ impl SessionServiceImpl {
         output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let declaration = match self
-            .inner
-            .registry
+            .read_view()
+            .await
             .get::<CreateParametrizer>(domain, &describe.parametrizer)
         {
-            Ok(Some(declaration)) => declaration,
-            Ok(None) => {
+            Some(declaration) => declaration,
+            None => {
                 return command_error(format!(
                     "parametrizer '{}' does not exist in domain '{}'",
-                    describe.parametrizer.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read parametrizer '{}' in domain '{}': {error:#}",
                     describe.parametrizer.as_str(),
                     domain.as_str()
                 ));

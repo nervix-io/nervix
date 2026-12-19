@@ -467,21 +467,18 @@ Each runs when an input it reads changes and at the exact instant something it k
 [The Leader's Maintenance](control-plane.md#the-leaders-maintenance), [Archive
 Retention](backup-and-restore-architecture.md#archive-retention) and [Restore Staging
 Maintenance](backup-and-restore-architecture.md#restore-staging-maintenance) describe, so none of
-them works on a node where nothing changes and nothing is due. Two failures whose end nothing
-announces keep a retry of their own, armed only while one is owed. A node that could not synchronize
-its registry with the committed schedule after its leadership changed tries again after
-`--control-plane-leadership-sync-retry`, 250ms by default, or as soon as a new schedule commits. A
-restore staging round is skipped while the executor's `bulk` memory class has no room for its fixed
-working set: it never waits in that class's queue, because a queued charge would hold every other
-bulk charge on the node behind it. Nothing announces that room returned, so the skipped round runs
-again after `--control-plane-restore-staging-memory-retry-interval`, one second by default. [Node
-Memory 07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this setting with it.
+them works on a node where nothing changes and nothing is due. A failure whose end nothing announces
+keeps a retry of its own, armed only while one is owed. A restore staging round is skipped while the
+executor's `bulk` memory class has no room for its fixed working set: it never waits in that class's
+queue, because a queued charge would hold every other bulk charge on the node behind it. Nothing
+announces that room returned, so the skipped round runs again after
+`--control-plane-restore-staging-memory-retry-interval`, one second by default. [Node Memory
+07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this setting with it.
 
 | Capability | Default |
 | --- | --- |
 | Scheduling and application-health rounds | 1s |
 | Retry after a resource fetch or local installation failed | 1s |
-| Registry synchronization retry after a leadership change | 250ms |
 | Runtime-state admission, installation and capability-announcement retry | 500ms |
 | Restore staging retry after bulk memory had no room, and interconnect TLS reload | 1s |
 | Leader's Kafka partition watch | 1s |

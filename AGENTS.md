@@ -761,8 +761,8 @@ own contract.
   rule of its innermost type, under the list field's `ENCODE` rule.
 - A format's decoder and encoder work from the validated pair of wire type and internal type, with
   the rule where the pair leaves a choice, and never read or write a Nervix type name in a payload.
-- A change to a wire type enum or to the encoding rules changes the registry's Model archive header,
-  the consensus keyspace namespace and the interconnect's wire contract in the same change. A new
+- A change to a wire type enum or to the encoding rules changes the consensus keyspace namespace
+  and the interconnect's wire contract in the same change. A new
   wire type or rule lands with its binding-matrix entry, a public scenario and its generator, as the
   checklist in [Wire Schema
   Binding](docs/src/wire-schema-binding.md#adding-a-wire-type-or-an-encoding-rule) sets out.

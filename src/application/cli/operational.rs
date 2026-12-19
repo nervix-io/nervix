@@ -27,8 +27,6 @@ pub struct OperationalArgs {
     pub control_plane_resource_replication_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = HealthProbeInterval::NAME, env = "NERVIX_CONTROL_PLANE_HEALTH_PROBE_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.health_probe_interval()).to_string(), HealthProbeInterval::DERIVATION))]
     pub control_plane_health_probe_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = LeadershipSyncRetry::NAME, env = "NERVIX_CONTROL_PLANE_LEADERSHIP_SYNC_RETRY", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.leadership_sync_retry()).to_string(), LeadershipSyncRetry::DERIVATION))]
-    pub control_plane_leadership_sync_retry: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RuntimeStateRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RUNTIME_STATE_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.runtime_state_retry_interval()).to_string(), RuntimeStateRetryInterval::DERIVATION))]
     pub control_plane_runtime_state_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RestoreStagingMemoryRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_STAGING_MEMORY_RETRY_INTERVAL", help = format!("Retry a restore staging round that bulk memory had no room for, while one is owed; {}", capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_staging_memory_retry_interval()).to_string(), RestoreStagingMemoryRetryInterval::DERIVATION)))]
@@ -131,9 +129,6 @@ impl OperationalArgs {
                 health_probe_interval: self
                     .control_plane_health_probe_interval
                     .map(|value| value.0),
-                leadership_sync_retry: self
-                    .control_plane_leadership_sync_retry
-                    .map(|value| value.0),
                 runtime_state_retry_interval: self
                     .control_plane_runtime_state_retry_interval
                     .map(|value| value.0),
@@ -213,9 +208,6 @@ impl OperationalArgs {
             )),
             control_plane_health_probe_interval: Some(HumanDuration(
                 settings.control_plane.health_probe_interval(),
-            )),
-            control_plane_leadership_sync_retry: Some(HumanDuration(
-                settings.control_plane.leadership_sync_retry(),
             )),
             control_plane_runtime_state_retry_interval: Some(HumanDuration(
                 settings.control_plane.runtime_state_retry_interval(),
@@ -311,10 +303,6 @@ impl OperationalArgs {
         command_line.optional(
             HealthProbeInterval::NAME,
             self.control_plane_health_probe_interval,
-        );
-        command_line.optional(
-            LeadershipSyncRetry::NAME,
-            self.control_plane_leadership_sync_retry,
         );
         command_line.optional(
             RuntimeStateRetryInterval::NAME,

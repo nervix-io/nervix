@@ -103,9 +103,11 @@ command from a partial state-machine update.
 accumulate context and become client diagnostics. This chapter owns the command's durability and
 transaction outcome.
 
-Consensus uses a dedicated database and journal under `<node-data-directory>/consensus`. Registry and runtime
-state remain in the node database at `<node-data-directory>`, so consensus synchronization does not flush or
-wait behind data-plane journal writes. The full durability boundary, append-stream pacing, log
+Consensus uses a dedicated database and journal under `<node-data-directory>/consensus`. Runtime
+state remains in the node database at `<node-data-directory>`, so consensus synchronization does not flush or
+wait behind data-plane journal writes. The registry keeps no stored copy of the graph definitions:
+consensus is their one durable home, and the registry is a view built from it (see
+[The Registry View](#the-registry-view)). The full durability boundary, append-stream pacing, log
 reader bounds, retention policy, snapshot lifecycle, storage layout, and operator settings are
 defined in [Consensus Storage And Replication](./consensus-storage-and-replication.md).
 
@@ -123,15 +125,36 @@ can publish, including the largest one, still suppresses the stale revisions tha
 revision whose application fails is not recorded as applied, so the node applies that revision again
 instead of treating the failed attempt as its current state.
 
+### The Registry View
+
+The registry holds every domain's Models and active graph as one admitted revision holds them, with
+that revision's committed cluster parameters, and nothing else. A node publishes no view until it
+has caught up with a majority since it started: its runtime admission proves a strict read through
+the leader, applies the log up to it, and only then builds the view of the state it applied. The
+view replaces the previous one in one step, so a reader always sees one revision, and every domain
+that revision no longer holds is gone from it. Building a view rebuilds, one domain per
+cooperative unit, only the domains whose Models changed; every other domain keeps the graph the
+previous view built. A view is never replaced by one of an older revision, nor by one of the same
+revision, however the installations that built them interleave.
+
+Before its first view, a node keeps serving what recovery needs: Raft, the interconnect, the cluster
+status and the listeners. It makes no graph decision. A read command that answers from the
+registry waits for the view; `SHOW CLUSTER STATUS` answers at once and leaves out the node-rule
+judgements it cannot make yet, and completion and choices report their lookup failed. Decisions the
+leader plans from committed inputs build the graph of those inputs' Models, taking the view's graph
+when it holds exactly those Models. The committed Models of a domain that do not build into a graph
+fail the installation that reads them, naming the domain and the revision; the node keeps the view
+it had and tries again when the next change commits.
+
 ### The Leader's Maintenance
 
 Every node runs the leader's maintenance, which never polls: it sleeps until an input changes what
 it would do, or until the exact instant something it read becomes due. A node notices its own
 leadership changing from the Raft topology watch, which reports each election. It then clears the
 transaction bindings it holds, because only the leader routes transaction commands and only for its
-own tenure, and synchronizes its registry with the committed schedule. A synchronization that fails
-is tried again after `--control-plane-leadership-sync-retry`, armed only while that retry is owed,
-or as soon as a new schedule commits.
+own tenure. A leader resumes and expires work only once this node has published the registry view
+of an admitted revision, which every resumed command and commit can read; the publication of that
+first view wakes it.
 
 On the leader, the maintenance also wakes when a transaction change commits, a command execution
 changes, the committed cluster parameters change, a restore archive arrives on this node, this
@@ -1273,17 +1296,18 @@ preflighted model level before execution. `COMMIT` reports the maximum effective
 executed and the total planned relocations when the transaction moved owners. Nervix recalculates
 the effective level and target schedule from the complete candidate at commit time.
 
-For an immediate model alteration, local registry persistence and schedule publication are
-separate steps. If schedule publication fails, Nervix restores the previous models and republishes
-the previous schedule at every quiesce level; a domain-paused batch additionally resumes the
-domain. A model batch that creates, changes, or drops a VHOST also waits until the HTTPS listener
+An immediate model alteration writes nothing of its own before its schedule publication commits it:
+the registry of every node changes only when that node installs the committed revision. If schedule
+publication fails, Nervix republishes the previous models and schedule at every quiesce level,
+since a publication whose outcome the leader did not observe may have committed; a domain-paused
+batch additionally resumes the domain. A model batch that creates, changes, or drops a VHOST also waits until the HTTPS listener
 of every live node has installed the resulting certificates, and fails with the node and reason
 when one cannot. A batch that did not pause is then rolled back, and the command waits until every
 listener presents the restored certificates before it reports the failure. A paused batch has
 already resumed by then, so it keeps its committed models like any other failure after activation.
 During a replicated transaction commit, the new schedule and transaction progress become visible in
-one Raft operation. The leader rolls back an unpublished local registry candidate, and
-every node synchronizes its registry cache from the committed schedule across leadership changes.
+one Raft operation. Each step is planned against the Models the committed planning inputs hold, so
+a commit resumed by a later leader reads exactly what the earlier steps committed.
 
 What it does not do is provide transactional semantics for the actual records flowing through the graph. Message batches and ACK state are data-plane hot-path state and are never persisted by the control plane.
 

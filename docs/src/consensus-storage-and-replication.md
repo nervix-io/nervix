@@ -507,6 +507,24 @@ configuration still requires multiple majorities; `raft.membership_committed` sa
 effective configuration is committed. A converged voter list requires `membership_joint: false`
 and `membership_committed: true`, as well as the expected voter identities.
 
+### The Registry Is A View Of One Admitted Revision
+
+Consensus is the one durable home of the graph definitions. Each domain's Models live in its schedule
+records, and the registry keeps no stored copy of its own. A node, including a returning one or the
+single voter of a one-node cluster, builds its registry view only after it has caught up with a
+majority since it started: its runtime admission confirms a log boundary with a strict read,
+waits until the local state machine applied it, and builds the view from the state applied there.
+Log replay and snapshot installation both lead to the same admitted state, so a node rebuilds the
+same view whichever brought it current. A domain the revision no longer holds is not in the view,
+even when the node last saw it before it stopped.
+
+The view replaces the previous one as a whole, never domain by domain, and never with a view of an
+older revision. An installation that stops part way, as when the process dies, publishes nothing
+and leaves nothing behind: the next start begins from consensus again. A node that has not caught
+up builds no view from its local log alone, so it never judges a combination of definitions the
+cluster did not commit. [The Registry View](./control-plane.md#the-registry-view) describes what
+such a node still serves and what waits.
+
 ## Bounded Log Reading
 
 Committed-range application, startup replay, and leader-bounded replication streams read the log in
@@ -693,8 +711,8 @@ waiter one extra read. Callers subscribe before reading, and a burst coalesces i
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
 construction. The dedicated database owns exactly four current keyspaces:
-`raft_b3b8a7c445f84551_logs`, `raft_b3b8a7c445f84551_meta`, `raft_b3b8a7c445f84551_state` and
-`raft_b3b8a7c445f84551_snapshots`, named by the stored-shape marker `b3b8a7c445f84551` ([Keyspace
+`raft_583f1c80b218842c_logs`, `raft_583f1c80b218842c_meta`, `raft_583f1c80b218842c_state` and
+`raft_583f1c80b218842c_snapshots`, named by the stored-shape marker `583f1c80b218842c` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery

@@ -68,12 +68,12 @@ Wire-schema generators carry each format's declared types, and codec generators 
 `BASE64` byte-text rules alongside `RFC3339` datetime-text rules, on scalar fields and on lists of
 datetimes or bytes. JSON, CBOR and AVRO retain their own wire type enums; CBOR carries its six
 native representation types, and an AVRO array nests its item type, arrays included, to a
-bounded depth. The Model/archive, registry and consensus properties preserve those complete
+bounded depth. The Model/archive and consensus properties preserve those complete
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `NERVIX RANGECAST` registry signature and `raft_b3b8a7c445f84551_`
-consensus namespace identify the current Model layout before decoding. The expression generator
+The `raft_583f1c80b218842c_` consensus namespace identifies the current Model layout before
+decoding. The expression generator
 draws each conversion function with and without a written result type. Archive and canonical
 properties compare the complete expression, including the presence of that argument. The Model and canonical
 Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
@@ -107,7 +107,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_b3b8a7c445f84551_` consensus namespace identifies the
+and the `raft_583f1c80b218842c_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -115,7 +115,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_b3b8a7c445f84551_` namespace and `ClusterState` encoding 98
+`raft_583f1c80b218842c_` namespace and `ClusterState` encoding 98
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
@@ -184,8 +184,6 @@ contain synthetic data and describe the current shapes.
 | Damaged consensus state | `consensus-state-corruption` | Recovery fails with `StorageFailure::InvalidState`, or recovers a state in which every record that names its key is stored under it, every verdict names the run its node's record names, each resource version has at most one upload, and every transaction counts its pending and completed operations and numbers a failing one within those it accepted, and which stores and recovers again unchanged |
 | Raft votes, log positions, log entries of every command, conditional orphaned-pause recovery replies and typed refusal causes, current state metadata, snapshot manifests, log keys, section keys and sections | `consensus-raft-records` | Complete equality through the storage codec and its conversions; a log key names its entry's index and a section key its section |
 | Malformed Raft records | `consensus-raft-records-malformed` | Arbitrary bytes fail with the typed storage failure, or decode to a value that stores back to the same record |
-| Registry Models keyed by domain, kind and name | `registry-stored-models` | Complete Model equality, listed in key order and read by key, after reopening the registry while its journal serves them and after a flush moved them into on-disk tables |
-| Damaged registry records | `registry-stored-models-corruption` | The listing fails with `DecodeKey`, `InvalidModelArchive`, `DeserializeValue` or `StoredModelKindMismatch`, or lists Models whose own keys are exactly the stored keys |
 | Runtime-state physical keys, namespace prefixes, index keys and chunk prefixes | `runtime-state-keys` | A key decodes to its namespace, state, schema fingerprint, generation, Model kind and name, execution unit and the fingerprint of its branch's canonical text; it lies under its own domain and namespace prefixes, and its index and chunk keys reach no other placement's |
 | Malformed runtime-state keys | `runtime-state-keys-malformed` | Damaged or arbitrary keys fail with the store's typed failure, or decode to a placement whose own key is exactly the stored key |
 | Malformed checkpoint chunk keys | `runtime-state-chunk-keys-malformed` | Damaged or arbitrary chunk keys fail with `InvalidCheckpointChunks`, `InvalidStorageFormat` or `DecodeState`, or name a segment set whose placement key decodes canonically and whose chunk prefix followed by the key's own offset is exactly the key, below the set's exclusive end |
@@ -205,8 +203,8 @@ contain synthetic data and describe the current shapes.
 | Malformed window snapshots | `runtime-window-snapshots-malformed` | A sealed window damaged once, or arbitrary bytes behind the snapshot magic, fail with the snapshot's typed failure, open nothing for the branch lifetime, or open a window that seals back to the same bytes |
 | Resource store directories and manifests | `resource-store-layout` | Every installed version reads back its complete manifest and the archive built for it after every other installation, after staging cleanup and after another version's removal; the removed version alone fails with `ReadFile` |
 
-The earlier storage targets remain the owners of their codecs: `registry-archived-models` for the
-registry's Model archive, `consensus-archived-counts` and `runtime-window-archived-counts` for
+The earlier storage targets remain the owners of their codecs: `consensus-archived-counts` and
+`runtime-window-archived-counts` for
 archived counts, `restore-installation-storage` for staged restore records,
 `restore-native-lifecycle` and `restore-native-kafka` for the lifecycle and Kafka offsets a restore
 writes, `backup-native-kafka` for the archive record a backup cut streams from a stored offset
@@ -216,9 +214,8 @@ the segment set a current chunk key projects to.
 
 The shared name and Model generators include case-preserving MySQL table and database/table
 paths. `models-external-names` compares their exact spelling through parsing, conversions, JSON
-and the archive. `models-archived-models`, `registry-archived-models`, `registry-stored-models`
-and `registry-stored-models-corruption` carry those current names through their Model storage
-boundaries. Scheduled Models, commit-plan transitions and queued statements also carry them
+and the archive. `models-archived-models` carries those current names through its Model storage
+boundary. Scheduled Models, commit-plan transitions and queued statements also carry them
 through `consensus-state-records`, `consensus-state-corruption` and `consensus-raft-records`.
 The Iceberg namespace and table Model recipe reaches those same consensus consumers through
 schedules, commit-plan transitions and queued statements; their domains advance with it too.
@@ -327,8 +324,7 @@ canonical text through both composed statement readers.
 
 The route and emitter Model generators draw lists of error arms of every class selector, with and
 without conditions, with every action in every order, and ending normally or with `RETHROW`; the
-statement generators draw every change an `ALTER` makes to a list. `models-archived-models`,
-`registry-archived-models`, `registry-stored-models`, `registry-stored-models-corruption` and the
+statement generators draw every change an `ALTER` makes to a list. `models-archived-models` and the
 consensus Model targets carry them through their Model storage boundaries with the complete Model.
 `models-error-arms` compares a list and a change to one alone through JSON and the archive, and
 `plexus-error-arms` reads their canonical text back through the shared arm grammar.
@@ -336,8 +332,7 @@ consensus Model targets carry them through their Model storage boundaries with t
 ## Emitter Envelope Coverage
 
 The vocabulary domain of the emitter Model generator draws envelopes of every clause kind, with
-durations, expressions and properties of any name in written order. `models-archived-models`,
-`registry-archived-models`, `registry-stored-models`, `registry-stored-models-corruption` and the
+durations, expressions and properties of any name in written order. `models-archived-models` and the
 consensus Model targets carry them through their Model storage boundaries with the complete Model.
 `models-emitter-envelopes` compares the envelope alone through JSON and the archive, and
 `plexus-emitter-envelopes` reads its canonical section back through the shared envelope grammar.

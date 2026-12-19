@@ -599,15 +599,6 @@ impl Application {
             capabilities.node_database,
         )
         .await?;
-        let registry = Arc::new(
-            match Registry::from_database(db.clone(), Some(db_path.as_path())) {
-                Ok(registry) => registry,
-                Err(err) => {
-                    error!(db_path = db_path.display().to_string(), error = %format_args!("{err:#}"), "failed to open registry");
-                    return Err(err.change_context(AppError::OpenRegistry));
-                }
-            },
-        );
         let runtime = {
             let mapping_input = Runtime::with_environment(
                 RuntimeEnvironment {
@@ -661,7 +652,6 @@ impl Application {
             db,
             consensus_path: ApplicationStartup::consensus_database_path(&db_path),
             resource_store,
-            registry,
             runtime,
             consensus: None,
             interconnect: None,
@@ -882,7 +872,6 @@ impl Application {
             db,
             consensus_path: _,
             resource_store,
-            registry,
             runtime,
             consensus,
             interconnect,
@@ -906,6 +895,9 @@ impl Application {
                 .operational
                 .control_plane
                 .runtime_state_retry_interval(),
+            // The registry holds no graph definition until this node installs its first admitted
+            // revision, after it caught up with a majority.
+            Arc::new(Registry::new()),
         ));
         runtime.attach_remote_dispatcher(cluster.clone(), interconnect.clone());
         let node_observations = NodeObservations::new(
@@ -936,7 +928,6 @@ impl Application {
         drop(storage_keys.keys);
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
         let health_interval = settings.operational.control_plane.health_probe_interval();
-        let leadership_sync_retry = settings.operational.control_plane.leadership_sync_retry();
         let restore_staging_memory_retry = settings
             .operational
             .control_plane
@@ -979,7 +970,7 @@ impl Application {
         #[cfg(feature = "testing")]
         let fault_injection_for_reconcile = fault_injection.clone();
         let consensus_for_reconcile = consensus.proposer();
-        let registry_for_reconcile = registry.clone();
+        let runtime_admission_for_reconcile = runtime_admission.clone();
         let runtime_for_reconcile = runtime.clone();
         let reconcile_shutdown = shutdown.clone();
         let cluster_for_membership_reconcile = cluster.clone();
@@ -1060,7 +1051,6 @@ impl Application {
                 cluster: cluster.clone(),
                 consensus: consensus.proposer(),
                 consensus_administrator: consensus.administrator(),
-                registry,
                 resource_store,
                 https_certificates: certificates,
                 runtime: runtime.clone(),
@@ -1299,7 +1289,6 @@ impl Application {
             biased;
             _ = shutdown_coordinator.requested() => Ok(()),
             result = Box::pin(async {
-        let registry = service.inner.registry.clone();
         #[cfg(feature = "testing")]
         fault_injection.pause_initial_cluster_parameters_if_armed(&node_id).await;
         let observer = consensus.observer();
@@ -1315,7 +1304,6 @@ impl Application {
         ).change_context(AppError::Preflight)?;
         interconnect.install_cluster_parameters(record.values);
         runtime.install_cluster_parameters(record.values);
-        registry.install_cluster_parameters(record.values);
         // Runtime admission waits for the same or a later committed publication before installing
         // the graph; a returning node never runs its stale local policy or schedule.
         runtime.set_construction_parameters(record);
@@ -1551,7 +1539,13 @@ impl Application {
                             .iter()
                             .cloned()
                             .collect::<BTreeSet<_>>();
-                        let active_graphs = registry_for_reconcile.active_graphs();
+                        // A node that has not installed an admitted revision yet has no graph to
+                        // plan from, and schedules nothing until it has.
+                        let Some(registry_view) = runtime_admission_for_reconcile.registry_view()
+                        else {
+                            break;
+                        };
+                        let active_graphs = registry_view.active_graphs();
                         let active_domains = active_graphs
                             .iter()
                             .map(|(domain, _)| domain.clone())
@@ -2336,7 +2330,6 @@ impl Application {
             maintenance::run_leader_maintenance(
                 leader_maintenance_service,
                 leader_maintenance_shutdown,
-                leadership_sync_retry,
             )
             .await;
         }));

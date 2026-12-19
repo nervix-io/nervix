@@ -872,13 +872,12 @@ than ending the session's ordered task while materializing an impossible unit ma
 
 The vocabulary's `ArchivedCountError` reports a fixed-width archived count that the receiving
 target's `usize` cannot represent. Archive decoding retains it beneath the owning storage or
-transport failure. Registry Model records validate their current frame signature and report
-`RegistryError::InvalidModelArchive` with a recreation instruction for an unrecognized shape. A
-record's key holds its domain, Model kind and name exactly as a commit encodes them; a key spelling
-a name another way or holding bytes after its encoding is `RegistryError::DecodeKey`, so no stored
-record is read as another Model. Consensus validates its complete current keyspace namespace and
-state encoding before decoding Model-bearing records, and reports `StorageFailure::InvalidState`
-with a recreation instruction. Window snapshot decoding reports
+transport failure. The registry stores no Model record of its own. Consensus validates its
+complete current keyspace namespace and state encoding before decoding Model-bearing records, and
+reports `StorageFailure::InvalidState` with a recreation instruction. A node whose admitted revision
+holds Models that do not build into a graph reports `RegistryError::CommittedDomain`, naming the
+domain and the runtime revision beneath the failed installation, which is a revision the node
+cannot use rather than a local copy that is merely incomplete. Window snapshot decoding reports
 `WindowSnapshotIssue::Header` with a recreation instruction for an invalid current frame signature.
 These boundaries reject unrecognized data before its counts can be reinterpreted; none clamps,
 truncates, or supplies a replacement value. See [Archived Counts](./typed-states.md#archived-counts).
@@ -2466,18 +2465,17 @@ supervisor's constructor validates the same configuration beneath
 `AppError::InitMemoryPressureMonitor`; a refused sample while the node runs is logged with its whole
 chain and the supervisor keeps its current pause state until the next sample.
 
-Startup applies each domain's stored schedule before the node serves. A registry that cannot list
-those changes fails as `AppError::ReadStartupRuntimeChanges`, a stored graph that does not plan into
-an execution revision as `AppError::PlanStartupRuntime`, and a revision the runtime does not install
-as `AppError::ApplyStartupRuntime`; the last two name the domain. Each keeps the registry's or the
-runtime's report beneath it, so the node's exit renders the whole chain rather than the top context
-of the failure.
+A starting node applies no domain's schedule until it has caught up with a majority. Its first
+installation publishes the registry view of one admitted revision; a revision whose Models do not
+build into a graph fails that installation as `RuntimeError::InstallRegistryView`, naming the
+runtime revision, with `RegistryError::CommittedDomain`, naming the domain, and the validation
+failure beneath it. The node keeps no view of a revision it could not build and tries again when
+the next change commits, so the failure never leaves a partly built view behind.
 
-Emitter inspection reads its Model and referenced codec from one short-lived storage snapshot.
-It retains `RegistryError::ReadValue`, archive decoding and `StoredModelKindMismatch` causes beneath
-`LoadStoredModels`; a missing codec is `MissingReference`. Inspection never substitutes a default
-format for unreadable configuration. A node without the stored emitter resolves both Models from
-one validated schedule publication instead.
+Emitter inspection reads its Model and referenced codec from one registry view, the view of one
+admitted revision; a missing codec is `MissingReference`. Inspection never substitutes a default
+format for unreadable configuration. A node whose view does not hold the emitter yet resolves both
+Models from one validated schedule publication instead.
 
 ## Cluster Parameter Refusals
 

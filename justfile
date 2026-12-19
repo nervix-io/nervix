@@ -120,8 +120,8 @@ prepare-bolero-shard-targets shard: bolero-deps
 fuzz-plan count="3":
     python3 -m scripts.bolero plan {{ quote(count) }}
 
-# The registry and window properties share this declared server library and feature set.
-prepare-archive-counts-fuzz: (prepare-bolero "registry-archived-models")
+# The window count properties share this declared server library and feature set.
+prepare-archive-counts-fuzz: (prepare-bolero "runtime-window-archived-counts")
 
 # Run all registered properties with bounded randomized cases and source-adjacent corpus replay.
 # Native snapshot properties load the CPU runtime in their test process.

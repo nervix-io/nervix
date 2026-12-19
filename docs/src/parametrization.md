@@ -127,9 +127,9 @@ For statement details and the handling of work at each boundary, see
   `parametrizer` label. See [Branch Lifecycle Signals](metrics-and-observability.md#branch-lifecycle-signals)
   for the exact scope of each metric.
 
-The registry's Model archive signature identifies the persisted representation of the typed
-declarations. The consensus stored-shape marker names the Raft keyspace for those Models and
-related schedule records. The interconnect wire contract identifies compatible peer messages,
+The consensus stored-shape marker names the Raft keyspace for the typed declarations and related
+schedule records, and identifies their persisted representation; the registry keeps no copy of its
+own. The interconnect wire contract identifies compatible peer messages,
 including the representations peers exchange for Models, typed keys and partition operations.
 Consult [Consensus Storage And Replication](consensus-storage-and-replication.md) for durable
 records and [Cluster Interconnect](interconnect.md#wire-contract-and-payloads) for peer

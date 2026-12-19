@@ -70,18 +70,12 @@ impl SessionServiceImpl {
             .described_model::<CreateInferencer>(domain, &describe.name)
             .await
         {
-            Ok(Some(model)) => model,
-            Ok(None) => {
+            Some(model) => model,
+            None => {
                 return command_error(format!(
                     "inferencer '{}' does not exist in domain '{}'",
                     describe.name.as_str(),
                     domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read inferencer '{}': {error:#}",
-                    describe.name.as_str()
                 ));
             }
         };

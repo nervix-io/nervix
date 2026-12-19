@@ -553,9 +553,8 @@ Control-plane configuration:
 
 - `nervix_control_plane_cadence_seconds{operation="..."}` is a gauge of the scraped node's
   configured reconcile cadence or failure retry delay. Its fixed `operation` values are
-  `scheduling`, `health`, `leadership_sync_retry`, `runtime_state_retry` and
-  `restore_staging_memory_retry`. The default values are respectively 1, 1, 0.25, 0.5 and 1
-  seconds. Membership reconciliation, resource replication, leader maintenance, archive retention
+  `scheduling`, `health`, `runtime_state_retry` and `restore_staging_memory_retry`. The default
+  values are respectively 1, 1, 0.5 and 1 seconds. Membership reconciliation, resource replication, leader maintenance, archive retention
   and restore staging maintenance follow changes and due instants. When an operation has a failure
   retry delay, it arms that delay only while a retry is owed. Resource replication has a separate
   setting for its retry delay.
@@ -565,7 +564,7 @@ Control-plane configuration:
   lists the options and the matching incarnation claim in `DESCRIBE CLUSTER`.
 - `nervix_control_plane_maintenance_passes_total{loop="..."}` counts the passes each of the scraped
   node's control-plane maintenance loops ran since it started. Its fixed `loop` values are `leader`
-  (leadership, registry synchronization, resumption, recovery and expiry), `membership`,
+  (leadership, resumption, recovery and expiry), `membership`,
   `archive_retention` and `restore_staging`. A loop runs a pass only when an event changed what
   it would do or something it keeps became due. Once an idle node has settled, the counts stay
   steady.

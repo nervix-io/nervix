@@ -9977,6 +9977,31 @@ async fn then_leader_purged_covered_log_beyond_stopped_node(
     await_covered_log_purge(&observer, &duration, stopped_head).await;
 }
 
+/// The leader still holds every entry after the log head saved for the stopped node, so that node
+/// catches up by replaying the log rather than by installing a snapshot.
+#[then(expr = "the leader node still holds its raft log beyond stopped node {string}")]
+async fn then_leader_still_holds_log_beyond_stopped_node(
+    world: &mut ScenarioWorld,
+    stopped_node_id: String,
+) {
+    let stopped_node_id = expand_placeholders(world, &stopped_node_id);
+    let stopped_head = world
+        .saved_raft_log_heads
+        .get(&stopped_node_id)
+        .copied()
+        .verified("the scenario saved this follower's log head before stopping it");
+    let leader = running_leader_node(world).await;
+    let retention = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&leader))
+        .raft_log_retention();
+    assert!(
+        retention.purged_index <= stopped_head,
+        "the leader purged entries stopped node '{stopped_node_id}' still needs, so it would \
+         install a snapshot: {retention:?}"
+    );
+}
+
 #[then(
     expr = "within {string} the leader node has purged its covered raft log and reports fewer \
             retained bytes"

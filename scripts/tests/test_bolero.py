@@ -379,12 +379,12 @@ class InventoryTests(unittest.TestCase):
             "domain-writes",
             "execution-revision-units",
             "registry-model-run-order",
+            "registry-view-projection",
             "branch-partition-hops",
             "registry-graph-loops",
             "registry-entity-hold-order",
             "models-archived-counts",
             "consensus-archived-counts",
-            "registry-archived-models",
             "inferencer-tensor-columns",
             "runtime-window-archived-counts",
             "simd-constant-division",
@@ -443,8 +443,6 @@ class InventoryTests(unittest.TestCase):
             "consensus-state-corruption",
             "consensus-raft-records",
             "consensus-raft-records-malformed",
-            "registry-stored-models",
-            "registry-stored-models-corruption",
             "runtime-state-keys",
             "inferencer-state-snapshots",
             "inferencer-state-snapshots-malformed",
@@ -757,17 +755,14 @@ class InventoryTests(unittest.TestCase):
             "plexus-format-document": 110,
             "plexus-format-text": 109,
             "models-archived-models": 105,
-            "registry-archived-models": 88,
-            "consensus-state-records": 147,
-            "consensus-state-corruption": 147,
-            "consensus-raft-records": 148,
-            "registry-stored-models": 81,
-            "registry-stored-models-corruption": 81,
+            "consensus-state-records": 148,
+            "consensus-state-corruption": 148,
+            "consensus-raft-records": 149,
             "domain-writes": 7,
             "client-config-schema": 35,
             "console-client-drafts": 34,
             "cluster-identity-record-rkyv": 6,
-            "node-settings-command-line": 57,
+            "node-settings-command-line": 58,
             "node-losses": 5,
             "node-records": 51,
             "runtime-state-replication-wire": 40,
@@ -905,18 +900,18 @@ class InventoryTests(unittest.TestCase):
 
     def test_prepared_targets_name_distinct_registered_harnesses(self) -> None:
         inventory = bolero.load_inventory()
-        self.assertEqual(inventory.prepared_targets, ("registry-archived-models", "client-arrow-rows"))
+        self.assertEqual(inventory.prepared_targets, ("registry-model-run-order", "client-arrow-rows"))
         self.assertEqual(
             {harness.describe() for harness in inventory.prepared_harnesses()},
             {"nervix-server lib (no features)", "nervix-server lib (testing)"},
         )
         text = bolero.INVENTORY.read_text()
-        prepared = 'prepared_targets = ["registry-archived-models", "client-arrow-rows"]'
+        prepared = 'prepared_targets = ["registry-model-run-order", "client-arrow-rows"]'
         for value, message in (
-            ('"registry-archived-models"', "must list registered target ids"),
-            ('["registry-archived-models", 58]', "must list registered target ids"),
+            ('"registry-model-run-order"', "must list registered target ids"),
+            ('["registry-model-run-order", 58]', "must list registered target ids"),
             ('["absent"]', "unregistered targets"),
-            ('["registry-archived-models", "relay-channel-lifetimes"]', "one harness more than once"),
+            ('["registry-model-run-order", "relay-channel-lifetimes"]', "one harness more than once"),
         ):
             with self.subTest(value=value):
                 self.assert_invalid_inventory(
@@ -2158,7 +2153,7 @@ class ShardTests(unittest.TestCase):
         described = bolero.describe_plan(self.inventory, 3)
         self.assertEqual(described["plan_sha256"], bolero.plan_digest(plan))
         self.assertEqual([shard["prepared_targets"] for shard in described["shards"]],
-                         [["registry-archived-models"], ["client-arrow-rows"], []])
+                         [["registry-model-run-order"], ["client-arrow-rows"], []])
         self.assertEqual([shard["targets"] for shard in described["shards"]],
                          [[target.id for target in shard] for shard in plan])
         estimates = [shard["estimated_seconds"] for shard in described["shards"]]
@@ -2174,7 +2169,7 @@ class ShardTests(unittest.TestCase):
             bolero.shard_plan(self.inventory, 0)
 
     def test_shard_preparation_builds_only_its_own_prepared_harnesses(self) -> None:
-        for number, expected in ((1, ["registry-archived-models"]), (2, ["client-arrow-rows"]), (3, [])):
+        for number, expected in ((1, ["registry-model-run-order"]), (2, ["client-arrow-rows"]), (3, [])):
             with (
                 self.subTest(number=number),
                 mock.patch.object(bolero, "prepare_target") as prepare,

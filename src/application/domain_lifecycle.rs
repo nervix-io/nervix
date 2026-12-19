@@ -1201,9 +1201,10 @@ impl SessionServiceImpl {
         Ok(())
     }
 
-    /// Restores the pre-alteration models and schedule after a committed batch failed to reach the
-    /// cluster. Every quiesce level needs the restore, because the registry commit already landed;
-    /// only a domain-paused alteration additionally has to resume the domain.
+    /// Publishes the pre-alteration Models and schedule again after a planned batch failed to reach
+    /// the cluster or could not finish on it. Every quiesce level publishes them, since a
+    /// publication whose outcome this node did not observe may have committed; only a domain-paused
+    /// alteration additionally has to resume the domain.
     pub(in crate::application) async fn rollback_model_alteration(
         &self,
         domain: &DomainName,
@@ -1211,17 +1212,7 @@ impl SessionServiceImpl {
         classified_level: QuiesceLevel,
         mutation: Option<&DomainMutationLease>,
     ) -> Result<(), Report<DomainAlterError>> {
-        let runtime_changes = self
-            .inner
-            .registry
-            .rollback_committed(planned)
-            .map_err(|error| {
-                Report::new(DomainAlterError::Rollback {
-                    domain: domain.clone(),
-                    reason: format!("registry rollback failed: {error}"),
-                })
-            })?;
-        self.publish_domain_schedule(domain, runtime_changes.graph, mutation)
+        self.publish_domain_schedule(domain, planned.restored_graph(), mutation)
             .await
             .map_err(|error| {
                 Report::new(DomainAlterError::Rollback {

@@ -400,8 +400,9 @@ they are compared with the current catalog twice: by the leader just before it a
 again at the replicated apply boundary. An upload that completes in the domain in between, for any
 of its resources, makes the plan stale. The step is then rejected as
 `domain '<domain>' resource inputs changed` before any model is committed. The leader's check runs
-before anything pauses; a rejection at the replicated boundary first releases the pause, gates, and
-handoff the step had engaged and rolls back the leader's local registry.
+before anything pauses; a rejection at the replicated boundary releases the pause, gates, and
+handoff the step had engaged. Nothing of the refused step reached any registry, since a registry
+changes only when its node installs a committed revision.
 
 A restored model batch pins its versions from the same authoritative snapshot that supplies its
 Models and committed parameter record for validation. Binding and content preparation retain those

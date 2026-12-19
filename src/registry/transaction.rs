@@ -430,14 +430,9 @@ impl Registry {
                 ownership_gate,
             } => {
                 let schedule = writes.applied_to(expected_schedule.as_ref());
-                let operation_count = step.impact.operations().operation_count().get();
-                let planned = Self::restore_transaction_model_plan(
-                    domain,
-                    current_models,
-                    &transitions,
-                    operation_count,
-                )
-                .change_context(TransactionPlanningError::ModelPreflight { operation })?;
+                let planned =
+                    Self::restore_transaction_model_plan(domain, current_models, &transitions)
+                        .change_context(TransactionPlanningError::ModelPreflight { operation })?;
                 PlannedTransactionStepKind::Models {
                     plan: Box::new(PlannedModelTransactionStep {
                         planned: Some(planned),

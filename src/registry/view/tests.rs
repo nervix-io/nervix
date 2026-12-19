@@ -1,20 +1,21 @@
-//! Registry storage and mutation owner tests.
+//! Registry view and mutation owner tests.
 //!
 //! Layer: test harness.
-//! - **Owns.** Persisted-model, atomic mutation and current archive validation assertions.
-//! - **Depends on.** The registry storage owner and graph fixtures.
+//! - **Owns.** Assertions on the view built from one committed revision, its publication order,
+//!   the domains a stage rebuilds or keeps, and atomic mutation planning.
+//! - **Depends on.** The registry view owner and graph fixtures.
 //! - **Must not know.** Production task scheduling or external connector behavior.
 
-use std::{collections::BTreeSet, fs};
+use std::collections::BTreeSet;
 
 use meticulous::ResultExt as _;
 use nervix_models::{
     AckMode, AlterEmitter, AlterJunction, AlterProcessorOperation, AlterRelay, AlterRelayOperation,
     AlterSchema, AlterSchemaError, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaOperation,
-    ClientName, ClusterNodeName, CodecWireFormat, CreateIngestor, CreateJunction, CreateRelay,
-    CreateSchema, CreateWireSchema, DropModel, EmitterName, FlushPolicy, IngestorName, JsonType,
-    MaterializedRelayState, NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutputs,
-    QuiesceLevel, RelayName, SchemaField, SchemaName, WireSchemaField,
+    ClientName, CodecWireFormat, CreateIngestor, CreateJunction, CreateRelay, CreateSchema,
+    CreateWireSchema, DropModel, EmitterName, FlushPolicy, IngestorName, JsonType,
+    NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutputs, QuiesceLevel, RelayName,
+    SchemaField, SchemaName, WireSchemaField,
 };
 use nonzero_ext::nonzero;
 
@@ -23,7 +24,7 @@ use crate::registry::test_fixtures::{
     assert_example_graph_validates, branch_schema, client_model, codec, emitter, full_graph_batch,
     ingestor, ingestor_with_params, named, parametrizer_for_relay, processor, relay,
     relay_parametrized_by_relay_parametrizer, relay_parametrized_like, sample_transport_model,
-    schema, temp_db_path, wire_schema, with_inherit_all,
+    schema, wire_schema, with_inherit_all,
 };
 
 #[test]
@@ -57,8 +58,7 @@ fn runnable_example_graphs_validate() {
 
 #[test]
 fn create_fails_when_model_already_exists() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let ns = DomainName::parse("default").expect("valid domain");
 
     registry
@@ -72,14 +72,11 @@ fn create_fails_when_model_already_exists() {
         err.current_context(),
         RegistryError::AlreadyExists { .. }
     ));
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
-fn emitter_configuration_keeps_persisted_codec_read_and_kind_errors() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).assured("the fixture opens an empty registry");
+fn emitter_configuration_reads_the_emitter_and_its_codec_from_the_view() {
+    let registry = Registry::new();
     let domain = named::<DomainName>("inspection");
     let identifier = named::<ModelName>("emit");
     registry
@@ -87,7 +84,7 @@ fn emitter_configuration_keeps_persisted_codec_read_and_kind_errors() {
         .assured("the complete emitter graph validates");
     let (emitter, payload) = registry
         .emitter_configuration(&domain, &identifier)
-        .assured("the stored emitter and codec decode")
+        .assured("the published view resolves the codec the emitter names")
         .assured("the fixture graph contains emit");
     assert!(emitter.batch.is_none());
     assert_eq!(payload.to_string(), "JSON record");
@@ -97,64 +94,11 @@ fn emitter_configuration_keeps_persisted_codec_read_and_kind_errors() {
             .assured("an absent name is an ordinary lookup")
             .is_none()
     );
-
-    let key = encode_key(&domain, ModelKind::Codec, named::<ModelName>("event_codec"))
-        .assured("the fixture codec key encodes");
-    registry
-        .storage
-        .index
-        .insert(key.clone(), b"invalid archive")
-        .assured("the fixture corrupts only its own stored codec");
-    let error = registry
-        .emitter_configuration(&domain, &identifier)
-        .expect_err("inspection must report the persisted codec decoding failure");
-    assert!(error.frames().any(|frame| matches!(
-        frame.downcast_ref::<RegistryError>(),
-        Some(RegistryError::InvalidModelArchive)
-    )));
-
-    let misplaced = serialize_value(
-        &schema("event_schema"),
-        &nervix_models::EntityLabelLimits::from(&nervix_models::ClusterParameterValues::default()),
-    )
-    .assured("the current schema Model archives");
-    registry
-        .storage
-        .index
-        .insert(key.clone(), misplaced)
-        .assured("the fixture writes a current Model beneath the wrong key kind");
-    let error = registry
-        .emitter_configuration(&domain, &identifier)
-        .expect_err("inspection must report the codec key's stored kind mismatch");
-    assert!(error.frames().any(|frame| matches!(
-        frame.downcast_ref::<RegistryError>(),
-        Some(RegistryError::StoredModelKindMismatch {
-            expected_kind,
-            ..
-        }) if *expected_kind == ModelKind::Codec.as_str()
-    )));
-
-    registry
-        .storage
-        .index
-        .remove(key)
-        .assured("the fixture removes only the emitter's stored codec");
-    let error = registry
-        .emitter_configuration(&domain, &identifier)
-        .expect_err("inspection must preserve a missing codec reference as a typed failure");
-    assert!(matches!(
-        error.current_context(),
-        RegistryError::MissingReference { expected_kind, reference, .. }
-            if *expected_kind == ModelKind::Codec.as_str() && reference == "event_codec"
-    ));
-    drop(registry);
-    fs::remove_dir_all(path).assured("the fixture registry path is disposable");
 }
 
 #[test]
 fn create_allows_same_identifier_for_different_kinds() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let ns = DomainName::parse("default").expect("valid domain");
 
     registry
@@ -164,91 +108,40 @@ fn create_allows_same_identifier_for_different_kinds() {
         )
         .expect("different kinds should be allowed to share an identifier");
 
+    let view = registry.view().expect("the batch published a view");
     assert!(
-        registry
-            .get::<CreateSchema>(
-                &ns,
-                ModelName::parse("shared_name").expect("valid model name"),
-            )
-            .expect("schema read should succeed")
-            .is_some()
-    );
-    assert!(
-        registry
-            .get_of_kind(
-                &ns,
-                ModelKind::Client,
-                ModelName::parse("shared_name").expect("valid model name"),
-            )
-            .expect("client read should succeed")
-            .is_some()
-    );
-
-    let _ = fs::remove_dir_all(path);
-}
-
-#[test]
-fn open_fails_when_persisted_state_is_invalid() {
-    let path = temp_db_path();
-    let db = Database::builder(&path)
-        .open()
-        .expect("database should open");
-    let storage = ModelStorage::from_database(db).expect("storage should open");
-    let domain = DomainName::parse("default").expect("valid domain");
-    let schema = schema("event_schema");
-    let wire_schema = wire_schema("event_wire");
-    let relay = relay("raw_events", "event_schema");
-    let model = ingestor("kafka_ingestor", "raw_events", "event_codec", "kafka_main");
-
-    storage
-        .put(&domain, schema.kind(), &schema.name(), &schema)
-        .expect("write should succeed");
-    storage
-        .put(
-            &domain,
-            wire_schema.kind(),
-            &wire_schema.name(),
-            &wire_schema,
+        view.get::<CreateSchema>(
+            &ns,
+            ModelName::parse("shared_name").expect("valid model name"),
         )
-        .expect("write should succeed");
-    storage
-        .put(&domain, relay.kind(), &relay.name(), &relay)
-        .expect("write should succeed");
-    storage
-        .put(&domain, model.kind(), &model.name(), &model)
-        .expect("write should succeed");
-    drop(storage);
-
-    let err = Registry::open(&path)
-        .err()
-        .expect("invalid persisted state must fail startup");
-    assert!(
-        format!("{err}").contains("requires missing codec 'event_codec'"),
-        "unexpected startup error: {err}"
+        .is_some()
     );
-
-    let _ = fs::remove_dir_all(path);
+    assert!(
+        view.get_of_kind(
+            &ns,
+            ModelKind::Client,
+            ModelName::parse("shared_name").expect("valid model name"),
+        )
+        .is_some()
+    );
 }
 
 #[test]
 fn list_identifiers_filters_by_kind_and_prefix() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let ns = DomainName::parse("default").expect("valid domain");
-
     registry
-        .storage
-        .put(
+        .apply_batch(
             &ns,
-            ModelKind::Client,
-            &ModelName::from(&ClientName::parse("kafka_main").expect("valid client name")),
-            &sample_transport_model("kafka_main"),
+            vec![
+                sample_transport_model("kafka_main"),
+                sample_transport_model("other_main"),
+                schema("kafka_schema"),
+            ],
         )
-        .expect("write should succeed");
+        .expect("partial graph should succeed");
 
-    let transports = registry
-        .list_identifiers(&ns, ModelKind::Client, "kafka_")
-        .expect("list should succeed");
+    let transports = registry.list_identifiers(&ns, ModelKind::Client, "kafka_");
     assert_eq!(
         transports
             .iter()
@@ -256,279 +149,271 @@ fn list_identifiers_filters_by_kind_and_prefix() {
             .collect::<Vec<_>>(),
         vec!["kafka_main"]
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
-fn current_model_archive_validates_its_header() {
-    let model = sample_transport_model("transport");
-    let mut encoded = super::serialize_value(
-        &model,
-        &nervix_models::EntityLabelLimits::from(&nervix_models::ClusterParameterValues::default()),
-    )
-    .assured("a bounded current Model archives into its current stored shape");
-    assert!(encoded.starts_with(super::MODEL_ARCHIVE_HEADER));
-    assert_eq!(
-        super::deserialize_value(&encoded).assured("a current Model reads its own encoding"),
-        model
-    );
-    encoded[0] ^= 1;
-    let Err(error) = super::deserialize_value(&encoded) else {
-        panic!("a damaged current header must fail before archive decoding");
-    };
-    assert!(matches!(
-        error.current_context(),
-        RegistryError::InvalidModelArchive
-    ));
-}
-
-#[test]
-fn registry_models_decode_under_their_captured_complete_label_limits() {
-    let mut model = schema("labelled");
-    let value = "Δ".repeat(768);
-    *model.labels_mut() = serde_json::from_value(serde_json::json!({"owner": value}))
-        .assured("the fixture key is valid and its value is exact UTF-8");
-    let limits = nervix_models::EntityLabelLimits {
-        count: 3,
-        key_bytes: 5,
-        value_bytes: 2048,
-        bytes: 4096,
-    };
-    let encoded = super::serialize_value(&model, &limits)
-        .assured("the current map fits its committed raised policy");
-    assert_eq!(
-        super::deserialize_value(&encoded)
-            .assured("the record carries the policy it was written under"),
-        model
-    );
-    for (index, maximum, parameter) in [
-        (
-            0_usize,
-            0_u64,
-            nervix_models::ClusterParameterKey::EntityLabelsMaxCount,
-        ),
-        (
-            1,
-            4,
-            nervix_models::ClusterParameterKey::EntityLabelsMaxKeyBytes,
-        ),
-        (
-            2,
-            1535,
-            nervix_models::ClusterParameterKey::EntityLabelsMaxValueBytes,
-        ),
-        (
-            3,
-            1540,
-            nervix_models::ClusterParameterKey::EntityLabelsMaxBytes,
-        ),
-    ] {
-        let mut damaged = encoded.clone();
-        let start = super::MODEL_ARCHIVE_HEADER.len() + index * size_of::<u64>();
-        damaged[start..start + size_of::<u64>()].copy_from_slice(&maximum.to_le_bytes());
-        let Err(error) = super::deserialize_value(&damaged) else {
-            panic!("a complete map outside the record's policy is invalid");
-        };
-        assert!(
-            matches!(error.downcast_ref::<nervix_models::EntityLabelError>(), Some(nervix_models::EntityLabelError::Limit { parameter: actual, .. }) if *actual == parameter)
-        );
-    }
-}
-
-#[test]
-fn bolero_registry_archived_models_round_trip() {
-    use nervix_arbitrary::{Arbitrary, Domain};
-    use nervix_models::RequestedResourceVersion;
-
-    bolero::check!()
-        .with_iterations(256)
-        .with_max_len(4096)
-        .for_each(|bytes: &[u8]| {
-            let requested = Arbitrary::new(bytes, Domain::Vocabulary).model();
-            let pinned: Result<Model, std::convert::Infallible> = requested
-                .try_map_resource_versions(|_, version| match version {
-                    RequestedResourceVersion::Latest => Ok(0),
-                    RequestedResourceVersion::Number(number) => Ok(number),
-                });
-            let model = match pinned {
-                Ok(model) => model,
-                Err(never) => match never {},
-            };
-            let encoded = super::serialize_value(
-                &model,
-                &nervix_models::EntityLabelLimits::from(
-                    &nervix_models::ClusterParameterValues::default(),
-                ),
-            )
-            .assured("bounded current Models encode through the registry owner");
-            let decoded = super::deserialize_value(&encoded)
-                .assured("a current registry archive restores its complete Model");
-            assert_eq!(decoded, model);
-        });
-}
-
-#[test]
-fn get_roundtrip_returns_stored_model() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+fn get_of_kind_returns_the_published_model() {
+    let registry = Registry::new();
     let ns = DomainName::parse("default").expect("valid domain");
     let id = ClientName::parse("kafka_main").expect("valid client name");
     let model = sample_transport_model("kafka_main");
 
     registry
-        .storage
-        .put(&ns, ModelKind::Client, &ModelName::from(&id), &model)
+        .apply_batch(&ns, vec![model.clone()])
         .expect("create should succeed");
     let loaded = registry
+        .view()
+        .expect("the batch published a view")
         .get_of_kind(&ns, ModelKind::Client, &id)
-        .expect("read should succeed")
         .expect("model should exist");
 
     assert_eq!(loaded, model);
-
-    let _ = fs::remove_dir_all(path);
 }
 
-#[test]
-fn bytes_schema_reloads_from_current_model_archive() {
-    let path = temp_db_path();
-    let domain = named::<DomainName>("binary_domain");
-    let schema = CreateSchema {
-        labels: Default::default(),
-        name: named::<SchemaName>("binary_payload"),
-        fields: vec![SchemaField {
-            name: named("payload"),
-            ty: ParseAsType::Bytes,
-            optional: true,
-            sensitive: true,
-        }],
-    };
-    {
-        let registry =
-            Registry::open(&path).assured("the test database path can hold a new registry");
-        registry
-            .storage
-            .put(
-                &domain,
-                ModelKind::Schema,
-                &ModelName::from(&schema.name),
-                &Model::Schema(schema.clone()),
+/// The domain `domain` of `models` as a committed schedule holds it, its units placed on no node.
+fn scheduled(domain: &DomainName, models: Vec<Model>) -> nervix_models::ScheduledDomain {
+    nervix_models::ScheduledDomain::new(
+        domain.clone(),
+        models.into_iter().map(|model| {
+            nervix_models::NodeSchedule::new(
+                model,
+                nervix_models::SchemaFingerprint::from_digest([1; 32]),
             )
-            .assured("a current BYTES schema serializes into the model store");
-    }
-
-    let reopened =
-        Registry::open(&path).verified("the registry just closed with a valid BYTES schema");
-    let loaded = reopened
-        .get::<CreateSchema>(&domain, ModelName::from(&schema.name))
-        .verified("the model store contains a current schema archive")
-        .verified("the BYTES schema was stored under its own name");
-    assert_eq!(loaded, schema);
-    fs::remove_dir_all(path).assured("the test registry path is disposable");
+        }),
+        Vec::new(),
+    )
 }
 
-/// A flush moves stored Models into an on-disk table, which hands each value back as a slice of
-/// its block at whatever byte offset the block placed it. A restarted node reads every Model it
-/// stored from there.
-#[test]
-fn models_reload_after_their_keyspace_is_flushed_to_disk() {
-    let path = temp_db_path();
-    let domain = named::<DomainName>("flushed_domain");
-    let stored = {
-        let registry = Registry::open(&path).assured("a new test path holds an empty registry");
-        registry
-            .apply_batch(&domain, full_graph_batch())
-            .assured("the complete fixture graph validates");
-        let stored = registry
-            .storage
-            .list_all_models()
-            .verified("the memtable holds the Models this registry just stored");
-        registry
-            .storage
-            .index
-            .rotate_memtable_and_wait()
-            .assured("the test keyspace flushes its memtable into an on-disk table");
-        stored
-    };
+fn revision(runtime: u64) -> RegistryRevision {
+    RegistryRevision::new(runtime, NonZeroU64::MIN)
+}
 
-    let reopened = Registry::open(&path)
-        .verified("the registry just closed after storing a valid graph in its table");
-    let reloaded = reopened
-        .storage
-        .list_all_models()
-        .verified("the reopened registry already listed these Models while opening");
-    assert_eq!(reloaded, stored);
-    fs::remove_dir_all(path).assured("the test registry path is disposable");
+/// Builds and publishes the view of `schedule` at `revision`, as an installation does.
+fn install(
+    registry: &Registry,
+    revision: RegistryRevision,
+    schedule: &ClusterSchedule,
+) -> StagedView {
+    let mut stage = registry.stage(revision, &ClusterParameterValues::default(), schedule);
+    while stage
+        .build_next()
+        .assured("every domain of the fixture schedule builds")
+    {}
+    stage.finish()
+}
+
+fn relay_graph(relay_name: &str) -> Vec<Model> {
+    vec![schema("event_schema"), relay(relay_name, "event_schema")]
 }
 
 #[test]
-fn synchronized_domain_schedule_persists_models_for_restart() {
-    let source_path = temp_db_path();
-    let source = Registry::open(&source_path).expect("source registry should open");
-    let domain = DomainName::parse("default").expect("valid domain");
-    let mut models = full_graph_batch();
-    let Model::Relay(notifications) = models
-        .iter_mut()
-        .find(|model| model.kind() == ModelKind::Relay && model.name().as_str() == "notifications")
-        .expect("notifications relay should exist")
-    else {
-        panic!("notifications model should be a relay");
-    };
-    notifications.materialized_state = Some(MaterializedRelayState::LastByTimestamp);
-    source
-        .apply_batch(&domain, models)
-        .expect("source graph should be valid");
-    let schedule = source
-        .active_graph(&domain)
-        .expect("source graph should exist")
-        .schedule_for_domain(
-            &domain,
-            &[ClusterNodeName::parse("node-1").expect("valid name")],
-            0,
-            None,
-            &crate::registry::uniform_records(&[
-                ClusterNodeName::parse("node-1").expect("valid name")
-            ]),
-        )
-        .assured("the fixture topology resolves");
-    let scheduled_relay = schedule
-        .node(&NodeRef::new(
-            ModelKind::Relay,
-            named::<ModelName>("notifications"),
-        ))
-        .expect("fixture schedule must include its materialized relay");
-    assert_eq!(
-        scheduled_relay.placement.single_unit().assigned_nodes,
-        [named::<ClusterNodeName>("node-1")]
-    );
+fn a_stage_projects_every_domain_of_a_committed_revision_into_one_view() {
+    let registry = Registry::new();
+    let orders = named::<DomainName>("orders");
+    let billing = named::<DomainName>("billing");
+    let schedule = ClusterSchedule::from_iter([
+        scheduled(&orders, full_graph_batch()),
+        scheduled(&billing, relay_graph("invoices")),
+    ]);
 
-    let replica_path = temp_db_path();
-    {
-        let replica = Registry::open(&replica_path).expect("replica registry should open");
-        replica
-            .synchronize_cluster_schedule(&ClusterSchedule::from_iter([schedule]))
-            .expect("schedule models should synchronize");
+    let staged = install(&registry, revision(7), &schedule);
+    assert_eq!(staged.rebuilt, vec![billing.clone(), orders.clone()]);
+    assert_eq!(staged.reused, 0);
+    assert_eq!(registry.publish(staged.view), ViewPublication::Published);
+
+    let view = registry.view().expect("the stage published its view");
+    assert_eq!(view.revision(), revision(7));
+    assert_eq!(view.domain_count(), 2);
+    for (domain, scheduled) in &schedule.domains {
+        let committed = scheduled
+            .schedule
+            .nodes
+            .values()
+            .map(|node| node.config.as_ref().clone())
+            .collect::<ModelIndex>();
+        assert_eq!(view.domain_models(domain), committed);
     }
+}
 
-    let reopened = Registry::open(&replica_path).expect("replica registry should reopen");
+#[test]
+fn a_stage_keeps_the_built_state_of_every_unchanged_domain() {
+    let registry = Registry::new();
+    let orders = named::<DomainName>("orders");
+    let billing = named::<DomainName>("billing");
+    let first = install(
+        &registry,
+        revision(1),
+        &ClusterSchedule::from_iter([
+            scheduled(&orders, full_graph_batch()),
+            scheduled(&billing, relay_graph("invoices")),
+        ]),
+    );
+    assert_eq!(registry.publish(first.view), ViewPublication::Published);
+    let before = registry.view().expect("the first view is published");
+
+    let second = install(
+        &registry,
+        revision(2),
+        &ClusterSchedule::from_iter([
+            scheduled(&orders, full_graph_batch()),
+            scheduled(&billing, relay_graph("refunds")),
+        ]),
+    );
+    assert_eq!(second.rebuilt, vec![billing.clone()]);
+    assert_eq!(second.reused, 1);
+    assert_eq!(registry.publish(second.view), ViewPublication::Published);
+    let after = registry.view().expect("the second view is published");
+    assert!(Arc::ptr_eq(
+        &before.domains[&orders],
+        &after.domains[&orders]
+    ));
+    assert!(
+        after
+            .get::<CreateRelay>(&billing, named::<ModelName>("refunds"))
+            .is_some()
+    );
+    assert!(
+        after
+            .get::<CreateRelay>(&billing, named::<ModelName>("invoices"))
+            .is_none()
+    );
+}
+
+#[test]
+fn a_stage_leaves_out_every_domain_its_revision_no_longer_holds() {
+    let registry = Registry::new();
+    let orders = named::<DomainName>("orders");
+    let billing = named::<DomainName>("billing");
+    let first = install(
+        &registry,
+        revision(1),
+        &ClusterSchedule::from_iter([
+            scheduled(&orders, full_graph_batch()),
+            scheduled(&billing, relay_graph("invoices")),
+        ]),
+    );
+    assert_eq!(registry.publish(first.view), ViewPublication::Published);
+
+    let second = install(
+        &registry,
+        revision(2),
+        &ClusterSchedule::from_iter([scheduled(&orders, full_graph_batch())]),
+    );
+    assert_eq!(registry.publish(second.view), ViewPublication::Published);
+    let view = registry.view().expect("the second view is published");
+    assert_eq!(view.domain_count(), 1);
+    assert!(view.active_graph(&billing).is_none());
+    assert!(view.domain_models(&billing).is_empty());
+}
+
+#[test]
+fn a_view_of_an_older_or_the_same_revision_never_replaces_the_published_one() {
+    let registry = Registry::new();
+    let orders = named::<DomainName>("orders");
+    let newer = install(
+        &registry,
+        revision(5),
+        &ClusterSchedule::from_iter([scheduled(&orders, relay_graph("current"))]),
+    );
+    let older = install(
+        &registry,
+        revision(4),
+        &ClusterSchedule::from_iter([scheduled(&orders, relay_graph("stale"))]),
+    );
+    let same = install(
+        &registry,
+        revision(5),
+        &ClusterSchedule::from_iter([scheduled(&orders, relay_graph("current"))]),
+    );
+    assert_eq!(registry.publish(newer.view), ViewPublication::Published);
     assert_eq!(
-        reopened
-            .get::<CreateIngestor>(&domain, named::<ModelName>("ing"))
-            .expect("replica model read should succeed"),
-        source
-            .get::<CreateIngestor>(&domain, named::<ModelName>("ing"))
-            .expect("source model read should succeed")
+        registry.publish(older.view),
+        ViewPublication::Superseded {
+            published: revision(5)
+        }
+    );
+    assert_eq!(
+        registry.publish(same.view),
+        ViewPublication::Superseded {
+            published: revision(5)
+        }
+    );
+    let view = registry.view().expect("the newer view stays published");
+    assert_eq!(view.revision(), revision(5));
+    assert!(
+        view.get::<CreateRelay>(&orders, named::<ModelName>("current"))
+            .is_some()
     );
 
-    let _ = fs::remove_dir_all(source_path);
-    let _ = fs::remove_dir_all(replica_path);
+    let parameters_only = install(
+        &registry,
+        RegistryRevision::new(5, NonZeroU64::new(2).assured("two is not zero")),
+        &ClusterSchedule::from_iter([scheduled(&orders, relay_graph("current"))]),
+    );
+    assert_eq!(parameters_only.reused, 1);
+    assert_eq!(
+        registry.publish(parameters_only.view),
+        ViewPublication::Published
+    );
+}
+
+#[test]
+fn revisions_supersede_only_when_newer_in_one_part_and_older_in_neither() {
+    let maximum = RegistryRevision::new(u64::MAX, NonZeroU64::MAX);
+    let minimum = RegistryRevision::new(0, NonZeroU64::MIN);
+    assert!(maximum.supersedes(minimum));
+    assert!(!minimum.supersedes(maximum));
+    assert!(!maximum.supersedes(maximum));
+    assert!(!minimum.supersedes(minimum));
+    let later_log = RegistryRevision::new(u64::MAX, NonZeroU64::MIN);
+    let later_parameters = RegistryRevision::new(0, NonZeroU64::MAX);
+    assert!(later_log.supersedes(minimum));
+    assert!(later_parameters.supersedes(minimum));
+    // Two reads of one log never disagree like this; neither replaces the other if they did.
+    assert!(!later_log.supersedes(later_parameters));
+    assert!(!later_parameters.supersedes(later_log));
+}
+
+#[test]
+fn committed_models_that_do_not_build_fail_the_stage_naming_the_domain_and_revision() {
+    let registry = Registry::new();
+    let orders = named::<DomainName>("orders");
+    let published = install(
+        &registry,
+        revision(1),
+        &ClusterSchedule::from_iter([scheduled(&orders, relay_graph("current"))]),
+    );
+    assert_eq!(registry.publish(published.view), ViewPublication::Published);
+
+    let broken = named::<DomainName>("broken");
+    let schedule = ClusterSchedule::from_iter([
+        scheduled(&orders, relay_graph("current")),
+        scheduled(&broken, vec![relay("orphan", "missing_schema")]),
+    ]);
+    let mut stage = registry.stage(revision(2), &ClusterParameterValues::default(), &schedule);
+    let error = loop {
+        match stage.build_next() {
+            Ok(true) => {}
+            Ok(false) => panic!("a domain whose relay names a missing schema must not build"),
+            Err(error) => break error,
+        }
+    };
+    assert!(error.frames().any(|frame| matches!(
+        frame.downcast_ref::<RegistryError>(),
+        Some(RegistryError::CommittedDomain { domain, revision: 2 }) if *domain == broken
+    )));
+    assert_eq!(
+        registry
+            .view()
+            .expect("the earlier view stays published")
+            .revision(),
+        revision(1)
+    );
 }
 
 #[test]
 fn apply_batch_accepts_partial_graphs() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     registry
@@ -543,14 +428,11 @@ fn apply_batch_accepts_partial_graphs() {
         .expect("graph should be installed");
     assert_eq!(graph.node_count(), 2);
     assert_eq!(graph.edge_count(), 0);
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn alter_relay_set_capacity_updates_stored_model_and_active_graph() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     registry
@@ -578,7 +460,6 @@ fn alter_relay_set_capacity_updates_stored_model_and_active_graph() {
 
     let stored_relay = registry
         .get::<CreateRelay>(&domain, named::<ModelName>("notifications"))
-        .expect("read should succeed")
         .expect("relay should exist");
     assert_eq!(stored_relay.buffer, nonzero!(5usize));
 
@@ -592,14 +473,11 @@ fn alter_relay_set_capacity_updates_stored_model_and_active_graph() {
         panic!("graph node should contain relay config");
     };
     assert_eq!(graph_relay.buffer, nonzero!(5usize));
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn mutation_plan_classifies_no_op_and_relay_capacity_from_the_model_diff() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     registry
         .apply_batch(
@@ -640,14 +518,11 @@ fn mutation_plan_classifies_no_op_and_relay_capacity_from_the_model_diff() {
     assert!(!capacity.is_noop());
     assert_eq!(capacity.quiesce().level(), QuiesceLevel::Dynamic);
     assert!(capacity.quiesce().affected_entities().is_empty());
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn junction_alter_is_applied_before_diff_based_quiesce_classification() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     registry
         .apply_batch(
@@ -701,14 +576,11 @@ fn junction_alter_is_applied_before_diff_based_quiesce_classification() {
         )
         .expect("mode alter should plan");
     assert_eq!(entity_pause.quiesce().level(), QuiesceLevel::EntityPause);
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn emitter_alter_is_applied_before_diff_based_quiesce_classification() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     registry
         .apply_batch(
@@ -763,14 +635,11 @@ fn emitter_alter_is_applied_before_diff_based_quiesce_classification() {
             identifier: named("event_emitter"),
         }]
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn relay_drop_create_same_key_is_classified_as_a_model_change() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     registry
         .apply_batch(
@@ -804,14 +673,11 @@ fn relay_drop_create_same_key_is_classified_as_a_model_change() {
             identifier: named("notifications"),
         }]
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn referenced_codec_drop_create_same_key_is_classified_as_domain_pause() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     let mut models = full_graph_batch();
     models.push(Model::WireJsonSchema(CreateWireSchema {
@@ -865,14 +731,11 @@ fn referenced_codec_drop_create_same_key_is_classified_as_domain_pause() {
             .collect::<BTreeSet<_>>(),
         expected
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn alter_relay_rejects_missing_relay_without_persisting() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let result = registry.alter_relay(
@@ -893,17 +756,13 @@ fn alter_relay_rejects_missing_relay_without_persisting() {
     assert!(
         registry
             .get::<CreateRelay>(&domain, named::<ModelName>("notifications"),)
-            .expect("read should succeed")
             .is_none()
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn apply_batch_rejects_missing_references_without_persisting() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let err = registry
@@ -928,19 +787,15 @@ fn apply_batch_rejects_missing_references_without_persisting() {
                 &domain,
                 IngestorName::parse("kafka_ingestor").expect("valid ingestor name"),
             )
-            .expect("read should succeed")
             .is_none()
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn apply_batch_is_order_independent() {
     let domain = DomainName::parse("default").expect("valid domain");
 
-    let path_a = temp_db_path();
-    let registry_a = Registry::open(&path_a).expect("registry should open");
+    let registry_a = Registry::new();
     registry_a
         .apply_batch(&domain, full_graph_batch())
         .expect("ordered batch should succeed");
@@ -948,8 +803,7 @@ fn apply_batch_is_order_independent() {
         .active_graph(&domain)
         .expect("graph should be installed");
 
-    let path_b = temp_db_path();
-    let registry_b = Registry::open(&path_b).expect("registry should open");
+    let registry_b = Registry::new();
     let batch_b = vec![
         schema("event_schema"),
         wire_schema("event_wire"),
@@ -982,15 +836,11 @@ fn apply_batch_is_order_independent() {
     assert_eq!(graph_a.edge_count(), 22);
     assert_eq!(graph_a.node_count(), graph_b.node_count());
     assert_eq!(graph_a.edge_count(), graph_b.edge_count());
-
-    let _ = fs::remove_dir_all(path_a);
-    let _ = fs::remove_dir_all(path_b);
 }
 
 #[test]
 fn failed_batch_does_not_mutate_registry_state() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let err = registry
@@ -1020,7 +870,6 @@ fn failed_batch_does_not_mutate_registry_state() {
                 &domain,
                 SchemaName::parse("event_schema").expect("valid schema name"),
             )
-            .expect("read should succeed")
             .is_none()
     );
     assert!(
@@ -1030,7 +879,6 @@ fn failed_batch_does_not_mutate_registry_state() {
                 ModelKind::Client,
                 RelayName::parse("broker_out").expect("valid relay name")
             )
-            .expect("read should succeed")
             .is_none()
     );
     assert!(
@@ -1039,17 +887,13 @@ fn failed_batch_does_not_mutate_registry_state() {
                 &domain,
                 EmitterName::parse("emit").expect("valid emitter name"),
             )
-            .expect("read should succeed")
             .is_none()
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn planned_schema_alters_do_not_mutate_until_committed() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     registry
         .apply_batch(
@@ -1092,27 +936,20 @@ fn planned_schema_alters_do_not_mutate_until_committed() {
 
     let before = registry
         .get::<CreateSchema>(&domain, named::<ModelName>("event_schema"))
-        .expect("read should succeed")
         .expect("schema should exist");
     assert_eq!(before.fields.len(), 1, "planning must not persist");
 
-    registry
-        .commit_planned(planned)
-        .expect("commit should succeed");
+    registry.publish_planned(&domain, &planned);
 
     let after = registry
         .get::<CreateSchema>(&domain, named::<ModelName>("event_schema"))
-        .expect("read should succeed")
         .expect("schema should exist");
     assert_eq!(after.fields.len(), 2);
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn failed_mixed_schema_alter_batch_applies_nothing() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     registry
         .apply_batch(&domain, vec![schema("event_schema")])
@@ -1161,22 +998,17 @@ fn failed_mixed_schema_alter_batch_applies_nothing() {
     assert!(
         registry
             .get::<CreateSchema>(&domain, named::<ModelName>("new_schema"))
-            .expect("read should succeed")
             .is_none()
     );
     let schema = registry
         .get::<CreateSchema>(&domain, named::<ModelName>("event_schema"))
-        .expect("read should succeed")
         .expect("schema should exist");
     assert_eq!(schema.fields.len(), 1);
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn deduplicator_dependencies_participate_in_candidate_graph_validation() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let err = registry
@@ -1200,14 +1032,11 @@ fn deduplicator_dependencies_participate_in_candidate_graph_validation() {
         err.current_context(),
         RegistryError::MissingReference { .. }
     ));
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn drop_batch_removes_unused_model() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     registry
@@ -1233,7 +1062,6 @@ fn drop_batch_removes_unused_model() {
                 ModelKind::Client,
                 RelayName::parse("broker_in").expect("valid relay name")
             )
-            .expect("read should succeed")
             .is_none()
     );
     let graph = registry
@@ -1241,14 +1069,11 @@ fn drop_batch_removes_unused_model() {
         .expect("graph should still exist");
     assert_eq!(graph.node_count(), 1);
     assert_eq!(graph.edge_count(), 0);
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn drop_batch_rejects_delete_when_model_is_in_use() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     registry
@@ -1275,17 +1100,13 @@ fn drop_batch_rejects_delete_when_model_is_in_use() {
                 &domain,
                 SchemaName::parse("event_schema").expect("valid schema name"),
             )
-            .expect("read should succeed")
             .is_some()
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn drop_batch_allows_delete_of_emitter() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     registry
@@ -1308,17 +1129,13 @@ fn drop_batch_allows_delete_of_emitter() {
                 &domain,
                 EmitterName::parse("emit").expect("valid emitter name"),
             )
-            .expect("read should succeed")
             .is_none()
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn drop_batch_rejects_delete_of_deduplicator_output_stream() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     registry
@@ -1353,14 +1170,11 @@ fn drop_batch_rejects_delete_of_deduplicator_output_stream() {
         err.current_context(),
         RegistryError::DeleteInUse { .. }
     ));
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]
 fn a_drop_of_a_parametrizer_a_relay_still_names_is_refused_and_succeeds_once_nothing_names_it() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     registry
         .apply_batch(
@@ -1406,5 +1220,91 @@ fn a_drop_of_a_parametrizer_a_relay_still_names_is_refused_and_succeeds_once_not
         .active_graph(&domain)
         .expect("the graph keeps its schemas");
     assert_eq!(graph.node_count(), 2);
-    let _ = fs::remove_dir_all(path);
+}
+
+/// One domain's Models in a generated revision: none, or one of three valid graphs. Equal choices
+/// give equal Models, so a domain whose choice repeats between two revisions is unchanged.
+fn generated_domain_models(choice: usize) -> Option<ModelIndex> {
+    let models = match choice {
+        0 => return None,
+        1 => relay_graph("first"),
+        2 => relay_graph("second"),
+        _ => vec![
+            schema("event_schema"),
+            relay("first", "event_schema"),
+            relay("second", "event_schema"),
+        ],
+    };
+    Some(models.into_iter().collect())
+}
+
+#[test]
+fn bolero_a_view_projects_its_whole_revision_and_rebuilds_only_changed_domains() {
+    let domains = [
+        named::<DomainName>("alpha"),
+        named::<DomainName>("beta"),
+        named::<DomainName>("gamma"),
+    ];
+    bolero::check!()
+        .with_iterations(128)
+        .with_max_len(64)
+        .for_each(|bytes: &[u8]| {
+            let mut arbitrary =
+                nervix_arbitrary::Arbitrary::new(bytes, nervix_arbitrary::Domain::Vocabulary);
+            let registry = Registry::new();
+            let mut published = BTreeMap::<DomainName, ModelIndex>::new();
+            let revisions = arbitrary.entropy().count(4);
+            for runtime in 1..=revisions + 1 {
+                let mut committed = BTreeMap::new();
+                for domain in &domains {
+                    if let Some(models) = generated_domain_models(arbitrary.entropy().count(3)) {
+                        committed.insert(domain.clone(), models);
+                    }
+                }
+                let schedule =
+                    ClusterSchedule::from_iter(committed.iter().map(|(domain, models)| {
+                        scheduled(domain, models.models().cloned().collect())
+                    }));
+                let staged = install(
+                    &registry,
+                    revision(
+                        u64::try_from(runtime).assured("at most five revisions are generated"),
+                    ),
+                    &schedule,
+                );
+                let mut unchanged = 0_usize;
+                let mut changed = Vec::new();
+                for (domain, models) in &committed {
+                    if published.get(domain) == Some(models) {
+                        unchanged += 1;
+                    } else {
+                        changed.push(domain.clone());
+                    }
+                }
+                assert_eq!(
+                    staged.reused, unchanged,
+                    "every unchanged domain keeps its graph"
+                );
+                assert_eq!(
+                    staged.rebuilt, changed,
+                    "exactly the changed domains are rebuilt"
+                );
+                assert_eq!(registry.publish(staged.view), ViewPublication::Published);
+                let view = registry.view().assured("the view was just published");
+                assert_eq!(view.domain_count(), committed.len());
+                for domain in &domains {
+                    match committed.get(domain) {
+                        Some(models) => {
+                            assert_eq!(&view.domain_models(domain), models);
+                            assert!(view.active_graph(domain).is_some());
+                        }
+                        None => {
+                            assert!(view.domain_models(domain).is_empty());
+                            assert!(view.active_graph(domain).is_none());
+                        }
+                    }
+                }
+                published = committed;
+            }
+        });
 }

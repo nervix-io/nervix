@@ -132,13 +132,11 @@ swap starts the connection from its new revision alone. The leader's
 [content checks](./resource-versions.md#selection-and-validation) bind a protobuf protocol to its
 pinned version before the commit, so neither compiles content that was not proven.
 
-Process startup has an earlier registry path: `RuntimeChanges` carries each recovered active graph
-inside the registry and application boundary. Before runtime application, it projects that graph
-into an unplaced typed revision; the runtime receives only the revision, never the graph or its
-Models. This prepares the local runtime boundary before consensus admission. The subsequently
-admitted committed cluster state supplies the schedule, placement, and ownership authority for
-normal running or passive execution. The cluster-state listener and local WASM-reset application
-both use the same schedule-to-revision planning boundary.
+Process startup has no earlier path: a node plans no revision until it has caught up with a
+majority and built the registry view of the admitted state, so its first revision comes from the
+same committed schedule, placement and ownership authority as every later one. The installation
+publishes that view before it plans the revision from the same state. The cluster-state listener
+and local WASM-reset application both use the same schedule-to-revision planning boundary.
 
 ### Typed contents
 

@@ -35,7 +35,6 @@ use crate::registry::{
     graph_loop::find_graph_loop,
     placement::PlacementAnalysis,
     relay_edges::RelayEdgeSite,
-    storage::StoredModelRecord,
     validation::{
         connector::{
             effective_emitter_filter_map_schema, effective_ingestor_output_filter_map_schema,
@@ -85,34 +84,6 @@ use crate::registry::{
         },
     },
 };
-#[derive(Debug, Clone)]
-pub(in crate::registry) struct RegistryState {
-    pub(in crate::registry) domains: HashMap<DomainName, DomainState>,
-}
-
-impl RegistryState {
-    pub(in crate::registry) fn from_records(
-        records: Vec<StoredModelRecord>,
-    ) -> Result<Self, Report<RegistryError>> {
-        let mut grouped = HashMap::<DomainName, ModelIndex>::new();
-
-        for record in records {
-            grouped
-                .entry(record.domain)
-                .or_default()
-                .insert(record.model);
-        }
-
-        let mut domains = HashMap::new();
-        for (domain, models) in grouped {
-            let state = DomainState::build(&domain, &models)?;
-            domains.insert(domain, state);
-        }
-
-        Ok(Self { domains })
-    }
-}
-
 /// `models` in node order, the one order every check of a domain reads them in.
 ///
 /// A check reports the first problem it finds. Reading the Models in this order makes that problem a

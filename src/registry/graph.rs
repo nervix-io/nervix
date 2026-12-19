@@ -74,7 +74,7 @@ impl ActiveGraph {
         scheduled: &ScheduledDomain,
     ) -> Result<Self, Report<RegistryError>> {
         let schedule = &scheduled.schedule;
-        let graph = Self::from_model_definitions(schedule)?;
+        let graph = Self::of_committed_models(schedule)?;
         graph
             .resolve_partition_topology(
                 &schedule.domain,
@@ -111,7 +111,7 @@ impl ActiveGraph {
         if self.has_model_definitions(schedule) {
             return Ok(self);
         }
-        Self::from_model_definitions(schedule)
+        Self::of_committed_models(schedule)
     }
 
     fn has_model_definitions(&self, schedule: &DomainSchedule) -> bool {
@@ -129,13 +129,11 @@ impl ActiveGraph {
         true
     }
 
-    fn from_model_definitions(schedule: &DomainSchedule) -> Result<Self, Report<RegistryError>> {
-        let models = schedule
-            .nodes
-            .values()
-            .map(|node| node.config.as_ref().clone())
-            .collect::<ModelIndex>();
-        Ok(DomainState::build(&schedule.domain, &models)?.graph)
+    /// The graph the committed Models of `schedule` validate into, built from them.
+    pub(crate) fn of_committed_models(
+        schedule: &DomainSchedule,
+    ) -> Result<Self, Report<RegistryError>> {
+        Ok(DomainState::build(&schedule.domain, &schedule.models())?.graph)
     }
 
     pub(in crate::registry) fn placement_plan(&self) -> PlacementPlan {
@@ -1310,7 +1308,7 @@ pub(in crate::registry) fn has_required_by_cycle(graph: &DiGraph<ActiveNode, Edg
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::{collections::BTreeSet, fs};
+    use std::collections::BTreeSet;
 
     use nervix_models::{
         CorrelationTimeoutAction, CorrelationTimeoutPolicy, MaterializedRelayState,
@@ -1320,15 +1318,15 @@ mod tests {
 
     use super::*;
     use crate::registry::{
-        storage::Registry,
         test_fixtures::{
             branch_schema, client_model, codec, emitter, error_arms,
             explicitly_unparametrized_relay, full_graph_batch, ingestor_with_params, junction,
             materialized_relay, named, parametrizer_for_relay, processor,
             relay_parametrized_by_relay_parametrizer, relay_parametrized_like, schema,
-            temp_db_path, unparametrized_correlator, unparametrized_ingestor, wasm_processor,
-            window_processor, wire_schema,
+            unparametrized_correlator, unparametrized_ingestor, wasm_processor, window_processor,
+            wire_schema,
         },
+        view::Registry,
     };
 
     #[test]
@@ -1409,8 +1407,7 @@ mod tests {
     #[test]
     fn window_model_change_changes_its_state_fingerprint() {
         fn fingerprint(width: u64) -> SchemaFingerprint {
-            let path = temp_db_path();
-            let registry = Registry::open(&path).expect("registry should open");
+            let registry = Registry::new();
             let domain = DomainName::parse("default").expect("valid domain");
             let mut window = window_processor(
                 "window",
@@ -1439,7 +1436,6 @@ mod tests {
             let node = NodeRef::new(ModelKind::WindowProcessor, named::<ModelName>("window"));
             let index = graph.indices[&node];
             let fingerprint = graph.schema_fingerprint_for_index(index);
-            let _ = fs::remove_dir_all(path);
             fingerprint
         }
 
@@ -1448,8 +1444,7 @@ mod tests {
 
     #[test]
     fn apply_batch_builds_full_graph_in_single_batch() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1461,14 +1456,11 @@ mod tests {
             .expect("graph should be installed");
         assert_eq!(graph.node_count(), 12);
         assert_eq!(graph.edge_count(), 22);
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn impact_traversal_distinguishes_flow_state_and_configuration_dependencies() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let mut state_model = explicitly_unparametrized_relay("state", "event_schema");
         let Model::Relay(state) = &mut state_model else {
@@ -1552,14 +1544,11 @@ mod tests {
         ));
         assert_eq!(configuration_impact.nodes.len(), 1);
         assert!(configuration_impact.edges.is_empty());
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn dataflow_graph_includes_deduplicator_between_two_relays() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1653,14 +1642,11 @@ mod tests {
                 ("deduplicator:dedup_events", "relay:deduped_events"),
             ])
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn dataflow_graph_includes_wasm_processor_between_two_relays() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1720,13 +1706,11 @@ mod tests {
                 ("wasm_processor:filter_events", "relay:filtered_events"),
             ])
         );
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn dataflow_graph_keeps_reused_ingest_and_emit_client_nodes_separate() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1783,14 +1767,11 @@ mod tests {
             .and_then(|edge| edge.metric.as_ref())
             .expect("single-input emitter edge must carry a metric");
         assert_eq!(emitter_metric.relay.as_deref(), Some("raw_events"));
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn dataflow_graph_includes_correlator_between_input_and_output_relays() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1896,14 +1877,11 @@ mod tests {
         assert!(impact_kinds.contains(&nervix_models::ImpactEdgeKind::Dataflow));
         assert!(impact_kinds.contains(&nervix_models::ImpactEdgeKind::CorrelationTimeout));
         assert!(impact_kinds.contains(&nervix_models::ImpactEdgeKind::MessageError));
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn dataflow_graph_represents_materialized_state_with_the_relay_node() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1958,14 +1936,11 @@ mod tests {
                 ("ingestor:state_txns_ingestor", "relay:state_txns")
             ])
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn dataflow_graph_draws_a_relay_nothing_reads_or_writes() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1999,7 +1974,5 @@ mod tests {
             "a relay nothing reads or writes has no edges, found {:?}",
             dataflow_graph.edges
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 }

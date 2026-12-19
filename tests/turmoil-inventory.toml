@@ -126,6 +126,8 @@ tests = [
 [[invocation]]
 name = "whole-nodes"
 tests = [
+  "whole_nodes_answer_a_returning_node_from_one_committed_revision_after_a_leader_change",
+  "whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapshot_catch_up",
   "whole_nodes_admit_a_learner_when_its_replication_link_returns",
   "whole_nodes_attach_a_receiver_registered_while_its_clock_authority_catches_up",
   "whole_nodes_commit_statements_while_the_leader_cannot_reach_a_relay_owner",

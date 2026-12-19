@@ -256,7 +256,6 @@ const SETTING_NAMES: &[&str] = &[
     "control-plane-scheduling-interval",
     "control-plane-resource-replication-retry-interval",
     "control-plane-health-probe-interval",
-    "control-plane-leadership-sync-retry",
     "control-plane-runtime-state-retry-interval",
     "control-plane-restore-staging-memory-retry-interval",
     "control-plane-transaction-recovery-concurrency",

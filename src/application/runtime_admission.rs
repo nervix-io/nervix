@@ -4,8 +4,11 @@
 //!
 //! - **Owns.** The process-local linearizable catch-up proof and ordering of coherent runtime-state
 //!   installation and activation after that proof and this run's committed capacity claim: the
-//!   one installation turn, and the task each installation or activation runs to its end in.
-//! - **Depends on.** Consensus observation, execution primitive synchronization and shutdown.
+//!   one installation turn, the task each installation or activation runs to its end in, and the
+//!   staged build and publication of the registry view of each admitted revision, with the wait
+//!   of every reader that needs one.
+//! - **Depends on.** Consensus observation, the registry view, execution primitive
+//!   synchronization and shutdown.
 //! - **Must not know.** Runtime graph internals, connector implementations, or scheduling policy.
 
 #![cfg_attr(
@@ -22,15 +25,17 @@ use error_stack::ResultExt as _;
 use meticulous::ResultExt as _;
 use nervix_consensus::{ConsensusRuntimeState, Observer, RuntimeAdmissionReadError};
 use nervix_interconnect::Transport;
-use nervix_models::{ClusterNodeName, DomainName};
+use nervix_models::{ClusterNodeName, ClusterParameterRecord, DomainName};
 use nervix_primitives::sync::{
-    CancellationToken, Mutex, OwnedMutexGuard, StdArc, blocking::OnceLock, watch,
+    Arc, CancellationToken, Mutex, OwnedMutexGuard, StdArc, blocking::OnceLock, watch,
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     cluster::ClusterHandle,
-    registry::InstalledSchedule,
+    registry::{
+        InstalledSchedule, Registry, RegistryError, RegistryRevision, RegistryView, ViewPublication,
+    },
     runtime::{Runtime, RuntimeError},
 };
 
@@ -64,12 +69,18 @@ pub(in crate::application) struct RuntimeAdmission {
     /// one applied, against the schedule each domain's execution runs, including after a local WASM
     /// reset application.
     applied_schedule: Mutex<AppliedSchedule>,
+    /// The registry that holds the view of the newest admitted revision this node installed.
+    registry: Arc<Registry>,
+    /// The revision of the registry view this node published last, none before its first. A
+    /// reader that subscribed before it read the registry learns of every publication.
+    registry_published: watch::Sender<Option<RegistryRevision>>,
 }
 
 impl RuntimeAdmission {
     pub(in crate::application) fn new(
         identity: nervix_models::ClusterNodeIdentity,
         retry_interval: Duration,
+        registry: Arc<Registry>,
     ) -> Self {
         Self {
             retry_interval,
@@ -80,7 +91,106 @@ impl RuntimeAdmission {
             installation: StdArc::new(Mutex::new(())),
             finished: OnceLock::new(),
             applied_schedule: Mutex::new(AppliedSchedule::default()),
+            registry,
+            registry_published: watch::channel(None).0,
         }
+    }
+
+    /// The registry view of the newest admitted revision this node installed, or none before its
+    /// first: a node that has not caught up with a majority since it started has no view.
+    pub(in crate::application) fn registry_view(&self) -> Option<StdArc<RegistryView>> {
+        self.registry.view()
+    }
+
+    /// Subscribes to the registry views this node publishes. Subscribe before reading
+    /// [`Self::registry_view`], so a publication between the read and the wait wakes it.
+    pub(in crate::application) fn subscribe_registry_views(
+        &self,
+    ) -> watch::Receiver<Option<RegistryRevision>> {
+        self.registry_published.subscribe()
+    }
+
+    /// The registry view of the newest admitted revision this node installed, once it installed
+    /// one. The installation that publishes it follows this node's catch-up with a majority.
+    pub(in crate::application) async fn admitted_registry_view(&self) -> StdArc<RegistryView> {
+        let mut published = self.registry_published.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(view) = self.registry.view() {
+                return view;
+            }
+            published.changed().await.assured(
+                "the admission owns the publication sender and outlives every reader it serves",
+            );
+        }
+    }
+
+    /// Builds the registry view of the admitted `state` with its committed `parameters`, one domain
+    /// per cooperative unit, and publishes it unless a view of the same or a newer revision is
+    /// published already. A domain the published view holds with the same Models keeps its built
+    /// graph.
+    pub(in crate::application) async fn install_registry_view(
+        &self,
+        state: &ConsensusRuntimeState,
+        parameters: &ClusterParameterRecord,
+    ) -> error_stack::Result<ViewPublication, RegistryError> {
+        let revision = RegistryRevision::new(state.revision, parameters.revision);
+        if let Some(published) = self.registry.view()
+            && !revision.supersedes(published.revision())
+        {
+            return Ok(ViewPublication::Superseded {
+                published: published.revision(),
+            });
+        }
+        let mut stage = self
+            .registry
+            .stage(revision, &parameters.values, &state.schedule);
+        while stage.build_next()? {
+            nervix_primitives::task::consume_budget().await;
+        }
+        let staged = stage.finish();
+        let reused = staged.reused;
+        let rebuilt = staged.rebuilt.len();
+        let domains = staged.view.domain_count();
+        let view_revision = staged.view.revision();
+        let mut described = Vec::with_capacity(rebuilt);
+        for domain in staged.rebuilt {
+            if let Some(description) = staged.view.describe_domain(&domain) {
+                described.push((domain, description));
+            }
+        }
+        let publication = self.registry.publish(staged.view);
+        match publication {
+            ViewPublication::Published => {
+                self.registry_published.send_replace(Some(view_revision));
+                for (domain, description) in described {
+                    info!(
+                        domain = domain.as_str(),
+                        revision = view_revision.runtime(),
+                        node_count = description.node_count,
+                        edge_count = description.edge_count,
+                        "built the graph of a domain's committed Models\n{}",
+                        description.graph
+                    );
+                }
+                info!(
+                    revision = view_revision.runtime(),
+                    parameters_revision = view_revision.parameters().get(),
+                    domains,
+                    rebuilt,
+                    reused,
+                    "published the registry view of an admitted revision"
+                );
+            }
+            ViewPublication::Superseded { published } => {
+                debug!(
+                    revision = view_revision.runtime(),
+                    published = published.runtime(),
+                    "a newer registry view was published while this one was built"
+                );
+            }
+        }
+        Ok(publication)
     }
 
     pub(in crate::application) fn retry_interval(&self) -> Duration {
@@ -354,6 +464,7 @@ mod tests {
             nervix_models::NodeOperationalCapabilities::default()
                 .control_plane
                 .runtime_state_retry_interval(),
+            Arc::new(Registry::new()),
         );
         let runtime = Runtime::new();
         let local = ClusterNodeName::parse("node-1").assured("the fixture node name is valid");
@@ -414,6 +525,7 @@ mod tests {
                 nervix_models::ClusterNodeIncarnation::new(1),
             ),
             Duration::from_millis(500),
+            Arc::new(Registry::new()),
         );
         let shutdown = CancellationToken::new();
         let Some(turn) = admission.begin_installation(&shutdown).await else {

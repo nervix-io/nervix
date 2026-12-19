@@ -11,18 +11,14 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::fs;
-
 use nervix_models::{InputCollectPolicy, Model};
-use nervix_recovery::Reported as _;
 
 use super::*;
 use crate::registry::{
-    storage::Registry,
     test_fixtures::{
-        TOO_LONG_DURATION_TEXT, example_graph_models, named, temp_db_path,
-        unparametrized_correlator,
+        TOO_LONG_DURATION_TEXT, example_graph_models, named, unparametrized_correlator,
     },
+    view::Registry,
 };
 
 /// Asserts that `error` rejects an invalid Model for exactly `expected`.
@@ -78,8 +74,7 @@ fn apply_batch_says_why_a_retention_max_time_names_no_duration() {
                     _ => {}
                 }
             }
-            let path = temp_db_path();
-            let registry = Registry::open(&path).expect("registry should open");
+            let registry = Registry::new();
             let error = registry
                 .apply_batch(&domain, models)
                 .expect_err("the MAX TIME names no duration");
@@ -87,7 +82,6 @@ fn apply_batch_says_why_a_retention_max_time_names_no_duration() {
                 &error,
                 &format!("invalid {kind} MAX TIME '{value}': {why}"),
             );
-            fs::remove_dir_all(path).reported("remove the registry test directory");
         }
     }
 }
