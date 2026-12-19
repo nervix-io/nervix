@@ -31,7 +31,7 @@ use crate::{
     program::{
         BinaryOp, CaseArm, CastFailure, DatetimeFunction, Expr, FieldRef, FunctionName,
         InternalFieldNamespace, InternalFieldRef, Literal, Program, Span, SpannedExpr, SpannedNode,
-        UnaryOp, WindowAggregateFunction,
+        UnaryOp, WindowAggregateFunction, WindowAggregateInvocation,
     },
     regexp::{PatternSource, RegexpCall, RegexpFunction},
     runtime::{cast_constant, scalar_to_typed_array, unary_constant},
@@ -42,6 +42,7 @@ use crate::{
         is_temporal_arithmetic, unary_descriptor,
     },
     text_search::ContainsAnyCall,
+    total::{TotalFunction, require_total_result},
     url_component,
     window::FixedWindowCollection,
 };
@@ -608,10 +609,11 @@ impl Compiler {
 
     fn injected_window_aggregate_call_type(
         &self,
-        function: WindowAggregateFunction,
+        invocation: &WindowAggregateInvocation,
         args: &[SpannedExpr],
         span: Span,
     ) -> error_stack::Result<DataType, CompileError> {
+        let function = invocation.function;
         if args.len() != function.expected_arity() {
             return Err(Report::new(CompileError {
                 code: CompileErrorCode::InvalidFunctionArity,
@@ -693,16 +695,31 @@ impl Compiler {
                 }
                 Ok(DataType::Boolean)
             }
-            WindowAggregateFunction::Sum => {
+            WindowAggregateFunction::Sum | WindowAggregateFunction::Avg => {
                 if let Some(error) =
                     Self::non_numeric_window_argument(function, &first_type, args[0].span)
                 {
                     return Err(error);
                 }
-                Ok(first_type)
+                let total = if function == WindowAggregateFunction::Sum {
+                    TotalFunction::Sum
+                } else {
+                    TotalFunction::Avg
+                };
+                let result = invocation.result_type.as_ref().verified(
+                    "a window route reads SUM and AVG only from a lowered total, which carries \
+                     the result type it settled on",
+                );
+                require_total_result(
+                    total,
+                    function.plexus_name(),
+                    &first_type,
+                    result,
+                    args[0].span,
+                )?;
+                Ok(result.clone())
             }
             WindowAggregateFunction::ApproxQuantile
-            | WindowAggregateFunction::Avg
             | WindowAggregateFunction::PercentileLinearHistogram
             | WindowAggregateFunction::StddevPop
             | WindowAggregateFunction::StddevSamp
@@ -1723,11 +1740,7 @@ impl Compiler {
                     return self.infer_expr_type_expected(arg, expected);
                 }
                 if let FunctionName::WindowAggregate(invocation) = function {
-                    return self.injected_window_aggregate_call_type(
-                        invocation.function,
-                        args,
-                        expr.span,
-                    );
+                    return self.injected_window_aggregate_call_type(invocation, args, expr.span);
                 }
                 if let FunctionName::ReadHeader | FunctionName::ReadHeaders = function {
                     return self.injected_header_call_type(function, args, expr.span);
@@ -2079,10 +2092,9 @@ impl Compiler {
                 if let FunctionName::First
                 | FunctionName::Last
                 | FunctionName::Nth
-                | FunctionName::Sum
+                | FunctionName::Total(_)
                 | FunctionName::Min
                 | FunctionName::Max
-                | FunctionName::Mean
                 | FunctionName::ListStatistic(_) = function
                 {
                     return Ok(true);
@@ -2675,11 +2687,8 @@ impl Compiler {
                     return Ok(dst);
                 }
                 if let FunctionName::WindowAggregate(invocation) = function {
-                    let output_type = self.injected_window_aggregate_call_type(
-                        invocation.function,
-                        args,
-                        expr.span,
-                    )?;
+                    let output_type =
+                        self.injected_window_aggregate_call_type(invocation, args, expr.span)?;
                     let dst = self.alloc_temp(RegisterType::from_data_type(&output_type).verified(
                         "type inference above rejected every data type that has no register type",
                     ));
@@ -4253,7 +4262,7 @@ fn fold_builtin_call(function: &FunctionName, args: &[FoldedValue]) -> Option<Fo
         | FunctionName::ILike
         | FunctionName::ContainsAny
         | FunctionName::NormalizeNfc
-        | FunctionName::Sum
+        | FunctionName::Total(_)
         | FunctionName::Last
         | FunctionName::First
         | FunctionName::Count
@@ -4326,7 +4335,6 @@ fn fold_builtin_call(function: &FunctionName, args: &[FoldedValue]) -> Option<Fo
         | FunctionName::ListRange
         | FunctionName::Min
         | FunctionName::Max
-        | FunctionName::Mean
         | FunctionName::ListAdd
         | FunctionName::ListSub
         | FunctionName::ListMul

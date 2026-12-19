@@ -444,9 +444,8 @@ use branch_lru_state::{
 };
 use branch_runtime::{
     BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedBatchWaitContext,
-    MaterializedDomainHandles, ParkedMaterializedBatch, PendingMaterializedBatch, RouteStop,
-    branch_lru_placement, flush_branch_junction, persist_branch_lru_snapshot,
-    publish_branch_lru_snapshot,
+    MaterializedDomainHandles, PendingMaterializedBatch, RouteStop, branch_lru_placement,
+    flush_branch_junction, persist_branch_lru_snapshot, publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
 #[cfg(test)]

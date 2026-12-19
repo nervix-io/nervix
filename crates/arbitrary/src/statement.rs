@@ -1025,6 +1025,7 @@ impl Arbitrary<'_> {
                     arguments: vec![Expression::Literal(Literal::String(
                         self.non_empty_string(),
                     ))],
+                    result_type: None,
                 }),
                 right: Box::new(Expression::Literal(Literal::String(
                     self.non_empty_string(),

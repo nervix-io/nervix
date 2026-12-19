@@ -125,6 +125,7 @@ fn a_measure_calling_a_function_the_payload_does_not_determine_is_refused() {
     let now = Expression::Call {
         function: BuiltinFunctionName::parse("now").assured("now is a builtin name"),
         arguments: Vec::new(),
+        result_type: None,
     };
     let measure = Expression::Conversion {
         expression: Box::new(now),
