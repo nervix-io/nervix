@@ -77,8 +77,8 @@ use nervix_connector::{
 };
 use nervix_dns::{AddressAttempt, DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ExternalErrorCode, HttpHeaderLimits, HttpMethod,
-    HttpRequestHeader, HttpResponseOutcome, HttpResponseRules, HttpTarget,
+    ClientConfigEntry, ExternalErrorCode, HttpHeaderLimits, HttpMethod, HttpRequestHeader,
+    HttpResponseOutcome, HttpResponseRules, HttpTarget,
 };
 use nervix_primitives::{
     net::TcpStream,
@@ -95,11 +95,10 @@ use url::{Host, Position, Url};
 
 use self::response::FinalResponse;
 use super::{
+    HTTP,
     headers::declared_headers,
     transport::{ClientTransport, RedirectAnswer, Redirects},
 };
-
-const HTTP_EMITTER: &str = "HTTP";
 
 /// How many times its name lookup's share goes into what a request has of its attempt's
 /// `timeout_ms`: the fixed share the HTTP REQUEST declaration publishes, so whatever the name
@@ -166,7 +165,7 @@ impl SentHead {
     ) -> EmitterStartResult<Self> {
         let headers = declared_headers(&head.headers, config, limits).change_context(
             EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             },
         )?;
         Ok(Self {
@@ -321,7 +320,7 @@ impl HttpRequestEmitter {
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
         let dns = host.dns().change_context(EmitterOpenError::Initialize {
-            connector: HTTP_EMITTER,
+            connector: HTTP.keyword(),
         })?;
         let tls_policy = host.tls_policy();
         let mut emitter = Self::prepare_client(config, dns, &tls_policy)?;
@@ -342,27 +341,23 @@ impl HttpRequestEmitter {
         let responses = config.responses;
         let transport = ClientTransport::declared(&config.config).change_context(
             EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             },
         )?;
-        let proxy = HttpClientConfig::new(
-            &config.config,
-            ConnectorKind::Http.keyword(),
-            &dns,
-            tls_policy,
-        )
-        .proxy()
-        .change_context(EmitterOpenError::InvalidConfiguration {
-            connector: HTTP_EMITTER,
-        })?;
-        let http2_windows = Http2Windows::read(&config.config, ConnectorKind::Http.keyword())
+        let proxy = HttpClientConfig::new(&config.config, HTTP.keyword(), &dns, tls_policy)
+            .proxy()
             .change_context(EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             })?;
+        let http2_windows = Http2Windows::read(&config.config, HTTP.keyword()).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: HTTP.keyword(),
+            },
+        )?;
         let tls = RustlsClientConfigProvider::new(&config.config, tls_policy)
             .build_with_default_roots()
             .change_context(EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             })?;
         // rustls requires a standard Arc. An endpoint's TLS chooses the HTTP version among those
         // offered; a proxy's carries HTTP/1.1, which tunnels and forwarded requests speak.
@@ -757,7 +752,7 @@ impl HttpRequestEmitter {
     fn server_name(url: &Url) -> HttpAttemptResult<ServerName<'static>> {
         match url.host() {
             Some(Host::Domain(domain)) => ServerName::try_from(domain.to_owned())
-                .map_err(|_| Report::new(HttpAttemptError::Destination)),
+                .map_err(|error| Report::new(error).change_context(HttpAttemptError::Destination)),
             Some(Host::Ipv4(address)) => Ok(ServerName::from(address)),
             Some(Host::Ipv6(address)) => Ok(ServerName::from(address)),
             None => Err(Report::new(HttpAttemptError::Destination)),
@@ -841,7 +836,7 @@ impl HttpRequestEmitter {
         Self::write_failure(
             error,
             EmitterWriteError::Publish {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             },
         )
     }
@@ -931,7 +926,7 @@ impl nervix_connector::HttpRequestEmitter for HttpRequestEmitter {
                     outcome.fail(Self::write_failure(
                         error,
                         EmitterWriteError::Misconfigured {
-                            connector: HTTP_EMITTER,
+                            connector: HTTP.keyword(),
                         },
                     ));
                     return outcome;

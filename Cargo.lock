@@ -7919,6 +7919,7 @@ dependencies = [
  "error-stack",
  "faster-hex",
  "jsonwebtoken",
+ "libc",
  "meticulous",
  "nervix-crypto-policy",
  "nervix-primitives",
@@ -7926,6 +7927,7 @@ dependencies = [
  "rustls",
  "serde",
  "sha2 0.10.9",
+ "signal-hook 0.4.6",
  "thiserror 2.0.21",
  "zeroize",
 ]

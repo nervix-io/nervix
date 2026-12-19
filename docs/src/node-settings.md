@@ -573,6 +573,10 @@ the time the process has to exit once its terminal teardown has finished, two se
 default, counted from the end of its save, which has no limit of its own; [Shutdown And
 Recovery](shutdown.md#the-shutdown-timeout) describes both, and [Process
 Exit](shutdown.md#process-exit) the exit.
+`--shutdown-fatal-timeout` (`NERVIX_SHUTDOWN_FATAL_TIMEOUT`) bounds the whole process after
+the first fatal service failure. Its default is `30s`. The startup log names the resolved
+setting, and `DESCRIBE CLUSTER` reports it for each admitted node. It is a node capability set
+at startup. [Fatal Shutdown](shutdown.md#fatal-shutdown) covers the phases and exit status.
 
 The complete parameter record stays allocation-free and `Copy`. Its validated parameter projection stores
 whole seconds and subsecond nanoseconds in eight bytes; every permitted duration, through
@@ -1726,7 +1730,7 @@ describes, defaults included.
 | `--transaction-idle-timeout`, `--transaction-tombstone-retention`, `--transaction-max-statements`, `--transaction-max-source-bytes`, `--transaction-max-open` | cluster parameter | transaction limits |
 | `--command-retry-validity`, `--command-outcome-retention-capacity` | cluster parameter | command execution |
 | `--memory-high-watermark`, `--memory-low-watermark`, `--memory-pressure-check-interval`, `--memory-pressure-resume-jitter` | node capability | memory pressure |
-| `--shutdown-timeout`, `--shutdown-task-grace-period` | node capability | shutdown |
+| `--shutdown-timeout`, `--shutdown-fatal-timeout`, `--shutdown-task-grace-period` | node capability | shutdown |
 | `--resource-max-archive-bytes`, `--resource-max-extracted-bytes`, `--resource-max-file-count` | cluster parameter | resources |
 | `--node-trace-export-sample-ratio`, `--node-trace-export-timeout`, `--node-trace-export-interval`, `--node-trace-export-queue-capacity`, `--node-trace-export-batch-spans` | node capability | trace export |
 | `--web-console-request-timeout`, `--web-console-connect-timeout`, `--web-console-retry-backoff`, `--web-console-retry-max-backoff`, `--web-console-restoration-backoff`, `--web-console-restore-frame-capacity` | node capability | [web console pacing](#web-console-pacing) |
@@ -2159,6 +2163,19 @@ The compiler accepts this contract on a constant, including an associated consta
 `fixed` kind and one nonempty reason. Duplicate, malformed and misplaced contracts fail. The
 source scanner validates the gate before excluding a constant, including inactive code. The
 reason remains reviewed evidence; neither parser nor compiler proves its prose true.
+
+An embedded library's own default can fix a value as well. Nervix sets every bound a library would
+otherwise choose itself, and unless how Nervix drives the library on one path calls for another
+value, that bound's default is the library's own at the release Nervix pins, with the release and
+the library's name for the default as its reason. A path departs from it only for a reason of its
+own, as the interconnect does for its small DATA frame budget, never for ingestors or emitters in
+general. A setting that exists stays configurable; only its default moves from the library into
+Nervix, as the native client's and the gRPC listener's HTTP/2 settings took h2's values. A
+dependency upgrade that moves a library default revises every Nervix default copied from it. The
+interconnect's HTTP/2 connections take three such values from h2: five seconds of memory for each
+stream a node reset, at most twice the streams a peer may open at once and at least 50 such streams
+remembered, and a 4,096-byte HPACK header table ([Declared Transport
+Policy](interconnect.md#declared-transport-policy)).
 
 The one-minute and fifteen-minute metric EMA windows, their decay conversion, the steps of the
 percentile windows, the unit and precision of the HDR histograms that metric snapshots carry, the
