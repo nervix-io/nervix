@@ -15,15 +15,17 @@
     )
 )]
 
-#[cfg(all(test, not(any(feature = "shuttle", feature = "loom"))))]
+#[cfg(all(
+    test,
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "loom"))
+))]
 use std::time::Duration;
 
 use ahash::{HashMap, HashSet};
 use error_stack::{Report, ResultExt as _};
-use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{
-    Cancellation, Cancelled, CpuForm, CpuSemaphore, ExecutionError, MemoryClass, Reservation,
-};
+use meticulous::OptionExt as _;
+use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, MemoryClass};
 use nervix_models::{
     CreateInferencer, CreateLookup, DomainName, DomainPace, InferencerName,
     InferencerTensorDimension, InferencerTensorSchema, IngestorName, LookupName, Model, ModelKind,
@@ -700,14 +702,11 @@ impl SessionServiceImpl {
             model_file = %processor.file,
             "ONNX metadata inspection waiting for bulk memory"
         );
-        // Native initialization and the model's load, optimization and release stay on this
-        // admitted worker. The reservation is one bulk chunk of this node's executor and covers the
-        // bounded image buffer; ORT owns its heap.
+        // The model's load, optimization and release stay on this admitted worker, in the ONNX
+        // Runtime environment the node loaded when it started: the inspection loads no library.
+        // ORT owns its heap, so the job is admitted with a token.
         let reservation = executor
-            .reserve(
-                MemoryClass::Bulk,
-                executor.limits().bulk_chunk_bytes.as_u64(),
-            )
+            .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context_lazy(|| InferencerBindingValidationError::InspectionTask {
                 node: processor.name.clone(),
@@ -722,34 +721,17 @@ impl SessionServiceImpl {
             .run(
                 CpuForm::Behind(CpuSemaphore::Control),
                 reservation,
-                move |charge, cancellation| {
+                move |_charge, cancellation| {
                     tracing::debug!(
                         node = %processor_name,
                         model_file = %processor_file,
                         "ONNX metadata inspection worker started"
                     );
-                    let configured_image = crate::runtime::onnx_runtime_library_path()
-                        .change_context_lazy(|| {
-                            InferencerBindingValidationError::SessionBuilder {
-                                node: processor_name.clone(),
-                            }
-                        })?;
-                    tracing::debug!(
-                        node = %processor_name,
-                        model_file = %processor_file,
-                        "ONNX metadata native image preparing"
-                    );
-                    Self::prepare_onnx_metadata_image(&configured_image, &charge, cancellation)
-                        .change_context_lazy(|| {
-                            InferencerBindingValidationError::InspectionCancelled {
-                                node: processor_name.clone(),
-                            }
-                        })?;
-                    tracing::debug!(
-                        node = %processor_name,
-                        model_file = %processor_file,
-                        "ONNX metadata native image preparation ended"
-                    );
+                    cancellation.check().change_context_lazy(|| {
+                        InferencerBindingValidationError::InspectionCancelled {
+                            node: processor_name.clone(),
+                        }
+                    })?;
                     Self::inspect_onnx_model_metadata(&processor_name, &processor_file, &path)
                 },
             )
@@ -774,65 +756,6 @@ impl SessionServiceImpl {
                 Err(error.change_context(failure))
             }
         }
-    }
-
-    /// Reading a shared library on demand follows native call order, which can fault unrelated
-    /// code pages one at a time during global and kernel-registry initialization. Read an explicit
-    /// image sequentially on the same admitted worker before entering that initialization.
-    ///
-    /// This is advisory I/O. The shared environment selects the allowed path and the external
-    /// loader owns load errors. Preparation stays inside the inspection's deadline.
-    fn prepare_onnx_metadata_image(
-        path: &std::path::Path,
-        charge: &Reservation,
-        cancellation: &Cancellation,
-    ) -> Result<(), Cancelled> {
-        cancellation.check()?;
-        if !path.is_absolute() {
-            return cancellation.check();
-        }
-        let mut image = match std::fs::File::open(path) {
-            Ok(image) => image,
-            Err(error) => {
-                tracing::debug!(
-                    ?error,
-                    "ONNX native image read hint could not open its file"
-                );
-                return cancellation.check();
-            }
-        };
-        if !matches!(image.metadata(), Ok(metadata) if metadata.is_file()) {
-            return cancellation.check();
-        }
-        Self::read_onnx_metadata_image(&mut image, charge, cancellation)?;
-        Ok(())
-    }
-
-    /// Reads `image` to its end through a buffer as large as `charge`, the job's whole memory
-    /// charge, checking `cancellation` before every read.
-    fn read_onnx_metadata_image(
-        image: &mut impl std::io::Read,
-        charge: &Reservation,
-        cancellation: &Cancellation,
-    ) -> Result<(), Cancelled> {
-        cancellation.check()?;
-        let buffer_bytes = usize::try_from(charge.bytes()).assured(
-            "a reservation holds at most u32::MAX bytes, which fits every supported usize",
-        );
-        let mut buffer = vec![0; buffer_bytes];
-        loop {
-            cancellation.check()?;
-            match image.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(error) => {
-                    tracing::debug!(?error, "ONNX native image read hint ended before EOF");
-                    break;
-                }
-            }
-        }
-        cancellation.check()
     }
 
     fn inspect_onnx_model_metadata(
@@ -927,6 +850,7 @@ impl SessionServiceImpl {
 
 #[cfg(test)]
 mod tests {
+    use meticulous::ResultExt as _;
     use nervix_models::{
         AckMode, InferencerTensorElementType, InferencerTensorRepresentation, NodeParametrization,
         ProcessorInputs, ProcessorOutputs,
@@ -943,195 +867,7 @@ mod tests {
     #[test]
     fn deloxide_onnx_metadata_inspection() {
         run_metadata_inspection(released_control_permits_model_preflights());
-        metadata_image_reads_use_a_bounded_buffer_and_leave_load_errors_to_the_loader();
-        cancelling_image_preparation_stops_before_the_next_read_and_releases_its_charge();
-        image_preparation_preserves_the_external_loaders_path_and_error_ownership();
         a_model_inspection_bounds_its_wait_for_bulk_memory();
-    }
-
-    #[cfg(not(any(feature = "shuttle", feature = "loom")))]
-    #[nervix_primitives::test]
-    async fn metadata_image_reads_use_a_bounded_buffer_and_leave_load_errors_to_the_loader() {
-        struct Image {
-            bytes: std::io::Cursor<Vec<u8>>,
-            requests: Vec<usize>,
-            interrupted: bool,
-            fail: bool,
-        }
-        impl std::io::Read for Image {
-            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-                self.requests.push(buffer.len());
-                if !self.interrupted {
-                    self.interrupted = true;
-                    return Err(std::io::ErrorKind::Interrupted.into());
-                }
-                if self.fail {
-                    return Err(std::io::ErrorKind::PermissionDenied.into());
-                }
-                std::io::Read::read(&mut self.bytes, buffer)
-            }
-        }
-        for fail in [false, true] {
-            let executor = nervix_execution::Executor::default();
-            let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64();
-            let size = usize::try_from(chunk_bytes).assured("the bulk chunk fits this target");
-            let charge = executor
-                .try_reserve(MemoryClass::Bulk, chunk_bytes)
-                .assured("one image buffer fits the bulk budget");
-            let image = executor
-                .run(
-                    CpuForm::Behind(CpuSemaphore::Control),
-                    charge,
-                    move |charge, cancellation| {
-                        let mut image = Image {
-                            bytes: std::io::Cursor::new(vec![9; size * 2 + 1]),
-                            requests: Vec::new(),
-                            interrupted: false,
-                            fail,
-                        };
-                        SessionServiceImpl::read_onnx_metadata_image(
-                            &mut image,
-                            &charge,
-                            cancellation,
-                        )
-                        .assured("a read hint does not replace native loader error ownership");
-                        image
-                    },
-                )
-                .await
-                .assured("the image read fits its admitted job");
-            assert!(!image.requests.is_empty());
-            assert!(
-                image
-                    .requests
-                    .iter()
-                    .all(|request| *request > 0 && *request <= size)
-            );
-            assert_eq!(
-                image.bytes.position(),
-                if fail {
-                    0
-                } else {
-                    (size * 2 + 1)
-                        .try_into()
-                        .assured("bounded fixture length fits u64")
-                }
-            );
-            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
-        }
-    }
-
-    #[cfg(not(any(feature = "shuttle", feature = "loom")))]
-    #[nervix_primitives::test]
-    async fn cancelling_image_preparation_stops_before_the_next_read_and_releases_its_charge() {
-        use nervix_primitives::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-            blocking::mpsc,
-            oneshot,
-        };
-        enum ReadState {
-            Held {
-                entered: oneshot::Sender<()>,
-                release: mpsc::Receiver<()>,
-            },
-            Released,
-        }
-        struct Image {
-            state: ReadState,
-            reads: Arc<AtomicUsize>,
-        }
-        impl std::io::Read for Image {
-            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-                self.reads.fetch_add(1, Ordering::Relaxed);
-                match std::mem::replace(&mut self.state, ReadState::Released) {
-                    ReadState::Held { entered, release } => {
-                        entered
-                            .send(())
-                            .assured("the cancelling caller awaits worker entry");
-                        release
-                            .recv()
-                            .assured("the cancelling caller releases this read");
-                    }
-                    ReadState::Released => panic!("a cancelled preparation attempted another read"),
-                }
-                Ok(buffer.len())
-            }
-        }
-        let executor = nervix_execution::Executor::default();
-        let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64();
-        let charge = executor
-            .try_reserve(MemoryClass::Bulk, chunk_bytes)
-            .assured("one image buffer fits the bulk budget");
-        let reads = Arc::new(AtomicUsize::new(0));
-        let image_reads = reads.clone();
-        let (entered, reading) = oneshot::channel();
-        let (release, released) = mpsc::channel();
-        let (finished, cancellation) = oneshot::channel();
-        let worker = executor.clone();
-        let awaiting = nervix_primitives::task::spawn(async move {
-            worker
-                .run(
-                    CpuForm::Behind(CpuSemaphore::Control),
-                    charge,
-                    move |charge, signal| {
-                        let mut image = Image {
-                            state: ReadState::Held {
-                                entered,
-                                release: released,
-                            },
-                            reads: image_reads,
-                        };
-                        let outcome = SessionServiceImpl::read_onnx_metadata_image(
-                            &mut image, &charge, signal,
-                        );
-                        finished
-                            .send(outcome)
-                            .assured("the cancelling caller observes the worker's outcome");
-                    },
-                )
-                .await
-        });
-        reading
-            .await
-            .assured("the preparation entered its first bounded read");
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, chunk_bytes);
-        awaiting.abort();
-        assert!(
-            awaiting
-                .await
-                .expect_err("the awaiting job was aborted")
-                .is_cancelled()
-        );
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, chunk_bytes);
-        release
-            .send(())
-            .assured("the admitted worker still owns its read");
-        assert_eq!(
-            cancellation
-                .await
-                .assured("the worker reported its cancellation"),
-            Err(Cancelled)
-        );
-        assert_eq!(reads.load(Ordering::Relaxed), 1);
-        nervix_primitives::time::timeout(Duration::from_secs(30), async {
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let snapshot = executor.snapshot();
-                if snapshot.control.completed == 1
-                    && snapshot.control.running == 0
-                    && snapshot.bulk_memory.reserved_bytes == 0
-                {
-                    break;
-                }
-                nervix_primitives::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the cancelled read returns its worker and charge");
-        assert_eq!(executor.snapshot().control.running, 0);
-        assert_eq!(executor.snapshot().control.waiting, 0);
-        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
     }
 
     #[cfg(all(feature = "testing", not(any(feature = "shuttle", feature = "loom"))))]
@@ -1180,44 +916,6 @@ mod tests {
         drop(held);
         assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
         let _ = std::fs::remove_dir_all(&path);
-    }
-
-    #[cfg(not(any(feature = "shuttle", feature = "loom")))]
-    #[nervix_primitives::test]
-    async fn image_preparation_preserves_the_external_loaders_path_and_error_ownership() {
-        let directory = tempfile::tempdir().assured("the image hint fixture has a directory");
-        let image = directory.path().join("native-image");
-        std::fs::write(&image, vec![1; 20_000]).assured("the fixture writes its private image");
-        for configured in [
-            std::path::PathBuf::from("native-image"),
-            directory.path().join("unavailable-image"),
-            directory.path().to_path_buf(),
-            image.clone(),
-        ] {
-            let executor = nervix_execution::Executor::default();
-            let charge = executor
-                .try_reserve(
-                    MemoryClass::Bulk,
-                    executor.limits().bulk_chunk_bytes.as_u64(),
-                )
-                .assured("one preparation buffer fits the bulk budget");
-            executor
-                .run(
-                    CpuForm::Behind(CpuSemaphore::Control),
-                    charge,
-                    move |charge, cancellation| {
-                        SessionServiceImpl::prepare_onnx_metadata_image(
-                            &configured,
-                            &charge,
-                            cancellation,
-                        )
-                        .assured("the loader owns path selection and image load failures");
-                    },
-                )
-                .await
-                .assured("the preparation job completes");
-            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
-        }
     }
 
     #[cfg(all(feature = "testing", not(any(feature = "shuttle", feature = "loom"))))]
@@ -1519,15 +1217,15 @@ mod tests {
         }
 
         // A fresh process prevents another parallel test's runtime or database threads from
-        // changing this count. Create the process's ONNX environment before the observation; no
-        // session has been loaded and no ONNX operator pool has been created yet.
+        // changing this count. Load ONNX Runtime as a node's startup does before the observation:
+        // the load creates the process's environment and its first session, and no model session
+        // has been loaded and no ONNX operator pool has been created yet.
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(std::io::sink)
             .try_init()
             .assured("the isolated owner regression has installed no other tracing subscriber");
-        crate::runtime::onnx_environment()
-            .assured("ONNX Runtime creates the process's environment");
+        crate::runtime::loaded_onnx_environment();
         let before = std::fs::read_dir("/proc/self/task")
             .assured("Linux exposes the current process's tasks")
             .count();
@@ -1643,6 +1341,7 @@ mod tests {
 
     #[test]
     fn unusable_onnx_content_preserves_the_inspection_cause() {
+        crate::runtime::loaded_onnx_environment();
         let directory = tempfile::tempdir().expect("the fixture directory is created");
         let path = directory.path().join("model.onnx");
         std::fs::write(&path, b"not an ONNX model").expect("the fixture is written");

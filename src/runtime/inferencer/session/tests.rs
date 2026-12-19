@@ -130,6 +130,8 @@ async fn prepared(
     mode: InferencerExecutionMode,
     state: Option<&InferencerStatePlan>,
 ) -> Arc<PreparedInference> {
+    // The test stands for a node that loaded ONNX Runtime when it started.
+    crate::runtime::loaded_onnx_environment();
     Arc::new(
         PreparedInference::prepare(
             executor,
@@ -287,6 +289,7 @@ async fn identity_keeping(
     executor: &Executor,
     working_memory: nervix_models::InferencerWorkingMemory,
 ) -> PreparedInference {
+    crate::runtime::loaded_onnx_environment();
     let matrix = vec![fixed(2), fixed(3)];
     PreparedInference::prepare(
         executor,
