@@ -24,9 +24,8 @@ use meticulous::ResultExt as _;
 pub use nervix_decimal::{
     BytesRefusal as DecimalBytesRefusal, DecimalDigits, DecimalValue, DecimalWidth,
     DigitsRefusal as DecimalDigitsRefusal, RescaleRefusal as DecimalRescaleRefusal,
-    TextRefusal as DecimalTextRefusal, UnscaledBytes as DecimalUnscaledBytes,
-    ValueRefusal as DecimalValueRefusal, compare_unscaled as compare_decimal_unscaled,
-    compare_unscaled_i128 as compare_decimal_unscaled_i128, i256,
+    ScaleComparison as DecimalScaleComparison, TextRefusal as DecimalTextRefusal,
+    UnscaledBytes as DecimalUnscaledBytes, ValueRefusal as DecimalValueRefusal, i256,
 };
 use rkyv::{
     Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize,

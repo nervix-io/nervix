@@ -316,8 +316,8 @@ pub use connector::{NATS_MAX_MESSAGE_SIZE_KEY, NATS_MAX_PULL_BYTES_KEY};
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
 pub use decimal_type::{
     DecimalBytesRefusal, DecimalDigits, DecimalDigitsRefusal, DecimalRescaleRefusal,
-    DecimalTextRefusal, DecimalType, DecimalUnscaledBytes, DecimalValue, DecimalValueRefusal,
-    DecimalWidth, compare_decimal_unscaled, compare_decimal_unscaled_i128, i256,
+    DecimalScaleComparison, DecimalTextRefusal, DecimalType, DecimalUnscaledBytes, DecimalValue,
+    DecimalValueRefusal, DecimalWidth, i256,
 };
 pub use domain_clock::{
     DomainAdmissionWindow, DomainClockAdvancement, DomainClockAuthority,

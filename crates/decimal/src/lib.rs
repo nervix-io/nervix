@@ -193,12 +193,8 @@ impl DecimalValue {
     /// How the number this value holds compares with the number `other` holds, whatever the digits
     /// of each.
     pub fn compare(&self, other: &Self) -> Ordering {
-        compare_unscaled(
-            self.unscaled,
-            self.digits.scale,
-            other.unscaled,
-            other.digits.scale,
-        )
+        ScaleComparison::new(self.digits.scale, other.digits.scale)
+            .compare(self.unscaled, other.unscaled)
     }
 
     /// The same number in `digits`, or a refusal when a digit after the point would be lost or the
@@ -428,37 +424,67 @@ pub enum BytesRefusal {
     TooManyDigits { precision: u8 },
 }
 
-/// How the number `left` units of the `left_scale`-th digit after the point compares with the
-/// number `right` units of the `right_scale`-th, exactly, for any two unscaled values.
+/// How unscaled values of one scale compare with unscaled values of another, as the numbers they
+/// hold, resolved once for every pair a caller compares.
 ///
-/// The value of the smaller scale moves to the larger one. Where that multiplication overflows 256
-/// bits, the moved value lies outside every number 256 bits hold, the other included, so its sign
-/// decides.
-pub fn compare_unscaled(left: i256, left_scale: u8, right: i256, right_scale: u8) -> Ordering {
-    match left_scale.cmp(&right_scale) {
-        Ordering::Equal => left.cmp(&right),
-        Ordering::Less => compare_moved(left, right_scale.abs_diff(left_scale), right),
-        Ordering::Greater => compare_moved(right, left_scale.abs_diff(right_scale), left).reverse(),
+/// Values of one scale compare as integers. Of two scales, the value of the smaller one moves to the
+/// larger by one multiplication, whose factor every pair shares. Where that multiplication overflows
+/// 256 bits, the moved value lies outside every number 256 bits hold, the other included, so its
+/// sign decides.
+#[derive(Debug, Clone, Copy)]
+pub struct ScaleComparison(Alignment);
+
+/// What brings the two values of a comparison to one scale.
+#[derive(Debug, Clone, Copy)]
+enum Alignment {
+    /// Both count units of the same digit after the point.
+    Shared,
+    /// The left value has fewer digits after the point, and `factor` moves it to the right's scale.
+    LeftMoves { factor: i256 },
+    /// The right value has fewer digits after the point, and `factor` moves it to the left's scale.
+    RightMoves { factor: i256 },
+}
+
+impl ScaleComparison {
+    /// The comparison of values with `left_scale` digits after the point, each with one of
+    /// `right_scale`.
+    pub fn new(left_scale: u8, right_scale: u8) -> Self {
+        let alignment = match left_scale.cmp(&right_scale) {
+            Ordering::Equal => Alignment::Shared,
+            Ordering::Less => Alignment::LeftMoves {
+                factor: power_of_ten(right_scale.abs_diff(left_scale)),
+            },
+            Ordering::Greater => Alignment::RightMoves {
+                factor: power_of_ten(left_scale.abs_diff(right_scale)),
+            },
+        };
+        Self(alignment)
+    }
+
+    /// How the number `left` holds compares with the number `right` holds.
+    pub fn compare(self, left: i256, right: i256) -> Ordering {
+        match self.0 {
+            Alignment::Shared => left.cmp(&right),
+            Alignment::LeftMoves { factor } => compare_moved(left, factor, right),
+            Alignment::RightMoves { factor } => compare_moved(right, factor, left).reverse(),
+        }
+    }
+
+    /// [`Self::compare`] for two unscaled values that 128 bits hold, which compare without widening
+    /// when their scales agree.
+    pub fn compare_i128(self, left: i128, right: i128) -> Ordering {
+        match self.0 {
+            Alignment::Shared => left.cmp(&right),
+            Alignment::LeftMoves { .. } | Alignment::RightMoves { .. } => {
+                self.compare(i256::from_i128(left), i256::from_i128(right))
+            }
+        }
     }
 }
 
-/// [`compare_unscaled`] for two unscaled values that 128 bits hold, comparing them without widening
-/// when their scales agree.
-pub fn compare_unscaled_i128(left: i128, left_scale: u8, right: i128, right_scale: u8) -> Ordering {
-    if left_scale == right_scale {
-        return left.cmp(&right);
-    }
-    compare_unscaled(
-        i256::from_i128(left),
-        left_scale,
-        i256::from_i128(right),
-        right_scale,
-    )
-}
-
-/// How `value` times ten to the power `shift` compares with `other`.
-fn compare_moved(value: i256, shift: u8, other: i256) -> Ordering {
-    match value.checked_mul(power_of_ten(shift)) {
+/// How `value` times `factor`, a positive power of ten, compares with `other`.
+fn compare_moved(value: i256, factor: i256, other: i256) -> Ordering {
+    match value.checked_mul(factor) {
         Some(moved) => moved.cmp(&other),
         None if value.is_negative() => Ordering::Less,
         None => Ordering::Greater,

@@ -26,8 +26,7 @@ use bolero::TypeGenerator;
 use meticulous::{OptionExt as _, ResultExt as _};
 
 use crate::{
-    BytesRefusal, DecimalDigits, DecimalValue, RescaleRefusal, TextRefusal, compare_unscaled,
-    compare_unscaled_i128, i256,
+    BytesRefusal, DecimalDigits, DecimalValue, RescaleRefusal, ScaleComparison, TextRefusal, i256,
 };
 
 /// Digits drawn from any byte pair: a precision of 1 to 76 and a scale of 0 to it.
@@ -377,27 +376,12 @@ fn bolero_values_of_any_digits_compare_as_big_integers_do() {
                 expected.reverse(),
                 "{right} against {left}"
             );
-            assert_eq!(
-                compare_unscaled(
-                    left.unscaled(),
-                    left.digits().scale(),
-                    right.unscaled(),
-                    right.digits().scale()
-                ),
-                expected
-            );
+            let scales = ScaleComparison::new(left.digits().scale(), right.digits().scale());
+            assert_eq!(scales.compare(left.unscaled(), right.unscaled()), expected);
             if let (Some(narrow_left), Some(narrow_right)) =
                 (left.unscaled_i128(), right.unscaled_i128())
             {
-                assert_eq!(
-                    compare_unscaled_i128(
-                        narrow_left,
-                        left.digits().scale(),
-                        narrow_right,
-                        right.digits().scale()
-                    ),
-                    expected
-                );
+                assert_eq!(scales.compare_i128(narrow_left, narrow_right), expected);
             }
         });
 }

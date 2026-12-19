@@ -11,8 +11,10 @@
 //!
 //! Arrow's own comparison kernels refuse two decimals of different digits, and compare two of the
 //! same digits only. Here the numbers compare exactly whatever the digits of each: `19.90` with two
-//! digits after the point equals `19.9000` with four. Equality is null-safe, as every `=` of the VM
-//! is, and an ordering is null where either side is.
+//! digits after the point equals `19.9000` with four. What brings the two scales together is
+//! resolved once per batch, so a row costs one integer comparison, and one multiplication more when
+//! the scales differ. Equality is null-safe, as every `=` of the VM is, and an ordering is null
+//! where either side is.
 
 #![cfg_attr(
     nervix_lint,
@@ -26,9 +28,7 @@ use std::cmp::Ordering;
 
 use arrow_array::{Array, BooleanArray, Decimal128Array, Decimal256Array};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
-use nervix_models::{
-    DecimalType, DecimalValue, compare_decimal_unscaled, compare_decimal_unscaled_i128, i256,
-};
+use nervix_models::{DecimalScaleComparison, DecimalType, DecimalValue, i256};
 
 use crate::{batch::TypedArray, operand::Operand, program::BinaryOp, semantics::Equality};
 
@@ -77,30 +77,29 @@ impl DecimalOperand<'_> {
     }
 }
 
-/// How the numbers `left` and `right` hold at `row` compare, both present there.
-fn ordering_at(left: DecimalOperand<'_>, right: DecimalOperand<'_>, row: usize) -> Ordering {
+/// How the numbers `left` and `right` hold at `row` compare, both present there. `scales` is the
+/// comparison of the two operands' scales.
+fn ordering_at(
+    scales: DecimalScaleComparison,
+    left: DecimalOperand<'_>,
+    right: DecimalOperand<'_>,
+    row: usize,
+) -> Ordering {
     match (left, right) {
         (
             DecimalOperand::Narrow {
                 values: left_values,
-                scale: left_scale,
+                ..
             },
             DecimalOperand::Narrow {
                 values: right_values,
-                scale: right_scale,
+                ..
             },
-        ) => compare_decimal_unscaled_i128(
+        ) => scales.compare_i128(
             left_values.array().value(left_values.index(row)),
-            left_scale,
             right_values.array().value(right_values.index(row)),
-            right_scale,
         ),
-        _ => compare_decimal_unscaled(
-            left.wide_value(row),
-            left.scale(),
-            right.wide_value(row),
-            right.scale(),
-        ),
+        _ => scales.compare(left.wide_value(row), right.wide_value(row)),
     }
 }
 
@@ -114,12 +113,13 @@ pub(crate) fn compare(
     op: BinaryOp,
     rows: usize,
 ) -> Option<BooleanArray> {
+    let scales = DecimalScaleComparison::new(left.scale(), right.scale());
     if let Some(equality) = op.equality() {
         // Null-safe: two nulls are equal, a null and a value unequal.
         let values = BooleanBuffer::collect_bool(rows, |row| {
             let equal = match (left.is_null(row), right.is_null(row)) {
                 (true, true) => true,
-                (false, false) => ordering_at(left, right, row) == Ordering::Equal,
+                (false, false) => ordering_at(scales, left, right, row) == Ordering::Equal,
                 (true, false) | (false, true) => false,
             };
             match equality {
@@ -148,7 +148,7 @@ pub(crate) fn compare(
     };
     let validity = &left.validity(rows) & &right.validity(rows);
     let values = BooleanBuffer::collect_bool(rows, |row| {
-        validity.value(row) && holds(ordering_at(left, right, row))
+        validity.value(row) && holds(ordering_at(scales, left, right, row))
     });
     Some(BooleanArray::new(values, Some(NullBuffer::new(validity))))
 }
