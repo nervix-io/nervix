@@ -33,7 +33,9 @@ const _: () = assert!(matches!(
 fn connector_reading(reading: HttpBodyReading) -> HttpPollResponse {
     match reading {
         HttpBodyReading::Whole { max_body_size } => HttpPollResponse::Whole { max_body_size },
-        HttpBodyReading::ValueByValue { .. } => HttpPollResponse::ValueByValue,
+        HttpBodyReading::ValueByValue { max_value_size } => {
+            HttpPollResponse::ValueByValue { max_value_size }
+        }
     }
 }
 
@@ -71,6 +73,7 @@ impl IngestorComposition for HttpRequestIngestorStartPlan {
             headers: self.headers,
             header_limits: unit.runtime.cluster_parameters().http_header_limits(),
             response: connector_reading(self.response),
+            responses: self.responses,
         })
     }
 }

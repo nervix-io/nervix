@@ -171,6 +171,11 @@ Feature: Generator node
       };
       CREATE HTTP REQUEST EMITTER published FROM generated_readings ATTACHED
         TO api METHOD 'POST' PATH '/generated'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING reading_codec
         INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION generated TO generated_readings;

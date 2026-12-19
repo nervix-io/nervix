@@ -545,6 +545,11 @@ Feature: Committed cluster parameters
       };
       CREATE HTTP REQUEST EMITTER two_headers FROM outgoing
         TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1', 'x-second' = '2' }
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -567,6 +572,11 @@ Feature: Committed cluster parameters
       """
       CREATE HTTP REQUEST EMITTER two_headers FROM outgoing
         TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1', 'x-second' = '2' }
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -576,6 +586,11 @@ Feature: Committed cluster parameters
       """
       CREATE HTTP REQUEST EMITTER one_header FROM outgoing
         TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1' }
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -606,6 +621,8 @@ Feature: Committed cluster parameters
       };
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
+        ON RESPONSE 2xx OK
+        ON RESPONSE ANY RETRY
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
@@ -628,6 +645,8 @@ Feature: Committed cluster parameters
       """
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
+        ON RESPONSE 2xx OK
+        ON RESPONSE ANY RETRY
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
@@ -721,6 +740,8 @@ Feature: Committed cluster parameters
       };
       CREATE HTTP REQUEST INGESTOR two_headers FROM api
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
+        ON RESPONSE 2xx OK
+        ON RESPONSE ANY RETRY
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;

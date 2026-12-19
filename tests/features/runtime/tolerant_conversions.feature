@@ -91,8 +91,8 @@ Feature: Tolerant conversions
       "id":"out-of-range" | "amount_or_default":-1 | "amount_state":"malformed" | "level":0 | "level_converted":true | "observed_at":"1677-09-21T00:12:43.145224192+00:00" | "observed_converted":true
       "id":"converted" | "route":"strict" | "strict_amount":42
       "id":"missing" | "route":"strict"
-      "input_id":"malformed" | cast_failed: cannot cast value to Int64
-      "input_id":"out-of-range" | cast_failed: cannot cast value to Int64
+      "input_id":"malformed" | cast_failed: PARSE text '4x2' is not an integer
+      "input_id":"out-of-range" | cast_failed: PARSE number 9223372036854775808 does not fit I64
       """
     And the relay subscription does not receive a payload within "1s"
 
@@ -176,8 +176,8 @@ Feature: Tolerant conversions
       """
       "id":"clean" | "quotient":"25" | "reparsed":"7" | "narrowed":7 | "incremented":"2"
       "input_id":"zero-divisor" | division_by_zero: integer division by zero
-      "input_id":"unparsable" | cast_failed: cannot cast value to Int64
-      "input_id":"too-wide" | cast_failed: cannot cast value to UInt8
+      "input_id":"unparsable" | cast_failed: PARSE text 'x' is not an integer
+      "input_id":"too-wide" | cast_failed: CAST number 300 does not fit U8
       "input_id":"udf-overflow" | overflow: UDF 'add_one'
       """
     And the relay subscription does not receive a payload within "1s"
@@ -253,7 +253,7 @@ Feature: Tolerant conversions
       "id":"tolerant-valid" | "number":12 | "converted":true
       "id":"tolerant-invalid" | "converted":false
       "id":"strict-valid" | "number":13 | "converted":true
-      "input_id":"strict-invalid" | cast_failed: cannot cast value to Int64
+      "input_id":"strict-invalid" | cast_failed: PARSE text 'y' is not an integer
       "id":"unselected" | "number":-1 | "converted":true
       """
     And the relay subscription does not receive a payload within "1s"

@@ -182,9 +182,9 @@ pub(super) fn compile_correlator_where_program(
     processor: &ModelName,
     correlate_where: &nervix_models::Expression,
     left_relays: &[RelayName],
-    left_schema: StdArc<arrow_schema::Schema>,
+    left_schema: &CompiledSchema,
     right_relays: &[RelayName],
-    right_schema: StdArc<arrow_schema::Schema>,
+    right_schema: &CompiledSchema,
     options: VmCompileOptions,
 ) -> error_stack::Result<CompiledCorrelatorWhereProgram, ProcessorCompileError> {
     let parsed = lower_route_construction(
@@ -202,14 +202,20 @@ pub(super) fn compile_correlator_where_program(
             processor: processor.clone(),
         }));
     }
+    // Both sides declare their sensitivity, as the registry's check of this program does, so a
+    // conversion error shows a value only where its fields allow it, and the left record passes
+    // through with its own sensitivity.
+    let left_sensitivity = left_schema.vm_sensitivity();
     let bindings = vec![
-        VmCompileBinding::writable("left", left_schema.clone()),
-        VmCompileBinding::readonly("right", right_schema.clone()),
+        VmCompileBinding::writable("left", left_schema.arrow_schema())
+            .with_sensitivity(left_sensitivity.clone()),
+        VmCompileBinding::readonly("right", right_schema.arrow_schema())
+            .with_sensitivity(right_schema.vm_sensitivity()),
     ];
     let program = compile_vm_program_with_options_for_bindings_with_sensitivity(
         &parsed,
-        left_schema.clone(),
-        VmSchemaSensitivity::default(),
+        left_schema.arrow_schema(),
+        left_sensitivity,
         bindings,
         options,
     )
@@ -1622,9 +1628,9 @@ mod tests {
             &processor,
             &expression("left.id = right.id"),
             &[named("left_profiles")],
-            left_schema.arrow_schema(),
+            &left_schema,
             &[named("right_profiles")],
-            right_schema.arrow_schema(),
+            &right_schema,
             runtime_udf_compile_options(
                 None,
                 VmCompileOptions {
@@ -1764,9 +1770,9 @@ mod tests {
             &named("join_payments"),
             &expression(correlate_where),
             &[named("orders")],
-            test_schema(left).arrow_schema(),
+            &test_schema(left),
             &[named("payments")],
-            test_schema(right).arrow_schema(),
+            &test_schema(right),
             runtime_udf_compile_options(
                 None,
                 VmCompileOptions {
@@ -2824,9 +2830,9 @@ mod tests {
                 &processor,
                 &expression("left.id = right.id"),
                 &[],
-                schema.arrow_schema(),
+                &schema,
                 &[named("right_profiles")],
-                schema.arrow_schema(),
+                &schema,
                 runtime_udf_compile_options(
                     None,
                     VmCompileOptions {

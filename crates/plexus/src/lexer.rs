@@ -424,6 +424,11 @@ pub enum Identifier {
     Revert,
     Immediate,
     Retry,
+    Response,
+    Ok,
+    Misconfigured,
+    /// The `xx` of a whole hundred of HTTP statuses, such as `4xx`.
+    Xx,
     Policy,
     Backoff,
     Give,

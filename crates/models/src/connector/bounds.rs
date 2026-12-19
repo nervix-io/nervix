@@ -196,6 +196,9 @@ pub enum BufferOverflow {
     /// value as a decode rejection: the messages of the values before it stay sent, and nothing
     /// after it is read.
     RejectValue,
+    /// What the buffer holds for an error's payload is not kept once it exceeds the bound: the
+    /// error still reaches its arms, without a payload.
+    OmitPayload,
     /// An incoming message or frame above the bound fails the ingestor read and ends its
     /// connection. The host reconnects on its declared retry policy.
     FailRead,

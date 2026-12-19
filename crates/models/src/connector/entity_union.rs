@@ -112,6 +112,16 @@ macro_rules! connector_ingestor_kinds {
             );
         )+
 
+        // An entity whose statement writes what every answer means declares no outcome of its
+        // own.
+        $(
+            const _: () = assert!(
+                !<$Model as $crate::IngestorDeclaration>::EXTERNAL_ANSWERS.written_by_statement()
+                    || <$Model as $crate::IngestorDeclaration>::EXTERNAL_OUTCOMES.is_empty(),
+                "an ingestor entity whose statement writes its outcomes declares none of its own"
+            );
+        )+
+
         // An entity whose every answer judges a whole operation has no answer that rejects a
         // record.
         $(
@@ -685,6 +695,20 @@ macro_rules! connector_emitters {
                 !<$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS.is_none()
                     || <$Model as $crate::EmitterDeclaration>::EXTERNAL_OUTCOMES.is_empty(),
                 "an emitter entity whose outside system answers nothing declares no external outcome"
+            );
+        )+
+
+        // An entity whose statement writes what every answer means declares no outcome of its
+        // own, beside its code or apart from it.
+        $(
+            const _: () = assert!(
+                !<$Model as $crate::EmitterDeclaration>::EXTERNAL_ANSWERS.written_by_statement()
+                    || (<$Model as $crate::EmitterDeclaration>::EXTERNAL_OUTCOMES.is_empty()
+                        && match <$Model as $crate::EmitterDeclaration>::CAPABILITIES.external_code {
+                            Some(code) => code.outcomes.is_empty(),
+                            None => true,
+                        }),
+                "an emitter entity whose statement writes its outcomes declares none of its own"
             );
         )+
 
