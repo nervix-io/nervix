@@ -158,7 +158,9 @@ impl AcknowledgementKeepalive for CorrelatorBranchState {
     }
 
     fn keep_alive(&self) {
-        self.for_each_waiting(|pending| pending.message.acks.ack_alive());
+        for pending in self.every_waiting() {
+            pending.message.acks.ack_alive();
+        }
     }
 }
 

@@ -269,18 +269,15 @@ impl CorrelatorBranchState {
         self.side(side).in_arrival_order()
     }
 
-    /// Calls `visit` with every waiting record of both sides, in no particular order.
-    pub(in crate::runtime) fn for_each_waiting(
+    /// Every waiting record of both sides, in no particular order.
+    pub(in crate::runtime) fn every_waiting(
         &self,
-        mut visit: impl FnMut(&CorrelatorPendingMessage),
-    ) {
-        for side in [&self.left, &self.right] {
-            for group in side.groups.values() {
-                for pending in &group.records {
-                    visit(pending);
-                }
-            }
-        }
+    ) -> impl Iterator<Item = &CorrelatorPendingMessage> {
+        self.left
+            .groups
+            .values()
+            .chain(self.right.groups.values())
+            .flat_map(|group| &group.records)
     }
 
     /// How many records wait on both sides.
@@ -293,15 +290,9 @@ impl CorrelatorBranchState {
 
     /// When the first waiting record times out, `max_time` after it arrived.
     pub(in crate::runtime) fn next_timeout(&self, max_time: Duration) -> Option<Timestamp> {
-        let mut first = None;
-        self.for_each_waiting(|pending| {
-            let deadline = checked_add_duration_to_timestamp(pending.received_at, max_time);
-            first = Some(match first {
-                Some(earlier) if earlier <= deadline => earlier,
-                _ => deadline,
-            });
-        });
-        first
+        self.every_waiting()
+            .map(|pending| checked_add_duration_to_timestamp(pending.received_at, max_time))
+            .min()
     }
 
     /// What an inspection reads of the left and the right side now; later changes of this state
@@ -375,42 +366,44 @@ impl CorrelatorBranchState {
             .assured("records a node holds in memory are fewer than usize::MAX");
         // A key that already waits is the one this record waits under, so a group keeps one copy
         // of its key, charged once, which the side's journal shares to show it.
-        let (journal_key, group) = match waiting.groups.entry(key) {
-            Entry::Occupied(entry) => (entry.key().clone(), entry.into_mut()),
+        let entry = waiting.groups.entry(key);
+        let key = entry.key().clone();
+        pending.held = Some(held.hold(HeldCorrelatorRecord {
+            row: pending.message.record.clone(),
+            received_at: pending.received_at,
+            key: key.clone(),
+        }));
+        match entry {
+            Entry::Occupied(mut entry) => {
+                let records = &mut entry.get_mut().records;
+                let slots_before = records.capacity();
+                records.push(pending);
+                waiting.record_slots = waiting
+                    .record_slots
+                    .checked_add(records.capacity())
+                    .and_then(|slots| slots.checked_sub(slots_before))
+                    .assured("a side counts the slots of every group it holds");
+            }
             Entry::Vacant(entry) => {
-                let journal_key = entry.key().clone();
-                let key_bytes = journal_key.state_allocation_bytes();
+                let key_bytes = key.state_allocation_bytes();
                 waiting.key_bytes = waiting
                     .key_bytes
                     .checked_add(key_bytes)
                     .assured("the keys a node holds in memory fit in 64 bits");
                 // Most keys see one record before their partner arrives, so a group starts with
-                // the one slot its first record takes.
-                let records = Vec::with_capacity(1);
+                // only the slot its first record takes.
+                let records = vec![pending];
                 waiting.record_slots = waiting
                     .record_slots
                     .checked_add(records.capacity())
                     .assured("a side counts the slots of every group it holds");
-                let group = entry.insert(KeyGroup {
+                entry.insert(KeyGroup {
                     records,
                     key_bytes,
                     _memory: line.as_ref().map(|line| line.hold(key_bytes)),
                 });
-                (journal_key, group)
             }
-        };
-        pending.held = Some(held.hold(HeldCorrelatorRecord {
-            row: pending.message.record.clone(),
-            received_at: pending.received_at,
-            key: journal_key,
-        }));
-        let slots_before = group.records.capacity();
-        group.records.push(pending);
-        waiting.record_slots = waiting
-            .record_slots
-            .checked_add(group.records.capacity())
-            .and_then(|slots| slots.checked_sub(slots_before))
-            .assured("a side counts the slots of every group it holds");
+        }
     }
 
     /// Records that `pending`, which waited on `side`, waits no more.
