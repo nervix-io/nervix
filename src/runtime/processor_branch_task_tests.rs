@@ -1645,11 +1645,11 @@ mod beside_a_waiting_batch {
     }
 }
 
-/// The seam that slows a processor's reads of its materialized state exists in the testing build.
 #[cfg(feature = "testing")]
 mod waiting_for_required_state {
     //! A real junction branch whose messages wait on a `REQUIRED WAIT` dependency that no node
-    //! holds, with every read of that state slowed by the test.
+    //! holds, with every read of that state slowed by the test. The seam that slows the reads
+    //! exists in the testing build.
 
     use nervix_models::{
         DiscardedWorkKind, DomainNodeRef, MaterializedStateDependency, MaterializedStatePolicy,
