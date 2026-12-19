@@ -18,7 +18,7 @@ use std::{collections::BTreeMap, io, num::NonZeroU64};
 
 use nervix_models::{
     CudaProviderRegistration, Detected, ExecutionProviders, GpuDevice, GpuDevices, GpuInventory,
-    NodeProperties, OnnxRuntime, OnnxRuntimeDetection, PropertyText, UndetectedReason,
+    NodeProperties, OnnxRuntime, PropertyText, UndetectedReason,
 };
 use nervix_server::application::NodeDetection;
 
@@ -32,11 +32,11 @@ pub(crate) fn detection_double(reports: &BTreeMap<String, String>) -> io::Result
         architecture: text(std::env::consts::ARCH)?,
         cpu_model: Detected::Value(text("Scenario CPU")?),
         gpus: GpuInventory::Undetected(UndetectedReason::LibraryUnavailable),
-        onnx: OnnxRuntimeDetection::Loaded(OnnxRuntime {
+        onnx: OnnxRuntime {
             version: Detected::Value(text("scenario")?),
             providers: Detected::Value(providers(&["CPUExecutionProvider"])?),
             cuda: CudaProviderRegistration::NotInLibrary,
-        }),
+        },
     };
     for (property, value) in reports {
         match property.as_str() {
@@ -77,7 +77,7 @@ fn gpus(count: &str) -> io::Result<GpuInventory> {
 }
 
 /// A runtime whose CUDA execution provider registers, or one whose library has none.
-fn onnx(cuda: &str) -> io::Result<OnnxRuntimeDetection> {
+fn onnx(cuda: &str) -> io::Result<OnnxRuntime> {
     let (names, registration): (&[&str], _) = match cuda {
         "true" => (
             &["CUDAExecutionProvider", "CPUExecutionProvider"],
@@ -93,11 +93,11 @@ fn onnx(cuda: &str) -> io::Result<OnnxRuntimeDetection> {
             )));
         }
     };
-    Ok(OnnxRuntimeDetection::Loaded(OnnxRuntime {
+    Ok(OnnxRuntime {
         version: Detected::Value(text("scenario")?),
         providers: Detected::Value(providers(names)?),
         cuda: registration,
-    }))
+    })
 }
 
 fn providers(names: &[&str]) -> io::Result<ExecutionProviders> {

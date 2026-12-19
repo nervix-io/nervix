@@ -3,8 +3,10 @@
 //! Layer: data plane.
 //! Owns: the one inference implementation every inferencer runs, with or without `STATE`: native
 //! sessions, tensor conversion at the Arrow boundary, branch-owned explicit state, safe
-//! diagnostics, the startup probe of what the process's ONNX Runtime library reports about
-//! itself, and the switch that keeps the library's own telemetry off.
+//! diagnostics, the one load of the process's ONNX Runtime library a node's startup makes, with
+//! the environment every session shares, its first session and what the library reports about
+//! itself, and the switch that keeps the library's own telemetry off. Nothing after that load
+//! opens the library or runs its one-time initialization.
 //! Depends on: typed tensor plans, Arrow batches, the bounded executor and ONNX Runtime.
 //! Must not know: semantic Models, graph validation or placement decisions.
 
@@ -17,19 +19,27 @@
     )
 )]
 
-use std::{ffi::OsStr, path::PathBuf};
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 use arch_into::ArchInto as _;
 use error_stack::Report;
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_crypto::provider::{ModuleMode, module_mode};
-use nervix_execution::{Cancellation, Cancelled};
+use nervix_execution::{Cancellation, Cancelled, Reservation};
 use nervix_models::{
     CudaProviderRegistration, Detected, ExecutionProviders, InferencerTensorDimension,
-    InferencerTensorSchema, OnnxRuntime, OnnxRuntimeDetection, PropertyText, UndetectedReason,
+    InferencerTensorSchema, OnnxRuntime, PropertyText, UndetectedReason,
 };
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
-use ort::{environment::Environment, session::Session};
+use ort::{
+    editor::{Graph, Model, Node, ONNX_DOMAIN, Opset},
+    environment::Environment,
+    session::Session,
+    value::{Outlet, Shape, SymbolicDimensions, TensorElementType, ValueType},
+};
 
 use crate::runtime_schema::RuntimeValue;
 
@@ -198,7 +208,10 @@ impl OnnxRuntimeTelemetry {
     }
 }
 
-/// Why the shared environment cannot serve an inference session.
+/// Why this process has no ONNX Runtime environment to create a session in.
+///
+/// Every node loads ONNX Runtime when it starts, and a node whose load fails does not start, so a
+/// serving node meets none of these: the loading step that failed refuses the start instead.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OnnxEnvironmentError {
     #[error(
@@ -210,11 +223,17 @@ pub(crate) enum OnnxEnvironmentError {
     LoadLibrary { library: PathBuf },
     #[error("the ONNX Runtime environment was not created")]
     BuildEnvironment,
+    #[error("ONNX Runtime did not create a session in its environment")]
+    CreateSession,
+    #[error("this process did not load ONNX Runtime when it started")]
+    NotLoaded,
+    #[error("the load of ONNX Runtime this process made when it started failed")]
+    StartupLoadFailed,
 }
 
-/// The library every inference path is allowed to open. The ordinary build follows the ORT
-/// loader's path rules. The FIPS image selects the library covered by its image evidence.
-pub(crate) fn onnx_runtime_library_path() -> error_stack::Result<PathBuf, OnnxEnvironmentError> {
+/// The library the startup load opens. The ordinary build follows the ORT loader's path rules. The
+/// FIPS image selects the library covered by its image evidence.
+fn onnx_runtime_library_path() -> error_stack::Result<PathBuf, OnnxEnvironmentError> {
     let mode = module_mode();
     // Real-process scenarios can exercise the stricter policy on an ordinary test build.
     #[cfg(feature = "testing")]
@@ -250,98 +269,173 @@ fn select_onnx_runtime_library(
     Ok(path)
 }
 
-/// The process's ONNX Runtime environment, or ONNX Runtime's refusal to build it.
-///
-/// ONNX Runtime creates every session in an environment and allows a process one, refusing another
-/// even after the first is dropped. Every node the process runs and every model inspection share
-/// this one, created on first use and kept until the process exits. A library that fails to open
-/// leaves no environment, so its next use can retry the load.
-static ONNX_ENVIRONMENT: OnceLock<Result<Environment, ort::Error>> = OnceLock::new();
-
-/// The environment this process creates its ONNX sessions in.
-pub(crate) fn onnx_environment() -> error_stack::Result<&'static Environment, OnnxEnvironmentError>
-{
-    let outcome = match ONNX_ENVIRONMENT.get() {
-        Some(outcome) => outcome,
-        None => {
-            let library = onnx_runtime_library_path()?;
-            let builder = ort::init_from(&library).map_err(|error| {
-                Report::new(error).change_context(OnnxEnvironmentError::LoadLibrary { library })
-            })?;
-            // `ort` turns the library's telemetry events on unless told otherwise; the process
-            // already kept the uploader from starting (`OnnxRuntimeTelemetry`).
-            ONNX_ENVIRONMENT.get_or_init(|| {
-                builder
-                    .with_logger(StdArc::new(report_native_diagnostic))
-                    .with_telemetry(false)
-                    .build()
-            })
-        }
-    };
-    outcome.as_ref().map_err(|refusal| {
-        Report::new(refusal).change_context(OnnxEnvironmentError::BuildEnvironment)
-    })
+/// How the one load of ONNX Runtime this process made when it started ended.
+enum StartupLoad {
+    /// The library loaded, and the environment every session shares exists.
+    Loaded(Environment),
+    /// The library did not load or its environment was not created. The start that made the load
+    /// received the whole report and refused to serve.
+    Failed,
 }
 
-/// What the ONNX Runtime library this process loads reports about itself, read once at startup as a
-/// plain blocking call, since the probe may never return: its version, the execution providers it
-/// reports, and whether the CUDA execution provider registers in a session builder that is dropped
-/// afterwards, which loads the provider library and the CUDA runtime the way a session would. The
-/// shared environment qualifies the path before opening it and reports a refusal on the host probe.
-/// A caller that stopped waiting cancels the probe before its CUDA step, which is then not begun.
-pub(crate) fn probe_onnx_runtime(
+/// The outcome of this process's one load of ONNX Runtime, recorded when a node's startup made it.
+///
+/// ONNX Runtime creates every session in an environment and allows a process one, refusing another
+/// even after the first is dropped. A node loads the library and creates the environment once,
+/// before it serves ([`load_onnx_runtime`]), and every node the process runs and every model
+/// inspection share it until the process exits. The outcome is fixed for the process's run: nothing
+/// after startup opens the library, and a load that failed is never tried again, so a library
+/// installed later is found by the next start and never by a running graph.
+static ONNX_ENVIRONMENT: OnceLock<StartupLoad> = OnceLock::new();
+
+/// The environment this process loaded at startup, which every ONNX session and model inspection
+/// is created in. It never loads the library: a process whose startup did not load ONNX Runtime
+/// gets the reason instead.
+pub(crate) fn onnx_environment() -> error_stack::Result<&'static Environment, OnnxEnvironmentError>
+{
+    match ONNX_ENVIRONMENT.get() {
+        Some(StartupLoad::Loaded(environment)) => Ok(environment),
+        Some(StartupLoad::Failed) => Err(Report::new(OnnxEnvironmentError::StartupLoadFailed)),
+        None => Err(Report::new(OnnxEnvironmentError::NotLoaded)),
+    }
+}
+
+/// Loads ONNX Runtime into this process as a node's startup does, at most once, and returns the
+/// environment every session is created in. Tests and benchmarks that create sessions without
+/// starting a node call it before they do.
+#[cfg(any(test, feature = "benchmarks"))]
+pub(crate) fn loaded_onnx_environment() -> &'static Environment {
+    let executor = nervix_execution::Executor::default();
+    let charge = executor
+        .try_reserve(
+            nervix_execution::MemoryClass::Bulk,
+            executor.limits().bulk_chunk_bytes.as_u64(),
+        )
+        .assured("an idle bulk class admits the load's image buffer");
+    match load_onnx_runtime(&charge, &Cancellation::cooperative()) {
+        Ok(OnnxRuntimeLoad::Loaded(_)) => {}
+        Ok(OnnxRuntimeLoad::Refused(refusal)) => {
+            panic!("this process loads ONNX Runtime from ORT_DYLIB_PATH: {refusal:#}")
+        }
+        Err(Cancelled) => panic!("a cooperative cancellation is never raised"),
+    }
+    onnx_environment().assured("the load above recorded the process's environment")
+}
+
+/// What loading ONNX Runtime at a node's startup gave the process.
+#[derive(Debug)]
+pub(crate) enum OnnxRuntimeLoad {
+    /// The library loaded and the process's environment exists: what the library reports about
+    /// itself, and how the one attempt to register the CUDA execution provider ended.
+    Loaded(OnnxRuntime),
+    /// The library did not load, its environment was not created, or it created no session in it:
+    /// the node cannot start.
+    Refused(Report<OnnxEnvironmentError>),
+}
+
+/// Loads ONNX Runtime into this process, as every node does once before it serves: reads the
+/// library image the policy selects ahead of the loader, opens the library, creates the environment
+/// every session shares and its first session ([`FirstSession`]), reads the version and execution
+/// providers the library reports and makes one attempt to register the CUDA execution provider in a
+/// session builder that is then dropped, which loads the provider library and the CUDA runtime as a
+/// session would. Only a node's startup
+/// calls it, as a plain blocking call that holds `charge` for the image buffer, since opening a
+/// library may never return.
+///
+/// The library is opened at most once per process: a later call takes the outcome of the first,
+/// a failure included, and never opens it again. A caller that stopped waiting cancels the load
+/// before the image's next read and before the CUDA step, which is then not begun.
+pub(crate) fn load_onnx_runtime(
+    charge: &Reservation,
     cancellation: &Cancellation,
-) -> Result<OnnxRuntimeDetection, Cancelled> {
-    OnnxRuntimeProbe::run(cancellation)
+) -> Result<OnnxRuntimeLoad, Cancelled> {
+    OnnxRuntimeProbe::run(charge, cancellation)
 }
 
 /// The steps of the startup probe, each reading the library this process loaded.
 struct OnnxRuntimeProbe;
 
 impl OnnxRuntimeProbe {
-    /// What the library reports, or the cancellation of a caller that stopped waiting, which only a
-    /// start given up makes: the CUDA step, which can load the provider library and the CUDA
-    /// runtime, is not begun then.
-    fn run(cancellation: &Cancellation) -> Result<OnnxRuntimeDetection, Cancelled> {
-        let environment = match onnx_environment() {
+    /// What the library reports once it is loaded, the refusal of a library that did not load, or
+    /// the cancellation of a caller that stopped waiting, which only a start given up makes: the
+    /// CUDA step, which can load the provider library and the CUDA runtime, is not begun then.
+    fn run(
+        charge: &Reservation,
+        cancellation: &Cancellation,
+    ) -> Result<OnnxRuntimeLoad, Cancelled> {
+        let environment = match Self::environment(charge, cancellation)? {
             Ok(environment) => environment,
-            Err(refusal) => {
-                Self::report_unavailable(&refusal);
-                return Ok(OnnxRuntimeDetection::Undetected(
-                    UndetectedReason::LibraryUnavailable,
-                ));
-            }
+            Err(refusal) => return Ok(OnnxRuntimeLoad::Refused(refusal)),
         };
         let version = Self::version();
         let providers = Self::providers();
         cancellation.check()?;
         let cuda = Self::cuda(environment);
-        Ok(OnnxRuntimeDetection::Loaded(OnnxRuntime {
+        Ok(OnnxRuntimeLoad::Loaded(OnnxRuntime {
             version,
             providers,
             cuda,
         }))
     }
 
-    fn report_unavailable(refusal: &Report<OnnxEnvironmentError>) {
-        match refusal.current_context() {
-            OnnxEnvironmentError::UnqualifiedLibrary => {
-                tracing::info!("{}", refusal.current_context());
-            }
-            OnnxEnvironmentError::LoadLibrary { library } => {
-                tracing::info!(
-                    library = %library.display(),
-                    error = %format_args!("{refusal:#}"),
-                    "the ONNX Runtime library did not load"
-                );
-            }
-            OnnxEnvironmentError::BuildEnvironment => {
-                tracing::info!(
-                    error = %format_args!("{refusal:#}"),
-                    "the ONNX Runtime environment was not created"
-                );
-            }
+    /// The process's environment: the one the first call loads, reading the image ahead of the
+    /// loader, or the outcome an earlier call recorded, a refusal included. Only the first call
+    /// opens the library, and only it receives the whole report of a load that failed: a call made
+    /// while it loads waits for its outcome.
+    fn environment(
+        charge: &Reservation,
+        cancellation: &Cancellation,
+    ) -> Result<error_stack::Result<&'static Environment, OnnxEnvironmentError>, Cancelled> {
+        if ONNX_ENVIRONMENT.get().is_some() {
+            return Ok(onnx_environment());
         }
+        let library = onnx_runtime_library_path();
+        if let Ok(library) = &library {
+            OnnxRuntimeImage::read_ahead(library, charge, cancellation)?;
+        }
+        let mut refusal = None;
+        let recorded = ONNX_ENVIRONMENT.get_or_init(|| {
+            let opened = match library {
+                Ok(library) => Self::open(library),
+                Err(unqualified) => Err(unqualified),
+            };
+            match opened {
+                Ok(environment) => StartupLoad::Loaded(environment),
+                Err(report) => {
+                    refusal = Some(report);
+                    StartupLoad::Failed
+                }
+            }
+        });
+        if let StartupLoad::Loaded(environment) = recorded {
+            return Ok(Ok(environment));
+        }
+        // This call's own load failed and its report keeps every cause; another call's failure
+        // reached only that call.
+        let refusal = match refusal {
+            Some(report) => report,
+            None => Report::new(OnnxEnvironmentError::StartupLoadFailed),
+        };
+        Ok(Err(refusal))
+    }
+
+    /// Opens the library at `library`, creates the process's environment in it and creates the
+    /// environment's first session ([`FirstSession`]).
+    fn open(library: PathBuf) -> error_stack::Result<Environment, OnnxEnvironmentError> {
+        let builder = ort::init_from(&library).map_err(|error| {
+            Report::new(error).change_context(OnnxEnvironmentError::LoadLibrary { library })
+        })?;
+        // `ort` turns the library's telemetry events on unless told otherwise; the process already
+        // kept the uploader from starting (`OnnxRuntimeTelemetry`).
+        let environment = builder
+            .with_logger(StdArc::new(report_native_diagnostic))
+            .with_telemetry(false)
+            .build()
+            .map_err(|refusal| {
+                Report::new(refusal).change_context(OnnxEnvironmentError::BuildEnvironment)
+            })?;
+        FirstSession::create(&environment)?;
+        Ok(environment)
     }
 
     /// The version the loaded library reports through `OrtGetApiBase()->GetVersionString()`. `ort`
@@ -507,6 +601,128 @@ impl OnnxRuntimeProbe {
             }
             Err(_) => Detected::Undetected(UndetectedReason::ExceedsRecordBound),
         }
+    }
+}
+
+/// The first session the startup load creates in the process's environment, and drops.
+///
+/// ONNX Runtime initializes some of its own state once per process, when a session first needs it,
+/// rather than when it creates the environment: the registry of its CPU kernels, which faults in
+/// code from across the library's image. Creating one session as part of the load runs that
+/// initialization while the node starts, right after the image was read ahead, so no model
+/// inspection or inference session of a serving node runs it. It also proves that the loaded
+/// library creates sessions, which every node must, since placement assumes any node can run an
+/// inferencer. The session uses the options every Nervix session uses, so it starts no thread of
+/// ONNX Runtime's own, and its model is a single `Identity` operator that ONNX Runtime's model
+/// editor builds in memory. The session never runs.
+struct FirstSession;
+
+impl FirstSession {
+    /// The ONNX operator set of the first session's model.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "ONNX opset 21 defines Identity, and every ONNX Runtime release that offers \
+                      the API version Nervix requires implements it"
+        )
+    )]
+    const OPSET: u32 = 21;
+
+    /// Creates the first session in `environment` and drops it.
+    fn create(environment: &Environment) -> error_stack::Result<(), OnnxEnvironmentError> {
+        let options = OnnxSessionOptions::inspection(environment)
+            .map_err(|refusal| refusal.change_context(OnnxEnvironmentError::CreateSession))?;
+        let model = Self::model().map_err(|refusal| {
+            Report::new(refusal).change_context(OnnxEnvironmentError::CreateSession)
+        })?;
+        let session = model.into_session(&options).map_err(|refusal| {
+            Report::new(refusal).change_context(OnnxEnvironmentError::CreateSession)
+        })?;
+        drop(session);
+        Ok(())
+    }
+
+    /// A model whose graph passes its one float input to its output through `Identity`.
+    fn model() -> ort::Result<Model> {
+        let mut graph = Graph::new()?;
+        graph.set_inputs([Outlet::new("input", Self::tensor())])?;
+        graph.set_outputs([Outlet::new("output", Self::tensor())])?;
+        graph.add_node(Node::new(
+            "Identity",
+            ONNX_DOMAIN,
+            "identity",
+            ["input"],
+            ["output"],
+            [],
+        )?)?;
+        let mut model = Model::new([Opset::new(ONNX_DOMAIN, Self::OPSET)?])?;
+        model.set_graph(graph)?;
+        Ok(model)
+    }
+
+    /// The type of the model's input and output: a float tensor of one element.
+    fn tensor() -> ValueType {
+        ValueType::Tensor {
+            ty: TensorElementType::Float32,
+            shape: Shape::new([1]),
+            dimension_symbols: SymbolicDimensions::empty(1),
+        }
+    }
+}
+
+/// The library image the startup load reads ahead of the dynamic loader.
+///
+/// Opening a shared library maps it, and the library's own initialization and the first session's
+/// kernel registration then fault its code pages one at a time, in native call order. Reading an
+/// explicitly configured image sequentially first, on the startup load's admitted job, puts it in
+/// the page cache in one pass. This is advisory I/O, inside the startup's detection timeout: the
+/// library policy selects the path, and the loader owns every load error.
+struct OnnxRuntimeImage;
+
+impl OnnxRuntimeImage {
+    /// Reads the image at `path` to its end when it is an absolute path to a regular file; any
+    /// other path, or an image that does not open, is left to the loader.
+    fn read_ahead(
+        path: &Path,
+        charge: &Reservation,
+        cancellation: &Cancellation,
+    ) -> Result<(), Cancelled> {
+        cancellation.check()?;
+        if !path.is_absolute() {
+            return cancellation.check();
+        }
+        let Ok(mut image) = std::fs::File::open(path) else {
+            return cancellation.check();
+        };
+        if !matches!(image.metadata(), Ok(metadata) if metadata.is_file()) {
+            return cancellation.check();
+        }
+        Self::read(&mut image, charge, cancellation)
+    }
+
+    /// Reads `image` to its end through a buffer as large as `charge`, the job's whole memory
+    /// charge, checking `cancellation` before every read. A read that fails ends the read-ahead.
+    fn read(
+        image: &mut impl std::io::Read,
+        charge: &Reservation,
+        cancellation: &Cancellation,
+    ) -> Result<(), Cancelled> {
+        cancellation.check()?;
+        let buffer_bytes = usize::try_from(charge.bytes()).assured(
+            "a reservation holds at most u32::MAX bytes, which fits every supported usize",
+        );
+        let mut buffer = vec![0; buffer_bytes];
+        loop {
+            cancellation.check()?;
+            match image.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        cancellation.check()
     }
 }
 
@@ -767,7 +983,10 @@ impl RuntimeTensorSchema for InferencerTensorSchema {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::{ffi::OsStr, path::PathBuf};
+    use std::{
+        ffi::OsStr,
+        path::{Path, PathBuf},
+    };
 
     use nervix_crypto::provider::ModuleMode;
     use nervix_execution::{Executor, MemoryClass};
@@ -779,7 +998,7 @@ mod tests {
     use ordered_float::OrderedFloat;
 
     use super::{
-        OnnxEnvironmentError, PACKAGED_ONNX_RUNTIME, RuntimeTensorSchema,
+        OnnxEnvironmentError, OnnxRuntimeLoad, PACKAGED_ONNX_RUNTIME, RuntimeTensorSchema,
         select_onnx_runtime_library,
     };
     use crate::{
@@ -850,26 +1069,30 @@ mod tests {
         assert_eq!(ordinary, default);
     }
 
+    /// One bulk chunk of `executor`'s bulk class, the charge the startup load reads the image with.
+    fn image_charge(executor: &Executor) -> nervix_execution::Reservation {
+        executor
+            .try_reserve(
+                MemoryClass::Bulk,
+                executor.limits().bulk_chunk_bytes.as_u64(),
+            )
+            .expect("an idle bulk class admits one image buffer")
+    }
+
     #[nervix_primitives::test]
-    async fn the_probe_reports_what_the_loaded_library_reports() {
-        use nervix_models::{
-            CudaProviderRegistration, Detected, OnnxRuntimeDetection, PropertyText,
-        };
+    async fn the_startup_load_reports_what_the_loaded_library_reports() {
+        use nervix_models::{CudaProviderRegistration, Detected, PropertyText};
 
         let executor = Executor::default();
-        let admission = executor
-            .reserve_admission(MemoryClass::Bulk)
-            .await
-            .expect("an idle bulk class admits the probe");
-        let detection = executor
-            .run_blocking(admission, |_charge, cancellation| {
-                super::probe_onnx_runtime(cancellation)
+        let load = executor
+            .run_blocking(image_charge(&executor), |charge, cancellation| {
+                super::load_onnx_runtime(&charge, cancellation)
             })
             .await
-            .expect("the blocking runtime runs the probe")
-            .expect("the probe's caller waits for it");
-        let OnnxRuntimeDetection::Loaded(runtime) = &detection else {
-            panic!("the test process loads ONNX Runtime from ORT_DYLIB_PATH: {detection:?}");
+            .expect("the blocking runtime runs the load")
+            .expect("the load's caller waits for it");
+        let OnnxRuntimeLoad::Loaded(runtime) = &load else {
+            panic!("the test process loads ONNX Runtime from ORT_DYLIB_PATH: {load:?}");
         };
         let Detected::Value(version) = &runtime.version else {
             panic!(
@@ -892,6 +1115,308 @@ mod tests {
         assert!(names.contains(&"CPUExecutionProvider"), "{names:?}");
         if !names.contains(&"CUDAExecutionProvider") {
             assert_eq!(runtime.cuda, CudaProviderRegistration::NotInLibrary);
+        }
+        super::onnx_environment().expect("the load recorded the process's environment");
+        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+    }
+
+    #[test]
+    fn the_first_session_is_created_in_the_loaded_environment() {
+        super::FirstSession::create(crate::runtime::loaded_onnx_environment())
+            .expect("the loaded library creates a session of the one-operator model");
+    }
+
+    #[cfg(not(any(feature = "shuttle", feature = "loom")))]
+    #[nervix_primitives::test]
+    async fn the_read_ahead_reads_through_its_charge_and_leaves_load_errors_to_the_loader() {
+        struct Image {
+            bytes: std::io::Cursor<Vec<u8>>,
+            requests: Vec<usize>,
+            interrupted: bool,
+            fail: bool,
+        }
+        impl std::io::Read for Image {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.requests.push(buffer.len());
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                if self.fail {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                std::io::Read::read(&mut self.bytes, buffer)
+            }
+        }
+        for fail in [false, true] {
+            let executor = Executor::default();
+            let charge = image_charge(&executor);
+            let size = usize::try_from(charge.bytes()).expect("the bulk chunk fits this target");
+            let image = executor
+                .run_blocking(charge, move |charge, cancellation| {
+                    let mut image = Image {
+                        bytes: std::io::Cursor::new(vec![9; size * 2 + 1]),
+                        requests: Vec::new(),
+                        interrupted: false,
+                        fail,
+                    };
+                    super::OnnxRuntimeImage::read(&mut image, &charge, cancellation)
+                        .expect("a read-ahead does not take over the loader's errors");
+                    image
+                })
+                .await
+                .expect("the read-ahead runs on its admitted job");
+            assert!(!image.requests.is_empty());
+            assert!(
+                image
+                    .requests
+                    .iter()
+                    .all(|request| *request > 0 && *request <= size)
+            );
+            let expected_position = if fail { 0 } else { size * 2 + 1 };
+            assert_eq!(
+                image.bytes.position(),
+                u64::try_from(expected_position).expect("a bounded fixture length fits u64")
+            );
+            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        }
+    }
+
+    #[cfg(not(any(feature = "shuttle", feature = "loom")))]
+    #[nervix_primitives::test]
+    async fn cancelling_the_read_ahead_stops_before_the_next_read_and_releases_its_charge() {
+        use nervix_execution::Cancelled;
+        use nervix_primitives::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+            blocking::mpsc,
+            oneshot,
+        };
+        enum ReadState {
+            Held {
+                entered: oneshot::Sender<()>,
+                release: mpsc::Receiver<()>,
+            },
+            Released,
+        }
+        struct Image {
+            state: ReadState,
+            reads: Arc<AtomicUsize>,
+        }
+        impl std::io::Read for Image {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                match std::mem::replace(&mut self.state, ReadState::Released) {
+                    ReadState::Held { entered, release } => {
+                        entered
+                            .send(())
+                            .expect("the cancelling caller awaits the read's start");
+                        release
+                            .recv()
+                            .expect("the cancelling caller releases this read");
+                    }
+                    ReadState::Released => panic!("a cancelled read-ahead attempted another read"),
+                }
+                Ok(buffer.len())
+            }
+        }
+        let executor = Executor::default();
+        let charge = image_charge(&executor);
+        let charged = charge.bytes();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let image_reads = reads.clone();
+        let (entered, reading) = oneshot::channel();
+        let (release, released) = mpsc::channel();
+        let (finished, cancellation) = oneshot::channel();
+        let worker = executor.clone();
+        let awaiting = nervix_primitives::task::spawn(async move {
+            worker
+                .run_blocking(charge, move |charge, signal| {
+                    let mut image = Image {
+                        state: ReadState::Held {
+                            entered,
+                            release: released,
+                        },
+                        reads: image_reads,
+                    };
+                    let outcome = super::OnnxRuntimeImage::read(&mut image, &charge, signal);
+                    finished
+                        .send(outcome)
+                        .expect("the cancelling caller observes the read-ahead's outcome");
+                })
+                .await
+        });
+        reading
+            .await
+            .expect("the read-ahead entered its first read");
+        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, charged);
+        awaiting.abort();
+        assert!(
+            awaiting
+                .await
+                .expect_err("the awaiting task was aborted")
+                .is_cancelled()
+        );
+        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, charged);
+        release
+            .send(())
+            .expect("the admitted job still owns its read");
+        assert_eq!(
+            cancellation
+                .await
+                .expect("the job reported its cancellation"),
+            Err(Cancelled)
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        nervix_primitives::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                if executor.snapshot().bulk_memory.reserved_bytes == 0 {
+                    break;
+                }
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the cancelled read-ahead returns its charge");
+    }
+
+    #[cfg(not(any(feature = "shuttle", feature = "loom")))]
+    #[nervix_primitives::test]
+    async fn the_read_ahead_leaves_path_selection_and_load_errors_to_the_loader() {
+        let directory = tempfile::tempdir().expect("the read-ahead fixture has a directory");
+        let image = directory.path().join("native-image");
+        std::fs::write(&image, vec![1; 20_000]).expect("the fixture writes its private image");
+        for configured in [
+            PathBuf::from("native-image"),
+            directory.path().join("unavailable-image"),
+            directory.path().to_path_buf(),
+            image.clone(),
+        ] {
+            let executor = Executor::default();
+            executor
+                .run_blocking(image_charge(&executor), move |charge, cancellation| {
+                    super::OnnxRuntimeImage::read_ahead(&configured, &charge, cancellation)
+                        .expect("the loader owns path selection and image load failures");
+                })
+                .await
+                .expect("the read-ahead job completes");
+            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+        }
+    }
+
+    /// The variable that makes this test process the child that runs [`failed_load::check`] alone,
+    /// naming the loadable library the check installs once the load has failed.
+    #[cfg(target_os = "linux")]
+    const LOADABLE_LIBRARY_CHILD: &str = "NERVIX_TEST_ONNX_RUNTIME_LOADABLE_LIBRARY";
+
+    /// A process whose startup load of ONNX Runtime failed keeps that outcome for its run: a
+    /// library installed afterwards at the configured path is never loaded, neither by a later
+    /// load nor by the environment every session and inspection reads, and nothing reads the
+    /// environment into existence before startup loads it. The outcome is process-wide, so the
+    /// check runs alone in a child process whose configured library is missing when it starts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_startup_load_is_never_tried_again() {
+        if let Some(loadable) = std::env::var_os(LOADABLE_LIBRARY_CHILD) {
+            failed_load::check(&PathBuf::from(loadable));
+            return;
+        }
+        let loadable =
+            std::env::var_os("ORT_DYLIB_PATH").expect("the test recipe supplies ONNX Runtime");
+        let directory = tempfile::tempdir().expect("the check owns its library directory");
+        let configured = directory.path().join("libonnxruntime.so");
+        let executable = std::env::current_exe().expect("the running test has an executable");
+        let output = std::process::Command::new(executable)
+            .args([
+                "--exact",
+                "runtime::inferencer::tests::a_failed_startup_load_is_never_tried_again",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(LOADABLE_LIBRARY_CHILD, &loadable)
+            .env("ORT_DYLIB_PATH", &configured)
+            .output()
+            .expect("the child process starts");
+        let reported = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && reported.contains("1 passed"),
+            "{reported}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The child process's check of a failed startup load.
+    #[cfg(target_os = "linux")]
+    mod failed_load {
+        use super::*;
+        use crate::runtime::inferencer::{OnnxRuntimeLoad, load_onnx_runtime, onnx_environment};
+
+        /// Whether this process maps an ONNX Runtime library, which only loading it does.
+        fn onnx_runtime_mapped() -> bool {
+            let maps = std::fs::read_to_string("/proc/self/maps")
+                .expect("Linux lists the current process's mappings");
+            maps.lines()
+                .any(|mapping| mapping.contains("libonnxruntime"))
+        }
+
+        /// The refusal one more load returns while the configured library is missing.
+        fn refused(executor: &Executor) -> error_stack::Report<OnnxEnvironmentError> {
+            let load = load_onnx_runtime(
+                &image_charge(executor),
+                &nervix_execution::Cancellation::cooperative(),
+            )
+            .expect("a cooperative cancellation is never raised");
+            let OnnxRuntimeLoad::Refused(refusal) = load else {
+                panic!("the configured library is missing: {load:?}");
+            };
+            refusal
+        }
+
+        pub(super) fn check(loadable: &Path) {
+            let configured = PathBuf::from(
+                std::env::var_os("ORT_DYLIB_PATH").expect("the parent configures the library"),
+            );
+            let before = onnx_environment().expect_err("no startup load has run yet");
+            assert!(
+                matches!(before.current_context(), OnnxEnvironmentError::NotLoaded),
+                "{before:#}"
+            );
+            assert!(
+                !onnx_runtime_mapped(),
+                "reading the environment loaded the library"
+            );
+
+            let executor = Executor::default();
+            let first = refused(&executor);
+            assert!(
+                matches!(first.current_context(), OnnxEnvironmentError::LoadLibrary { library } if library == &configured),
+                "{first:#}"
+            );
+
+            std::os::unix::fs::symlink(loadable, &configured)
+                .expect("the check installs a loadable library where the node looked");
+            let again = refused(&executor);
+            assert!(
+                matches!(
+                    again.current_context(),
+                    OnnxEnvironmentError::StartupLoadFailed
+                ),
+                "{again:#}"
+            );
+            let read = onnx_environment().expect_err("the startup outcome stays a refusal");
+            assert!(
+                matches!(
+                    read.current_context(),
+                    OnnxEnvironmentError::StartupLoadFailed
+                ),
+                "{read:#}"
+            );
+            assert!(
+                !onnx_runtime_mapped(),
+                "the library installed after the failed load was loaded"
+            );
+            assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
         }
     }
 

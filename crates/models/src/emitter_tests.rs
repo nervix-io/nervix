@@ -153,6 +153,9 @@ fn http_emitter_alter_replaces_body_explicitly_and_rejects_drop_encode() {
                 method: "DELETE".to_string(),
                 path: "/events".to_string(),
                 headers: Vec::new(),
+                responses: crate::HttpResponseRules::every_status(
+                    crate::HttpResponseOutcome::Retry,
+                ),
             },
         ))),
         batch: None,
@@ -179,6 +182,9 @@ fn http_emitter_alter_replaces_body_explicitly_and_rejects_drop_encode() {
                     method: "HEAD".to_string(),
                     path: "/health".to_string(),
                     headers: Vec::new(),
+                    responses: crate::HttpResponseRules::every_status(
+                        crate::HttpResponseOutcome::Retry,
+                    ),
                 },
             ))),
             body: EmitterBody::WithoutBody,

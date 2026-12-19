@@ -1143,6 +1143,9 @@ mod tests {
                 method: "POST".to_string(),
                 path: "/events".to_string(),
                 headers: Vec::new(),
+                responses: nervix_models::HttpResponseRules::every_status(
+                    nervix_models::HttpResponseOutcome::Retry,
+                ),
             })),
             EmitterBody::WithoutBody,
         );
@@ -1190,6 +1193,9 @@ mod tests {
                 method: "POST".to_string(),
                 path: "/events".to_string(),
                 headers: Vec::new(),
+                responses: nervix_models::HttpResponseRules::every_status(
+                    nervix_models::HttpResponseOutcome::Retry,
+                ),
             })),
             EmitterBody::WithoutBody,
         );
@@ -1423,6 +1429,9 @@ mod tests {
                     method: "POST".to_string(),
                     path: "/events".to_string(),
                     headers: Vec::new(),
+                    responses: nervix_models::HttpResponseRules::every_status(
+                        nervix_models::HttpResponseOutcome::Retry,
+                    ),
                 })),
                 body,
             )

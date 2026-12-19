@@ -34,6 +34,11 @@ Feature: Client link frames within both nodes' relay bounds
       CREATE HTTP REQUEST EMITTER published FROM outbox
         TO sink_api
           METHOD 'POST' PATH '/records'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -95,6 +100,11 @@ Feature: Client link frames within both nodes' relay bounds
       CREATE HTTP REQUEST EMITTER published FROM outbox
         TO sink_api
           METHOD 'POST' PATH '/records'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;

@@ -40,6 +40,11 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO down_api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
         FLUSH IMMEDIATE;
       CREATE JUNCTION copy FROM outgoing PARAMETRIZED BY by_tenant
@@ -933,6 +938,11 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO down_api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -1007,10 +1017,20 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       };
       CREATE HTTP REQUEST EMITTER confirming FROM outgoing ATTACHED
         TO delivery_api METHOD 'POST' PATH '/confirming'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
         FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER observing FROM outgoing DETACHED
         TO delivery_api METHOD 'POST' PATH '/observing'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -1081,6 +1101,11 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE HTTP REQUEST EMITTER published FROM events
         ATTACHED
         TO held_api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
