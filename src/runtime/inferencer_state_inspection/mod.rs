@@ -41,7 +41,7 @@ use super::{
         map_processor_filter_error,
     },
     published_generation::Generation,
-    state_table_filter::typed_array_from_arrow,
+    state_table_filter::{ChunkColumns, typed_array_from_arrow},
 };
 use crate::registry::{InferencerStatePlan, InferencerStatePortPlan};
 

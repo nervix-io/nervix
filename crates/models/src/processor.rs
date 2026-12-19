@@ -945,7 +945,9 @@ pub struct CreateReorderer {
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
     pub parametrized_by: NodeParametrization,
-    pub order_by: Vec<crate::Expression>,
+    /// The key each held row is released in the order of: the fields of its schema compared in
+    /// declaration order, as its construction builds them.
+    pub order_by: ProcessorKey,
     pub max_time: String,
     #[serde(default)]
     pub mode: AckMode,
@@ -970,7 +972,7 @@ pub struct AlterReorderer {
 )]
 pub enum AlterReordererOperation {
     Processor(Box<AlterProcessorOperation>),
-    SetOrderBy { expressions: Vec<crate::Expression> },
+    SetOrderBy { key: ProcessorKey },
     SetMaxTime { max_time: String },
 }
 
@@ -1003,8 +1005,8 @@ impl CreateReorderer {
                 AlterReordererOperation::Processor(operation) => {
                     candidate.processor_alter_target().apply(operation)?;
                 }
-                AlterReordererOperation::SetOrderBy { expressions } => {
-                    candidate.order_by = expressions.clone();
+                AlterReordererOperation::SetOrderBy { key } => {
+                    candidate.order_by = key.clone();
                 }
                 AlterReordererOperation::SetMaxTime { max_time } => {
                     candidate.max_time = max_time.clone();

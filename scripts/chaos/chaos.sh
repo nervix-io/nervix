@@ -185,11 +185,11 @@ alteration-handover  An alteration that replaces running nodes while bursts from
                      replaces: deduplicator (default), which holds thousands of branches;
                      error-arm, a junction and the reader of the relay its own error arm sends to
                      topologies: one-node (--nodes 1), three-node (--nodes 3, default)
-key-failures  A deduplicator whose key cannot be computed for every third record of a Kafka source
-              without acknowledgements, beside an acknowledged Kafka source whose records all have
-              a key, judged strictly with expected failures: every other record exactly once, no
-              failing record delivered, each reported once as a message error, and no other negative
-              acknowledgement or error event (three-node)
+key-failures  A deduplicator and a reorderer whose keys cannot be computed for every third record of
+              a Kafka source without acknowledgements, beside an acknowledged Kafka source whose
+              records all have a key, each output judged strictly with expected failures: every
+              other record exactly once, no failing record delivered, each reported once as a
+              message error, and no other negative acknowledgement or error event (three-node)
 correlator-comparison  Burst loads of orders from an acknowledged and an unacknowledged Kafka
                        source, waiting in a correlator, and of payments from an unacknowledged
                        one, some of whose comparisons cannot be computed, judged strictly: every

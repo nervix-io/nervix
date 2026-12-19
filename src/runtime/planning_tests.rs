@@ -243,7 +243,7 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
         vec![input.clone()],
         ParametrizedProcessorOperationSpec::Reorderer {
             output_routes: generic_output("ordered_events"),
-            order_by: vec![expression("input.value")],
+            order_by: test_inherited_key_plan("value", ParseAsType::I64),
             max_time: "1m".to_string(),
         },
     );

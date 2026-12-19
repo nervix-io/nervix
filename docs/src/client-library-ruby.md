@@ -203,6 +203,16 @@ These are exact session Row/Cell bytes, including types, nulls and redaction; th
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:inspection}}
 ```
 
+A reorderer's `pending` table ends with the key each held row is ordered by, in columns of scope
+`InspectionColumnScope::ORDERING_KEY`. Their `display_name` is `ordering_key.<field>`, and each
+keeps its key schema's field name even when the held row has a field of the same name, which stays
+`state.<field>`. A `WHERE` condition reads them the same way. See
+[Inspect Held Rows](processors.md#inspect-held-rows).
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:ordering_key}}
+```
+
 
 ## Complete A Statement
 

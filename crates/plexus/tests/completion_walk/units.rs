@@ -426,7 +426,6 @@ fn every_registered_filler_lexes() {
         "string_literal",
         "time_rate",
         "timestamp",
-        "reorder_by",
         "key_expression",
         "timestamp_expression",
         "value_expression",

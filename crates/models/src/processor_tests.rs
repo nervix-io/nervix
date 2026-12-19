@@ -443,7 +443,7 @@ fn reorderer() -> CreateReorderer {
         from: ProcessorInputs::single(named("incoming")),
         output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("outgoing"))]),
         parametrized_by: NodeParametrization::unparametrized(),
-        order_by: vec![Expression::Literal(Literal::I64(1))],
+        order_by: key_with_id(1),
         max_time: "10m".to_string(),
         mode: AckMode::Attached,
         filter_where: None,
@@ -499,10 +499,10 @@ fn reorderer_alter_applies_common_and_specific_operations_in_written_order() {
             reorderer: named("order_events"),
             operations: vec![
                 AlterReordererOperation::SetOrderBy {
-                    expressions: vec![Expression::Literal(Literal::I64(2))],
+                    key: key_with_id(2),
                 },
                 AlterReordererOperation::SetOrderBy {
-                    expressions: vec![Expression::Literal(Literal::I64(3))],
+                    key: key_with_id(3),
                 },
                 AlterReordererOperation::SetMaxTime {
                     max_time: "1m".to_string(),
@@ -519,10 +519,7 @@ fn reorderer_alter_applies_common_and_specific_operations_in_written_order() {
         })
         .expect("reorderer ALTER should apply");
 
-    assert_eq!(
-        candidate.order_by,
-        vec![Expression::Literal(Literal::I64(3))]
-    );
+    assert_eq!(candidate.order_by, key_with_id(3));
     assert_eq!(candidate.max_time, "2m");
     assert_eq!(
         candidate.filter_where,

@@ -873,7 +873,8 @@ Feature: A domain STOP lets the work already inside the domain finish
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE REORDERER order_rows FROM incoming BY input.seq MAX TIME 10m
+      CREATE SCHEMA order_rows_key ( seq I64 );
+      CREATE REORDERER order_rows FROM incoming BY SCHEMA order_rows_key INHERIT seq MAX TIME 10m
         PARAMETRIZED BY by_tenant TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION ordered_rows TO ordered;
       START;

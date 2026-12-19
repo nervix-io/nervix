@@ -297,6 +297,7 @@ fn admitted_sections(
         section: ProcessorStateSection::Header,
         complete_fields: header.clone(),
         payload: header,
+        key: Vec::new(),
         sensitive_keys: Vec::new(),
     });
     for index in 0..entries {
@@ -310,6 +311,7 @@ fn admitted_sections(
             section,
             complete_fields: tensor.clone(),
             payload: tensor.clone(),
+            key: Vec::new(),
             sensitive_keys: Vec::new(),
         });
     }

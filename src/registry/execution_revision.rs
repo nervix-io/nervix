@@ -1709,9 +1709,9 @@ mod tests {
                 ],
             ),
             (
-                "CREATE REORDERER defaulted FROM events BY input.value MAX TIME 10m PARAMETRIZED \
-                 BY by_tenant USING MATERIALIZED STATE kept DEFAULT { tenant = \"unknown\" } TO \
-                 out INHERIT ALL FLUSH IMMEDIATE",
+                "CREATE REORDERER defaulted FROM events BY SCHEMA event_key INHERIT value MAX \
+                 TIME 10m PARAMETRIZED BY by_tenant USING MATERIALIZED STATE kept DEFAULT { \
+                 tenant = \"unknown\" } TO out INHERIT ALL FLUSH IMMEDIATE",
                 vec![
                     State::BranchAggregated,
                     State::BranchLifecycle,

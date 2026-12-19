@@ -126,5 +126,41 @@ module RubySuite
         reader.close
       end
     end
+
+    def test_held_rows_name_the_columns_of_their_ordering_key
+      held = unique('held')
+      ordered = unique('ordered')
+      key = unique('held_key')
+      reorderer = unique('holding')
+      ingestor = unique('held_in')
+      completed("CREATE RELAY #{held} SCHEMA suite_row UNPARAMETRIZED;")
+      completed("CREATE RELAY #{ordered} SCHEMA suite_row UNPARAMETRIZED;")
+      completed("CREATE SCHEMA #{key} (amount I64, id U32);")
+      completed("CREATE REORDERER #{reorderer} FROM #{held} DETACHED " \
+                "BY SCHEMA #{key} INHERIT id SET amount = -input.amount MAX TIME 1h UNPARAMETRIZED " \
+                "TO #{ordered} INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;")
+      completed("CREATE CLIENT PRODUCER INGESTOR #{ingestor} FROM SCHEMA suite_row " \
+                "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s " \
+                "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{held} INHERIT ALL UNPARAMETRIZED " \
+                'FLUSH IMMEDIATE;')
+      writing = producer(session, ingestor)
+      begin
+        submission = writing.submit(build(writing.schema, 73), cancel: RubySuite.deadline)
+        assert_equal NX::SubmissionResult::COMPLETED, writing.rejoin(submission, cancel: RubySuite.deadline).result
+      ensure
+        writing.close(cancel: RubySuite.deadline)
+      end
+      # ANCHOR: ordering_key
+      read = "SHOW REORDERER #{reorderer} STATE pending WHERE ordering_key.amount < 0 FORMAT JSON;"
+      held_rows = -> { execute(read).state_inspection.table }
+      RubySuite.wait_until('the reorderer did not hold the row') { held_rows.call.rows == 1 }
+      columns = held_rows.call.columns
+      key_columns = columns.select { |column| column.scope == NX::InspectionColumnScope::ORDERING_KEY }
+      # The key's fields keep their declared names, in the key schema's order, beside the held
+      # row's own amount and id.
+      assert_equal %w[ordering_key.amount ordering_key.id], key_columns.map(&:display_name)
+      assert_includes columns.map(&:display_name), 'state.amount'
+      # ANCHOR_END: ordering_key
+    end
   end
 end

@@ -32,7 +32,7 @@
     )
 )]
 
-use std::convert::Infallible;
+use std::{collections::BTreeSet, convert::Infallible};
 
 use futures_util::stream::FuturesUnordered;
 
@@ -200,14 +200,18 @@ impl Runtime {
     /// withdraws the question. The part drained when no ingestor admits, no generator produces, no
     /// acknowledgement root is unresolved and no emitter holds a message. While the node holds any
     /// work of the domain it pushes the work on with force flushes, the work that reaches it after
-    /// its part drained included.
+    /// its part drained included. First it ends the ordering key of each of `ending_orderings`
+    /// that runs here, whose key the change that paused the domain replaces: their branches release
+    /// what they hold, in that key's order, while the rest of the domain still carries it on.
     pub(crate) async fn drain_paused_domain(
         &self,
         domain: &DomainName,
         revision: u64,
+        ending_orderings: &[nervix_models::ReordererName],
         mut progress: impl FnMut(DomainDrainStatus),
     ) -> Infallible {
         self.wait_until_applied(revision).await;
+        self.end_held_row_orderings(domain, ending_orderings);
         loop {
             nervix_primitives::task::consume_budget().await;
             // No reading settles a standing question, so its hold ends only when the coordinator
@@ -223,6 +227,46 @@ impl Runtime {
                 &mut progress,
             )
             .await;
+        }
+    }
+
+    /// Ends the ordering key of every unit on this node of each reorderer of `reorderers` in
+    /// `domain`. Each of their branches releases the rows it holds in the order of that key, and
+    /// every row that reaches it later at once, until the change replaces the unit or the domain
+    /// runs on without it.
+    fn end_held_row_orderings(
+        &self,
+        domain: &DomainName,
+        reorderers: &[nervix_models::ReordererName],
+    ) {
+        if reorderers.is_empty() {
+            return;
+        }
+        let mut ending = BTreeSet::new();
+        for reorderer in reorderers {
+            ending.insert(ModelName::from(reorderer));
+        }
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return;
+        };
+        for (owner, task) in &execution.node_tasks {
+            if owner.node.kind == ModelKind::Reorderer && ending.contains(&owner.node.identifier) {
+                task.end_held_row_ordering();
+            }
+        }
+    }
+
+    /// Takes back every end of a held-row key in `domain`'s units on this node: the domain runs
+    /// on, and a change that ends a key applies by replacing the units it ends it for, so a unit
+    /// still here whose key ended belongs to a change that never applied.
+    pub(super) fn continue_held_row_orderings(&self, domain: &DomainName) {
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return;
+        };
+        for (owner, task) in &execution.node_tasks {
+            if owner.node.kind == ModelKind::Reorderer {
+                task.continue_held_row_ordering();
+            }
         }
     }
 

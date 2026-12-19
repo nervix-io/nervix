@@ -210,7 +210,7 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Accept typed batches an application publishes and apply the initial parametrization | `CLIENT PRODUCER INGESTOR ... FROM SCHEMA` |
 | Filter, transform, or fan out records without changing branch identity | `JUNCTION` |
 | Suppress repeated keys for a time bound, and no longer than their branch lives | `DEDUPLICATOR` with `DEDUPLICATE ON SCHEMA <schema>` and a key construction |
-| Order records by expressions within a time bound | `REORDERER` |
+| Order records by a named key within a time bound | `REORDERER` with `BY SCHEMA <schema>` and a key construction |
 | Produce width/step aggregates | `WINDOW PROCESSOR` |
 | Run an ONNX model | `INFERENCER`; read `Runtime Nodes` → `Execution` for when the model runs and how a `BATCH` model takes its batch from `COLLECT FOR` |
 | Carry ONNX state between rows of each branch | `INFERENCER`; read `Runtime Nodes` → `State tensors` for the fixed-shape, initialization and reset contract |

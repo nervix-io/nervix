@@ -450,14 +450,15 @@ A deduplicator or reorderer form follows the junction form's contracts: it choos
 parametrizer, or none, before its input relays, offers additional inputs and its output, error
 and state relays under the same schema and parametrization rules, and keeps input predicates, collection
 bounds, materialized dependencies, and routes in visible order. It also edits its ordered
-key construction and its `MAX TIME` duration. For a deduplicator, choose a key schema, list any
-fields to inherit, and enter the ordered field assignments. For a reorderer, enter the `BY`
-expressions. Assignments and expressions can be added, removed,
-and moved, and their written order is the key or ordering order the preview and the stored Model
-keep. The form requires at least one expression, reads each as a typed expression before the
-preview appears, and requires a duration, which it keeps exactly as typed. The registry reports a
-key or ordering expression that does not compile against the input schema, or a duration it cannot
-read, inline while the draft stays editable. [Deduplicator](processors.md#deduplicator) and
+key construction and its `MAX TIME` duration. Both forms build the key the same way: choose a key
+schema, list any fields to inherit, and enter the ordered field assignments, under `DEDUPLICATE ON`
+for a deduplicator and under `BY` for a reorderer. Assignments can be added, removed, and moved,
+and their written order is the order the preview and the stored Model keep; a reorderer still
+compares keys in the order the schema declares its fields. The form requires a key schema and
+fields to inherit or at least one assignment, reads each assignment as a field name and a typed
+expression before the preview appears, and requires a duration, which it keeps exactly as typed. The registry reports a key that does not compile
+against the input schema or its key schema, or a duration it cannot read, inline while the draft
+stays editable. [Deduplicator](processors.md#deduplicator) and
 [Reorderer](processors.md#reorderer) describe the keyspace, ordering, and holding-time semantics.
 
 A window processor form follows the same parametrization, input, state, and relay rules. It edits

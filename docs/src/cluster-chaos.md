@@ -493,7 +493,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach both domains, or a withdrawn domain's route; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a bound route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
 | `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; message-error counters that rose, went back or cannot be read, and only of the named node; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, an expected error event counted apart from them, a quiet window an observer did not follow throughout, and sources that share an event ID; its expected failures reported once and never delivered, delivered, reported short or over, beside another error event or a lost record, not accepted, or without their counters; and every outcome of an expected failure |
 | `just test-chaos-acknowledgements` | What [acknowledgements](#acknowledgements) observes, with only the required run tools on the `PATH`: the refused oversized row in node 1's log, and not a log without it, one Docker could not read, or a refusal of another relay's row or for another node; both rows at the junction; the oversized source's replay; the healthy source's acknowledgement; and the output row. Also a wait that needs a program the host does not have, which ends as a setup error naming it, and one whose container lacks a program, which times out |
-| `just test-chaos-key-failures` | The option rules of [key-failures](#key-failures), its fixture generator, and its strict verdict with expected failures on the fixed deduplicator and on one that gives every failing record the same empty key |
+| `just test-chaos-key-failures` | The option rules of [key-failures](#key-failures), its fixture generator, its strict verdict with expected failures on the fixed deduplicator and reorderer and on one that gives every failing record the same empty key, and the one verdict it combines from both outputs, which fails with either and names the path of every symptom |
 | `just test-chaos-graceful-stop` | The option rules of [graceful-stop](#graceful-stop), its fixture generator, and the verdict of its `STOP` answer on a plain answer, one saying nothing was cut, a silent cut, a reported cut, an enforced stop and a refused one |
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
 | `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
@@ -999,7 +999,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `mixed-instability` | 3 | A seeded or explicit plan of the families above, alone and combined | 1 s | Twice the planned timeline plus 15 minutes of records, at most 20,000; the duration plus the larger of the duration and 20 minutes, at most 6 hours |
 | `alteration-handover` | 1 or 3 | None; while a burst is in motion, an alteration replaces a deduplicator holding 6,000 branches, after `DOMAIN_DRAIN_TIMEOUT` is lowered to 1.5 s, or with `--replaces error-arm` a junction together with the reader of the relay its own error arm sends to | 1 s, and two burst loads per source | 1,000, 1,800 s |
 | `acknowledgements` | 3 | Separate Kafka sources feed a small row and an oversized row into one junction collector; node 1 refuses the oversized row, which exceeds the receive bound node 2 announced, after the junction has handed the small row to its relay | 1 s, plus two scenario records | 24 baseline records, 900 s |
-| `key-failures` | 3 | None; a deduplicator whose key cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
+| `key-failures` | 3 | None; a deduplicator and a reorderer whose keys cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 | `returning-branch` | 1 or 3 | SIGKILL of every node after a branch returned and its window saved a reading, while each processor's list of branches still names the key's former branch | 1 s, raised to 1 h and lowered again, and five burst steps of one source | 180, 1,200 s |
@@ -2322,8 +2322,9 @@ state owner is killed and recovers. It applies only to the three-node `owner-cra
 **The graph.** `fixtures/stateful-inspection.plexus` adds the reorderer `chaos_reorderer` and the
 correlator `chaos_correlator` beside the stateful graph, parametrized by `chaos_state_branch` and placed
 with it. Their own ingestor reads `chaos_inspect_input` in `MODE NO ACK`, so the rows they hold never
-hold back the stateful source. The reorderer orders by sequence and holds its rows for an hour. The
-correlator waits for a right side that never arrives, so every left row stays pending. Before the
+hold back the stateful source. The reorderer orders by a key schema that inherits the sequence, and holds its
+rows for an hour. The correlator waits for a right side that never arrives, so every left row stays
+pending. Before the
 stateful load starts, the run produces the `held` batch: sequences 3, 1, 4 and 2 of `alpha` and of
 `beta`. After recovery it produces the `recovered` batch: sequences 6 and 5 of each.
 
@@ -2340,7 +2341,10 @@ round reads seven statements:
 - `SHOW INFERENCER chaos_running STATE tensor_1` (and `header`)
 
 A typed refusal is an observation, as a page is. Only an answer without the typed envelope is
-unreadable. Each read keeps the CLI's stdout as `<family>.txt` and its stderr as `<family>.stderr`,
+unreadable. The observation keeps a row's own fields apart from a processor's key: it reads a
+row's fields from the table's `state` columns, by their scope and never by name, so the reorderer's
+`ordering_key.sequence` never stands in for the held row's `state.sequence`. Each read keeps the
+CLI's stdout as `<family>.txt` and its stderr as `<family>.stderr`,
 and reads the answer from stdout alone. A refused read exits nonzero and prints a report of the
 failure on stderr, which repeats the answer, so in one merged transcript that report could land
 inside the answer. A WASM read refused after it wrote records reports its typed refusal on stderr,
@@ -3472,20 +3476,24 @@ just chaos run key-failures --image <image of the base revision> \
 
 This scenario is the chaos reproduction of [Error Handling
 04](https://app.clickup.com/t/86bd54dyv): a row whose deduplication key cannot be computed is an
-error of that row alone, never a key it shares with every other such row. Two sources feed a
-deduplicator whose key fails for a known share of distinct records, and a [strict
-verdict](#the-strict-verdict) with expected failures judges what became of every record. The
-baseline path keeps its own traffic in its own domain, and its ledger stays strict.
+error of that row alone, never a key it shares with every other such row. The same holds for a
+reorderer's ordering key. Two sources feed a deduplicator and a reorderer whose keys fail for a
+known share of distinct records, and a [strict verdict](#the-strict-verdict) with expected failures
+judges what became of every record on each one's output. The baseline path keeps its own traffic in
+its own domain, and its ledger stays strict.
 
 **The graph.** `fixtures/key-failures.plexus` runs in its own domain, `chaos_keys`. A Kafka ingestor
 that acknowledges, in `MODE ACK SEQUENTIAL`, and one in `MODE NO ACK` each read their own topic into
-one parametrized relay. The deduplicator `chaos_keys_dedup`, parametrized by the record's branch
-name, deduplicates on `input.sequence / input.divisor` and feeds a Kafka emitter with an idempotent
-producer. Every record of the run has a sequence of its own, and each source's 72 records alternate
-between two branches. Every third record of the source without acknowledgements, 24 records and 12 on
-each branch, has the divisor 0, so its key cannot be computed. The ingestors run on `node-1`, the
-relays and the deduplicator on `node-3` and the emitter on `node-2`, so every record reaches the
-deduplicator from another node.
+one parametrized relay. Two processors read that relay, both parametrized by the record's branch
+name and both keyed by the schema `chaos_evaluated_key`, whose one field is assigned
+`input.sequence / input.divisor`: the deduplicator `chaos_keys_dedup` deduplicates on it and feeds
+`chaos_keys_output`, and the reorderer `chaos_keys_order` orders by it and feeds
+`chaos_keys_ordered_output`, each through a Kafka emitter with an idempotent producer. Every record
+of the run has a sequence of its own, and each source's 72 records alternate between two branches.
+Every third record of the source without acknowledgements, 24 records and 12 on each branch, has
+the divisor 0, so neither key can be computed. The ingestors run on `node-1`, the relays and both
+processors on `node-3` and the emitters on `node-2`, so every record reaches both processors from
+another node.
 
 A row whose key cannot be computed is reported and not acknowledged, as every row that fails before
 a route is, so only the source without acknowledgements carries such records: an acknowledged source
@@ -3498,23 +3506,28 @@ therefore expects `failed-records-delivered` and `unreported-failures`.
 
 1. One [error-event observer](#error-events) attaches per node, and the graph is installed and placed
    while its domain is still stopped: every entity must report its planned owner through `DESCRIBE`
-   within 60 seconds. The [negative-outcome counters](#negative-acknowledgements) and the
-   deduplicator's [message-error counters](#message-errors) are read.
+   within 60 seconds. The [negative-outcome counters](#negative-acknowledgements) and each
+   processor's [message-error counters](#message-errors) are read.
 2. Each source's backlog is produced as a [burst](#burst-loads) and waits in its topic. `START`
    follows.
-3. Within 300 seconds, both sources must have confirmed every position they read and the output must
-   stand still for three observations five seconds apart.
+3. Within 300 seconds, both sources must have confirmed every position they read and both outputs
+   must stand still for three observations five seconds apart.
 4. The counters are read again and the observers' transcripts are collected.
 
-**The verdict.** The strict verdict judges both sources, with the records whose key fails as the
-expected failures of the source without acknowledgements. Every other record must be delivered
-exactly once, none of the expected failures may reach the output, and the deduplicator's message
-errors must rise by exactly 24. No negative-outcome counter may rise, and the only error events
-allowed are the deduplicator's reports of those records, `deduplicator 'chaos_keys_dedup' message
-error in domain 'chaos_keys': deduplicator 'chaos_keys_dedup' DEDUPLICATE ON side error …`.
+**The verdict.** A strict verdict judges each output against both sources, with the records whose
+key fails as the expected failures of the source without acknowledgements. On each output, every
+other record must be delivered exactly once, none of the expected failures may reach it, and the
+message errors of the processor that feeds it must rise by exactly 24. No negative-outcome counter
+may rise, and the only error events allowed are the two processors' reports of those records,
+`deduplicator 'chaos_keys_dedup' message error in domain 'chaos_keys': deduplicator
+'chaos_keys_dedup' DEDUPLICATE ON side error …` and `reorderer 'chaos_keys_order' message error in
+domain 'chaos_keys': reorderer 'chaos_keys_order' BY side error …`. The scenario passes only when
+both verdicts pass, and each symptom names the path, `deduplicated` or `ordered`, whose verdict found
+it.
 
 **Evidence.** `key-failures/` holds the placement, the settle observations, both snapshots of each
-kind of counter, the observers' transcripts and `delivery.json`.
+kind of counter, the observers' transcripts, `delivery.json` for the deduplicator's output and
+`delivery-ordered.json` for the reorderer's.
 `results/key-failures-progress.json` summarizes them, and `results/symptoms.json` names the symptoms
 an expected failure matches. `just test-chaos-key-failures` runs the scenario's option checks, its
 fixture generator and its verdict without Docker.

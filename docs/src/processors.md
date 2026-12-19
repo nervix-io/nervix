@@ -398,10 +398,19 @@ each key expires `MAX TIME` after its archived first sighting.
 
 ## Reorderer
 
+Name the fields a reorderer orders its held rows by in a schema. The reorderer constructs one key in
+that schema for each input row, holds the row, and releases the rows it holds in the order of their
+keys. For example, events of one branch leave ordered by when they occurred, then by their sequence
+number:
+
 ```plexus
+CREATE SCHEMA event_order (occurred_at DATETIME, sequence U64);
+
 CREATE REORDERER ordered_notifications
   FROM notifications
-  BY input.occurred_at, input.sequence
+  BY SCHEMA event_order
+    INHERIT occurred_at
+    SET sequence = input.source_sequence
   MAX TIME 30s
   PARAMETRIZED BY by_tenant
   TO ordered_events
@@ -411,36 +420,63 @@ CREATE REORDERER ordered_notifications
 
 Ordering buffers and maximum-time release are independent per branch.
 
-A row's order key is the list of values its `BY` expressions compute, in written order. A part that
-evaluates to null is a value, which orders before every other value of its part. A part that cannot
-be computed, such as a division by zero, is not a value. Its row fails alone with an `evaluation`
-error of operation `reorder`, whose `error.operation_index` is the failing part's zero-based position
-and whose `error.fields` are the fields that part reads. The row never enters an ordering buffer, and
-the rows around it are held and released in key order as if it were absent. The error comes before
-any route, as [Message errors](#message-errors) describes.
+The key is constructed exactly as a deduplicator's key is: `INHERIT` copies fields of the same name
+from the input row before any `SET` assignment runs, `INHERIT ALL` and `INHERIT ALL EXCEPT` follow
+the transforming-route rules, and `SET` assigns fields in written order and may replace an inherited
+value or an earlier assignment. Bare names and `input.field` read the input row; `output.field`
+reads a key field initialized earlier. The key must have every required field assigned, with the
+exact declared type and sensitivity, and an unassigned optional field holds a typed null. A key
+needs `INHERIT`, `SET` or both.
+
+Keys compare field by field in the order the schema declares its fields, whatever order `INHERIT`
+and `SET` write them in: the first field whose values differ decides. A null orders before every
+other value of its field. Floats order as numbers, with equal signed zeros and the existing treatment
+of NaNs, and bytes compare byte by byte. Lists compare element by element, including nested lists:
+the first unequal element decides, a list that is a proper prefix of another orders first, and a
+present empty list is a value of its own, after a missing optional list. Rows with equal keys leave
+in the order they arrived, across batches too.
+
+A `SET` assignment that cannot be computed for a row, such as a division by zero, is not a value.
+Its row fails alone with an `evaluation` error of operation `reorder`, whose
+`error.operation_index` is the failing assignment's zero-based position among the written `SET`
+assignments and whose `error.fields` are the fields that assignment reads. The row never enters an
+ordering buffer, and the rows around it are held and released in key order as if it were absent. The
+error comes before any route, as [Message errors](#message-errors) describes.
+
+The registry refuses a key before the change commits when its schema does not exist or declares no
+field, when the construction leaves a required field unassigned or assigns a value of another type,
+or when it would lower a field's sensitivity; the refusal names the reorderer and the schema, as in
+`reorderer 'ordered_notifications' in domain 'production' BY compile failed for schema
+'event_order'`. A schema a reorderer orders by cannot be dropped, and an edit of its fields is
+validated against every reorderer that uses it, in the same transaction.
 
 ### Altering Reorderers
 
-`ALTER REORDERER` uses the same ordered common processor operations, plus `SET BY` and
+`ALTER REORDERER` uses the same ordered common processor operations, plus `SET BY SCHEMA` and
 `SET MAX TIME`:
 
 ```plexus
 ALTER REORDERER ordered_notifications
-  SET BY input.priority, input.occurred_at, input.sequence,
+  SET BY SCHEMA event_order INHERIT occurred_at SET sequence = input.sequence,
   SET MAX TIME 10s,
   SET COLLECT FOR 25ms MAX BATCH SIZE 1MiB,
   SET ATTACHED;
 ```
 
-`SET BY <expr>, ...` replaces the complete ordering expression list. `SET MAX TIME <duration>`
-changes only the maximum holding time. The shared input, filter, route, error arm,
+`SET BY SCHEMA <schema>`, followed by the new construction, replaces the complete key. `SET MAX TIME
+<duration>` changes only the maximum holding time. The shared input, filter, route, error arm,
 materialized-state, attachment, and parametrization operations have the same validation and ordering
 semantics as deduplicators and junctions.
 
-`MAX TIME` and the shared expression/configuration-only aspects are dynamic. Changing `BY` uses
-entity pause: the old ordering buffers are force-flushed while the input relays are gated, then the
-node task is replaced with the new ordering program. Structural shared operations also use entity
-pause.
+`MAX TIME` and the shared expression/configuration-only aspects are dynamic. Changing the key uses
+entity pause: the input relays are gated, every branch releases the rows it holds in the order of
+the key that admitted them, and then the node task is replaced with the new key program, which
+orders every later row. An edit of the key schema's fields changes the key too: it is a schema
+change, so it pauses the domain, and during the pause's drain every branch releases the rows it
+holds under the old key in the same way, while the rest of the domain still carries them on, before
+the domain resumes with the new key. A change that does not happen, such as one whose drain runs
+out, leaves the rows held. Changing only the labels of the key schema
+changes nothing the reorderer holds. Structural shared operations also use entity pause.
 
 ### Inspect Held Rows
 
@@ -448,21 +484,39 @@ pause.
 SHOW REORDERER ordered_notifications STATE pending
   LIMIT 100 FORMAT JSON;
 SHOW REORDERER ordered_notifications STATE pending
-  WHERE branch.tenant = 'alpha' FORMAT TEXT;
+  WHERE branch.tenant = 'alpha' AND ordering_key.sequence > 100 FORMAT TEXT;
 ```
 
 `SHOW REORDERER <name> STATE pending` reads the rows the reorderer holds back as one flat table. It
 takes the same ordered `WHERE`, `LIMIT ... AFTER` and `FORMAT` clauses, typed envelope, redaction,
 continuation and refusals as
-[`SHOW RELAY ... MATERIALIZED STATE`](relay.md#inspect-materialized-state). A row holds the input
-relay's fields, then `output`, the route it waits on numbered from `0` in declaration order as
-`DESCRIBE REORDERER` numbers its outputs; `order_key_1` onwards, one column per `BY` expression in
-the type that expression produces; `received_at`, when the batch holding the row arrived; and
-`release_at`, when the route releases what it holds: `MAX TIME` after its first held row arrived,
-or the route's `FLUSH EACH` deadline when that comes first. Every route holds its own rows, so a row
-waiting on two routes is listed once for each. An order key computed from a sensitive input or
-branch field is redacted like the field. Each branch lists its routes in order and, within a route,
-the rows in the order they arrived; rows are released in key order regardless.
+[`SHOW RELAY ... MATERIALIZED STATE`](relay.md#inspect-materialized-state). A row's `state.<column>`
+columns hold the input relay's fields, then `output`, the route it waits on numbered from `0` in
+declaration order as `DESCRIBE REORDERER` numbers its outputs; `received_at`, when the batch holding
+the row arrived; and `release_at`, when the route releases what it holds: `MAX TIME` after its first
+held row arrived, or the route's `FLUSH EACH` deadline when that comes first. The appended `output`,
+`received_at` and `release_at` take the first `<name>_<n>` no field of the input row holds when one
+of them already has their name. Every route holds its own rows, so a row waiting on two routes is
+listed once for each. Each branch lists its routes in order and, within a route, the rows in the
+order they arrived; rows are released in key order regardless.
+
+The key a row is ordered by follows as the table's `ordering_key.<field>` columns, one per field of
+the key schema, in its declaration order, with the field's declared name, type, nullability and
+sensitivity. A key field keeps its name even when a field of the input row has the same name, as an
+`INHERIT`ed field always does and a `SET` field often does: the scope keeps the two apart, so
+`state.priority` is the value the row arrived with and `ordering_key.priority` the value it is
+ordered by. `WHERE` reads a key field the same way, and a key field the key schema declares
+`SENSITIVE` is redacted like any sensitive field. Text writes each row with every column under its
+display name:
+
+```text
+{"partition":0,"branch.tenant":"east","state.priority":5,"state.sequence":2,"state.output":0,"state.received_at":"…","state.release_at":"…","ordering_key.priority":-5,"ordering_key.sequence":2}
+```
+
+JSON gives each column its `scope` (`ordering_key` for the key's fields), `name` and `display_name`.
+A client reads a key field by its scope, never by a column name, as [State
+Inspection](state-inspection.md#the-envelope) describes. No other table has `ordering_key` columns,
+and a `WHERE` that reads one on another table is refused as `unknown_column`.
 
 Each branch task answers the read at once with what it held at the end of its last batch, also while
 a batch of it waits for a worker or for memory, and the read copies a bounded selection of those
@@ -480,6 +534,10 @@ branches. A page read through another node also sets each row's body aside. A pa
 the bulk memory left cannot hold, with complete counts and a continuation, as a [window
 page](#inspect-retained-window-state) does. A page always returns its first row: when the owner's
 bulk memory cannot hold even that row now, the read waits for room for it rather than being refused.
+
+`DESCRIBE REORDERER` names the key in one line, `order by: SCHEMA event_order INHERIT occurred_at SET
+sequence = input.source_sequence`, the schema and construction as `SHOW CREATE REORDERER` writes
+them.
 
 `DESCRIBE REORDERER` reports, for each execution unit, the branches the reorderer runs and
 the rows and bytes they hold, after its placement lines:

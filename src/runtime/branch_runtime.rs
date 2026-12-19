@@ -1113,7 +1113,14 @@ impl BranchRuntime {
         processor.tick(self, snapshot).await;
     }
 
-    pub(super) async fn force_flush(&mut self, snapshot: &DomainExecutionSnapshot) {
+    /// Publishes everything this branch's processors hold back. Under a key that ended with this
+    /// branch's unit, `held`, a reorderer first releases the rows it holds in that key's order,
+    /// since nothing will release them in its order later.
+    pub(super) async fn force_flush(
+        &mut self,
+        held: HeldRowOrdering,
+        snapshot: &DomainExecutionSnapshot,
+    ) {
         if let Err(error) = self.refresh_domain_routing() {
             warn!(error = %format_args!("{error:#}"), "failed to refresh routing for processor flush");
             return;
@@ -1128,6 +1135,10 @@ impl BranchRuntime {
             let Some(mut processor) = self.processors.remove(&processor_id) else {
                 continue;
             };
+            if held == HeldRowOrdering::Ends {
+                processor.refresh(&routing);
+                processor.release_held_rows(self, snapshot.now()).await;
+            }
             self.flush_processor(&mut processor, &routing, snapshot)
                 .await;
             self.processors.insert(processor_id, processor);
@@ -1136,12 +1147,14 @@ impl BranchRuntime {
 
     /// Publishes everything `processor` holds back for a force flush, as [`Self::force_flush`]
     /// does for every processor this branch holds, after retrying the messages it parked on
-    /// materialized state whose dependency may have arrived since. The caller took `processor`, the
+    /// materialized state whose dependency may have arrived since, and, under a key that ended,
+    /// after releasing what it holds in that key's order. The caller took `processor`, the
     /// processor this branch holds if it holds one, out of this branch for the event and puts it
     /// back once it ends, so an event the caller drops leaves the processor with the caller.
     pub(super) async fn force_flush_processor(
         &mut self,
         processor: Option<&mut RelayProcessorNode>,
+        held: HeldRowOrdering,
         snapshot: &DomainExecutionSnapshot,
     ) {
         if let Err(error) = self.refresh_domain_routing() {
@@ -1158,7 +1171,35 @@ impl BranchRuntime {
             self.routing_snapshot.as_ref().cloned().verified(
                 "the routing refresh above returned unless it installed a current snapshot",
             );
+        if held == HeldRowOrdering::Ends {
+            processor.refresh(&routing);
+            processor.release_held_rows(self, snapshot.now()).await;
+        }
         self.flush_processor(processor, &routing, snapshot).await;
+    }
+
+    /// Releases every row `processor` holds in the order of the key that admitted it, because that
+    /// key ended with this branch's unit: as the key ends, and after each batch that reaches the
+    /// branch while it stays ended. The caller took `processor` out of this branch for the event,
+    /// as for [`Self::force_flush_processor`].
+    pub(super) async fn release_processor_held_rows(
+        &mut self,
+        processor: Option<&mut RelayProcessorNode>,
+        snapshot: &DomainExecutionSnapshot,
+    ) {
+        if let Err(error) = self.refresh_domain_routing() {
+            warn!(error = %format_args!("{error:#}"), "failed to refresh routing for a held-row release");
+            return;
+        }
+        let Some(processor) = processor else {
+            return;
+        };
+        let routing =
+            self.routing_snapshot.as_ref().cloned().verified(
+                "the routing refresh above returned unless it installed a current snapshot",
+            );
+        processor.refresh(&routing);
+        processor.release_held_rows(self, snapshot.now()).await;
     }
 
     async fn flush_processor(

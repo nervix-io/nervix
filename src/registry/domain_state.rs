@@ -66,8 +66,9 @@ use crate::registry::{
             ensure_correlation_timeout_relay, ensure_deduplicator_key_compiles,
             ensure_inferencer_input_mappings, ensure_processor_output_flush_policies,
             ensure_processor_output_relays, ensure_processor_output_schemas,
-            ensure_wasm_processor_output_schemas, ensure_window_processor_output_schemas,
-            parse_window_bound_duration, processor_input_schemas, validate_correlator,
+            ensure_reorderer_key_compiles, ensure_wasm_processor_output_schemas,
+            ensure_window_processor_output_schemas, parse_window_bound_duration,
+            processor_input_schemas, validate_correlator,
             validate_correlator_input_sides_do_not_overlap, validate_correlator_output,
             validate_filter_where_for_internal_schemas, validate_from_where_for_internal_schemas,
             validate_generator_output, validate_inferencer_output_filter_map,
@@ -1158,6 +1159,22 @@ impl DomainState {
                         &indices,
                         &reorderer.from,
                         "reorderer input",
+                    )?;
+                    let key_schema = expect_kind(
+                        domain,
+                        identifier,
+                        models,
+                        &indices,
+                        &reorderer.order_by.schema,
+                        ModelKind::Schema,
+                    )?;
+                    graph.add_edge(key_schema, source, EdgeKind::RequiredBy);
+                    ensure_reorderer_key_compiles(
+                        domain,
+                        identifier,
+                        models,
+                        reorderer,
+                        &input_schemas,
                     )?;
                     let first_input_relay = processor_first_input_relay(
                         domain,

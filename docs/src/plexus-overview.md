@@ -197,7 +197,7 @@ ALTER DEDUPLICATOR <name>
   [, ...];
 
 ALTER REORDERER <name>
-  SET BY <expr> [, <expr> ...] |
+  SET BY SCHEMA <schema> [INHERIT ...] [SET <field> = <expr> [, ...]] |
   SET MAX TIME <duration> |
   ADD|DROP|ALTER FROM ... |
   SET|DROP COLLECT ... |
@@ -1106,7 +1106,8 @@ RELOCATE <selection> ONTO NODE <node_id>
 ```
 
 `<state table clauses>` are, in this order, an optional `WHERE <condition>` over `partition`,
-`branch.<field>` and `state.<column>`, an optional `LIMIT <n> [AFTER '<continuation>']` and an
+`branch.<field>`, `state.<column>` and, on a reorderer's `pending` table, `ordering_key.<field>`, an
+optional `LIMIT <n> [AFTER '<continuation>']` and an
 optional `FORMAT TEXT | JSON`. `<wasm state clauses>` keep the optional `FOR ALL BRANCHES`,
 `FOR UNPARAMETRIZED` or `FOR BRANCH KEY { <field> = <literal>, ... }` selector, `LIMIT` and
 `FORMAT TEXT | JSONL`. Every state read returns one typed envelope; see

@@ -133,7 +133,8 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE REORDERER order_rows FROM incoming BY input.seq MAX TIME 10m
+      CREATE SCHEMA order_rows_key ( seq I64 );
+      CREATE REORDERER order_rows FROM incoming BY SCHEMA order_rows_key INHERIT seq MAX TIME 10m
         PARAMETRIZED BY by_tenant TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION copy FROM incoming PARAMETRIZED BY by_tenant
         TO copied INHERIT ALL FLUSH IMMEDIATE;
@@ -708,9 +709,10 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( sequence I64 );
       CREATE REORDERER held_notifications
         FROM incoming
-        BY input.sequence
+        BY SCHEMA held_order INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;

@@ -39,6 +39,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     let ProcessorRuntimeContext {
         runtime_handle,
         domain,
+        held_rows,
     } = context;
     // Builds that wait for capacity go on on tasks of their own, which share the template rather
     // than copy it.
@@ -91,7 +92,13 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // the restore would resume. An attempt that makes progress keeps every command waiting behind
     // it; one that waits for a CPU permit, or for room in a memory class, keeps
     // its place in line while the task answers its commands as unrestored.
-    let restore_context = ProcessorRuntimeContext::new(runtime_handle.clone(), domain.clone());
+    // Every branch this unit starts reads the unit's own publication of whether the key its held
+    // rows were admitted under ends with the unit.
+    let restore_context = ProcessorRuntimeContext {
+        runtime_handle: runtime_handle.clone(),
+        domain: domain.clone(),
+        held_rows,
+    };
     let mut pending_restore = Some(PendingProcessorBranchRestore::new(
         restored_handoffs,
         runtime_handle.inner.data_plane,
@@ -662,6 +669,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
+                    held_rows: &restore_context.held_rows,
                 };
                 let branches = instances.len();
                 nervix_primitives::expect_lint!(
@@ -800,6 +808,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         domain: &domain,
                         template: &template,
                         domain_clock: &domain_clock,
+                        held_rows: &restore_context.held_rows,
                     },
                     &mut instances,
                     input.relay,
@@ -1182,6 +1191,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
+                    held_rows: &restore_context.held_rows,
                 },
                 &mut instances,
                 input.relay,
@@ -1261,6 +1271,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &restore_context.held_rows,
         };
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,

@@ -1123,6 +1123,17 @@ waits, as the unit's loop does beside an attempt; the event runs alone while it 
   finds the message among what the processor still holds.
 - A deduplicator's, a window's or an inferencer's snapshot task asks for a publication of the whole
   state of the branch, so the branch takes that request between two events.
+- A reorderer branch follows its unit's held-row ordering, one value the unit's handle publishes
+  for all of its branches: whether the key its rows were admitted under ended. The unit publishes
+  an end only when a change replaces the key, before it hands the unit over or, for a domain
+  pause, before the node's part of the pause drains, and takes it back when the domain runs on
+  without the change. The branch waits for a change between two events, as for a command, and
+  keeps the value beside its own state, so no batch reads the shared value. As the key ends it
+  releases the rows it holds, in that key's order, as an event of its own beside its commands, and
+  it releases each later batch right after taking it, while the batch still counts as work in
+  motion; a force flush and the finalizing flush of a stop read the value too, so a branch that
+  takes the stop before it sees the end still releases its rows. No other processor's branch waits
+  for the value.
 
 The branch keeps at most three commands for the end of its event: a checkpoint, a stop and the end
 of its command channel. The unit asks a branch for one checkpoint at a time and waits for its

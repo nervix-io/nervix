@@ -2896,7 +2896,7 @@ elif [[ "${scenario}" == alteration-handover ]]; then
         scenario_topics+=(chaos_alter_failures)
     fi
 elif [[ "${scenario}" == key-failures ]]; then
-    scenario_topics=(chaos_keys_acked_input chaos_keys_unacked_input chaos_keys_output)
+    scenario_topics=(chaos_keys_acked_input chaos_keys_unacked_input chaos_keys_output chaos_keys_ordered_output)
 elif [[ "${scenario}" == correlator-comparison ]]; then
     scenario_topics=(chaos_correlate_orders_input chaos_correlate_unacked_orders_input chaos_correlate_payments_input
         chaos_correlate_output)

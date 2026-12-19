@@ -167,8 +167,9 @@ C++ can own both handles with a typed deleter.
 `SHOW ... STATE <table> [WHERE <condition>]` statements return a flat `StateTablePage` inside the
 command outcome's `nx_inspection` handle. `nx_inspection_table` reports the table name, returned
 row count, column count, frame count, and optional continuation; `nx_inspection_table_column`
-reports each column's scope (`NX_INSPECTION_COLUMN_SCOPE_PARTITION`, `BRANCH`, or `STATE`), field
-name, and display name (`partition`, `branch.<field>`, `state.<column>`);
+reports each column's scope (`NX_INSPECTION_COLUMN_PARTITION`, `BRANCH`, `STATE`, or
+`ORDERING_KEY`), field name, and display name (`partition`, `branch.<field>`, `state.<column>`,
+`ordering_key.<field>`, the fields of the key a reorderer's held row is ordered by);
 `nx_inspection_table_schema` returns an owned flat schema; and `nx_inspection_table_row_frame`
 borrows each verified `NXRB` Row batch frame. `nx_inspection_rejection_detail` reads any refusal
 detail string (such as offered table names for `UNKNOWN_TABLE` or column names for

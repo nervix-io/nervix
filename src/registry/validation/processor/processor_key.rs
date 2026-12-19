@@ -1,7 +1,8 @@
-//! Validation of a deduplicator's named key construction before the graph is committed.
+//! Validation of a processor's named key construction before the graph is committed.
 //!
 //! Layer: decisions.
-//! - **Owns.** Resolving and type-checking a deduplicator's key schema and construction.
+//! - **Owns.** Resolving and type-checking the key schema and construction of a deduplicator or a
+//!   reorderer against the input it reads.
 //! - **Depends on.** Semantic Models, schema bindings and the shared VM compiler.
 //! - **Must not know.** Runtime keyspaces, archive encodings or transport.
 
@@ -11,14 +12,14 @@
 )]
 
 use error_stack::{Report, ResultExt as _};
-use nervix_models::{CreateDeduplicator, CreateSchema, DomainName, ModelIndex, ModelName};
+use nervix_models::{CreateSchema, DomainName, ModelIndex, ModelName, ProcessorKey};
 use nervix_vm::{
     CompileBinding, CompileOptions, OutputMode,
     compile_program_with_options_for_bindings_with_sensitivity, lower_processor_key,
 };
 
 use crate::registry::{
-    error::RegistryError,
+    error::{KeyedProcessorKind, RegistryError},
     validation::{
         schema::{
             arrow_schema_for_internal_schema, expect_schema_model,
@@ -36,18 +37,22 @@ enum MissingKeyDefinition {
     NoConstruction,
 }
 
-pub(super) fn validate_deduplicator_key(
+/// Validates the key `kind`'s processor `identifier` constructs from rows of `input_schema`: its
+/// schema exists and declares fields, the construction writes `INHERIT`, `SET` or both, and the
+/// construction compiles against the input with the schema's types, nullability and sensitivity.
+pub(super) fn validate_processor_key(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
-    deduplicator: &CreateDeduplicator,
+    kind: KeyedProcessorKind,
+    key: &ProcessorKey,
     input_schema: &CreateSchema,
 ) -> Result<(), Report<RegistryError>> {
-    let key = &deduplicator.deduplicate_on;
     let schema = expect_schema_model(domain, identifier, models, &key.schema)?;
     let key_columns = arrow_schema_for_internal_schema(schema);
-    let invalid = || RegistryError::DeduplicatorKey {
+    let invalid = || RegistryError::ProcessorKey {
         domain: domain.clone(),
+        kind,
         node: identifier.clone(),
         schema: key.schema.clone(),
     };

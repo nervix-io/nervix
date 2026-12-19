@@ -880,9 +880,9 @@ mod tests {
         expect(
             "ALTER DEDUPLICATOR unique_orders SET DEDUPLICATE ON SCHEMA remembered SET order_id = \
              input.",
-            SemanticReference::DeduplicatorInputField(
+            SemanticReference::KeyInputField(nervix_models::KeyedProcessor::Deduplicator(
                 nervix_models::DeduplicatorName::parse("unique_orders").expect("deduplicator name"),
-            ),
+            )),
         );
         let route = format!(
             "{create} remembered INHERIT ALL MAX TIME 1m UNPARAMETRIZED TO outgoing SET value = \
@@ -897,6 +897,64 @@ mod tests {
                         CompletionExpectation::Semantic(SemanticReference::SchemaField(_))
                     )
                 })
+        );
+    }
+
+    #[test]
+    fn named_reorderer_completion_uses_the_key_schema_and_input_relay() {
+        let expect = |text: &str, reference| {
+            assert!(
+                suggest_client_expectations(text, text.len())
+                    .contains(&CompletionExpectation::Semantic(reference),),
+                "{text}"
+            );
+        };
+        let schema =
+            SemanticReference::SchemaField(SchemaName::parse("event_order").expect("schema name"));
+        let incoming =
+            SemanticReference::RelayField(RelayName::parse("incoming").expect("relay name"));
+        let create = "CREATE REORDERER held_events FROM incoming BY SCHEMA";
+        expect(
+            &format!("{create} "),
+            SemanticReference::Model(ModelKind::Schema),
+        );
+        expect(&format!("{create} event_order SET "), schema.clone());
+        expect(
+            &format!("{create} event_order SET sequence = input."),
+            incoming.clone(),
+        );
+        expect(&format!("{create} event_order INHERIT "), incoming.clone());
+        expect(
+            &format!("{create} event_order INHERIT priority SET "),
+            schema.clone(),
+        );
+        expect(
+            &format!("{create} event_order SET sequence = input.id, copy = output."),
+            schema,
+        );
+        expect(
+            &format!("{create} event_order INHERIT priority MAX TIME 1m PARAMETRIZED BY "),
+            SemanticReference::Model(ModelKind::Parametrizer),
+        );
+        expect(
+            "ALTER REORDERER held_events SET BY SCHEMA event_order SET sequence = input.",
+            SemanticReference::KeyInputField(nervix_models::KeyedProcessor::Reorderer(
+                nervix_models::ReordererName::parse("held_events").expect("reorderer name"),
+            )),
+        );
+        let route = format!(
+            "{create} event_order INHERIT ALL MAX TIME 1m UNPARAMETRIZED TO outgoing SET value = \
+             output."
+        );
+        let route_expectations = suggest_client_expectations(&route, route.len());
+        assert!(
+            !route_expectations.iter().any(|candidate| {
+                matches!(
+                    candidate,
+                    CompletionExpectation::Semantic(SemanticReference::SchemaField(_))
+                )
+            }),
+            "a route's output is its relay, not the key: {route_expectations:?}"
         );
     }
 
@@ -2015,6 +2073,38 @@ mod tests {
                     table: FieldName::parse("record").assured("valid table name"),
                 })
             )
+        );
+
+        // Only a reorderer's pending table carries the ordering_key scope, whose fields are the
+        // reorderer's key fields.
+        let ordered_where = "SHOW REORDERER held STATE pending WHERE ";
+        assert!(
+            suggest_client_expectations(ordered_where, ordered_where.len())
+                .contains(&CompletionExpectation::Literal("ordering_key.".to_string())),
+            "{ordered_where:?} should offer the ordering_key scope"
+        );
+        assert!(
+            !where_suggestions
+                .contains(&CompletionExpectation::Literal("ordering_key.".to_string())),
+            "{where_input:?} offers no ordering_key scope"
+        );
+        let ordering_key_input = "SHOW REORDERER held STATE pending WHERE ordering_key.";
+        assert!(
+            suggest_client_expectations(ordering_key_input, ordering_key_input.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableOrderingKeyField(
+                    nervix_models::ReordererName::parse("held").assured("valid reorderer name"),
+                ))
+            ),
+            "{ordering_key_input:?} should offer the reorderer's key fields"
+        );
+        let other_scope = "SHOW REORDERER held STATE pending WHERE state.";
+        assert!(
+            !suggest_client_expectations(other_scope, other_scope.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableOrderingKeyField(
+                    nervix_models::ReordererName::parse("held").assured("valid reorderer name"),
+                ))
+            ),
+            "{other_scope:?} offers the table's state columns, not the key's fields"
         );
 
         let proc_state_input = "SHOW WINDOW PROCESSOR latency STATE accumulators WHERE state.";

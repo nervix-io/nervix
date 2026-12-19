@@ -215,6 +215,9 @@ impl ConfigurationReferences {
             Model::Deduplicator(deduplicator) => {
                 self.name(ModelKind::Schema, &deduplicator.deduplicate_on.schema);
             }
+            Model::Reorderer(reorderer) => {
+                self.name(ModelKind::Schema, &reorderer.order_by.schema);
+            }
             Model::Emitter(emitter) => self.name_emitter_destination(emitter),
             Model::Placement(placement) => self.name_placement_members(&placement.rule),
             Model::Generator(_)
@@ -222,7 +225,6 @@ impl ConfigurationReferences {
             | Model::Inferencer(_)
             | Model::WasmProcessor(_)
             | Model::Junction(_)
-            | Model::Reorderer(_)
             | Model::WindowProcessor(_)
             | Model::Schema(_)
             | Model::WireJsonSchema(_)

@@ -1789,7 +1789,7 @@ table WasmUnitStateFacts { default_generation: ulong; reset: WasmResetFacts; ent
 /// The captured state a read was served from.
 enum StateInspectionStage : ubyte { Live, Stored }
 enum StateInspectionRejection : ubyte { UnknownEntity, NotMaterialized, InvalidSelection, InvalidLimit, StaleContinuation, OwnerUnavailable, NotReady, Deadline, ReplyTooLarge, UnknownTable, UnknownColumn, InvalidCondition }
-enum StateTableColumnScope : ubyte { Partition, Branch, State }
+enum StateTableColumnScope : ubyte { Partition, Branch, State, OrderingKey }
 table StateTableColumn { scope: StateTableColumnScope = null; field: RowField (required); }
 table ResidentStateMemory { private_bytes: ulong; shared_input_bytes: ulong; }
 table StateInspectionCounts { branches: ulong; rows: ulong; bytes: ulong; resident_memory: ResidentStateMemory; }

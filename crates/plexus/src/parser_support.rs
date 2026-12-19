@@ -46,9 +46,8 @@ use crate::{
     lexer::{Identifier, SpannedToken, Token, Word, lex},
     semantic_program::{
         Prefix, RouteClause, TYPED_CALL_HEAD, read_assignment_prefix,
-        read_assignment_target_prefix, read_assignments_prefix, read_expression_list_prefix,
-        read_expression_prefix, read_inheritance_prefix, read_invocation_prefix,
-        read_route_construction_prefix,
+        read_assignment_target_prefix, read_assignments_prefix, read_expression_prefix,
+        read_inheritance_prefix, read_invocation_prefix, read_route_construction_prefix,
     },
 };
 
@@ -61,7 +60,7 @@ pub(crate) use error_arms::{
     alter_error_arms, alter_error_arms_operations, error_arms, error_arms_alteration,
 };
 pub(crate) use http_responses::response_arms;
-pub(crate) use processor_key::processor_key;
+pub(crate) use processor_key::{ProcessorKeyCompletion, processor_key, processor_key_completion};
 pub(crate) use reference_role::{RelayRole, codec_direction, codec_for, relay_in_role};
 
 /// Whether source text fits the integer literal's declared range. The grammar supplies its
@@ -1872,26 +1871,6 @@ pub fn where_expression<'src>()
     kw(Identifier::Where)
         .ignore_then(embedded_expression("where_expression"))
         .boxed()
-}
-
-/// The comma-separated expressions an `ALTER` operation sets, ending where the next operation
-/// begins.
-pub fn alter_expression_list<'src>(
-    label: &'static str,
-) -> impl Parser<'src, &'src [Token], Vec<Expression>, extra::Err<ParseError<'src>>> + Clone {
-    embedded(label, |tokens| {
-        read_expression_list_prefix(tokens, alter_list_separator())
-    })
-}
-
-/// The comma-separated expressions a statement clause holds, such as a deduplicator's keys or a
-/// reorderer's ordering.
-pub fn expression_list<'src>(
-    label: &'static str,
-) -> impl Parser<'src, &'src [Token], Vec<Expression>, extra::Err<ParseError<'src>>> + Clone {
-    embedded(label, |tokens| {
-        read_expression_list_prefix(tokens, tok(Token::Comma))
-    })
 }
 
 pub fn from_relay_clause<'src>()

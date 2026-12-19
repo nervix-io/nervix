@@ -17,9 +17,10 @@ use error_stack::Report;
 use meticulous::ResultExt;
 use nervix_models::{
     CorrelationTimeoutAction, CreateCorrelator, CreateDeduplicator, CreateGenerator,
-    CreateInferencer, CreateLookup, CreateSchema, CreateWindowProcessor, DomainName, Expression,
-    FieldName, FlushPolicy, ModelIndex, ModelKind, ModelName, NodeRef, ProcessorOutput,
-    ProcessorOutputs, RelayName, RouteConstruction, SchemaField, SchemaName, parse_duration_text,
+    CreateInferencer, CreateLookup, CreateReorderer, CreateSchema, CreateWindowProcessor,
+    DomainName, Expression, FieldName, FlushPolicy, ModelIndex, ModelKind, ModelName, NodeRef,
+    ProcessorOutput, ProcessorOutputs, RelayName, RouteConstruction, SchemaField, SchemaName,
+    parse_duration_text,
 };
 use nervix_vm::{
     CompileBinding, CompileOptions, DeclaredResult, OutputMode, SemanticScopePolicy,
@@ -35,10 +36,10 @@ use petgraph::prelude::NodeIndex;
 mod processor_key;
 mod sketch;
 
-use processor_key::validate_deduplicator_key;
+use processor_key::validate_processor_key;
 
 use crate::registry::{
-    error::RegistryError,
+    error::{KeyedProcessorKind, RegistryError},
     graph::expect_kind,
     validation::{
         expression::{
@@ -1092,8 +1093,39 @@ pub(in crate::registry) fn ensure_deduplicator_key_compiles(
             reason: "deduplicator input requires at least one input relay".to_string(),
         }));
     };
-    validate_deduplicator_key(domain, identifier, models, deduplicator, primary_schema)?;
+    validate_processor_key(
+        domain,
+        identifier,
+        models,
+        KeyedProcessorKind::Deduplicator,
+        &deduplicator.deduplicate_on,
+        primary_schema,
+    )?;
     Ok(())
+}
+
+pub(in crate::registry) fn ensure_reorderer_key_compiles(
+    domain: &DomainName,
+    identifier: &ModelName,
+    models: &ModelIndex,
+    reorderer: &CreateReorderer,
+    input_schemas: &[(&RelayName, &CreateSchema)],
+) -> Result<(), Report<RegistryError>> {
+    let Some((_primary_relay, primary_schema)) = input_schemas.first() else {
+        return Err(Report::new(RegistryError::InvalidModel {
+            domain: domain.as_str().to_string(),
+            identifier: identifier.as_str().to_string(),
+            reason: "reorderer input requires at least one input relay".to_string(),
+        }));
+    };
+    validate_processor_key(
+        domain,
+        identifier,
+        models,
+        KeyedProcessorKind::Reorderer,
+        &reorderer.order_by,
+        primary_schema,
+    )
 }
 
 pub(in crate::registry) fn validate_correlator(

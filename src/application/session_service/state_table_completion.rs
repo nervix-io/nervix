@@ -1,10 +1,10 @@
-//! Completion candidates for `SHOW … STATE <table> [WHERE …]` table names, branch fields and
-//! state columns.
+//! Completion candidates for `SHOW … STATE <table> [WHERE …]` table names, branch fields, state
+//! columns and the fields of a reorderer's ordering key.
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Deriving the state-table names, branch key fields and state columns offered during
-//!   session completion from the current Model snapshot.
+//! - **Owns.** Deriving the state-table names, branch key fields, state columns and ordering key
+//!   fields offered during session completion from the current Model snapshot.
 //! - **Depends on.** The Model vocabulary, the window expression frontend for window snapshot
 //!   argument columns, and the session completion snapshot.
 //! - **Must not know.** How completion suggestions are paged, framed or sent to a client, or how
@@ -213,12 +213,31 @@ impl CompletionSnapshot<'_> {
         let mut names =
             field_name_strings(self.relay_schema_fields(reorderer.from.relays().first()?)?);
         push_distinct_column_name(&mut names, "output");
-        for position in 1..=reorderer.order_by.len() {
-            push_distinct_column_name(&mut names, &format!("order_key_{position}"));
-        }
         push_distinct_column_name(&mut names, "received_at");
         push_distinct_column_name(&mut names, "release_at");
         Some(names)
+    }
+
+    /// The fields of the key a reorderer orders its held rows by, for a `SHOW REORDERER … STATE
+    /// pending WHERE ordering_key.<field>` target, in the key schema's order.
+    pub(super) fn state_table_ordering_key_candidates(
+        &self,
+        name: &nervix_models::ReordererName,
+        prefix: &str,
+    ) -> Vec<String> {
+        let Some(Model::Reorderer(reorderer)) =
+            self.models.get(&NodeRef::new(ModelKind::Reorderer, name))
+        else {
+            return Vec::new();
+        };
+        let Some(fields) = self.schema_fields(&reorderer.order_by.schema) else {
+            return Vec::new();
+        };
+        fields
+            .iter()
+            .filter(|field| field.name.as_str().starts_with(prefix))
+            .map(|field| field.name.to_string())
+            .collect()
     }
 
     fn correlator_column_names(

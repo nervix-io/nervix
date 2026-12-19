@@ -141,4 +141,51 @@ public final class InspectionTests {
             // ANCHOR_END: inspection
         } finally { session.close(); }
     }
+
+    @Test
+    void heldRowsNameTheColumnsOfTheirOrderingKey() throws Exception {
+        var cluster = new Cluster();
+        String held = cluster.unique("held"), ordered = cluster.unique("ordered"), key = cluster.unique("held_key");
+        String reorderer = cluster.unique("holding"), ingestor = cluster.unique("held_in");
+        var session = cluster.connect();
+        try {
+            completed(session, "CREATE RELAY " + held + " SCHEMA suite_row UNPARAMETRIZED;");
+            completed(session, "CREATE RELAY " + ordered + " SCHEMA suite_row UNPARAMETRIZED;");
+            completed(session, "CREATE SCHEMA " + key + " (amount I64, id U32);");
+            completed(session, "CREATE REORDERER " + reorderer + " FROM " + held + " DETACHED "
+                + "BY SCHEMA " + key + " INHERIT id SET amount = -input.amount MAX TIME 1h UNPARAMETRIZED "
+                + "TO " + ordered + " INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;");
+            completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " FROM SCHEMA suite_row "
+                + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+                + "TIMESTAMP NOW TO " + held + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+            try (var writing = cluster.producer(session, ingestor); var schema = writing.schema();
+                    var batch = build(schema, 73); var cancel = deadline()) {
+                long submission = writing.submit(batch, cancel);
+                try (var result = writing.rejoin(submission, cancel)) {
+                    assertEquals(Nervix.SubmissionResult.COMPLETED, result.info().result());
+                }
+            }
+            // ANCHOR: ordering_key
+            String read = "SHOW REORDERER " + reorderer + " STATE pending WHERE ordering_key.amount < 0 FORMAT JSON;";
+            waitUntil(() -> {
+                try (var cancel = deadline(); var outcome = session.command(read, cancel);
+                        var inspection = outcome.stateInspection(); var table = inspection.table()) {
+                    return table.rows() == 1;
+                } catch (Exception failure) {
+                    throw new IllegalStateException(failure);
+                }
+            }, "the reorderer did not hold the row");
+            try (var cancel = deadline(); var outcome = session.command(read, cancel);
+                    var inspection = outcome.stateInspection(); var table = inspection.table()) {
+                var columns = table.columns();
+                // The key's fields keep their declared names, in the key schema's order, beside
+                // the held row's own amount and id.
+                assertEquals(List.of("ordering_key.amount", "ordering_key.id"), columns.stream()
+                    .filter(column -> column.scope() == Nervix.InspectionColumnScope.ORDERING_KEY)
+                    .map(Nervix.InspectionColumn::displayName).toList());
+                assertTrue(columns.stream().anyMatch(column -> column.displayName().equals("state.amount")));
+            }
+            // ANCHOR_END: ordering_key
+        } finally { session.close(); }
+    }
 }

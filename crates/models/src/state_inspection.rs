@@ -36,6 +36,10 @@ pub const fn fixed_state_tables(kind: ModelKind) -> &'static [&'static str] {
     }
 }
 
+/// The word that names the scope of a reorderer's ordering key fields: a statement reads them as
+/// `ordering_key.<field>`, and a state table's column of the scope displays so.
+pub const ORDERING_KEY_SCOPE: &str = "ordering_key";
+
 /// Which scope one column of a flat state table belongs to.
 #[derive(
     Debug,
@@ -57,6 +61,9 @@ pub enum StateTableColumnScope {
     Partition,
     Branch,
     State,
+    /// A field of the key a reorderer orders its held rows by, under the key schema's exact name,
+    /// which a `state` column of the same row may share.
+    OrderingKey,
 }
 
 /// One typed column of a flat state table reply, pairing its scope with its unmodified field
@@ -70,12 +77,16 @@ pub struct StateTableColumn {
 }
 
 impl StateTableColumn {
-    /// The column's user-facing name: `partition`, `branch.<field>`, or `state.<column>`.
+    /// The column's user-facing name: `partition`, `branch.<field>`, `state.<column>` or
+    /// `ordering_key.<field>`.
     pub fn display_name(&self) -> String {
         match self.scope {
             StateTableColumnScope::Partition => "partition".to_string(),
             StateTableColumnScope::Branch => format!("branch.{}", self.field.name),
             StateTableColumnScope::State => format!("state.{}", self.field.name),
+            StateTableColumnScope::OrderingKey => {
+                format!("{ORDERING_KEY_SCOPE}.{}", self.field.name)
+            }
         }
     }
 

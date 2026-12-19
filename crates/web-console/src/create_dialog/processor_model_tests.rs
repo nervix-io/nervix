@@ -246,9 +246,9 @@ struct SharedParts<'a> {
     materialized_state: &'a [MaterializedStateDependency],
 }
 
-/// The ordered key expressions and holding time of a keyed processor Model.
+/// The named key and holding time of a keyed processor Model.
 struct KeyedParts<'a> {
-    expressions: &'a [Expression],
+    key: &'a nervix_models::ProcessorKey,
     max_time: &'a str,
 }
 
@@ -273,8 +273,28 @@ fn keyed_draft(
     let mut draft = shared_draft(family, parts);
     let keyed = draft
         .keyed_mut()
-        .assured("a deduplicator or reorderer draft holds its ordered keys");
-    keyed.expressions = keys.expressions.iter().map(expression).collect();
+        .assured("a deduplicator or reorderer draft holds its named key");
+    let key = keys.key;
+    keyed.schema = Some(SelectedReference::chosen(key.schema.clone()));
+    if let Some(inherit) = &key.inherit {
+        let fragment = nervix_models::ProcessorKey {
+            schema: key.schema.clone(),
+            inherit: Some(inherit.clone()),
+            assignments: Vec::new(),
+        }
+        .to_canonical_plexus()
+        .assured("the inherited fields render");
+        let schema = nervix_models::NamePosition::Bare.spell(key.schema.as_str());
+        keyed.inherit = fragment
+            .strip_prefix(&format!("SCHEMA {schema} INHERIT "))
+            .assured("the fragment is a schema and its inheritance clause")
+            .into();
+    }
+    keyed.expressions = key
+        .assignments
+        .iter()
+        .map(|assignment| format!("{} = {}", assignment.target, expression(&assignment.value)))
+        .collect();
     keyed.max_time = keys.max_time.to_string();
     draft
 }
@@ -499,49 +519,23 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 materialized_state: &value.materialized_state,
             },
         ),
-        Model::Deduplicator(value) => {
-            let mut draft = shared_draft(
-                ProcessorFamily::Deduplicator,
-                SharedParts {
-                    name: value.name.to_string(),
-                    from: &value.from,
-                    output_routes: &value.output_routes,
-                    error_arms: &value.error_arms,
-                    parametrized_by: Some(&value.parametrized_by),
-                    mode: value.mode,
-                    filter_where: &value.filter_where,
-                    materialized_state: &value.materialized_state,
-                },
-            );
-            let keyed = draft
-                .keyed_mut()
-                .assured("the deduplicator has a key draft");
-            let key = &value.deduplicate_on;
-            keyed.schema = Some(SelectedReference::chosen(key.schema.clone()));
-            if let Some(inherit) = &key.inherit {
-                let fragment = nervix_models::ProcessorKey {
-                    schema: key.schema.clone(),
-                    inherit: Some(inherit.clone()),
-                    assignments: Vec::new(),
-                }
-                .to_canonical_plexus()
-                .assured("the inherited fields render");
-                let schema = nervix_models::NamePosition::Bare.spell(key.schema.as_str());
-                keyed.inherit = fragment
-                    .strip_prefix(&format!("SCHEMA {schema} INHERIT "))
-                    .assured("the fragment is a schema and its inheritance clause")
-                    .into();
-            }
-            keyed.expressions = key
-                .assignments
-                .iter()
-                .map(|assignment| {
-                    format!("{} = {}", assignment.target, expression(&assignment.value))
-                })
-                .collect();
-            keyed.max_time = value.max_time.clone();
-            draft
-        }
+        Model::Deduplicator(value) => keyed_draft(
+            ProcessorFamily::Deduplicator,
+            SharedParts {
+                name: value.name.to_string(),
+                from: &value.from,
+                output_routes: &value.output_routes,
+                error_arms: &value.error_arms,
+                parametrized_by: Some(&value.parametrized_by),
+                mode: value.mode,
+                filter_where: &value.filter_where,
+                materialized_state: &value.materialized_state,
+            },
+            KeyedParts {
+                key: &value.deduplicate_on,
+                max_time: &value.max_time,
+            },
+        ),
         Model::Reorderer(value) => keyed_draft(
             ProcessorFamily::Reorderer,
             SharedParts {
@@ -555,7 +549,7 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 materialized_state: &value.materialized_state,
             },
             KeyedParts {
-                expressions: &value.order_by,
+                key: &value.order_by,
                 max_time: &value.max_time,
             },
         ),

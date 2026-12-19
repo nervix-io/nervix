@@ -1651,8 +1651,9 @@ Every `SHOW ... STATE` statement and `DESCRIBE LICENSE` return this envelope; [S
 Inspection](./state-inspection.md) describes what each read means. Clients MUST retain
 `CommandOutcome.state` independently of the command message and preserve its
 `Page`-or-`Table`-or-`Rejected` distinction: for `StateTablePage`, the table name, scoped flat
-columns (`Partition`, `Branch`, `State`), unparametrized row frames, returned row count and
-continuation; for `StateInspectionPage` (`DESCRIBE LICENSE`, `SHOW OPERATIONS`, WASM), complete
+columns (`Partition`, `Branch`, `State`, `OrderingKey`), unparametrized row frames, returned row
+count and continuation. A column's scope, not its name, tells its meaning: an `OrderingKey` column
+may share its name with a `State` column; for `StateInspectionPage` (`DESCRIBE LICENSE`, `SHOW OPERATIONS`, WASM), complete
 counts, unit identities, owners/replicas, captured origins, section schemas, watermark positions,
 row frames and continuation; for `Rejected`, the typed reason and optional detail. A refused
 inspection has an unsuccessful command disposition while retaining its typed reason and detail.
