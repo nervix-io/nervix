@@ -135,8 +135,9 @@ Window routes have their own lowering in `window.rs`, described under
 
 `SemanticScopePolicy` decides what a bare read or write means. A scope the route kind does not
 expose is a typed `FrontendError`, never a fabricated name that later fails name resolution.
-Lowering settles each conversion's type from its written argument or the declared assignment
-field. The whole result of each conditional arm shares the assignment's type context. Conditions,
+Lowering settles each conversion's type, and the result type of each `SUM`, `AVG`, `sum` and
+`mean`, from its written argument or the declared assignment field. The whole result of each
+conditional arm shares the assignment's type context. Conditions,
 operands and arguments receive no assignment type. Window routes and inspection use the same rule
 with the output schema captured for that graph. Lowering also translates these surface forms.
 
@@ -145,6 +146,7 @@ with the output schema captured for that graph. Lowering also translates these s
 | `IF` | `CASE` |
 | `NOT IN`, `NOT BETWEEN` | negated membership and range tests |
 | `CAST`, `PARSE` and their `TRY_` forms | a typed conversion with the cast or parse operation and its failure policy |
+| `SUM`, `AVG`, `sum`, `mean` | `FunctionName::Total`, carrying the result type the call settled on |
 | `INHERIT` | plain assignments; a field inherited with `LEAK SENSITIVE` is wrapped in `leak_sensitive` |
 | `udf::name(...)` | `FunctionName::Udf` |
 
@@ -875,7 +877,7 @@ about vector instructions it supports.
 
 | Class | Examples | Claim |
 | --- | --- | --- |
-| Arrow compute kernel | Boolean logic, `STRING`/`BYTES`/`DATETIME`/`DURATION` comparisons, `LIKE`/`ILIKE`, `contains`/`starts_with`/`ends_with`, `CASE`/`coalesce`/`nullif` selection, filter/take/zip/interleave, UTC `date_part`, `bitwise_and`/`or`/`xor`, list `sum` per row | Whatever Arrow 58.4's kernels do; Nervix adds none of its own |
+| Arrow compute kernel | Boolean logic, `STRING`/`BYTES`/`DATETIME`/`DURATION` comparisons, `LIKE`/`ILIKE`, `contains`/`starts_with`/`ends_with`, `CASE`/`coalesce`/`nullif` selection, filter/take/zip/interleave, UTC `date_part`, `bitwise_and`/`or`/`xor`, list `sum` of floats in their own type per row | Whatever Arrow 58.4's kernels do; Nervix adds none of its own |
 | Explicit SIMD lanes | Checked `+` and `-` over `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, and `U64`, and through the `I64` lanes over `DURATION` and `DATETIME`, checked `*` below 64 bits, integer column-by-scalar `/` and `%` below 64 bits, and `I64` column-by-scalar `/` | `nervix-simd-kernels` selects the vector instructions once per process, with a scalar fallback, and every level computes the same lanes; the [SIMD kernels 07 report](https://app.clickup.com/t/86bc85vc3) and [08 report](https://app.clickup.com/t/86bc85vcf) inspect the generated code |
 | One pass over value buffers | Conversions between numbers, `BOOL` and `DATETIME`, integer division by a column, `U64` column-by-scalar `/` and `%` and `I64` column-by-scalar `%` with a prepared reciprocal, checked `*` over `I64` and `U64`, checked float arithmetic, numeric comparisons, fixed-width `IN`, `abs`/`sign`/negation, `ceil`/`floor`/`round`/`trunc`, `sqrt`, shifts, classification, fixed-unit `date_trunc`/`date_bin`/`date_add`/`date_diff`, `to_unix`/`from_unix`, `DURATION` negation, `duration_floor`/`duration_ceil`/`duration_round`/`to_duration`, `length`/`octet_length`/`bit_length`, ASCII `lower`/`upper`, list `count` | Written so LLVM may auto-vectorize the loop for the target CPU; no claim that it does |
 | Library with runtime SIMD dispatch | JSON structure (simd-json), base64 (base64-simd), hexadecimal (faster-hex), `sha256` (AWS-LC through the [cryptography boundary](cryptography.md#digests-and-randomness), with CPU instruction detection) | The library selects instructions at run time; `xxh3_64` selects them when the binary is built |
@@ -897,7 +899,9 @@ cases:
 - **Arithmetic.** Arrow's wrapping or erroring arithmetic cannot report which rows failed. The
   checked lanes described below compute arithmetic instead.
 - **List `sum` and fixed-width float `dot`.** These keep ordered accumulation, checked integer
-  overflow, and a finiteness check, rather than Arrow's wrapping sum.
+  overflow, and a finiteness check, rather than Arrow's wrapping sum. An integer `sum` adds each
+  row's elements exactly in 128 bits and checks the total against the type its call chose; a float
+  `sum` across `F32` and `F64` adds in `F64` and rounds once.
 - **Conversions.** No conversion calls Arrow's cast. `conversion.rs` owns the accepted text, the
   ranges, the kernels and the reasons of every `CAST` and `PARSE`, for scalars, list elements and
   constants, by the rules the reference's [Conversions](./filter-map-functions.md#conversions)
@@ -1044,7 +1048,8 @@ records the generated instructions and interleaved Criterion rounds of the expli
   floats by bit pattern after canonicalizing `-0.0`, and never matches NaN.
 - **Overflow.** Integer overflow, division by zero, and `MIN / -1` fail their lane. Datetime results
   outside the nanosecond range fail their lane. A window's integer `SUM` accumulates in i128 and is
-  checked only when the window emits.
+  checked against its chosen type only when the window emits, and a list's integer `sum` is checked
+  against its chosen type once per row.
 - **Unicode.** `STRING` values are valid UTF-8 by Arrow's contract. Case mapping is full Unicode
   without a locale. `length` counts code points by skipping continuation bytes. `STRING` ordering
   is bytewise, which for UTF-8 equals code-point order. Nervix has no collation.
@@ -1286,7 +1291,10 @@ and diagnostics.
 - **Demands.** It rewrites each aggregate call into a demand. A demand names its function, its
   shared storage kind, and its per-row arguments. Two demands merge when their storage, arguments,
   histogram configuration, and sketch configuration all match. That merging is what lets `AVG` and
-  `STDDEV_POP` of one argument share one `moments` structure.
+  `STDDEV_POP` of one argument share one `moments` structure. A `SUM` or `AVG` invocation carries
+  the result type its call settled on, so two totals of one argument with different result types
+  share one structure and each reads it in its own type. Only a lowered total is read as `SUM` or
+  `AVG`, so every such invocation has its type.
 
 `window/route.rs` then compiles two kinds of program for each route:
 
@@ -1352,9 +1360,9 @@ Tumbling and sliding windows use this same path, with different `WIDTH` and `STE
 | --- | --- | --- | --- |
 | `counter` | `COUNT` | Exact 64-bit count | Subtract |
 | `truth_counter` | `COUNT_IF`, `BOOL_AND`, `BOOL_OR` | Exact true and false counts | Subtract |
-| `sum` over integers | `SUM` | Exact 128-bit sum from high and low 32-bit SIMD halves, checked against the argument type at emission | Subtract the same run kernel's result |
-| `sum` over floats | `SUM` | Per-lane Knuth two-sum in a two-stack window; `F32` accumulates in `F64` | Refold typed surviving runs, never subtract |
-| `moments` | `AVG`, variances, standard deviations | Two-pass centered count, mean, and M2 with one Chan merge per run, in a two-stack window | Refold typed surviving runs |
+| `sum` over integers | `SUM` | Exact 128-bit sum from high and low 32-bit SIMD halves, checked against each call's chosen integer type at emission | Subtract the same run kernel's result |
+| `sum` over floats | `SUM` | Per-lane Knuth two-sum in a two-stack window, accumulated in `F64` and rounded to each call's chosen `F32` or `F64` | Refold typed surviving runs, never subtract |
+| `moments` | `AVG`, variances, standard deviations | Two-pass centered count, mean, and M2 with one Chan merge per run, in a two-stack window; `AVG` rounds the mean to its chosen `F32` or `F64` | Refold typed surviving runs |
 | `co_moments` | Covariances, `CORR` | Two-pass centered co-moments with one Chan merge per run; `CORR` clamped to `[-1, 1]` | Refold typed surviving runs |
 | `extremes`, `sequence`, `arg_extremes` | `MIN`/`MAX`, `FIRST`/`LAST`, `ARG_MIN`/`ARG_MAX` | Monotonic candidate deque ordered by value, arrival, or key; ties keep the earliest row | Drop front candidates older than the first survivor |
 | `sequence` | `COLLECT_VEC`, `COLLECT_ARRAY` | Gather every retained argument in ingestion-low-watermark/admission order, sharing the argument and endpoint structure with `FIRST`/`LAST` | Read only the surviving rows; no extra retained state |
@@ -1562,7 +1570,8 @@ flush at shutdown follow [Shutdown And Recovery](./shutdown.md#saving-what-the-n
 
 A result that does not fit its type fails that result when the window emits:
 
-- a `SUM` outside its argument type
+- a `SUM` outside its chosen result type
+- an `AVG` outside its chosen `F32`
 - a statistic that overflows `F64`
 - a sketch estimate outside `I64`
 

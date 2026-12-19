@@ -100,6 +100,7 @@ pub(super) async fn report_failed_window_output(
                 cause,
                 WindowProcessorError::SumOverflow { .. }
                     | WindowProcessorError::StatisticNotFinite { .. }
+                    | WindowProcessorError::StatisticOverflow { .. }
                     | WindowProcessorError::SketchEstimateOverflow
                     | WindowProcessorError::AggregateExprExecution
                     | WindowProcessorError::AggregateExprRow { .. }

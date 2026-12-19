@@ -110,7 +110,7 @@ CREATE WINDOW PROCESSOR reading_pairs
         branch_name = last(input.branch_name),
         sequence = last(input.sequence),
         content = first(input.event_id),
-        ratio = 100 / sum(input.value)
+        ratio = 100 / sum::<I64>(input.value)
     ON EVALUATION ERROR SEND TO window_failures SET error_reference = error.reference, error_class = error.class, operation = error.operation
   TO window_totals
     SET event_id = last(input.event_id),

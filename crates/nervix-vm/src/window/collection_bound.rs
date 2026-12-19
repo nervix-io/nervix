@@ -12,7 +12,9 @@
     nervix::layer(engine, reason = "owns the collection bounds declared above")
 )]
 
-use nervix_models::{BuiltinFunctionName, WindowBound, WindowRouteValue, WindowStateLimit};
+use nervix_models::{
+    BuiltinFunctionName, TotalFunction, WindowBound, WindowRouteValue, WindowStateLimit,
+};
 use strum::IntoEnumIterator as _;
 
 use crate::program::{FunctionName, WindowAggregateFunction};
@@ -99,6 +101,9 @@ impl WindowAggregateFunction {
 
     /// The aggregate a window route reads a call of `name` as, the way its lowering reads the call.
     pub fn called(name: &BuiltinFunctionName) -> Option<Self> {
+        if let Some(total) = TotalFunction::of(name) {
+            return Self::of_total(total);
+        }
         Self::parse_name(&FunctionName::parse(name.as_str()))
     }
 
