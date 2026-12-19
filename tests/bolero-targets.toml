@@ -222,10 +222,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_wrapped_documents_round_trip_exactly/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "storage-keys-wrapped-metadata"
-invariant = "A bounded generated wrapped metadata document of a local, AWS KMS, Google Cloud KMS or Azure Key Vault authority with valid names, key ARN, tenant and key identifier, a Cloud KMS one with the version that wrapped it, a wrapped secret of 1 to 8192 bytes and any binding encodes within the 16 KiB document bound and decodes to the complete original, every member unchanged."
+invariant = "A bounded generated wrapped metadata document of a local, Vault, AWS KMS, Google Cloud KMS or Azure Key Vault authority with valid names, a Vault key's mount and optional namespace, key ARN, tenant and key identifier, a Cloud KMS one with the version that wrapped it, a wrapped secret of 1 to 8192 bytes and any binding encodes within the 16 KiB document bound and decodes to the complete original, every member unchanged."
 manifest = "Cargo.toml"
 max_input_bytes = 16384
 package = "nervix-storage-keys"
@@ -237,7 +237,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_malformed_wrapped_documents_are_refused_or_read_canonically/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "storage-keys-wrapped-metadata-malformed"
 invariant = "Arbitrary bytes are refused as a wrapped metadata document with a typed error and no panic, and a document they are accepted as encodes to a document that decodes to itself."
@@ -252,10 +252,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_providers_configurations_read_back_every_key_exactly/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "storage-keys-providers-config"
-invariant = "A generated providers configuration reads back its scope, local sources, every AWS KMS provider's region, account, profile, endpoint, trust, timeout and key IDs, and every Azure vault, tenant, credential reference and key alias exactly."
+invariant = "A generated providers configuration reads back its scope, local sources, every Vault address, namespace, mount, token file and CA file, every AWS KMS provider's region, account, profile, endpoint, trust, timeout and key IDs, and every Azure vault, tenant, credential reference and key alias exactly."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-storage-keys"
@@ -267,10 +267,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_malformed_providers_configurations_are_refused_without_panicking/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "storage-keys-providers-config-malformed"
-invariant = "Arbitrary bytes are refused as a providers configuration with a typed error and no panic, and every accepted local, AWS KMS or Azure Key Vault provider declares at least one key."
+invariant = "Arbitrary bytes are refused as a providers configuration with a typed error and no panic, every accepted local, AWS KMS or Azure Key Vault provider declares at least one key, and every accepted Vault provider names its token and CA files."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-storage-keys"
@@ -282,10 +282,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_associations_share_an_encoding_exactly_when_equal/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "storage-keys-association-encoding"
-invariant = "The canonical encoding of a local, AWS KMS, Google Cloud KMS or Azure Key Vault record decodes to the exact scope, authority kind, provider, key, algorithm, any AWS KMS key ARN and any Azure tenant and versioned identifier, and equal encodings imply equal associations."
+invariant = "The canonical encoding of a local, Vault, AWS KMS, Google Cloud KMS or Azure Key Vault record decodes to the exact scope, authority kind, provider, key, algorithm, any Vault namespace and mount, any AWS KMS key ARN and any Azure tenant and versioned identifier, and equal encodings imply equal associations."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-storage-keys"
@@ -337,6 +337,36 @@ package = "nervix-storage-keys"
 random_iterations = 256
 source = "crates/storage-keys/src/provisioning/azure/tests.rs"
 test = "provisioning::azure::tests::bolero_azure_operation_responses_only_return_matching_key_bytes"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/vault/__fuzz__/provisioning__vault__property_tests__bolero_transit_answers_give_back_their_exact_secret_and_ciphertext/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-vault-transit-answers"
+invariant = "A served Transit answer of a 32-byte plaintext and any ciphertext, beside members the client leaves unread, gives back the exact secret and the whole ciphertext as Vault wrote it, and is refused as malformed exactly when the ciphertext is empty or longer than 8192 bytes."
+manifest = "Cargo.toml"
+max_input_bytes = 16384
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/vault/property_tests.rs"
+test = "provisioning::vault::property_tests::bolero_transit_answers_give_back_their_exact_secret_and_ciphertext"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/vault/__fuzz__/provisioning__vault__property_tests__bolero_malformed_transit_answers_are_refused_without_panicking/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-vault-transit-answers-malformed"
+invariant = "Arbitrary bytes under any HTTP status are refused or read as a Transit answer without a panic, and only an answer of 200 OK is read."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/vault/property_tests.rs"
+test = "provisioning::vault::property_tests::bolero_malformed_transit_answers_are_refused_without_panicking"
 test_target = "lib"
 
 [[target]]
@@ -518,7 +548,6 @@ random_iterations = 256
 source = "tools/nervix-lint/ratchet/src/gate/graph.rs"
 test = "gate::graph::tests::bolero_generated_depth_trees_recover_every_edge_and_feature_and_refuse_skipped_depths"
 test_target = "lib"
-
 
 [[target]]
 case_timeout_seconds = 10
@@ -1975,7 +2004,6 @@ source = "crates/interconnect/src/node_drain.rs"
 test = "node_drain::wire_properties::bolero_stopping_node_drain_messages_round_trip"
 test_target = "lib"
 
-
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/held_memory__tests__bolero_held_memory_messages_round_trip/corpus"
@@ -1990,6 +2018,7 @@ random_iterations = 128
 source = "crates/interconnect/src/held_memory.rs"
 test = "held_memory::tests::bolero_held_memory_messages_round_trip"
 test_target = "lib"
+
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/client_endpoints__tests__bolero_client_endpoints_awaited_messages_round_trip/corpus"
@@ -2004,6 +2033,7 @@ random_iterations = 128
 source = "crates/interconnect/src/client_endpoints.rs"
 test = "client_endpoints::tests::bolero_client_endpoints_awaited_messages_round_trip"
 test_target = "lib"
+
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/runtime_state__wire_properties__bolero_checkpoint_descriptions_round_trip_through_the_replication_wire/corpus"
@@ -6429,7 +6459,6 @@ source = "crates/web-console/src/create_dialog/endpoint_draft.rs"
 test = "create_dialog::endpoint_draft::tests::bolero_endpoint_drafts_preserve_the_complete_model"
 test_target = "bin:nervix-web-console"
 
-
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/nats/src/stream/ingestor/__fuzz__/stream__ingestor__metadata_tests__bolero_delivery_metadata_retains_every_wire_field/corpus"
@@ -6444,7 +6473,6 @@ random_iterations = 256
 source = "crates/connectors/nats/src/stream/ingestor/metadata_tests.rs"
 test = "stream::ingestor::metadata_tests::bolero_delivery_metadata_retains_every_wire_field"
 test_target = "lib"
-
 
 [[target]]
 case_timeout_seconds = 10
@@ -7226,7 +7254,6 @@ source = "crates/models/src/entity_labels/tests.rs"
 test = "entity_labels::tests::bolero_label_maps_preserve_every_key_and_exact_value"
 test_target = "lib"
 
-
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/entity_labels/__fuzz__/entity_labels__tests__bolero_label_mutations_match_an_independent_map_after_every_operation/corpus"
@@ -7241,7 +7268,6 @@ random_iterations = 256
 source = "crates/models/src/entity_labels/tests.rs"
 test = "entity_labels::tests::bolero_label_mutations_match_an_independent_map_after_every_operation"
 test_target = "lib"
-
 
 [[target]]
 case_timeout_seconds = 10
@@ -7258,7 +7284,6 @@ source = "crates/models/src/entity_labels/tests.rs"
 test = "entity_labels::tests::bolero_label_decoders_reject_invalid_current_keys_and_duplicate_assignments"
 test_target = "lib"
 
-
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/entity_labels/__fuzz__/entity_labels__tests__bolero_entity_label_views_preserve_the_complete_map_identity_revision_and_policy/corpus"
@@ -7273,7 +7298,6 @@ random_iterations = 256
 source = "crates/client-wire/src/entity_labels/tests.rs"
 test = "entity_labels::tests::bolero_entity_label_views_preserve_the_complete_map_identity_revision_and_policy"
 test_target = "lib"
-
 
 [[target]]
 case_timeout_seconds = 10
