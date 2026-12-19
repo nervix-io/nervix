@@ -2,15 +2,21 @@
 
 use nervix_client_core::wire::{
     CellView, StateInspection, StateInspectionCounts, StateInspectionOrigin, StateInspectionPage,
-    StateInspectionRejection, StateInspectionResult, StateInspectionSection, StateInspectionStage,
-    StateInspectionUnit, StateRowsEncoder,
+    StateInspectionRefusal, StateInspectionRejection, StateInspectionResult,
+    StateInspectionSection, StateInspectionStage, StateInspectionUnit, StateRowsEncoder,
+    StateTableColumn, StateTableColumnScope, StateTablePage,
 };
-use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, DomainNodeRef, ModelKind, Unit};
+use nervix_models::{
+    ClusterNodeIdentity, ClusterNodeIncarnation, DomainNodeRef, FieldName, ModelKind, Unit,
+};
 
 use super::*;
 use crate::{
-    nx_inspection_counts, nx_inspection_free, nx_inspection_json, nx_inspection_row_frame,
-    nx_inspection_schema, nx_inspection_state_memory, nx_outcome_inspection,
+    NxInspectionColumnScope, nx_inspection_continuation, nx_inspection_counts, nx_inspection_free,
+    nx_inspection_json, nx_inspection_rejection_detail, nx_inspection_row_frame,
+    nx_inspection_schema, nx_inspection_state_memory, nx_inspection_table,
+    nx_inspection_table_column, nx_inspection_table_row_frame, nx_inspection_table_schema,
+    nx_outcome_inspection,
 };
 
 fn inspected() -> CommandOutcome {
@@ -139,13 +145,40 @@ fn inspection_keeps_exact_rows_after_the_original_outcome_is_freed() {
 fn inspection_refusal_retains_its_reason_without_fabricated_counts_or_sections() {
     let mut outcome = inspected();
     outcome.state.as_mut().assured("typed inspection").result =
-        StateInspectionResult::Rejected(StateInspectionRejection::Deadline);
+        StateInspectionResult::Rejected(StateInspectionRefusal::with_detail(
+            StateInspectionRejection::UnknownTable,
+            "unknown table 'missing'; offered tables: record",
+        ));
     let outcome = Box::into_raw(Box::new(Outcome::new(outcome)));
     let mut inspection = ptr::null_mut();
     // SAFETY: handles are live and each owned output is released once.
     unsafe {
         succeeded(nx_outcome_inspection(outcome, &mut inspection));
         nx_outcome_free(outcome);
+        let (mut detail_data, mut detail_len) = (ptr::null(), 0);
+        assert!(nx_inspection_rejection_detail(
+            inspection,
+            &mut detail_data,
+            &mut detail_len
+        ));
+        assert_eq!(
+            std::str::from_utf8(slice::from_raw_parts(detail_data, detail_len))
+                .assured("detail UTF8"),
+            "unknown table 'missing'; offered tables: record"
+        );
+        assert!(!nx_inspection_continuation(
+            inspection,
+            &mut detail_data,
+            &mut detail_len
+        ));
+        assert!(!nx_inspection_table(
+            inspection,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut()
+        ));
         assert!(!nx_inspection_counts(
             inspection,
             ptr::null_mut(),
@@ -157,6 +190,144 @@ fn inspection_refusal_retains_its_reason_without_fabricated_counts_or_sections()
             failure_kind(nx_inspection_schema(inspection, 0, 0, &mut schema)),
             FailureKind::InvalidArgument
         );
+        assert_eq!(
+            failure_kind(nx_inspection_table_schema(inspection, &mut schema)),
+            FailureKind::InvalidArgument
+        );
         nx_inspection_free(inspection);
+    }
+}
+
+#[test]
+fn inspection_state_table_exposes_columns_schema_continuation_and_row_frames() {
+    let limits = SessionLimits::DEFAULT;
+    let mut encoder = StateRowsEncoder::unparametrized(&limits);
+    encoder
+        .push_row(|cells| {
+            cells.push_u32(2)?;
+            cells.push_string("acme")?;
+            cells.push_u64(42)
+        })
+        .assured("flat table row fits");
+    let frame = encoder.finish(&limits).assured("flat table frame verifies");
+    let mut outcome = command_outcome(
+        CommandDisposition::Completed {
+            already_existed: false,
+        },
+        false,
+    );
+    outcome.state = Some(Box::new(StateInspection {
+        entity: DomainNodeRef::node_in(
+            name("tenant"),
+            ModelKind::Relay,
+            name::<nervix_models::RelayName>("events"),
+        )
+        .into(),
+        result: StateInspectionResult::Table(StateTablePage {
+            table: name::<FieldName>("record"),
+            columns: vec![
+                StateTableColumn::partition(),
+                StateTableColumn {
+                    scope: StateTableColumnScope::Branch,
+                    field: field("customer", ParseAsType::String),
+                },
+                StateTableColumn {
+                    scope: StateTableColumnScope::State,
+                    field: field("value", ParseAsType::U64),
+                },
+            ],
+            frames: vec![frame],
+            rows: 1,
+            continuation: Some("cursor-1".to_string()),
+        }),
+    }));
+    let outcome = Box::into_raw(Box::new(Outcome::new(outcome)));
+    let mut inspection = ptr::null_mut();
+    // SAFETY: handles are live, outputs writable and each owned handle is freed once.
+    unsafe {
+        succeeded(nx_outcome_inspection(outcome, &mut inspection));
+        nx_outcome_free(outcome);
+        let (mut table_data, mut table_len) = (ptr::null(), 0);
+        let (mut rows, mut col_count, mut frame_count) = (0, 0, 0);
+        assert!(nx_inspection_table(
+            inspection,
+            &mut table_data,
+            &mut table_len,
+            &mut rows,
+            &mut col_count,
+            &mut frame_count
+        ));
+        assert_eq!(
+            std::str::from_utf8(slice::from_raw_parts(table_data, table_len)).assured("table UTF8"),
+            "record"
+        );
+        assert_eq!((rows, col_count, frame_count), (1, 3, 1));
+        let (mut cont_data, mut cont_len) = (ptr::null(), 0);
+        assert!(nx_inspection_continuation(
+            inspection,
+            &mut cont_data,
+            &mut cont_len
+        ));
+        assert_eq!(
+            std::str::from_utf8(slice::from_raw_parts(cont_data, cont_len)).assured("cont UTF8"),
+            "cursor-1"
+        );
+        let mut scope = NxInspectionColumnScope::State;
+        let (mut col_data, mut col_len) = (ptr::null(), 0);
+        succeeded(nx_inspection_table_column(
+            inspection,
+            1,
+            &mut scope,
+            &mut col_data,
+            &mut col_len,
+        ));
+        assert_eq!(scope, NxInspectionColumnScope::Branch);
+        assert_eq!(
+            std::str::from_utf8(slice::from_raw_parts(col_data, col_len)).assured("col UTF8"),
+            "customer"
+        );
+        assert_eq!(
+            failure_kind(nx_inspection_table_column(
+                inspection,
+                3,
+                &mut scope,
+                &mut col_data,
+                &mut col_len
+            )),
+            FailureKind::InvalidArgument
+        );
+        let mut schema = ptr::null_mut();
+        succeeded(nx_inspection_table_schema(inspection, &mut schema));
+        let (mut frame_data, mut frame_len) = (ptr::null(), 0);
+        succeeded(nx_inspection_table_row_frame(
+            inspection,
+            0,
+            &mut frame_data,
+            &mut frame_len,
+        ));
+        let borrowed = slice::from_raw_parts(frame_data, frame_len);
+        let retained = nervix_client_core::wire::StateRowFrame::from_bytes(
+            bytes::Bytes::copy_from_slice(borrowed),
+            &SessionLimits::DEFAULT,
+        )
+        .assured("flat table NXRB frame verifies");
+        assert_eq!(
+            retained.batch().rows().next().assured("one row").get(2),
+            Some(CellView::U64(42))
+        );
+        assert_eq!(
+            failure_kind(nx_inspection_table_row_frame(
+                inspection,
+                1,
+                &mut frame_data,
+                &mut frame_len
+            )),
+            FailureKind::InvalidArgument
+        );
+        nx_inspection_free(inspection);
+        let mut count = 0;
+        succeeded(nx_schema_field_count(schema, ROWS, &mut count));
+        assert_eq!(count, 3);
+        nx_schema_free(schema);
     }
 }

@@ -30,7 +30,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
       START;
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      DESCRIBE RELAY moving_state;
       """
     Then the last command output owner is saved as placeholder "state_owner"
     And the first replica in the last command output is saved as placeholder "state_destination"
@@ -170,7 +170,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
       START;
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      DESCRIBE RELAY moving_state;
       """
     Then the last command output owner is saved as placeholder "state_owner"
     And the first replica in the last command output is saved as placeholder "state_replica"
@@ -1443,7 +1443,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
       START;
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      DESCRIBE RELAY moving_state;
       """
     Then the last command output owner is saved as placeholder "failed_state_owner"
     And the first replica in the last command output is saved as placeholder "promoted_state_replica"
@@ -1486,7 +1486,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       START;
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      DESCRIBE RELAY moving_state;
       """
     Then the last command output owner is saved as placeholder "failed_state_owner"
     And a node other than placeholder "failed_state_owner" is saved as placeholder "surviving_node"
@@ -1495,7 +1495,7 @@ Feature: Relocating runtime nodes onto a named cluster node
     And within "20s" node "{{surviving_node}}" eventually reports scheduled "relay" "moving_state" owner different from placeholder "failed_state_owner"
     When these Plexus commands are executed through the client on node "{{surviving_node}}"
       """
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      SHOW RELAY moving_state MATERIALIZED STATE record;
       """
     Then the last command output contains
       """
@@ -2705,7 +2705,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         SET source = relay_state.moving_state.source
         FLUSH IMMEDIATE;
       START;
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      DESCRIBE RELAY moving_state;
       """
     Then the last command output owner is saved as placeholder "state_owner"
     And the first replica in the last command output is saved as placeholder "state_replica"
@@ -2760,7 +2760,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
     When these Plexus commands are executed on the active session
       """
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      DESCRIBE RELAY moving_state;
       """
     Then the last command output owner equals placeholder "state_replica"
     And the last command output contains

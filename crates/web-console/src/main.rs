@@ -13417,6 +13417,100 @@ mod tests {
     }
 
     #[test]
+    fn a_state_table_and_refusal_command_outcome_round_trip_and_render_in_the_terminal() {
+        use nervix_client_wire::{
+            StateInspection, StateInspectionEntity, StateInspectionRefusal,
+            StateInspectionRejection, StateInspectionResult, StateRowsEncoder, StateTableColumn,
+            StateTableColumnScope, StateTablePage,
+        };
+        use nervix_models::{DomainNodeRef, FieldName, ModelKind, ParseAsType, SchemaField};
+
+        let limits = SessionLimits::DEFAULT;
+        let columns = vec![
+            StateTableColumn::partition(),
+            StateTableColumn {
+                scope: StateTableColumnScope::Branch,
+                field: SchemaField {
+                    name: FieldName::parse("tenant").assured("tenant"),
+                    ty: ParseAsType::String,
+                    optional: false,
+                    sensitive: false,
+                },
+            },
+            StateTableColumn {
+                scope: StateTableColumnScope::State,
+                field: SchemaField {
+                    name: FieldName::parse("value").assured("value"),
+                    ty: ParseAsType::I64,
+                    optional: false,
+                    sensitive: false,
+                },
+            },
+        ];
+        let mut encoder = StateRowsEncoder::unparametrized(&limits);
+        encoder
+            .push_row(|writer| {
+                writer.push_u32(0)?;
+                writer.push_string("acme")?;
+                writer.push_i64(42)
+            })
+            .assured("row encodes");
+        let frame = encoder.finish(&limits).assured("frame finishes");
+        let state = StateInspection {
+            entity: StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
+                domain_name("sales"),
+                ModelKind::Relay,
+                nervix_models::RelayName::parse("events").assured("events"),
+            )),
+            result: StateInspectionResult::Table(StateTablePage {
+                table: FieldName::parse("record").assured("record"),
+                columns,
+                frames: vec![frame],
+                rows: 1,
+                continuation: None,
+            }),
+        };
+        let rendered = state.display_text().assured("state table text");
+        let mut outcome = completed_outcome(&rendered);
+        outcome.state = Some(Box::new(state));
+        let query = "SHOW RELAY events MATERIALIZED STATE record WHERE state.value = 42;";
+        let lines = command_outcome_lines(outcome, query)
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("table: record\n"));
+        assert!(lines[0].contains("\"branch.tenant\":\"acme\""));
+        assert!(lines[0].contains("\"state.value\":42"));
+
+        let refused = StateInspection {
+            entity: StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
+                domain_name("sales"),
+                ModelKind::Relay,
+                nervix_models::RelayName::parse("events").assured("events"),
+            )),
+            result: StateInspectionResult::Rejected(StateInspectionRefusal::with_detail(
+                StateInspectionRejection::UnknownTable,
+                "unknown table 'bogus'; available tables: record",
+            )),
+        };
+        let refused_text = refused.display_text().assured("refusal text");
+        let mut failed = completed_outcome(&refused_text);
+        failed.disposition = CommandDisposition::Failed;
+        failed.state = Some(Box::new(refused));
+        let refused_lines =
+            command_outcome_lines(failed, "SHOW RELAY events MATERIALIZED STATE bogus;")
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>();
+        assert!(
+            refused_lines[0]
+                .contains("unknown_table: unknown table 'bogus'; available tables: record"),
+            "{refused_lines:?}"
+        );
+    }
+
+    #[test]
     fn a_command_of_several_statements_shows_the_outcome_of_each() {
         let query = "CREATE SCHEMA a ( value I64 ); CREATE SCHEMA a ( value I64 );";
         let mut outcome = completed_outcome("ignored for a command of several statements");

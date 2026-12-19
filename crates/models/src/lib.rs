@@ -147,7 +147,7 @@ pub use command::{
 };
 pub use completion::{
     BuiltinFunctionScope, CodecDirection, RelayQuestion, RelayRule, SemanticReference,
-    WindowRouteValue,
+    StateTableTarget, WindowRouteValue,
 };
 /// The required receive limit of a Pulsar client.
 pub use connector::PULSAR_MAX_MESSAGE_SIZE_KEY;
@@ -512,10 +512,11 @@ pub use state_branch_selection::{
     ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
 };
 pub use state_inspection::{
-    PartitionTransitionTotals, ProcessorStateSection, ResidentStateMemory,
-    RotateContinuationSecret, StateInspectionBranchSelection, StateInspectionCounts,
-    StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
-    StateInspectionRejection, StateInspectionStage, UnitPartitionCounts,
+    MATERIALIZED_RELAY_STATE_TABLE, PartitionTransitionTotals, ProcessorStateSection,
+    ResidentStateMemory, RotateContinuationSecret, StateInspectionBranchSelection,
+    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
+    StateInspectionRefusal, StateInspectionRejection, StateInspectionStage, StateTableColumn,
+    StateTableColumnScope, UnitPartitionCounts, fixed_state_tables,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{

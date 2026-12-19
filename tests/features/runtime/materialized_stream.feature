@@ -436,11 +436,8 @@ Feature: Materialized relay state
       """
     And within "5s" node "node-1" eventually reports materialized state for relay "notifications" containing
       """
-      owner: node-
-      """
-    And within "5s" node "node-1" eventually reports materialized state for relay "notifications" containing
-      """
-      replicas:
+      table: record
+      rows: 1
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
       """

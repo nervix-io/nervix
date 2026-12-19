@@ -112,10 +112,10 @@ fn wasm_read_refuses(world: &mut ScenarioWorld, expected: String) {
         .state
         .as_ref()
         .assured("the refusal carries typed state");
-    let StateInspectionResult::Rejected(reason) = state.result else {
+    let StateInspectionResult::Rejected(refusal) = &state.result else {
         panic!("a refused read carries a typed reason: {state:?}");
     };
-    assert_eq!(reason.as_ref(), expected);
+    assert_eq!(refusal.reason.as_ref(), expected);
     let records: Vec<Value> = outcome
         .message
         .lines()
@@ -222,8 +222,8 @@ async fn observe_read_cutoff(world: &mut ScenarioWorld, client: String, processo
     assert!(matches!(
         outcome.state.as_deref().map(|state| &state.result),
         Some(nervix_client_core::wire::StateInspectionResult::Rejected(
-            nervix_models::StateInspectionRejection::Deadline
-        ))
+            refusal
+        )) if refusal.reason == nervix_models::StateInspectionRejection::Deadline
     ));
     assert!(
         received.try_recv().is_err(),

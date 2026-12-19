@@ -1084,13 +1084,13 @@ Show commands:
 SHOW CREATE <kind> <name>;
 SHOW CREATE PARAMETRIZER by_tenant;
 SHOW PLACEMENTS;
-SHOW RELAY <name> MATERIALIZED STATE [<state clauses>];
-SHOW DEDUPLICATOR <name> STATE [<state clauses>];
-SHOW REORDERER <name> STATE [<state clauses>];
-SHOW CORRELATOR <name> STATE [<state clauses>];
-SHOW WINDOW PROCESSOR <name> STATE [<state clauses>];
-SHOW INFERENCER <name> STATE [<state clauses>];
-SHOW WASM PROCESSOR <name> STATE [<state clauses>];
+SHOW RELAY <name> MATERIALIZED STATE <table> [<state table clauses>];
+SHOW DEDUPLICATOR <name> STATE <table> [<state table clauses>];
+SHOW REORDERER <name> STATE <table> [<state table clauses>];
+SHOW CORRELATOR <name> STATE <table> [<state table clauses>];
+SHOW WINDOW PROCESSOR <name> STATE <table> [<state table clauses>];
+SHOW INFERENCER <name> STATE <table> [<state table clauses>];
+SHOW WASM PROCESSOR <name> STATE [<wasm state clauses>];
 SHOW CLUSTER STATUS;
 SHOW NODES [WHERE <expression>] [FORMAT TEXT | JSON];
 DESCRIBE CLUSTER;
@@ -1105,9 +1105,11 @@ RELOCATE <selection> ONTO NODE <node_id>
   [FOR <kind> <name> FOLLOW PREFERENCES | IGNORE PREFERENCES ...];
 ```
 
-`<state clauses>` are, in this order, an optional selector, `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED` or
-`FOR BRANCH KEY { <field> = <literal>, ... }`, an optional `LIMIT <n> [AFTER '<continuation>']` and
-an optional `FORMAT TEXT | JSON`. Every state read returns one typed envelope; see
+`<state table clauses>` are, in this order, an optional `WHERE <condition>` over `partition`,
+`branch.<field>` and `state.<column>`, an optional `LIMIT <n> [AFTER '<continuation>']` and an
+optional `FORMAT TEXT | JSON`. `<wasm state clauses>` keep the optional `FOR ALL BRANCHES`,
+`FOR UNPARAMETRIZED` or `FOR BRANCH KEY { <field> = <literal>, ... }` selector, `LIMIT` and
+`FORMAT TEXT | JSONL`. Every state read returns one typed envelope; see
 [Inspect Materialized State](relay.md#inspect-materialized-state) for the clauses and
 [State Inspection](state-inspection.md) for how a read is answered. The continuation a read returns
 is sealed with a secret only the cluster keeps, so a client passes it back without reading or
