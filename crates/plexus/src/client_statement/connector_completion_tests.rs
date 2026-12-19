@@ -169,7 +169,9 @@ fn connector_completion_does_not_escape_the_composed_grammar() {
     for input in [
         "CREATE HTTP ENDPOINT INGESTOR i FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB \
          RESPOND IMMEDIATE DECODE USING codec TO outgoing FLUSH EACH co",
-        "CREATE HTTP REQUEST EMITTER e FROM incoming TO client METHOD 'GET' PATH '/' MODE co",
+        "CREATE HTTP REQUEST EMITTER e FROM incoming TO client METHOD 'GET' PATH '/' ON RESPONSE \
+         2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON \
+         RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE co",
         "CREATE HTTP REQUEST EMITTER e FROM incoming WHERE input.value IS co",
         "ALTER HTTP ENDPOINT INGESTOR i SET FROM read_",
     ] {
