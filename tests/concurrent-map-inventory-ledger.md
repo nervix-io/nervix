@@ -82,14 +82,16 @@ It adds no recurring data-plane access or retained map guard; concurrent deletio
 vanished emitter, matching other configuration listings.
 
 `InferencerStateMetricSeries::children` in `src/metrics/inferencer.rs` is a lifecycle-only weak
-cache keyed by the existing `MetricKey`. Unit startup registers all four children at zero;
-branch sessions resolve their recorder once and pass its retained handle to their snapshot writer. Recording bytes,
-initializations and snapshot failures performs no map lookup. The last retained recorder removes
-its exact cache identity and Prometheus labels under one entry guard. Resolving a dead weak entry
-withdraws its labels before registering a replacement; retirement compares weak identities so a
-delayed destructor cannot withdraw that replacement. Entries are bounded by live unit/reporting
-lifetimes, and no branch key is a label or cache key. The standalone warning-cadence
-mutex never nests another guard or crosses a wait.
+cache keyed by the existing `MetricKey`. Unit startup registers all six children at zero; a branch
+resolves its recorder once, for its carried state and its model session, and passes the retained
+handle to its snapshot writer. Recording bytes, sessions, initializations and snapshot failures
+performs no map lookup. `DESCRIBE INFERENCER` is an observer path: it reads one unit's session count
+through one borrowed lookup, whose guard ends before the upgraded recorder is dropped, and registers
+nothing. The last retained recorder removes its exact cache identity and Prometheus labels under one
+entry guard. Resolving a dead weak entry withdraws its labels before registering a replacement;
+retirement compares weak identities so a delayed destructor cannot withdraw that replacement.
+Entries are bounded by live unit/reporting lifetimes, and no branch key is a label or cache key. The
+standalone warning-cadence mutex never nests another guard or crosses a wait.
 
 `MessageErrorMetrics::nodes` in `src/metrics/message_errors.rs` is a lifecycle-only weak cache of
 every graph node's `nervix_message_errors_total` cells, keyed by domain and `NodeRef`. A domain's

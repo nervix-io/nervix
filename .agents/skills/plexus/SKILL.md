@@ -307,7 +307,9 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
 - Every `CREATE INFERENCER` needs `WORKING MEMORY RELEASED` or `WORKING MEMORY RETAINED` right after
   `FILE`; there is no default. Read `Runtime Nodes` → `Inferencer` → `Working memory` before
   choosing: prefer `RELEASED`, and choose `RETAINED` only for a measured model of many small
-  operations, since it keeps working memory per branch that no budget counts.
+  operations, since it keeps working memory per branch that no budget limits. Every branch loads its
+  own copy of the model: `DESCRIBE INFERENCER <name>;` reports `sessions` and `session bytes`, and
+  `Capacity Planning` → `What A Model Session Holds` says what they cover.
 - For inference with model-carried state, read `Runtime Nodes` → `Inferencer` → `State tensors`
   and `Shutdown And Recovery` → `What Survives` before choosing port bindings, initialization,
   branch isolation or recovery guarantees, and `Inferencer State And Recovery` → `Guarantees And
