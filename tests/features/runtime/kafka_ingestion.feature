@@ -734,6 +734,161 @@ Feature: Kafka ingestion
       | 1            |
       | 3            |
 
+  # The stalled emitter keeps every record unacknowledged until the mock broker holds its answers, so
+  # the commit of every group is on its way when the broker goes down. The driver sends such a commit
+  # again once it found the group's coordinator. Whether that search gets in the commit's way is a
+  # race between two of the driver's threads, so eight groups read the topic. A commit that lost it
+  # would keep its group's next record back for up to the forty-five seconds of the group's session,
+  # and the ingestor, which gives up on a commit after thirty, would read the first record again.
+  @kafka_commit_restart
+  Scenario Outline: A Kafka broker restart while commits are on their way delays no later record and repeats none on <cluster_size> nodes
+    Given Kafka is running
+    And a mock Kafka broker serves topic "restart_in_{{test_id}}"
+    And node-1 starts with execution-connector-blocking-permits = 16
+    And node-2 starts with execution-connector-blocking-permits = 16
+    And node-3 starts with execution-connector-blocking-permits = 16
+    And a <cluster_size> node nervix cluster is started
+    And Kafka topic "restart_out_{{test_id}}" is observed
+    And the active domain is "{{domain}}"
+    When these Plexus statements are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA restart_input ( seq I64 );
+      CREATE SCHEMA restart_event ( seq I64, reader I64 );
+      CREATE WIRE JSON SCHEMA restart_input_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON SCHEMA restart_event_wire MODE STRICT ( seq integer, reader integer );
+      CREATE WIRE JSON CODEC restart_input_codec
+        FROM WIRE SCHEMA restart_input_wire TO SCHEMA restart_input;
+      CREATE WIRE JSON CODEC restart_event_codec
+        FROM WIRE SCHEMA restart_event_wire TO SCHEMA restart_event;
+      CREATE RELAY restart_events SCHEMA restart_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT restarting_kafka CONFIG {
+        'bootstrap.servers' = '{{mock_kafka_addr}}'
+      };
+      CREATE KAFKA CLIENT output_kafka CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR restart_reader_1
+        FROM restarting_kafka TOPIC 'restart_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'restart_group_1_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 2m
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING restart_input_codec
+        TO restart_events INHERIT ALL SET reader = 1 UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC INGESTOR restart_reader_2
+        FROM restarting_kafka TOPIC 'restart_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'restart_group_2_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 2m
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING restart_input_codec
+        TO restart_events INHERIT ALL SET reader = 2 UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC INGESTOR restart_reader_3
+        FROM restarting_kafka TOPIC 'restart_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'restart_group_3_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 2m
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING restart_input_codec
+        TO restart_events INHERIT ALL SET reader = 3 UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC INGESTOR restart_reader_4
+        FROM restarting_kafka TOPIC 'restart_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'restart_group_4_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 2m
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING restart_input_codec
+        TO restart_events INHERIT ALL SET reader = 4 UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC INGESTOR restart_reader_5
+        FROM restarting_kafka TOPIC 'restart_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'restart_group_5_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 2m
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING restart_input_codec
+        TO restart_events INHERIT ALL SET reader = 5 UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC INGESTOR restart_reader_6
+        FROM restarting_kafka TOPIC 'restart_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'restart_group_6_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 2m
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING restart_input_codec
+        TO restart_events INHERIT ALL SET reader = 6 UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC INGESTOR restart_reader_7
+        FROM restarting_kafka TOPIC 'restart_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'restart_group_7_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 2m
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING restart_input_codec
+        TO restart_events INHERIT ALL SET reader = 7 UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC INGESTOR restart_reader_8
+        FROM restarting_kafka TOPIC 'restart_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'restart_group_8_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 2m
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING restart_input_codec
+        TO restart_events INHERIT ALL SET reader = 8 UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER restart_output
+        FROM restart_events
+        ATTACHED
+        TO output_kafka TOPIC 'restart_out_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ENCODE USING restart_event_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And emitter "restart_output" enters stall mode
+    And mock Kafka message is published to topic "restart_in_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    Then cluster observability metric "nervix_ingestor_reads_total" with labels eventually totals 8
+      """
+      domain="{{domain}}"
+      outcome="delivered"
+      """
+    Given the mock Kafka broker holds every answer
+    When emitter "restart_output" leaves stall mode
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"seq":1,"reader":1}
+      {"seq":1,"reader":2}
+      {"seq":1,"reader":3}
+      {"seq":1,"reader":4}
+      {"seq":1,"reader":5}
+      {"seq":1,"reader":6}
+      {"seq":1,"reader":7}
+      {"seq":1,"reader":8}
+      """
+    And within "30s" the nodes together see at least 8 connector calls running
+    # A commit that its driver has only begun would find no coordinator from the start.
+    When physical time passes for "500ms"
+    And the mock Kafka broker goes down
+    And the mock Kafka broker releases its answers
+    And the mock Kafka broker comes back up
+    And mock Kafka message is published to topic "restart_in_{{test_id}}"
+      """
+      {"seq":2}
+      """
+    Then within "20s" the observed broker receives exactly these payloads
+      """
+      {"seq":2,"reader":1}
+      {"seq":2,"reader":2}
+      {"seq":2,"reader":3}
+      {"seq":2,"reader":4}
+      {"seq":2,"reader":5}
+      {"seq":2,"reader":6}
+      {"seq":2,"reader":7}
+      {"seq":2,"reader":8}
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # Each of the eight instances joined the group, so destroying its consumer waits for an answer to
   # its LeaveGroup request, which librdkafka gives five seconds. The retirements hold the node's two
   # connector workers for as long as the broker holds that answer.

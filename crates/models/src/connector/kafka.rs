@@ -393,6 +393,14 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Fixed(KAFKA_COMMIT_ANSWER_DEADLINE),
         },
         DeclaredWait {
+            wait: "the driver's end of a commit whose deadline passed, or of the last commit of a \
+                   consumer it closes in MODE NO ACK",
+            bound: WaitBound::Driver(
+                "session.timeout.ms, 45 s, without a coordinator, and socket.timeout.ms, 60 s, \
+                 for the answer to each of at most 3 sends",
+            ),
+        },
+        DeclaredWait {
             wait: "metadata, partition inspection, offset lookups, watermarks and seeks including \
                    executor admission",
             bound: WaitBound::Driver("socket.timeout.ms, 60 s per control job"),
@@ -424,9 +432,9 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
          retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader \
          after a topology commit admits the partition.",
         "Connector control execution uses the node's connector semaphore. librdkafka sends a \
-         commit again by itself while the group has no reachable coordinator, and a commit still \
+         commit again by itself once the group has a reachable coordinator, and a commit still \
          unanswered after its caller's 30 s deadline retains its worker and the ingestor's one \
-         in-flight commit until the native call ends. Native subscribe, assign, pause, resume and \
+         in-flight commit until librdkafka ends it. Native subscribe, assign, pause, resume and \
          unsubscribe from explicit control calls have no cancellable deadline; their caller waits \
          socket.timeout.ms at most. A group rebalance yields its poll until the connector worker \
          finishes the native assignment or revocation, with no separate timer and no new fetch in \

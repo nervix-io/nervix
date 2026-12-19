@@ -5,8 +5,14 @@
 //! commit counts only once the broker stored it. The broker answers at once unless a test makes it
 //! refuse a commit or hold its answers.
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{
+    future::{Future as _, poll_fn},
+    num::NonZeroUsize,
+    task::Poll,
+    time::Duration,
+};
 
+use futures_util::future::join_all;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     BrokerIngestorConnector, IngestorAckPolicy, IngestorBatch, IngestorBatchRequest,
@@ -16,7 +22,7 @@ use nervix_connector::{
 use nervix_connector_fake::FakeIngestorHost;
 use nervix_execution::Executor;
 use nervix_models::{ClientConfigEntry, IngestStartPosition, KafkaTopicName};
-use nervix_primitives::time::timeout;
+use nervix_primitives::time::{sleep, timeout};
 use rdkafka::{
     config::ClientConfig,
     consumer::{BaseConsumer, Consumer},
@@ -31,6 +37,7 @@ use super::{
     DomainOffsetPosition, GroupCommitRequest, GroupCommits, KafkaGroupCommit, KafkaTopicIngestor,
     KafkaTopicIngestorError, KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan,
 };
+use crate::topic::retirement_tests::connector_workers_reach;
 
 const TOPIC: &str = "orders";
 pub(super) const GROUP: &str = "orders-ingestor";
@@ -82,6 +89,23 @@ pub(super) fn plan(
             committed_partitions: None,
         },
     }
+}
+
+/// The plan of [`plan`] with the shortest group session a broker grants. A commit waits no longer
+/// for a coordinator, a request its broker does not answer ends as soon, and the mock coordinator
+/// hands a group over to its next member a second earlier.
+pub(super) fn short_session_plan(
+    cluster: &MockCluster<'static, DefaultProducerContext>,
+    commit: KafkaGroupCommit,
+) -> KafkaTopicIngestorPlan {
+    let mut plan = plan(cluster, commit);
+    for key in ["session.timeout.ms", "socket.timeout.ms"] {
+        plan.config.push(ClientConfigEntry {
+            key: key.to_string(),
+            value: "6000".to_string(),
+        });
+    }
+    plan
 }
 
 /// The handle of a node that hands the ingestor it opens `executor` for its driver jobs, which is
@@ -145,6 +169,22 @@ pub(super) async fn read_positions(
         .iter()
         .map(|message| message.position().clone())
         .collect()
+}
+
+/// Drops `ingestor` and returns once a connector job of `executor` destroyed its consumer.
+///
+/// A consumer under the driver's cadence commits once more as it closes. A test that let its mock
+/// broker go first would leave that commit to wait for a coordinator until its group's session
+/// ends, and the test's runtime with it.
+pub(super) async fn retire(ingestor: KafkaTopicIngestor, executor: &Executor) {
+    let before = executor.connector_blocking();
+    drop(ingestor);
+    connector_workers_reach(
+        executor,
+        "a connector job destroys the dropped ingestor's consumer",
+        |workers| workers.completed == before.completed + 1 && workers.active == 0,
+    )
+    .await;
 }
 
 /// The next offset the test group committed for the test topic's partition, absent while it
@@ -286,11 +326,93 @@ async fn a_commit_its_coordinator_does_not_answer_fails_at_its_deadline_and_hold
     assert_eq!(committed_offset(&cluster), Some(2));
 }
 
+/// How many consumer groups meet the broker restart of
+/// [`commits_their_broker_dropped_are_answered_once_it_returns`].
+const RESTARTED_GROUPS: usize = 8;
+
+/// How long a commit of that test may take. Each needs one coordinator lookup, which waits behind
+/// the fetch its broker holds for up to half a second, and one new connection.
+const RESTART_DEADLINE: Duration = Duration::from_secs(15);
+
+/// A broker restart that catches commits in flight costs each of them one more coordinator lookup,
+/// not its answer. librdkafka queues such a commit again at once and looks its group's coordinator
+/// up, and a commit it could not send yet must not condemn the coordinator the lookup finds. That
+/// would start the next lookup, round after round, until the group's session times out.
+///
+/// A single commit can slip out of any round, when its coordinator's thread reads the address
+/// before it is told of the change. Several groups do not all have that luck.
+#[nervix_primitives::test]
+async fn commits_their_broker_dropped_are_answered_once_it_returns() {
+    let cluster = cluster();
+    publish(&cluster).await;
+    let executor = Executor::default();
+    let host = host_on(&executor);
+    let mut groups = Vec::new();
+    for index in 0..RESTARTED_GROUPS {
+        let mut plan = plan(&cluster, KafkaGroupCommit::EachAcknowledgedBatch);
+        let KafkaTopicIngestorOffsetMode::ConsumerGroup { group_id, .. } = &mut plan.offset_mode
+        else {
+            unreachable!("this fixture reads through a consumer group");
+        };
+        *group_id = format!("{GROUP}-{index}");
+        let mut ingestor = KafkaTopicIngestor::open(plan, &host, 0)
+            .await
+            .assured("librdkafka accepts the test consumer configuration");
+        ingestor
+            .resume(&host)
+            .await
+            .assured("a consumer subscribes to a topic its broker serves");
+        ingestor.commits.deadline = RESTART_DEADLINE;
+        groups.push(ingestor);
+    }
+    let reads = join_all(groups.into_iter().map(async |mut ingestor| {
+        let positions = read_positions(&mut ingestor, &host).await;
+        (ingestor, positions)
+    }));
+    let mut groups = reads.await;
+    cluster
+        .broker_round_trip_time(1, HELD_ROUND_TRIP)
+        .assured("the mock cluster delays the answers of a broker it has");
+    let mut acknowledgements = Box::pin(join_all(
+        groups
+            .iter_mut()
+            .map(|(ingestor, positions)| ingestor.acknowledge(positions)),
+    ));
+    let first_poll = poll_fn(|context| Poll::Ready(acknowledgements.as_mut().poll(context))).await;
+    assert!(first_poll.is_pending(), "the held broker has not answered");
+    connector_workers_reach(
+        &executor,
+        "every group's commit runs on a connector worker",
+        |workers| workers.active == RESTARTED_GROUPS,
+    )
+    .await;
+    // A commit must be on its way when the broker drops it: one that finds no coordinator to begin
+    // with waits for it outside the coordinator's queue. The broker holds every answer meanwhile.
+    sleep(Duration::from_millis(500)).await;
+
+    cluster
+        .broker_down(1)
+        .assured("the mock cluster closes the connections of a broker it has");
+    cluster
+        .broker_round_trip_time(1, Duration::ZERO)
+        .assured("the mock cluster answers the later requests at once");
+    cluster
+        .broker_up(1)
+        .assured("the mock broker accepts connections again");
+
+    for acknowledged in acknowledgements.await {
+        acknowledged.assured(
+            "the coordinator answers each commit within its deadline once its broker returned",
+        );
+    }
+}
+
 #[nervix_primitives::test]
 async fn suspending_commits_what_the_driver_delivered_since_its_last_commit() {
     let cluster = cluster();
     publish(&cluster).await;
-    let host = host_on(&Executor::default());
+    let executor = Executor::default();
+    let host = host_on(&executor);
     let mut ingestor = subscribed_ingestor(&cluster, &host, KafkaGroupCommit::DriverCadence).await;
     let positions = read_positions(&mut ingestor, &host).await;
 
@@ -305,13 +427,15 @@ async fn suspending_commits_what_the_driver_delivered_since_its_last_commit() {
         .await
         .assured("the broker stores the commit of what the driver delivered");
     assert_eq!(committed_offset(&cluster), Some(1));
+    retire(ingestor, &executor).await;
 }
 
 #[nervix_primitives::test]
 async fn closing_commits_what_the_driver_delivered_since_its_last_commit() {
     let cluster = cluster();
     publish(&cluster).await;
-    let host = host_on(&Executor::default());
+    let executor = Executor::default();
+    let host = host_on(&executor);
     let mut ingestor = subscribed_ingestor(&cluster, &host, KafkaGroupCommit::DriverCadence).await;
     read_positions(&mut ingestor, &host).await;
 
@@ -320,6 +444,7 @@ async fn closing_commits_what_the_driver_delivered_since_its_last_commit() {
         .await
         .assured("the broker stores the commit of what the driver delivered");
     assert_eq!(committed_offset(&cluster), Some(1));
+    retire(ingestor, &executor).await;
 }
 
 #[nervix_primitives::test]
