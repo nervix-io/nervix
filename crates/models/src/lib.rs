@@ -401,7 +401,7 @@ pub use node_record::{
     GpuDevices, GpuInventory, MAX_NODE_TAGS, MAX_PROPERTY_LIST_ITEMS, MAX_PROPERTY_TEXT_BYTES,
     MAX_TAG_KEY_BYTES, MAX_TAG_VALUE_BYTES, NodeInspection, NodeInspectionRecord,
     NodeInspectionRow, NodeProperties, NodeRecord, NodeTag, NodeTagError, NodeTags, OnnxRuntime,
-    OnnxRuntimeDetection, PropertyText, PropertyValueError, TagKey, TagValue, UndetectedReason,
+    PropertyText, PropertyValueError, TagKey, TagValue, UndetectedReason,
 };
 pub use node_ref::{DomainNodeRef, NodeRef};
 pub use operation::{

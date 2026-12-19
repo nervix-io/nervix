@@ -49,22 +49,6 @@ Feature: The node record
       | 1            |
       | 3            |
 
-  Scenario: A FIPS server refuses a replacement model library before loading it
-    Given a nervix-server process enforces the FIPS model library policy with a replacement
-    Then the server process log contains "the FIPS image refuses to load an unqualified ONNX Runtime library"
-    When these Plexus commands are executed on the server process
-      """
-      DESCRIBE CLUSTER;
-      """
-    Then the last command output contains
-      """
-      onnx.version: undetected (the library that reports it did not load)
-      """
-    When the server process receives SIGTERM
-    Then the server process exits with status 0
-    And the server process log does not contain "Loaded ONNX Runtime dylib from"
-    And the server process log does not contain "the ONNX Runtime library did not load"
-
   Scenario Outline: A server process stops at once when its <library> library never opens
     When a nervix-server process is started whose <library> library never opens
     Then the server process exits with status 1

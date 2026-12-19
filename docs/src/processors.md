@@ -700,15 +700,14 @@ as its high watermark.
 
 ## Inferencer
 
-Commands that bind an ONNX model inspect its tensor metadata behind the node's control semaphore.
-Each inspection reserves a bulk buffer of one bulk chunk (`--execution-bulk-chunk-bytes`) and, once
-granted a control permit, reads an explicitly configured absolute native-library image sequentially
-before ONNX initialization and optimization. Its
-thirty-second bound covers memory admission, the wait for a control permit, image preparation, model
-loading, metadata extraction and session release. Image preparation is advisory; native library
-discovery and loading errors remain owned by ONNX Runtime. While every control permit is held, the
-inspection waits for one; once a permit frees, the same valid inferencer is created. Tensor names, element types and dimensions are checked before the
-model is committed.
+Commands that bind an ONNX model inspect its tensor metadata behind the node's control semaphore,
+in the ONNX Runtime environment the node loaded when it started: an inspection opens no native
+library ([Detected Properties](node-settings.md#detected-properties)). Each inspection is admitted
+with a bulk admission token, since ONNX Runtime allocates what it loads itself. Its thirty-second
+bound covers memory admission, the wait for a control permit, model loading, metadata extraction
+and session release. While every control permit is held, the inspection waits for one; once a permit
+frees, the same valid inferencer is created. Tensor names, element types and dimensions are checked
+before the model is committed.
 
 Inferencers keep the explicit tensor mapping surface. `INPUTS` expressions may read `input`; route
 construction cannot. Routes read immutable generated model fields, declared materialized state,

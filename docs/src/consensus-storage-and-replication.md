@@ -694,8 +694,8 @@ The current emitter Models carry explicit key expressions, source-partition rout
 expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
 construction, and a correlator Model its named key schema and each side's construction. The
 dedicated database owns exactly four current keyspaces:
-`raft_01f7ef49db4d54d6_logs`, `raft_01f7ef49db4d54d6_meta`, `raft_01f7ef49db4d54d6_state` and
-`raft_01f7ef49db4d54d6_snapshots`, named by the stored-shape marker `01f7ef49db4d54d6` ([Keyspace
+`raft_da1c588b616ef850_logs`, `raft_da1c588b616ef850_meta`, `raft_da1c588b616ef850_state` and
+`raft_da1c588b616ef850_snapshots`, named by the stored-shape marker `da1c588b616ef850` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -741,7 +741,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 98. Stored expressions carry the conversion function
+requires the current `ClusterState` encoding, 99. Stored expressions carry the conversion function
 and its optional written result type. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a

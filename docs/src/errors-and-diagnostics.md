@@ -2443,9 +2443,13 @@ the memory budgets cannot hold, `Execution` for preflight work the executor coul
 `WatermarkAboveMemory` with the memory limit and where it came from, `DirectoryUnavailable` and
 `DirectoryNotWritable` with the directory and its path, `VolumeUnreadable` for a volume whose size
 cannot be read, `QuotaExceedsVolume` with the setting, the quota, the volume's capacity and the
-directory, and `Resolver` for a name resolver that does not load. A check that failed on an
-operation keeps that operation's report beneath its variant: the operating system's error for a
-directory or a volume, the executor's for its limits or its admission, and the resolver loader's.
+directory, `Resolver` for a name resolver that does not load, and `OnnxRuntimeUnavailable` for
+ONNX Runtime, which every node loads before it serves, that did not load, above the detection's
+`OnnxRuntimeUnavailable` and the load's `OnnxEnvironmentError`: `UnqualifiedLibrary` for a path a
+FIPS server refuses, `LoadLibrary` with the library, above the loader's own error,
+`BuildEnvironment`, or `CreateSession` for a library that created no session in its environment. A check that failed on an operation keeps that operation's report beneath its
+variant: the operating system's error for a directory or a volume, the executor's for its limits or
+its admission, and the resolver loader's.
 The node logs the whole chain at `error` as `the startup preflight refused this node` and exits
 with it. [The Startup Preflight](./node-settings.md#the-startup-preflight) lists the checks.
 
