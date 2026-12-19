@@ -711,8 +711,7 @@ impl RelayProcessorTemplate {
                     let prepared = prepared
                         .as_ref()
                         .ok_or_else(|| Report::new(ProcessorTemplateError::InferencerSession))?;
-                    let metrics =
-                        runtime.inferencer_state_metrics(domain, &self.processor, unit);
+                    let metrics = runtime.inferencer_state_metrics(domain, &self.processor, unit);
                     let carried = match &prepared.state {
                         Some(state) => {
                             let context = || ProcessorTemplateError::ReplicatedState {
