@@ -104,7 +104,7 @@ Feature: Ingestor read interactions
       CREATE HTTP CLIENT receiver_api CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
-      CREATE HTTP REQUEST INGESTOR polled FROM receiver_api METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR polled FROM receiver_api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;

@@ -47,6 +47,9 @@ CREATE HTTP REQUEST EMITTER <name>
     METHOD '<method>'
     PATH '<path>'
     [HEADERS { '<name>' = '<value>' | CLIENT SECRET '<key>', ... }]
+    ON RESPONSE <status>[, <status>, ...] <outcome>
+    ...
+    ON RESPONSE ANY <outcome>
     MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>
     (ENCODE USING <codec> | WITHOUT BODY)
 ```
@@ -82,6 +85,11 @@ CREATE HTTP REQUEST EMITTER deliver_event
       'content-type' = 'application/json',
       'authorization' = CLIENT SECRET 'secret.api_token'
     }
+    ON RESPONSE 2xx OK
+    ON RESPONSE 401, 403, 407 MISCONFIGURED
+    ON RESPONSE 408, 425, 429, 5xx RETRY
+    ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+    ON RESPONSE ANY REFUSED
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING event_body_codec
   INHERIT event_id, payload
@@ -108,6 +116,11 @@ CREATE HTTP REQUEST EMITTER close_north_sessions
     METHOD 'DELETE'
     PATH '/v1/tenants/north/sessions'
     HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' }
+    ON RESPONSE 2xx OK
+    ON RESPONSE 401, 403, 407 MISCONFIGURED
+    ON RESPONSE 408, 425, 429, 5xx RETRY
+    ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+    ON RESPONSE ANY REFUSED
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     WITHOUT BODY
   FLUSH IMMEDIATE;

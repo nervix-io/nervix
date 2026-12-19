@@ -98,6 +98,21 @@ impl<'schedule> RecordFlow<'schedule> {
             .verified("every node an order of this flow names is a node of its schedule")
     }
 
+    /// Every node that writes rows into one of `relays`, whichever way it writes them.
+    pub(super) fn writers_into(&self, relays: &BTreeSet<&RelayName>) -> BTreeSet<&NodeRef> {
+        let mut writers = BTreeSet::new();
+        for (node, access) in &self.nodes {
+            if access
+                .writes
+                .iter()
+                .any(|write| relays.contains(write.relay))
+            {
+                writers.insert(node);
+            }
+        }
+        writers
+    }
+
     /// Every relay rows travel on from into one of `held`, through any number of nodes, and `held`
     /// itself. A node that waits to deliver takes nothing more in, so every relay it takes its work
     /// from counts, whichever rows it waits to deliver.

@@ -281,6 +281,9 @@ impl EmitterKind {
                             ),
                         },
                     ],
+                    responses: nervix_models::HttpResponseRules::every_status(
+                        nervix_models::HttpResponseOutcome::Retry,
+                    ),
                 })),
                 client: Model::ClientHttp(CreateClientHttp {
                     labels: Default::default(),
