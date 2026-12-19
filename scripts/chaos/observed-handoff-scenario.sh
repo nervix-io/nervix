@@ -57,10 +57,6 @@ observed_handoff_cli() {
     run_cli "${observed_handoff_domain}" "$1"
 }
 
-observed_handoff_host() {
-    printf 'nervix-%s\n' "${1#node-}"
-}
-
 observed_handoff_link_name() {
     printf '%s-link-%s\n' "${run_id}" "$1"
 }
