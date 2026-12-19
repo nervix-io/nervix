@@ -309,12 +309,12 @@ Feature: Window collection of retained values
       """
 
     Examples:
-      | cluster_size | input_type   | output_type | width       | step        | expression                    | error                                                             |
-      | 1            | I64 OPTIONAL | VEC<I64>    | 3 MESSAGES  | 1 MESSAGES  | COLLECT_VEC(input.value)      | COLLECT_VEC requires a required argument; use coalesce            |
-      | 3            | I64 OPTIONAL | VEC<I64>    | 3 MESSAGES  | 1 MESSAGES  | COLLECT_VEC(input.value)      | COLLECT_VEC requires a required argument; use coalesce            |
-      | 1            | BYTES        | VEC<BYTES>  | 3 MESSAGES  | 1 MESSAGES  | COLLECT_VEC(input.value)      | cannot retain BYTES                                               |
-      | 3            | BYTES        | VEC<BYTES>  | 3 MESSAGES  | 1 MESSAGES  | COLLECT_VEC(input.value)      | cannot retain BYTES                                               |
-      | 1            | I64          | VEC<I64>    | 1s DURATION | 1s DURATION | COLLECT_VEC(input.value)      | COLLECT_VEC requires a message WIDTH or MAX STATE SIZE            |
-      | 3            | I64          | VEC<I64>    | 1s DURATION | 1s DURATION | COLLECT_VEC(input.value)      | COLLECT_VEC requires a message WIDTH or MAX STATE SIZE            |
-      | 1            | I64          | VEC<I64>    | 3 MESSAGES  | 1 MESSAGES  | COLLECT_VEC(SUM(input.value)) | aggregate functions must not be nested inside aggregate arguments |
-      | 3            | I64          | VEC<I64>    | 3 MESSAGES  | 1 MESSAGES  | COLLECT_VEC(SUM(input.value)) | aggregate functions must not be nested inside aggregate arguments |
+      | cluster_size | input_type   | output_type | width       | step        | expression                           | error                                                             |
+      | 1            | I64 OPTIONAL | VEC<I64>    | 3 MESSAGES  | 1 MESSAGES  | COLLECT_VEC(input.value)             | COLLECT_VEC requires a required argument; use coalesce            |
+      | 3            | I64 OPTIONAL | VEC<I64>    | 3 MESSAGES  | 1 MESSAGES  | COLLECT_VEC(input.value)             | COLLECT_VEC requires a required argument; use coalesce            |
+      | 1            | BYTES        | VEC<BYTES>  | 3 MESSAGES  | 1 MESSAGES  | COLLECT_VEC(input.value)             | cannot retain BYTES                                               |
+      | 3            | BYTES        | VEC<BYTES>  | 3 MESSAGES  | 1 MESSAGES  | COLLECT_VEC(input.value)             | cannot retain BYTES                                               |
+      | 1            | I64          | VEC<I64>    | 1s DURATION | 1s DURATION | COLLECT_VEC(input.value)             | COLLECT_VEC requires a message WIDTH or MAX STATE SIZE            |
+      | 3            | I64          | VEC<I64>    | 1s DURATION | 1s DURATION | COLLECT_VEC(input.value)             | COLLECT_VEC requires a message WIDTH or MAX STATE SIZE            |
+      | 1            | I64          | VEC<I64>    | 3 MESSAGES  | 1 MESSAGES  | COLLECT_VEC(SUM::<I64>(input.value)) | aggregate functions must not be nested inside aggregate arguments |
+      | 3            | I64          | VEC<I64>    | 3 MESSAGES  | 1 MESSAGES  | COLLECT_VEC(SUM::<I64>(input.value)) | aggregate functions must not be nested inside aggregate arguments |

@@ -38,28 +38,11 @@ use tracing::{debug, info, warn};
 use super::{
     listener_io::{ListenerIo, http_service_fn},
     listener_settings::ListenerSettings,
+    shutdown::PublicListenerKind,
 };
 use crate::ConfiguredFaultInjection;
 #[cfg(feature = "testing")]
 use crate::fault_injection::ListenerAcceptFaults;
-
-/// The public listeners of a node, as their records name them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
-#[strum(serialize_all = "snake_case")]
-pub(in crate::application) enum PublicListenerKind {
-    /// The native gRPC session listener.
-    Grpc,
-    /// The HTTP listener of the node's `VHOST` endpoints.
-    Http,
-    /// The HTTPS listener of the node's `VHOST` endpoints.
-    Https,
-    /// The observability listener.
-    Observability,
-    /// The web console listener.
-    Console,
-    /// The web console's TLS listener.
-    ConsoleTls,
-}
 
 /// How a public listener of an ordinary build accepts: as its socket does.
 #[cfg(not(feature = "testing"))]
