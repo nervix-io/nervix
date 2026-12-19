@@ -964,17 +964,17 @@ once no participant waits any more. Those are the nodes that run a graph node th
 while their acknowledgement is open. The acknowledgement ends at a `DETACHED` graph node, at a
 terminal one such as an emitter or a window, and at an error arm, so nothing behind one of those is
 asked ([Pass-through and terminal nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes)).
-A node that is asked takes no part in the move. It fences and freezes nothing, every other graph node
-on it keeps its cadence, and the drain ends with the participants' answers alone. A record can reach
-it after it delivered everything it held, sent on by another node, so it goes on delivering until the
-request is withdrawn. Delivering means flushing early, which a flush deadline always permits ([Plexus
-Overview](plexus-overview.md#statement-catalog)): a collecting input, a route and an emitter send on
-what they hold, and a WASM guest is [asked to flush](wasm-processor-guests.md#quiesce-flush). What a
-reorderer keeps until `MAX TIME` and what a correlator keeps until a partner arrives are not flushed,
-and a move waits for them within its deadline. An alteration or a change of a partition count that
-holds an ingestor asks the same nodes. This rule holds until a planned move carries pending
-acknowledgements and buffered batches with it instead of waiting for them ([Graceful Lifecycle
-04](https://app.clickup.com/t/86bd1jrxw) and
+Being asked gives a node no part in the move. It fences and freezes nothing for it, every other
+graph node on it keeps its cadence, and the drain ends with the participants' answers alone. A
+record can reach it after it delivered everything it held, sent on by another node, so it goes on
+delivering until the request is withdrawn. Delivering means flushing early, which a flush deadline
+always permits ([Plexus Overview](plexus-overview.md#statement-catalog)): a collecting input, a
+route and an emitter send on what they hold, and a WASM guest is [asked to
+flush](wasm-processor-guests.md#quiesce-flush). What a reorderer keeps until `MAX TIME` and what a
+correlator keeps until a partner arrives are not flushed, and a move waits for them within its
+deadline. An alteration or a change of a partition count that holds an ingestor asks the same nodes.
+This rule holds until a planned move carries pending acknowledgements and buffered batches with it
+instead of waiting for them ([Graceful Lifecycle 04](https://app.clickup.com/t/86bd1jrxw) and
 [23](https://app.clickup.com/t/86bd26317)), and the entity gate deadline bounds the whole hold until
 a move waits without a limit ([Graceful Lifecycle 32](https://app.clickup.com/t/86bd6m1yb)).
 

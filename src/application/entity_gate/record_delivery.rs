@@ -57,20 +57,21 @@ where
 {
     loop {
         nervix_primitives::task::consume_budget().await;
-        if waiting
-            .wait_for(|participants| !participants.is_empty())
-            .await
-            .is_err()
-        {
-            // The drain that announces the participants ended, and drops this wait with it.
-            match std::future::pending::<Infallible>().await {}
+        let waits = waiting.wait_for(|participants| !participants.is_empty());
+        if waits.await.is_err() {
+            break;
         }
-        nervix_primitives::select! {
+        let finished = nervix_primitives::select! {
             biased;
-            _ = waiting.wait_for(BTreeSet::is_empty) => {}
+            finished = waiting.wait_for(BTreeSet::is_empty) => finished.is_ok(),
             never = deliver() => match never {},
+        };
+        if !finished {
+            break;
         }
     }
+    // The drain that announces the participants ended, and drops this wait with it.
+    std::future::pending().await
 }
 
 impl SessionServiceImpl {
@@ -258,5 +259,13 @@ mod tests {
         });
         assert!(futures_util::poll!(delivering.as_mut()).is_pending());
         assert_eq!((started.get(), under_way.get()), (2, 1));
+
+        drop(waiting);
+        assert!(futures_util::poll!(delivering.as_mut()).is_pending());
+        assert_eq!(
+            (started.get(), under_way.get()),
+            (2, 0),
+            "a drain that ended while a participant waited starts no other delivery"
+        );
     }
 }
