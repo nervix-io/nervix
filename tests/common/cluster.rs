@@ -1352,7 +1352,7 @@ impl TestClusterConfig {
             )
             .map_err(|report| io::Error::other(format!("{report:#}")))?,
             memory_pressure: self.memory_pressure_settings()?,
-            shutdown: ShutdownSettings::resolve(Some(self.shutdown_timeout), None),
+            shutdown: ShutdownSettings::resolve(Some(self.shutdown_timeout), None, None),
             ..NodeSettings::default()
         };
         settings.runtime.data_plane =
