@@ -108,7 +108,7 @@ async fn a_side_gives_every_record_of_a_batch_its_key_in_one_program_run() {
         correlator_arriving_keys(
             ProgramRun {
                 executor: &executor,
-                now: Timestamp::now(),
+                now: Timestamp::from_unix_nanos(1_000_000_000),
                 ack_timing: &SharedRemoteAckTiming::default(),
             },
             &programs.right,
@@ -147,7 +147,7 @@ async fn a_record_whose_key_cannot_be_computed_gets_none_and_names_its_side_assi
         ("south", "XyZ", 9, 3),
     ]);
     let executor = single_worker_executor();
-    let now = Timestamp::now();
+    let now = Timestamp::from_unix_nanos(1_000_000_000);
 
     let ArrivingKeys { keys, failed } = accepted_work_after_cpu_room(
         &executor,
