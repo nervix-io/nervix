@@ -68,6 +68,26 @@ impl DrainCount {
         self.word.fetch_add(items.arch_into(), Ordering::AcqRel);
     }
 
+    /// Adds `items` that entered a buffer a force flush releases. While a drain observes the
+    /// count, the arrival also counts in `arrivals` and wakes the drain: a drain whose flush ran
+    /// before the work arrived tells the arrival by the change of `arrivals` and flushes again.
+    /// With no drain observing, the arrival costs what [`Self::add`] costs, and work that arrived
+    /// before a drain registered is in the work its first reading holds.
+    pub(crate) fn add_announced(&self, items: usize, arrivals: &AtomicU64) {
+        let previous = self.word.fetch_add(items.arch_into(), Ordering::AcqRel);
+        if previous & OBSERVED == 0 {
+            return;
+        }
+        // A standalone count of arrivals while a drain observes: a billion arrivals a second take
+        // over five centuries to reach its limit.
+        arrivals.fetch_add(1, Ordering::Relaxed);
+        // Publishes the arrival in this word: a drain whose synchronized reading reaches this
+        // update reads the arrival's count too, and a drain whose reading precedes it registered
+        // its wake before this update, which the notification below then reaches.
+        self.word.fetch_add(0, Ordering::AcqRel);
+        self.observers.changed.notify_waiters();
+    }
+
     pub(crate) fn subtract(&self, items: usize) {
         let previous = self.withdraw(items);
         self.notify_if_observed(previous);
