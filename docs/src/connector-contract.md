@@ -1152,15 +1152,21 @@ describes.
 
 Network control calls wait for a connector permit in arrival order. A broker that does not answer
 cannot take the protected consensus capacity or every shared I/O thread. Kafka metadata, watermark,
-timestamp and seek operations take their control-call
-budget from the effective native `socket.timeout.ms`, including its driver default. The budget
-includes admission and the consumer's serialized control-operation turn. A cancelled running call
-keeps its permit and that turn until the driver returns, so a later assignment or seek cannot
-overtake it. Group commits have their separate one-in-flight owner; a failed commit does not
-prevent attempting unsubscribe.
-Consumer-group commits retain one admitted job per ingestor instance until the coordinator answers,
-including when the waiting caller is cancelled or its thirty-second deadline expires. Admission
-refusals remain transient ingestor failures; they never reject a record as invalid.
+timestamp and seek operations take their control-call budget from the effective native
+`socket.timeout.ms`, including its driver default. The budget includes admission and the consumer's
+serialized control-operation turn. A cancelled running call keeps its permit and that turn until the
+driver returns, so a later assignment or seek cannot overtake it. Group commits have their separate
+one-in-flight owner; a failed commit does not prevent attempting unsubscribe. Consumer-group commits
+retain one admitted job per ingestor instance until librdkafka ends the native call, including when
+the waiting caller is cancelled or its thirty-second deadline expires. librdkafka sends a commit at
+most three times and gives each of them `socket.timeout.ms` to be sent and answered. When it loses
+the connection to the group's coordinator before it sent the commit, the commit waits for a
+coordinator for at most `session.timeout.ms` and is sent as soon as there is one. A broker restart
+therefore costs the commits it catches on their way one coordinator lookup, and a broker that is
+gone for good gets every commit given up. Nervix's fork of librdkafka keeps that rule. The release
+it is based on tried a commit it could not send again without end, and took it for a failure of the
+coordinator it had just found, so that it looked the coordinator up again, round after round.
+Admission refusals remain transient ingestor failures; they never reject a record as invalid.
 
 librdkafka's producer flush parks its thread until every record was answered, so the producer's own
 polling thread makes it, as [Finishing an emitter](#finishing-an-emitter) describes: a finish takes
@@ -1185,13 +1191,15 @@ Destroying a librdkafka client is native work that waits, so Nervix never destro
 or producer on the thread that lets it go.
 
 Every consumer Nervix creates has a group, a partition inspector's included, and rust-rdkafka closes
-such a consumer by polling it in steps of 100 milliseconds until librdkafka reports it closed. A
-consumer that joined its group waits there for the coordinator to answer its LeaveGroup request,
-which librdkafka gives five seconds whatever `socket.timeout.ms` says, and librdkafka then joins its
-threads. Destroying a producer first stops its polling thread, which finishes its current poll of up
-to 100 milliseconds and any delivery report it is serving. rust-rdkafka then purges the records the
-producer still queues or has in flight, flushes for up to 500 milliseconds so that their reports
-are served, and librdkafka joins its threads, a broker thread still resolving a name included.
+such a consumer by polling it in steps of 100 milliseconds until librdkafka reports it closed. Under
+`OFFSET BY CONSUMER GROUP` in `MODE NO ACK`, librdkafka first commits what it delivered once more,
+and waits for that commit as long as for any other. A consumer that joined its group then waits for
+the coordinator to answer its LeaveGroup request, which librdkafka gives five seconds whatever
+`socket.timeout.ms` says, and librdkafka joins its threads. Destroying a producer first stops its
+polling thread, which finishes its current poll of up to 100 milliseconds and any delivery report it
+is serving. rust-rdkafka then purges the records the producer still queues or has in flight, flushes
+for up to 500 milliseconds so that their reports are served, and librdkafka joins its threads, a
+broker thread still resolving a name included.
 
 An ingestor or partition inspector shares its consumer with the driver jobs it admits, an emitter
 shares its producer with the partition lookups it admits, and any of them can hold the last handle.
@@ -1223,13 +1231,13 @@ update, using the current admitted state. An emitter initialization failure insi
 running host remains owned by that host's declared retry policy. Neither path requires a fresh
 configuration command.
 
-A joined consumer whose coordinator does not answer holds a connector permit for those five
-seconds, and a producer holds one for its polling thread's last poll and up to half a second of
-flushing. A broker that stops answering while its clients retire therefore delays the node's other
-Kafka control calls only once all connector permits are occupied. Node shutdown does not wait for
-a retirement. The process's runtime finishes or
-performs it as it stops after terminal teardown, as
-[Terminal Teardown](./shutdown.md#terminal-teardown) describes.
+A joined consumer whose coordinator does not answer holds a connector permit for those five seconds,
+once its last commit in `MODE NO ACK` has ended, and a producer holds one for its polling thread's
+last poll and up to half a second of flushing. A broker that stops answering while its clients
+retire therefore delays the node's other Kafka control calls only once all connector permits are
+occupied. Node shutdown does not wait for a retirement. The process's runtime finishes or performs
+it as it stops after terminal teardown, as [Terminal Teardown](./shutdown.md#terminal-teardown)
+describes.
 
 ### Bounds and deadlines
 
@@ -4505,18 +4513,20 @@ scheduled, so a capped hint reads shorter there.
   producer on its polling thread while a `BackgroundFlush` lives, which the Kafka emitter's finish
   asks for; the released crate's `flush` parks its caller. It gives every failed HTTP request of
   librdkafka's OAUTHBEARER OIDC token refresh an error message: libcurl's name for its result when
-  libcurl described nothing, or the absence of a reason when a refusal's body has no text. librdkafka
-  records a failed token request, reports it as an authentication failure and asks again ten seconds
-  later only when the failure has a message, so without one a client would stay without a token,
-  reporting nothing. Its
-  `aws-lc` feature compiles librdkafka with CMake against the libcrypto and libssl that
-  `aws-lc-sys` builds with its `ssl` feature: the same `aws-lc-sys` `aws-lc-rs` links, so Kafka
-  TLS, SASL SCRAM and OAUTHBEARER share the product's one AWS-LC. The fork's build reads the
-  `links` metadata of the AWS-LC crate its backend selects under that crate's versioned key, so a
-  new `aws-lc-sys` release changes only the version the fork requires. An upgrade of `aws-lc-rs`
-  that moves to another `aws-lc-sys` moves the fork in the same change, because `just ratchet`
-  refuses a product that links two; [Cryptography](cryptography.md) owns that rule and lists what
-  librdkafka and the libcurl of its OAUTHBEARER token requests implement themselves.
+  libcurl described nothing, or the absence of a reason when a refusal's body has no text.
+  librdkafka records a failed token request, reports it as an authentication failure and asks again
+  ten seconds later only when the failure has a message, so without one a client would stay without
+  a token, reporting nothing. It lets an offset commit that was never sent wait for its group's
+  coordinator, as [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor)
+  describes; the released librdkafka looks the coordinator up again and again instead. Its `aws-lc`
+  feature compiles librdkafka with CMake against the libcrypto and libssl that `aws-lc-sys` builds
+  with its `ssl` feature: the same `aws-lc-sys` `aws-lc-rs` links, so Kafka TLS, SASL SCRAM and
+  OAUTHBEARER share the product's one AWS-LC. The fork's build reads the `links` metadata of the
+  AWS-LC crate its backend selects under that crate's versioned key, so a new `aws-lc-sys` release
+  changes only the version the fork requires. An upgrade of `aws-lc-rs` that moves to another
+  `aws-lc-sys` moves the fork in the same change, because `just ratchet` refuses a product that
+  links two; [Cryptography](cryptography.md) owns that rule and lists what librdkafka and the
+  libcurl of its OAUTHBEARER token requests implement themselves.
 
 - **Pulsar client.** The Pulsar ingestor and emitter build on Nervix's fork of `pulsar-rs`,
   `nervix-io/pulsar-rs`, because the released crate discards delivered redelivery counts and
