@@ -132,6 +132,11 @@ Feature: Altering emitters
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
         INHERIT ALL
         FLUSH EACH 1h MAX BATCH SIZE 1MiB;

@@ -516,7 +516,12 @@ branch has a different endpoint: it drops the branch's retained rows and aggrega
 before the final checkpoint, so a later branch with the same key begins with an empty window.
 The lifecycle checkpoint carries each branch incarnation; window restore accepts retained state
 only from that same incarnation. A restarted owner resumes those incarnations before it accepts any
-input; see [Restoring Processor Branches](#restoring-processor-branches).
+input; see [Restoring Processor Branches](#restoring-processor-branches). A lifecycle checkpoint can
+be older than the windows its branches saved. The owner then resumes the incarnation that a key's
+present branch replaced, and leaves the present branch's window as it is: neither that incarnation's
+checkpoints nor its eviction publish over it. The present branch, which the owner builds again for
+the key's next record, continues the window it saved; see [The lifetimes of a branch
+key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key).
 
 The save ends with a confirmation pass. After a flush generation observes no work in motion, one
 more generation must also observe none, and no relay may have admitted or handed on a batch since
@@ -1474,8 +1479,7 @@ Once terminal teardown has finished, the process has the task grace period,
 that time it waits for the jobs its protected blocking threads still run, flushes its trace export
 when it has a collector, stops the native runtime, which waits for the blocking calls its blocking
 threads still run, and returns from `main`. The C library then runs the exit handlers of the
-libraries the process loaded, such as ONNX Runtime's, which every node loads to detect what it can
-run. That handler would wait, without a limit, for an upload of the library's telemetry that had not
+libraries the process loaded, such as ONNX Runtime's, which every node loads before it serves. That handler would wait, without a limit, for an upload of the library's telemetry that had not
 finished; a server keeps that telemetry off ([ONNX Runtime
 Telemetry](./node-settings.md#onnx-runtime-telemetry)), so it has no upload to wait for. These
 steps normally take milliseconds, and the process exits as soon as they end.

@@ -489,6 +489,10 @@ impl IngestorPresentationModel for HttpRequestIngestor {
             "MAX BODY SIZE",
             self.max_body_size.map(|limit| limit.to_string()),
         );
+        presentation.written_option(
+            crate::HTTP_RESPONSE_ARM_CLAUSE,
+            self.responses.option_value(),
+        );
         presentation.written_option("EVERY", duration_literal(self.every.as_nanos()));
         presentation
     }
@@ -688,6 +692,10 @@ impl EmitterEntity {
                     presentation
                         .written_option("HEADERS", request_headers_to_plexus(&entity.headers));
                 }
+                presentation.written_option(
+                    crate::HTTP_RESPONSE_ARM_CLAUSE,
+                    entity.responses.option_value(),
+                );
             }
             Self::Kafka(KafkaEmitter::Topic(entity)) => {
                 presentation.external_locator(entity.topic.as_str())

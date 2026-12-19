@@ -35,7 +35,7 @@ Feature: HTTP receiver fixture
           'timeout_ms' = 5000
         };
       CREATE HTTP REQUEST INGESTOR poll_receiver
-        FROM receiver_api METHOD 'GET' EVERY 1s
+        FROM receiver_api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
@@ -107,7 +107,7 @@ Feature: HTTP receiver fixture
           'tls_key_file' = '{{receiver_tls}}/client-key.pem'
         };
       CREATE HTTP REQUEST INGESTOR poll_secure
-        FROM receiver_secure METHOD 'GET' EVERY 1s
+        FROM receiver_secure METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
@@ -157,7 +157,7 @@ Feature: HTTP receiver fixture
           'timeout_ms' = 5000
         };
       CREATE HTTP REQUEST INGESTOR poll_untrusted
-        FROM receiver_untrusted METHOD 'GET' EVERY 1s
+        FROM receiver_untrusted METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL

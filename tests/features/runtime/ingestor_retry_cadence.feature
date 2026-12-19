@@ -240,7 +240,7 @@ Feature: Ingestor retry cadence
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
-      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;

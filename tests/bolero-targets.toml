@@ -1782,10 +1782,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/registry/__fuzz__/registry__entity_hold_order__tests__bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "registry-entity-hold-order"
-invariant = "The phases of an alteration's hold drain every affected node before its rows would meet a relay the hold has closed, close exactly the relays the alteration has to hold, and are as few as any such order needs; the phases of a planned move of the same nodes drain them as safely, hold exactly the relays the move has to hold, close each only with a moved node that reads it, and drain only the moved units."
+invariant = "The phases of an alteration's hold drain every affected node before its rows would meet a relay the hold has closed, its ingestors before any relay closes, close exactly the relays the alteration has to hold, and are as few as any such order needs; a planned move holds every running member of the placement group it moves and no node the change creates; its phases drain the same nodes as safely, hold exactly the relays the move has to hold, close each only with a moved node that reads it, and drain only the moved units."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-server"
@@ -3417,7 +3417,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 147
+domain_version = 148
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including each domain's Models with their parametrizer partition epochs and the record of each of its units, completed transaction drop publications and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field."
@@ -3432,7 +3432,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 147
+domain_version = 148
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged."
@@ -3447,7 +3447,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 148
+domain_version = 149
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for."
@@ -3462,7 +3462,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 127
+domain_version = 128
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record."
@@ -3660,7 +3660,7 @@ corpus = "src/runtime/__fuzz__/runtime__window_state__tests__bolero_window_snaps
 domain_version = 13
 features = []
 id = "runtime-window-snapshots"
-invariant = "A window of up to 192 rows with bounded string columns and 96 delayed removals splits columns, identities and typed sections under generated limits and restores every row's sequence, ingestion time, branch bits, schemas and argument values, its next sequence, branch lifetime, typed aggregate state and copy kind with its publication instant; another branch lifetime restores nothing."
+invariant = "A window of up to 192 rows with bounded string columns and 96 delayed removals splits columns, identities and typed sections under generated limits and restores every row's sequence, ingestion time, branch bits, schemas and argument values, its next sequence, branch lifetime, typed aggregate state and copy kind with its publication instant; another branch lifetime restores nothing, and the header alone names the lifetime the window was sealed for."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"
@@ -4380,7 +4380,7 @@ corpus = "crates/nervix-vm/src/__fuzz__/runtime__list_cast_tests__bolero_list_co
 domain_version = 2
 features = []
 id = "vm-list-conversions"
-invariant = "Every generated VEC or ARRAY column, fixed, ragged, empty, sliced, and with null rows hiding elements or null elements, converts under CAST, TRY_CAST, PARSE and TRY_PARSE to the target type exactly as the corresponding scalar operation converts each of its rows' elements, bit for bit: a row with an element that fails is null and records one typed list element failure under CAST and PARSE, a null row stays null without an error, a conversion adds no null element, and every result is a valid Arrow column of the target type."
+invariant = "Every generated VEC or ARRAY column, fixed, ragged, empty, sliced, and with null rows hiding elements or null elements, converts under CAST, TRY_CAST, PARSE and TRY_PARSE to the target type exactly as the corresponding scalar operation converts each of its rows' elements, bit for bit: a row with an element that fails is null and records the first failing element's reason, marked as a list element, under CAST and PARSE, a null row stays null without an error, a conversion adds no null element, and every result is a valid Arrow column of the target type."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-vm"
@@ -4402,6 +4402,126 @@ package = "nervix-vm"
 random_iterations = 256
 source = "crates/nervix-vm/src/runtime_list_cast_tests.rs"
 test = "runtime::list_cast_tests::bolero_vecs_of_another_length_than_the_array_fail_their_rows"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_integer_conversions_match_an_exact_reference/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-integers"
+invariant = "Every lane of a generated column of each of the eight integer types, with values anywhere, beside every type's limits and small, and null lanes, converts under CAST to every integer type, F32, F64, BOOL and DATETIME exactly as a 128-bit reference: the same integer where the target holds it, the closest float an independent reader finds for its decimal digits bit for bit, false and true for 0 and 1 alone, a null lane kept null, and a failed null lane exactly where the target cannot hold the value, whose reason names the number and the type."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_integer_conversions_match_an_exact_reference"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_float_conversions_match_an_exact_reference/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-floats"
+invariant = "Every lane of a generated F64 or F32 column, any bit pattern, a few units from every integer limit or a small number with a fraction, converts under CAST to every integer type, F32, F64, BOOL and DATETIME exactly as an exact reference: a whole value inside an integer target's range as that integer, a fraction as a failure naming a fraction, the closest F32 an independent reader finds for the exact decimal expansion unless that is an infinity or zero for a finite or nonzero value, NaN and the infinities kept as floats, 0 and 1 alone as BOOL, and every other value as a failure naming a number that does not fit."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_float_conversions_match_an_exact_reference"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_integer_text_reads_match_an_independent_reader/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-integer-text"
+invariant = "Every generated text of an optional sign and up to 48 digits reads as every integer type exactly as a digit-by-digit reader behind an independent pattern of the accepted text: the value where the type holds it, -0 as zero for an unsigned type too, a number that does not fit for any other sign and digits, and unreadable text otherwise."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_integer_text_reads_match_an_independent_reader"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_float_text_reads_match_an_independent_reader/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-float-text"
+invariant = "Every generated decimal text, with an optional sign, integer and fraction digits, point and exponent, reads as F64 and F32 exactly as lexical-core reads it behind an independent pattern of the accepted text: the closest value bit for bit, a number that does not fit where that value is an infinity or a zero the text does not write, and unreadable text otherwise."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_float_text_reads_match_an_independent_reader"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_boolean_and_instant_text_reads_match_an_independent_reader/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-boolean-instant-text"
+invariant = "Every generated BOOL text reads as a lowercase comparison with true and false says, and every generated RFC 3339 date and time, with a day its month may not have, up to nine fraction digits, T or a space and Z or an offset, reads as the count of nanoseconds computed from its parts, a day its month does not have as unreadable text and an instant outside the signed 64-bit count as a value that does not fit."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_boolean_and_instant_text_reads_match_an_independent_reader"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_malformed_text_reads_as_nothing/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-malformed-text"
+invariant = "Every generated number, instant and true changed by a leading or trailing space, an inserted comma, underscore, letter, line break, quote or thin space, doubling or emptying, that an independent pattern does not recognize as a reader's written form, reads as unreadable text for every integer type, F64, F32, BOOL and DATETIME."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_malformed_text_reads_as_nothing"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_written_values_read_back_unchanged/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-written-text"
+invariant = "Every generated integer of each type, F64 and F32 bit pattern, BOOL and instant written as STRING by CAST fails no value and reads back by PARSE as exactly the same value, bit for bit for a float and NaN for NaN."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_written_values_read_back_unchanged"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_withheld_errors_never_hold_the_value/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-withheld-values"
+invariant = "Every failed conversion of a generated short text read as each numeric type, BOOL or DATETIME, or of a generated integer, float or instant cast to one, has a reason without its value that is exactly one fixed text naming the operation, the failure and the type, and a reason with its value that begins the same way and differs from it."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_withheld_errors_never_hold_the_value"
 test_target = "lib"
 
 [[target]]
@@ -6101,6 +6221,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/plexus/src/parser_support/__fuzz__/parser_support__http_responses__tests__bolero_arm_lists_read_back_and_judge_each_status_by_the_first_arm_naming_it/corpus"
+domain_version = 1
+features = []
+id = "plexus-http-response-arms"
+invariant = "The canonical Plexus of every generated valid list of ON RESPONSE arms reads back as the same list on both HTTP REQUEST statements, and the list judges every status from 100 to 599 by the first arm naming it, or by its ANY arm."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-plexus"
+random_iterations = 256
+source = "crates/plexus/src/parser_support/http_responses_tests.rs"
+test = "parser_support::http_responses::tests::bolero_arm_lists_read_back_and_judge_each_status_by_the_first_arm_naming_it"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/plexus/src/emitter/__fuzz__/emitter__envelope__tests__bolero_envelope_sections_read_back_as_the_envelopes_they_render/corpus"
 domain_version = 32
 features = []
@@ -6147,10 +6282,10 @@ test_target = "test:connectors"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/runtime_state__replication_properties__bolero_intake_unit_requests_preserve_their_selection/corpus"
-domain_version = 34
+domain_version = 35
 features = []
 id = "interconnect-intake-units"
-invariant = "The bounded unary and duplex codecs preserve the gate's whole-entity or exact-unit selection, the drain exchange's opening, the question of every kind (entity, paused domain with its revision, every backup cut step, drop report with and without its end) and the cancellation identity, every pending and answered reading of every kind and every failed answer, release's settled revision, and the unit of an ingestor describe request. All admission charges are released."
+invariant = "The bounded unary and duplex codecs preserve the gate's whole-entity or exact-unit selection, the drain exchange's opening, the question of every kind (entity, paused domain with its revision, every backup cut step, drop report with and without its end, partition transition with its epoch and asked units) and the cancellation identity, every pending and answered reading of every kind and every failed answer, release's settled revision, and the unit of an ingestor describe request. All admission charges are released."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-interconnect"
@@ -6897,7 +7032,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/__fuzz__/node_records__tests__bolero_node_records_preserve_every_committed_value/corpus"
-domain_version = 51
+domain_version = 52
 features = []
 id = "node-records"
 invariant = "Every bounded current committed node record, its incarnation-bound capacity claim with unknown host measurements, the measured database volume and complete transport, DNS, database, consensus, engine, connector host, membership, CPU permit, runtime, shutdown, receive and listener bounds, every detected and undetected property outcome, and tags at their key, value and count bounds, preserves every value through the production canonical storage codec, as do its announcement requests and every publication outcome."
@@ -7152,7 +7287,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/node_inspection/__fuzz__/node_inspection__tests__bolero_node_inspection_preserves_every_committed_and_observed_fact/corpus"
-domain_version = 19
+domain_version = 20
 features = []
 id = "client-wire-node-inspection"
 invariant = "A typed command outcome preserves every membership flag, the presence or absence of each verdict, committed record and held memory, the lost run, time and term of a verdict, all revision and capacity bits, every typed detection, the exact ordered tags, a held memory report's full-width total and every line's holder and bytes in order, and an unavailable node's reason text."

@@ -802,6 +802,36 @@ fn a_change_answered_by_owners_reads_the_runs_that_answered() {
     );
 }
 
+#[test]
+fn answers_read_alike_until_their_units_or_the_runs_that_gave_them_change() {
+    let state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-3", &[]),
+    ]);
+    let asked = inputs(&state);
+    let answered = asked.answered_by([relay_unit("audit")]);
+
+    // Another node's new run, a cordon of the node that answered and a move of another unit leave
+    // the answers as good as they were.
+    let mut uninvolved = state.clone();
+    announce(&mut uninvolved, "node-1", 2);
+    cordon(&mut uninvolved, "node-3");
+    let moved = relocation(&uninvolved, "events", "node-2");
+    assert_eq!(commit(&mut uninvolved, &moved), ConsensusResponse::Applied);
+    assert!(inputs(&uninvolved).reads_alike(&asked, &answered));
+
+    // A new run of the node that answered ends them.
+    let mut restarted = state.clone();
+    announce(&mut restarted, "node-3", 2);
+    assert!(!inputs(&restarted).reads_alike(&asked, &answered));
+
+    // So does a move of a unit they answered for.
+    let mut relocated = state;
+    let moved = relocation(&relocated, "audit", "node-2");
+    assert_eq!(commit(&mut relocated, &moved), ConsensusResponse::Applied);
+    assert!(!inputs(&relocated).reads_alike(&asked, &answered));
+}
+
 /// The change that gives the relay `raw` a larger buffer and leaves every unit where it is, planned
 /// from `state`.
 fn larger_buffer(state: &StateMachineData, raw: &str) -> DomainChange {
