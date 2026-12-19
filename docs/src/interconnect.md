@@ -2607,8 +2607,12 @@ acknowledgements a guest checkpoint covers only once every replica the committed
 has acknowledged that checkpoint's revision; a replica that is unreachable, lagging, or failing to
 install stops those acknowledgements from being released rather than letting them through, until it
 acknowledges or the committed schedule replaces it. The checkpoint has no deadline of its own. The
-owner announces a WASM processor's new branch to
-its replicas as soon as the branch appears. Every catch-up round of a replica synchronizes the
+owner announces a new branch of a WASM or unparametrized processor to its replicas as soon as the
+branch appears, and, at most once every `--runtime-state-publication-interval`, the new branches of
+every other processor whose branches publish state and the branches a parametrizer partition
+creates, storing each lifecycle before it offers it
+([Naming a new branch to its replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
+Every catch-up round of a replica synchronizes the
 owner's branch lifecycle before it installs any branch checkpoint, and the replica refuses a
 checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted.
 [WASM State And Recovery](./wasm-state.md#the-checkpoint) defines the checkpoint these
