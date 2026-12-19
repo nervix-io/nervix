@@ -4453,7 +4453,12 @@ owns what the lane proves, its failure classes and its applicability records; th
 it runs and how long it may take.
 
 The lane starts after its prerequisites, `just tests-deps`, and first builds every selected test
-executable and diagnostic paced driver with Cargo under a build budget of its own. No workload
+executable and diagnostic paced driver with Cargo under a build budget of its own. Each build is a
+Cargo step of the sizing owner, `scripts/build_parallelism.py`: right before the build starts, the
+owner measures the machine and sets its compiler count, and while the build compiles
+`nervix-server` or `nervix-scenarios` it holds the server's memory share ([How much runs at
+once](developing-nervix.md#how-much-runs-at-once)). Outside a validation run a step never waits, so
+the owner adds no wait to the build stage. No workload
 runs during that stage. Only after every executable is available does the unchanged workload
 budget start; neither compilation nor warming a local build directory consumes it. Both stages
 record their budget, start, verdict and elapsed time in `lane.json` and the CI step summary. A
