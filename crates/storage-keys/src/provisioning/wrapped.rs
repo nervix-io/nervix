@@ -13,6 +13,10 @@
 //! A document holds nothing secret: the wrapped secret opens only through its authority, and the
 //! binding is a derivation of the secret with a purpose of its own, as a generation's identity is.
 //! A refusal quotes no text of the document beyond the kind or algorithm it does not support.
+//!
+//! A key service that names the key version it used only in its answer, as Cloud KMS does, reports
+//! that version with the wrapped secret. The document keeps it, and the binding covers it, so the
+//! version a document names is the one its authority reported.
 
 use std::{fmt, path::Path, str::FromStr as _};
 
@@ -26,6 +30,7 @@ use uuid::Uuid;
 
 use super::{
     azure::{AzureAlgorithm, AzureKeyId, MAX_KEY_ID_BYTES},
+    google_cloud_kms::{CryptoKeyName, MAX_VERSION_NAME_BYTES},
     vault::{VaultNamespace, VaultPath},
 };
 use crate::{
@@ -72,14 +77,14 @@ pub const BINDING_LEN: usize = 32;
 )]
 pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024;
 
-/// What the encoder writes beyond the names, the wrapped secret and the binding: member names,
-/// punctuation, indentation, the authority's kind and its algorithm.
+/// What the encoder writes beyond the names, the key version, the wrapped secret and the binding:
+/// member names, punctuation, indentation, the authority's kind and its algorithm.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the encoder's fixed members, punctuation and indentation take under 200 bytes \
-                  and each kind and algorithm name under 32"
+        reason = "the encoder's fixed members, the version member included, punctuation and \
+                  indentation take under 220 bytes and each kind and algorithm name under 32"
     )
 )]
 const DOCUMENT_FRAME_BYTES: usize = 512;
@@ -104,27 +109,30 @@ const fn base64_len(bytes: usize) -> usize {
 )]
 pub const MAX_KEY_ARN_BYTES: usize = 256;
 
-/// The most bytes one kind's own authority members add to a document: Azure Key Vault's key
-/// identifier and tenant or AWS KMS's key ARN, none of whose characters JSON escapes, or a Vault
-/// key's mount and namespace, two names of which every byte may be escaped as two.
+/// The most bytes one kind's own members add to a document: Azure Key Vault's key identifier and
+/// tenant or AWS KMS's key ARN, none of whose characters JSON escapes, a Vault key's mount and
+/// namespace, two names of which every byte may be escaped as two, or a Cloud KMS key version,
+/// every byte of which may be escaped as two.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
         reason = "a document records the members of exactly one kind of authority, so the largest \
-                  of the Azure Key Vault identifier with its tenant text, the AWS KMS key ARN and \
-                  a Vault key's two escaped names bounds them"
+                  of the Azure Key Vault identifier with its tenant text, the AWS KMS key ARN, a \
+                  Vault key's two escaped names and the escaped Cloud KMS version bounds them"
     )
 )]
 const LONGEST_KIND_MEMBERS: usize = {
     let azure = MAX_KEY_ID_BYTES + 36; // The canonical tenant UUID text.
     let vault = 2 * 2 * MAX_NAME_BYTES; // A mount and a namespace, every byte escaped as two.
-    let longest = if azure > MAX_KEY_ARN_BYTES {
+    let google = 2 * MAX_VERSION_NAME_BYTES;
+    let largest = if azure > MAX_KEY_ARN_BYTES {
         azure
     } else {
         MAX_KEY_ARN_BYTES
     };
-    if vault > longest { vault } else { longest }
+    let largest = if vault > largest { vault } else { largest };
+    if google > largest { google } else { largest }
 };
 
 /// The largest document the encoder writes: three names of which every byte may be escaped as two,
@@ -135,7 +143,7 @@ const LONGEST_KIND_MEMBERS: usize = {
     nervix::constant(
         fixed,
         reason = "JSON escapes a name's quote or backslash as two bytes, and a document holds \
-                  three names"
+                  three names and the members of one kind"
     )
 )]
 const LARGEST_DOCUMENT_BYTES: usize = 3 * 2 * MAX_NAME_BYTES
@@ -167,6 +175,8 @@ pub enum AuthorityKind {
     Vault,
     /// A customer-managed symmetric AWS KMS key a provider of kind `aws_kms` declares.
     AwsKms,
+    /// A Cloud KMS CryptoKey, reached through a provider of kind `google_cloud_kms`.
+    GoogleCloudKms,
     /// A versioned RSA key in Azure Key Vault.
     AzureKeyVault,
 }
@@ -179,7 +189,19 @@ impl AuthorityKind {
             Self::Local => 1,
             Self::Vault => 2,
             Self::AwsKms => 3,
+            Self::GoogleCloudKms => 4,
             Self::AzureKeyVault => 5,
+        }
+    }
+
+    /// Whether an authority of this kind reports the key version it wrapped under, which its
+    /// documents then name. An Azure Key Vault authority names its version in its record instead,
+    /// because it chooses the version before it wraps and needs it to unwrap.
+    #[must_use]
+    pub fn reports_version(self) -> bool {
+        match self {
+            Self::Local | Self::Vault | Self::AwsKms | Self::AzureKeyVault => false,
+            Self::GoogleCloudKms => true,
         }
     }
 }
@@ -216,6 +238,25 @@ impl VaultAlgorithm {
     fn tag(self) -> u8 {
         match self {
             Self::Aes256Gcm96 => 1,
+        }
+    }
+}
+
+/// The algorithm of a Cloud KMS CryptoKey that wraps with Encrypt and opens with Decrypt.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, strum::IntoStaticStr, strum::EnumString, strum::Display,
+)]
+pub enum GoogleAlgorithm {
+    /// Cloud KMS's symmetric `GOOGLE_SYMMETRIC_ENCRYPTION`, AES-256-GCM under a key version Cloud
+    /// KMS holds in software or in its HSMs.
+    #[strum(serialize = "google-symmetric-encryption")]
+    GoogleSymmetricEncryption,
+}
+
+impl GoogleAlgorithm {
+    fn tag(self) -> u8 {
+        match self {
+            Self::GoogleSymmetricEncryption => 1,
         }
     }
 }
@@ -316,6 +357,12 @@ pub enum AuthorityRecord {
         key_arn: KeyArn,
         algorithm: AwsKmsAlgorithm,
     },
+    /// A Cloud KMS CryptoKey, by the provider that reaches it and its full resource name.
+    GoogleCloudKms {
+        provider: Name,
+        key: CryptoKeyName,
+        algorithm: GoogleAlgorithm,
+    },
     AzureKeyVault {
         provider: Name,
         key: Name,
@@ -332,6 +379,7 @@ impl AuthorityRecord {
             Self::Local { .. } => AuthorityKind::Local,
             Self::Vault { .. } => AuthorityKind::Vault,
             Self::AwsKms { .. } => AuthorityKind::AwsKms,
+            Self::GoogleCloudKms { .. } => AuthorityKind::GoogleCloudKms,
             Self::AzureKeyVault { .. } => AuthorityKind::AzureKeyVault,
         }
     }
@@ -343,11 +391,13 @@ impl AuthorityRecord {
             Self::Local { provider, .. }
             | Self::Vault { provider, .. }
             | Self::AwsKms { provider, .. }
+            | Self::GoogleCloudKms { provider, .. }
             | Self::AzureKeyVault { provider, .. } => provider,
         }
     }
 
-    /// The key's name within its provider.
+    /// The key as its provider names it: its name in a local, AWS KMS or Azure Key Vault provider,
+    /// a Transit key's name in Vault, or a CryptoKey's full resource name.
     #[must_use]
     pub fn key(&self) -> &Name {
         match self {
@@ -355,6 +405,7 @@ impl AuthorityRecord {
             | Self::Vault { key, .. }
             | Self::AwsKms { key, .. }
             | Self::AzureKeyVault { key, .. } => key,
+            Self::GoogleCloudKms { key, .. } => key.as_name(),
         }
     }
 
@@ -365,6 +416,7 @@ impl AuthorityRecord {
             Self::Local { algorithm, .. } => <&'static str>::from(*algorithm),
             Self::Vault { algorithm, .. } => <&'static str>::from(*algorithm),
             Self::AwsKms { algorithm, .. } => <&'static str>::from(*algorithm),
+            Self::GoogleCloudKms { algorithm, .. } => <&'static str>::from(*algorithm),
             Self::AzureKeyVault { algorithm, .. } => <&'static str>::from(*algorithm),
         }
     }
@@ -414,6 +466,7 @@ impl AuthorityRecord {
                 // The identifier is the last member and occupies the remaining bytes.
                 encoded.extend_from_slice(kid.as_str().as_bytes());
             }
+            Self::GoogleCloudKms { algorithm, .. } => encoded.push(algorithm.tag()),
         }
         encoded
     }
@@ -429,7 +482,10 @@ impl fmt::Display for AuthorityRecord {
             self.provider().as_str()
         )?;
         match self {
-            Self::Local { .. } | Self::AwsKms { .. } | Self::AzureKeyVault { .. } => Ok(()),
+            Self::Local { .. }
+            | Self::AwsKms { .. }
+            | Self::GoogleCloudKms { .. }
+            | Self::AzureKeyVault { .. } => Ok(()),
             Self::Vault {
                 namespace, mount, ..
             } => {
@@ -484,9 +540,68 @@ impl Association {
     }
 }
 
-/// An authority's opaque wrapped form of one secret, 1 to [`MAX_WRAPPED_SECRET_BYTES`] bytes.
+/// The key version an authority reports it wrapped under, such as the CryptoKeyVersion Cloud KMS
+/// names in its answer: 1 to [`MAX_VERSION_NAME_BYTES`] bytes of text with no control characters.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct KeyVersion(Box<str>);
+
+/// Why text is not a key version a document can hold.
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+pub enum KeyVersionError {
+    #[error(
+        "a key version of {length} bytes is outside the 1 to {MAX_VERSION_NAME_BYTES}-byte bound"
+    )]
+    Length { length: usize },
+    #[error("a key version must not contain control characters")]
+    ControlCharacter,
+}
+
+impl KeyVersion {
+    pub fn new(text: &str) -> Result<Self, KeyVersionError> {
+        if text.is_empty() || text.len() > MAX_VERSION_NAME_BYTES {
+            return Err(Report::new(KeyVersionError::Length { length: text.len() }));
+        }
+        if text.chars().any(char::is_control) {
+            return Err(Report::new(KeyVersionError::ControlCharacter));
+        }
+        Ok(Self(Box::from(text)))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The version as the binding encodes it: its length in two big-endian bytes, then its text.
+    fn push_encoded(&self, encoded: &mut Vec<u8>) {
+        let length = u16::try_from(self.0.len()).assured(
+            "KeyVersion::new refuses a version longer than MAX_VERSION_NAME_BYTES, within two \
+             bytes' range",
+        );
+        encoded.extend_from_slice(&length.to_be_bytes());
+        encoded.extend_from_slice(self.0.as_bytes());
+    }
+}
+
+impl fmt::Debug for KeyVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, formatter)
+    }
+}
+
+impl fmt::Display for KeyVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// An authority's opaque wrapped form of one secret, 1 to [`MAX_WRAPPED_SECRET_BYTES`] bytes, with
+/// the key version the authority reports it wrapped under when its kind reports one.
 #[derive(Clone, PartialEq, Eq)]
-pub struct WrappedSecret(Box<[u8]>);
+pub struct WrappedSecret {
+    bytes: Box<[u8]>,
+    version: Option<KeyVersion>,
+}
 
 /// Why bytes are not a wrapped secret a document can hold.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
@@ -499,24 +614,50 @@ pub enum WrappedSecretError {
 }
 
 impl WrappedSecret {
+    /// A wrapped secret whose authority reports no key version.
     pub fn new(bytes: Vec<u8>) -> Result<Self, WrappedSecretError> {
+        Self::bounded(bytes, None)
+    }
+
+    /// A wrapped secret and the key version its authority reports it wrapped under.
+    pub fn with_version(bytes: Vec<u8>, version: KeyVersion) -> Result<Self, WrappedSecretError> {
+        Self::bounded(bytes, Some(version))
+    }
+
+    fn bounded(bytes: Vec<u8>, version: Option<KeyVersion>) -> Result<Self, WrappedSecretError> {
         if bytes.is_empty() || bytes.len() > MAX_WRAPPED_SECRET_BYTES {
             return Err(Report::new(WrappedSecretError::Length {
                 length: bytes.len(),
             }));
         }
-        Ok(Self(bytes.into_boxed_slice()))
+        Ok(Self {
+            bytes: bytes.into_boxed_slice(),
+            version,
+        })
     }
 
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    /// The key version the authority reports it wrapped under, for a kind that reports one.
+    #[must_use]
+    pub fn version(&self) -> Option<&KeyVersion> {
+        self.version.as_ref()
     }
 }
 
 impl fmt::Debug for WrappedSecret {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "WrappedSecret({} bytes)", self.0.len())
+        match &self.version {
+            Some(version) => write!(
+                formatter,
+                "WrappedSecret({} bytes under {version:?})",
+                self.bytes.len()
+            ),
+            None => write!(formatter, "WrappedSecret({} bytes)", self.bytes.len()),
+        }
     }
 }
 
@@ -526,10 +667,18 @@ impl fmt::Debug for WrappedSecret {
 pub struct Binding([u8; BINDING_LEN]);
 
 impl Binding {
-    /// The binding of `secret` to `association`.
+    /// The binding of `secret` to `association` and to the key version its authority reported, for
+    /// a kind that reports one.
     #[must_use]
-    pub fn derive(secret: &SecretBytes<SECRET_LEN>, association: &Association) -> Self {
-        let authority = association.authority.encoded();
+    pub fn derive(
+        secret: &SecretBytes<SECRET_LEN>,
+        association: &Association,
+        version: Option<&KeyVersion>,
+    ) -> Self {
+        let mut authority = association.authority.encoded();
+        if let Some(version) = version {
+            version.push_encoded(&mut authority);
+        }
         let derived = derive::<BINDING_LEN>(
             secret,
             &association.scope,
@@ -540,10 +689,16 @@ impl Binding {
         Self(*derived.expose())
     }
 
-    /// Whether this binding ties `secret` to `association`, compared in constant time.
+    /// Whether this binding ties `secret` to `association` and to `version`, compared in constant
+    /// time.
     #[must_use]
-    pub fn binds(&self, secret: &SecretBytes<SECRET_LEN>, association: &Association) -> bool {
-        nervix_crypto::digest::equal(&self.0, &Self::derive(secret, association).0)
+    pub fn binds(
+        &self,
+        secret: &SecretBytes<SECRET_LEN>,
+        association: &Association,
+        version: Option<&KeyVersion>,
+    ) -> bool {
+        nervix_crypto::digest::equal(&self.0, &Self::derive(secret, association, version).0)
     }
 
     #[must_use]
@@ -580,14 +735,10 @@ pub enum Member {
     Namespace,
     #[strum(serialize = "authority's mount")]
     Mount,
-    #[strum(serialize = "authority's tenant")]
-    Tenant,
-    #[strum(serialize = "authority's key identifier")]
-    KeyIdentifier,
-    #[strum(serialize = "authority's key ARN")]
-    KeyArn,
     #[strum(serialize = "wrapped secret")]
     Wrapped,
+    #[strum(serialize = "key version")]
+    Version,
     #[strum(serialize = "binding")]
     Binding,
 }
@@ -613,12 +764,19 @@ pub enum WrappedMetadataError {
     },
     #[error("the wrapped metadata document's {member} is not a valid name")]
     InvalidName { member: Member },
-    #[error("the wrapped metadata document's {member} is not a valid Vault path")]
-    InvalidVaultPath { member: Member },
+    #[error("the wrapped metadata document's {member} is not a valid name for a {kind} authority")]
+    InvalidResource { kind: AuthorityKind, member: Member },
     #[error("the wrapped metadata document's {kind} authority has no {member}")]
     MissingMember { kind: AuthorityKind, member: Member },
-    #[error("the wrapped metadata document's {kind} authority does not name a {member}")]
-    UnexpectedMember { kind: AuthorityKind, member: Member },
+    #[error(
+        "the wrapped metadata document names no key version, which a {kind} authority always \
+         reports"
+    )]
+    MissingVersion { kind: AuthorityKind },
+    #[error(
+        "the wrapped metadata document names a key version, which a {kind} authority never reports"
+    )]
+    UnexpectedVersion { kind: AuthorityKind },
     #[error(
         "the wrapped metadata document names authority kind {kind:?}, which this build does not \
          support"
@@ -636,6 +794,8 @@ pub enum WrappedMetadataError {
     InvalidAzureAuthority,
     #[error("the wrapped metadata document has an invalid AWS KMS authority")]
     InvalidAwsKmsAuthority,
+    #[error("the wrapped metadata document's {kind} authority has a member only another kind has")]
+    ForeignMember { kind: AuthorityKind },
     #[error("the wrapped metadata document's {member} is not standard base64")]
     NotBase64 { member: Member },
     #[error(
@@ -654,6 +814,8 @@ struct RawDocument {
     scope: String,
     authority: RawAuthority,
     wrapped: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
     binding: String,
 }
 
@@ -752,7 +914,7 @@ impl WrappedMetadata {
             mount: None,
         };
         match authority {
-            AuthorityRecord::Local { .. } => {}
+            AuthorityRecord::Local { .. } | AuthorityRecord::GoogleCloudKms { .. } => {}
             AuthorityRecord::Vault {
                 namespace, mount, ..
             } => {
@@ -773,6 +935,10 @@ impl WrappedMetadata {
             scope: self.association.scope.as_str().to_owned(),
             authority: raw_authority,
             wrapped: engine.encode(self.wrapped.as_bytes()),
+            version: self
+                .wrapped
+                .version()
+                .map(|version| version.as_str().to_owned()),
             binding: engine.encode(self.binding.0),
         };
         let mut encoded =
@@ -840,9 +1006,14 @@ impl RawDocument {
     fn validate(self) -> Result<WrappedMetadata, WrappedMetadataError> {
         let scope = name(&self.scope, Member::Scope)?;
         let authority = self.authority.validate()?;
+        let version = version(&authority, self.version)?;
         let wrapped = decode(&self.wrapped, Member::Wrapped)?;
         let length = wrapped.len();
-        let wrapped = WrappedSecret::new(wrapped).map_err(|report| {
+        let wrapped = match version {
+            Some(version) => WrappedSecret::with_version(wrapped, version),
+            None => WrappedSecret::new(wrapped),
+        };
+        let wrapped = wrapped.map_err(|report| {
             report.change_context(WrappedMetadataError::WrappedSecretLength { length })
         })?;
         let binding = decode(&self.binding, Member::Binding)?;
@@ -875,17 +1046,17 @@ impl RawAuthority {
         };
         let provider = name(&self.provider, Member::Provider)?;
         let key = name(&self.key, Member::Key)?;
-        if kind != AuthorityKind::Vault {
-            self.refuse_vault_members(kind)?;
+        let vault_members = self.namespace.is_some() || self.mount.is_some();
+        let azure_members = self.tenant.is_some() || self.kid.is_some();
+        let aws_members = self.key_arn.is_some();
+        if (vault_members && kind != AuthorityKind::Vault)
+            || (azure_members && kind != AuthorityKind::AzureKeyVault)
+            || (aws_members && kind != AuthorityKind::AwsKms)
+        {
+            return Err(Report::new(WrappedMetadataError::ForeignMember { kind }));
         }
         match kind {
             AuthorityKind::Local => {
-                if self.tenant.is_some() || self.kid.is_some() {
-                    return Err(Report::new(WrappedMetadataError::InvalidAzureAuthority));
-                }
-                if self.key_arn.is_some() {
-                    return Err(Report::new(WrappedMetadataError::InvalidAwsKmsAuthority));
-                }
                 let algorithm = match LocalAlgorithm::from_str(&self.algorithm) {
                     Ok(algorithm) => algorithm,
                     Err(error) => {
@@ -903,6 +1074,7 @@ impl RawAuthority {
                     algorithm,
                 })
             }
+            AuthorityKind::Vault => self.vault(provider, key),
             AuthorityKind::AwsKms => {
                 let algorithm = match AwsKmsAlgorithm::from_str(&self.algorithm) {
                     Ok(algorithm) => algorithm,
@@ -915,9 +1087,6 @@ impl RawAuthority {
                         ));
                     }
                 };
-                if self.tenant.is_some() || self.kid.is_some() {
-                    return Err(Report::new(WrappedMetadataError::InvalidAwsKmsAuthority));
-                }
                 let Some(key_arn) = self.key_arn else {
                     return Err(Report::new(WrappedMetadataError::InvalidAwsKmsAuthority));
                 };
@@ -931,10 +1100,31 @@ impl RawAuthority {
                     algorithm,
                 })
             }
+            AuthorityKind::GoogleCloudKms => {
+                let algorithm = match GoogleAlgorithm::from_str(&self.algorithm) {
+                    Ok(algorithm) => algorithm,
+                    Err(error) => {
+                        return Err(Report::new(error).change_context(
+                            WrappedMetadataError::UnsupportedAlgorithm {
+                                kind,
+                                algorithm: self.algorithm,
+                            },
+                        ));
+                    }
+                };
+                let key = CryptoKeyName::new(key).map_err(|report| {
+                    report.change_context(WrappedMetadataError::InvalidResource {
+                        kind,
+                        member: Member::Key,
+                    })
+                })?;
+                Ok(AuthorityRecord::GoogleCloudKms {
+                    provider,
+                    key,
+                    algorithm,
+                })
+            }
             AuthorityKind::AzureKeyVault => {
-                if self.key_arn.is_some() {
-                    return Err(Report::new(WrappedMetadataError::InvalidAzureAuthority));
-                }
                 let algorithm = AzureAlgorithm::from_str(&self.algorithm).map_err(|_| {
                     Report::new(WrappedMetadataError::UnsupportedAlgorithm {
                         kind,
@@ -954,53 +1144,17 @@ impl RawAuthority {
                     algorithm,
                 })
             }
-            AuthorityKind::Vault => self.vault(provider, key),
         }
     }
 
-    /// Refuse the members only a Vault authority names in an authority of another kind.
-    fn refuse_vault_members(&self, kind: AuthorityKind) -> Result<(), WrappedMetadataError> {
-        if self.namespace.is_some() {
-            return Err(Report::new(WrappedMetadataError::UnexpectedMember {
-                kind,
-                member: Member::Namespace,
-            }));
-        }
-        if self.mount.is_some() {
-            return Err(Report::new(WrappedMetadataError::UnexpectedMember {
-                kind,
-                member: Member::Mount,
-            }));
-        }
-        Ok(())
-    }
-
-    /// The Vault authority this authority names: its namespace and mount are Vault paths, and it
-    /// names no Azure Key Vault or AWS KMS member.
+    /// The Vault authority this authority names: its namespace and mount are Vault paths.
     fn vault(self, provider: Name, key: Name) -> Result<AuthorityRecord, WrappedMetadataError> {
         let kind = AuthorityKind::Vault;
-        if self.key_arn.is_some() {
-            return Err(Report::new(WrappedMetadataError::UnexpectedMember {
-                kind,
-                member: Member::KeyArn,
-            }));
-        }
-        if self.tenant.is_some() {
-            return Err(Report::new(WrappedMetadataError::UnexpectedMember {
-                kind,
-                member: Member::Tenant,
-            }));
-        }
-        if self.kid.is_some() {
-            return Err(Report::new(WrappedMetadataError::UnexpectedMember {
-                kind,
-                member: Member::KeyIdentifier,
-            }));
-        }
         let namespace = match &self.namespace {
             None => None,
             Some(text) => Some(VaultNamespace::new(text).map_err(|report| {
-                report.change_context(WrappedMetadataError::InvalidVaultPath {
+                report.change_context(WrappedMetadataError::InvalidResource {
+                    kind,
                     member: Member::Namespace,
                 })
             })?),
@@ -1012,7 +1166,8 @@ impl RawAuthority {
             }));
         };
         let mount = VaultPath::new(mount).map_err(|report| {
-            report.change_context(WrappedMetadataError::InvalidVaultPath {
+            report.change_context(WrappedMetadataError::InvalidResource {
+                kind,
                 member: Member::Mount,
             })
         })?;
@@ -1034,5 +1189,39 @@ impl RawAuthority {
             mount,
             algorithm,
         })
+    }
+}
+
+/// The key version a document names, which its authority's kind requires or refuses, and which
+/// must be a version of the key the authority names.
+fn version(
+    authority: &AuthorityRecord,
+    written: Option<String>,
+) -> Result<Option<KeyVersion>, WrappedMetadataError> {
+    let kind = authority.kind();
+    let Some(written) = written else {
+        if kind.reports_version() {
+            return Err(Report::new(WrappedMetadataError::MissingVersion { kind }));
+        }
+        return Ok(None);
+    };
+    match authority {
+        AuthorityRecord::Local { .. }
+        | AuthorityRecord::Vault { .. }
+        | AuthorityRecord::AwsKms { .. }
+        | AuthorityRecord::AzureKeyVault { .. } => {
+            Err(Report::new(WrappedMetadataError::UnexpectedVersion {
+                kind,
+            }))
+        }
+        AuthorityRecord::GoogleCloudKms { key, .. } => {
+            let version = key.version(&written).map_err(|report| {
+                report.change_context(WrappedMetadataError::InvalidResource {
+                    kind,
+                    member: Member::Version,
+                })
+            })?;
+            Ok(Some(version))
+        }
     }
 }

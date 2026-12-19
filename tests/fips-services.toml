@@ -357,6 +357,39 @@ sources = [
 ]
 
 [[operation]]
+id = "google-cloud-kms-metadata-provisioning-tls"
+indicator_unavailable = "Use the executed Cloud KMS handshakes and the applicable module-level operation evidence."
+outcome = "approved"
+owner = "Nervix offline metadata provisioning"
+parameters = [
+  "protocol",
+  "signature_scheme",
+  "negotiated_group",
+  "cipher_suite",
+  "endpoint_coverage",
+]
+reason = "Cloud KMS requests need TLS to authenticate the endpoint and protect the access token and the secret material."
+scope = "The offline CLI's Cloud KMS gRPC exchanges over HTTPS. The metadata server's token endpoint is the workload's link-local plain HTTP service and carries no key material."
+service = "TLS authentication, key establishment and record protection"
+sources = [
+  "crates/storage-keys/src/provisioning/google_cloud_kms/service.rs",
+  "crates/storage-keys/src/provisioning/outward.rs",
+  "crates/tls/src",
+  "Cargo.lock",
+]
+
+[[operation]]
+id = "google-cloud-kms-encrypt"
+outcome = "customer-managed"
+owner = "Customer Google Cloud KMS deployment"
+reason = "The operator chooses the project, the provisioned CryptoKey and its protection level, and the credentials. The service applies GOOGLE_SYMMETRIC_ENCRYPTION under that key."
+scope = "Cloud KMS Encrypt and Decrypt for offline metadata provisioning."
+sources = [
+  "crates/storage-keys/src/provisioning/google_cloud_kms.rs",
+  "docs/src/storage-keys.md",
+]
+
+[[operation]]
 id = "azure-key-vault-wrap"
 outcome = "customer-managed"
 owner = "Customer Azure Key Vault deployment"
@@ -412,6 +445,7 @@ sources = [
   "crates/nervix-vm/src/bytes.rs",
   "crates/backup",
   "crates/nervix-wasm",
+  "crates/storage-keys/src/provisioning/google_cloud_kms/answer.rs",
 ]
 
 [[operation]]

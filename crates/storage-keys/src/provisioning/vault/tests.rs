@@ -316,35 +316,36 @@ fn a_document_authority_names_exactly_the_members_of_its_kind() {
             ..
         }
     ));
-    for (member, name, value) in [
+    for (name, value) in [
+        ("tenant", "cdf37f86-f193-4da3-9a9d-24ea52da81c0"),
         (
-            Member::Tenant,
-            "tenant",
-            "cdf37f86-f193-4da3-9a9d-24ea52da81c0",
-        ),
-        (
-            Member::KeyIdentifier,
             "kid",
             "https://contoso.vault.azure.net/keys/ledger/0123456789abcdef0123456789abcdef",
         ),
+        (
+            "key_arn",
+            "arn:aws:kms:eu-central-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        ),
     ] {
-        let mut with_azure_member = vault.clone();
-        with_azure_member["mount"] = serde_json::json!("transit");
-        with_azure_member[name] = serde_json::json!(value);
+        let mut with_foreign_member = vault.clone();
+        with_foreign_member["mount"] = serde_json::json!("transit");
+        with_foreign_member[name] = serde_json::json!(value);
         assert_eq!(
-            authority_refusal(with_azure_member),
-            WrappedMetadataError::UnexpectedMember {
+            authority_refusal(with_foreign_member),
+            WrappedMetadataError::ForeignMember {
                 kind: AuthorityKind::Vault,
-                member,
             }
         );
     }
     let mut bad_mount = vault.clone();
     bad_mount["mount"] = serde_json::json!("team//transit");
-    assert!(matches!(
+    assert_eq!(
         authority_refusal(bad_mount),
-        WrappedMetadataError::InvalidVaultPath { .. }
-    ));
+        WrappedMetadataError::InvalidResource {
+            kind: AuthorityKind::Vault,
+            member: Member::Mount,
+        }
+    );
     let mut other_algorithm = vault;
     other_algorithm["mount"] = serde_json::json!("transit");
     other_algorithm["algorithm"] = serde_json::json!("chacha20-poly1305");
@@ -358,6 +359,15 @@ fn a_document_authority_names_exactly_the_members_of_its_kind() {
     let local = serde_json::json!({
         "kind": "local", "provider": "site", "key": "primary", "algorithm": "aes-256-kw",
     });
+    let aws_kms = serde_json::json!({
+        "kind": "aws_kms", "provider": "site", "key": "primary", "algorithm": "symmetric-default",
+        "key_arn": "arn:aws:kms:eu-central-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+    });
+    let google = serde_json::json!({
+        "kind": "google_cloud_kms", "provider": "acme",
+        "key": "projects/acme-prod/locations/europe-west3/keyRings/site/cryptoKeys/primary",
+        "algorithm": "google-symmetric-encryption",
+    });
     let azure = serde_json::json!({
         "kind": "azure_key_vault", "provider": "contoso", "key": "ledger", "algorithm": "RSA-OAEP-256",
         "tenant": "cdf37f86-f193-4da3-9a9d-24ea52da81c0",
@@ -365,17 +375,43 @@ fn a_document_authority_names_exactly_the_members_of_its_kind() {
     });
     for (kind, authority) in [
         (AuthorityKind::Local, local),
+        (AuthorityKind::AwsKms, aws_kms),
+        (AuthorityKind::GoogleCloudKms, google),
         (AuthorityKind::AzureKeyVault, azure),
     ] {
-        for (member, name) in [(Member::Namespace, "namespace"), (Member::Mount, "mount")] {
+        for name in ["namespace", "mount"] {
             let mut with_vault_member = authority.clone();
             with_vault_member[name] = serde_json::json!("transit");
             assert_eq!(
                 authority_refusal(with_vault_member),
-                WrappedMetadataError::UnexpectedMember { kind, member }
+                WrappedMetadataError::ForeignMember { kind }
             );
         }
     }
+}
+
+#[test]
+fn a_vault_document_names_no_key_version() {
+    let text = serde_json::json!({
+        "scope": "acme-prod",
+        "authority": {
+            "kind": "vault", "provider": "internal-vault", "key": "ledger-a7",
+            "algorithm": "aes256-gcm96", "mount": "transit",
+        },
+        "wrapped": base64::engine::general_purpose::STANDARD.encode(b"vault:v1:AAAA"),
+        "version": "1",
+        "binding": base64::engine::general_purpose::STANDARD.encode([7_u8; 32]),
+    });
+    let refusal = WrappedMetadata::parse(text.to_string().as_bytes())
+        .expect_err("Vault keeps its version inside the ciphertext, so a document names none")
+        .current_context()
+        .clone();
+    assert_eq!(
+        refusal,
+        WrappedMetadataError::UnexpectedVersion {
+            kind: AuthorityKind::Vault,
+        }
+    );
 }
 
 #[test]

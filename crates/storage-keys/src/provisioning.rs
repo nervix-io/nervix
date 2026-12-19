@@ -23,6 +23,7 @@ pub mod azure;
 pub mod config;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
+pub mod google_cloud_kms;
 pub mod local;
 pub mod operation;
 pub mod output;
@@ -36,6 +37,7 @@ pub use config::{
     ConfigLocation, LookupError, ProviderDeclaration, ProvidersConfig, ProvidersConfigError,
     VaultRefusal,
 };
+pub use google_cloud_kms::{CryptoKeyName, GoogleCloudKmsAuthority, GoogleCloudKmsDeclaration};
 pub use local::LocalAuthority;
 pub use operation::{Provisioner, ProvisioningError, read_secret_file};
 pub use output::{Existing, Output, OutputError};
@@ -44,9 +46,9 @@ pub use vault::{
     VaultAddress, VaultAuthority, VaultDeclaration, VaultNamespace, VaultPath, VaultSetupError,
 };
 pub use wrapped::{
-    Association, AuthorityKind, AuthorityRecord, AwsKmsAlgorithm, Binding, KeyArn, KeyArnError,
-    LocalAlgorithm, MAX_KEY_ARN_BYTES, VaultAlgorithm, WrappedMetadata, WrappedMetadataError,
-    WrappedSecret, WrappedSecretError,
+    Association, AuthorityKind, AuthorityRecord, AwsKmsAlgorithm, Binding, GoogleAlgorithm, KeyArn,
+    KeyArnError, KeyVersion, KeyVersionError, LocalAlgorithm, MAX_KEY_ARN_BYTES, VaultAlgorithm,
+    WrappedMetadata, WrappedMetadataError, WrappedSecret, WrappedSecretError,
 };
 
 #[cfg(all(test, not(feature = "shuttle")))]

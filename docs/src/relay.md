@@ -191,12 +191,14 @@ domain:
 ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
 ```
 
-The change begins the parametrizer's next partition epoch. On a running domain it activates entity by
-entity, without pausing the domain: Nervix gates, drains and force-flushes the relays of the parametrizer,
-the processors and generators it divides into partitions, and every producer into and consumer of
-those relays, and from then on producers place each key by the new count. Every other entity of
-the domain keeps running, and session subscriptions of the relays keep receiving rows. On a stopped
-domain the epoch begins at the commit, and the next `START` builds the new set of partitions.
+The change begins the parametrizer's next partition epoch. On a running domain it activates entity
+by entity, without pausing the domain: Nervix gates, drains and force-flushes the relays of the
+parametrizer, the processors and generators it divides into partitions, and every entity that reads
+rows or materialized state from those relays or writes rows into them, through a route, an error arm
+or a correlation timeout alike, and from then on producers place each key by the new count. Every
+other entity of the domain keeps running, and session subscriptions of the relays keep receiving
+rows. On a stopped domain the epoch begins at the commit, and the next `START` builds the new set of
+partitions.
 
 A key whose partition changes keeps its state. The partition the new count places a key in claims
 it the first time it receives one of the key's records: that record and the key's later records
