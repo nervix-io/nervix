@@ -3,7 +3,9 @@
 //! Layer: test harness.
 //! - **Owns.** The succession invariant of one unit's holdings: an owner that ends withdraws only its
 //!   own registration, so a successor owner of the same unit that registers while it ends keeps its
-//!   publication, and an observer reads one owner's complete holdings at a time.
+//!   publication, and an observer reads one owner's complete holdings at a time. The leader's held
+//!   question about a node's units: it ends once every asked unit settles, whatever the order of the
+//!   units' publications, and a withdrawn question leaves nothing registered.
 //! - **Depends on.** The production holdings registry and the server Shuttle runner.
 //! - **Must not know.** How a unit parks input, moves state or answers a claimant.
 
@@ -15,10 +17,10 @@
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
-    DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, ParametrizerName,
-    PartitionEpochNumber, Unit,
+    DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, NodeUnitRef,
+    ParametrizerName, PartitionEpochNumber, Unit,
 };
-use nervix_primitives::sync::StdArc;
+use nervix_primitives::sync::{CancellationToken, StdArc};
 
 use super::{MisplacedKeys, PartitionHoldingsRegistry, UnitHoldings};
 
@@ -26,21 +28,51 @@ const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
 
 fn unit() -> DomainNodeUnitRef {
+    unit_of(1)
+}
+
+fn unit_of(partition: u32) -> DomainNodeUnitRef {
     DomainNodeUnitRef::new(
         DomainNodeRef::node_in(
             DomainName::parse("payments").assured("the model domain name is valid"),
             ModelKind::Deduplicator,
             ModelName::parse("distinct_events").assured("the model entity name is valid"),
         ),
-        Unit::partition(1),
+        Unit::partition(partition),
     )
+}
+
+/// The units the leader's question names, as its committed schedule runs them on this node.
+fn asked(partitions: &[u32]) -> Vec<NodeUnitRef> {
+    partitions
+        .iter()
+        .map(|partition| {
+            let unit = unit_of(*partition);
+            NodeUnitRef::new(unit.entity.node, unit.unit)
+        })
+        .collect()
+}
+
+fn parametrizer() -> ParametrizerName {
+    ParametrizerName::parse("by_tenant").assured("the model parametrizer name is valid")
+}
+
+fn epoch() -> PartitionEpochNumber {
+    PartitionEpochNumber::FIRST.next()
+}
+
+/// Holdings with `claiming` claims in flight and nothing else outside the partition.
+fn claiming(claiming: u64) -> UnitHoldings {
+    UnitHoldings {
+        claiming,
+        ..holdings(0)
+    }
 }
 
 fn holdings(claimed: u64) -> UnitHoldings {
     UnitHoldings {
-        parametrizer: ParametrizerName::parse("by_tenant")
-            .assured("the model parametrizer name is valid"),
-        epoch: PartitionEpochNumber::FIRST.next(),
+        parametrizer: parametrizer(),
+        epoch: epoch(),
         misplaced: MisplacedKeys::new(),
         claimed,
         claiming: 0,
@@ -97,4 +129,87 @@ fn a_successor_registering_while_its_predecessor_withdraws() {
 #[test]
 fn shuttle_a_successor_unit_owner_keeps_its_holdings_when_its_predecessor_withdraws() {
     check_interleavings(a_successor_registering_while_its_predecessor_withdraws);
+}
+
+/// The leader asks about two units while one still claims a key and the other registers only after
+/// the question first read the registry. Whatever the order, the question ends, and only once both
+/// units settled: a publication between its read and its wait still wakes it.
+fn a_question_ending_once_every_asked_unit_settles() {
+    shuttle::future::block_on(async {
+        let registry = StdArc::new(PartitionHoldingsRegistry::default());
+        let first = registry.register(unit_of(1), claiming(1));
+        let question = nervix_primitives::task::spawn({
+            let registry = registry.clone();
+            async move {
+                registry
+                    .settled(
+                        &unit_of(1).entity.domain,
+                        &parametrizer(),
+                        epoch(),
+                        &asked(&[1, 2]),
+                    )
+                    .await
+            }
+        });
+        let publishing = nervix_primitives::task::spawn({
+            let registry = registry.clone();
+            async move {
+                registry.publish(&first, claiming(0));
+                let second = registry.register(unit_of(2), claiming(0));
+                (first, second)
+            }
+        });
+        let answer = question.await.assured(MODEL_TASK_JOINS);
+        let _published = publishing.await.assured(MODEL_TASK_JOINS);
+        assert!(
+            answer.settles(&asked(&[1, 2])),
+            "the question answered before every asked unit settled: {answer:?}"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_held_transition_question_ends_once_every_asked_unit_settles() {
+    check_interleavings(a_question_ending_once_every_asked_unit_settles);
+}
+
+/// The leader withdraws its question while the asked unit still claims a key. The question ends
+/// without an answer and leaves no registration in the registry it waited on.
+fn a_withdrawn_question_leaving_nothing_registered() {
+    shuttle::future::block_on(async {
+        let registry = StdArc::new(PartitionHoldingsRegistry::default());
+        let _claiming = registry.register(unit_of(1), claiming(1));
+        let withdrawn = CancellationToken::new();
+        let question = nervix_primitives::task::spawn({
+            let registry = registry.clone();
+            let withdrawn = withdrawn.clone();
+            async move {
+                withdrawn
+                    .run_until_cancelled(registry.settled(
+                        &unit_of(1).entity.domain,
+                        &parametrizer(),
+                        epoch(),
+                        &asked(&[1]),
+                    ))
+                    .await
+                    .is_some()
+            }
+        });
+        withdrawn.cancel();
+        let answered = question.await.assured(MODEL_TASK_JOINS);
+        assert!(
+            !answered,
+            "a question answered while its unit still claimed a key"
+        );
+        assert_eq!(
+            registry.waiting_questions(),
+            0,
+            "a withdrawn question stayed registered"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_withdrawn_transition_question_leaves_nothing_registered() {
+    check_interleavings(a_withdrawn_question_leaving_nothing_registered);
 }

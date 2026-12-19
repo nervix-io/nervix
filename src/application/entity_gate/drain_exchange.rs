@@ -27,7 +27,8 @@ use nervix_interconnect::{
     ChargedItem, DomainDrainStatusEnvelope, DrainExchange, DrainProgress, DrainQuestion,
     DrainStatus, DrainUpdate, DrainWatch, DuplexItems, DuplexReceiver, DuplexResponses,
     DuplexSender, HandlerRegistrationError, InterconnectDuplexRequest as _,
-    PausedDomainDrainRequest, RequestContext, StreamHandlerError, Transport, TransportError,
+    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
+    RequestContext, StreamHandlerError, Transport, TransportError,
     backup::{BackupCutDrainRequest, BackupDrainStatus},
     entity_drop::{DropReportAnswer, DropReportRequest},
 };
@@ -115,6 +116,27 @@ impl AskedDrain for BackupCutDrainRequest {
     fn status_of(status: DrainStatus) -> Option<Self::Status> {
         match status {
             DrainStatus::BackupCut(status) => Some(status),
+            _ => None,
+        }
+    }
+}
+
+impl AskedDrain for PartitionTransitionDrainRequest {
+    type Status = PartitionTransitionDrainStatus;
+
+    const KIND: &'static str = "partition transition drain";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::PartitionTransition(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::PartitionTransition(status) => Some(status),
             _ => None,
         }
     }
@@ -819,29 +841,52 @@ impl SessionServiceImpl {
                 )
                 .await
                 .map(DrainStatus::DropReport),
+            DrainWatch::PartitionTransition(request) => {
+                // Only the leader retires a transition, so only its question is held.
+                self.wait_for_leading_coordinator(
+                    request.coordination.coordinator(),
+                    &request.domain,
+                )
+                .await?;
+                let settled = self
+                    .inner
+                    .runtime
+                    .settled_partition_holdings(
+                        &request.domain,
+                        &request.parametrizer,
+                        request.epoch,
+                        &request.units,
+                    )
+                    .await;
+                Ok(DrainStatus::PartitionTransition(settled))
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use meticulous::ResultExt as _;
     use nervix_interconnect::{
         DomainDrainStatusEnvelope, DrainStatus, EntityDrainRequest, EntityDrainStatusEnvelope,
-        PausedDomainDrainRequest,
+        PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
+        UnitPartitionHoldings,
         backup::{BackupCutDrainRequest, BackupDrainStatus},
         entity_drop::{DropReportAnswer, DropReportRequest},
     };
+    use nervix_models::{ModelKind, ModelName, NodeRef, Unit, UnitPartitionCounts};
 
     use super::AskedDrain;
 
     /// Which questions take `status` as theirs, in the order entity gate, paused domain, backup
-    /// cut and drop report.
-    fn takers(status: &DrainStatus) -> [bool; 4] {
+    /// cut, drop report and partition transition.
+    fn takers(status: &DrainStatus) -> [bool; 5] {
         [
             EntityDrainRequest::status_of(status.clone()).is_some(),
             PausedDomainDrainRequest::status_of(status.clone()).is_some(),
             BackupCutDrainRequest::status_of(status.clone()).is_some(),
             DropReportRequest::status_of(status.clone()).is_some(),
+            PartitionTransitionDrainRequest::status_of(status.clone()).is_some(),
         ]
     }
 
@@ -875,22 +920,41 @@ mod tests {
             force_flush_obligations: 10,
         };
         let dropped = DropReportAnswer::Unknown;
+        let settled = PartitionTransitionDrainStatus {
+            units: vec![UnitPartitionHoldings {
+                entity: NodeRef::new(
+                    ModelKind::Deduplicator,
+                    ModelName::parse("seen").assured("the fixture name is valid"),
+                ),
+                unit: Unit::partition(5),
+                counts: UnitPartitionCounts {
+                    held: 0,
+                    claiming: 0,
+                    waiting: 0,
+                    claimed: 3,
+                },
+            }],
+        };
 
         assert_eq!(
             takers(&DrainStatus::Entity(entity.clone())),
-            [true, false, false, false]
+            [true, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::PausedDomain(paused.clone())),
-            [false, true, false, false]
+            [false, true, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::BackupCut(cut.clone())),
-            [false, false, true, false]
+            [false, false, true, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::DropReport(dropped.clone())),
-            [false, false, false, true]
+            [false, false, false, true, false]
+        );
+        assert_eq!(
+            takers(&DrainStatus::PartitionTransition(settled.clone())),
+            [false, false, false, false, true]
         );
 
         assert_eq!(
@@ -908,6 +972,12 @@ mod tests {
         assert_eq!(
             DropReportRequest::status_of(DrainStatus::DropReport(dropped.clone())),
             Some(dropped)
+        );
+        assert_eq!(
+            PartitionTransitionDrainRequest::status_of(DrainStatus::PartitionTransition(
+                settled.clone()
+            )),
+            Some(settled)
         );
     }
 }

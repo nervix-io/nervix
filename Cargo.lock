@@ -4519,6 +4519,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "googleapis-tonic-google-api"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fca39f3577e656ca9ad97737fc1a397f45c46f54d047a43af1fb680287b5ace8"
+dependencies = [
+ "prost 0.14.6",
+ "prost-types 0.14.6",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
+name = "googleapis-tonic-google-cloud-kms-v1"
+version = "0.46.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc8f3236a026c6c26b66eb263a492724fb1c07a96b4349fe83983d096fe5c758"
+dependencies = [
+ "googleapis-tonic-google-api",
+ "googleapis-tonic-google-longrunning",
+ "googleapis-tonic-google-rpc",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
+name = "googleapis-tonic-google-longrunning"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89168b18152abbb6320ec2cbb9469771ae09603d37714631019cb01f38fc023f"
+dependencies = [
+ "googleapis-tonic-google-api",
+ "googleapis-tonic-google-rpc",
+ "prost 0.14.6",
+ "prost-types 0.14.6",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
+name = "googleapis-tonic-google-rpc"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f8922a81782e57325a059334bcec9730f7865eea2a1a1453896efe53a65b6af"
+dependencies = [
+ "prost 0.14.6",
+ "prost-types 0.14.6",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
 name = "governor"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8665,7 +8718,11 @@ dependencies = [
  "base64 0.22.1",
  "bolero",
  "bytes",
+ "crc",
  "error-stack",
+ "googleapis-tonic-google-cloud-kms-v1",
+ "http",
+ "hyper-util",
  "meticulous",
  "nervix-crypto",
  "nervix-dns",
@@ -8683,9 +8740,12 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tonic",
+ "tower-http",
  "url",
  "uuid",
  "webpki-roots 1.0.12",
+ "yup-oauth2",
  "zeroize",
 ]
 
@@ -8698,13 +8758,20 @@ dependencies = [
  "blake3",
  "combine",
  "error-stack",
+ "googleapis-tonic-google-cloud-kms-v1",
  "hickory-proto 0.26.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "memchr",
  "meticulous",
+ "nervix-crypto",
  "nervix-primitives",
  "nervix-recovery",
+ "rcgen 0.13.2",
  "redis",
  "reqwest 0.13.5",
+ "rustls",
  "serde_json",
  "sqlx",
  "strum 0.26.3",
@@ -8712,6 +8779,9 @@ dependencies = [
  "testcontainers",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "tonic",
+ "tonic-prost",
  "uuid",
 ]
 
@@ -9119,6 +9189,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "num_threads"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cabcc654086861f9e1bc5115258de62ef92c79b20f4615a1b0cc57c4e82027d4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -12000,6 +12079,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "seahash"
+version = "4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
+
+[[package]]
 name = "sealed"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13639,7 +13724,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
 dependencies = [
  "deranged",
+ "libc",
  "num-conv",
+ "num_threads",
  "powerfmt",
  "serde_core",
  "time-core",
@@ -13990,6 +14077,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
 dependencies = [
  "async-compression",
+ "base64 0.22.1",
  "bitflags 2.13.2",
  "bytes",
  "futures-core",
@@ -13997,6 +14085,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "mime",
  "pin-project-lite",
  "tokio",
  "tokio-util",
@@ -15683,6 +15772,31 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure 0.14.0",
+]
+
+[[package]]
+name = "yup-oauth2"
+version = "12.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef19a12dfb29fe39f78e1547e1be49717b84aef8762a4001359ed4f94d3accc1"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "log",
+ "percent-encoding",
+ "rustls",
+ "seahash",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "url",
 ]
 
 [[package]]
