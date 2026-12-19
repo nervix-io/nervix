@@ -720,6 +720,9 @@ struct ScenarioWorld {
     last_broker_time: Option<BrokerRecordTime>,
     /// The typed headers of the last observed broker message: SQS attributes with their data types.
     last_broker_typed_headers: Vec<TypedBrokerHeader>,
+    /// The destination partition each key's payloads arrived in, by the key's docstring fragment,
+    /// as the last step that read the observed broker's payloads by key and partition recorded it.
+    last_key_destination_partitions: BTreeMap<String, i32>,
     /// The times of the last message a step received, where a Pulsar broker delivered it.
     last_pulsar_times: Option<PulsarMessageTimes>,
     clickhouse_table: Option<String>,

@@ -1378,6 +1378,12 @@ pub(in crate::registry) fn validate_http_request_head(
             emitter: identifier.clone(),
         }
     })?;
+    request.responses.validate().change_context_lazy(|| {
+        RegistryError::InvalidHttpEmitterResponseArms {
+            domain: domain.clone(),
+            emitter: identifier.clone(),
+        }
+    })?;
     Ok(())
 }
 
