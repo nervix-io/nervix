@@ -135,7 +135,7 @@ fn SchemaFieldEditor(signals: CreateSignals, index: usize) -> impl IntoView {
                     let drafts = signals.structured.get();
                     drafts.schema.fields.get(index).is_some_and(|field| field.ty.scalar == Some(ScalarKind::Decimal))
                 } fallback=|| ()>
-                    <div class="create-decimal-digits">
+                    <div class="create-field-row create-decimal-digits">
                         <label class="create-field">
                             <span>"Precision"</span>
                             <input class="create-decimal-precision" type="number" min="1" max="76"

@@ -263,7 +263,9 @@ identity and completion continue to be owned by the upload workflow.
 The **Create** menu also opens forms for internal schemas, JSON/CBOR/AVRO wire schemas, and named
 parametrizers. Schema fields are added in declaration order and can be moved or removed. An internal
 field selects its exact scalar type, then may wrap it in any sequence of variable vectors and
-fixed arrays; each fixed array needs a positive length. Optional and sensitive flags are separate
+fixed arrays; each fixed array needs a positive length. Choosing `DECIMAL` asks for its precision and
+scale, and the form is refused until both are within
+[their bounds](schemas-and-codecs.md#decimals). Optional and sensitive flags are separate
 controls. Wire fields select the types of their chosen format and an explicit `STRICT` or `LOOSE`
 mode. JSON offers `string`, `number`, `integer`, `boolean`, and `array`; CBOR offers `integer`,
 `float`, `boolean`, `text`, `bytes`, and `array`, with native byte strings for `bytes`. AVRO offers
@@ -376,7 +378,8 @@ keeps the entered path and selections for inspection. A successful hash map can 
 `LOOKUP` or used by `LOOKUP_HASH_MAP` immediately.
 
 A Roto UDF form keeps arguments in declaration order, with exact scalar, vector, and fixed-array
-types and separate optional flags. The result has the same type controls. The current language is
+types and separate optional flags. The result has the same type controls. Neither offers `DECIMAL`,
+which a UDF does not read or write. The current language is
 `ROTO_0_13`, with an explicit volatility control. The source editor preserves its complete text,
 including quotes, whitespace, the named function body, and Roto `test` blocks; canonical Plexus
 chooses a safe dollar-quote delimiter around it. The server checks the declared signature exactly

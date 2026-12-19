@@ -408,6 +408,7 @@ Feature: Decimal values
       CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG { 'uri' = 'http://127.0.0.1:8181', 'warehouse' = 's3://test/warehouse' };
       CREATE OTEL CLIENT otel_main CONFIG { 'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
+      CREATE RABBITMQ CLIENT rabbitmq_main CONFIG { 'addr' = 'amqp://test:test@127.0.0.1:5672/%2f' };
       """
     When each of these Plexus statements is refused with its diagnostic
       | statement                                                                                                                                                                                                                                                                                                                      | diagnostic                                                                                                                 |
@@ -435,16 +436,21 @@ Feature: Decimal values
       | CREATE OTEL LOGS EMITTER outgoing FROM priced_events TO otel_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'time' = input.quoted_at, 'body' = input.id } ATTRIBUTES { 'price' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                                                 | ATTRIBUTES key 'price' requires a string, boolean, number, datetime or an ARRAY or VEC of those, found Decimal128(10, 2)   |
       | CREATE KAFKA TOPIC EMITTER outgoing FROM priced_events TO kafka_main TOPIC 'orders' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING identified_codec SET id = input.id INVOKE write_header('price', input.price) FLUSH IMMEDIATE;                                                                                  | write_header value must be STRING, found Decimal128(10, 2)                                                                 |
       | CREATE KAFKA TOPIC EMITTER outgoing FROM priced_events TO kafka_main TOPIC 'orders' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING identified_codec KEY input.price SET id = input.id FLUSH IMMEDIATE;                                                                                                            | envelope KEY requires an exact, non-null, non-sensitive STRING or BYTES value                                              |
+      | CREATE RABBITMQ QUEUE EMITTER outgoing FROM priced_events TO rabbitmq_main QUEUE 'orders' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING identified_codec PROPERTIES { 'content_type' = input.price } SET id = input.id FLUSH IMMEDIATE;                                                 | envelope PROPERTIES key 'content_type' requires an exact, non-null, non-sensitive STRING value                             |
 
     Examples:
       | cluster_size |
       | 1            |
       | 3            |
 
-  Scenario Outline: A WASM processor and an inferencer tensor refuse a DECIMAL when they are created
+  Scenario Outline: A protobuf codec, a WASM processor and an inferencer tensor refuse a DECIMAL when they are created
     Given a <cluster_size> node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"
     And node "node-1" has ONNX fixture resource directory "onnx_model"
+    And node "node-1" has resource directory "proto_dir" containing
+      """
+      {"price.proto":"syntax = \"proto3\";\npackage test;\nmessage Price { string price = 1; }\n"}
+      """
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -455,6 +461,8 @@ Feature: Decimal values
       UPLOAD RESOURCE guest VERSION '{{wasm_processor}}';
       CREATE RESOURCE model;
       UPLOAD RESOURCE model VERSION '{{onnx_model}}';
+      CREATE RESOURCE bundle;
+      UPLOAD RESOURCE bundle VERSION '{{proto_dir}}';
       """
     And these Plexus commands are executed on the leader node
       """
@@ -467,7 +475,13 @@ Feature: Decimal values
       CREATE RELAY listed_metrics SCHEMA priced_list UNPARAMETRIZED;
       CREATE RELAY scores SCHEMA scored UNPARAMETRIZED;
       """
-    When these Plexus commands fail with "cannot pass DECIMAL field 'price' to its guest: a WASM guest does not read or write a DECIMAL"
+    When these Plexus commands fail with "cannot carry DECIMAL field 'price': no codec reads or writes a DECIMAL"
+      """
+      CREATE PROTOBUF CODEC priced_codec USING RESOURCE bundle VERSION 1
+        CONFIG {'file' = 'price.proto'} MESSAGE 'test.Price'
+        TO SCHEMA priced WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      """
+    And these Plexus commands fail with "cannot pass DECIMAL field 'price' to its guest: a WASM guest does not read or write a DECIMAL"
       """
       CREATE WASM PROCESSOR filtering FROM priced_metrics
         USING RESOURCE guest VERSION 1 FILE 'processors/filter_even.wasm'
