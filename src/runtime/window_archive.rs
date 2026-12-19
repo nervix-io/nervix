@@ -640,9 +640,7 @@ mod tests {
     use ordered_float::OrderedFloat;
 
     use super::{
-        super::window_state::{
-            WindowSnapshotLifetime, WindowSnapshotSchemas, decode_window_processor_snapshot,
-        },
+        super::window_state::{WindowSnapshotSchemas, decode_window_processor_snapshot},
         *,
     };
     use crate::{
@@ -933,11 +931,13 @@ mod tests {
                 input: &input,
                 arguments: &arguments,
             },
-            WindowSnapshotLifetime::Recorded,
+            opened.incarnation(),
         )
         .await
         .assured("the bounded native checkpoint opens resident")
-        .verified("the resident checkpoint has its recorded lifetime");
+        .verified(
+            "native encodes published, whose lifetime the assertion above holds to the opened one",
+        );
         let resident_native =
             CapturedWindowState::new(revision, opened.incarnation(), resident_native);
         let mut native_writer = staging
@@ -1069,7 +1069,7 @@ mod tests {
                 input: &input,
                 arguments: &arguments,
             },
-            WindowSnapshotLifetime::Branch(window.state.incarnation),
+            window.state.incarnation,
         )
         .await
         .assured("the rebuilt checkpoint opens for its own branch lifetime")

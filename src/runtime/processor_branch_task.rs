@@ -1198,14 +1198,14 @@ impl PreparedProcessorBranch {
         if let ProcessorBranchLifetime::Appeared = lifetime
             && let Some(node) = branch.processors.get_mut(&processor)
         {
-            node.begin_deduplicator_state();
+            node.begin_branch_state(context.runtime_handle.executor())
+                .change_context_lazy(|| ProcessorBranchTaskError::InitializeWindow {
+                    branch: BranchScope::from(&branch_key),
+                })?;
         }
         if template.owner.node.kind == ModelKind::WindowProcessor
             && let ProcessorBranchLifetime::Appeared = lifetime
         {
-            if let Some(node) = branch.processors.get_mut(&processor) {
-                node.reset_window_state();
-            }
             branch
                 .snapshot_processor_live_state(&processor)
                 .change_context_lazy(|| ProcessorBranchTaskError::InitializeWindow {

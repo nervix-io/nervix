@@ -12,6 +12,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::num::NonZeroUsize;
+
 use arrow_array::{
     Array, ArrayRef, BooleanArray, FixedSizeListArray, Float32Array, Float64Array, Int64Array,
     ListArray, StringArray, TimestampNanosecondArray,
@@ -102,15 +104,15 @@ struct Converted {
 }
 
 impl Converted {
-    /// The reason recorded for each row, `None` for a row that recorded none.
-    fn reasons(&self) -> Vec<Option<SideErrorReason>> {
+    /// The text of the reason recorded for each row, `None` for a row that recorded none.
+    fn reasons(&self) -> Vec<Option<String>> {
         let mut reasons = Vec::with_capacity(self.errors.row_count());
         for row in self.errors.iter() {
             match row {
                 [] => reasons.push(None),
                 [error] => {
                     assert_eq!(error.span, SPAN, "a row error names the conversion's span");
-                    reasons.push(Some(error.reason.clone()));
+                    reasons.push(Some(error.reason.to_string()));
                 }
                 errors => panic!("a row records at most one conversion failure, found {errors:?}"),
             }
@@ -125,6 +127,8 @@ fn convert(plan: &ListCast, input: &ArrayRef, on_failure: CastFailure) -> Conver
         .convert(
             TypedArray::Generic(StdArc::clone(input)),
             on_failure,
+            Disclosure::Shown,
+            NonZeroUsize::MIN,
             &mut errors,
             SPAN,
         )
@@ -142,7 +146,7 @@ fn assert_converts(
     target: &DataType,
     input: &ArrayRef,
     expected: &ArrayRef,
-    failures: &[Option<SideErrorReason>],
+    failures: &[Option<String>],
 ) {
     let plan = plan(value, target);
     let strict = convert(&plan, input, CastFailure::Error);
@@ -191,12 +195,16 @@ fn null_elements(column: &ArrayRef) -> usize {
     }
 }
 
-fn element_failure(target: RegisterType) -> Option<SideErrorReason> {
-    Some(SideErrorReason::ListElementCastFailed { target })
+/// The reason a row with an element that does not convert records: the first such element's
+/// reason, marked as a list element.
+fn element_failure(reason: &str) -> Option<String> {
+    Some(format!("PARSE list element: {reason}"))
 }
 
-fn length_failure(expected: usize, found: usize) -> Option<SideErrorReason> {
-    Some(SideErrorReason::ListCastLengthMismatch { expected, found })
+fn length_failure(expected: usize, found: usize) -> Option<String> {
+    Some(format!(
+        "CAST list of length {found} does not fit an ARRAY of length {expected}"
+    ))
 }
 
 #[test]
@@ -646,7 +654,13 @@ fn an_element_that_does_not_convert_fails_its_whole_list() {
         &vec_type(DataType::Int64),
         &input,
         &expected,
-        &[None, None, element_failure(RegisterType::Int64), None, None],
+        &[
+            None,
+            None,
+            element_failure("text 'x' is not an integer"),
+            None,
+            None,
+        ],
     );
 
     let dates = vec_column(texts(&["yesterday", "tomorrow"]), &[0, 2], None);
@@ -660,7 +674,10 @@ fn an_element_that_does_not_convert_fails_its_whole_list() {
         &vec_type(datetime_type()),
         &dates,
         &expected,
-        &[None, element_failure(RegisterType::Datetime)],
+        &[
+            None,
+            element_failure("text 'yesterday' is not an RFC 3339 date and time"),
+        ],
     );
 }
 
@@ -767,7 +784,7 @@ fn a_failure_anywhere_in_a_nested_list_fails_its_outermost_row() {
         &rows_type,
         &words,
         &expected,
-        &[None, element_failure(RegisterType::Int64)],
+        &[None, element_failure("text 'three' is not an integer")],
     );
 }
 
@@ -820,6 +837,8 @@ fn a_column_of_another_type_is_a_typed_runtime_error() {
         .convert(
             TypedArray::Generic(input),
             CastFailure::Error,
+            Disclosure::Shown,
+            NonZeroUsize::MIN,
             &mut errors,
             SPAN,
         )
@@ -879,7 +898,7 @@ fn an_element_failure_beside_null_elements_hidden_by_a_null_array_fails_only_its
         &array_type(DataType::Int64, 2),
         &pairs,
         &expected,
-        &[None, None, element_failure(RegisterType::Int64)],
+        &[None, None, element_failure("text 'x' is not an integer")],
     );
 }
 

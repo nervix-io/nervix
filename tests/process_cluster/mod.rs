@@ -2,10 +2,11 @@
 //! the members that keep running.
 //!
 //! Layer: test harness.
-//! - **Owns.** Starting a plain three-process cluster, naming its members by role in placeholders,
-//!   delivering a signal to one member and observing how it exited, restarting it from its own
-//!   database, connecting a named client to one member, and reading `DESCRIBE INGESTOR` through
-//!   the running leader.
+//! - **Owns.** Starting a plain three-process cluster, or a cluster of one or three processes with
+//!   a seeded state snapshot interval, naming its members by role in placeholders, delivering a
+//!   signal to one member and observing how it exited, restarting it from its own database,
+//!   posting HTTP payloads to one member, connecting a named client to one member, and reading
+//!   `DESCRIBE INGESTOR` through the running leader.
 //! - **Depends on.** The real-process cluster fixture, the scenario's placeholders, its named
 //!   clients and its Plexus statement splitting.
 //! - **Must not know.** How the server reacts to a fault; scenarios observe that through the
@@ -101,6 +102,84 @@ async fn given_plain_server_process_cluster_is_started(world: &mut ScenarioWorld
     world.server_process_cluster = Some(
         started.unwrap_or_else(|error| panic!("failed to start the real-process cluster: {error}")),
     );
+}
+
+/// Starts a cluster of one or three real processes whose first bootstrap seeds the state snapshot
+/// interval, so an outline runs the same steps on either size.
+#[given(
+    expr = "a {int} node nervix-server process cluster is started with state snapshot interval \
+            {string}"
+)]
+async fn given_sized_server_process_cluster_is_started(
+    world: &mut ScenarioWorld,
+    node_count: usize,
+    interval: String,
+) {
+    assert!(
+        world.server_process_cluster.is_none(),
+        "a scenario starts at most one real-process cluster"
+    );
+    let interval =
+        parse_duration_text(&interval).expect("the state snapshot interval is a valid duration");
+    initialize_scenario_identity(world);
+    let started = ServerProcessCluster::start_sized(
+        node_count,
+        &[ServerProcessOption::StateSnapshotInterval(interval)],
+    )
+    .await;
+    world.server_process_cluster = Some(
+        started.unwrap_or_else(|error| panic!("failed to start the real-process cluster: {error}")),
+    );
+}
+
+#[when(
+    expr = "http payload is posted to server process node {string} with host {string} path \
+            {string}"
+)]
+async fn when_http_payload_is_posted_to_server_process_node(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let payload = expand_placeholders(world, docstring(step));
+    world
+        .process_cluster()
+        .publish_http(&node_id, &host, &path, &payload)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("server process node '{node_id}' did not admit the http payload: {error}")
+        });
+}
+
+/// Posts the payload until the member admits it, as a member that has just restarted does once its
+/// endpoints serve again.
+#[when(
+    expr = "server process node {string} eventually accepts http payload with host {string} path \
+            {string}"
+)]
+async fn when_server_process_node_eventually_accepts_http_payload(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let payload = expand_placeholders(world, docstring(step));
+    world
+        .process_cluster_mut()
+        .publish_http_eventually(&node_id, &host, &path, &payload)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("server process node '{node_id}' never admitted the http payload: {error}")
+        });
 }
 
 #[when(expr = "another socket holds the {string} port of server process node {string}")]
