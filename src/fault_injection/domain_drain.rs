@@ -39,6 +39,8 @@ pub enum HeldDomainQuestion {
     PausedDomain,
     BackupCut(BackupCutDrainStep),
     DropReport,
+    /// The leader's question about the units of a partition transition the node runs.
+    PartitionTransition,
 }
 
 impl HeldDomainQuestion {
@@ -50,6 +52,7 @@ impl HeldDomainQuestion {
             DrainWatch::PausedDomain(_) => Some(Self::PausedDomain),
             DrainWatch::BackupCut(request) => Some(Self::BackupCut(request.step)),
             DrainWatch::DropReport(_) => Some(Self::DropReport),
+            DrainWatch::PartitionTransition(_) => Some(Self::PartitionTransition),
         }
     }
 }

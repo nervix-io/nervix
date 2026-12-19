@@ -4465,10 +4465,10 @@ scheduled, so a capped hint reads shorter there.
   cannot substitute its own positions for the start another instance already accepted.
   This handoff accepts one explicit start and then requires a canonical resume. A further explicit
   start ends that resume attempt with typed generation context, allowing the host to retry it.
-  The leader reconciles its partition watcher on the existing bounded cadence. If startup
-  admission fails and the watcher ends, the next reconciliation replaces that finished task,
-  retaining the full admission report for diagnostics; a matching configuration alone does not
-  establish that a watcher is still running.
+  The leader's partition watcher retries a connection that failed, a refused startup admission
+  included, at its broker poll, and reports the full failure for diagnostics; the failure does not
+  end the watcher. The leader starts and stops its watchers as the committed schedule and the
+  leadership announce, and a watcher that crashed is not started again.
   The domain offsets record only acknowledged positions and
   the start of each partition an instance took up without one, so whichever instance the schedule
   assigns a rejected partition resumes it at or before the rejected record. A partition without a

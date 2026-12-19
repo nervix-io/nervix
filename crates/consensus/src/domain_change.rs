@@ -720,6 +720,35 @@ impl DomainPlanningInputs {
         answered
     }
 
+    /// Whether `dependencies` read in these inputs as they read in `earlier`: every unit keeps the
+    /// generation of its committed record and the node that runs it, and every node keeps the run
+    /// its record names, its membership and whether that run is recorded lost. A change these inputs
+    /// plan to depend on `dependencies` then counts on what a decision from `earlier` counted on,
+    /// whatever else the domain changed in between.
+    pub fn reads_alike(&self, earlier: &Self, dependencies: &ChangeDependencies) -> bool {
+        for unit in &dependencies.units {
+            if self.unit_generation(unit) != earlier.unit_generation(unit)
+                || self.primary_node(unit) != earlier.primary_node(unit)
+            {
+                return false;
+            }
+        }
+        for node in &dependencies.runs {
+            let run = RunReading::from(&self.topology.reading_of(node));
+            let earlier_run = RunReading::from(&earlier.topology.reading_of(node));
+            if run != earlier_run {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The node that runs `unit`, absent for a unit the domain does not place.
+    fn primary_node(&self, unit: &NodeUnitRef) -> Option<&ClusterNodeName> {
+        let placed = self.placement()?.unit(unit)?;
+        placed.primary_node.as_ref()
+    }
+
     /// `change`, which these inputs planned, as a change that depends on `dependencies` too.
     pub fn depending_on(
         &self,

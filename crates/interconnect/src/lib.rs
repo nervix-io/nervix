@@ -115,8 +115,9 @@ pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOp
 pub use partition_transition::{
     PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
     PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
-    PartitionTransitionRequest, PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint,
-    ReleasedKey, ReleasedRow, UnitPartitionHoldings,
+    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
+    PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
@@ -991,6 +992,9 @@ pub enum DrainWatch {
     BackupCut(backup::BackupCutDrainRequest),
     /// Settles once the node applied a drop, with what it discarded.
     DropReport(entity_drop::DropReportRequest),
+    /// Settles once the node's units of a parametrizer's partition transition hold, claim and park
+    /// nothing outside their partition, with their holdings.
+    PartitionTransition(partition_transition::PartitionTransitionDrainRequest),
 }
 
 impl DrainWatch {
@@ -1009,6 +1013,7 @@ impl DrainWatch {
             Self::PausedDomain(request) => &request.coordination,
             Self::BackupCut(request) => &request.coordination,
             Self::DropReport(request) => &request.coordination,
+            Self::PartitionTransition(request) => &request.coordination,
         }
     }
 
@@ -1018,6 +1023,7 @@ impl DrainWatch {
             Self::PausedDomain(request) => &request.domain,
             Self::BackupCut(request) => &request.domain,
             Self::DropReport(request) => &request.domain,
+            Self::PartitionTransition(request) => &request.domain,
         }
     }
 }
@@ -1036,6 +1042,7 @@ pub enum DrainStatus {
     PausedDomain(DomainDrainStatusEnvelope),
     BackupCut(backup::BackupDrainStatus),
     DropReport(entity_drop::DropReportAnswer),
+    PartitionTransition(partition_transition::PartitionTransitionDrainStatus),
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

@@ -206,7 +206,7 @@ impl Runtime {
                 &(),
             );
         Ok(Self {
-            inner: Arc::new(RuntimeInner {
+            inner: StdArc::new(RuntimeInner {
                 data_plane: settings.data_plane,
                 connector_host: settings.connector_host,
                 listener_accept_retry_delay,

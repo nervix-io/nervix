@@ -155,6 +155,7 @@ declare -A scenario_verdict_symptoms=(
     [window-result]='window-totals window-ratios window-error-records
         negative-acknowledgements emitter-failures source-replay source-unread'
     [window-terminal]='window-results negative-acknowledgements emitter-failures'
+    [returning-branch]='window-results returning-row-lost'
     [inferencer-errors]='inferencer-scores inferencer-audit inferencer-error-duplicates
         inferencer-error-records negative-acknowledgements emitter-failures'
 )
@@ -296,6 +297,9 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == window-terminal ]]; then
                 record_count=180
                 overall_timeout=1800
+            elif [[ "${scenario}" == returning-branch ]]; then
+                record_count=180
+                overall_timeout=1200
             elif [[ "${scenario}" == capability-roll || "${scenario}" == parameter-return \
                 || "${scenario}" == parameter-live || "${scenario}" == prerequisite-refusal ]]; then
                 record_count=1000
@@ -593,7 +597,7 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | window-terminal | relocate-leader-loss | acknowledgements | inferencer-errors) ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | relocate-leader-loss | acknowledgements | inferencer-errors) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -676,7 +680,7 @@ case "${repartition_state_replicas}" in
 esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | window-terminal | relocate-leader-loss | acknowledgements | inferencer-errors) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | relocate-leader-loss | acknowledgements | inferencer-errors) recovery_scenario=true ;;
     repartition) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -709,7 +713,7 @@ uses_pumba=true
 case "${scenario}" in
     baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | alteration-handover | key-failures | correlator-comparison | window-result | parameter-live | acknowledgements | inferencer-errors) uses_pumba=false ;;
 esac
-if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${node_count}" != 3 ]]; then
+if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
 fi
 case "${scenario}" in
@@ -1053,7 +1057,7 @@ case "${scenario}" in
         # One record every three seconds keeps the bounded fixture flowing past the default bound.
         load_interval_ms=3000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1081,6 +1085,12 @@ if [[ "${scenario}" == stateful || "${scenario}" == lifetimes ]]; then
     if [[ "${node_count}" == 3 ]]; then
         export CHAOS_REPLICA_COUNT=1
     fi
+fi
+if [[ "${scenario}" == returning-branch ]]; then
+    # A one-second snapshot interval saves the processors' branch lists and the branches' windows
+    # within each hold of the scenario, before it raises the interval and after it lowers it again.
+    # No state replica: every node restarts from its own volume.
+    export CHAOS_STATE_SNAPSHOT_INTERVAL=1s
 fi
 if [[ "${scenario}" == repartition ]]; then
     # The stateful options, with the replica count the run chooses: without a replica the units its
@@ -1943,7 +1953,8 @@ finish() {
                 reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
             fi
         elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison \
-            || "${scenario}" == window-result || "${scenario}" == window-terminal || "${scenario}" == inferencer-errors ]]; then
+            || "${scenario}" == window-result || "${scenario}" == window-terminal || "${scenario}" == returning-branch \
+            || "${scenario}" == inferencer-errors ]]; then
             # These runs take no option beyond their records and what an alteration replaces;
             # window-terminal's restart is part of the scenario. An expected failure is part of their
             # reproduction.
@@ -2141,7 +2152,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful repartition endpoints lifetimes domain-time mixed graceful-stop \
-                alteration-handover key-failures correlator-comparison window-result window-terminal relocate-leader-loss inferencer-errors capability-roll parameter-return \
+                alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch relocate-leader-loss inferencer-errors capability-roll parameter-return \
                 parameter-live prerequisite-refusal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2966,6 +2977,8 @@ elif [[ "${scenario}" == window-result ]]; then
         chaos_window_ratios chaos_window_failures)
 elif [[ "${scenario}" == window-terminal ]]; then
     scenario_topics=(chaos_terminal_ack_input chaos_terminal_no_ack_input chaos_terminal_totals)
+elif [[ "${scenario}" == returning-branch ]]; then
+    scenario_topics=(chaos_returning_input chaos_returning_totals)
 elif [[ "${scenario}" == acknowledgements ]]; then
     scenario_topics=(chaos_ack_healthy_input chaos_ack_oversized_input chaos_ack_output)
 elif [[ "${scenario}" == inferencer-errors ]]; then
@@ -3407,6 +3420,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=window-terminal-scenario.sh
         source "${script_dir}/window-terminal-scenario.sh"
         run_window_terminal
+    elif [[ "${scenario}" == returning-branch ]]; then
+        # shellcheck source=returning-branch-scenario.sh
+        source "${script_dir}/returning-branch-scenario.sh"
+        run_returning_branch
     elif [[ "${scenario}" == acknowledgements ]]; then
         # shellcheck source=acknowledgements-scenario.sh
         source "${script_dir}/acknowledgements-scenario.sh"
