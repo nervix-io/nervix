@@ -698,23 +698,6 @@ impl IngestorStartPlan {
             suspended: false,
         })
     }
-
-    /// Whether this ingestor keeps the offsets it resumes from as domain state, which its
-    /// placement then replicates.
-    pub(crate) fn keeps_domain_offsets(&self) -> bool {
-        matches!(
-            &self.input,
-            IngestorInputPlan::Transport(TransportInputPlan {
-                source: IngestorConnectorPlan::Kafka(KafkaIngestorStartPlan::Topic(
-                    KafkaTopicIngestorStartPlan {
-                        offsets: KafkaOffsetPlan::Domain(_),
-                        ..
-                    }
-                )),
-                ..
-            })
-        )
-    }
 }
 
 /// An ingestor's input plan together with the compiled schema its programs read.
@@ -1879,7 +1862,6 @@ mod tests {
             plan.ingestor.declared_input.quiesce_mode(),
             declared.quiesce()
         );
-        assert!(!plan.keeps_domain_offsets());
     }
 
     /// A WebSockets connection whose client names the signaling protocol `handshake`.
@@ -2114,7 +2096,6 @@ mod tests {
             &transport_plan(plan).source,
             IngestorConnectorPlan::Kafka(KafkaIngestorStartPlan::Topic(source)) if source.offsets == domain_offsets
         ));
-        assert!(plan.keeps_domain_offsets());
     }
 
     #[test]

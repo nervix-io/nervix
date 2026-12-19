@@ -224,9 +224,11 @@ preserve the dependencies' handshake, protocol and connection machinery. The int
 its independent fixed provider and TLS 1.3 mutual authentication under every outward policy.
 Client tools, client-core and native bindings use the boundary's explicit `fips` provider, independent
 of a provider an embedding host installed; the AWS KMS client of `nervix-cli`'s offline
-`storage-keys metadata` commands is the driver-owned gap listed below. Rustls's process default
-remains AWS-LC's default provider for SDKs that construct their own configurations; its
-first-installation ownership stays unchanged.
+`storage-keys metadata` commands is the driver-owned gap listed below. The storage keys' Google
+Cloud KMS client takes its algorithms from the outward policy its caller supplies, through Tonic's
+explicit provider; the command line supplies the default policy, whose algorithms are the `fips`
+provider's. Rustls's process default remains AWS-LC's default provider for SDKs that construct their
+own configurations; its first-installation ownership stays unchanged.
 
 The governed shared-provider paths are HTTP requests, ClickHouse, Iceberg catalog/object storage,
 Pulsar, Redis subscriptions and command pools, WebSocket connections, Syslog, Prometheus, Sentry and
@@ -511,6 +513,14 @@ credential, and its transport and the vault connection use the Nervix outbound T
 The wrapped document's binding authenticates the exact vault key version and tenant. The
 offline CLI never uses the key identifier in a document as a network destination.
 
+Google Cloud KMS wrapping uses `GOOGLE_SYMMETRIC_ENCRYPTION` at that service. Nervix generates the
+metadata secret through AWS-LC and sends it to the configured Cloud KMS endpoint over TLS within the
+outward policy. The workload's token comes from its metadata server over that server's link-local
+plain HTTP endpoint, or the operator supplies a short-lived token; neither carries key material.
+Encrypt and Decrypt bind the document's scope and authority as additional authenticated data, and
+the wrapped document's binding authenticates the CryptoKeyVersion Encrypt reported. The offline CLI
+reaches only the endpoint its configuration names.
+
 ## Classification Register
 
 A site that uses a non-approved hash records its non-security purpose where it is written, and this
@@ -595,6 +605,16 @@ The maintained format-only [NKey fork](https://github.com/nervix-io/nkeys), call
 `crates/connectors/nats/src/client/authentication.rs`, uses CRC-16/XMODEM only to detect transcription
 errors in a seed or public-key encoding, as the [NATS nkeys format](https://github.com/nats-io/nkeys/blob/main/strkey.go)
 requires. It makes no authenticity decision from the checksum; AWS-LC signs the server nonce.
+
+The storage keys' Google Cloud KMS authority, in
+`crates/storage-keys/src/provisioning/google_cloud_kms/answer.rs`, computes CRC-32C (Castagnoli)
+through the maintained `crc` crate over the data each Encrypt and Decrypt request sends and each
+answer returns, as [Cloud KMS's data integrity
+guidelines](https://cloud.google.com/kms/docs/data-integrity-guidelines) ask. Its purpose is
+non-security: it detects data damaged between the client and Cloud KMS, and a mismatch is tried
+again or refused. Cloud KMS's authenticated encryption, bound to the document's scope and authority
+as additional authenticated data, and the wrapped document's binding, an AWS-LC HMAC-SHA-256
+derivation, authenticate. The site records this purpose.
 
 `tests/web_console_restore_faults/unrecorded_failure.rs` uses BLAKE3 only to check that its controlled
 test-generated archive bytes match the captured restore start. The fixture owns both inputs and
@@ -1008,6 +1028,11 @@ For offline AWS KMS metadata provisioning, the deployment qualifies the configur
 and key, the credential sources the SDK's default chain reaches and the SDK's request signing, as
 the `storage-metadata-aws-kms` customer-managed row records; the SDK owns the TLS configuration of
 those connections ([Outward TLS Policy](#outward-tls-policy)).
+
+For offline Google Cloud KMS metadata provisioning, exercise the Cloud KMS HTTPS connection from the
+packaged CLI and record the negotiated TLS parameters. The deployment qualifies the configured Cloud
+KMS service and CryptoKey, whose protection level it chooses, for its `GOOGLE_SYMMETRIC_ENCRYPTION`
+operations.
 
 For state inspection continuations, follow a paged `SHOW ... STATE` read through the continuation
 key's derivation and its sealing, an opening on another node, and `ROTATE CONTINUATION SECRET`. The

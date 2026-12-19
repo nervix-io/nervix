@@ -222,10 +222,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_wrapped_documents_round_trip_exactly/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "storage-keys-wrapped-metadata"
-invariant = "A bounded generated wrapped metadata document of a local, AWS KMS or Azure Key Vault authority with valid names, key ARN, tenant and key identifier, a wrapped secret of 1 to 8192 bytes and any binding encodes within the 16 KiB document bound and decodes to the complete original, every member unchanged."
+invariant = "A bounded generated wrapped metadata document of a local, AWS KMS, Google Cloud KMS or Azure Key Vault authority with valid names, key ARN, tenant and key identifier, a Cloud KMS one with the version that wrapped it, a wrapped secret of 1 to 8192 bytes and any binding encodes within the 16 KiB document bound and decodes to the complete original, every member unchanged."
 manifest = "Cargo.toml"
 max_input_bytes = 16384
 package = "nervix-storage-keys"
@@ -237,7 +237,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_malformed_wrapped_documents_are_refused_or_read_canonically/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "storage-keys-wrapped-metadata-malformed"
 invariant = "Arbitrary bytes are refused as a wrapped metadata document with a typed error and no panic, and a document they are accepted as encodes to a document that decodes to itself."
@@ -267,10 +267,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_malformed_providers_configurations_are_refused_without_panicking/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "storage-keys-providers-config-malformed"
-invariant = "Arbitrary bytes are refused as a providers configuration with a typed error and no panic, and every accepted provider declares at least one key."
+invariant = "Arbitrary bytes are refused as a providers configuration with a typed error and no panic, and every accepted local, AWS KMS or Azure Key Vault provider declares at least one key."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-storage-keys"
@@ -282,10 +282,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_associations_share_an_encoding_exactly_when_equal/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "storage-keys-association-encoding"
-invariant = "The canonical encoding decodes to the exact scope, authority kind, provider, key, algorithm, any AWS KMS key ARN and any Azure tenant and versioned identifier, and equal encodings imply equal associations."
+invariant = "The canonical encoding of a local, AWS KMS, Google Cloud KMS or Azure Key Vault record decodes to the exact scope, authority kind, provider, key, algorithm, any AWS KMS key ARN and any Azure tenant and versioned identifier, and equal encodings imply equal associations."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-storage-keys"
@@ -337,6 +337,66 @@ package = "nervix-storage-keys"
 random_iterations = 256
 source = "crates/storage-keys/src/provisioning/azure/tests.rs"
 test = "provisioning::azure::tests::bolero_azure_operation_responses_only_return_matching_key_bytes"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/google_cloud_kms/__fuzz__/provisioning__google_cloud_kms__property_tests__bolero_cloud_kms_resource_names_read_back_exactly/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-google-cloud-kms-names"
+invariant = "A generated Cloud KMS CryptoKey of valid project, location, key ring and key identifiers reads back as exactly its resource name and project, each of its version names reads back exactly, and a version of another key is refused."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/google_cloud_kms/property_tests.rs"
+test = "provisioning::google_cloud_kms::property_tests::bolero_cloud_kms_resource_names_read_back_exactly"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/google_cloud_kms/__fuzz__/provisioning__google_cloud_kms__property_tests__bolero_malformed_cloud_kms_resource_names_are_refused_without_panicking/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-google-cloud-kms-names-malformed"
+invariant = "Arbitrary text is refused as a project ID, a CryptoKey name or a version name with a typed error and no panic, and text accepted as one reads back exactly."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/google_cloud_kms/property_tests.rs"
+test = "provisioning::google_cloud_kms::property_tests::bolero_malformed_cloud_kms_resource_names_are_refused_without_panicking"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/google_cloud_kms/__fuzz__/provisioning__google_cloud_kms__property_tests__bolero_cloud_kms_answers_are_used_exactly_when_every_check_holds/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-google-cloud-kms-answers"
+invariant = "A generated Cloud KMS Encrypt or Decrypt answer is used exactly when its checksums match, Encrypt's verifications hold, its version belongs to the key, its protection is software or HSM and its sizes are within bounds, and a used answer yields its exact ciphertext, version or plaintext."
+manifest = "Cargo.toml"
+max_input_bytes = 9216
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/google_cloud_kms/property_tests.rs"
+test = "provisioning::google_cloud_kms::property_tests::bolero_cloud_kms_answers_are_used_exactly_when_every_check_holds"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/google_cloud_kms/__fuzz__/provisioning__google_cloud_kms__property_tests__bolero_cloud_kms_declarations_read_back_exactly/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-google-cloud-kms-declaration"
+invariant = "A generated Google Cloud KMS provider declaration reads back its exact endpoint, project, credentials, certificate-authority file and bounds."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/google_cloud_kms/property_tests.rs"
+test = "provisioning::google_cloud_kms::property_tests::bolero_cloud_kms_declarations_read_back_exactly"
 test_target = "lib"
 
 [[target]]
@@ -1603,7 +1663,7 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/__fuzz__/schedule__tests__bolero_scheduled_units_round_trip_through_current_storage_shape/corpus"
-domain_version = 40
+domain_version = 41
 features = []
 id = "scheduled-units"
 invariant = "The current Models of a domain, including schedulable parametrizer partition units and parametrizer partition epochs, keep every identity, epoch number, count and transition; each committed unit record keeps its generation, placement and state lifetime through archive encoding."
@@ -1618,7 +1678,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/__fuzz__/schedule__tests__bolero_domain_writes_turn_one_domain_into_another_and_name_nothing_else/corpus"
-domain_version = 6
+domain_version = 7
 features = []
 id = "domain-writes"
 invariant = "The writes between two current states of one domain, either of them absent, turn the first into exactly the second, name no unit both place alike, are empty only for equal states, and restore from their archive with complete equality. The writes that create a state hold the whole of it."
@@ -1977,10 +2037,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/runtime_state__replication_properties__bolero_runtime_state_replication_messages_round_trip/corpus"
-domain_version = 39
+domain_version = 40
 features = []
 id = "runtime-state-replication-wire"
-invariant = "Every current runtime-state request and reply retains its complete placement, state/schema/generation, model kind, ordered branch fields and nested float bits, counters, captured recovery budget and round identity, checkpoint length/digest, listing and refusal variant through its production pool-class codec, releasing all charges."
+invariant = "Every current runtime-state request and reply retains its complete placement, state/schema/generation, model kind, ordered branch fields and nested float bits, counters, captured recovery budget and round identity, checkpoint length/digest, listing and refusal variant, and a forced recovery's outcome with every state it reset and why, through its production pool-class codec, releasing all charges."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-interconnect"
@@ -1992,7 +2052,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/runtime_state__replication_properties__bolero_damaged_runtime_state_replication_messages_fail_typed/corpus"
-domain_version = 39
+domain_version = 40
 features = []
 id = "runtime-state-replication-malformed"
 invariant = "Bounded damaged current runtime-state requests and responses either decode or fail with a typed decode outcome; empty frames and zero-byte encoding limits refuse every message kind, and no command or bulk charge survives."
@@ -3585,7 +3645,7 @@ corpus = "src/runtime/__fuzz__/runtime__window_state__tests__bolero_window_snaps
 domain_version = 13
 features = []
 id = "runtime-window-snapshots"
-invariant = "A window of up to 192 rows with bounded string columns and 96 delayed removals splits columns, identities and typed sections under generated limits and restores every row's sequence, ingestion time, branch bits, schemas and argument values, its next sequence, branch lifetime, typed aggregate state and copy kind with its publication instant; another branch lifetime restores nothing."
+invariant = "A window of up to 192 rows with bounded string columns and 96 delayed removals splits columns, identities and typed sections under generated limits and restores every row's sequence, ingestion time, branch bits, schemas and argument values, its next sequence, branch lifetime, typed aggregate state and copy kind with its publication instant; another branch lifetime restores nothing, and the header alone names the lifetime the window was sealed for."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"
@@ -6072,10 +6132,10 @@ test_target = "test:connectors"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/runtime_state__replication_properties__bolero_intake_unit_requests_preserve_their_selection/corpus"
-domain_version = 34
+domain_version = 35
 features = []
 id = "interconnect-intake-units"
-invariant = "The bounded unary and duplex codecs preserve the gate's whole-entity or exact-unit selection, the drain exchange's opening, the question of every kind (entity, paused domain with its revision, every backup cut step, drop report with and without its end) and the cancellation identity, every pending and answered reading of every kind and every failed answer, release's settled revision, and the unit of an ingestor describe request. All admission charges are released."
+invariant = "The bounded unary and duplex codecs preserve the gate's whole-entity or exact-unit selection, the drain exchange's opening, the question of every kind (entity, paused domain with its revision, every backup cut step, drop report with and without its end, partition transition with its epoch and asked units) and the cancellation identity, every pending and answered reading of every kind and every failed answer, release's settled revision, and the unit of an ingestor describe request. All admission charges are released."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-interconnect"

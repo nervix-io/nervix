@@ -504,8 +504,13 @@ The `--control-plane-*`, `--session-*`, `--client-link-*`,
 lists each option. [Storage Keys](storage-keys.md#bounds) describes the storage key capabilities. The leader's partition
 topology observer polls a domain's Kafka partition sources every
 `--control-plane-kafka-partition-watch-interval` and its other sources every
-`--connector-partition-topology-poll-interval`. `--control-plane-model-inspection-timeout` bounds the
-inspection of an inferencer's model while its binding is validated. Values and relationships
+`--connector-partition-topology-poll-interval`, since a broker cannot announce a topic's
+partitions; it starts and stops these watchers as the committed schedule or the leadership
+announces it, and neither interval paces that. The runtime state snapshot interval
+paces snapshots only: the leader retires a partition transition when the nodes that run its units
+announce that they hold nothing outside their partition.
+`--control-plane-model-inspection-timeout` bounds the inspection of an inferencer's model while
+its binding is validated. Values and relationships
 are validated before I/O. The application-health round must also fit the committed
 `NODE_UNAVAILABILITY_TIMEOUT`, which a node checks against its bootstrap seeds or the live
 committed policy before readiness, as [Committed Parameter Changes](#committed-parameter-changes)
@@ -1720,7 +1725,7 @@ not alter a graph's stored execution contract. Each flag has an environment twin
 | `--udf-watchdog` | 5 s | positive; each call of a compiled Roto UDF that returns later fails its whole batch |
 | `--connector-retry-multiplier` | 2 | positive multiplier applied to the wait of a retry cadence after each failure |
 | `--connector-retry-jitter-percent` | 0 | 0 through 100 percent added to the next multiplied delay, within the declared cap |
-| `--connector-partition-topology-poll-interval` | 1 s | positive Pulsar partition inspection and topology observer reconciliation cadence; Kafka inspection follows `--control-plane-kafka-partition-watch-interval` |
+| `--connector-partition-topology-poll-interval` | 1 s | positive Pulsar partition inspection cadence; Kafka inspection follows `--control-plane-kafka-partition-watch-interval`, and the leader starts and stops its topology watchers on events with no cadence |
 | `--syslog-intake-queue-capacity` | 64 frames | positive, within the native channel permit bound; stream intake backpressures when full |
 | `--syslog-read-chunk-bytes` | 8 KiB | positive, addressable bytes per stream read, further limited by the frame bound |
 

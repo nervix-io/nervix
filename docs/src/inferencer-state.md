@@ -154,18 +154,27 @@ stored under, and its tensors must have exactly the declared shapes. The branch 
 snapshot's incarnation with its own:
 
 - the same incarnation: the branch continues from the restored generation;
-- another incarnation, or no snapshot: the branch starts from `INITIALIZE`, and a generation left by an
-  earlier incarnation is withdrawn by publishing an empty generation, so a returning key never reads
-  its predecessor's tensors.
+- an earlier incarnation: the branch starts from `INITIALIZE`, and the generation is withdrawn by
+  publishing an empty generation, so a returning key never reads its predecessor's tensors;
+- a later incarnation: the branch starts from `INITIALIZE` and leaves the generation as it is, for the
+  branch it belongs to. Its checkpoints and its eviction publish nothing over it;
+- no snapshot: the branch starts from `INITIALIZE`.
 
 The incarnation is the branch's lifetime as the unit's branch lifecycle records it. A key that was
 evicted and returns is a new incarnation, so it never matches a snapshot its predecessor left, even
-after a restart.
+after a restart. A unit restored from a lifecycle saved before the key's present branch began opens
+the incarnation that branch replaced, and finds the present branch's generation as a later one. When
+the key's next record arrives, the unit builds the present branch again, and it continues from its
+generation. A branch the unit builds for a key withdraws a generation of any other incarnation, a
+later one included, because a partition that lost its branches numbers them anew. [The lifetimes of
+a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) states the rule a
+deduplicator and a window follow too.
 
 ### Eviction And Drop
 
 A branch evicted for its `TTL` or its branch limit discards its tensors and publishes an empty
-final generation before its replication route retires. A returning key therefore starts from
+final generation before its replication route retires, unless a later incarnation of its key
+published the tensors, which stay with that incarnation. A returning key therefore starts from
 `INITIALIZE`, as a window does, and quiet keys never accumulate state. Dropping the inferencer removes
 its stored snapshots.
 

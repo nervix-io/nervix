@@ -1898,7 +1898,7 @@ impl Runtime {
                 .unit_execution_node(*unit)
                 .cloned()
                 .or_else(|| executes_locally.then(|| local_node_id.clone()));
-            if !matches!(node.kind(), ModelKind::Relay | ModelKind::Parametrizer)
+            if node.keeps(OwnershipStateComponent::BranchAggregated)
                 && let Some(primary) = aggregate_primary
             {
                 let aggregate = self
@@ -1951,7 +1951,7 @@ impl Runtime {
                         .replication
                         .push(task);
                 }
-            } else if !matches!(node.kind(), ModelKind::Relay | ModelKind::Parametrizer) {
+            } else if node.keeps(OwnershipStateComponent::BranchAggregated) {
                 self.inner.metrics.register_global_node_unit(
                     domain,
                     node.kind(),

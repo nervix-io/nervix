@@ -33,7 +33,7 @@ pub struct ConnectorHostArgs {
     pub connector_retry_multiplier: Option<NonZeroU32>,
     #[arg(value_name = super::value_kind::PERCENT, long = ConnectorRetryJitterPercent::NAME, env = "NERVIX_CONNECTOR_RETRY_JITTER_PERCENT", help = format!("Additional random retry percentage, capped by the declared ceiling (0..=100). Default: {}", ConnectorRetryJitterPercent::default_value(&())))]
     pub connector_retry_jitter_percent: Option<u8>,
-    #[arg(value_name = super::value_kind::DURATION, long = PartitionTopologyPollInterval::NAME, env = "NERVIX_CONNECTOR_PARTITION_TOPOLOGY_POLL_INTERVAL", help = format!("Pulsar partition inspection and leader-owned topology observer reconciliation cadence. Kafka inspection follows control-plane-kafka-partition-watch-interval. Default: {}", humantime::format_duration(PartitionTopologyPollInterval::default_value(&()))))]
+    #[arg(value_name = super::value_kind::DURATION, long = PartitionTopologyPollInterval::NAME, env = "NERVIX_CONNECTOR_PARTITION_TOPOLOGY_POLL_INTERVAL", help = format!("Pulsar partition inspection cadence, since a broker cannot announce a topic's partitions. Kafka inspection follows control-plane-kafka-partition-watch-interval. The leader starts and stops its topology watchers on events, with no cadence. Default: {}", humantime::format_duration(PartitionTopologyPollInterval::default_value(&()))))]
     pub partition_topology_poll_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::COUNT, long = SyslogIntakeQueueCapacity::NAME, env = "NERVIX_SYSLOG_INTAKE_QUEUE_CAPACITY", help = format!("Frames queued between stream connections and the Syslog ingestor. Default: {}", SyslogIntakeQueueCapacity::default_value(&())))]
     pub syslog_intake_queue_capacity: Option<NonZeroUsize>,
