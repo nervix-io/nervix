@@ -792,7 +792,11 @@ impl SessionServiceImpl {
             .await
             .map_err(StateInspectionRefusal::new)?;
         let inferencer_tensors = if processor.kind == ModelKind::Inferencer {
-            layout.sections.len().checked_sub(1).unwrap_or(0)
+            layout
+                .sections
+                .iter()
+                .filter(|section| matches!(section.section, ProcessorStateSection::Tensor(_)))
+                .count()
         } else {
             0
         };

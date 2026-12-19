@@ -2232,10 +2232,11 @@ fn record_filtered_branch_counts(
         .bytes
         .checked_add(branch_bytes)
         .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
-    let skip_in_branch = match state.start.checked_sub(branch_start) {
-        Some(skip) => skip,
-        None => 0,
-    };
+    let skip_in_branch = nervix_primitives::expect_lint!(
+        nervix::clamped_arithmetic,
+        "a resume start at or before this branch's start skips zero rows in this branch",
+        state.start.saturating_sub(branch_start)
+    );
     if state.start > branch_start && state.start <= state.counts.rows {
         state.previous_branch = fingerprint;
     }
