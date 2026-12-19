@@ -316,6 +316,11 @@ def replacement_patch(node: str, certificate: bytes, private_key: bytes) -> str:
     ])
 
 
+def namespace_deleted(returncode: int, stderr: str) -> bool:
+    """Whether `kubectl get namespace` reported the namespace gone, not merely failed."""
+    return returncode != 0 and "NotFound" in stderr
+
+
 def signalled_pod(operator_log: str, pod: str) -> bool:
     """Whether the operator's log records a SIGHUP it sent to `pod`."""
     return any(OPERATOR_SIGNALLED in line and f"pod={pod}" in line for line in plain_lines(operator_log))
@@ -636,6 +641,10 @@ class DeploymentCheck:
         self.wait("refused: public three-voter cluster status after the correction",
                   lambda: self.public_status(image, endpoint, password), 120)
 
+    def earlier_namespace_deleted(self) -> bool:
+        found = self.kubectl("get", "namespace", "nervix", required=False)
+        return namespace_deleted(found.returncode, found.stderr)
+
     def earlier_image_renewal(self, example: str, endpoint: str, password: str) -> None:
         """Deploys the example on the server image it ships, renews a node there, and removes the
         cluster with every volume, so the tested image starts on a fresh one."""
@@ -660,8 +669,11 @@ class DeploymentCheck:
             raise RuntimeError("the earlier image's server process does not say which signals it catches")
         self.renew("earlier", image, endpoint, password, signalled=handler)
         self.watching = False
-        self.kubectl("delete", "-f", str(self.output / "earlier-deployment.json"), "--wait=true",
-                     "--timeout=300s", timeout=330)
+        # Each kubectl request is bounded at 30 s, and a namespace takes longer to empty, so the
+        # check deletes without waiting in kubectl and waits for the namespace to be gone itself.
+        self.kubectl("delete", "-f", str(self.output / "earlier-deployment.json"), "--wait=false")
+        self.wait("earlier image: the cluster's namespace and volumes are deleted",
+                  self.earlier_namespace_deleted, 300)
 
     def deploy(self) -> None:
         server_pull = self.pull(self.image)

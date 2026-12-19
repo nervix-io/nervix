@@ -533,8 +533,13 @@ class ControllerTests(unittest.TestCase):
                     certificate = b"corrected" if corrected else b"renewed" if renewed else b"issued"
                     output = json.dumps({"data": {"node-2.crt": base64.b64encode(certificate).decode()}})
                 elif "delete" in args and any(str(arg).endswith("earlier-deployment.json") for arg in args):
+                    self.assertIn("--wait=false", args)
                     earlier = False
                     renewed = False
+                elif args[-3:] == ("get", "namespace", "nervix"):
+                    return subprocess.CompletedProcess(
+                        args, 0 if earlier else 1, "",
+                        "" if earlier else 'Error from server (NotFound): namespaces "nervix" not found')
                 elif "logs" in args and "pod/nervix-1" in args:
                     applied = ("INFO node file reload applied node_id=node-2 "
                                "changed=interconnect credentials\n")
@@ -612,7 +617,10 @@ class ControllerTests(unittest.TestCase):
                                          ("earlier image: the StatefulSet rollout", True)])
             tested = descriptions.index("operator initialization")
             self.assertEqual(descriptions[tested + 1], "the StatefulSet rollout")
-            self.assertTrue(all(watching for _description, watching in waits))
+            # The earlier cluster's deletion is the one wait without that watch: its pods are going.
+            deletion = "earlier image: the cluster's namespace and volumes are deleted"
+            self.assertIn((deletion, False), waits)
+            self.assertTrue(all(watching for description, watching in waits if description != deletion))
             # The earlier image does not catch SIGHUP, so its renewal waits for no reload line; the
             # tested image's renewal waits for the reload the operator's signal starts.
             self.assertIn("earlier: every node presents the certificate the operator wrote for it", descriptions[:tested])
@@ -1069,6 +1077,11 @@ class RenewalTests(unittest.TestCase):
                          line.format(pod="nervix-1", count=2), "INFO reconciled NervixCluster"])
         self.assertEqual(deployment.signals_sent(log, "nervix-1"), 2)
         self.assertEqual(deployment.signals_sent(log, "nervix-0"), 0)
+
+    def test_only_a_not_found_answer_means_the_namespace_is_gone(self) -> None:
+        self.assertTrue(deployment.namespace_deleted(1, 'Error from server (NotFound): namespaces "nervix" not found'))
+        self.assertFalse(deployment.namespace_deleted(1, "Unable to connect to the server: net/http: TLS handshake timeout"))
+        self.assertFalse(deployment.namespace_deleted(0, ""))
 
     def test_signals_are_counted_in_the_operators_coloured_log(self) -> None:
         # The operator's own tracing output, as a pod log returns it.

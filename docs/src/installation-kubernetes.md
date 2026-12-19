@@ -353,7 +353,8 @@ adoption, requires that no pod was replaced or restarted, and checks three-voter
 An image whose server process does not catch SIGHUP must reach that state without any signal: its
 log shows no reload signal and the operator's log shows no SIGHUP sent to its pod. An image that
 catches SIGHUP must log `node file reload applied` with `changed=interconnect credentials`. The
-check then deletes that cluster with its volumes. After the bootstrap replacement on the tested
+check then deletes that cluster with its namespace and volumes, and waits until the namespace is
+gone. After the bootstrap replacement on the tested
 image, it renews `node-2` the same way and requires the reload the operator's SIGHUP starts, the
 condition, the same pods and membership. It then gives `node-2` credentials that the node refuses
 and that the operator keeps: a certificate the cluster's authority signs with the node's exact names
