@@ -4350,7 +4350,7 @@ corpus = "crates/nervix-vm/src/__fuzz__/runtime__list_cast_tests__bolero_list_co
 domain_version = 2
 features = []
 id = "vm-list-conversions"
-invariant = "Every generated VEC or ARRAY column, fixed, ragged, empty, sliced, and with null rows hiding elements or null elements, converts under CAST, TRY_CAST, PARSE and TRY_PARSE to the target type exactly as the corresponding scalar operation converts each of its rows' elements, bit for bit: a row with an element that fails is null and records one typed list element failure under CAST and PARSE, a null row stays null without an error, a conversion adds no null element, and every result is a valid Arrow column of the target type."
+invariant = "Every generated VEC or ARRAY column, fixed, ragged, empty, sliced, and with null rows hiding elements or null elements, converts under CAST, TRY_CAST, PARSE and TRY_PARSE to the target type exactly as the corresponding scalar operation converts each of its rows' elements, bit for bit: a row with an element that fails is null and records the first failing element's reason, marked as a list element, under CAST and PARSE, a null row stays null without an error, a conversion adds no null element, and every result is a valid Arrow column of the target type."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-vm"
@@ -4372,6 +4372,126 @@ package = "nervix-vm"
 random_iterations = 256
 source = "crates/nervix-vm/src/runtime_list_cast_tests.rs"
 test = "runtime::list_cast_tests::bolero_vecs_of_another_length_than_the_array_fail_their_rows"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_integer_conversions_match_an_exact_reference/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-integers"
+invariant = "Every lane of a generated column of each of the eight integer types, with values anywhere, beside every type's limits and small, and null lanes, converts under CAST to every integer type, F32, F64, BOOL and DATETIME exactly as a 128-bit reference: the same integer where the target holds it, the closest float an independent reader finds for its decimal digits bit for bit, false and true for 0 and 1 alone, a null lane kept null, and a failed null lane exactly where the target cannot hold the value, whose reason names the number and the type."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_integer_conversions_match_an_exact_reference"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_float_conversions_match_an_exact_reference/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-floats"
+invariant = "Every lane of a generated F64 or F32 column, any bit pattern, a few units from every integer limit or a small number with a fraction, converts under CAST to every integer type, F32, F64, BOOL and DATETIME exactly as an exact reference: a whole value inside an integer target's range as that integer, a fraction as a failure naming a fraction, the closest F32 an independent reader finds for the exact decimal expansion unless that is an infinity or zero for a finite or nonzero value, NaN and the infinities kept as floats, 0 and 1 alone as BOOL, and every other value as a failure naming a number that does not fit."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_float_conversions_match_an_exact_reference"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_integer_text_reads_match_an_independent_reader/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-integer-text"
+invariant = "Every generated text of an optional sign and up to 48 digits reads as every integer type exactly as a digit-by-digit reader behind an independent pattern of the accepted text: the value where the type holds it, -0 as zero for an unsigned type too, a number that does not fit for any other sign and digits, and unreadable text otherwise."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_integer_text_reads_match_an_independent_reader"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_float_text_reads_match_an_independent_reader/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-float-text"
+invariant = "Every generated decimal text, with an optional sign, integer and fraction digits, point and exponent, reads as F64 and F32 exactly as lexical-core reads it behind an independent pattern of the accepted text: the closest value bit for bit, a number that does not fit where that value is an infinity or a zero the text does not write, and unreadable text otherwise."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_float_text_reads_match_an_independent_reader"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_boolean_and_instant_text_reads_match_an_independent_reader/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-boolean-instant-text"
+invariant = "Every generated BOOL text reads as a lowercase comparison with true and false says, and every generated RFC 3339 date and time, with a day its month may not have, up to nine fraction digits, T or a space and Z or an offset, reads as the count of nanoseconds computed from its parts, a day its month does not have as unreadable text and an instant outside the signed 64-bit count as a value that does not fit."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_boolean_and_instant_text_reads_match_an_independent_reader"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_malformed_text_reads_as_nothing/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-malformed-text"
+invariant = "Every generated number, instant and true changed by a leading or trailing space, an inserted comma, underscore, letter, line break, quote or thin space, doubling or emptying, that an independent pattern does not recognize as a reader's written form, reads as unreadable text for every integer type, F64, F32, BOOL and DATETIME."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_malformed_text_reads_as_nothing"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_written_values_read_back_unchanged/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-written-text"
+invariant = "Every generated integer of each type, F64 and F32 bit pattern, BOOL and instant written as STRING by CAST fails no value and reads back by PARSE as exactly the same value, bit for bit for a float and NaN for NaN."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_written_values_read_back_unchanged"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__bolero_withheld_errors_never_hold_the_value/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-withheld-values"
+invariant = "Every failed conversion of a generated short text read as each numeric type, BOOL or DATETIME, or of a generated integer, float or instant cast to one, has a reason without its value that is exactly one fixed text naming the operation, the failure and the type, and a reason with its value that begins the same way and differs from it."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_tests.rs"
+test = "conversion::tests::bolero_withheld_errors_never_hold_the_value"
 test_target = "lib"
 
 [[target]]

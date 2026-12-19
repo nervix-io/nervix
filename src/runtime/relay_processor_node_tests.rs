@@ -1040,9 +1040,9 @@ fn correlator_with_timeout_relays(
         &named("node"),
         &expression("left.value = right.value"),
         &[named("incoming")],
-        value_schema.arrow_schema(),
+        &value_schema,
         &[named("right_profiles")],
-        value_schema.arrow_schema(),
+        &value_schema,
         runtime_udf_compile_options(
             None,
             VmCompileOptions {
