@@ -224,12 +224,18 @@ mod tests {
         assert!(futures_util::poll!(delivering.as_mut()).is_pending());
         assert_eq!(started.get(), 0, "no participant waits yet");
 
-        waiting.send_modify(|participants| drop(participants.insert(first.clone())));
+        waiting.send_modify(|participants| {
+            participants.insert(first.clone());
+        });
         assert!(futures_util::poll!(delivering.as_mut()).is_pending());
         assert_eq!((started.get(), under_way.get()), (1, 1));
 
-        waiting.send_modify(|participants| drop(participants.insert(second.clone())));
-        waiting.send_modify(|participants| drop(participants.remove(&first)));
+        waiting.send_modify(|participants| {
+            participants.insert(second.clone());
+        });
+        waiting.send_modify(|participants| {
+            participants.remove(&first);
+        });
         assert!(futures_util::poll!(delivering.as_mut()).is_pending());
         assert_eq!(
             (started.get(), under_way.get()),
@@ -237,7 +243,9 @@ mod tests {
             "the delivery goes on while any participant waits"
         );
 
-        waiting.send_modify(|participants| drop(participants.remove(&second)));
+        waiting.send_modify(|participants| {
+            participants.remove(&second);
+        });
         assert!(futures_util::poll!(delivering.as_mut()).is_pending());
         assert_eq!(
             (started.get(), under_way.get()),
@@ -245,7 +253,9 @@ mod tests {
             "nothing is asked once the records are finished"
         );
 
-        waiting.send_modify(|participants| drop(participants.insert(second)));
+        waiting.send_modify(|participants| {
+            participants.insert(second);
+        });
         assert!(futures_util::poll!(delivering.as_mut()).is_pending());
         assert_eq!((started.get(), under_way.get()), (2, 1));
     }

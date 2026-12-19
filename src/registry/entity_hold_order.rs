@@ -120,7 +120,7 @@ impl EntityHoldOrder {
     ///
     /// The order names only nodes `existing` runs: a node it lacks has delivered nothing, so no
     /// phase waits for it.
-    pub(crate) fn plan_move(
+    pub(super) fn plan_move(
         existing: &DomainSchedule,
         moved: &[NodeUnitRef],
         held: &[RelayName],
