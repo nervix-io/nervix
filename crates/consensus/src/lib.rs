@@ -4677,6 +4677,20 @@ impl Proposer {
             .await;
     }
 
+    /// Keeps this node from starting an election, its pre-vote included, until
+    /// [`Self::allow_elections`]. A follower whose leader goes silent then keeps following instead
+    /// of campaigning, so a test harness can let a cut-off leader regain its quorum in its own term.
+    #[cfg(feature = "testing")]
+    pub fn withhold_elections(&self) {
+        self.inner.raft.runtime_config().elect(false);
+    }
+
+    /// Lets this node start elections again after [`Self::withhold_elections`].
+    #[cfg(feature = "testing")]
+    pub fn allow_elections(&self) {
+        self.inner.raft.runtime_config().elect(true);
+    }
+
     fn applied_response(response: ConsensusResponse) -> error_stack::Result<(), ConsensusError> {
         match response {
             ConsensusResponse::Applied => Ok(()),
