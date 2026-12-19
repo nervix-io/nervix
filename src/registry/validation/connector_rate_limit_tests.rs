@@ -137,8 +137,19 @@ fn a_measure_calling_a_function_the_payload_does_not_determine_is_refused() {
 
 #[test]
 fn a_measure_that_is_not_an_exact_unsigned_count_is_refused() {
-    let signed = Expression::Literal(Literal::I64(5));
+    let signed = Expression::Conversion {
+        expression: Box::new(payload("bytes")),
+        function: nervix_models::ConversionFunction::Cast,
+        target: Some(ParseAsType::I64),
+    };
     let issue = measure_issue(measures(&kafka(vec![clause("10", Some(signed), "1s")])), 1);
+    assert_eq!(issue, RateLimitMeasureIssue::Program);
+
+    let negative = Expression::Literal(Literal::I64(-5));
+    let issue = measure_issue(
+        measures(&kafka(vec![clause("10", Some(negative), "1s")])),
+        1,
+    );
     assert_eq!(issue, RateLimitMeasureIssue::Program);
 }
 

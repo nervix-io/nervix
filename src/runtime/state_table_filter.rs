@@ -682,9 +682,12 @@ fn map_compile_error(error: &CompileError) -> StateTableWhereError {
 #[cfg(test)]
 mod tests {
     use arrow_array::{Int64Array, RecordBatch, StringArray};
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_execution::Executor;
-    use nervix_models::{FieldName, ParseAsType, SchemaField, Timestamp};
+    use nervix_models::{
+        BinaryOperator, FieldName, FieldReference, FieldScope, Literal, ParseAsType, SchemaField,
+        Timestamp, UnaryOperator,
+    };
     use nervix_primitives::sync::Arc;
 
     use super::*;
@@ -699,8 +702,51 @@ mod tests {
         }
     }
 
-    fn expr(source: &str) -> Expression {
-        nervix_plexus::parse_expression(source).assured("valid fixture expression")
+    fn bare(name: &str) -> Expression {
+        Expression::Field(FieldReference::bare(
+            FieldName::parse(name).assured("valid field name"),
+        ))
+    }
+
+    fn scoped(scope: FieldScope, name: &str) -> Expression {
+        Expression::Field(FieldReference::scoped(
+            scope,
+            FieldName::parse(name).assured("valid field name"),
+        ))
+    }
+
+    fn int(value: i64) -> Expression {
+        if value < 0 {
+            Expression::Unary {
+                operator: UnaryOperator::Negate,
+                expression: Box::new(Expression::Literal(Literal::I64(-value))),
+            }
+        } else {
+            Expression::Literal(Literal::I64(value))
+        }
+    }
+
+    fn text(value: &str) -> Expression {
+        Expression::Literal(Literal::String(value.to_string()))
+    }
+
+    fn bin(operator: BinaryOperator, left: Expression, right: Expression) -> Expression {
+        Expression::Binary {
+            operator,
+            left: Box::new(left),
+            right: Box::new(right),
+        }
+    }
+
+    fn eq(left: Expression, right: Expression) -> Expression {
+        bin(BinaryOperator::Equal, left, right)
+    }
+
+    fn and_all(exprs: impl IntoIterator<Item = Expression>) -> Expression {
+        exprs
+            .into_iter()
+            .reduce(|left, right| bin(BinaryOperator::And, left, right))
+            .assured("at least one conjunct")
     }
 
     #[test]
@@ -716,12 +762,21 @@ mod tests {
         ];
 
         // Three scopes together, including U32 partition and U8 state column via literal inference.
+        let valid_all = and_all([
+            eq(bare("partition"), int(3)),
+            eq(scoped(FieldScope::Branch, "tenant"), text("acme")),
+            eq(scoped(FieldScope::Branch, "secret_key"), text("k")),
+            eq(scoped(FieldScope::State, "count"), int(42)),
+            bin(
+                BinaryOperator::GreaterThan,
+                scoped(FieldScope::State, "value"),
+                int(-10),
+            ),
+            eq(scoped(FieldScope::State, "secret_val"), text("v")),
+        ]);
         assert!(
             CompiledStateTableFilter::validate(
-                &expr(
-                    "partition = 3 AND branch.tenant = 'acme' AND branch.secret_key = 'k' AND \
-                     state.count = 42 AND state.value > -10 AND state.secret_val = 'v'"
-                ),
+                &valid_all,
                 true,
                 &branch_fields,
                 &state_fields,
@@ -733,7 +788,7 @@ mod tests {
         // Out-of-range integer literals for U32 partition or U8 column are refused at compile time.
         assert!(matches!(
             CompiledStateTableFilter::validate(
-                &expr("partition = -1"),
+                &eq(bare("partition"), int(-1)),
                 true,
                 &branch_fields,
                 &state_fields,
@@ -743,7 +798,7 @@ mod tests {
         ));
         assert!(matches!(
             CompiledStateTableFilter::validate(
-                &expr("state.count = 300"),
+                &eq(scoped(FieldScope::State, "count"), int(300)),
                 true,
                 &branch_fields,
                 &state_fields,
@@ -755,7 +810,7 @@ mod tests {
         // Unknown branch or state columns report UnknownColumn with exact scope and name.
         assert_eq!(
             CompiledStateTableFilter::validate(
-                &expr("branch.missing = 'x'"),
+                &eq(scoped(FieldScope::Branch, "missing"), text("x")),
                 true,
                 &branch_fields,
                 &state_fields,
@@ -768,7 +823,7 @@ mod tests {
         );
         assert_eq!(
             CompiledStateTableFilter::validate(
-                &expr("state.missing = 1"),
+                &eq(scoped(FieldScope::State, "missing"), int(1)),
                 true,
                 &branch_fields,
                 &state_fields,
@@ -783,7 +838,7 @@ mod tests {
         // Unparametrized tables allow state.* and refuse partition and branch.*.
         assert!(
             CompiledStateTableFilter::validate(
-                &expr("state.value = 5"),
+                &eq(scoped(FieldScope::State, "value"), int(5)),
                 false,
                 &[],
                 &state_fields,
@@ -793,7 +848,7 @@ mod tests {
         );
         assert!(matches!(
             CompiledStateTableFilter::validate(
-                &expr("partition = 0"),
+                &eq(bare("partition"), int(0)),
                 false,
                 &[],
                 &state_fields,
@@ -803,7 +858,7 @@ mod tests {
         ));
         assert!(matches!(
             CompiledStateTableFilter::validate(
-                &expr("branch.tenant = 'acme'"),
+                &eq(scoped(FieldScope::Branch, "tenant"), text("acme")),
                 false,
                 &[],
                 &state_fields,
@@ -815,7 +870,11 @@ mod tests {
         // Non-boolean predicates are refused.
         assert!(matches!(
             CompiledStateTableFilter::validate(
-                &expr("state.value + 1"),
+                &bin(
+                    BinaryOperator::Add,
+                    scoped(FieldScope::State, "value"),
+                    int(1),
+                ),
                 true,
                 &branch_fields,
                 &state_fields,
@@ -836,8 +895,12 @@ mod tests {
             field("payload", ParseAsType::String, false),
         ];
 
+        let branch_only_expr = and_all([
+            eq(bare("partition"), int(2)),
+            eq(scoped(FieldScope::Branch, "tenant"), text("beta")),
+        ]);
         let branch_only = CompiledStateTableFilter::compile(
-            &expr("partition = 2 AND branch.tenant = 'beta'"),
+            &branch_only_expr,
             true,
             &branch_fields,
             &state_fields,
@@ -850,8 +913,17 @@ mod tests {
         assert!(branch_only.state_columns().is_empty());
         assert!(branch_only.is_branch_only_invariant());
 
+        let combined_expr = and_all([
+            eq(bare("partition"), int(2)),
+            eq(scoped(FieldScope::Branch, "tenant"), text("beta")),
+            bin(
+                BinaryOperator::GreaterThanOrEqual,
+                scoped(FieldScope::State, "value"),
+                int(20),
+            ),
+        ]);
         let combined = CompiledStateTableFilter::compile(
-            &expr("partition = 2 AND branch.tenant = 'beta' AND state.value >= 20"),
+            &combined_expr,
             true,
             &branch_fields,
             &state_fields,

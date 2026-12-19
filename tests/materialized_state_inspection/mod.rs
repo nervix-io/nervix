@@ -80,32 +80,32 @@ impl DescribedCounts {
         };
         for raw_line in output.lines() {
             let line = raw_line.trim();
-            if let Some(rest) = line.strip_prefix("partition ") {
-                if let Some((part, tail)) = rest.split_once(' ') {
-                    let partition = part.trim_end_matches(':').parse::<u32>().ok();
-                    if let Some(owner_rest) = tail.strip_prefix("owner=") {
-                        let owner = owner_rest.split_whitespace().next().unwrap_or("-");
-                        if let Some(partition) = partition
-                            && owner != "-"
-                            && let Ok(name) = owner.parse::<ClusterNodeName>()
-                        {
-                            described.partition_owners.insert(partition, name);
-                        }
-                        continue;
+            if let Some(rest) = line.strip_prefix("partition ")
+                && let Some((part, tail)) = rest.split_once(' ')
+            {
+                let partition = part.trim_end_matches(':').parse::<u32>().ok();
+                if let Some(owner_rest) = tail.strip_prefix("owner=") {
+                    let owner = owner_rest.split_whitespace().next().unwrap_or("-");
+                    if let Some(partition) = partition
+                        && owner != "-"
+                        && let Ok(name) = owner.parse::<ClusterNodeName>()
+                    {
+                        described.partition_owners.insert(partition, name);
                     }
-                    if let Some(owner) = tail.strip_prefix("owner: ") {
-                        let owner = owner.trim();
-                        if let Some(partition) = partition
-                            && owner != "-"
-                            && let Ok(name) = owner.parse::<ClusterNodeName>()
-                        {
-                            described.partition_owners.insert(partition, name);
-                        }
-                        continue;
-                    }
-                    described.accumulate_metric(tail);
                     continue;
                 }
+                if let Some(owner) = tail.strip_prefix("owner: ") {
+                    let owner = owner.trim();
+                    if let Some(partition) = partition
+                        && owner != "-"
+                        && let Ok(name) = owner.parse::<ClusterNodeName>()
+                    {
+                        described.partition_owners.insert(partition, name);
+                    }
+                    continue;
+                }
+                described.accumulate_metric(tail);
+                continue;
             }
             if let Some(owner) = line.strip_prefix("owner: ") {
                 let owner = owner.trim();
@@ -176,22 +176,34 @@ pub(crate) async fn describe_entity(
         domain_node.node.identifier
     );
     let mut last_error = None;
-    for node in world.cluster().node_ids() {
-        let Ok(uri) = world.cluster().grpc_uri(&node) else {
-            continue;
-        };
-        let Ok(options) = client_connect_options(&uri) else {
-            continue;
-        };
-        match Client::connect_with_options(&uri, client_domain(&world.domain), options).await {
-            Ok(client) => match client.execute(statement.clone()).await {
+    if let Some(cluster) = &world.cluster {
+        for node in cluster.node_ids() {
+            let Ok(uri) = cluster.grpc_uri(&node) else {
+                continue;
+            };
+            let Ok(options) = client_connect_options(&uri) else {
+                continue;
+            };
+            match Client::connect_with_options(&uri, client_domain(&world.domain), options).await {
+                Ok(client) => match client.execute(statement.clone()).await {
+                    Ok(outcome) if outcome.succeeded() => {
+                        return DescribedCounts::parse(&outcome.message);
+                    }
+                    Ok(outcome) => last_error = Some(outcome.message),
+                    Err(error) => last_error = Some(error.to_string()),
+                },
+                Err(error) => last_error = Some(error.to_string()),
+            }
+        }
+    } else {
+        for client in world.transaction_clients.values() {
+            match client.execute(statement.clone()).await {
                 Ok(outcome) if outcome.succeeded() => {
                     return DescribedCounts::parse(&outcome.message);
                 }
                 Ok(outcome) => last_error = Some(outcome.message),
                 Err(error) => last_error = Some(error.to_string()),
-            },
-            Err(error) => last_error = Some(error.to_string()),
+            }
         }
     }
     panic!("DESCRIBE {statement} failed across cluster nodes: {last_error:?}");
