@@ -21,6 +21,7 @@
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
+use nervix_branches::{BranchLifetime, PublishedLifetime, StateOpening, StateRemoval};
 use nervix_execution::{
     Cancellation, CpuForm, CpuSemaphore, Executor, HeldBytes, HeldLine, MemoryClass,
 };
@@ -354,9 +355,12 @@ impl std::fmt::Debug for CarriedState {
 }
 
 impl CarriedState {
-    /// The state a branch of `incarnation` starts from: the generation its publication holds for
-    /// that same incarnation, or the initial generation. A publication left by an earlier
-    /// incarnation is withdrawn, so a returning key never reads a predecessor's tensors.
+    /// The state a branch of `incarnation` starts from, as [`BranchLifetime::opening`] decides: the
+    /// generation its publication holds for that same incarnation, or the initial generation. A
+    /// publication left by an earlier incarnation is withdrawn, so a returning key never reads a
+    /// predecessor's tensors. One a later incarnation published stays for the branch it belongs to:
+    /// a unit restored from a list of branches older than the key's present branch opens the
+    /// incarnation that branch replaced.
     pub(in crate::runtime) fn restore(
         publication: Arc<ReplicatedInferencerState>,
         prepared: &PreparedState,
@@ -364,18 +368,23 @@ impl CarriedState {
         snapshot_bytes: u64,
         metrics: crate::metrics::InferencerStateMetrics,
     ) -> Self {
+        let lifetime = BranchLifetime::new(Some(incarnation));
         let published = publication.generations.load();
-        let (generation, restored) = match &published.value {
-            Some(value) if value.incarnation == incarnation => (value.generation.clone(), true),
-            previous => {
-                if previous.is_some() {
+        let continued = match &published.value {
+            Some(value) => match lifetime.opening(BranchLifetime::new(Some(value.incarnation))) {
+                StateOpening::Continue => Some(value.generation.clone()),
+                StateOpening::Leave => None,
+                StateOpening::Withdraw => {
                     publication.publish(None);
+                    None
                 }
-                (
-                    Arc::new(NativeGeneration::carry_initial(&prepared.initial)),
-                    false,
-                )
-            }
+            },
+            None => None,
+        };
+        let restored = continued.is_some();
+        let generation = match continued {
+            Some(generation) => generation,
+            None => Arc::new(NativeGeneration::carry_initial(&prepared.initial)),
         };
         metrics.initialized(restored);
         Self {
@@ -405,6 +414,30 @@ impl CarriedState {
         self.generation = successor;
     }
 
+    /// The lifetime of the branch key this branch belongs to.
+    fn lifetime(&self) -> BranchLifetime {
+        BranchLifetime::new(Some(self.incarnation))
+    }
+
+    /// The lifetime the tensors published last belong to, or none when none are published.
+    fn published_lifetime(&self) -> Option<BranchLifetime> {
+        let published = self.publication.generations.load();
+        let value = published.value.as_ref()?;
+        Some(BranchLifetime::new(Some(value.incarnation)))
+    }
+
+    /// Begin the carried state of a branch the unit has just created for its key, as
+    /// [`BranchLifetime::beginning`] decides: tensors another incarnation of the key published are
+    /// withdrawn, a higher one included, and the branch keeps what its own incarnation published.
+    pub(in crate::runtime) fn begin(&self) {
+        let Some(published) = self.published_lifetime() else {
+            return;
+        };
+        if let StateOpening::Withdraw = self.lifetime().beginning(published) {
+            self.publication.publish(None);
+        }
+    }
+
     /// Publish the carried generation as the branch's newest immutable generation.
     pub(in crate::runtime) fn publish(&self) {
         self.publication.publish(Some(InferencerGeneration::new(
@@ -414,10 +447,29 @@ impl CarriedState {
         )));
     }
 
+    /// Publish the carried generation for a checkpoint that a handoff or a backup cut asks for. A
+    /// branch that left tensors a later incarnation published as they were, and so has published
+    /// none of its own since, publishes nothing over them.
+    pub(in crate::runtime) fn checkpoint(&self) {
+        if let Some(published) = self.published_lifetime()
+            && self.lifetime().sees(published) == PublishedLifetime::Later
+        {
+            return;
+        }
+        self.publish();
+    }
+
     /// Publish the empty generation an evicted branch leaves, so a returning key starts from
-    /// `INITIAL`.
+    /// `INITIAL`, as [`BranchLifetime::removal`] decides: tensors a later incarnation of the key
+    /// published live on with it, and nothing of this branch is published over them.
     pub(in crate::runtime) fn evict(&self) {
-        self.publication.publish(None);
+        let removal = match self.published_lifetime() {
+            Some(published) => self.lifetime().removal(published),
+            None => StateRemoval::Withdraw,
+        };
+        if let StateRemoval::Withdraw = removal {
+            self.publication.publish(None);
+        }
     }
 }
 
