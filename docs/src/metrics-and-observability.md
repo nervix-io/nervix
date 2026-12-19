@@ -148,7 +148,7 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   attempts
 - `nervix_inferencer_restored_branches_total`: branches initialized from a matching published
   tensor generation
-- `nervix_inferencer_reset_branches_total`: branches initialized from their declared `INITIAL`,
+- `nervix_inferencer_reset_branches_total`: branches initialized from their declared `INITIALIZE`,
   including their first start
 - `nervix_window_state_recoveries_total{domain,window,physical_node_id}`: restores of a window
   processor's branches in which some continued from a running copy and lost the rows the window
@@ -1084,7 +1084,8 @@ end.
 `nervix_inferencer_state_bytes` counts declared native `F32` bytes once for each active branch's
 state session. Ending that session releases its count. It excludes ONNX session allocations,
 snapshot framing, temporary encoding buffers and stored replica snapshots. The initialization
-counters distinguish a branch restored from a matching generation from one started from `INITIAL`;
+counters distinguish a branch restored from a matching generation from one started from
+`INITIALIZE`;
 the latter includes a fresh branch and a branch whose previous incarnation cannot be reused.
 
 `nervix_inferencer_snapshot_failures_total` counts failed snapshot publication and persistence

@@ -165,7 +165,7 @@ fn section_fields(
         }
         ProcessorStateSection::Header
         | ProcessorStateSection::Accumulators
-        | ProcessorStateSection::Tensor(_) => {}
+        | ProcessorStateSection::State => {}
         ProcessorStateSection::Left | ProcessorStateSection::Right => {
             appended.push((
                 "received_at".to_string(),

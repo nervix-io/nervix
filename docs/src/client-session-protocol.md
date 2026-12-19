@@ -3153,9 +3153,10 @@ to retained inputs. Metadata can therefore be present when no input is retained.
 [processor inspection sections](./processors.md#inspect-retained-window-state) define their fields.
 
 For `SHOW INFERENCER ... STATE`, `header` frames contain branch lifecycle and
-checkpoint progress, and `tensor_1` onwards contain the declared ports, `VEC<U64>` shape and
-bit-exact `VEC<F32>` values. Any sensitive input or key makes the complete values cell redacted.
-Tensor rows consume the row limit; header metadata consumes bytes and sections only. Section
+checkpoint progress, and `state` contains one row per branch with one column per state schema
+field, typed as the schema declares it, with bit-exact `F32` values. A field declared sensitive is
+a redacted cell, and any sensitive input or key redacts every field's cell. `state` rows consume
+the row limit; header metadata consumes bytes and sections only. Section
 names and schemas follow [inference inspection](processors.md#inspect-carried-inference-state).
 All clients preserve these sections through the existing generic inspection surface.
 

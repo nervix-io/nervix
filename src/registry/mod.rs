@@ -136,9 +136,10 @@ pub(crate) use placement::{
     placement_members,
 };
 pub(crate) use processor_plan::{
-    InferencerStatePlan, InferencerStatePortPlan, ParametrizedProcessorNodeSpec,
-    ParametrizedProcessorOperationSpec, ParametrizedProcessorOutputSpec,
-    ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec, ProcessorKeyPlan,
+    InferencerMessageInputPlan, InferencerStatePlan, InferencerStatePortPlan,
+    ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
+    ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
+    ProcessorKeyPlan,
 };
 #[cfg(any(test, feature = "benchmarks"))]
 pub(crate) use processor_plan::{PlannedModel, parametrized_node_specs_from_models};

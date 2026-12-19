@@ -14578,6 +14578,10 @@ mod tests {
             ChoiceControl::GeneratorStateField
             | ChoiceControl::InferencerInputField
             | ChoiceControl::WasmGuestField => nervix_client_wire::ChoiceTarget::RelayField,
+            ChoiceControl::InferencerStateSchema => nervix_client_wire::ChoiceTarget::Schema,
+            ChoiceControl::InferencerStateField | ChoiceControl::InferencerInputStateField => {
+                nervix_client_wire::ChoiceTarget::SchemaField
+            }
             ChoiceControl::ProcessorResource => nervix_client_wire::ChoiceTarget::Resource,
             ChoiceControl::ProcessorResourceVersion => {
                 nervix_client_wire::ChoiceTarget::CompletedResourceVersion

@@ -2614,7 +2614,7 @@ mod catch_all_kind_tests {
             file: "models/score.onnx".to_string(),
             working_memory: InferencerWorkingMemory::Released,
             inputs: Vec::new(),
-            state: Vec::new(),
+            state: None,
             output_schema: Vec::new(),
             mode: AckMode::Attached,
             filter_where: None,

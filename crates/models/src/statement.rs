@@ -1533,7 +1533,7 @@ impl Model {
             | Self::WindowProcessor(_)
             | Self::WasmProcessor(_)
             | Self::Parametrizer(_) => true,
-            Self::Inferencer(inferencer) => !inferencer.state.is_empty(),
+            Self::Inferencer(inferencer) => inferencer.state.is_some(),
             Self::Relay(relay) => relay.materialized_state.is_some(),
             _ => false,
         }

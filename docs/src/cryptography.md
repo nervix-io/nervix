@@ -584,7 +584,8 @@ mismatched transfer bodies inside authenticated node requests. The existing chec
 owner computes and verifies them under bounded execution and memory admission.
 
 The inferencer model identity in `src/registry/execution_revision.rs` uses the boundary's SHA-256
-over the resource, pinned version, file and ordered `STATE` declarations. This is a non-security
+over the resource, pinned version, file, state declaration (`STATE SCHEMA`, `INITIALIZE` and
+`SAVE`) and the `INPUTS` bindings that read state. This is a non-security
 cache and placement identity; it neither authenticates model contents nor authorizes a resource.
 The vocabulary carries only the resulting `InferencerModelFingerprint` bytes.
 

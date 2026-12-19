@@ -987,10 +987,10 @@ survivor refused because it had not yet started the consumer the failover gave i
 redelivers that row, and every refused attempt counts as an update (see [Planned Ownership
 Handoffs And Failover](control-plane.md#planned-ownership-handoffs-and-failover)). Inference is
 therefore at least once across failover. A branch the recovered lifecycle
-names, but whose tensors no surviving node holds, starts from its declared `INITIAL` tensors, and
+names, but whose tensors no surviving node holds, starts from its declared `INITIALIZE` record, and
 `SHOW CLUSTER STATUS` reports `state_recovery=reset` with `inferencer:missing_checkpoint`. When no
 surviving node holds the branch lifecycle either, as after losing an owner that had no replica,
-every branch starts from `INITIAL` and the resets name `branch_lifecycle:missing_checkpoint` and
+every branch starts from `INITIALIZE` and the resets name `branch_lifecycle:missing_checkpoint` and
 `inferencer:expired_branch_metadata`. A former owner that returns is fenced by the committed
 schedule and runs none of the recovered branches. A later planned handoff onto it replaces every
 checkpoint it stored for that unit with the ones the handoff carries, so it never resumes from the
@@ -1609,7 +1609,7 @@ Durability is not uniform across those rows, and the difference is operationally
 Branch-local processor state survives only to its latest publication. A branch task that an enforced
 stop or a forced exit ends keeps what it had published and loses the changes it made afterwards.
 Stateful inference publishes after every admitted batch. Eviction publishes an empty final
-generation, so a returning branch begins with `INITIAL`; dropping the inferencer removes its
+generation, so a returning branch begins with `INITIALIZE`; dropping the inferencer removes its
 snapshots.
 
 A window confirms each row as it admits it. After a crash, a forced ending, a forced recovery or a
@@ -1792,7 +1792,8 @@ fingerprint of the schemas its entity lays records out by, and WASM guest state 
 generation. Window state additionally includes the current window model in its identity, so a
 replacement that changes `WIDTH`, `STEP`, or aggregate expressions begins with an empty window even
 when its schemas are unchanged. Inferencer state additionally names an `InferencerModelFingerprint`
-over the resource, pinned version, file and ordered `STATE` declarations, so a different binding
+over the resource, pinned version, file, state declaration and the inputs that read state, so a
+different binding
 cannot reopen its tensors. Its frame records the snapshot revision, tensor shapes, exact float
 bits and branch incarnation. A checkpoint written under a replaced fingerprint is never restored
 as the new layout, served, replicated, handed over, or selected by a forced recovery. Applying the

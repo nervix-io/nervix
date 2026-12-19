@@ -5,8 +5,8 @@
 //! Owns: the prepared definition every branch of one inferencer shares; the branch's native
 //! session, loaded once and resolved to its ports; and the model run over an admitted batch, one
 //! message at a time in arrival order, or one call for each group of equally shaped messages when
-//! the tensors declare `BATCH`. An inferencer that declares `STATE` runs one message at a time and
-//! carries its tensors from message to message.
+//! the tensors declare `BATCH`. An inferencer that declares `STATE SCHEMA` runs one message at a
+//! time and carries its tensors from message to message.
 //! Depends on: typed tensor and state plans, Arrow, the bounded executor and ONNX Runtime.
 //! Must not know: Models, routes, flush cadence, acknowledgements, snapshots or placement.
 
@@ -37,8 +37,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
 use nervix_models::{
-    InferencerExecutionMode, InferencerTensorDeclaration, InferencerTensorMapping,
-    InferencerWorkingMemory,
+    InferencerExecutionMode, InferencerTensorDeclaration, InferencerWorkingMemory,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -53,14 +52,17 @@ use super::{
     onnx_environment,
     stateful::{CarriedState, NativeGeneration, PreparedInitial},
 };
-use crate::{registry::InferencerStatePlan, runtime_schema::RuntimeRecordBatch};
+use crate::{
+    registry::{InferencerMessageInputPlan, InferencerStatePlan},
+    runtime_schema::RuntimeRecordBatch,
+};
 
 /// The definition every branch of one inferencer shares: its tensor ports, its execution
 /// mode, the working memory its sessions keep, the Arrow schema of its public outputs, and the
-/// initial generation of its `STATE`.
+/// initial generation its `INITIALIZE` declares.
 #[derive(Clone)]
 pub(in crate::runtime) struct PreparedInference {
-    pub(in crate::runtime) inputs: Vec<InferencerTensorMapping>,
+    pub(in crate::runtime) inputs: Vec<InferencerMessageInputPlan>,
     pub(in crate::runtime) outputs: Vec<InferencerTensorDeclaration>,
     pub(in crate::runtime) mode: InferencerExecutionMode,
     pub(in crate::runtime) working_memory: InferencerWorkingMemory,
@@ -68,7 +70,7 @@ pub(in crate::runtime) struct PreparedInference {
     output_arrow_schema: StdArc<arrow_schema::Schema>,
 }
 
-/// The validated `STATE` of an inferencer and the initial generation a new branch starts from.
+/// The validated carried state of an inferencer and the initial generation a new branch starts from.
 #[derive(Clone)]
 pub(in crate::runtime) struct PreparedState {
     pub(in crate::runtime) plan: InferencerStatePlan,
@@ -91,10 +93,10 @@ impl std::fmt::Debug for PreparedInference {
 }
 
 /// What one inferencer's shared definition is prepared from: the tensor ports, execution mode and
-/// working memory it declares, its `STATE` plan, and what that plan's initial expressions are
+/// working memory it declares, its state plan, and what that plan's initial expressions are
 /// evaluated with.
 pub(in crate::runtime) struct PreparedInferenceInit<'a> {
-    pub(in crate::runtime) inputs: &'a [InferencerTensorMapping],
+    pub(in crate::runtime) inputs: &'a [InferencerMessageInputPlan],
     pub(in crate::runtime) outputs: &'a [InferencerTensorDeclaration],
     pub(in crate::runtime) mode: InferencerExecutionMode,
     pub(in crate::runtime) working_memory: InferencerWorkingMemory,
@@ -209,7 +211,7 @@ struct BoundSession {
 }
 
 /// One branch's model: its native session, loaded on the first admitted batch, and the
-/// tensors it carries when the inferencer declares `STATE`.
+/// tensors it carries when the inferencer declares `STATE SCHEMA`.
 ///
 /// The branch task owns both. A run moves the session into its admitted job and the job hands it
 /// back with the run's outcome, so the branch holds one session and no lock guards it.

@@ -49,8 +49,8 @@ fn fixed(size: u32) -> InferencerTensorDimension {
     InferencerTensorDimension::Fixed(NonZeroU32::new(size).expect("test axes are positive"))
 }
 
-fn port(name: &str, dimensions: Vec<InferencerTensorDimension>) -> InferencerTensorMapping {
-    InferencerTensorMapping {
+fn port(name: &str, dimensions: Vec<InferencerTensorDimension>) -> InferencerMessageInputPlan {
+    InferencerMessageInputPlan {
         tensor: name.to_owned(),
         schema: dense(dimensions),
         expression: Expression::Literal(Literal::Null),
@@ -125,7 +125,7 @@ fn output_values(batch: &RuntimeRecordBatch, column: usize, row: usize) -> Vec<f
 
 async fn prepared(
     executor: &Executor,
-    inputs: Vec<InferencerTensorMapping>,
+    inputs: Vec<InferencerMessageInputPlan>,
     outputs: Vec<InferencerTensorDeclaration>,
     mode: InferencerExecutionMode,
     state: Option<&InferencerStatePlan>,
@@ -153,6 +153,8 @@ async fn prepared(
 fn running_state() -> InferencerStatePlan {
     InferencerStatePlan {
         bindings: vec![InferencerStatePortPlan {
+            field: nervix_models::FieldName::parse("total").assured("a fixture field"),
+            sensitive: false,
             input: "state_in".to_owned(),
             output: "state_out".to_owned(),
             schema: dense(vec![fixed(2)]),
