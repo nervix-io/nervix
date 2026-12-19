@@ -359,7 +359,7 @@ pub use expression::{
     ConversionFunction, Expression, ExternalValue, FieldReference, FieldScope, Float64Literal,
     Inheritance, InheritedField, Invocation, Literal, MaterializedStateDependency,
     MaterializedStatePolicy, MembershipOperator, RangeOperator, RouteConstruction,
-    RouteParametrization, UnaryOperator,
+    RouteParametrization, TotalFunction, UnaryOperator,
 };
 pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory};
 pub use http_request::{
