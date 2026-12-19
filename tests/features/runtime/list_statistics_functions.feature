@@ -65,7 +65,7 @@ Feature: Statistics over one list
               highest = list_quantile(input.readings, 100),
               newest_z = CASE
                 WHEN list_stddev_pop(input.readings) > 0.0
-                THEN (last(input.readings) - mean(input.readings)) / list_stddev_pop(input.readings)
+                THEN (last(input.readings) - mean::< F64 >(input.readings)) / list_stddev_pop(input.readings)
               END,
               lowest_at = list_argmin(input.readings),
               highest_at = list_argmax(input.readings),

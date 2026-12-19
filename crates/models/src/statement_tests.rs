@@ -829,6 +829,7 @@ fn node_selector(zone: &str) -> crate::Expression {
             arguments: vec![crate::Expression::Literal(crate::Literal::String(
                 "zone".to_owned(),
             ))],
+            result_type: None,
         }),
         right: Box::new(crate::Expression::Literal(crate::Literal::String(
             zone.to_owned(),

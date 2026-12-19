@@ -62,6 +62,8 @@ mod collection_array_tests;
 mod collection_properties;
 #[cfg(test)]
 mod collection_tests;
+#[cfg(test)]
+mod total_properties;
 
 use std::ops::Range;
 
@@ -480,8 +482,8 @@ impl WindowAccumulator {
             Self::TruthCounter(counter) => Ok(counter.evaluate(function)),
             Self::IntegerSum(sum) => sum.evaluate(output_type),
             Self::FloatSum(sums) => sums.aggregate().evaluate(output_type),
-            Self::Moments(moments) => moments.aggregate().evaluate(function),
-            Self::CoMoments(moments) => moments.aggregate().evaluate(function),
+            Self::Moments(moments) => moments.aggregate().evaluate(function, output_type),
+            Self::CoMoments(moments) => moments.aggregate().evaluate(function, output_type),
             Self::Extremes(extremes) => Ok(extremes.evaluate(demand, function, rows, output_type)),
             Self::Histogram(histogram) => Ok(histogram.evaluate(invocation.percentile)),
             Self::Sketch(sketch) => sketch.evaluate(demand, invocation, output_type, rows),

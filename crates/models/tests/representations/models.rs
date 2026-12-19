@@ -83,6 +83,7 @@ fn placement_rules_and_exact_relocation_selectors_keep_their_archived_values() {
             arguments: vec![nervix_models::Expression::Literal(
                 nervix_models::Literal::String("zone".to_owned()),
             )],
+            result_type: None,
         }),
         right: Box::new(nervix_models::Expression::Literal(
             nervix_models::Literal::String("eu".to_owned()),

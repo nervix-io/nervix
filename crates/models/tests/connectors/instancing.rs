@@ -10,7 +10,7 @@ use std::num::NonZeroU64;
 use meticulous::ResultExt as _;
 use nervix_models::{
     IngestorEntityKind, IngestorExternalPartitions, IngestorInstances,
-    IngestorInstancingCapability, OptionDeclaration,
+    IngestorInstancingCapability, OptionDeclaration, OptionForm,
 };
 
 #[test]
@@ -115,7 +115,7 @@ fn only_entities_with_transport_partitions_offer_the_transport_partition_form() 
                     "{kind} offers a count only"
                 );
             }
-            IngestorInstancingCapability::PerTransportPartition => {
+            IngestorInstancingCapability::PerTransportPartition { .. } => {
                 assert!(
                     enumerated,
                     "{kind} follows partitions its transport does not keep"
@@ -132,8 +132,118 @@ fn only_entities_with_transport_partitions_offer_the_transport_partition_form() 
             declared
                 .instancing
                 .permits(IngestorInstances::PerTransportPartition),
-            declared.instancing == IngestorInstancingCapability::PerTransportPartition,
+            matches!(
+                declared.instancing,
+                IngestorInstancingCapability::PerTransportPartition { .. }
+            ),
             "{kind}"
         );
     }
+}
+
+/// A requirement of the transport-partition form names choices its entity declares, so a statement
+/// can meet it: each names a declared option that offers choices, and only choices that option
+/// declares. The vocabulary then refuses the form beside every other choice of that option, naming
+/// the choice the statement makes, and requires nothing of a fixed count.
+#[test]
+fn a_transport_partition_requirement_names_choices_its_entity_declares() {
+    for kind in IngestorEntityKind::all() {
+        let declared = kind.capabilities();
+        let IngestorInstancingCapability::PerTransportPartition { requires } = declared.instancing
+        else {
+            continue;
+        };
+        assert_eq!(
+            declared
+                .instancing
+                .requires(IngestorInstances::PerTransportPartition),
+            requires,
+            "{kind}"
+        );
+        assert!(
+            declared
+                .instancing
+                .requires(IngestorInstances::ONE)
+                .is_empty(),
+            "{kind} requires nothing of a fixed count"
+        );
+        for requirement in requires {
+            let Some(option) = declared.option(requirement.option) else {
+                panic!(
+                    "{kind} requires a choice of the undeclared option {}",
+                    requirement.option
+                );
+            };
+            let OptionForm::Choice(choices) = option.form else {
+                panic!(
+                    "{kind} requires a choice of {}, which offers none",
+                    option.keywords
+                );
+            };
+            for required in requirement.choices {
+                assert!(
+                    option.choice(required).is_some(),
+                    "{kind} requires the undeclared choice {} {required}",
+                    option.keywords
+                );
+            }
+            for choice in choices {
+                let chosen =
+                    |keywords: &str| choosing(requires, option.keywords, choice.name, keywords);
+                let unmet = declared.unmet_instancing(
+                    kind,
+                    IngestorInstances::PerTransportPartition,
+                    &chosen,
+                );
+                if requirement.accepts(choice.name) {
+                    assert_eq!(unmet, None, "{kind} {} {}", option.keywords, choice.name);
+                    continue;
+                }
+                let Some(unmet) = unmet else {
+                    panic!(
+                        "{kind} accepts the transport-partition form beside {} {}",
+                        option.keywords, choice.name
+                    );
+                };
+                let message = unmet.to_string();
+                assert!(
+                    message.contains(&format!(
+                        "the statement writes {} {}",
+                        option.keywords, choice.name
+                    )),
+                    "{message}"
+                );
+                assert!(
+                    message.starts_with(&format!(
+                        "{kind} ingestors write INSTANCES PER TRANSPORT PARTITION only with "
+                    )),
+                    "{message}"
+                );
+                assert_eq!(
+                    declared.unmet_instancing(kind, IngestorInstances::ONE, &chosen),
+                    None,
+                    "{kind}"
+                );
+            }
+        }
+    }
+}
+
+/// The choice a statement makes for the option `keywords` opens when it chooses `choice` for the
+/// option `option` opens and meets every other requirement of `requires` with its first choice.
+fn choosing(
+    requires: &[nervix_models::ChoiceRequirement],
+    option: &str,
+    choice: &'static str,
+    keywords: &str,
+) -> Option<&'static str> {
+    if keywords == option {
+        return Some(choice);
+    }
+    for requirement in requires {
+        if requirement.option == keywords {
+            return requirement.choices.first().copied();
+        }
+    }
+    None
 }
