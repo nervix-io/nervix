@@ -920,8 +920,9 @@ async fn a_native_refusal_reaches_the_log_without_tensor_values() {
             charge,
             move |_charge, cancellation| {
                 tracing::dispatcher::with_default(&dispatch, || {
-                    let mut bound = BoundSession::load(&path, &definition, cancellation)
-                        .expect("the production owner loads the diagnostic fixture");
+                    let mut bound =
+                        BoundSession::load(&path, &definition, &state_metrics(), cancellation)
+                            .expect("the production owner loads the diagnostic fixture");
                     bound.run_messages(
                         &definition,
                         Some(&*generation),
