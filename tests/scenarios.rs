@@ -336,6 +336,7 @@ mod wasm_state_inspection;
 mod web_console_command_retry;
 mod web_console_connections;
 mod web_console_event_waits;
+mod web_console_page;
 mod web_console_request_window;
 mod web_console_restore_faults;
 mod web_console_unreadable;
@@ -23153,12 +23154,23 @@ async fn open_recorded_web_console_page(
     url: &str,
     initial_session: web_console_connections::InitialSession,
 ) -> Result<(), String> {
+    open_web_console_in_browser(world, url, initial_session, chromium_launch_options()).await
+}
+
+/// Opens the console at `url` in a browser of its own, started with `launch`, and waits until the
+/// console runs.
+async fn open_web_console_in_browser(
+    world: &mut ScenarioWorld,
+    url: &str,
+    initial_session: web_console_connections::InitialSession,
+    launch: LaunchOptions,
+) -> Result<(), String> {
     let playwright = Playwright::launch()
         .await
         .map_err(|error| error.to_string())?;
     let browser = playwright
         .chromium()
-        .launch_with_options(chromium_launch_options())
+        .launch_with_options(launch)
         .await
         .map_err(|error| error.to_string())?;
     let context = browser
@@ -23173,14 +23185,13 @@ async fn open_recorded_web_console_page(
     web_console_connections::record_console_connections(&page, initial_session)
         .await
         .map_err(|error| error.to_string())?;
-    page.goto(url, None)
-        .await
-        .map_err(|error| error.to_string())?;
-    world.browser_page = Some(page);
+    // The world holds the page before it loads, so a page that fails to is read as evidence and its
+    // browser is closed.
+    world.browser_page = Some(page.clone());
     world.browser_context = Some(context);
     world.browser = Some(browser);
     world.playwright = Some(playwright);
-    Ok(())
+    web_console_page::load_console(world, &page, url).await
 }
 
 async fn close_browser(world: &mut ScenarioWorld) {
