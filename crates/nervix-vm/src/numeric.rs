@@ -289,6 +289,12 @@ impl<N: Copy + Default> Lanes<N> {
         }
     }
 
+    /// Lanes a caller computed one at a time, such as values read from text: each lane's value and
+    /// whether its operation failed.
+    pub(crate) fn from_values(values: Vec<N>, failed: BooleanBuffer) -> Self {
+        Self { values, failed }
+    }
+
     fn new(values: Vec<N>, words: Vec<u64>) -> Self {
         let lanes = values.len();
         Self {
@@ -412,6 +418,11 @@ impl FailedLanes {
             return None;
         }
         Some(failed)
+    }
+
+    /// The failed lanes as a bitmap, or `None` when no lane failed.
+    pub(crate) fn into_bitmap(self) -> Option<BooleanBuffer> {
+        self.0
     }
 
     /// Every failed lane, in ascending order.

@@ -655,6 +655,7 @@ jaq-fmts = "0.1"
 jaq-json = "2"
 jaq-std = "3"
 jni = "0.22.4"
+lexical-core = "1"
 # The VM resolves time zone names only against the IANA database `jiff-tzdb` bundles, never against
 # the host, so every node running one build computes the same local times.
 jiff = { version = "0.2.35", default-features = false, features = ["std"] }

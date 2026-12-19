@@ -199,7 +199,7 @@ A function that cannot compute its result for a message reports an error of one 
 | --- | --- | --- |
 | `division_by_zero` | An integer division or remainder by zero | `integer division by zero`, `integer remainder by zero` |
 | `overflow` | A result its type or its column cannot hold | `integer addition overflowed`, `date_add result is outside the DATETIME range`, `duration addition result does not fit a DURATION`, `repeat result exceeds the text one STRING column holds` |
-| `cast_failed` | A value that does not read as the requested type | `cannot cast value to Int64`, `cannot cast list element to Int64`, `base64_decode input is not valid encoded bytes`, `JSON_VALUE document is not valid JSON` |
+| `cast_failed` | A value that does not read as the requested type | `PARSE text '4x2' is not an integer`, `CAST number 300 does not fit U8`, `CAST list element: number 300 does not fit U8`, `base64_decode input is not valid encoded bytes`, `JSON_VALUE document is not valid JSON` |
 | `invalid_argument` | An argument outside the function's domain, or a result that is not finite | `floating-point operation produced a non-finite result`, `invalid regular expression: ...`, `vector lengths differ: left has 3, right has 2` |
 
 The sections below name the kind and message of every failure. A failed message yields null for
@@ -693,9 +693,9 @@ optional `TRY_` forms let a message continue when that conversion fails.
 
 | Function | Accepted source and target types | A value that does not convert |
 | --- | --- | --- |
-| `CAST` | Any two numeric types, a number and `BOOL` or `DATETIME` in either direction, a number, `BOOL`, or `DATETIME` to `STRING`, and any type to itself | Reports a `cast_failed` message error, such as `cannot cast value to Int64` |
+| `CAST` | Any two numeric types, a number and `BOOL` or `DATETIME` in either direction, a number, `BOOL`, or `DATETIME` to `STRING`, and any type to itself | Reports a `cast_failed` message error, such as `CAST number 300 does not fit U8` |
 | `TRY_CAST` | Same as `CAST` | Yields a typed null |
-| `PARSE` | `STRING` to any numeric type, `BOOL`, or `DATETIME` | Reports a `cast_failed` message error |
+| `PARSE` | `STRING` to any numeric type, `BOOL`, or `DATETIME` | Reports a `cast_failed` message error, such as `PARSE text '4x2' is not an integer` |
 | `TRY_PARSE` | Same as `PARSE` | Yields a typed null |
 
 Nervix checks the pair when it validates the statement. A cast of text to a number asks you to
@@ -760,8 +760,38 @@ a conditional arm runs for the messages that select that arm.
 
 ### Scalar Values
 
-Casting a value to its own type returns it unchanged. Casting a number, `BOOL`, or `DATETIME`
-to `STRING` uses the following representations.
+Nervix decides how a value converts, and it is strict: a value converts only when nothing is lost.
+Any other value fails the message, or gives NULL under a `TRY_` form. Floats are the one place a
+close value is accepted, because a float is approximate by nature: a number converted to `F32` or
+`F64` becomes the closest value that type holds, as in PostgreSQL. Casting a value to its own type
+returns it unchanged.
+
+**Converting a value with `CAST`**
+
+| To | Converts | Fails |
+| --- | --- | --- |
+| An integer type | An integer in range; a float that is a whole number in range; `BOOL` as `0` or `1`; a `DATETIME` as its count of nanoseconds since `1970-01-01T00:00:00Z`, in range | Anything else: a fraction, NaN, an infinity, a value out of range |
+| `F32`, `F64` | Any number, as the closest value of the type, large integers included; NaN and the infinities unchanged; `BOOL`; a `DATETIME` as its count of nanoseconds | A finite number too large for the type, and a nonzero number so small that the closest value is zero |
+| `BOOL` | `0` and `1` | Every other number, NaN included |
+| `DATETIME` | A whole number of nanoseconds in range | A fraction, NaN, an infinity, a count out of range |
+| `STRING` | Every accepted value, written as below | Nothing |
+
+`CAST::<I32>(2.0)` is `2`, and `CAST::<I32>(2.9)` fails: write `floor`, `ceil`, `trunc` or `round`
+first to choose the whole number. `16777217` as `F32` is `16777216`, the closest `F32`.
+`CAST::<F32>(1e300)` fails, and so does `CAST::<F32>(1e-300)`, whose closest `F32` would be zero.
+`CAST::<DATETIME>(1.5)` fails, because a `DATETIME` counts whole nanoseconds.
+
+**Reading text with `PARSE`.** Surrounding spaces are never ignored, for any type.
+
+| To | Reads | Fails as unreadable | Fails as not fitting |
+| --- | --- | --- | --- |
+| An integer type | An optional `+` or `-` and decimal digits; `-0` is `0`, also for an unsigned type | Anything else, `2.0`, `1e3` and `1_000` included | A number outside the type's range |
+| `F32`, `F64` | A decimal number with an optional sign, fraction and exponent, as the closest value; `NaN`, `inf` and `infinity` in any letter case with an optional sign | Anything else, `1,5` and `0x10` included | A number too large for the type, or nonzero and read as zero, such as `1e400` and `1e-400` |
+| `BOOL` | `true` and `false`, in any letter case | Anything else, `t`, `yes` and `1` included | — |
+| `DATETIME` | An RFC 3339 date and time with a UTC offset, with `T` or a space between them, such as `2024-02-29T12:00:00Z` or `2024-02-29 13:00:00+01:00` | Anything else. Read other forms with [`parse_datetime`](#reading-text) | An instant outside the `DATETIME` range |
+
+Casting a number, `BOOL`, or `DATETIME` to `STRING` writes it as follows, and `PARSE` reads each of
+these texts back as exactly the same value.
 
 - Integers use decimal digits and Boolean values use `true` or `false`.
 - A float uses decimal without an exponent, with the fewest digits that read back as the same
@@ -770,28 +800,33 @@ to `STRING` uses the following representations.
 - A `DATETIME` uses RFC 3339 with a `+00:00` offset. A nonzero fraction has three, six, or nine
   digits, as in `2024-02-29T12:00:00.500+00:00`.
 
-The numeric conversions use these rules.
+### Conversion Errors
 
-- A number converts to `BOOL` as `false` for zero and `true` for every other value, including NaN,
-  and a `BOOL` converts to a number as `0` or `1`.
-- A number converts to `F32` or `F64` as the nearest value of that type, so an `F64` beyond the
-  `F32` range becomes an infinity.
-- A `DATETIME` converts to `I64` as its count of nanoseconds since `1970-01-01T00:00:00Z`, and to
-  `F32` or `F64` as the nearest value to that count. An integer converts to the `DATETIME` that many
-  nanoseconds after that instant, and a float to the `DATETIME` its count of nanoseconds names, cut
-  toward zero, so `CAST::<DATETIME>(1.5)` is one nanosecond after the epoch.
+A conversion error names the operation, what went wrong and the type in its Plexus spelling. Text
+that cannot be read, a number that does not fit, and a fraction where a whole number is needed
+are told apart, and the error code stays `cast_failed`, so error arms keep working:
 
-| From | To | Fails for |
-| --- | --- | --- |
-| An integer type | Another integer type | A value outside the target type's range |
-| `U64` | `DATETIME` | A value above the largest `I64` |
-| `F32`, `F64` | An integer type | NaN, an infinity, and a value whose integer part, which it is rounded to toward zero, is outside the target type's range |
-| `F32`, `F64` | `DATETIME` | NaN, an infinity, and a value outside the `DATETIME` range when read as nanoseconds since `1970-01-01T00:00:00Z` |
-| `STRING` | An integer type | Text other than an optional `+` or `-` followed by decimal digits, with no surrounding whitespace, and a number outside the target type's range |
-| `STRING` | `F32`, `F64` | Text other than a decimal number with an optional sign, fraction, and exponent, such as `1e3`, `.5`, or `+1.5`, or `NaN`, `inf`, or `infinity` in any letter case and with an optional sign. A number beyond the type's range reads as an infinity |
-| `STRING` | `BOOL` | Text other than `t`, `tr`, `tru`, `true`, `y`, `ye`, `yes`, `on`, or `1`, which read as `true`, and `f`, `fa`, `fal`, `fals`, `false`, `n`, `no`, `of`, `off`, or `0`, which read as `false`, in any letter case and with any surrounding whitespace |
-| `STRING` | `DATETIME` | Text that is not an RFC 3339 date and time with a UTC offset, such as `2024-02-29T12:00:00Z` or `2024-02-29 13:00:00+01:00`, where a space may take the place of the `T`, and an instant outside the `DATETIME` range. Read other forms with [`parse_datetime`](#reading-text) |
-| `DATETIME` | An integer type other than `I64` | A count of nanoseconds since `1970-01-01T00:00:00Z` outside the target type's range |
+| Failure | Message |
+| --- | --- |
+| Text that does not read as the type | `PARSE text '4x2' is not an integer`, `PARSE text '1,5' is not a number`, `PARSE text 'yes' is not true or false`, `PARSE text 'yesterday' is not an RFC 3339 date and time` |
+| A number the type cannot hold | `PARSE number 300 does not fit U8`, `PARSE number 1e400 does not fit F64`, `CAST number NaN does not fit I32`, `CAST number 5 does not fit BOOL` |
+| A fraction where a whole number is needed | `CAST number 2.9 is not a whole number for I32`, `CAST number 1.5 is not a whole number for DATETIME` |
+| An instant the type cannot hold | `PARSE instant 2262-04-12T00:00:00Z does not fit DATETIME`, `CAST instant 2024-02-29T12:00:00+00:00 does not fit I32` |
+
+The error shows the value only when the operand is not sensitive. Nervix knows that when it
+validates the statement, from every field the operand reads: an operand that reads a sensitive
+field, or a field whose sensitivity is not declared, gives the same message without its value,
+such as `PARSE text is not an integer`, and an operand wrapped in `leak_sensitive(...)` shows its
+value. A text is shown in single quotes, with a quote, a backslash or a control character escaped,
+and cut to its first 64 characters, followed by `…` when it was cut. A number read from text is
+shown as the text wrote it, a float operand with the fewest digits that read back as the same
+value, and a `DATETIME` operand as `CAST` writes it as `STRING`. Other functions keep their own
+messages: the JSON reads, for example, never show the value they read.
+
+A constant element of an `IN` set converts by the same rules when Nervix validates the statement,
+and one that can never convert refuses the statement, such as
+`IN set element 2 cannot be evaluated: CAST number 300 does not fit U8`. A `TRY_` form there gives
+a null element instead.
 
 ### Lists
 
@@ -819,8 +854,9 @@ integer and `CAST::<VEC<I8>>(input.counts)` fails for an integer outside the `I8
 a list one of whose elements does not convert, or one of whose `VEC`s, at any level, does not hold
 the length of the `ARRAY` it becomes, does not convert. `CAST` and `PARSE` report a per-message `cast_failed` error. The `TRY_` forms
 yield a typed null, and none of the forms fails the batch. The error names the first defect from the outermost level in,
-`cannot cast a list of length 2 to an ARRAY of length 3`, or else the element type that did not
-convert, `cannot cast list element to Int64`. A null list converts to a typed null in each form,
+`CAST list of length 2 does not fit an ARRAY of length 3`, or else the first element that did not
+convert and why, as a scalar conversion error does, such as
+`PARSE list element: text 'x' is not an integer`. A null list converts to a typed null in each form,
 and an empty `VEC` converts to an empty `VEC`. A conversion keeps the list's nesting and the
 number of elements each of its values holds, and converting a list to its own type returns it
 unchanged.

@@ -1863,6 +1863,7 @@ mod tests {
                 emitter: &emitter,
                 mapping: &mapping,
                 input_schema: crate::runtime::test_fixtures::input_schema().arrow_schema(),
+                input_sensitivity: crate::runtime::test_fixtures::input_schema().vm_sensitivity(),
                 udfs: None,
             },
         )
