@@ -32,11 +32,11 @@ use super::{
     external_name::{ExternalNameError, external_names, refuse_control_characters, require_length},
 };
 use crate::{
-    AcknowledgementConfirmation, ClientName, ConnectorKind, DeclaredDelivery, DeclaredQuiesce,
-    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
-    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
-    EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement, IngestQuiesceMode,
-    IngestStartPosition, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
+    AcknowledgementConfirmation, ChoiceRequirement, ClientName, ConnectorKind, DeclaredDelivery,
+    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
+    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
+    EmitterReferenceKind, EnvelopeClauseKind, HeaderLayout, HeaderModel, IngestAcknowledgement,
+    IngestQuiesceMode, IngestStartPosition, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
     IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
     IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
     IntakeFlush, LocatorDeclaration, LocatorName, NodeResolverUse, OptionChoice, OptionDeclaration,
@@ -672,13 +672,37 @@ const KAFKA_TOPIC_METADATA: IngestorMetadataDeclaration = IngestorMetadataDeclar
     IngestorMetadataField::new("tombstone", IngestorMetadataType::Bool),
 ]);
 
+/// The keywords that open a `KAFKA TOPIC` ingestor's offset ownership.
+const OFFSET_BY_OPTION: &str = "OFFSET BY";
+
+/// The offsets the domain keeps, which `INSTANCES PER TRANSPORT PARTITION` needs: each instance owns
+/// the offsets of the partitions dealt to its index and commits them through its own unit, while a
+/// consumer group's coordinator deals the partitions among the group's members itself.
+const DOMAIN_OWNED_OFFSETS: &[ChoiceRequirement] = &[ChoiceRequirement {
+    option: OFFSET_BY_OPTION,
+    choices: &[KafkaOffsetMode::DOMAIN_CHOICE],
+}];
+
+impl KafkaTopicIngestor {
+    /// The choice a statement whose offsets `offset_mode` owns makes for the declared option opened
+    /// by `option`: the option a requirement of this entity names.
+    pub fn offsets_choice(offset_mode: &KafkaOffsetMode, option: &str) -> Option<&'static str> {
+        match option {
+            OFFSET_BY_OPTION => Some(offset_mode.choice()),
+            _ => None,
+        }
+    }
+}
+
 impl IngestorDeclaration for KafkaTopicIngestor {
     const EXTERNAL_OUTCOMES: &'static [crate::ExternalOutcomeDeclaration] = KAFKA_INGESTOR_OUTCOMES;
 
     const CAPABILITIES: IngestorEntityCapabilities = IngestorEntityCapabilities {
         external_partitions: crate::IngestorExternalPartitions::Enumerated(PARTITION_METADATA),
         events: crate::DeclaredEvents::NONE,
-        instancing: crate::IngestorInstancingCapability::PerTransportPartition,
+        instancing: crate::IngestorInstancingCapability::PerTransportPartition {
+            requires: DOMAIN_OWNED_OFFSETS,
+        },
         // A Kafka record carries its headers as a list, in the order written, repeats included.
         headers: Some(
             HeaderModel::exact(HeaderLayout::OrderedRepeats).with_value_reading(
@@ -715,23 +739,23 @@ impl IngestorDeclaration for KafkaTopicIngestor {
         }),
         options: &[
             OptionDeclaration {
-                keywords: "OFFSET BY",
+                keywords: OFFSET_BY_OPTION,
                 presence: OptionPresence::Required,
                 // A consumer group's name comes before its start position, as each example writes
                 // the option in full.
                 form: OptionForm::Choice(&[
                     OptionChoice {
-                        name: "DOMAIN",
+                        name: KafkaOffsetMode::DOMAIN_CHOICE,
                         value: None,
                         example: "OFFSET BY DOMAIN",
                     },
                     OptionChoice {
-                        name: "CONSUMER GROUP START AT EARLIEST",
+                        name: KafkaOffsetMode::GROUP_FROM_EARLIEST_CHOICE,
                         value: Some(OptionValue::Name(KafkaConsumerGroupName::DECLARATION)),
                         example: "OFFSET BY CONSUMER GROUP 'readers' START AT EARLIEST",
                     },
                     OptionChoice {
-                        name: "CONSUMER GROUP START AT LATEST",
+                        name: KafkaOffsetMode::GROUP_FROM_LATEST_CHOICE,
                         value: Some(OptionValue::Name(KafkaConsumerGroupName::DECLARATION)),
                         example: "OFFSET BY CONSUMER GROUP 'readers' START AT LATEST",
                     },
@@ -775,6 +799,15 @@ impl IngestorEntityBody for KafkaTopicIngestor {
     fn acknowledgement(&self) -> IngestAcknowledgement<'_> {
         self.mode.acknowledgement()
     }
+
+    /// Who owns this ingestor's offsets, which writing `INSTANCES PER TRANSPORT PARTITION`
+    /// requires.
+    fn chosen(&self, option: &str) -> Option<&'static str> {
+        match option {
+            "INSTANCES" => Some(self.instances.choice()),
+            _ => Self::offsets_choice(&self.offset_mode, option),
+        }
+    }
 }
 
 #[derive(
@@ -793,6 +826,28 @@ pub enum KafkaOffsetMode {
 }
 
 impl KafkaOffsetMode {
+    /// The `OFFSET BY` choice that leaves the offsets to the domain, as the entity declares it.
+    pub const DOMAIN_CHOICE: &'static str = "DOMAIN";
+    /// The `OFFSET BY` choice of a consumer group that starts at the earliest retained record.
+    pub const GROUP_FROM_EARLIEST_CHOICE: &'static str = "CONSUMER GROUP START AT EARLIEST";
+    /// The `OFFSET BY` choice of a consumer group that starts at the broker's end.
+    pub const GROUP_FROM_LATEST_CHOICE: &'static str = "CONSUMER GROUP START AT LATEST";
+
+    /// The name of the `OFFSET BY` choice this mode makes, as the entity declares it.
+    pub const fn choice(&self) -> &'static str {
+        match self {
+            Self::Domain => Self::DOMAIN_CHOICE,
+            Self::ConsumerGroup {
+                start_at: IngestStartPosition::Earliest,
+                ..
+            } => Self::GROUP_FROM_EARLIEST_CHOICE,
+            Self::ConsumerGroup {
+                start_at: IngestStartPosition::Latest,
+                ..
+            } => Self::GROUP_FROM_LATEST_CHOICE,
+        }
+    }
+
     fn set_start_at(
         &mut self,
         position: IngestStartPosition,

@@ -78,4 +78,5 @@ bolero = { workspace = true }
 nervix-model-harness = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native", "test-util"] }
 nervix-test-environment = { workspace = true }
+rcgen = { workspace = true }
 tempfile = { workspace = true }
