@@ -783,7 +783,8 @@ Feature: HTTP client ingestion
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (user_id I64);
       CREATE SCHEMA refused_poll (
-        class STRING, operation STRING, external_code STRING OPTIONAL, body BYTES OPTIONAL
+        class STRING, operation STRING, message STRING,
+        external_code STRING OPTIONAL, body BYTES OPTIONAL
       );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
@@ -799,7 +800,7 @@ Feature: HTTP client ingestion
         EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         ON REJECTED ERROR SEND TO refused_polls
-          SET class = error.class, operation = error.operation,
+          SET class = error.class, operation = error.operation, message = error.message,
               external_code = error.external_code, body = leak_sensitive(error.payload)
         TO events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
@@ -808,16 +809,16 @@ Feature: HTTP client ingestion
       """
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      "class":"<class>" | "operation":"poll" | "external_code":"<status>" | "body":"eyJlcnJvciI6Im5vIHN1Y2ggZmVlZCJ9"
+      "class":"<class>" | "operation":"poll" | "message":"refused poll: the source of the HTTP ingestor refused its poll: HTTP ingestor returned status <status> <reason>" | "external_code":"<status>" | "body":"eyJlcnJvciI6Im5vIHN1Y2ggZmVlZCJ9"
       """
     And HTTP receiver "api" eventually receives at least 2 requests
 
     Examples:
-      | cluster_size | status | class             |
-      | 1            | 404    | refused           |
-      | 3            | 404    | refused           |
-      | 1            | 413    | destination_limit |
-      | 3            | 413    | destination_limit |
+      | cluster_size | status | reason            | class             |
+      | 1            | 404    | Not Found         | refused           |
+      | 3            | 404    | Not Found         | refused           |
+      | 1            | 413    | Payload Too Large | destination_limit |
+      | 3            | 413    | Payload Too Large | destination_limit |
 
   # An answer the arms call OK is data whatever its status: this service answers 404 with a body
   # that still carries records.

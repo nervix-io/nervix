@@ -1680,7 +1680,7 @@ occurrences it missed into one poll at the newest due instant.
 #### When An HTTP Poll Fails
 
 A poll that cannot deliver its response fails as a whole. `DESCRIBE INGESTOR` shows the failure as
-the ingestor's transient error, in the form `transient error: failed to read from http ingestor:
+the ingestor's transient error, in the form `transient error: failed to read from HTTP ingestor:
 <failure>`, or, for an answer the arms call `MISCONFIGURED`, on its `misconfigured:` line, and every
 attached session receives it as a server error. The next poll that succeeds, one answered with
 `204` included, clears it. A failed poll is not sent again: the next poll runs at
