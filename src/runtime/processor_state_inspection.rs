@@ -2334,8 +2334,8 @@ async fn filter_reorderer_branch(
                     .flush
                     .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
                 let release_at = flush.release_at(first.received_at, held.max_time, held.taken_at);
-                let output = u32::try_from(route_idx)
-                    .map_err(|_| Report::new(ProcessorStatePageError::Columns))?;
+                let output =
+                    u32::try_from(route_idx).change_context(ProcessorStatePageError::Columns)?;
                 for batch in route_batches {
                     let num_rows = batch.batch.batch().num_rows();
                     let num_rows_u64 =

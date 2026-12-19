@@ -3474,16 +3474,12 @@ fn is_float_data_type(data_type: &DataType) -> bool {
     matches!(data_type, DataType::Float32 | DataType::Float64)
 }
 
-fn integer_literal_out_of_range(
-    value: i128,
-    target: &DataType,
-    span: Span,
-) -> Report<CompileError> {
-    Report::new(CompileError {
+fn integer_literal_out_of_range(value: i128, target: &DataType, span: Span) -> CompileError {
+    CompileError {
         code: CompileErrorCode::NumericLiteralOutOfRange,
         message: format!("integer literal {value} is out of range for {target:?}"),
         span,
-    })
+    }
 }
 
 fn float_literal_out_of_range(value: f64, target: &DataType, span: Span) -> Report<CompileError> {
@@ -3582,7 +3578,7 @@ impl NumericLiteralKind {
     }
 }
 
-fn resolve_integer_literal<T: TryFrom<i128>>(
+fn resolve_integer_literal<T: TryFrom<i128, Error = std::num::TryFromIntError>>(
     value: i128,
     wrap: fn(T) -> ScalarValue,
     target: &DataType,
@@ -3590,7 +3586,10 @@ fn resolve_integer_literal<T: TryFrom<i128>>(
 ) -> error_stack::Result<ScalarValue, CompileError> {
     match T::try_from(value) {
         Ok(converted) => Ok(wrap(converted)),
-        Err(_) => Err(integer_literal_out_of_range(value, target, span)),
+        Err(error) => {
+            Err(Report::new(error)
+                .change_context(integer_literal_out_of_range(value, target, span)))
+        }
     }
 }
 

@@ -706,7 +706,8 @@ fn expected_processor_page_count(
         None => 0,
     };
     if request.where_clause.is_some() {
-        let count = u64::try_from(descriptor.examined_offsets.len()).map_err(|_| framing())?;
+        let count = u64::try_from(descriptor.examined_offsets.len())
+            .change_context(StatePageExchangeError::Framing)?;
         validate_examined_offsets(&descriptor.examined_offsets, start, descriptor.offset)
             .map_err(|()| framing())?;
         Ok(count)
@@ -1067,7 +1068,8 @@ fn materialized_page_rows(
         None => 0,
     };
     let count = if request.where_clause.is_some() {
-        let count = u64::try_from(descriptor.examined_offsets.len()).map_err(|_| framing())?;
+        let count = u64::try_from(descriptor.examined_offsets.len())
+            .change_context(StatePageExchangeError::Framing)?;
         validate_examined_offsets(&descriptor.examined_offsets, start, descriptor.offset)
             .map_err(|()| framing())?;
         count

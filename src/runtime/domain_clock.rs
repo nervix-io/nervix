@@ -1376,16 +1376,13 @@ impl Runtime {
         Ok(Some(snapshot.now()))
     }
 
-    /// Reads the logical domain timestamp for read-only state-table `WHERE` evaluation, falling
-    /// back to a passive binding when the domain is stopped.
+    /// Reads the logical domain timestamp for read-only state-table `WHERE` evaluation,
+    /// including when the domain is stopped.
     pub(crate) fn state_inspection_domain_time(
         &self,
         domain: &DomainName,
     ) -> DomainClockAccessResult<Timestamp> {
-        let clock = match self.bind_domain_clock(domain) {
-            Ok(clock) => clock,
-            Err(_) => self.bind_passive_domain_clock(domain)?,
-        };
+        let clock = self.bind_passive_domain_clock(domain)?;
         Ok(clock.snapshot()?.now())
     }
 }
