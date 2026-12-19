@@ -306,6 +306,8 @@ class InventoryTests(unittest.TestCase):
             "storage-keys-providers-config-malformed",
             "storage-keys-azure-operation-response",
             "storage-keys-association-encoding",
+            "storage-keys-vault-transit-answers",
+            "storage-keys-vault-transit-answers-malformed",
             "storage-keys-google-cloud-kms-names",
             "storage-keys-google-cloud-kms-names-malformed",
             "storage-keys-google-cloud-kms-answers",
