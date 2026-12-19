@@ -2,9 +2,10 @@
 //!
 //! Layer: vocabulary.
 //!
-//! - **Owns.** The one mapping from a schema type to its Arrow data type, from declared fields
-//!   to the canonical Arrow schema a batch of them carries, and from an entity's declared metadata
-//!   and payload fields to the Arrow fields and schema they are carried as.
+//! - **Owns.** The one mapping from a schema type to its Arrow data type and its one inverse, from
+//!   an Arrow data type to the schema type it represents, from declared fields to the canonical
+//!   Arrow schema a batch of them carries, and from an entity's declared metadata and payload
+//!   fields to the Arrow fields and schema they are carried as.
 //! - **Depends on.** The schema Models, the ingest declarations, and Arrow's schema types.
 //! - **Must not know.** Arrow arrays, how a batch is built, decoded or validated, or who reads it.
 //!
@@ -17,9 +18,12 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
+use std::num::NonZeroU32;
+
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use meticulous::ResultExt as _;
 use nervix_primitives::sync::StdArc;
+use thiserror::Error;
 
 use crate::{IngestorMetadataDeclaration, IngestorMetadataField, ParseAsType, SchemaField};
 
@@ -56,6 +60,73 @@ impl ParseAsType {
                 false,
             ))),
         }
+    }
+}
+
+/// Why an Arrow data type is the representation of no schema type.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "reading the schema type an Arrow data type represents returns a pure type \
+                  refusal"
+    )
+)]
+pub enum UndeclaredArrowType {
+    /// An Arrow data type no schema type is carried as, the innermost one of a list.
+    #[error("Arrow type {0} represents no schema type")]
+    Unrepresented(DataType),
+    /// A fixed-size list whose length is not a positive count, which no `ARRAY` has.
+    #[error("fixed-size list length {0} is not a positive count")]
+    NonPositiveLength(i32),
+}
+
+impl TryFrom<&DataType> for ParseAsType {
+    type Error = UndeclaredArrowType;
+
+    /// The schema type a value of `data_type` is: the inverse of
+    /// [`ParseAsType::arrow_data_type`]. A timestamp in nanoseconds is a `DATETIME` whatever zone it
+    /// names, and a list element's field name and nullability are not part of the type. A
+    /// fixed-size list is read by its length before its element.
+    fn try_from(data_type: &DataType) -> Result<Self, Self::Error> {
+        let declared = match data_type {
+            DataType::UInt8 => Self::U8,
+            DataType::Int8 => Self::I8,
+            DataType::UInt16 => Self::U16,
+            DataType::Int16 => Self::I16,
+            DataType::UInt32 => Self::U32,
+            DataType::Int32 => Self::I32,
+            DataType::UInt64 => Self::U64,
+            DataType::Int64 => Self::I64,
+            DataType::Boolean => Self::Bool,
+            DataType::Utf8 => Self::String,
+            DataType::Binary => Self::Bytes,
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => Self::Datetime,
+            DataType::Duration(TimeUnit::Nanosecond) => Self::Duration,
+            DataType::Float32 => Self::F32,
+            DataType::Float64 => Self::F64,
+            DataType::List(element) => Self::Vec {
+                element: Box::new(Self::try_from(element.data_type())?),
+            },
+            DataType::FixedSizeList(element, length) => {
+                let positive = match u32::try_from(*length) {
+                    Ok(length) => NonZeroU32::new(length),
+                    Err(_) => None,
+                };
+                let Some(len) = positive else {
+                    return Err(UndeclaredArrowType::NonPositiveLength(*length));
+                };
+                Self::Array {
+                    element: Box::new(Self::try_from(element.data_type())?),
+                    len,
+                }
+            }
+            unrepresented => {
+                return Err(UndeclaredArrowType::Unrepresented(unrepresented.clone()));
+            }
+        };
+        Ok(declared)
     }
 }
 

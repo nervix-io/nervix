@@ -181,6 +181,13 @@ pub enum FrontendErrorKind {
         "{function} needs a result type here. Write {function}::<I64>(...) with the intended type"
     )]
     MissingConversionTarget { function: ConversionFunction },
+    #[error(
+        "{operation} needs a result type here. Write {operation}::<I64>(...) with the intended \
+         type"
+    )]
+    MissingJsonTarget { operation: JsonOperation },
+    #[error("{operation} cannot read the declared type it is assigned to")]
+    UndeclaredJsonTarget { operation: JsonOperation },
     #[error("could not read the declared type of '{field}'")]
     DeclaredTypeUnavailable { field: FieldName },
     #[error("{operation} cannot read {defect}")]
@@ -1589,7 +1596,13 @@ pub(crate) fn lower_result(
             target,
         } => Expr::Json {
             document: Box::new(lower_expression_with_span(document, scope_policy, span)?),
-            extraction: json_value_extraction(path, target, CastFailure::Error, span)?,
+            extraction: json_value_extraction(
+                path,
+                target.as_ref(),
+                CastFailure::Error,
+                span,
+                declared_result,
+            )?,
         },
         ModelExpression::TryJsonValue {
             document,
@@ -1597,7 +1610,13 @@ pub(crate) fn lower_result(
             target,
         } => Expr::Json {
             document: Box::new(lower_expression_with_span(document, scope_policy, span)?),
-            extraction: json_value_extraction(path, target, CastFailure::Null, span)?,
+            extraction: json_value_extraction(
+                path,
+                target.as_ref(),
+                CastFailure::Null,
+                span,
+                declared_result,
+            )?,
         },
         ModelExpression::JsonExists { document, path } => Expr::Json {
             document: Box::new(lower_expression_with_span(document, scope_policy, span)?),
@@ -2139,18 +2158,33 @@ impl DatetimeFunctionName {
     }
 }
 
-/// The extraction a `JSON_VALUE` or `TRY_JSON_VALUE` makes, reading its declared type.
+/// The extraction a `JSON_VALUE` or `TRY_JSON_VALUE` makes, reading the type its author wrote or,
+/// for the whole value of a declared assignment or a whole result arm of one, the declared type.
 fn json_value_extraction(
     path: &JsonPath,
-    target: &ParseAsType,
+    target: Option<&ParseAsType>,
     on_failure: CastFailure,
     span: Span,
+    declared_result: Option<DeclaredResult<'_>>,
 ) -> FrontendResult<JsonExtraction> {
     let operation = match on_failure {
         CastFailure::Error => JsonOperation::JsonValue,
         CastFailure::Null => JsonOperation::TryJsonValue,
     };
-    let target = JsonTarget::try_from(target).map_err(|defect| {
+    let read = match (target, declared_result) {
+        (Some(target), _) => JsonTarget::try_from(target),
+        (None, Some(declared)) => {
+            let declared = declared_json_type(declared, operation, span)?;
+            JsonTarget::try_from(&declared)
+        }
+        (None, None) => {
+            return Err(FrontendError::report(
+                span,
+                FrontendErrorKind::MissingJsonTarget { operation },
+            ));
+        }
+    };
+    let target = read.map_err(|defect| {
         FrontendError::report(
             span,
             FrontendErrorKind::UnreadableJsonTarget { operation, defect },
@@ -2162,6 +2196,22 @@ fn json_value_extraction(
             target: nervix_primitives::sync::Arc::new(target),
             on_failure,
         },
+    })
+}
+
+/// The schema type a declared assignment supplies to a JSON value read that writes none: the type
+/// the assigned field's Arrow type represents.
+fn declared_json_type(
+    declared: DeclaredResult<'_>,
+    operation: JsonOperation,
+    span: Span,
+) -> FrontendResult<ParseAsType> {
+    let data_type = declared.data_type(span)?;
+    ParseAsType::try_from(&data_type).map_err(|undeclared| {
+        Report::new(undeclared).change_context(FrontendError {
+            span,
+            kind: FrontendErrorKind::UndeclaredJsonTarget { operation },
+        })
     })
 }
 
@@ -2996,3 +3046,7 @@ mod tests {
 #[cfg(test)]
 #[path = "frontend_datetime_tests.rs"]
 mod datetime_tests;
+
+#[cfg(test)]
+#[path = "frontend_json_tests.rs"]
+mod json_tests;

@@ -1,7 +1,8 @@
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Settling conversion result types from written types or declared assignments and
-//!   lowering the conversion's operation and failure policy.
+//! - **Owns.** The declared result an assignment supplies to a conversion or a JSON value read that
+//!   writes no type, settling conversion result types from written types or declared assignments,
+//!   and lowering the conversion's operation and failure policy.
 //! - **Depends on.** Semantic expressions, Arrow schemas, and the VM frontend and program types.
 //! - **Must not know.** Parser state, registry storage, or the values a conversion reads.
 
@@ -56,7 +57,7 @@ impl AssignmentTypes for Schema {
 }
 
 impl DeclaredResult<'_> {
-    fn data_type(self, span: Span) -> FrontendResult<DataType> {
+    pub(super) fn data_type(self, span: Span) -> FrontendResult<DataType> {
         match self {
             Self::Field { schema, field } => schema.field_type(field, span),
             Self::Type(data_type) => Ok(data_type.clone()),

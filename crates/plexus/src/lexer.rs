@@ -581,7 +581,6 @@ impl Identifier {
                 | Self::Leak
                 | Self::Sensitive
                 | Self::Invoke
-                | Self::As
                 | Self::Cast
                 | Self::TryCast
                 | Self::Parse
@@ -1001,7 +1000,7 @@ mod tests {
 
     #[test]
     fn an_expression_reserves_only_the_keywords_of_its_own_grammar() {
-        let reserved = "WHERE SET INHERIT ALL EXCEPT LEAK SENSITIVE INVOKE AS TRY_CAST JSON_VALUE \
+        let reserved = "WHERE SET INHERIT ALL EXCEPT LEAK SENSITIVE INVOKE TRY_CAST JSON_VALUE \
                         TRY_JSON_VALUE JSON_EXISTS AND OR NOT TRUE FALSE NULL IF CASE WHEN THEN \
                         ELSE END IN BETWEEN IS DISTINCT FROM UDF";
         for keyword in keywords(reserved) {
@@ -1012,7 +1011,7 @@ mod tests {
             );
         }
         let names = "max min sum first last count input output message branch left right error \
-                     status key time timestamp type value replace filter by method path";
+                     status key time timestamp type value replace filter by method path as";
         for keyword in keywords(names).into_iter().flatten() {
             assert!(
                 !keyword.is_expression_keyword(),

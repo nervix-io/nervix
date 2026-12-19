@@ -23,6 +23,8 @@ mod admission;
 mod archived_count;
 #[cfg(feature = "arrow")]
 mod arrow_types;
+#[cfg(feature = "arrow")]
+pub use arrow_types::UndeclaredArrowType;
 mod backup;
 mod canonical;
 mod client_consumer;

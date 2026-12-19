@@ -955,8 +955,8 @@ Common expression patterns include:
 - arithmetic expressions such as `(amount + fee) / divisor`
 - explicit conversions such as `PARSE(raw)` in an assignment to an `I64` field.
   `TRY_PARSE(raw)` yields a typed null when the text cannot be read as an integer.
-- typed reads of JSON text held in a `STRING` field, such as
-  `JSON_VALUE(raw, '$.order.id' AS INT64)`; see
+- typed reads of JSON text held in a `STRING` field, such as `JSON_VALUE(raw, '$.order.id')` in
+  an assignment to an `I64` field, or `JSON_VALUE::<INT64>(raw, '$.order.id')` elsewhere; see
   [JSON Documents](filter-map-functions.md#json-documents)
 
 The expression type surface matches the full Nervix internal schema type set:

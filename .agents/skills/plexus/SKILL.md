@@ -691,9 +691,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     a duration only through `to_duration`, each with a full unit name (`'second'`), and a result
     outside its type fails the message;
   - write `NOT (a > b)` to negate a comparison and `CAST::<I8>(-128)` to convert a negative value;
-  - `CAST` changes a type and `PARSE` reads text. Their `TRY_` forms yield null on conversion
-    failure. Omit `::<TYPE>` only for the full value or conditional result of a declared assignment.
-    See [Conversions](../../../docs/src/filter-map-functions.md#conversions);
+  - `CAST` changes a type, `PARSE` reads text, and `JSON_VALUE` reads one value of a JSON document.
+    Their `TRY_` forms yield null on failure. Omit `::<TYPE>` on any of them only for the full value
+    or conditional result of a declared assignment. See
+    [Conversions](../../../docs/src/filter-map-functions.md#conversions) and
+    [JSON Documents](../../../docs/src/filter-map-functions.md#json-documents);
   - a field, call, or `SET`/`INHERIT` target named like a reserved word (`end`, `from`, `in`, `all`,
     `null`, ...) is written between backticks where it stands bare (`` `end` = input.end ``), while
     `input.end` and `udf::case(...)` need none; a statement keyword such as `to`, `on`, or `by` is an
