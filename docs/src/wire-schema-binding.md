@@ -263,10 +263,10 @@ first and refuses the tagged field; every other tag survives in the `Value` and 
 Encoding serializes the row through ciborium from the typed columns: `BYTES` as a byte string, a
 `DATETIME` as text, lists as definite-length arrays.
 
-**AVRO.** The codec compiles its declared record schema once with `apache-avro`. A payload decodes
-with `from_avro_datum` into an Avro record value whose fields the decoder takes by declared
-position; encoding builds the record value from the typed columns and writes it with
-`to_avro_datum`.
+**AVRO.** The codec compiles its declared record schema once with `apache-avro`. Its
+`GenericDatumReader` decodes a payload into an Avro record value whose fields the decoder takes
+by declared position. Encoding builds the record value from the typed columns and writes it with
+`GenericDatumWriter`.
 
 **Batches and bounds.** A batching emitter's member value is exactly the payload the single-record
 path writes, and the three formats frame members in their own containers: a JSON array, a

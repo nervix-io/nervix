@@ -971,7 +971,10 @@ fn foreign_payload(case: &CodecCase, value: &JsonValue) -> Vec<u8> {
                     .assured("every field of the wire schema is in the value");
                 ordered.push(fields.swap_remove(position));
             }
-            apache_avro::to_avro_datum(&wire.schema, apache_avro::types::Value::Record(ordered))
+            apache_avro::writer::datum::GenericDatumWriter::builder(&wire.schema)
+                .build()
+                .assured("the generated wire schema resolves")
+                .write_value_to_vec(apache_avro::types::Value::Record(ordered))
                 .assured("the value matches the codec's Avro schema")
         }
     }

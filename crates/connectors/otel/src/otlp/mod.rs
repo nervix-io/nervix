@@ -77,7 +77,7 @@ use opentelemetry_proto::tonic::{
     resource::v1::Resource,
     trace::v1::{ResourceSpans, ScopeSpans, Span, Status, span, status},
 };
-use otel_prost::{Message as OtelMessage, bytes::Buf};
+use prost::{Message as OtelMessage, bytes::Buf};
 use refusal::{OtlpAnswer, RefusedExport, SettledExport};
 use reqwest::{
     Client as HttpClient,
@@ -1242,7 +1242,7 @@ macro_rules! declare_otel_export_services {
             fn decode_response(
                 self,
                 body: impl Buf,
-            ) -> Result<Option<OtelPartialSuccess>, otel_prost::DecodeError> {
+            ) -> Result<Option<OtelPartialSuccess>, prost::DecodeError> {
                 let partial_success = match self {
                     $(Self::$Service => {
                         let response = $Response::decode(body)?;
@@ -2239,7 +2239,7 @@ mod tests {
     use nervix_dns::{DnsConfiguration, NameServers};
     use nervix_models::{ConnectorOutcome, ExternalErrorCode};
     use nervix_test_environment::dns_authority::{DnsAnswer, DnsAuthority};
-    use otel_prost::bytes::Bytes;
+    use prost::bytes::Bytes;
     use tonic::{Code as GrpcCode, Status as GrpcStatus};
     use tonic_types::StatusExt;
 

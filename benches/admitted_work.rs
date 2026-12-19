@@ -3,8 +3,10 @@
 //! through a codec transformation, and decoding a JSON payload, JSON Lines or one array, through a
 //! JAQ codec's `ON INGESTION` program into ingest groups.
 
+use std::hint::black_box;
+
 use arch_into::ArchInto as _;
-use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use nervix_server::runtime::admitted_work_benchmark::{
     JaqDecodingBenchmark, JaqPayloadShape, ParametrizedInputBenchmark, TransformedEncodingBenchmark,
 };

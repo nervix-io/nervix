@@ -37,7 +37,7 @@ use opentelemetry_proto::tonic::{
     },
     metrics::v1::metric,
 };
-use otel_prost::Message as _;
+use prost::Message as _;
 use reqwest::StatusCode;
 use tonic::Code as GrpcCode;
 use tracing::debug;
@@ -220,7 +220,7 @@ impl OtelExportService {
     pub(super) fn decode_request(
         self,
         body: &[u8],
-    ) -> Result<OtelExportRequest, otel_prost::DecodeError> {
+    ) -> Result<OtelExportRequest, prost::DecodeError> {
         match self {
             Self::Logs => ExportLogsServiceRequest::decode(body).map(OtelExportRequest::Logs),
             Self::Traces => ExportTraceServiceRequest::decode(body).map(OtelExportRequest::Traces),
