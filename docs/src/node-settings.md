@@ -692,25 +692,67 @@ thread of its own before any of them begins: a probe stuck inside the dynamic lo
 loader's locks, which starting a thread waits for, so a probe that began while another still
 waited for its thread could keep the preflight from ever reaching its refusal.
 `--node-property-detection-timeout` (`NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT`, a node capability,
-`30s` by default) bounds how long the preflight waits for them. A probe that
+`30s` by default) bounds how long the preflight waits for them. A CPU model or GPU probe that
 fails, such as one whose library is not installed, records its property as `undetected` with the
 reason, and the node starts. A probe that has not answered by the timeout refuses the start: a probe
 that never returns is stuck in the operating system, typically opening a library on storage that
 stopped answering, and the dynamic loader holds one process-wide lock while it opens a library,
 which the rest of the node, and even its ordinary exit, would then wait on forever. A machine that
 cannot open a library is not usable, so the node stops at once, as the [startup
-preflight](#the-startup-preflight) describes. The ONNX Runtime probe loads the library every
-inferencer of the process uses. In an ordinary build it takes the path `ORT_DYLIB_PATH` supplies, or asks the dynamic loader
-for the platform's default library name. A library that fails to load leaves the `onnx` properties
-undetected with that reason. After loading the library, the probe
-uses the one ONNX Runtime environment every inferencer shares and makes one attempt to register the
-CUDA execution provider in a session builder that it then drops; what the registration loaded stays
-loaded, as it would for a session. `the startup preflight passed` logs the resolved properties at `info`.
+preflight](#the-startup-preflight) describes.
+
+ONNX Runtime is part of every Nervix build. The ONNX Runtime probe loads it into the process,
+whether or not the node runs an inferencer, and a node whose ONNX Runtime does not load does not
+start: the preflight refuses it with the library and the cause, as it refuses any other check. In an
+ordinary build the probe takes the path `ORT_DYLIB_PATH` supplies, or asks the dynamic loader for
+the platform's default library name. Before opening a library that `ORT_DYLIB_PATH` names as an
+absolute path to a regular file, the probe reads the file once from start to end through one bulk
+chunk (`--execution-bulk-chunk-bytes`), so the library's own initialization and the first session
+find it in the page cache instead of faulting it in one page at a time; the read is advisory, and
+the loader still reports every load error. The probe then creates the one ONNX Runtime environment
+every inferencer and every model inspection of the process shares, and in it one session of a
+single `Identity` operator, built in memory with the options every Nervix session uses and dropped
+without running: ONNX Runtime initializes some of its state, such as the registry of its CPU
+kernels, when a process first creates a session, so that initialization runs while the node starts
+and never in a serving node's first inspection or inference. The probe then reads the version and
+the execution providers the library reports, and makes one attempt to register the CUDA execution
+provider in a session builder that it then drops; what the registration loaded stays loaded, as it
+would for a session. `the startup preflight passed` logs the resolved properties at `info`.
+
+What startup loaded is fixed for the process's run. Nothing the node does afterwards opens a native
+library: a statement that binds a model, the model's inspection and validation, every inference
+session and its execution, recovery, relocation, rebinding and placement all use the environment and
+the outcomes startup recorded. The CUDA execution provider keeps the outcome of that one attempt,
+and the GPUs keep the inventory the probe read. A library installed or replaced after the node
+started takes effect at its next start, and never in a running graph.
 
 A FIPS image uses the packaged ONNX Runtime at `/usr/local/lib/libonnxruntime.so`. An operator can
 leave `ORT_DYLIB_PATH` unset or specify that path. Nervix refuses a different path before opening
-the library. The node starts, its `onnx` properties report that the library is unavailable, and the
-startup log names the qualification refusal. Model inspection and inference share this rule.
+the library, and since every node loads ONNX Runtime, the node does not start: the preflight's
+refusal names the packaged path. A node loads ONNX Runtime only at startup, so no later step can
+open another library.
+
+### Native Libraries
+
+A node loads every native library it uses while it starts, before it opens a store or binds a
+listener, and none once it is ready. This is what each image loads, and when:
+
+| When | What loads | Images | When it is missing |
+| --- | --- | --- | --- |
+| The process starts | The executable's own dependencies: `libc.so.6`, `libm.so.6` and `libgcc_s.so.1` | Every image | The process does not start |
+| The ONNX Runtime probe | `/usr/local/lib/libonnxruntime.so`, with the C++ runtime `libstdc++.so.6` and the C runtime libraries it names | Every image | The node refuses to start |
+| The GPU probe | The NVIDIA driver's `libnvidia-ml.so.1`, released when the probe ends | Every image; the driver is present only where the container runtime supplies it | The `gpu` properties are undetected |
+| The CUDA execution provider's registration | `libonnxruntime_providers_shared.so` and `libonnxruntime_providers_cuda.so`, with cuBLAS (`libcublas.so.13`, `libcublasLt.so.13`), cuRAND (`libcurand.so.10`), the CUDA runtime (`libcudart.so.13`) and the driver's `libcuda.so.1`, which loads the driver's own compiler libraries | CUDA images | `onnx.cuda: false` and `cuda.available: false` |
+
+The CPU images' ONNX Runtime has no CUDA execution provider, so their registration attempt loads
+nothing. The CUDA images ship cuDNN, which no node loads: only a session on the CUDA execution
+provider would, and every session Nervix creates runs on the CPU execution provider. A FIPS image
+loads what its ordinary counterpart loads, since its cryptographic module is linked into the
+executable.
+
+Each outcome holds for the process's run. A CUDA image started without a GPU keeps
+`cuda.available: false` until it restarts, even when a GPU becomes available meanwhile, and a node
+started with a GPU never loads another CUDA library while it serves.
 
 ### ONNX Runtime Telemetry
 
@@ -1311,9 +1353,10 @@ It refuses to start at the first check that fails, exiting with status `1` and
    fit, never reduced. The immutable node claim and runtime use these same resolved values.
 6. It loads its name resolver, as [Name Resolution](name-resolution.md#resolver-lifetime)
    describes.
-7. Once every check passed, it detects its [properties](#detected-properties), waiting at most its
-   `--node-property-detection-timeout`. A probe that fails leaves its property undetected; a probe
-   that has not answered by then refuses the start.
+7. Once every check passed, it detects its [properties](#detected-properties) and loads ONNX
+   Runtime, waiting at most its `--node-property-detection-timeout`. A CPU model or GPU probe that
+   fails leaves its property undetected; ONNX Runtime that does not load refuses the start, and so
+   does a probe that has not answered by then.
 
 Each refusal names the setting or directory it judged, with the values involved:
 
@@ -1327,6 +1370,7 @@ Each refusal names the setting or directory it judged, with the values involved:
 | Volumes | `the capacity of the volume holding the database directory <path> cannot be read` |
 | Quotas | `restore-staging-max-bytes (128GiB) exceeds the 64GiB capacity of the volume holding the database directory <path>`, for a quota the operator gave, or `resource-max-extracted-bytes (16GiB) exceeds the 5GiB capacity of the volume holding the database directory <path>` |
 | Resolver | `failed to load the name resolver configuration`, above the cause that resolver loading reports |
+| ONNX Runtime | `this node cannot start without ONNX Runtime, which every node loads before it serves`, above `ONNX Runtime did not load` and the cause: `could not load the ONNX Runtime library /opt/ort/libonnxruntime.so`, above the loader's own error, `the ONNX Runtime environment was not created`, `ONNX Runtime did not create a session in its environment`, or, in a FIPS image, `the FIPS image refuses to load an unqualified ONNX Runtime library. Use the packaged library at /usr/local/lib/libonnxruntime.so` |
 | Property detection | `node property detection did not finish within node-property-detection-timeout (30s)`, above `the ONNX Runtime probe did not answer`, naming every probe that had not answered (`the CPU model, GPU and ONNX Runtime probes did not answer`) |
 
 A probe that has not answered may hold the dynamic loader's process-wide lock forever, and the
