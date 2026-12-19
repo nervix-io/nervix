@@ -9,7 +9,7 @@ use meticulous::ResultExt as _;
 use nervix_consensus::DomainMutationOwner;
 use nervix_models::DomainName;
 
-use super::FaultInjection;
+use super::{FaultInjection, PausedDomainDrain};
 
 fn domain(name: &str) -> DomainName {
     DomainName::parse(name).assured("the test domain is a valid literal name")
@@ -20,24 +20,40 @@ fn transaction(id: &str) -> DomainMutationOwner {
 }
 
 #[test]
-fn a_forced_drain_timeout_refuses_its_domain_whenever_its_execution_drains_it_again() {
+fn a_forced_drain_timeout_refuses_its_step_whenever_the_step_runs_again() {
     let faults = FaultInjection::default();
     let altered = domain("altered");
     let commit = transaction("commit");
     let later = transaction("later");
+    let step = PausedDomainDrain::BeforeStep;
     faults.force_next_domain_drain_timeout(altered.clone());
     assert!(faults.domain_drain_timeout_is_forced(&altered));
 
-    assert!(faults.take_forced_domain_drain_timeout(&altered, Some(&commit)));
-    // Its refusal was never recorded, so a new leader runs the transaction again, adopts its pause
-    // and meets the same refusal.
-    assert!(faults.take_forced_domain_drain_timeout(&altered, Some(&commit)));
+    assert!(faults.take_forced_domain_drain_timeout(&altered, Some(&commit), step));
+    // Its refusal was never recorded, so a new leader runs the step again and meets it too.
+    assert!(faults.take_forced_domain_drain_timeout(&altered, Some(&commit), step));
     assert!(faults.domain_drain_timeout_is_forced(&altered));
 
     // Another execution owns the domain once the refused one reached its terminal outcome.
-    assert!(!faults.take_forced_domain_drain_timeout(&altered, Some(&later)));
+    assert!(!faults.take_forced_domain_drain_timeout(&altered, Some(&later), step));
     assert!(!faults.domain_drain_timeout_is_forced(&altered));
-    assert!(!faults.take_forced_domain_drain_timeout(&altered, Some(&commit)));
+    assert!(!faults.take_forced_domain_drain_timeout(&altered, Some(&commit), step));
+}
+
+#[test]
+fn a_forced_drain_timeout_lets_the_refused_step_release_its_pause() {
+    let faults = FaultInjection::default();
+    let altered = domain("altered");
+    let commit = transaction("commit");
+    faults.force_next_domain_drain_timeout(altered.clone());
+    let step = PausedDomainDrain::BeforeStep;
+    assert!(faults.take_forced_domain_drain_timeout(&altered, Some(&commit), step));
+
+    // The failed step drains its domain once more before it resumes it, however often it retries.
+    let release = PausedDomainDrain::Other;
+    assert!(!faults.take_forced_domain_drain_timeout(&altered, Some(&commit), release));
+    assert!(!faults.take_forced_domain_drain_timeout(&altered, Some(&commit), release));
+    assert!(faults.take_forced_domain_drain_timeout(&altered, Some(&commit), step));
 }
 
 #[test]
@@ -45,25 +61,34 @@ fn a_forced_drain_timeout_ends_once_no_execution_owns_its_domain() {
     let faults = FaultInjection::default();
     let altered = domain("altered");
     let commit = transaction("commit");
+    let step = PausedDomainDrain::BeforeStep;
     faults.force_next_domain_drain_timeout(altered.clone());
-    assert!(faults.take_forced_domain_drain_timeout(&altered, Some(&commit)));
+    assert!(faults.take_forced_domain_drain_timeout(&altered, Some(&commit), step));
 
-    assert!(!faults.take_forced_domain_drain_timeout(&altered, None));
+    assert!(!faults.take_forced_domain_drain_timeout(&altered, None, step));
     assert!(!faults.domain_drain_timeout_is_forced(&altered));
-    assert!(!faults.take_forced_domain_drain_timeout(&altered, Some(&commit)));
+    assert!(!faults.take_forced_domain_drain_timeout(&altered, Some(&commit), step));
 }
 
 #[test]
-fn a_forced_drain_timeout_refuses_a_drain_no_execution_owns_once() {
-    let faults = FaultInjection::default();
-    let drained = domain("drained");
-    let later = transaction("later");
-    faults.force_next_domain_drain_timeout(drained.clone());
+fn a_forced_drain_timeout_refuses_a_drain_outside_an_executions_step_once() {
+    let commit = transaction("commit");
+    let outside_a_step = [
+        (None, PausedDomainDrain::BeforeStep),
+        (None, PausedDomainDrain::Other),
+        (Some(&commit), PausedDomainDrain::Other),
+    ];
+    for (owner, drain) in outside_a_step {
+        let faults = FaultInjection::default();
+        let drained = domain("drained");
+        faults.force_next_domain_drain_timeout(drained.clone());
 
-    assert!(faults.take_forced_domain_drain_timeout(&drained, None));
-    assert!(!faults.domain_drain_timeout_is_forced(&drained));
-    assert!(!faults.take_forced_domain_drain_timeout(&drained, None));
-    assert!(!faults.take_forced_domain_drain_timeout(&drained, Some(&later)));
+        assert!(faults.take_forced_domain_drain_timeout(&drained, owner, drain));
+        assert!(!faults.domain_drain_timeout_is_forced(&drained));
+        assert!(!faults.take_forced_domain_drain_timeout(&drained, owner, drain));
+        let step = PausedDomainDrain::BeforeStep;
+        assert!(!faults.take_forced_domain_drain_timeout(&drained, Some(&commit), step));
+    }
 }
 
 #[test]
@@ -72,9 +97,10 @@ fn a_forced_drain_timeout_refuses_only_its_own_domain() {
     let altered = domain("altered");
     let unrelated = domain("unrelated");
     let commit = transaction("commit");
+    let step = PausedDomainDrain::BeforeStep;
     faults.force_next_domain_drain_timeout(altered.clone());
 
     assert!(!faults.domain_drain_timeout_is_forced(&unrelated));
-    assert!(!faults.take_forced_domain_drain_timeout(&unrelated, Some(&commit)));
-    assert!(faults.take_forced_domain_drain_timeout(&altered, Some(&commit)));
+    assert!(!faults.take_forced_domain_drain_timeout(&unrelated, Some(&commit), step));
+    assert!(faults.take_forced_domain_drain_timeout(&altered, Some(&commit), step));
 }

@@ -34,17 +34,22 @@ struct DrainMotion {
     node_work: usize,
     acknowledgements: usize,
     relay_transit: Vec<(u64, u64)>,
+    /// How often work entered a buffer of each node that a force flush releases.
+    buffered_admissions: Vec<u64>,
 }
 
 impl DrainMotion {
     fn progressed_since(&self, before: &Self) -> bool {
         // The flush itself briefly counts as node work. A rise in that count alone cannot
         // drive another flush. Work handed on through relays, completed ACKs, and a fall in
-        // retained work can leave another participant with work that needs flushing.
+        // retained work can leave another participant with work that needs flushing. So can work
+        // that entered a buffer after the flush ran: its node counted it before the buffer held
+        // it, so its arrival leaves every count as it was.
         self.relay_batches != before.relay_batches
             || self.node_work < before.node_work
             || self.acknowledgements < before.acknowledgements
             || self.relay_transit != before.relay_transit
+            || self.buffered_admissions != before.buffered_admissions
     }
 }
 
@@ -67,6 +72,11 @@ impl DrainOwners {
                 .relays
                 .iter()
                 .map(|relay| relay.transit().drain_progress())
+                .collect(),
+            buffered_admissions: self
+                .counters
+                .iter()
+                .map(|counters| counters.buffered_admissions())
                 .collect(),
         }
     }
@@ -275,3 +285,20 @@ impl Runtime {
         owners
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        harness,
+        reason = "explores the drain beside the tasks that hold its rows"
+    )
+)]
+mod shuttle_tests;

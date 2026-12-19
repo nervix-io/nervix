@@ -28,7 +28,13 @@ use nervix_model_harness::{
     InvariantId,
     loom::{explore, spawn},
 };
-use nervix_primitives::sync::Arc;
+use nervix_primitives::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::yield_now,
+};
 
 use super::{
     LocalDomainDrainStatus, NodeQuiesceWorkGuard, OneRelayAndNode, OutputBufferQuiesceGauge, domain,
@@ -40,6 +46,7 @@ const HANDED_ON_BATCH: InvariantId = InvariantId::new("runtime.local-drain.hande
 const HANDOFF_FLUSH_COMPLETION: InvariantId =
     InvariantId::new("runtime.ownership-handoff.flush-completion");
 const FLUSH_COMPLETION: InvariantId = InvariantId::new("runtime.local-drain.flush-completion");
+const BUFFERED_ARRIVAL: InvariantId = InvariantId::new("runtime.local-drain.buffered-arrival");
 
 #[test]
 fn loom_a_batch_published_while_a_drain_observes_is_never_missing_from_it() {
@@ -159,5 +166,65 @@ fn loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion() {
             "an ownership drain must see either the outstanding flush or the work it resumed"
         );
         drop(resumed);
+    });
+}
+
+/// A batch a route takes into its flush buffer while a drain observes the node's admitted work,
+/// after the drain's flush ran, and whose arrival ends before the drain arms its next wake: the
+/// window between two of a drain's passes, in which no wake of it is armed, so the arrival's
+/// announcement reaches nothing. The drain registers as the domain drain does, with the node's
+/// admitted work and then the relay's transit, and synchronizes each count before it reads. Its
+/// reading holds the batch, and when the arrival saw the registration, it reads the arrival's
+/// count too: the arrival counts itself before it publishes the arrival with a second update of the
+/// work-count word, which the drain's synchronization acquires. Notification is outside every Loom
+/// model, so the model holds the arrival in that window rather than relying on its wake, and builds
+/// the node's counts on a thread of their own, so the drain's thread first sees a count when it
+/// reads it.
+#[test]
+fn loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it() {
+    explore(BUFFERED_ARRIVAL, || {
+        let sources = spawn(|| Arc::new(OneRelayAndNode::new()))
+            .join()
+            .assured("building one relay and one node's counts only allocates them");
+        let arrived = Arc::new(AtomicBool::new(false));
+        let mut output = OutputBufferQuiesceGauge::new(sources.counters.clone());
+        let arrival_ended = Arc::clone(&arrived);
+        let arriving = spawn(move || {
+            output.add_batch();
+            // Orders nothing: it only lets the drain arm its next wake once the arrival ended.
+            arrival_ended.store(true, Ordering::Relaxed);
+            output
+        });
+        let admitted = sources.counters.admitted_count().observe();
+        let transit = sources.fanout.transit.drain_count().observe();
+        while !arrived.load(Ordering::Relaxed) {
+            yield_now();
+        }
+        let woken = admitted.signal().notified();
+        let mut woken = std::pin::pin!(woken);
+        let transit_woken = transit.signal().notified();
+        admitted.synchronize();
+        transit.synchronize();
+        let held = sources.counters.admitted_work() != 0;
+        let counted = sources.counters.buffered_admissions() != 0;
+        let mut output = arriving
+            .join()
+            .assured("the arriving side only takes one batch into its buffer");
+        let waker = std::task::Waker::noop();
+        let announced = woken
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker))
+            .is_ready();
+        let observed_arrival = sources.counters.buffered_admissions() != 0;
+        assert!(
+            held || announced,
+            "a drain's reading held no arrival in a flushed buffer and the arrival woke no drain"
+        );
+        assert!(
+            !held || !observed_arrival || counted || announced,
+            "a drain read an arrival that saw it registered without its count, and was not woken"
+        );
+        drop(transit_woken);
+        output.remove_batches(1);
     });
 }

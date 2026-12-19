@@ -591,8 +591,7 @@ impl SessionServiceImpl {
 
         let drained = match mode {
             DomainDrainMode::Alteration { timeout } => {
-                self.wait_for_paused_domain_drain_with_timeout(domain, timeout)
-                    .await
+                self.drain_domain_before_step(domain, timeout).await
             }
             DomainDrainMode::Backup { deadline } => {
                 self.wait_for_backup_domain_drain(domain, deadline).await
@@ -627,7 +626,24 @@ impl SessionServiceImpl {
             .change_context_lazy(|| DomainAlterError::StopIngestion {
                 domain: domain.clone(),
             })?;
-        self.wait_for_paused_domain_drain(domain).await
+        self.drain_domain_before_step(domain, self.inner.runtime.domain_drain_timeout())
+            .await
+    }
+
+    /// Drains the paused `domain` before the step that needs its pause changes anything.
+    async fn drain_domain_before_step(
+        &self,
+        domain: &DomainName,
+        timeout: Duration,
+    ) -> Result<(), Report<DomainAlterError>> {
+        #[cfg(feature = "testing")]
+        self.refuse_forced_domain_drain(
+            domain,
+            crate::fault_injection::PausedDomainDrain::BeforeStep,
+        )
+        .await?;
+        self.wait_for_paused_domain_drain_with_timeout(domain, timeout)
+            .await
     }
 
     pub(in crate::application) async fn wait_for_paused_domain_drain(
@@ -661,14 +677,8 @@ impl SessionServiceImpl {
         nodes.insert(self.inner.consensus.local_node_id().clone());
 
         #[cfg(feature = "testing")]
-        if self.forced_domain_drain_timeout(domain).await {
-            return Err(Report::new(DomainAlterError::QuiesceTimeout {
-                outstanding: DrainOutstanding {
-                    domain: domain.clone(),
-                    pending: None,
-                },
-            }));
-        }
+        self.refuse_forced_domain_drain(domain, crate::fault_injection::PausedDomainDrain::Other)
+            .await?;
 
         // Every caller applied the cluster state that paused the domain before it drains, so the
         // newest revision this node applied includes the pause. A node announces its part only
@@ -738,21 +748,32 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Whether a scenario forced the drain of the paused `domain` this coordinator begins to time
-    /// out. A forced timeout keeps refusing the domain's drain while the durable execution that
-    /// first met it owns the domain's mutation, which every run of one pending operation does, so
-    /// the domain's lease is read only while a forced timeout waits for or refuses a drain there.
+    /// Refuses the `drain` this coordinator begins of the paused `domain` when a scenario forced it
+    /// to time out. The domain's lease is read only while a forced timeout waits for or refuses a
+    /// drain there.
     #[cfg(feature = "testing")]
-    async fn forced_domain_drain_timeout(&self, domain: &DomainName) -> bool {
+    async fn refuse_forced_domain_drain(
+        &self,
+        domain: &DomainName,
+        drain: crate::fault_injection::PausedDomainDrain,
+    ) -> Result<(), Report<DomainAlterError>> {
         let faults = self.inner.runtime.fault_injection();
         if !faults.domain_drain_timeout_is_forced(domain) {
-            return false;
+            return Ok(());
         }
         let lease = self.inner.consensus.current_domain_mutation(domain).await;
         let owner = lease
             .as_ref()
             .map(nervix_consensus::DomainMutationLease::owner);
-        faults.take_forced_domain_drain_timeout(domain, owner)
+        if !faults.take_forced_domain_drain_timeout(domain, owner, drain) {
+            return Ok(());
+        }
+        Err(Report::new(DomainAlterError::QuiesceTimeout {
+            outstanding: DrainOutstanding {
+                domain: domain.clone(),
+                pending: None,
+            },
+        }))
     }
 
     /// Asks `node`, once `ask_again` allows, to drain its part of the paused domain under

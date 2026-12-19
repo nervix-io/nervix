@@ -62,6 +62,7 @@ mod completion_round;
 mod consensus;
 mod domain_clock;
 mod domain_drain;
+pub(crate) use domain_drain::PausedDomainDrain;
 #[cfg(test)]
 mod domain_drain_tests;
 mod domain_resume;

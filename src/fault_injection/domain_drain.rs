@@ -30,8 +30,8 @@ pub(super) struct DomainDrainFaults {
     pending_observations: DashMap<DomainName, Arc<TestPause>, RandomState>,
     /// Questions a test holds on one node as they arrive, until it releases them.
     held_questions: DashMap<HeldQuestionKey, Arc<TestPause>, RandomState>,
-    /// Timeouts a drain meets after the durable domain pause engaged. Each keeps refusing the
-    /// domain's drain while the execution that first met it owns the domain's mutation.
+    /// Timeouts a drain meets after the durable domain pause engaged. Each keeps refusing the drain
+    /// of a step while the execution that first met it owns the domain's mutation.
     forced_timeouts: DashMap<DomainName, ForcedDomainDrainTimeout, RandomState>,
 }
 
@@ -41,9 +41,18 @@ enum ForcedDomainDrainTimeout {
     /// No drain of the domain has met the timeout yet.
     Armed,
     /// A drain met the timeout while this durable execution owned the domain's mutation, so the
-    /// timeout refuses the domain's drain whenever the execution drains it, until the execution no
-    /// longer owns the domain.
+    /// timeout refuses the drain of the execution's step whenever the step runs again, until the
+    /// execution no longer owns the domain.
     Refusing(DomainMutationOwner),
+}
+
+/// Which drain of a paused domain a coordinator begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PausedDomainDrain {
+    /// The drain a step takes before it changes anything.
+    BeforeStep,
+    /// Every other one, such as the drain that precedes the release of a pause.
+    Other,
 }
 
 /// A question a coordinator asks a node about a whole domain, which a test can hold on the node.
@@ -80,11 +89,12 @@ struct HeldQuestionKey {
 impl FaultInjection {
     /// Forces the next domain drain to time out after the durable pause has engaged.
     ///
-    /// When a durable execution owns the domain's mutation at the refused drain, the timeout
-    /// refuses the domain's drain whenever that execution drains it, until another execution or
-    /// none owns the domain. An execution whose refusal was never recorded runs again under its
-    /// reference, on a new leader or after a retry, and meets the same refusal. A drain that no
-    /// execution owns meets the timeout once.
+    /// When that is the drain a step of a durable execution takes, the timeout refuses it again
+    /// whenever the step runs again, until another execution or none owns the domain's mutation. A
+    /// step whose refusal was never recorded runs again under its execution reference, on a new
+    /// leader or after a retry, and has to meet the same refusal. The drains with which that
+    /// execution releases its pause are left alone, so a refused step still ends and resumes its
+    /// domain. Any other drain meets the timeout once.
     pub fn force_next_domain_drain_timeout(&self, domain: DomainName) {
         self.inner
             .domain_drain
@@ -98,12 +108,13 @@ impl FaultInjection {
         self.inner.domain_drain.forced_timeouts.contains_key(domain)
     }
 
-    /// Whether the drain of the paused `domain`, whose mutation `owner` holds if any execution
-    /// does, meets a forced timeout. Consumed only where a coordinator begins that drain.
+    /// Whether the `drain` a coordinator begins of the paused `domain`, whose mutation `owner` holds
+    /// if any execution does, meets a forced timeout.
     pub(crate) fn take_forced_domain_drain_timeout(
         &self,
         domain: &DomainName,
         owner: Option<&DomainMutationOwner>,
+        drain: PausedDomainDrain,
     ) -> bool {
         let Entry::Occupied(mut timeout) = self
             .inner
@@ -113,17 +124,21 @@ impl FaultInjection {
         else {
             return false;
         };
-        match (timeout.get(), owner) {
-            (ForcedDomainDrainTimeout::Armed, Some(owner)) => {
+        match (timeout.get(), owner, drain) {
+            (ForcedDomainDrainTimeout::Armed, Some(owner), PausedDomainDrain::BeforeStep) => {
                 timeout.insert(ForcedDomainDrainTimeout::Refusing(owner.clone()));
                 true
             }
-            (ForcedDomainDrainTimeout::Armed, None) => {
+            (ForcedDomainDrainTimeout::Armed, _, _) => {
                 timeout.remove();
                 true
             }
-            (ForcedDomainDrainTimeout::Refusing(refused), Some(owner)) if refused == owner => true,
-            (ForcedDomainDrainTimeout::Refusing(_), _) => {
+            (ForcedDomainDrainTimeout::Refusing(refused), Some(owner), drain)
+                if refused == owner =>
+            {
+                drain == PausedDomainDrain::BeforeStep
+            }
+            (ForcedDomainDrainTimeout::Refusing(_), _, _) => {
                 timeout.remove();
                 false
             }
