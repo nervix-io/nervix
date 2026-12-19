@@ -51,9 +51,13 @@ use super::{
     InferencerError, OnnxSessionOptions, RuntimeTensorSchema,
     columns::{MessageTensor, TensorColumn},
     onnx_environment,
+    session_memory::SessionMemory,
     stateful::{CarriedState, NativeGeneration, PreparedInitial},
 };
-use crate::{registry::InferencerStatePlan, runtime_schema::RuntimeRecordBatch};
+use crate::{
+    metrics::InferencerStateMetrics, registry::InferencerStatePlan,
+    runtime_schema::RuntimeRecordBatch,
+};
 
 /// The definition every branch of one inferencer shares: its tensor ports, its execution
 /// mode, the working memory its sessions keep, the Arrow schema of its public outputs, and the
@@ -200,9 +204,11 @@ enum InputSlot {
     State(usize),
 }
 
-/// The branch's native session, with each model port resolved to the declaration it serves.
+/// The branch's native session, with each model port resolved to the declaration it serves, and the
+/// count of the native memory it holds.
 struct BoundSession {
     session: Session,
+    memory: SessionMemory,
     inputs: Vec<InputSlot>,
     public_outputs: Vec<usize>,
     state_outputs: Vec<usize>,
@@ -216,6 +222,8 @@ struct BoundSession {
 pub(in crate::runtime) struct InferenceSession {
     bound: Option<BoundSession>,
     carried: Option<CarriedState>,
+    /// The unit's recorder, in whose figures a loaded session counts what it holds.
+    metrics: InferencerStateMetrics,
 }
 
 impl std::fmt::Debug for InferenceSession {
@@ -306,10 +314,14 @@ struct ChunkOutcome {
 }
 
 impl InferenceSession {
-    pub(in crate::runtime) fn new(carried: Option<CarriedState>) -> Self {
+    pub(in crate::runtime) fn new(
+        carried: Option<CarriedState>,
+        metrics: InferencerStateMetrics,
+    ) -> Self {
         Self {
             bound: None,
             carried,
+            metrics,
         }
     }
 
@@ -333,9 +345,11 @@ impl InferenceSession {
     ) -> error_stack::Result<(), InferencerError> {
         let path = path.to_path_buf();
         let definition = prepared.clone();
+        let metrics = self.metrics.clone();
         // ONNX Runtime allocates a session's memory itself and keeps it for as long as the
         // inferencer holds the session, which no transient budget can stand for, so the load takes
-        // only the admission token behind the data-path semaphore.
+        // only the admission token behind the data-path semaphore. The session counts what it holds
+        // once it is loaded.
         let reservation = executor
             .reserve_admission(MemoryClass::Bulk)
             .await
@@ -344,7 +358,9 @@ impl InferenceSession {
             .run(
                 CpuForm::Behind(CpuSemaphore::DataPath),
                 reservation,
-                move |_charge, cancellation| BoundSession::load(&path, &definition, cancellation),
+                move |_charge, cancellation| {
+                    BoundSession::load(&path, &definition, &metrics, cancellation)
+                },
             )
             .await
             .change_context(InferencerError::LoadExecution)??;
@@ -571,6 +587,7 @@ impl InferenceSession {
                 bound,
                 &mut self.bound,
                 move |mut bound, _charge, cancellation| {
+                    let taken = bound.memory.begin_job();
                     let outcome = match definition.mode {
                         InferencerExecutionMode::PerMessage => bound.run_messages(
                             &definition,
@@ -584,6 +601,7 @@ impl InferenceSession {
                             bound.run_groups(&definition, &mapped, &rows, cancellation)
                         }
                     };
+                    bound.memory.end_job(taken);
                     (bound, outcome)
                 },
             )
@@ -614,21 +632,26 @@ impl InferenceSession {
 impl BoundSession {
     /// Load the model and resolve every one of its ports, which validation has already matched to
     /// the declaration. The session carries the options [`OnnxSessionOptions`] sets on every
-    /// session, keeping the working memory the inferencer states.
+    /// session, keeping the working memory the inferencer states, and counts what it holds in the
+    /// figures of `metrics`.
     fn load(
         path: &Path,
         definition: &PreparedInference,
+        metrics: &InferencerStateMetrics,
         cancellation: &Cancellation,
     ) -> error_stack::Result<Self, InferencerError> {
         cancellation
             .check()
             .change_context(InferencerError::Cancelled)?;
         let environment = onnx_environment().change_context(InferencerError::InitializeSession)?;
-        let session = OnnxSessionOptions::inference(environment, definition.working_memory)
-            .change_context(InferencerError::InitializeSession)?
-            .commit_from_file(path)
-            .change_context_lazy(|| InferencerError::LoadModel {
-                path: path.to_path_buf(),
+        let (session, memory) =
+            SessionMemory::count_load(definition.working_memory, metrics, || {
+                OnnxSessionOptions::inference(environment, definition.working_memory)
+                    .change_context(InferencerError::InitializeSession)?
+                    .commit_from_file(path)
+                    .change_context_lazy(|| InferencerError::LoadModel {
+                        path: path.to_path_buf(),
+                    })
             })?;
         let mut message_ports = HashMap::with_capacity(definition.inputs.len());
         for (index, mapping) in definition.inputs.iter().enumerate() {
@@ -677,6 +700,7 @@ impl BoundSession {
         }
         Ok(Self {
             session,
+            memory,
             inputs,
             public_outputs,
             state_outputs,

@@ -3164,8 +3164,8 @@ terminal `CommandOutcome`, in the order its parts became ready. `DescribeStarted
 node, the zero-based statement index, how many units will report and the lines of the description
 that need no owner. Each `DescribeUnitRecord` gives a unit's `PlacementUnit`, its owner when it has
 one, the `DescribeUnitResult` union (`StateInspectionCounts`, an inferencer's `InferencerUnitFacts`
-with each scheduled replica's `InferencerReplicaFacts`, or the `StateInspectionRefused` that takes
-their place) and the lines a reader prints for it; units arrive as their owners answer, in no fixed
+with its state, loaded model sessions and their native memory and each scheduled replica's
+`InferencerReplicaFacts`, or the `StateInspectionRefused` that takes their place) and the lines a reader prints for it; units arrive as their owners answer, in no fixed
 order, and a later record for a unit replaces an earlier one. `DescribeMetricsRecord` carries the
 metrics lines the owners reported. The terminal outcome's message is the complete description, units
 in unit order, so a client that ignores the records loses nothing. Such a `DESCRIBE` has no time

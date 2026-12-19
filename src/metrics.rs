@@ -64,7 +64,9 @@ use tikv_jemalloc_ctl::{epoch, epoch_mib, stats};
 mod command_execution;
 mod inferencer;
 mod message_errors;
-pub(crate) use inferencer::{InferencerBranchBytes, InferencerStateMetrics};
+pub(crate) use inferencer::{
+    InferencerBranchBytes, InferencerSessionBytes, InferencerSessionTotals, InferencerStateMetrics,
+};
 pub(crate) use message_errors::NodeMessageErrors;
 mod connector;
 mod control_plane;

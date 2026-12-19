@@ -2022,10 +2022,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/inferencer_description__tests__bolero_inferencer_descriptions_round_trip_every_field_through_the_wire/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "inferencer-describe-envelope"
-invariant = "Current inference description requests and complete successful or refused responses preserve identity, unit, schema/model fingerprints, branch/byte counts, optional full-width publication and persistence revisions, and ordered replica progress through the production bounded request codec; summaries also preserve every field through JSON."
+invariant = "Current inference description requests and complete successful or refused responses preserve identity, unit, schema/model fingerprints, branch, state-byte, session and session-byte counts, optional full-width publication and persistence revisions, and ordered replica progress through the production bounded request codec; summaries also preserve every field through JSON."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -2562,7 +2562,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 54
+domain_version = 55
 features = []
 id = "client-replies"
 invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop and stop reports of every kind, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, a producer's credit granted or not granted with its typed refusal included."

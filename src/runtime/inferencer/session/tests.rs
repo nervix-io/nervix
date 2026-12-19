@@ -211,7 +211,7 @@ async fn checked_running(executor: &Executor) -> (Arc<PreparedInference>, Infere
         1024,
         state_metrics(),
     );
-    let mut session = InferenceSession::new(Some(carried));
+    let mut session = InferenceSession::new(Some(carried), state_metrics());
     session
         .load(executor, &model("checked_running_sum.onnx"), &prepared)
         .await
@@ -248,7 +248,7 @@ async fn a_model_loads_and_runs_behind_the_data_path_semaphore() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     session
         .load(&executor, &model("matrix_identity.onnx"), &prepared)
         .await
@@ -330,7 +330,7 @@ async fn one_admitted_job_runs_every_message_of_a_batch_one_at_a_time() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     session
         .load(&executor, &model("simple_score.onnx"), &prepared)
         .await
@@ -372,7 +372,7 @@ async fn an_accepted_run_waits_for_a_data_path_permit_and_keeps_its_rows() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     session
         .load(&executor, &model("simple_score.onnx"), &prepared)
         .await
@@ -402,7 +402,7 @@ async fn the_first_batch_waits_for_a_data_path_permit_to_load_its_session() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     let path = model("simple_score.onnx");
     let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
     {
@@ -472,7 +472,7 @@ async fn without_state_a_refused_message_fails_alone() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     session
         .load(&executor, &model("checked_running_sum.onnx"), &prepared)
         .await
@@ -510,7 +510,7 @@ async fn a_batched_run_groups_messages_by_shape_and_keeps_their_arrival_order() 
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     session
         .load(&executor, &model("dynamic_batch_score.onnx"), &prepared)
         .await
@@ -572,7 +572,7 @@ async fn a_batched_call_the_model_refuses_fails_its_messages_together() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     session
         .load(&executor, &model("dynamic_batch_score.onnx"), &prepared)
         .await

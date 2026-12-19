@@ -154,8 +154,9 @@ encoded limit and the relay batch bound must each carry one frame of a producer 
 forwarded between nodes, at least 144 bytes, or the node refuses to start
 ([The Startup Preflight](node-settings.md#the-startup-preflight)). The watermarks
 are given together or not at all, the low one below the high one, and the high one within known memory; an explicit pair keeps its exact values.
-They govern the bytes the node's allocator reports allocated, pausing every ingestor at the high
-watermark until allocation falls to the low one, and reserve nothing.
+They govern the bytes the node's allocator reports allocated, the models its inferencers loaded and
+the memory of the server's other C libraries included, pausing every ingestor at the high watermark
+until allocation falls to the low one, and reserve nothing.
 [Execution Capabilities](node-settings.md#execution-capabilities) owns these relationships.
 
 A 1 GiB node derives these pools: `intake` 128 MiB, `management` 8 MiB, `commands` 32 MiB,

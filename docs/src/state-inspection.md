@@ -440,7 +440,8 @@ counts appear as `private state bytes:` and `shared memory held by node:`. An in
 its native tensor footprint as `private state bytes:`. A unit whose owner
 cannot answer reports the typed refusal in place of each count, as in
 `rows: unavailable (owner_unavailable)`. `DESCRIBE INFERENCER` reports each unit's published
-branches, bytes and persistence progress from its owner's typed summary, and a unit whose owner
+branches, bytes, loaded model sessions with the native memory they hold, and persistence progress
+from its owner's typed summary, and a unit whose owner
 cannot answer reports the same typed refusal in place of each of them, as in
 `branches: unavailable (owner_unavailable)`. The processor summaries prefix a partitioned unit's
 lines with its partition, as in `partition 1 rows: 1`, and the materialized relay summary with the

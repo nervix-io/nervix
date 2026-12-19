@@ -51,6 +51,8 @@ use crate::{
 pub(in crate::runtime) struct InferencerFixtureModel {
     /// The file under the fixture resource's `models/` directory.
     pub(in crate::runtime) file: &'static str,
+    /// What the branch's session keeps between runs.
+    pub(in crate::runtime) working_memory: InferencerWorkingMemory,
     /// The input relay's fields; every `INPUTS` mapping reads one of them by its tensor's name.
     pub(in crate::runtime) input_fields: Vec<(&'static str, ParseAsType)>,
     pub(in crate::runtime) inputs: Vec<(&'static str, Vec<InferencerTensorDimension>)>,
@@ -276,7 +278,7 @@ impl InferencerBranchFixture {
             resource,
             resource_version: 1,
             file: format!("models/{}", model.file),
-            working_memory: InferencerWorkingMemory::Released,
+            working_memory: model.working_memory,
             inputs: model
                 .inputs
                 .iter()
@@ -441,6 +443,9 @@ pub enum InferencerBenchmarkCase {
     Batched,
     /// A per-message model that carries `STATE`: `running_sum`.
     Stateful,
+    /// The model of [`Self::OneByOne`] in a session that retains its working memory, whose pool is
+    /// counted as it grows.
+    OneByOneRetained,
 }
 
 /// One inferencer branch whose single `FLUSH IMMEDIATE` route is drained after every admitted
@@ -463,17 +468,27 @@ impl InferencerBenchmark {
             )
         };
         let routes = vec![("scored", FlushPolicy::Immediate)];
+        let working_memory = match case {
+            InferencerBenchmarkCase::OneByOneRetained => InferencerWorkingMemory::Retained,
+            InferencerBenchmarkCase::OneByOne
+            | InferencerBenchmarkCase::Batched
+            | InferencerBenchmarkCase::Stateful => InferencerWorkingMemory::Released,
+        };
         let model = match case {
-            InferencerBenchmarkCase::OneByOne => InferencerFixtureModel {
-                file: "simple_score.onnx",
-                input_fields: vec![("features", pair())],
-                inputs: vec![("features", vec![fixed(2)])],
-                state: Vec::new(),
-                outputs: vec![("score", vec![fixed(1)])],
-                routes,
-            },
+            InferencerBenchmarkCase::OneByOne | InferencerBenchmarkCase::OneByOneRetained => {
+                InferencerFixtureModel {
+                    file: "simple_score.onnx",
+                    working_memory,
+                    input_fields: vec![("features", pair())],
+                    inputs: vec![("features", vec![fixed(2)])],
+                    state: Vec::new(),
+                    outputs: vec![("score", vec![fixed(1)])],
+                    routes,
+                }
+            }
             InferencerBenchmarkCase::Batched => InferencerFixtureModel {
                 file: "batch_score.onnx",
+                working_memory,
                 input_fields: vec![("features", pair()), ("mask", pair())],
                 inputs: vec![
                     ("features", vec![InferencerTensorDimension::Batch, fixed(2)]),
@@ -485,6 +500,7 @@ impl InferencerBenchmark {
             },
             InferencerBenchmarkCase::Stateful => InferencerFixtureModel {
                 file: "running_sum.onnx",
+                working_memory,
                 input_fields: vec![("features", pair())],
                 inputs: vec![("features", vec![fixed(2)])],
                 state: vec![("state_in", "state_out", vec![fixed(2)])],
