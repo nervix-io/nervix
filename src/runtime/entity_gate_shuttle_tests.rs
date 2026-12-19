@@ -1041,7 +1041,13 @@ fn handoff_freeze_follows_admitted_route_flush(deadline: Instant) {
                 .is_drained()
         );
         assert!(!freeze.observe().is_frozen());
-        let request = held_ownership_drain(&runtime, &domain, targets, deadline);
+        let request = held_drain(
+            &runtime,
+            &domain,
+            targets,
+            EntityGatePurpose::OwnershipHandoff,
+            deadline,
+        );
         let held = runtime
             .entity_drain(&request)
             .assured("the observation names the held gate");
@@ -1088,14 +1094,20 @@ fn shuttle_an_ownership_handoff_freezes_only_after_admitted_route_flush_complete
     explore(move || handoff_freeze_follows_admitted_route_flush(deadline));
 }
 
-/// Batches an ingestor hands its route while its node drains the hold of its move.
+/// Batches an ingestor hands its route while its node drains the hold of its move or change.
 const HANDED_ON_BATCHES: usize = 2;
+/// A planned move, whose drain waits for no parked work, and an alteration, whose drain waits for
+/// it too. Each drain reads the node's work from another count.
+const FLUSHING_PURPOSES: [EntityGatePurpose; 2] = [
+    EntityGatePurpose::OwnershipHandoff,
+    EntityGatePurpose::ModelAlteration,
+];
 
 /// A held gate flushes every batch its ingestor hands to a route, wherever the handing on falls
 /// against the route's flush and the drain's registration, reads and waits, so no batch rests in the
 /// route and the drain ends. The batch moves from what the ingestor counts to what the route counts,
 /// which changes no count the drain reads.
-fn handoff_drain_flushes_every_batch_handed_to_a_route(deadline: Instant) {
+fn a_drain_flushes_every_batch_handed_to_a_route(purpose: EntityGatePurpose, deadline: Instant) {
     shuttle::future::block_on(async {
         let runtime = Runtime::default();
         let domain = DomainName::parse("default").assured("valid domain");
@@ -1111,7 +1123,7 @@ fn handoff_drain_flushes_every_batch_handed_to_a_route(deadline: Instant) {
         for _ in 0..HANDED_ON_BATCHES {
             dispatching.push(NodeQuiesceWorkGuard::begin(counters.clone()));
         }
-        let request = held_ownership_drain(&runtime, &domain, targets, deadline);
+        let request = held_drain(&runtime, &domain, targets, purpose, deadline);
         let held = runtime
             .entity_drain(&request)
             .assured("the observation names the held gate");
@@ -1164,7 +1176,9 @@ fn handoff_drain_flushes_every_batch_handed_to_a_route(deadline: Instant) {
 #[test]
 fn shuttle_a_held_gate_flushes_every_batch_handed_to_a_route_around_its_flush() {
     let deadline = far_future_deadline(Instant::now());
-    explore(move || handoff_drain_flushes_every_batch_handed_to_a_route(deadline));
+    for purpose in FLUSHING_PURPOSES {
+        explore(move || a_drain_flushes_every_batch_handed_to_a_route(purpose, deadline));
+    }
 }
 
 /// Records a relay hands a moved graph node while the node's cluster node drains the hold.
@@ -1175,7 +1189,10 @@ const TAKEN_IN_RECORDS: usize = 2;
 /// acknowledgement the moved ingestor waits for arrives and the drain ends. As in a WASM processor,
 /// one task takes the batches in and hands them to the one that keeps them and takes part in the
 /// flushes, and no count shows a record once it is kept.
-fn handoff_drain_flushes_every_record_a_graph_node_takes_in(deadline: Instant) {
+fn a_drain_flushes_every_record_a_graph_node_takes_in(
+    purpose: EntityGatePurpose,
+    deadline: Instant,
+) {
     shuttle::future::block_on(async {
         let runtime = Runtime::default();
         let domain = DomainName::parse("default").assured("valid domain");
@@ -1214,7 +1231,7 @@ fn handoff_drain_flushes_every_record_a_graph_node_takes_in(deadline: Instant) {
             records.push(record.assured("a one-field row matches its one-field schema"));
             completions.push(completion);
         }
-        let request = held_ownership_drain(&runtime, &domain, targets, deadline);
+        let request = held_drain(&runtime, &domain, targets, purpose, deadline);
         let held = runtime
             .entity_drain(&request)
             .assured("the observation names the held gate");
@@ -1297,17 +1314,20 @@ fn handoff_drain_flushes_every_record_a_graph_node_takes_in(deadline: Instant) {
 #[test]
 fn shuttle_a_held_gate_flushes_every_record_its_graph_node_takes_in_around_its_flush() {
     let deadline = far_future_deadline(Instant::now());
-    explore(move || handoff_drain_flushes_every_record_a_graph_node_takes_in(deadline));
+    for purpose in FLUSHING_PURPOSES {
+        explore(move || a_drain_flushes_every_record_a_graph_node_takes_in(purpose, deadline));
+    }
 }
 
-fn held_ownership_drain(
+/// The question a coordinator asks about the hold of `targets` that `runtime` keeps for `purpose`.
+fn held_drain(
     runtime: &Runtime,
     domain: &DomainName,
     targets: EntityGateTargets,
+    purpose: EntityGatePurpose,
     deadline: Instant,
 ) -> EntityDrainRequest {
     let coordination = coordination();
-    let purpose = EntityGatePurpose::OwnershipHandoff;
     let operation = Arc::new(EntityGateOperation::new(
         EntityGateScope::new(domain, &[], &targets, purpose),
         deadline,
@@ -1346,7 +1366,13 @@ fn shuttle_a_released_entity_drain_leaves_no_capture_freeze() {
             let targets =
                 EntityGateTargets::Units(vec![NodeUnitRef::new(entity.clone(), Unit::SINGLE)]);
             let freeze = OwnershipHandoffFreezeWatch::new(&runtime, entity.in_domain(&domain));
-            let request = held_ownership_drain(&runtime, &domain, targets, deadline);
+            let request = held_drain(
+                &runtime,
+                &domain,
+                targets,
+                EntityGatePurpose::OwnershipHandoff,
+                deadline,
+            );
             let held = runtime
                 .entity_drain(&request)
                 .assured("the observation names the held gate");
