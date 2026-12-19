@@ -4,15 +4,15 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::Entropy;
 use nervix_models::{
     CreateGenerator, DomainSchedule, EntityGateTargets, Model, ModelKind, ModelName,
-    NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, ProcessorOutputs, RelayName,
-    ScheduledDomain, ScheduledNode, SchemaFingerprint, Unit,
+    NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementGroup, ProcessorOutputs,
+    RelayName, ScheduledDomain, ScheduledNode, SchemaFingerprint, Unit,
 };
 use nonzero_ext::nonzero;
 
 use super::{EntityHoldOrder, EntityHoldPhase};
 use crate::registry::{
     EntityGatePlan,
-    test_fixtures::{arms_sending_to, example_graph_models, junction, named, relay},
+    test_fixtures::{arms_sending_to, example_graph_models, ingestor, junction, named, relay},
 };
 
 /// Every shape below adds its nodes to these relays. `reader` reads `aside`, and every change
@@ -93,12 +93,21 @@ fn phase(closes: &[&str], drains: &[NodeRef]) -> EntityHoldPhase {
 
 /// The domain `models` make up, its units placed on no node.
 fn scheduled_domain(domain: nervix_models::DomainName, models: Vec<Model>) -> ScheduledDomain {
+    grouped_domain(domain, models, Vec::new())
+}
+
+/// The domain `models` make up, its units placed on no node, with `placement_groups`.
+fn grouped_domain(
+    domain: nervix_models::DomainName,
+    models: Vec<Model>,
+    placement_groups: Vec<PlacementGroup>,
+) -> ScheduledDomain {
     ScheduledDomain::new(
         domain,
         models
             .into_iter()
             .map(|model| NodeSchedule::new(model, SchemaFingerprint::from_digest([0; 32]))),
-        Vec::new(),
+        placement_groups,
     )
 }
 
@@ -509,27 +518,30 @@ fn moved_ingestors_drain_first_only_when_their_rows_reach_the_hold() {
     );
 }
 
-/// A change that creates an ingestor can move units of the nodes it shares a placement group with,
-/// and the ownership handoff then names the new ingestor's units among the moved ones. The domain
-/// runs nothing of that ingestor yet, so the move drains only the nodes the domain runs.
+/// The change that moves `changed` creates `source`, which writes into the relay `changed` reads.
+/// The running graph has no `source`, so no phase waits for it and the order is that of `changed`
+/// alone.
 #[test]
-fn a_move_drains_nothing_of_a_node_the_domain_does_not_run_yet() {
-    let created = node(ModelKind::Ingestor, "source");
+fn an_ingestor_the_running_graph_lacks_has_no_place_in_a_moves_order() {
+    let source = node(ModelKind::Ingestor, "source");
     let changed = node(ModelKind::Junction, "changed");
     let (domain, models) = example_graph_models(
-        "created",
+        "created source",
         &format!(
             "{BASE}{KEPT}
              CREATE JUNCTION changed FROM input UNPARAMETRIZED
                TO aside INHERIT ALL FLUSH IMMEDIATE;"
         ),
     );
-    let schedule = scheduled(domain, models);
-    let moved = single_units(&[created, changed.clone()]);
+    let running = scheduled(domain, models);
 
-    let order = EntityHoldOrder::plan_move(&schedule, &moved, &relays(&["aside"]));
+    let order = EntityHoldOrder::plan_move(
+        &running,
+        &single_units(&[source, changed.clone()]),
+        &relays(&["aside", "input"]),
+    );
 
-    assert_eq!(order.phases(), [move_phase(&[], &[changed])]);
+    assert_eq!(order.phases(), [move_phase(&["input"], &[changed])]);
 }
 
 #[test]
@@ -566,20 +578,28 @@ fn a_move_phase_drains_only_the_units_the_move_moves() {
 /// node reads has nothing to do with its name.
 const GENERATED_RELAYS: [&str; 6] = ["r0", "r1", "r2", "r3", "r4", "r5"];
 
-/// A running graph without a loop, and the nodes of it an alteration affects, or a planned move
-/// moves.
+/// A running graph without a loop, the nodes of it an alteration affects, or a planned move moves,
+/// and the nodes the change that moves them creates.
 struct GeneratedAlteration {
     domain: ScheduledDomain,
     schedule: DomainSchedule,
     affected: Vec<NodeRef>,
+    /// The nodes only the changed domain has.
+    created: Vec<NodeRef>,
+    /// The domain once the change is in place, where the affected and the created nodes share one
+    /// placement group.
+    changed: ScheduledDomain,
 }
 
 impl GeneratedAlteration {
-    /// Up to seven nodes, each a junction of one or two inputs with a route and perhaps an error
-    /// arm of its own, or a generator. Any of them may be affected.
+    /// Up to seven nodes, each a junction of one or two inputs or an ingestor, with a route and
+    /// perhaps an error arm of its own, or a generator. The change may leave any of them alone,
+    /// affect it or create it.
     fn draw(entropy: &mut Entropy<'_>) -> Self {
         let mut models = GENERATED_RELAYS.map(|name| relay(name, "rec")).to_vec();
+        let mut changed_models = models.clone();
         let mut affected = Vec::new();
+        let mut created = Vec::new();
         for index in 0..entropy.count(7) {
             let name = format!("n{index}");
             let [first, second] = [(); 2].map(|()| entropy.index(nonzero!(5_usize)));
@@ -590,8 +610,19 @@ impl GeneratedAlteration {
                 .skip(1)
                 .collect::<Vec<_>>();
             let into = Self::pick(entropy, &later);
-            let model = match entropy.byte() % 4 {
+            let model = match entropy.byte() % 5 {
                 0 => Self::generator(&name, GENERATED_RELAYS[first], into),
+                4 => {
+                    let Model::Ingestor(mut model) =
+                        ingestor(&name, GENERATED_RELAYS[first], "codec", "client")
+                    else {
+                        unreachable!("the fixture builds an ingestor");
+                    };
+                    if entropy.flag() {
+                        model.error_arms = arms_sending_to(into);
+                    }
+                    Model::Ingestor(model)
+                }
                 shape => {
                     let inputs = if shape < 3 {
                         vec![GENERATED_RELAYS[first], GENERATED_RELAYS[second]]
@@ -608,16 +639,32 @@ impl GeneratedAlteration {
                     Model::Junction(model)
                 }
             };
-            if entropy.flag() {
-                affected.push(model.node_ref());
+            changed_models.push(model.clone());
+            match entropy.byte() % 3 {
+                0 => models.push(model),
+                1 => {
+                    affected.push(model.node_ref());
+                    models.push(model);
+                }
+                _ => created.push(model.node_ref()),
             }
-            models.push(model);
         }
         let domain = scheduled_domain(named("generated"), models);
+        let mut together = affected.clone();
+        together.extend(created.iter().cloned());
+        let mut placement_groups = Vec::new();
+        if together.len() > 1 {
+            placement_groups.push(PlacementGroup {
+                members: single_units(&together),
+            });
+        }
+        let changed = grouped_domain(named("generated"), changed_models, placement_groups);
         Self {
             schedule: domain.schedule.clone(),
             domain,
             affected,
+            created,
+            changed,
         }
     }
 
@@ -733,11 +780,12 @@ impl GeneratedAlteration {
 }
 
 /// A hold empties every affected node without one of them ever waiting at a relay the hold has
-/// closed. Each phase drains nodes that can take nothing more in and whose rows reach no relay
-/// closed so far, and once the phases are over no affected node is left whose rows reach a relay
-/// the whole hold closes. No order needs fewer phases, since every later phase waits for a node of
-/// the phase before it. A planned move of the same nodes keeps that safety with its own held relays
-/// and narrower phases, which `check_move_of_the_same_nodes` states.
+/// closed. The affected ingestors drain first, before any relay closes. Each later phase drains
+/// nodes that can take nothing more in and whose rows reach no relay closed so far, and once the
+/// phases are over no affected node is left whose rows reach a relay the whole hold closes. No order
+/// needs fewer phases, since every later phase waits for a node of the phase before it. A planned
+/// move of the same nodes keeps that safety with its own held relays and narrower phases, which
+/// `check_move_of_the_same_nodes` states.
 #[test]
 fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay() {
     bolero::check!()
@@ -757,8 +805,30 @@ fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay()
             let order = plan.hold_order(Some(&alteration.schedule));
             let mut closed = BTreeSet::new();
             let mut drained = BTreeSet::new();
+            let mut phases = order.phases().iter();
+            let mut ingestors = BTreeSet::new();
+            for node in &alteration.affected {
+                if node.kind == ModelKind::Ingestor {
+                    ingestors.insert(node.clone());
+                }
+            }
+            if !ingestors.is_empty() && !held.is_empty() {
+                let first = phases.next();
+                let first = first.assured("a hold of an ingestor drains it in a phase of its own");
+                assert!(
+                    first.relays().is_empty(),
+                    "{order:?} closes a relay before its ingestors have drained"
+                );
+                let drains = first
+                    .targets()
+                    .entities()
+                    .into_iter()
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(drains, ingestors, "{order:?} drains the ingestors first");
+                drained.extend(ingestors);
+            }
             let mut before = None::<BTreeSet<RelayName>>;
-            for phase in order.phases() {
+            for phase in phases {
                 assert!(!phase.relays().is_empty(), "{order:?} closes nothing once");
                 for relay in phase.relays() {
                     assert!(held.contains(relay), "{order:?} closes {relay:?} unplanned");
@@ -795,24 +865,39 @@ fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay()
         });
 }
 
-/// A planned move of the affected nodes empties every one of them without one ever waiting at a
-/// relay its hold has closed, and no phase holds more than the move does. Each phase drains moved
-/// nodes that take nothing more in, from a closed relay or from one only moved nodes drained before
-/// write into, and whose rows reach no relay closed so far; it closes only relays one of those nodes
-/// reads, and only their moved units. Once the phases are over no moved node is left whose rows
-/// reach a relay the whole hold closes.
+/// A planned move of the affected nodes, which the creation of the created ones sets off, empties
+/// every affected node without one ever waiting at a relay its hold has closed, and no phase holds
+/// more than the move does. The hold covers the whole placement group of the moved units, and
+/// nothing of it the running graph lacks. Each phase drains moved nodes that take nothing more in,
+/// from a closed relay or from one only moved nodes drained before write into, and whose rows reach
+/// no relay closed so far; it closes only relays one of those nodes reads, and only their moved
+/// units. Once the phases are over no moved node is left whose rows reach a relay the whole hold
+/// closes.
 fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
     let units = single_units(&alteration.affected);
     let plan = EntityGatePlan::for_ownership_handoff(
         Some(&alteration.domain),
-        Some(&alteration.domain),
-        units.clone(),
+        Some(&alteration.changed),
+        units.first().cloned(),
     );
     let units = units.into_iter().collect::<BTreeSet<_>>();
+    assert_eq!(
+        plan.targets(),
+        &EntityGateTargets::Units(units.iter().cloned().collect()),
+        "a move holds the running members of the groups it moves and nothing else"
+    );
     let held = plan.relays().iter().cloned().collect::<BTreeSet<_>>();
     assert_eq!(held, alteration.relays_a_move_holds());
 
     let order = plan.hold_order(Some(&alteration.schedule));
+    let mut with_created = units.clone();
+    with_created.extend(single_units(&alteration.created));
+    let with_created = with_created.into_iter().collect::<Vec<_>>();
+    assert_eq!(
+        EntityHoldOrder::plan_move(&alteration.schedule, &with_created, plan.relays()),
+        order,
+        "a node the running graph lacks has no place in the order"
+    );
     let mut closed = BTreeSet::new();
     let mut drained = BTreeSet::new();
     for phase in order.phases() {
@@ -820,6 +905,12 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
             panic!("{order:?} holds whole nodes in a move of units");
         };
         let nodes = phase.targets().entities();
+        if nodes.iter().any(|node| node.kind == ModelKind::Ingestor) {
+            assert!(
+                drained.is_empty() && phase.relays().is_empty(),
+                "{order:?} closes a relay before a moved ingestor has drained"
+            );
+        }
         for target in targets {
             assert!(
                 units.contains(target),

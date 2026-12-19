@@ -108,8 +108,8 @@ impl EntityHoldOrder {
     /// - The moved ingestors drain first only when their rows reach a relay the move holds. Every
     ///   other one drains under the whole hold.
     ///
-    /// A moved unit of a node `existing` does not run, which the change that moves it creates,
-    /// holds nothing yet, so no phase drains it.
+    /// The order names only nodes `existing` runs: a node it lacks has delivered nothing, so no
+    /// phase waits for it.
     pub(crate) fn plan_move(
         existing: &DomainSchedule,
         moved: &[NodeUnitRef],
@@ -120,24 +120,19 @@ impl EntityHoldOrder {
         }
         let flow = RecordFlow::of(existing);
         let leading = flow.relays_leading_into(held);
-        let mut ingestors = BTreeSet::new();
+        let mut moved_ingestors = BTreeSet::new();
         let mut nodes = BTreeSet::new();
         for unit in moved {
-            let entity = &unit.node;
-            if entity.kind != ModelKind::Ingestor {
-                nodes.insert(entity);
-                continue;
+            if unit.node.kind == ModelKind::Ingestor {
+                moved_ingestors.insert(&unit.node);
+            } else {
+                nodes.insert(&unit.node);
             }
-            // A change that creates an ingestor can move the units it is placed with, and the
-            // handoff then names the new ingestor's units too. The domain runs nothing of it yet,
-            // so it has nothing to drain.
-            let Some(access) = flow.access_if_scheduled(entity) else {
-                continue;
-            };
-            for write in &access.writes {
-                if leading.contains(write.relay) {
-                    ingestors.insert(entity.clone());
-                }
+        }
+        let mut ingestors = BTreeSet::new();
+        for writer in flow.writers_into(&leading) {
+            if moved_ingestors.contains(writer) {
+                ingestors.insert(writer.clone());
             }
         }
         let mut drained = Vec::new();

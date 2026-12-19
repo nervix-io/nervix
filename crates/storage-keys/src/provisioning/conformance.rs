@@ -255,7 +255,7 @@ async fn alteration<A: WrappingAuthority>(authority: &A) -> Result<(), Conforman
             Ok(_) => return Err(Report::new(ConformanceFailure::AlteredOpened)),
             Err(report) => match *report.current_context() {
                 AuthorityError::DidNotOpen | AuthorityError::MalformedWrappedSecret { .. } => {}
-                refusal @ AuthorityError::Unavailable { .. } => {
+                refusal @ (AuthorityError::Unavailable { .. } | AuthorityError::Unverified) => {
                     return Err(report
                         .change_context(ConformanceFailure::AlteredRefusedWrongly { refusal }));
                 }

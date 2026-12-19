@@ -93,14 +93,24 @@ impl<'schedule> RecordFlow<'schedule> {
 
     /// What `node`, one of this schedule's, reads and writes.
     pub(super) fn access(&self, node: &NodeRef) -> &RelayAccess<'schedule> {
-        self.access_if_scheduled(node)
+        self.nodes
+            .get(node)
             .verified("every node an order of this flow names is a node of its schedule")
     }
 
-    /// What `node` reads and writes, or nothing when this schedule has no such node, such as a node
-    /// the change that reads this flow creates.
-    pub(super) fn access_if_scheduled(&self, node: &NodeRef) -> Option<&RelayAccess<'schedule>> {
-        self.nodes.get(node)
+    /// Every node that writes rows into one of `relays`, whichever way it writes them.
+    pub(super) fn writers_into(&self, relays: &BTreeSet<&RelayName>) -> BTreeSet<&NodeRef> {
+        let mut writers = BTreeSet::new();
+        for (node, access) in &self.nodes {
+            if access
+                .writes
+                .iter()
+                .any(|write| relays.contains(write.relay))
+            {
+                writers.insert(node);
+            }
+        }
+        writers
     }
 
     /// Every relay rows travel on from into one of `held`, through any number of nodes, and `held`
