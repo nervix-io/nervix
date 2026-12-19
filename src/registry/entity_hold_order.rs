@@ -107,6 +107,9 @@ impl EntityHoldOrder {
     ///   of it drains before it closes.
     /// - The moved ingestors drain first only when their rows reach a relay the move holds. Every
     ///   other one drains under the whole hold.
+    ///
+    /// A moved unit of a node `existing` does not run, which the change that moves it creates,
+    /// holds nothing yet, so no phase drains it.
     pub(crate) fn plan_move(
         existing: &DomainSchedule,
         moved: &[NodeUnitRef],
@@ -125,7 +128,13 @@ impl EntityHoldOrder {
                 nodes.insert(entity);
                 continue;
             }
-            for write in &flow.access(entity).writes {
+            // A change that creates an ingestor can move the units it is placed with, and the
+            // handoff then names the new ingestor's units too. The domain runs nothing of it yet,
+            // so it has nothing to drain.
+            let Some(access) = flow.access_if_scheduled(entity) else {
+                continue;
+            };
+            for write in &access.writes {
                 if leading.contains(write.relay) {
                     ingestors.insert(entity.clone());
                 }

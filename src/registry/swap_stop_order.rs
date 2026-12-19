@@ -93,9 +93,14 @@ impl<'schedule> RecordFlow<'schedule> {
 
     /// What `node`, one of this schedule's, reads and writes.
     pub(super) fn access(&self, node: &NodeRef) -> &RelayAccess<'schedule> {
-        self.nodes
-            .get(node)
+        self.access_if_scheduled(node)
             .verified("every node an order of this flow names is a node of its schedule")
+    }
+
+    /// What `node` reads and writes, or nothing when this schedule has no such node, such as a node
+    /// the change that reads this flow creates.
+    pub(super) fn access_if_scheduled(&self, node: &NodeRef) -> Option<&RelayAccess<'schedule>> {
+        self.nodes.get(node)
     }
 
     /// Every relay rows travel on from into one of `held`, through any number of nodes, and `held`

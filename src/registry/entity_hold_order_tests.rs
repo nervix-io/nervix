@@ -509,6 +509,29 @@ fn moved_ingestors_drain_first_only_when_their_rows_reach_the_hold() {
     );
 }
 
+/// A change that creates an ingestor can move units of the nodes it shares a placement group with,
+/// and the ownership handoff then names the new ingestor's units among the moved ones. The domain
+/// runs nothing of that ingestor yet, so the move drains only the nodes the domain runs.
+#[test]
+fn a_move_drains_nothing_of_a_node_the_domain_does_not_run_yet() {
+    let created = node(ModelKind::Ingestor, "source");
+    let changed = node(ModelKind::Junction, "changed");
+    let (domain, models) = example_graph_models(
+        "created",
+        &format!(
+            "{BASE}{KEPT}
+             CREATE JUNCTION changed FROM input UNPARAMETRIZED
+               TO aside INHERIT ALL FLUSH IMMEDIATE;"
+        ),
+    );
+    let schedule = scheduled(domain, models);
+    let moved = single_units(&[created, changed.clone()]);
+
+    let order = EntityHoldOrder::plan_move(&schedule, &moved, &relays(&["aside"]));
+
+    assert_eq!(order.phases(), [move_phase(&[], &[changed])]);
+}
+
 #[test]
 fn a_move_phase_drains_only_the_units_the_move_moves() {
     let changed = node(ModelKind::Junction, "changed");
