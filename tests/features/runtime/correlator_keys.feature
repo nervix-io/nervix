@@ -96,7 +96,8 @@ Feature: Correlator keys
     And endpoint request "north eu payment" answers HTTP 200 with "completed" cause "none"
     And endpoint request "north us payment" answers HTTP 200 with "completed" cause "none"
     And within "30s" client "reader" sees correlator "pay_orders_by_key" hold 2 rows
-    And the last processor state counts 2 rows in 1 branches
+    # Both waiting records are eu's; the us branch still runs, holding nothing, until its TTL.
+    And the last processor state counts 2 rows in 2 branches
     # Each waiting record shows the key it waits under beside its own fields.
     And the last processor state section "left" rows match
       """

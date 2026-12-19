@@ -883,14 +883,14 @@ fn apply_batch_rejects_a_correlation_key_side_whose_construction_does_not_fit_th
             "INHERIT count SET value = right.value",
             "INHERIT value, count",
             nervix_models::CorrelatorSide::Left,
-            "unavailable in the left side of a correlator key",
+            "unavailable in the LEFT side of a correlator key",
         ),
         (
             "the processor input",
             "INHERIT value, count",
             "INHERIT count SET value = input.value",
             nervix_models::CorrelatorSide::Right,
-            "unavailable in the right side of a correlator key",
+            "unavailable in the RIGHT side of a correlator key",
         ),
         (
             "a sensitive value in a field the key does not declare sensitive",

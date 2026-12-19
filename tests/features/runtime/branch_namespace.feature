@@ -131,7 +131,7 @@ Feature: Branch namespace
           WHERE output.total > 0
           FLUSH IMMEDIATE;
       """
-    And these Plexus commands fail with "is unavailable in the left side of a correlator key. Use left or output"
+    And these Plexus commands fail with "is unavailable in the LEFT side of a correlator key. Use left or output"
       """
       CREATE CORRELATOR ambiguous_scope
         LEFT FROM left_records

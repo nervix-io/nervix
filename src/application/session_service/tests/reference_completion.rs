@@ -34,9 +34,9 @@ const INGESTOR: &str = "CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE N
                         BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE";
 const EMITTER: &str = "CREATE KAFKA TOPIC EMITTER sink FROM readings TO broker TOPIC 'events' \
                        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s";
-const CORRELATOR: &str = "CREATE CORRELATOR pairs LEFT FROM readings RIGHT FROM labels CORRELATE \
-                          WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION \
-                          TIMEOUT";
+const CORRELATOR: &str = "CREATE CORRELATOR pairs LEFT FROM readings RIGHT FROM labels \
+                          CORRELATE BY SCHEMA reading_key LEFT INHERIT id RIGHT INHERIT \
+                          id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT";
 
 /// Queues, in one open transaction, schemas, a parametrizer, relays on and off it, one with
 /// materialized state on each side of it, one whose schema `reading` is compatible with but not

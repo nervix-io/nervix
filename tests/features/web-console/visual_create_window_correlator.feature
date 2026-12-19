@@ -489,6 +489,7 @@ Feature: Web console visual window processor and correlator creation
       CREATE UNPACED DOMAIN {{home}}_other;
       CREATE SCHEMA visual_stale_order (order_id STRING);
       CREATE SCHEMA visual_stale_payment (order_id STRING, amount I64);
+      CREATE SCHEMA visual_stale_key (order_id STRING);
       CREATE RELAY visual_stale_orders SCHEMA visual_stale_order UNPARAMETRIZED;
       CREATE RELAY visual_stale_payments SCHEMA visual_stale_payment UNPARAMETRIZED;
       CREATE RELAY visual_stale_unpaid SCHEMA visual_stale_order UNPARAMETRIZED;
@@ -499,6 +500,7 @@ Feature: Web console visual window processor and correlator creation
       """
       CREATE SCHEMA visual_stale_order (order_id STRING);
       CREATE SCHEMA visual_stale_payment (order_id STRING, amount I64);
+      CREATE SCHEMA visual_stale_key (order_id STRING);
       CREATE RELAY visual_stale_orders SCHEMA visual_stale_order UNPARAMETRIZED;
       CREATE RELAY visual_stale_payments SCHEMA visual_stale_payment UNPARAMETRIZED;
       CREATE RELAY visual_stale_unpaid SCHEMA visual_stale_order UNPARAMETRIZED;
@@ -517,7 +519,11 @@ Feature: Web console visual window processor and correlator creation
     And selector ".create-processor-right-input .create-choice-search" is filled with "visual_stale_payments"
     Then selector ".create-processor-right-input [data-value='visual_stale_payments']" exists
     When selector ".create-processor-right-input [data-value='visual_stale_payments']" is clicked
-    And selector ".create-correlate-where" is filled with "left.order_id = right.order_id"
+    And selector ".create-correlator-key-schema .create-choice-search" is filled with "visual_stale_key"
+    Then selector ".create-correlator-key-schema [data-value='visual_stale_key']" exists
+    When selector ".create-correlator-key-schema [data-value='visual_stale_key']" is clicked
+    And selector ".create-correlate-left-inherit" is filled with "order_id"
+    And selector ".create-correlate-right-inherit" is filled with "order_id"
     And selector ".create-correlator-match [data-match='earliest']" is clicked
     And selector ".create-correlator-max-time" is filled with "10s"
     And selector ".create-correlator-left-timeout [data-timeout='send']" is clicked
@@ -547,8 +553,9 @@ Feature: Web console visual window processor and correlator creation
     When selector ".create-scope-change" is clicked
     Then selector ".create-scope" contains "{{home}}_other"
     And selector ".create-name" has value "visual_stale_correlator"
-    And selector ".create-correlate-where" has value "left.order_id = right.order_id"
-    # Every relay the draft selected belongs to the previous domain, so each must be chosen again.
+    And selector ".create-correlate-left-inherit" has value "order_id"
+    And selector ".create-correlate-right-inherit" has value "order_id"
+    # Every relay and the key schema the draft selected belong to the previous domain, so each must be chosen again.
     When selector ".create-submit" is clicked
     Then selector ".create-validation" contains "LEFT FROM input 1: the relay belongs to a changed context"
     When selector ".create-processor-input .create-choice-search" is filled with "visual_stale_orders"
@@ -559,6 +566,11 @@ Feature: Web console visual window processor and correlator creation
     When selector ".create-processor-right-input .create-choice-search" is filled with "visual_stale_payments"
     Then selector ".create-processor-right-input [data-value='visual_stale_payments']" exists
     When selector ".create-processor-right-input [data-value='visual_stale_payments']" is clicked
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "CORRELATE BY key schema"
+    When selector ".create-correlator-key-schema .create-choice-search" is filled with "visual_stale_key"
+    Then selector ".create-correlator-key-schema [data-value='visual_stale_key']" exists
+    When selector ".create-correlator-key-schema [data-value='visual_stale_key']" is clicked
     And selector ".create-submit" is clicked
     Then selector ".create-validation" contains "The left timeout relay belongs to a changed context"
     When selector ".create-correlator-left-timeout-relay .create-choice-search" is filled with "visual_stale_unpaid"
@@ -577,6 +589,7 @@ Feature: Web console visual window processor and correlator creation
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_follow_order (order_id STRING);
       CREATE SCHEMA visual_follow_payment (order_id STRING, amount I64);
+      CREATE SCHEMA visual_follow_key (order_id STRING);
       CREATE RELAY visual_follow_orders SCHEMA visual_follow_order UNPARAMETRIZED;
       CREATE RELAY visual_follow_payments SCHEMA visual_follow_payment UNPARAMETRIZED;
       CREATE RELAY visual_follow_unpaid SCHEMA visual_follow_order UNPARAMETRIZED;
@@ -598,7 +611,11 @@ Feature: Web console visual window processor and correlator creation
     And selector ".create-processor-right-input .create-choice-search" is filled with "visual_follow_payments"
     Then selector ".create-processor-right-input [data-value='visual_follow_payments']" exists
     When selector ".create-processor-right-input [data-value='visual_follow_payments']" is clicked
-    And selector ".create-correlate-where" is filled with "left.order_id = right.order_id"
+    And selector ".create-correlator-key-schema .create-choice-search" is filled with "visual_follow_key"
+    Then selector ".create-correlator-key-schema [data-value='visual_follow_key']" exists
+    When selector ".create-correlator-key-schema [data-value='visual_follow_key']" is clicked
+    And selector ".create-correlate-left-inherit" is filled with "order_id"
+    And selector ".create-correlate-right-inherit" is filled with "order_id"
     And selector ".create-correlator-match [data-match='latest']" is clicked
     And selector ".create-correlator-max-time" is filled with "30s"
     And selector ".create-correlator-left-timeout [data-timeout='send']" is clicked
