@@ -1003,7 +1003,10 @@ impl DrainWatch {
     pub fn move_step(&self) -> Option<&MoveStep> {
         match self {
             Self::Entity(request) => request.operation.move_step(),
-            Self::PausedDomain(_) | Self::BackupCut(_) | Self::DropReport(_) => None,
+            Self::PausedDomain(_)
+            | Self::BackupCut(_)
+            | Self::DropReport(_)
+            | Self::PartitionTransition(_) => None,
         }
     }
 
