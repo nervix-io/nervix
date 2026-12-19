@@ -6,9 +6,11 @@
 //! - **Must not know.** Plexus parsing, semantic Models or cluster scheduling policy.
 
 use error_stack::{Report, ResultExt as _};
+use nervix_branches::{BranchLifetime, StateOpening, StateRemoval};
 use nervix_models::DiscardedWorkKind;
 
 use super::*;
+use crate::runtime::window_state::WindowSnapshotError;
 
 #[cfg_attr(
     nervix_lint,
@@ -461,21 +463,84 @@ impl RelayProcessorNode {
         }
     }
 
-    /// Begin a new window lifetime without rows or panes from an earlier appearance of its key.
-    /// Eviction also uses this before publishing the final empty checkpoint.
-    pub(super) fn reset_window_state(&mut self) {
-        if let RelayProcessorOperationNode::WindowProcessor {
+    /// Begin the state of a branch the unit has just created for its key, as
+    /// [`BranchLifetime::beginning`] decides: a deduplicator's keys, a window's rows or an
+    /// inferencer's tensors that another lifetime of the key published are withdrawn, a higher
+    /// number included, and the branch keeps what its own lifetime published. A unit restored from
+    /// a list of branches older than the key's present branch creates that branch again, and the
+    /// branch continues from the state it saved.
+    pub(super) fn begin_branch_state(
+        &mut self,
+        executor: &Executor,
+    ) -> error_stack::Result<(), WindowSnapshotError> {
+        match &mut self.operation {
+            RelayProcessorOperationNode::Deduplicator { keyspace, .. } => {
+                keyspace.begin_with_branch();
+            }
+            RelayProcessorOperationNode::WindowProcessor {
+                plan,
+                state,
+                replicated_state,
+                continued_from,
+                ..
+            } => {
+                let lifetime = BranchLifetime::new(Some(state.incarnation));
+                let published = replicated_state.published_lifetime(executor)?;
+                if let StateOpening::Withdraw = lifetime.beginning(published) {
+                    *state = WindowProcessorState::new(plan, state.incarnation);
+                    *continued_from = None;
+                    replicated_state.generations.mark_live_dirty();
+                }
+            }
+            RelayProcessorOperationNode::Inferencer { session, .. } => {
+                if let Some(carried) = session.carried() {
+                    carried.begin();
+                }
+            }
+            RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::Reorderer { .. }
+            | RelayProcessorOperationNode::Correlator { .. }
+            | RelayProcessorOperationNode::WasmProcessor { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// End the window of a branch the partition removed: drop its rows and, as
+    /// [`BranchLifetime::removal`] decides, withdraw the window the key published, so the branch's
+    /// last copy is empty. A window a later lifetime of the key published lives on with that
+    /// lifetime, and nothing of this branch is published over it.
+    ///
+    /// A published lifetime that cannot be read leaves the window withdrawn, as a removal did
+    /// before branch lifetimes were compared, and is returned for the caller to report.
+    pub(super) fn remove_window_state(
+        &mut self,
+        executor: &Executor,
+    ) -> error_stack::Result<(), WindowSnapshotError> {
+        let RelayProcessorOperationNode::WindowProcessor {
             plan,
             state,
             replicated_state,
             continued_from,
             ..
         } = &mut self.operation
-        {
-            *state = WindowProcessorState::new(plan, state.incarnation);
-            *continued_from = None;
-            replicated_state.generations.mark_live_dirty();
+        else {
+            return Ok(());
+        };
+        *state = WindowProcessorState::new(plan, state.incarnation);
+        *continued_from = None;
+        let lifetime = BranchLifetime::new(Some(state.incarnation));
+        let published = match replicated_state.published_lifetime(executor) {
+            Ok(published) => published,
+            Err(error) => {
+                replicated_state.generations.mark_live_dirty();
+                return Err(error);
+            }
+        };
+        match lifetime.removal(published) {
+            StateRemoval::Withdraw => replicated_state.generations.mark_live_dirty(),
+            StateRemoval::Leave => replicated_state.generations.discard_live_changes(),
         }
+        Ok(())
     }
 
     /// When this window continued from a running copy as its branch was built, the domain time the
@@ -487,14 +552,6 @@ impl RelayProcessorNode {
             return None;
         };
         continued_from.take()
-    }
-
-    /// Begin a deduplicator branch the partition has just created, without the keys another
-    /// lifetime of its key left behind.
-    pub(super) fn begin_deduplicator_state(&mut self) {
-        if let RelayProcessorOperationNode::Deduplicator { keyspace, .. } = &mut self.operation {
-            keyspace.begin_with_branch();
-        }
     }
 
     /// End the deduplicator of a branch the partition removed: drop its keys, and publish that none
@@ -2311,7 +2368,7 @@ impl RelayProcessorNode {
         match &mut self.operation {
             RelayProcessorOperationNode::Inferencer { session, .. } => {
                 if let Some(carried) = session.carried() {
-                    carried.publish();
+                    carried.checkpoint();
                 }
                 Ok(())
             }

@@ -8,6 +8,7 @@ use std::{io::Write, mem::MaybeUninit, time::Duration};
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_branches::{BranchLifetime, StateOpening, StateRemoval};
 use nervix_execution::{Cancellation, Executor};
 use nervix_expiry_map::ExpiryMap;
 use nervix_models::{ModelName, Timestamp};
@@ -187,13 +188,9 @@ impl PublishedKeys {
         }
     }
 
-    /// Whether the keys belong to a lifetime of their branch key that began after the lifetime
-    /// `incarnation`. A partition numbers the lifetimes of its branches in the order they begin.
-    fn began_after(&self, incarnation: Option<u64>) -> bool {
-        match (self.incarnation, incarnation) {
-            (Some(published), Some(incarnation)) => published > incarnation,
-            (Some(_), None) | (None, _) => false,
-        }
+    /// The lifetime of the branch key the keys belong to.
+    fn lifetime(&self) -> BranchLifetime {
+        BranchLifetime::new(self.incarnation)
     }
 }
 
@@ -565,25 +562,30 @@ impl ReplicatedDeduplicatorState {
     /// Build the keyspace a branch task owns from the keys published last, for the branch lifetime
     /// `incarnation`.
     ///
-    /// A branch continues only from keys its own lifetime published. Keys an earlier lifetime of
-    /// its key left behind, in a checkpoint written before the partition removed that branch, are
+    /// The keys follow the lifetimes of their branch key as [`BranchLifetime::opening`] decides. A
+    /// branch continues only from keys its own lifetime published. Keys an earlier lifetime of its
+    /// key left behind, in a checkpoint written before the partition removed that branch, are
     /// withdrawn, so nothing reads them as this branch's. Keys of a later lifetime stay as they
     /// are: a unit restored from a branch list saved before the key's present branch began finds
     /// them under the branch that one replaced, and the present branch continues from them once the
-    /// unit follows its partition. No partition removes unparametrized work, so it continues from
-    /// whatever keys it finds.
+    /// unit follows its partition. Unparametrized work names no lifetime, and no partition removes
+    /// it, so it continues from the keys it finds.
     pub(super) fn keyspace(state: &Arc<Self>, incarnation: u64) -> DeduplicatorKeyspace {
         let incarnation = state.placement.branch_key.as_ref().map(|_| incarnation);
         let published = state.generations.load();
         let mut recent_keys = ExpiryMap::new();
-        if published.value.incarnation == incarnation {
-            for published_key in &published.value.keys {
-                // Published keys come from one keyspace or one decoded snapshot, and each of those
-                // holds a key once, so every key is new to the keyspace rebuilt from them.
-                recent_keys.insert_shared(published_key.key.clone(), published_key.seen_at);
+        match BranchLifetime::new(incarnation).opening(published.value.lifetime()) {
+            StateOpening::Continue => {
+                for published_key in &published.value.keys {
+                    // Published keys come from one keyspace or one decoded snapshot, and each of
+                    // those holds a key once, so every key is new to the keyspace rebuilt from them.
+                    recent_keys.insert_shared(published_key.key.clone(), published_key.seen_at);
+                }
             }
-        } else if !published.value.began_after(incarnation) {
-            state.withdraw_keys();
+            StateOpening::Withdraw => {
+                state.withdraw_keys();
+            }
+            StateOpening::Leave => {}
         }
         let mut keyspace = DeduplicatorKeyspace {
             state: state.clone(),
@@ -786,11 +788,19 @@ impl DeduplicatorKeyspace {
         self.state.publish_with_memory(published, held, index);
     }
 
+    /// The lifetime of the branch key this keyspace belongs to.
+    fn lifetime(&self) -> BranchLifetime {
+        BranchLifetime::new(self.incarnation)
+    }
+
     /// Begin with a branch the partition has just created. Every other lifetime of its key has
     /// ended, so keys one of them left behind are withdrawn, also those under a higher number: a
-    /// partition that lost its branches numbers them anew.
+    /// partition that lost its branches numbers them anew ([`BranchLifetime::beginning`]).
     pub(super) fn begin_with_branch(&mut self) {
-        if self.state.generations.load().value.incarnation != self.incarnation {
+        let beginning = self
+            .lifetime()
+            .beginning(self.state.generations.load().value.lifetime());
+        if let StateOpening::Withdraw = beginning {
             self.state.withdraw_keys();
         }
     }
@@ -799,14 +809,17 @@ impl DeduplicatorKeyspace {
     ///
     /// The publication takes the next revision, so it replaces every copy of the keys this node
     /// saved or offered to a replica, and the next lifetime of the branch key publishes after it.
-    /// Keys a later lifetime of the branch key published are not this branch's to withdraw.
+    /// Keys a later lifetime of the branch key published are not this branch's to withdraw
+    /// ([`BranchLifetime::removal`]).
     pub(super) fn remove_with_branch(&mut self) {
         self.recent_keys = ExpiryMap::new();
         self.index_capacity = 0;
         self.measure_index();
         self.state.generations.discard_live_changes();
-        let published = self.state.generations.load();
-        if !published.value.began_after(self.incarnation) {
+        let removal = self
+            .lifetime()
+            .removal(self.state.generations.load().value.lifetime());
+        if let StateRemoval::Withdraw = removal {
             self.state.withdraw_keys();
         }
     }

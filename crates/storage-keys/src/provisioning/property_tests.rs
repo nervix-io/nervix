@@ -1,7 +1,8 @@
 //! Bounded properties of provisioning's representations: the wrapped metadata document round trips
 //! exactly and refuses malformed input without panicking, the providers configuration reads back
 //! every declared provider and key exactly and refuses malformed input, and two associations share
-//! an encoding exactly when they are equal. Every generator covers each kind of authority.
+//! an encoding exactly when they are equal. Every generator covers each kind of authority, and a
+//! Cloud KMS document carries the key version that wrapped its secret.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -12,9 +13,11 @@ use super::{
     aws_kms::{AwsKmsProvider, AwsRegion, AwsTrust},
     azure::{AzureAlgorithm, AzureIdentity, AzureKeyId},
     config::{ProviderDeclaration, ProvidersConfig},
+    google_cloud_kms::property_tests::GeneratedCryptoKey,
     wrapped::{
-        Association, AuthorityRecord, AwsKmsAlgorithm, Binding, KeyArn, LocalAlgorithm,
-        MAX_DOCUMENT_BYTES, MAX_WRAPPED_SECRET_BYTES, WrappedMetadata, WrappedSecret,
+        Association, AuthorityRecord, AwsKmsAlgorithm, Binding, GoogleAlgorithm, KeyArn,
+        LocalAlgorithm, MAX_DOCUMENT_BYTES, MAX_WRAPPED_SECRET_BYTES, WrappedMetadata,
+        WrappedSecret, WrappedSecretError,
     },
 };
 use crate::{DocumentLimits, Name, document::SecretSource};
@@ -46,29 +49,46 @@ fn spelled(bytes: &[u8], alphabet: &[u8]) -> String {
 #[derive(Debug, bolero::TypeGenerator)]
 enum GeneratedAuthority {
     Local,
-    AwsKms { key_arn: Vec<u8> },
-    Azure { tenant: u128, version: u128 },
+    AwsKms {
+        key_arn: Vec<u8>,
+    },
+    /// A Cloud KMS CryptoKey, in place of the association's key, and the version that wrapped
+    /// the document's secret.
+    Google {
+        key: GeneratedCryptoKey,
+        version: u64,
+    },
+    Azure {
+        tenant: u128,
+        version: u128,
+    },
 }
 
 impl GeneratedAuthority {
     fn record(&self, provider: &str, key: &str) -> Option<AuthorityRecord> {
         let provider = Name::new(provider).ok()?;
-        let key = Name::new(key).ok()?;
         Some(match self {
             Self::Local => AuthorityRecord::Local {
                 provider,
-                key,
+                key: Name::new(key).ok()?,
                 algorithm: LocalAlgorithm::Aes256Kw,
             },
             Self::AwsKms { key_arn } => AuthorityRecord::AwsKms {
                 provider,
-                key,
+                key: Name::new(key).ok()?,
                 key_arn: KeyArn::new(&spelled(key_arn, ARN_CHARACTERS)).ok()?,
                 algorithm: AwsKmsAlgorithm::SymmetricDefault,
             },
+            Self::Google {
+                key: crypto_key, ..
+            } => AuthorityRecord::GoogleCloudKms {
+                provider,
+                key: crypto_key.name()?,
+                algorithm: GoogleAlgorithm::GoogleSymmetricEncryption,
+            },
             Self::Azure { tenant, version } => AuthorityRecord::AzureKeyVault {
                 provider,
-                key,
+                key: Name::new(key).ok()?,
                 tenant: Uuid::from_u128((*tenant).max(1)),
                 kid: AzureKeyId::parse(&format!(
                     "https://vault.example.test/keys/metadata/{version:032x}"
@@ -77,6 +97,22 @@ impl GeneratedAuthority {
                 algorithm: AzureAlgorithm::RsaOaep256,
             },
         })
+    }
+
+    /// `bytes` as the wrapped secret an authority of this kind returns: a Cloud KMS one names the
+    /// version that wrapped it. `None` when the generated version is not one of the key.
+    fn wrapped(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Option<error_stack::Result<WrappedSecret, WrappedSecretError>> {
+        let Self::Google { key, version } = self else {
+            return Some(WrappedSecret::new(bytes));
+        };
+        let key = key.name()?;
+        let version = key
+            .version(&GeneratedCryptoKey::version_name(&key, *version))
+            .ok()?;
+        Some(WrappedSecret::with_version(bytes, version))
     }
 }
 
@@ -97,7 +133,14 @@ fn bolero_wrapped_documents_round_trip_exactly() {
             let Some(association) = generated.association.association() else {
                 return;
             };
-            let Ok(wrapped) = WrappedSecret::new(generated.wrapped.clone()) else {
+            let Some(wrapped) = generated
+                .association
+                .authority
+                .wrapped(generated.wrapped.clone())
+            else {
+                return;
+            };
+            let Ok(wrapped) = wrapped else {
                 assert!(
                     generated.wrapped.is_empty()
                         || generated.wrapped.len() > MAX_WRAPPED_SECRET_BYTES
@@ -558,6 +601,8 @@ fn bolero_malformed_providers_configurations_are_refused_without_panicking() {
                     ProviderDeclaration::Local { keys } => keys.len(),
                     ProviderDeclaration::AwsKms(aws) => aws.keys().len(),
                     ProviderDeclaration::AzureKeyVault { keys, .. } => keys.len(),
+                    // A Cloud KMS provider names its keys on the command line, never here.
+                    ProviderDeclaration::GoogleCloudKms(_) => continue,
                 };
                 assert!(count > 0, "an accepted provider declares a key");
             }
@@ -664,6 +709,7 @@ fn bolero_associations_share_an_encoding_exactly_when_equal() {
                     expected.kind = 3;
                     expected.key_arn = Some(key_arn.as_str().to_owned());
                 }
+                AuthorityRecord::GoogleCloudKms { .. } => expected.kind = 4,
                 AuthorityRecord::AzureKeyVault { tenant, kid, .. } => {
                     expected.kind = 5;
                     expected.azure = Some((*tenant, kid.as_str().to_owned()));

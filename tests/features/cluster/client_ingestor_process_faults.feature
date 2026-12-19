@@ -28,6 +28,11 @@ Feature: Client producers across real node process faults
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_body
         INHERIT ALL
@@ -130,6 +135,11 @@ Feature: Client producers across real node process faults
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_body
         INHERIT ALL
@@ -234,6 +244,11 @@ Feature: Client producers across real node process faults
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_body
         INHERIT ALL

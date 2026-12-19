@@ -316,12 +316,18 @@ pub enum IngestorError {
     /// The external setup prevents this operation. The report retains the typed cause.
     #[error("the external setup for the {connector} ingestor prevents this operation")]
     Misconfigured { connector: &'static str },
+    /// The outside system refused a poll for good, as the statement says of its answer. The
+    /// report retains the typed cause.
+    #[error("the source of the {connector} ingestor refused its poll")]
+    Refused { connector: &'static str },
 }
 
 impl IngestorError {
     pub fn outcome(&self) -> ConnectorOutcome {
         match self {
-            Self::Decode { .. } | Self::Oversized { .. } => ConnectorOutcome::RecordRejection,
+            Self::Decode { .. } | Self::Oversized { .. } | Self::Refused { .. } => {
+                ConnectorOutcome::RecordRejection
+            }
             Self::Misconfigured { .. } => ConnectorOutcome::Misconfiguration,
             Self::Open { .. }
             | Self::Read { .. }
@@ -529,6 +535,26 @@ pub enum IngestorPollAnswer {
     Messages(Vec<IngestorPollMessage>),
     /// One message whose payload is still arriving, for a codec that reads it as it arrives.
     Arriving(ArrivingPollMessage),
+    /// An answer the outside system gave that refuses the poll for good, as the ingestor's
+    /// statement says of it. Polling again on schedule may be answered otherwise.
+    Refused(RefusedPollAnswer),
+}
+
+/// A poll's answer the outside system refused for good: the host offers it to the ingestor's own
+/// error arms as an error of `class` carrying the answer's own `external_code`, with the answer's
+/// body as `error.payload` where the connector could keep it, and takes in nothing of it.
+pub struct RefusedPollAnswer {
+    /// The class the statement gives the answer: `refused`, or `destination_limit`.
+    pub class: nervix_models::RejectedErrorClass,
+    /// What the outside system answered, under an [`IngestorError::Refused`] context.
+    pub cause: Report<IngestorError>,
+    /// The code the outside system answered with, such as an HTTP status.
+    pub external_code: Option<nervix_models::ExternalErrorCode>,
+    /// The answer's body, read whole within the ingestor's bound, or `None` where it was larger
+    /// or could not be read.
+    pub payload: Option<Vec<u8>>,
+    pub headers: RetainedIngestHeaders,
+    pub metadata: RetainedIngestMetadata,
 }
 
 impl IngestorPollAnswer {
@@ -537,6 +563,7 @@ impl IngestorPollAnswer {
         match self {
             Self::Messages(messages) => messages.is_empty(),
             Self::Arriving(_) => false,
+            Self::Refused(_) => true,
         }
     }
 
@@ -544,7 +571,7 @@ impl IngestorPollAnswer {
     /// read it.
     pub fn arrives(&self) -> bool {
         match self {
-            Self::Messages(_) => false,
+            Self::Messages(_) | Self::Refused(_) => false,
             Self::Arriving(_) => true,
         }
     }

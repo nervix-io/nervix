@@ -48,6 +48,7 @@ mod batch;
 mod bytes;
 mod cast;
 mod compiler;
+mod conversion;
 mod count;
 mod datetime;
 mod error;
@@ -85,6 +86,7 @@ pub use compiler::{
     compile_program_with_options_for_relay, compile_program_with_options_for_relays,
     infer_set_expr_types_for_bindings, infer_set_expr_types_for_bindings_with_udfs,
 };
+pub use conversion::{ConversionFailure, Disclosure};
 pub use datetime::{
     DatetimeField, DatetimeFormat, DatetimeParser, DayPadding, FormatDefect, FormatDirective,
     FractionDigits, NameLength, OffsetStyle, Padding, ParseFormat, ParserZoneMismatch,
