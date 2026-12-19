@@ -818,10 +818,11 @@ fn compile_message_error_program(
     if let Some(metadata) = schemas.ingest_metadata
         && let Some(schema) = metadata.arrow_schema()
     {
-        bindings.push(VmCompileBinding::readonly(
-            INGEST_METADATA_NAMESPACE,
-            StdArc::new(schema),
-        ));
+        bindings.push(
+            VmCompileBinding::readonly(INGEST_METADATA_NAMESPACE, StdArc::new(schema))
+                // Ingest metadata is never sensitive, so a conversion error may show its value.
+                .with_sensitivity(VmSchemaSensitivity::empty()),
+        );
     }
     if let Some(partial_output) = schemas.partial_output {
         bindings.push(
@@ -1021,10 +1022,11 @@ pub(super) fn bind_scoped_filter_program(
     } = scope
     {
         if let Some(schema) = metadata.arrow_schema() {
-            bindings.push(VmCompileBinding::readonly(
-                INGEST_METADATA_NAMESPACE,
-                StdArc::new(schema),
-            ));
+            bindings.push(
+                VmCompileBinding::readonly(INGEST_METADATA_NAMESPACE, StdArc::new(schema))
+                    // Ingest metadata is never sensitive, so a conversion error may show its value.
+                    .with_sensitivity(VmSchemaSensitivity::empty()),
+            );
         }
         local_namespaces.insert(INGEST_PAYLOAD_NAMESPACE.to_string());
         if let Some(binding) = ingestor_payload_binding(payload, parsed) {
@@ -1108,10 +1110,11 @@ pub(super) fn bind_ingestor_measure_program(
         output.clone(),
     )];
     if let Some(schema) = metadata.arrow_schema() {
-        bindings.push(VmCompileBinding::readonly(
-            INGEST_METADATA_NAMESPACE,
-            StdArc::new(schema),
-        ));
+        bindings.push(
+            VmCompileBinding::readonly(INGEST_METADATA_NAMESPACE, StdArc::new(schema))
+                // Ingest metadata is never sensitive, so a conversion error may show its value.
+                .with_sensitivity(VmSchemaSensitivity::empty()),
+        );
     }
     if let Some(binding) = ingestor_payload_binding(payload, parsed) {
         bindings.push(binding);
@@ -1930,10 +1933,11 @@ pub(super) fn bind_ingestor_filter_map_program(
     ];
     let writable_namespaces = HashSet::from_iter(["input".to_string(), "output".to_string()]);
     if let Some(metadata_schema) = metadata.arrow_schema() {
-        bindings.push(VmCompileBinding::readonly(
-            INGEST_METADATA_NAMESPACE,
-            StdArc::new(metadata_schema),
-        ));
+        bindings.push(
+            VmCompileBinding::readonly(INGEST_METADATA_NAMESPACE, StdArc::new(metadata_schema))
+                // Ingest metadata is never sensitive, so a conversion error may show its value.
+                .with_sensitivity(VmSchemaSensitivity::empty()),
+        );
     }
     if let Some(binding) = ingestor_payload_binding(payload, parsed) {
         bindings.push(binding);

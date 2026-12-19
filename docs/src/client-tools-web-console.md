@@ -279,12 +279,21 @@ share a name. The preview and submitted command come from the completed semantic
 canonical renderer, just as they do for the earlier forms.
 
 A parametrizer form selects an internal key schema from a server-backed, searchable, paged list,
-then requires a TTL and a positive maximum branch count for the whole parametrizer, at least its
-partition count, since every partition holds its share of it. The preview includes
-`MAX BRANCHES <n> EVICT LRU`. The partition count starts at 1 and accepts a whole number from 1
-through 65535. The preview omits `PARTITIONS 1` as `SHOW CREATE PARAMETRIZER` does. The schema list
-uses the draft's captured domain and the session's attached transaction prefix, so a schema staged
-earlier in the same transaction is selectable. Changing the captured domain keeps a previous
+then requires a TTL and a positive maximum branch count for the whole parametrizer. The preview
+includes `MAX BRANCHES <n> EVICT LRU`. Its **Partitions** choice offers every declaration of
+[Declaring Partitions](partitioned-branches.md#declaring-partitions): **COUNT** writes
+`PARTITIONS <count>`, and Nervix places each key in a partition itself; **INHERITED** writes
+`PARTITIONS INHERITED`, and the Kafka or Pulsar producer places each record's key through the
+transport partition it wrote the record to; **COUNT INHERITED** writes `PARTITIONS <count>
+INHERITED`, which groups those transport partitions into the declared count. A new form starts
+with **COUNT** and a count of 1, and a typed count stays when the choice moves to another
+declaration that writes one. A count is a whole number from 1 through 65535, and the maximum branch
+count must be at least the count a declaration writes, direct or grouped, since every partition
+holds its share of it. An inherited count is observed only after the parametrizer is committed, so
+**INHERITED** takes no count and checks none, as registry validation does. The preview omits
+`PARTITIONS 1` as `SHOW CREATE PARAMETRIZER` does. The schema list uses the draft's captured
+domain and the session's attached transaction prefix, so a schema staged earlier in the same
+transaction is selectable. Changing the captured domain keeps a previous
 selection visible but marks it invalid until it is selected again. An invalid branch key schema,
 including one containing `BYTES`, is rejected by registry validation and shown inline with the
 branch and field named. These domain-owned drafts keep their captured scope when reopened; **Use

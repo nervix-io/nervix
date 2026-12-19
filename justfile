@@ -6075,6 +6075,11 @@ test-chaos-key-failures:
 test-chaos-window-terminal:
     exec bash scripts/chaos/tests/window-terminal-self-test.sh
 
+# Run the returning-branch option checks, its record generator, its expected results and its strict
+# verdict without the other external harness checks.
+test-chaos-returning-branch:
+    exec bash scripts/chaos/tests/returning-branch-self-test.sh
+
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
 # symptomatic and unjudgeable evidence, without the other external harness checks or Docker.

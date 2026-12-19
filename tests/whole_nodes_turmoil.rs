@@ -204,6 +204,35 @@ fn whole_nodes_hold_domain_drain_questions_across_partitions_restarts_and_depart
 }
 
 #[test]
+fn whole_nodes_retire_a_partition_transition_through_lost_answers_restarts_and_leader_changes() {
+    for (fault, plan) in [
+        (
+            RetirementFault::OwnerPartition,
+            "partition the owner while it holds the leader's transition question, then repair it",
+        ),
+        (
+            RetirementFault::OwnerRestart,
+            "restart the owner while it holds the leader's transition question",
+        ),
+        (
+            RetirementFault::LeaderChange,
+            "move leadership while the owner holds the transition question",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Retirement(fault))
+        });
+    }
+}
+
+#[test]
 fn whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling() {
     for (fault, plan) in [
         (
@@ -396,6 +425,22 @@ fn whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives()
 }
 
 #[test]
+fn whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost() {
+    Scenario {
+        name: "a failover names the rows and records no replica keeps",
+        fault_plan: "crash the node that owns a reorderer and a correlator holding rows of two \
+                     branches, and a junction beside them, while the leader and the third node \
+                     stay live",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::UnreplicatedState)
+    });
+}
+
+#[test]
 fn whole_nodes_complete_waiting_barriers_through_held_progress_exchanges() {
     for (fault, plan) in [
         (
@@ -498,8 +543,23 @@ enum Check {
     Barrier(BarrierFault),
     BranchFollowing,
     CredentialReload,
+    Retirement(RetirementFault),
+    UnreplicatedState,
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
+}
+
+/// A fault the owner of a parametrizer's keyed units meets while it holds the leader's question
+/// about the parametrizer's partition transition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetirementFault {
+    /// The owner is partitioned while it holds the question, so the exchange that carried the
+    /// question ends with its link.
+    OwnerPartition,
+    /// The owner crashes while it holds the question and starts again with its own files.
+    OwnerRestart,
+    /// Leadership moves to the third node while the owner holds the question.
+    LeaderChange,
 }
 
 /// What a VHOST creation's HTTPS listener confirmation waits through, on the leader that runs the
@@ -761,6 +821,8 @@ impl Fixture {
             | Check::Barrier(_)
             | Check::BranchFollowing
             | Check::CredentialReload
+            | Check::Retirement(_)
+            | Check::UnreplicatedState
             | Check::Listener(_)
             | Check::ClockAttachment(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
@@ -820,6 +882,10 @@ impl Fixture {
         if identity.allow_bootstrap && first_start {
             settings.parameter_seeds.password_iterations =
                 Some(nervix_models::PasswordIterations::MINIMUM);
+            if let Check::Retirement(_) = check {
+                settings.parameter_seeds.state_snapshot_interval =
+                    Some(RETIREMENT_SNAPSHOT_INTERVAL);
+            }
         }
         if check == Check::ForwardedConsumers {
             settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
@@ -965,6 +1031,13 @@ async fn exercise(
                 trace, &first, faults, reloads, root, leader,
             )
             .await;
+        }
+        Check::Retirement(fault) => {
+            return retirement_fault_plan(trace, faults, pauses, leader, fault).await;
+        }
+        Check::UnreplicatedState => {
+            return unreplicated_state_plan(trace, [&first, &second, &third], &faults, &leader)
+                .await;
         }
         Check::Admission(_) => unreachable!("admission starts the newcomer after the fault"),
         Check::Barrier(fault) => {
@@ -2683,6 +2756,207 @@ async fn branch_following_plan(
     Ok(())
 }
 
+/// A reorderer whose route holds every row it releases until an hourly flush, a correlator that
+/// holds every record until a partner that never comes, and a junction beside them. Detached, the
+/// two answer a row's share once they hold it, so a publication ends while they hold its rows.
+const HOLDING_GRAPH: &str = "
+    CREATE SCHEMA tenant_event ( tenant STRING, value I64 );
+    CREATE SCHEMA tenant_branch ( tenant STRING );
+    CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 16 EVICT LRU;
+    CREATE RELAY incoming SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY answers SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY ordered SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY paired SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY routed SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+    CREATE CLIENT PRODUCER INGESTOR tenant_in FROM SCHEMA tenant_event
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+    CREATE REORDERER held FROM incoming DETACHED BY input.value MAX TIME 10m
+        PARAMETRIZED BY by_tenant
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+    CREATE CORRELATOR pairs LEFT FROM incoming RIGHT FROM answers DETACHED
+        CORRELATE WHERE left.value = right.value MATCH EARLIEST MAX TIME 1h
+        ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY by_tenant
+        TO paired SET tenant = left.tenant, value = left.value FLUSH IMMEDIATE;
+    CREATE JUNCTION route FROM incoming PARAMETRIZED BY by_tenant
+        TO routed INHERIT ALL FLUSH IMMEDIATE;
+";
+
+/// The graph nodes of [`HOLDING_GRAPH`] the plan moves onto the node it loses, each as its
+/// `RELOCATE` names its kind and as `SHOW CLUSTER STATUS` does.
+const HOLDING_NODES: [(&str, &str, &str); 3] = [
+    ("REORDERER", "reorderer", "held"),
+    ("CORRELATOR", "correlator", "pairs"),
+    ("JUNCTION", "junction", "route"),
+];
+
+/// Loses the node that owns a reorderer, a correlator and a junction while the first two hold rows
+/// of two branches. The leader's status names the reorderer's rows and the correlator's records
+/// among the states the failover reset, because no replica keeps them, and names no such state for
+/// the junction, which keeps none.
+async fn unreplicated_state_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; 3],
+    faults: &mpsc::Sender<FaultRequest>,
+    leader: &ClusterNodeName,
+) -> io::Result<()> {
+    let Some(owner) = NODES.into_iter().find(|name| *name != leader.as_str()) else {
+        return Err(io::Error::other(
+            "the three simulated nodes leave none beside the leader",
+        ));
+    };
+    let leader_session = sessions[NODES
+        .into_iter()
+        .position(|name| name == leader.as_str())
+        .assured("the leader is one of the simulated nodes")];
+    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    for session in sessions {
+        session.set_domain(Some(domain())).await;
+    }
+    command(leader_session, "BEGIN;").await?;
+    command(leader_session, HOLDING_GRAPH).await?;
+    command(leader_session, "COMMIT;").await?;
+    command(leader_session, "START;").await?;
+    for (keyword, kind, name) in HOLDING_NODES {
+        command(
+            leader_session,
+            &format!("RELOCATE {keyword} {name} ONTO NODE {owner} IGNORE PREFERENCES;"),
+        )
+        .await?;
+        let placed = format!("owner={owner}");
+        wait_for_status_line(
+            leader_session,
+            kind,
+            name,
+            &format!("placed on {owner}"),
+            |fields| fields.contains(&placed.as_str()),
+        )
+        .await?;
+    }
+    for (tenant, value) in [("acme", 1), ("beta", 1), ("acme", 2), ("beta", 2)] {
+        publish_tenant(leader_session, tenant, value).await?;
+    }
+    wait_for_held_rows(leader_session, "REORDERER held", 4).await?;
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", 4).await?;
+    trace.record(
+        "observer",
+        format!("the reorderer and the correlator on {owner} hold the rows of acme and beta"),
+    );
+    request(faults, Fault::Crash(owner)).await?;
+    trace.record("observer", format!("crashed {owner}"));
+    let transition = format!("transition_from={owner}");
+    for (kind, name, reset) in [
+        ("reorderer", "held", "reorderer_rows:no_replica"),
+        ("correlator", "pairs", "correlator_records:no_replica"),
+    ] {
+        wait_for_status_line(
+            leader_session,
+            kind,
+            name,
+            &format!("taken over from {owner} resetting {reset}"),
+            |fields| {
+                fields.contains(&transition.as_str())
+                    && fields.contains(&"state_recovery=reset")
+                    && status_resets(fields).contains(&reset)
+            },
+        )
+        .await?;
+    }
+    let junction = wait_for_status_line(
+        leader_session,
+        "junction",
+        "route",
+        &format!("taken over from {owner}"),
+        |fields| fields.contains(&transition.as_str()),
+    )
+    .await?;
+    let fields = junction.split_whitespace().collect::<Vec<_>>();
+    let unreplicated = status_resets(&fields)
+        .into_iter()
+        .filter(|reset| reset.ends_with(":no_replica"))
+        .collect::<Vec<_>>();
+    if !unreplicated.is_empty() {
+        return Err(io::Error::other(format!(
+            "the junction's failover names state no replica keeps: {unreplicated:?}"
+        )));
+    }
+    trace.record(
+        "observer",
+        "the failover named the rows and records no replica kept, and nothing for the junction",
+    );
+    Ok(())
+}
+
+/// Waits until the leader's `SHOW CLUSTER STATUS` line of the scheduled graph node `kind` `name`
+/// satisfies `reported`, and returns that line. `expected` names what the wait is for.
+async fn wait_for_status_line(
+    client: &Client,
+    kind: &str,
+    name: &str,
+    expected: &str,
+    reported: impl Fn(&[&str]) -> bool,
+) -> io::Result<String> {
+    let domain_field = format!("domain={DOMAIN}");
+    let kind_field = format!("kind={kind}");
+    let name_field = format!("name={name}");
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, "SHOW CLUSTER STATUS;").await {
+                for line in outcome.message.lines() {
+                    let Some(line) = line.trim().strip_prefix("- ") else {
+                        continue;
+                    };
+                    let fields = line.split_whitespace().collect::<Vec<_>>();
+                    if fields.contains(&domain_field.as_str())
+                        && fields.contains(&kind_field.as_str())
+                        && fields.contains(&name_field.as_str())
+                        && reported(&fields)
+                    {
+                        return line.to_owned();
+                    }
+                }
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("the {kind} {name} was never reported {expected}")))
+}
+
+/// The `component:cause` entries of a status line's `resets=` field, none when it names no reset.
+fn status_resets<'a>(fields: &[&'a str]) -> Vec<&'a str> {
+    let Some(resets) = fields
+        .iter()
+        .find_map(|field| field.strip_prefix("resets="))
+    else {
+        return Vec::new();
+    };
+    resets.split(',').collect()
+}
+
+/// Waits until `node`, a kind and a name such as `REORDERER held`, reports holding `rows` rows.
+async fn wait_for_held_rows(client: &Client, node: &str, rows: u64) -> io::Result<()> {
+    let statement = format!("SHOW {node} STATE;");
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(client, &statement).await
+                && let Some(state) = outcome.state
+                && let StateInspectionResult::Page(page) = state.result
+                && page.counts.rows == rows
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("the {node} never held {rows} rows")))
+}
+
 async fn publish_tenant(client: &Client, tenant: &str, value: i64) -> io::Result<()> {
     let limits = ClientProducerLimits {
         batches: NonZeroU32::MIN,
@@ -3472,6 +3746,227 @@ async fn domain_drain_fault_plan(
         "the operation finished once every node answered",
     );
     Ok(())
+}
+
+const RETIREMENT_DOMAIN: &str = "retire_domain";
+
+/// Longer than the whole simulated run, so no cadence can retire the transition: only the owners'
+/// answers to the leader's question can.
+const RETIREMENT_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Eight keys over four partitions, so some move when the count grows to eight.
+const RETIREMENT_KEYS: std::ops::RangeInclusive<i64> = 1..=8;
+
+const PARTITIONED_GRAPH: &str = "
+    CREATE SCHEMA keyed_event ( tenant I64, seq I64 );
+    CREATE SCHEMA tenant_key ( tenant I64 );
+    CREATE SCHEMA seen_key ( seq I64 );
+    CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024
+        EVICT LRU;
+    CREATE RELAY keyed_inbound SCHEMA keyed_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY keyed_deduped SCHEMA keyed_event PARAMETRIZED BY by_tenant;
+    CREATE CLIENT PRODUCER INGESTOR keyed_ingest FROM SCHEMA keyed_event
+        MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND
+        TIMESTAMP NOW TO keyed_inbound INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant FLUSH IMMEDIATE;
+    CREATE DEDUPLICATOR keyed_dedupe FROM keyed_inbound
+        DEDUPLICATE ON SCHEMA seen_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant
+        TO keyed_deduped INHERIT ALL FLUSH IMMEDIATE;
+";
+
+/// The leader asks the node that runs every unit of a deduplicator, pinned there, about the
+/// deduplicator's partition transition, and the node holds the question at the test's pause. The
+/// fault strikes while the question is held and before any key moved; the moved keys are sent
+/// once it healed. The transition must retire on the answer of the owner's current run to the
+/// current leader: a question lost with its link or its run is asked again, and a new leader asks
+/// its own.
+async fn retirement_fault_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    fault: RetirementFault,
+) -> io::Result<()> {
+    let coordinator = host_name(&leader)?;
+    let owner_name = NODES
+        .into_iter()
+        .find(|name| *name != coordinator)
+        .assured("three nodes have a follower");
+    let owner: ClusterNodeName = owner_name.parse().assured("the simulated owner is named");
+    let domain: DomainName = RETIREMENT_DOMAIN
+        .parse()
+        .assured("the test domain name is valid");
+    let client = ready(coordinator).await?;
+    command(
+        &client,
+        &format!("CREATE UNPACED DOMAIN {RETIREMENT_DOMAIN};"),
+    )
+    .await?;
+    client.set_domain(Some(domain.clone())).await;
+    command(&client, "BEGIN;").await?;
+    command(&client, PARTITIONED_GRAPH).await?;
+    command(
+        &client,
+        &format!(
+            "CREATE PLACEMENT pinned FOR keyed_dedupe REQUIRE NODES WHERE node.name = \
+             '{owner_name}';"
+        ),
+    )
+    .await?;
+    command(&client, "COMMIT;").await?;
+    command(&client, "START;").await?;
+    for tenant in RETIREMENT_KEYS {
+        publish_keyed(&client, &domain, tenant, 1).await?;
+    }
+    trace.record(
+        "observer",
+        format!("eight keys reached the deduplicator, whose units run on {owner_name}"),
+    );
+
+    let question = HeldDomainQuestion::PartitionTransition;
+    controls.pause_domain_question_on(owner.clone(), domain.clone(), question);
+    command(&client, "ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;").await?;
+    timeout(
+        READY,
+        controls.wait_for_domain_question_pause(&owner, &domain, question),
+    )
+    .await
+    .map_err(|_| io::Error::other("the owner did not receive the leader's transition question"))?;
+    trace.record(
+        "observer",
+        format!("the transition question is held on {owner_name}"),
+    );
+
+    let reader = match fault {
+        RetirementFault::OwnerPartition => {
+            request(&faults, Fault::Partition(owner_name)).await?;
+            controls.release_domain_question_pause(&owner, &domain, question);
+            sleep(DRAIN_PARTITION).await;
+            request(&faults, Fault::Repair(owner_name)).await?;
+            trace.record(
+                "observer",
+                format!("{owner_name} was partitioned and repaired"),
+            );
+            client
+        }
+        RetirementFault::OwnerRestart => {
+            request(&faults, Fault::Crash(owner_name)).await?;
+            controls.release_domain_question_pause(&owner, &domain, question);
+            request(&faults, Fault::Restart(owner_name)).await?;
+            trace.record("observer", format!("{owner_name} restarted"));
+            client
+        }
+        RetirementFault::LeaderChange => {
+            let successor: ClusterNodeName = NODES
+                .into_iter()
+                .find(|name| *name != coordinator && *name != owner_name)
+                .assured("three nodes have a third")
+                .parse()
+                .assured("the simulated successor is named");
+            controls.request_leadership_transfer(leader.clone(), successor.clone());
+            let observer = controls.consensus_observer(&owner);
+            timeout(READY, async {
+                loop {
+                    consume_budget().await;
+                    if let Some(tenure) = observer.current_leader_tenure()
+                        && tenure.leader_id() == &successor
+                    {
+                        return;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .map_err(|_| io::Error::other("leadership never moved to the successor"))?;
+            controls.release_domain_question_pause(&owner, &domain, question);
+            trace.record(
+                "observer",
+                format!("leadership moved to {successor} while {owner_name} held the question"),
+            );
+            let reader = ready(host_name(&successor)?).await?;
+            reader.set_domain(Some(domain.clone())).await;
+            reader
+        }
+    };
+
+    // Every key's second record reaches its partition under eight, which claims the keys that
+    // moved; the holders forget them and the owner's units settle.
+    for tenant in RETIREMENT_KEYS {
+        publish_keyed(&reader, &domain, tenant, 2).await?;
+    }
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(&reader, "DESCRIBE PARAMETRIZER by_tenant;").await
+                && outcome.message.contains("partition epoch: 2")
+                && !outcome.message.contains("previous partitions")
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("the partition transition never retired"))?;
+    trace.record(
+        "observer",
+        "the transition retired on the owner's answer to the current leader",
+    );
+    Ok(())
+}
+
+/// Sends one record of `tenant` with `seq` through the keyed client producer, and waits for its
+/// outcome.
+async fn publish_keyed(
+    client: &Client,
+    domain: &DomainName,
+    tenant: i64,
+    seq: i64,
+) -> io::Result<()> {
+    let limits = ClientProducerLimits {
+        batches: NonZeroU32::MIN,
+        bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),
+    };
+    let field = |name: &str| SchemaField {
+        name: name.parse().assured("the fixture column name is valid"),
+        ty: ParseAsType::I64,
+        optional: false,
+        sensitive: false,
+    };
+    let name: nervix_models::IngestorName = "keyed_ingest"
+        .parse()
+        .assured("the fixture ingestor name is valid");
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let producer = client
+                .open_ingestor(
+                    domain.clone(),
+                    name.clone(),
+                    vec![field("tenant"), field("seq")],
+                    limits,
+                )
+                .await;
+            if let Ok(producer) = producer {
+                let columns: Vec<arrow_array::ArrayRef> = vec![
+                    StdArc::new(Int64Array::from(vec![tenant])),
+                    StdArc::new(Int64Array::from(vec![seq])),
+                ];
+                let batch = RecordBatch::try_new(StdArc::new(producer.arrow_schema()), columns)
+                    .map_err(io::Error::other)?;
+                let batch = producer
+                    .batch(&batch)
+                    .map_err(|report| io::Error::other(report.into_error()))?;
+                if let Ok(ProducerOutcome::Completed) = producer.send(batch).await {
+                    return Ok(());
+                }
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("the record of tenant {tenant} was never delivered")))?
 }
 
 fn host_name(node: &ClusterNodeName) -> io::Result<&'static str> {

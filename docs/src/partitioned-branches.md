@@ -286,9 +286,13 @@ rest of the domain continues running.
 
 Before readers change, Nervix drains admitted work, including pending key claims, and transfers
 committed offsets into the new reader layout. Intake resumes after the affected owners install the
-new schedule. Kafka observation follows the leader's `control-plane-kafka-partition-watch-interval`.
-Pulsar observation and topology observer reconciliation use
-`connector-partition-topology-poll-interval`.
+new schedule. Kafka observation follows the leader's `control-plane-kafka-partition-watch-interval`
+and Pulsar observation `connector-partition-topology-poll-interval`: the broker cannot announce a
+topic's transport partitions, so its watcher asks on that cadence, and it retries on the same cadence a broker
+that does not answer and a publication that failed. The leader starts a topic's watcher, and a node
+that stops leading stops its watchers, as the committed schedule or the leadership announces it,
+with no cadence of their own. A watcher ends by itself only when one of them changes or the node
+stops; a watcher that crashed is not started again.
 
 The transfer is a planned ownership handoff of the reader's units. When a reader with
 `INSTANCES PER TRANSPORT PARTITION` grows from twelve units to sixteen, each of the sixteen new
@@ -455,10 +459,11 @@ A parametrizer's partitions can change while its domain runs. `ALTER PARAMETRIZE
 changes any declaration, and the leader publishes a new topology for an inherited parametrizer
 when its sources' transport partitions grow or a source is replaced. Each change begins the
 parametrizer's next **partition epoch**; `DESCRIBE PARAMETRIZER` reports `partition epoch: 1` until
-the first change. Nothing pauses the domain: the change activates entity by entity, gating,
-draining and force-flushing the parametrizer's relays, the graph nodes it divides and every
-producer into and consumer of those relays, while the rest of the domain keeps running. On a
-stopped domain the epoch begins at the commit, and the next `START` builds the new partitions.
+the first change. Nothing pauses the domain: the change activates entity by entity, gating, draining
+and force-flushing the parametrizer's relays, the graph nodes it divides and every graph node that
+reads rows or materialized state from those relays or writes rows into them, through a route, an
+error arm or a correlation timeout alike, while the rest of the domain keeps running. On a stopped
+domain the epoch begins at the commit, and the next `START` builds the new partitions.
 
 Keys then move one at a time, when they are needed:
 
