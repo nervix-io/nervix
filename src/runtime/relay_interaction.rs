@@ -2618,6 +2618,49 @@ mod tests {
         assert_eq!(counters.outstanding_work(), 1);
     }
 
+    /// A drain whose flush ran before a batch reached the node learns of the batch when the node
+    /// lets it go, into a collection or into anything else the node keeps until a flush. Looking for
+    /// a batch that is not there tells the drain nothing.
+    #[nervix_primitives::test]
+    async fn a_batch_taken_in_while_a_drain_observes_arrives_once_the_node_lets_it_go() {
+        let collecting = RuntimeInputCollectPolicy {
+            interval: std::time::Duration::from_secs(60),
+            max_batch_size: None,
+        };
+        for policy in [None, Some(collecting)] {
+            let (input, broadcast) = source("events", 1, policy);
+            let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
+            let mut inputs = RelayInteractionInputs::new(vec![input], Some(counters.clone()))
+                .expect("inputs must build");
+            for observed in [false, true] {
+                let drain = observed.then(|| counters.admitted_count().observe());
+                assert!(
+                    futures_util::poll!(std::future::poll_fn(|cx| inputs.poll_recv(cx)))
+                        .is_pending()
+                );
+                broadcast
+                    .broadcast(batch(1))
+                    .await
+                    .expect("batch must queue");
+                let received = std::future::poll_fn(|cx| inputs.poll_recv(cx))
+                    .await
+                    .expect("ready input must dequeue");
+                let handed_on = inputs
+                    .accept(received.source, received.batch)
+                    .expect("the input must accept the batch");
+                assert_eq!(handed_on.is_some(), policy.is_none());
+                assert_eq!(
+                    counters.buffered_admissions(),
+                    0,
+                    "the batch is still in the node's hands"
+                );
+                drop(received.work);
+                assert_eq!(counters.buffered_admissions(), u64::from(observed));
+                drop(drain);
+            }
+        }
+    }
+
     #[nervix_primitives::test]
     async fn dropping_interaction_releases_collected_quiesce_work() {
         let policy = RuntimeInputCollectPolicy {

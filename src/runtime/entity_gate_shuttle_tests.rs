@@ -15,28 +15,30 @@
 // Unmodeled atomics are not Shuttle scheduling points, so each record below changes in the same
 // scheduling step as the operation it records. The counters under test are Shuttle's atomics, so a
 // check reads them while another task is between two of its own adjustments.
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 
 use ahash::RandomState;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{EntityDrainRequest, EntityGatePurpose};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
-    ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
-    EntityGateTargets, ModelKind, ModelName, NodeRef, NodeUnitRef, RelayName, Unit,
+    AckMode, ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
+    EntityGateTargets, ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType, RelayName, Unit,
 };
 use nervix_primitives::{
     collections::DashMap,
-    sync::{Arc, StdArc, oneshot},
+    sync::{Arc, StdArc, mpsc, oneshot},
     time::Instant,
     unmodeled::sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use super::{
-    BranchQuiesceDepths, BranchQuiesceGauges, DomainAlterations, EntityAlterHold, EntityGateHold,
-    EntityGateOperation, EntityGateOperationError, EntityGateScope, NodeQuiesceCounters,
-    NodeQuiesceWorkGuard, OutputBufferQuiesceGauge, OwnershipHandoffFreezeState,
-    OwnershipHandoffFreezeWatch, RelayDispatchGate, RelayDispatchGateLease, Runtime,
+    super::relay_boundary::RelayConsumerFanout, AckRootTracker, AckSet, BranchQuiesceDepths,
+    BranchQuiesceGauges, DomainAlterations, EntityAlterHold, EntityGateHold, EntityGateOperation,
+    EntityGateOperationError, EntityGateScope, NodeQuiesceCounters, NodeQuiesceWorkGuard,
+    OutputBufferQuiesceGauge, OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch,
+    RelayDispatchGate, RelayDispatchGateLease, RelayRecordBatch, RelayRuntimeFanIn, Runtime,
+    RuntimeValue, test_runtime_row, test_schema,
 };
 
 const RANDOM_ITERATIONS: usize = 1_000;
@@ -1163,6 +1165,139 @@ fn handoff_drain_flushes_every_batch_handed_to_a_route(deadline: Instant) {
 fn shuttle_a_held_gate_flushes_every_batch_handed_to_a_route_around_its_flush() {
     let deadline = far_future_deadline(Instant::now());
     explore(move || handoff_drain_flushes_every_batch_handed_to_a_route(deadline));
+}
+
+/// Records a relay hands a moved graph node while the node's cluster node drains the hold.
+const TAKEN_IN_RECORDS: usize = 2;
+
+/// A held gate flushes every record its graph node takes in from a relay, wherever the taking in
+/// falls against the node's flush and the drain's registration, reads and waits, so every
+/// acknowledgement the moved ingestor waits for arrives and the drain ends. As in a WASM processor,
+/// one task takes the batches in and hands them to the one that keeps them and takes part in the
+/// flushes, and no count shows a record once it is kept.
+fn handoff_drain_flushes_every_record_a_graph_node_takes_in(deadline: Instant) {
+    shuttle::future::block_on(async {
+        let runtime = Runtime::default();
+        let domain = DomainName::parse("default").assured("valid domain");
+        let source = NodeRef::new(
+            ModelKind::Ingestor,
+            ModelName::parse("source").assured("valid source"),
+        );
+        let guest = NodeRef::new(
+            ModelKind::WasmProcessor,
+            ModelName::parse("guest").assured("valid guest"),
+        );
+        let targets = EntityGateTargets::Units(vec![
+            NodeUnitRef::new(source.clone(), Unit::SINGLE),
+            NodeUnitRef::new(guest.clone(), Unit::SINGLE),
+        ]);
+        let roots = Arc::new(AckRootTracker::default());
+        runtime.inner.in_flight_by_ingestor.insert(
+            DomainNodeUnitRef::new(source.in_domain(&domain), Unit::SINGLE),
+            roots.clone(),
+        );
+        let counters = runtime.node_quiesce_counters(&domain, guest);
+        let mut flushes = runtime.force_flush_participant(&domain, counters.clone());
+        let relay = RelayConsumerFanout::with_capacity(NonZeroUsize::MIN);
+        let mut input =
+            RelayRuntimeFanIn::new(relay.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        let mut records = Vec::with_capacity(TAKEN_IN_RECORDS);
+        let mut completions = Vec::with_capacity(TAKEN_IN_RECORDS);
+        for value in 0..TAKEN_IN_RECORDS {
+            let (acks, completion) = AckSet::tracked_root(roots.clone());
+            let row = [(
+                "id".to_string(),
+                RuntimeValue::I64(value.try_into().assured("the check hands over two records")),
+            )];
+            let schema = test_schema(&[("id", ParseAsType::I64)]);
+            let record = RelayRecordBatch::single(schema, None, test_runtime_row(row), acks);
+            records.push(record.assured("a one-field row matches its one-field schema"));
+            completions.push(completion);
+        }
+        let request = held_ownership_drain(&runtime, &domain, targets, deadline);
+        let held = runtime
+            .entity_drain(&request)
+            .assured("the observation names the held gate");
+
+        let handing_over = nervix_primitives::task::spawn(async move {
+            for record in records {
+                nervix_primitives::task::consume_budget().await;
+                relay
+                    .attached_runtime_consumers
+                    .broadcast(record)
+                    .await
+                    .assured("the node keeps reading the relay while the check runs");
+            }
+            relay
+        });
+        let (taken, mut keeping) = mpsc::channel(1);
+        let taking_in = nervix_primitives::task::spawn(async move {
+            for _ in 0..TAKEN_IN_RECORDS {
+                nervix_primitives::task::consume_budget().await;
+                let batch =
+                    std::future::poll_fn(|cx| input.poll_recv_with_quiesce(cx, Some(&counters)));
+                let batch = batch
+                    .await
+                    .assured("the relay stays open while the check runs");
+                taken
+                    .send(batch)
+                    .await
+                    .assured("the guest takes batches until it delivered every record");
+            }
+            input
+        });
+        let guest = nervix_primitives::task::spawn(async move {
+            let mut kept = Vec::with_capacity(TAKEN_IN_RECORDS);
+            let mut delivered = 0_usize;
+            while delivered < TAKEN_IN_RECORDS {
+                nervix_primitives::task::consume_budget().await;
+                nervix_primitives::select! {
+                    Some((batch, in_hand)) = keeping.recv() => {
+                        kept.push(batch.merged_acks());
+                        drop(in_hand);
+                    }
+                    flush = flushes.changed() => {
+                        let flush = flush.assured("the coordinator stays open while the check runs");
+                        delivered += kept.len();
+                        for acks in kept.drain(..) {
+                            acks.ack_success();
+                        }
+                        flush.complete();
+                    }
+                }
+            }
+            flushes
+        });
+        let draining = runtime.clone();
+        let drain = nervix_primitives::task::spawn(async move {
+            draining
+                .drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {})
+                .await
+        });
+        // A record no flush is asked for would rest in the guest, and this join would never return.
+        let mut flushes = guest.await.assured(CHECK_TASK_JOINS);
+        let finishing = nervix_primitives::task::spawn(async move {
+            while let Ok(flush) = flushes.changed().await {
+                nervix_primitives::task::consume_budget().await;
+                flush.complete();
+            }
+        });
+        let drained = drain
+            .await
+            .assured(CHECK_TASK_JOINS)
+            .assured("nothing ends the hold while the check runs");
+        assert!(drained.is_drained());
+        finishing.abort();
+        drop(handing_over.await.assured(CHECK_TASK_JOINS));
+        drop(taking_in.await.assured(CHECK_TASK_JOINS));
+        drop(completions);
+    });
+}
+
+#[test]
+fn shuttle_a_held_gate_flushes_every_record_its_graph_node_takes_in_around_its_flush() {
+    let deadline = far_future_deadline(Instant::now());
+    explore(move || handoff_drain_flushes_every_record_a_graph_node_takes_in(deadline));
 }
 
 fn held_ownership_drain(

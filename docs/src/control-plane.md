@@ -980,8 +980,9 @@ a move waits without a limit ([Graceful Lifecycle 32](https://app.clickup.com/t/
 
 Before publishing the ownership freeze, each participant requests a force flush and drains its
 local affected work with the intake and boundary gates already closed. It requests another whenever
-its part of the hold moved since the last one, also when work entered a buffer that had already been
-flushed, as when an ingestor hands its route a batch it was still dispatching. Routes and processors can
+its part of the hold moved since the last one, also when work arrived in a graph node that had already
+flushed, as when an ingestor hands its route a batch it was still dispatching, or a record reaches a
+moved emitter from a relay on another node. Routes and processors can
 therefore finish the obligations that make their state ready to capture. A held handoff denotes
 that completed drain and the installed freeze; frozen owners retain their state until capture and
 activation finish. Preparation retains its original deadline, which bounds neither the hold nor the

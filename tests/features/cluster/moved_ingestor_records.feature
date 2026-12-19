@@ -367,6 +367,88 @@ Feature: A planned move or change of an ingestor finishes wherever its records r
       | node-1    |
       | node-3    |
 
+  # The relay between them runs on node-3, so the records leave the junction during the move and come
+  # back to node-1 after the emitter and the reingestor there have flushed. What those two take in
+  # shows in other counts than what a junction collects.
+  Scenario: A moved Kafka ingestor waits for no cadence of the moved emitter and reingestor that take its records in after they flushed on 3 nodes
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And Kafka topic "held_in_{{test_id}}" exists with 1 partitions
+    And Kafka topic "held_out_{{test_id}}" is observed
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA rec ( k STRING, v I64 );
+      CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( k string, v integer );
+      CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+      CREATE RELAY incoming SCHEMA rec UNPARAMETRIZED;
+      CREATE RELAY between SCHEMA rec UNPARAMETRIZED;
+      CREATE RELAY result SCHEMA rec UNPARAMETRIZED;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR source FROM broker TOPIC 'held_in_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'held_{{test_id}}' START AT EARLIEST
+        MODE ACK PARALLEL MAX 3 BATCH TIMEOUT 1m ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING rec_codec
+        TO incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE JUNCTION first FROM incoming COLLECT FOR 1h MAX BATCH SIZE 1MiB
+        UNPARAMETRIZED TO between INHERIT ALL FLUSH IMMEDIATE;
+      CREATE REINGESTOR regroup FROM between COLLECT FOR 1h MAX BATCH SIZE 1MiB
+        TO result INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER published FROM between
+        ATTACHED
+        TO broker TOPIC 'held_out_{{test_id}}'
+          MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s
+          RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING rec_codec
+        INHERIT ALL FLUSH EACH 10m MAX BATCH SIZE 1MiB;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE INGESTOR source, RELAY incoming, JUNCTION first, REINGESTOR regroup, RELAY result, EMITTER published ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY between ONTO NODE node-3 IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO result;
+      """
+    And these Kafka messages are rapidly published to topic "held_in_{{test_id}}"
+      """
+      {"k":"r-1","v":1}
+      {"k":"r-2","v":2}
+      {"k":"r-3","v":3}
+      """
+    Then within "90s" node "node-1" observability metric "nervix_messages_total" with labels eventually equals 3
+      """
+      domain="{{domain}}"
+      target_kind="JUNCTION"
+      target="first"
+      direction="received"
+      relay="incoming"
+      """
+    And within "2s" Kafka consumer group "held_{{test_id}}" next offset for topic "held_in_{{test_id}}" partition 0 is "below 1"
+    When these Plexus commands begin executing in the background
+      """
+      RELOCATE INGESTOR source, JUNCTION first, REINGESTOR regroup, EMITTER published ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then the background Plexus execution succeeds
+    And node "node-1" eventually reports status containing "kind=ingestor name=source unit=instance:0 owner=node-2"
+    And node "node-1" eventually reports status containing "kind=reingestor name=regroup owner=node-2"
+    And node "node-1" eventually reports status containing "kind=emitter name=published"
+    And within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "k":"r-1","v":1
+      "k":"r-2","v":2
+      "k":"r-3","v":3
+      """
+    And within "60s" the observed broker receives exactly these payloads
+      """
+      {"k":"r-1","v":1}
+      {"k":"r-2","v":2}
+      {"k":"r-3","v":3}
+      """
+    And within "60s" Kafka consumer group "held_{{test_id}}" next offset for topic "held_in_{{test_id}}" partition 0 is "at least 3"
+    And the relay subscription does not receive a payload within "3s"
+    And the observed broker does not receive a payload within "3s"
+
   # A change holds its ingestor on every server, and each of them flushes as the hold begins. A record
   # that one junction sends on during the change still reaches the next one after that had flushed.
   Scenario Outline: A changed Kafka ingestor waits for no collect time of the junctions on <first_node>, <second_node> and <third_node> that hold its records on <nodes> nodes

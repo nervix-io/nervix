@@ -502,8 +502,8 @@ on or a consumer took one, a force flush finished, an ingestor's quiesce changed
 began or ended) or that an owner came or went, never on a timer. While a domain holds work in
 motion, the save starts a force-flush generation unless one is running, and another only once work
 moved since it requested the previous one (a count of work fell, a relay took or handed on a batch,
-or work entered a buffer a flush releases, which also wakes the save), so a publish on the wire
-costs the save one generation rather than one for every look. An arrival in such a buffer counts
+or work arrived where a flush releases it, which also wakes the save), so a publish on the wire
+costs the save one generation rather than one for every look. Such an arrival counts
 only while a drain observes it, so a save that registers afresh, as a newly applied revision or an
 emitter task that comes or goes makes it, flushes again while a domain holds work. A batch an ingestor's route hands to its branch execution
 stays counted until the root relay holds it, so the save never reads a node as resting while such a
