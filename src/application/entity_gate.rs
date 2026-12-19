@@ -347,8 +347,9 @@ pub(in crate::application) enum GateHolder<'a> {
     Move(&'a MoveStep),
 }
 
-/// What one phase of an alteration's hold engages of the subgraph pause `planned` requires: the
-/// nodes the phase drains and the boundaries it closes. Any other pause has no phases to report.
+/// What one phase of a hold, an alteration's or a planned move's, engages of the subgraph pause
+/// `planned` requires: the nodes the phase drains and the boundaries it closes. Any other pause has
+/// no phases to report.
 fn phase_requirement(
     planned: &PauseRequirement,
     phase: &EntityHoldPhase,
@@ -1068,7 +1069,7 @@ impl SessionServiceImpl {
         Ok(gate)
     }
 
-    /// Releases the phases of an alteration's hold that did not come to be.
+    /// Releases the phases of a hold that did not come to be: an alteration's, or a planned move's.
     async fn release_entity_gate_phases(
         &self,
         phases: impl IntoIterator<Item = ClusterEntityGate>,

@@ -49,7 +49,7 @@ pub(crate) fn example() -> NodeInspection {
                             .assured("a single device is in bounds"),
                             driver: Detected::Value(text("550.54.15")),
                         },
-                        onnx: OnnxRuntimeDetection::Loaded(OnnxRuntime {
+                        onnx: OnnxRuntime {
                             version: Detected::Value(text("1.30.0")),
                             providers: Detected::Value(
                                 ExecutionProviders::try_from(vec![
@@ -59,7 +59,7 @@ pub(crate) fn example() -> NodeInspection {
                                 .assured("the example providers fit the list"),
                             ),
                             cuda: CudaProviderRegistration::Registered,
-                        }),
+                        },
                     },
                     tags: NodeTags::from_assignments(["owner=Data Δ=Ops", "zone=eu"])
                         .assured("the fixture tags are distinct and printable"),
@@ -129,7 +129,8 @@ fn node_inspection_formats_and_detection_states_keep_the_typed_result() {
             .as_mut()
             .assured("the first row has its committed record");
         record.properties.gpus = GpuInventory::Undetected(reason);
-        record.properties.onnx = OnnxRuntimeDetection::Undetected(reason);
+        record.properties.onnx.version = Detected::Undetected(reason);
+        record.properties.onnx.providers = Detected::Undetected(reason);
         round_trip(example.clone(), "undetected".to_string());
     }
     for &holder in NODE_HELD_MEMORY_HOLDERS {
@@ -150,11 +151,11 @@ fn node_inspection_formats_and_detection_states_keep_the_typed_result() {
             .as_mut()
             .assured("the first row has its committed record");
         record.properties.gpus = GpuInventory::NoDevice;
-        record.properties.onnx = OnnxRuntimeDetection::Loaded(OnnxRuntime {
+        record.properties.onnx = OnnxRuntime {
             version: Detected::Undetected(UndetectedReason::QueryFailed),
-            providers: Detected::Undetected(UndetectedReason::LibraryUnavailable),
+            providers: Detected::Undetected(UndetectedReason::NotReported),
             cuda,
-        });
+        };
         round_trip(example.clone(), "loaded ONNX Runtime".to_string());
     }
 }

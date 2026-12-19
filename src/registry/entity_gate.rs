@@ -53,6 +53,9 @@ impl EntityGatePlan {
         }
     }
 
+    /// The gate of the planned move of `moved_units` that the change from `current` to `desired`
+    /// makes. It holds the moved units and the other members of their placement groups, as far as
+    /// `current` runs their nodes.
     pub(crate) fn for_ownership_handoff(
         current: Option<&ScheduledDomain>,
         desired: Option<&ScheduledDomain>,
@@ -108,19 +111,25 @@ impl EntityGatePlan {
                 break;
             }
         }
+        let Some(current) = current else {
+            // A domain without a schedule runs nothing a move could hold.
+            return Self {
+                targets: EntityGateTargets::Units(Vec::new()),
+                relays: Vec::new(),
+            };
+        };
+        // A node the change creates can join the placement group of a unit that moves. It runs
+        // nothing yet, so it has nothing to drain and nothing to hand over: it stays out of the
+        // hold and starts once the change is in place.
+        affected.retain(|unit| current.node(&unit.node).is_some());
         let affected_entities = affected
             .iter()
             .map(|member| member.node.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let relays = match current {
-            Some(current) => ownership_handoff_relays_for_schedule(
-                &current.schedule,
-                affected_entities.as_slice(),
-            ),
-            None => Vec::new(),
-        };
+        let relays =
+            ownership_handoff_relays_for_schedule(&current.schedule, affected_entities.as_slice());
         Self {
             targets: EntityGateTargets::Units(affected.into_iter().collect()),
             relays,
@@ -814,6 +823,97 @@ mod tests {
         }
         let gate = EntityGatePlan::for_ownership_handoff(Some(&base), Some(&target), units);
         (base, target, gate)
+    }
+
+    /// The creation of `created` brings the running `input`, on node-1, and `elsewhere`, on node-2,
+    /// together in one placement group, so it moves `elsewhere` to node-1. The domain before and
+    /// after it, with the gate of that move.
+    fn creation_that_moves_elsewhere(
+        created: Model,
+    ) -> (ScheduledDomain, ScheduledDomain, EntityGatePlan) {
+        let (domain, models) = example_graph_models("a creation that moves", GATED_GRAPH);
+        let [input, elsewhere] = ["input", "elsewhere"]
+            .map(|name| NodeRef::new(ModelKind::Relay, named::<ModelName>(name)));
+        let mut running = Vec::new();
+        for model in models {
+            let node = if model.node_ref() == elsewhere {
+                "node-2"
+            } else {
+                "node-1"
+            };
+            running.push(placed_on(model, &[node]));
+        }
+        let created = placed_on(created, &["node-1"]);
+        let mut members = vec![
+            NodeUnitRef::new(input, nervix_models::Unit::SINGLE),
+            NodeUnitRef::new(elsewhere.clone(), nervix_models::Unit::SINGLE),
+        ];
+        for unit in created.placement.units.keys() {
+            members.push(NodeUnitRef::new(created.node.identity(), *unit));
+        }
+        let base = ScheduledDomain::new(domain.clone(), running.clone(), Vec::new());
+        running.push(created);
+        let mut target = ScheduledDomain::new(domain, running, vec![PlacementGroup { members }]);
+        target
+            .placement
+            .of_mut(&elsewhere)
+            .assured("the target schedule runs every relay of the graph")
+            .place_every_unit(Some(named("node-1")), vec![named("node-1")]);
+        let gate = EntityGatePlan::for_ownership_handoff(
+            Some(&base),
+            Some(&target),
+            [NodeUnitRef::new(elsewhere, nervix_models::Unit::SINGLE)],
+        );
+        (base, target, gate)
+    }
+
+    /// The created node joins the placement group of the unit its creation moves. It runs nothing
+    /// yet, so the move holds the group's running members alone, closes everything at once and
+    /// asks the nodes that run them.
+    #[test]
+    fn a_move_holds_nothing_of_a_node_the_running_graph_lacks() {
+        for created in [
+            ingestor("created", "input", "codec", "client"),
+            junction("created", &["input"], "elsewhere"),
+            relay("created", "rec"),
+        ] {
+            let kind = created.kind().as_str();
+
+            let (base, target, gate) = creation_that_moves_elsewhere(created);
+
+            let running = ["elsewhere", "input"].map(|name| {
+                NodeUnitRef::new(
+                    NodeRef::new(ModelKind::Relay, named::<ModelName>(name)),
+                    nervix_models::Unit::SINGLE,
+                )
+            });
+            assert_eq!(
+                gate.targets(),
+                &EntityGateTargets::Units(running.to_vec()),
+                "{kind}: the hold covers the running members of the group"
+            );
+            assert_eq!(
+                gate.relays(),
+                ["elsewhere", "input"].map(named::<RelayName>),
+                "{kind}: the hold fences relays that run"
+            );
+            assert_eq!(
+                gate.hold_order(Some(&base.schedule)),
+                EntityHoldOrder::default(),
+                "{kind}: no running node has to drain before a relay closes"
+            );
+            let participants = ownership_handoff_gate_participants(
+                &base,
+                &target,
+                &gate.affected_entities(),
+                gate.relays(),
+            );
+            assert_eq!(
+                participants,
+                BTreeSet::from(["node-1", "node-2"].map(named::<ClusterNodeName>)),
+                "{kind}: the nodes that run the moved group before or after the move hold it"
+            );
+        }
     }
 
     #[test]

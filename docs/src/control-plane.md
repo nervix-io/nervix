@@ -930,6 +930,13 @@ units read still hold on its way to a moved unit, in transit on the node that ru
 queued for a moved unit that reads it, so the move copies no unit's state while a batch is still on
 its way to it.
 
+The hold covers what the current schedule runs: the moved units and the other members of their hard
+groups. An entity the same change creates can join such a group, as an ingestor with `INSTANCES PER
+TRANSPORT PARTITION` joins the partitions of every relay it writes, and its creation can be what
+moves the group. It runs nothing yet, so it has nothing to drain and nothing to hand over: no phase
+of the hold waits for it and no freeze covers it. It starts beside the group once the change is in
+place.
+
 The hold closes its relays upstream first, in the order an alteration's hold uses. When a moved
 entity delivers into a relay the hold fences, because an entity the move leaves alone writes into it
 too, the moved entity drains before that relay closes, so it never waits at the hold that waits for
