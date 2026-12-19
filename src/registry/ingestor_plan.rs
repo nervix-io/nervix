@@ -161,6 +161,7 @@ client_plan!(HttpRequestIngestorStartPlan {
     method: String,
     headers: Vec<nervix_models::HttpRequestHeader>,
     response: nervix_models::HttpBodyReading,
+    responses: nervix_models::HttpResponseRules,
     every: nervix_models::DomainClockPeriod,
 });
 
@@ -1073,6 +1074,7 @@ impl IngestorConnectorPlan {
                         client: expected,
                         method,
                         headers,
+                        responses,
                         every,
                         ..
                     },
@@ -1093,6 +1095,7 @@ impl IngestorConnectorPlan {
                         polled.max_body_size_in_effect(),
                         codec.decodes_value_by_value(),
                     ),
+                    responses: responses.clone(),
                     every: *every,
                 },
             ))),
@@ -1437,6 +1440,9 @@ mod tests {
                 method: "GET".to_owned(),
                 headers: Vec::new(),
                 max_body_size: None,
+                responses: nervix_models::HttpResponseRules::every_status(
+                    nervix_models::HttpResponseOutcome::Retry,
+                ),
                 every: cadence(),
                 mode: nervix_models::HttpRequestIngestMode::NoAck,
                 quiesce: IngestQuiesceMode::Suspend,
@@ -1456,6 +1462,9 @@ mod tests {
                     response: nervix_models::HttpBodyReading::Whole {
                         max_body_size: nervix_models::HTTP_DEFAULT_MAX_BODY_SIZE,
                     },
+                    responses: nervix_models::HttpResponseRules::every_status(
+                        nervix_models::HttpResponseOutcome::Retry,
+                    ),
                     every: cadence(),
                 },
             )),

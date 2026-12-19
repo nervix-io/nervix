@@ -76,7 +76,10 @@ docker run --rm nervix:fips nervix-server crypto-module
 
 It prints `{"mode":"fips","version":"AWS-LC FIPS 4.2.0","approved_mode":true}` and fails when the
 module fails a check. A FIPS server verifies its module the same way in its [startup
-preflight](node-settings.md#the-startup-preflight) and refuses to start when a check fails.
+preflight](node-settings.md#the-startup-preflight) and refuses to start when a check fails. It also
+loads only the ONNX Runtime the image packages, at `/usr/local/lib/libonnxruntime.so`: started with
+an `ORT_DYLIB_PATH` that names another library, it refuses to start, since every node loads ONNX
+Runtime before it serves ([Detected Properties](node-settings.md#detected-properties)).
 
 Release qualification covers the shipped image and the security operations Nervix controls.
 Assess how you configure and use your connectors, including their peers, TLS, credentials and

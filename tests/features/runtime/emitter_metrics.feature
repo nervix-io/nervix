@@ -464,7 +464,7 @@ Feature: Emitter metrics
         'endpoint' = '{{http_receiver.rejections}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER rejected_out FROM events
-        TO api METHOD 'POST' PATH '/events' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        TO api METHOD 'POST' PATH '/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         WITHOUT BODY FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_events SET seq = input.seq, code = error.class;
       CREATE SUBSCRIPTION rejections TO rejected_events;
@@ -537,7 +537,7 @@ Feature: Emitter metrics
         'endpoint' = '{{http_receiver.retry_at_replace}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER retrying FROM events
-        TO api METHOD 'POST' PATH '/events' MODE ACK RETRY POLICY BACKOFF 5m MAX 5m
+        TO api METHOD 'POST' PATH '/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK RETRY POLICY BACKOFF 5m MAX 5m
         WITHOUT BODY FLUSH IMMEDIATE;
       START;
       """

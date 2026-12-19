@@ -60,6 +60,11 @@ Feature: WASM processor acknowledgements for a guest's own rows and the input it
       CREATE HTTP REQUEST EMITTER published FROM summaries
         ATTACHED
         TO slow_api METHOD 'POST' PATH '/summaries'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING summary_codec
         INHERIT ALL
         FLUSH IMMEDIATE;
