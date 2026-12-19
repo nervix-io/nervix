@@ -1117,7 +1117,10 @@ waits, as the unit's loop does beside an attempt; the event runs alone while it 
   while the branch keeps answering inspections. The drop that destroys the processor waits for
   nothing: the branch throws the event away where it waits, releases as done everything its
   processor still holds and the input still queued for it, and the messages of the event it threw
-  away are refused, as the drop statements of the [Plexus Overview](./plexus-overview.md) say.
+  away are refused, as the drop statements of the [Plexus Overview](./plexus-overview.md) say. A
+  retry of parked messages takes a message out of the processor's queue only once the state it
+  waits for was read, so a drop that arrives during the read, which can wait for another node,
+  finds the message among what the processor still holds.
 - A deduplicator's, a window's or an inferencer's snapshot task asks for a publication of the whole
   state of the branch, so the branch takes that request between two events.
 
@@ -2114,9 +2117,10 @@ reserved raw representation stays inside the encoding's owner. That state record
 still count against ownership handoff; a message parked on materialized `REQUIRED WAIT` does not
 keep a handoff blocked. Its processor holds one park guard per retained message and drops it before
 it acknowledges, so the acknowledgement removes the share the holder owns. A processor keeps a
-parked message's guard while it re-evaluates the message and drops it only when the message leaves
-its park: a message whose dependency is still absent returns to its queue with the same guard, so
-the re-evaluation publishes no progress and makes no share active. A window holds no share to park:
+parked message in its queue, with its guard, while it reads the message's dependencies again, and
+takes it out only once they decided what becomes of it. A message whose dependency is still absent
+never left its park, so the re-evaluation publishes no progress and makes no share active, and
+whatever ends the read early finds the message where it waited. A window holds no share to park:
 it completes each row's acknowledgement as it admits the row, and each window result starts a new
 root on the domain's root tracker, as a generator's row does, which nothing waits on and which a
 drain counts only while it is in motion. A WASM guest's output row that carries no input starts its

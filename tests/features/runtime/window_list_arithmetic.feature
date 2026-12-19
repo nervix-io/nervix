@@ -27,8 +27,8 @@ Feature: Explicit list arithmetic over retained window values
         UNPARAMETRIZED
         TO windows
           SET values = COLLECT_VEC(input.value),
-              centered = list_sub_scalar(COLLECT_VEC(input.value), AVG(input.value)),
-              normalized = list_div_scalar(list_sub_scalar(COLLECT_VEC(input.value), AVG(input.value)), STDDEV_POP(input.value)),
+              centered = list_sub_scalar(COLLECT_VEC(input.value), AVG::< F64 >(input.value)),
+              normalized = list_div_scalar(list_sub_scalar(COLLECT_VEC(input.value), AVG::< F64 >(input.value)), STDDEV_POP(input.value)),
               average = AVG(input.value),
               deviation = STDDEV_POP(input.value);
       CREATE JUNCTION magnitudes FROM windows UNPARAMETRIZED

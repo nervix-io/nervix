@@ -271,6 +271,7 @@ pub(super) fn expression_reads_sensitive_source(
         nervix_models::Expression::Call {
             function,
             arguments,
+            ..
         } => {
             !function.as_str().eq_ignore_ascii_case("leak_sensitive")
                 && arguments

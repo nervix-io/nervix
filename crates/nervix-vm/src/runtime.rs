@@ -100,6 +100,8 @@ use crate::{
 };
 
 mod list_statistics;
+#[cfg(test)]
+mod list_total_tests;
 
 /// One register's value during an execution.
 #[derive(Clone)]
@@ -2573,7 +2575,7 @@ fn execute_builtin(
         BuiltinLowering::ListRange => Ok(execute_list_range(&column(0)?, count(1)?, count(2)?)?),
         BuiltinLowering::ListMin => Ok(execute_list_extremum(&column(0)?, ListExtremum::Min)?),
         BuiltinLowering::ListMax => Ok(execute_list_extremum(&column(0)?, ListExtremum::Max)?),
-        BuiltinLowering::Mean => Ok(execute_list_mean(&column(0)?, row_errors, span)?),
+        BuiltinLowering::Mean(result) => execute_list_mean(&column(0)?, result, row_errors, span),
         BuiltinLowering::ListStatistic(statistic) => {
             list_statistics::execute_list_statistic(*statistic, &column(0)?, row_errors, span)
         }
@@ -2602,7 +2604,7 @@ fn execute_builtin(
             row_errors,
             span,
         )?),
-        BuiltinLowering::Sum => execute_list_sum(&column(0)?, row_errors, span),
+        BuiltinLowering::Sum(result) => execute_list_sum(&column(0)?, result, row_errors, span),
         BuiltinLowering::First => execute_list_item(&column(0)?, ListItem::First),
         BuiltinLowering::Last => execute_list_item(&column(0)?, ListItem::Last),
         BuiltinLowering::Count => Ok(TypedArray::Int64(execute_list_count(&column(0)?)?)),
@@ -3851,11 +3853,54 @@ where
     Ok(Float64Array::from(output))
 }
 
+/// `mean` of each list in `result`, the `F32` or `F64` its call chose: the `F64` mean, rounded to
+/// the closest `F32` for an `F32` result. A mean that is not finite in `result` fails its row.
 fn execute_list_mean(
     input: &TypedArray,
+    result: &DataType,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> error_stack::Result<TypedArray, RuntimeError> {
+    let means = execute_list_mean_f64(input, row_errors, span)?;
+    match result {
+        DataType::Float64 => Ok(TypedArray::Float64(means)),
+        DataType::Float32 => {
+            let mut narrowed = PrimitiveBuilder::<Float32Type>::with_capacity(means.len());
+            for row in 0..means.len() {
+                if means.is_null(row) {
+                    narrowed.append_null();
+                    continue;
+                }
+                let mean: f32 = means.value(row).approx_into();
+                if mean.is_finite() {
+                    narrowed.append_value(mean);
+                } else {
+                    narrowed.append_null();
+                    row_errors.push(
+                        row,
+                        SideError {
+                            reason: SideErrorReason::NonFiniteResult(FloatOperation::Mean),
+                            span,
+                        },
+                    );
+                }
+            }
+            Ok(TypedArray::Float32(narrowed.finish()))
+        }
+        other => Err(Report::new(RuntimeError::CollectionResultType {
+            operation: "mean",
+            element: ListColumn::from_typed(input)?.element_data_type().clone(),
+            result: other.clone(),
+        })),
+    }
+}
+
+/// The `F64` mean of each list: its elements summed in `F64` and divided by their count.
+fn execute_list_mean_f64(
+    input: &TypedArray,
+    row_errors: &mut RowErrors,
+    span: Span,
+) -> error_stack::Result<Float64Array, RuntimeError> {
     let list = ListColumn::from_typed(input)?;
     let output = match list.element_data_type() {
         DataType::UInt8 => {
@@ -3897,7 +3942,7 @@ fn execute_list_mean(
             actual: other.clone(),
         })),
     }?;
-    Ok(TypedArray::Float64(output))
+    Ok(output)
 }
 
 fn execute_list_dot_integer<T>(
@@ -4294,57 +4339,260 @@ where
     Ok(builder.finish())
 }
 
+/// `sum` of each list in `result`, the type its call chose. Integers are added up exactly and the
+/// total is checked against `result`, so only a total that does not fit fails its row. A
+/// floating-point sum in its own type adds in that type, and one in the other floating-point type
+/// adds in `F64` and is rounded to the closest `result`; a sum not finite in `result` fails its row.
 fn execute_list_sum(
     input: &TypedArray,
+    result: &DataType,
     row_errors: &mut RowErrors,
     span: Span,
 ) -> error_stack::Result<TypedArray, RuntimeError> {
     let list = ListColumn::from_typed(input)?;
-    // Every integer value is finite, so an integer sum can only fail by overflowing.
-    match list.element_data_type() {
-        DataType::UInt8 => {
-            execute_list_sum_for_primitive::<UInt8Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::UInt8)
+    match (list.element_data_type(), result) {
+        (DataType::UInt8, _) => {
+            execute_integer_list_sum::<UInt8Type>(list, result, row_errors, span)
         }
-        DataType::Int8 => {
-            execute_list_sum_for_primitive::<Int8Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::Int8)
+        (DataType::Int8, _) => execute_integer_list_sum::<Int8Type>(list, result, row_errors, span),
+        (DataType::UInt16, _) => {
+            execute_integer_list_sum::<UInt16Type>(list, result, row_errors, span)
         }
-        DataType::UInt16 => {
-            execute_list_sum_for_primitive::<UInt16Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::UInt16)
+        (DataType::Int16, _) => {
+            execute_integer_list_sum::<Int16Type>(list, result, row_errors, span)
         }
-        DataType::Int16 => {
-            execute_list_sum_for_primitive::<Int16Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::Int16)
+        (DataType::UInt32, _) => {
+            execute_integer_list_sum::<UInt32Type>(list, result, row_errors, span)
         }
-        DataType::UInt32 => {
-            execute_list_sum_for_primitive::<UInt32Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::UInt32)
+        (DataType::Int32, _) => {
+            execute_integer_list_sum::<Int32Type>(list, result, row_errors, span)
         }
-        DataType::Int32 => {
-            execute_list_sum_for_primitive::<Int32Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::Int32)
+        (DataType::UInt64, _) => {
+            execute_integer_list_sum::<UInt64Type>(list, result, row_errors, span)
         }
-        DataType::UInt64 => {
-            execute_list_sum_for_primitive::<UInt64Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::UInt64)
+        (DataType::Int64, _) => {
+            execute_integer_list_sum::<Int64Type>(list, result, row_errors, span)
         }
-        DataType::Int64 => {
-            execute_list_sum_for_primitive::<Int64Type>(list, |_| true, row_errors, span)
-                .map(TypedArray::Int64)
-        }
-        DataType::Float32 => {
+        (DataType::Float32, DataType::Float32) => {
             execute_list_sum_for_primitive::<Float32Type>(list, f32::is_finite, row_errors, span)
                 .map(TypedArray::Float32)
         }
-        DataType::Float64 => {
+        (DataType::Float64, DataType::Float64) => {
             execute_list_sum_for_primitive::<Float64Type>(list, f64::is_finite, row_errors, span)
                 .map(TypedArray::Float64)
         }
-        other => Err(Report::new(RuntimeError::InvalidBatch {
+        (DataType::Float32, DataType::Float64) => {
+            let sums = list_float_sums::<Float32Type>(list, f64::from)?;
+            Ok(TypedArray::Float64(float_sums_in_f64(
+                &sums, row_errors, span,
+            )))
+        }
+        (DataType::Float64, DataType::Float32) => {
+            let sums = list_float_sums::<Float64Type>(list, |value| value)?;
+            Ok(TypedArray::Float32(float_sums_in_f32(
+                &sums, row_errors, span,
+            )))
+        }
+        (DataType::Float32 | DataType::Float64, other) => {
+            Err(Report::new(RuntimeError::CollectionResultType {
+                operation: "sum",
+                element: list.element_data_type().clone(),
+                result: other.clone(),
+            }))
+        }
+        (other, _) => Err(Report::new(RuntimeError::InvalidBatch {
             message: format!("sum requires numeric ARRAY or VEC elements, found {other:?}"),
         })),
+    }
+}
+
+/// The exact sum of each list's integer elements in `result`, the integer type the call chose.
+fn execute_integer_list_sum<T>(
+    list: ListColumn<'_>,
+    result: &DataType,
+    row_errors: &mut RowErrors,
+    span: Span,
+) -> error_stack::Result<TypedArray, RuntimeError>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Into<i128>,
+{
+    let values = list
+        .values()
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .ok_or_else(|| collection_backing_mismatch(list.element_data_type()))?;
+    let sums = IntegerListSums { list, values, span };
+    let output = match result {
+        DataType::UInt8 => TypedArray::UInt8(sums.in_type(row_errors)),
+        DataType::Int8 => TypedArray::Int8(sums.in_type(row_errors)),
+        DataType::UInt16 => TypedArray::UInt16(sums.in_type(row_errors)),
+        DataType::Int16 => TypedArray::Int16(sums.in_type(row_errors)),
+        DataType::UInt32 => TypedArray::UInt32(sums.in_type(row_errors)),
+        DataType::Int32 => TypedArray::Int32(sums.in_type(row_errors)),
+        DataType::UInt64 => TypedArray::UInt64(sums.in_type(row_errors)),
+        DataType::Int64 => TypedArray::Int64(sums.in_type(row_errors)),
+        other => {
+            return Err(Report::new(RuntimeError::CollectionResultType {
+                operation: "sum",
+                element: list.element_data_type().clone(),
+                result: other.clone(),
+            }));
+        }
+    };
+    Ok(output)
+}
+
+/// The lists of one integer column, whose exact sums are written in the type a call chose.
+struct IntegerListSums<'a, T: ArrowPrimitiveType> {
+    list: ListColumn<'a>,
+    values: &'a PrimitiveArray<T>,
+    span: Span,
+}
+
+impl<T> IntegerListSums<'_, T>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Into<i128>,
+{
+    /// Each list's exact sum in the integer type `R`: null for a null list or one without a
+    /// present element, and null with an integer sum overflow on its row for a sum that does not
+    /// fit `R`.
+    fn in_type<R>(&self, row_errors: &mut RowErrors) -> PrimitiveArray<R>
+    where
+        R: ArrowPrimitiveType,
+        R::Native: TryFrom<i128>,
+    {
+        let mut builder = PrimitiveBuilder::<R>::with_capacity(self.list.len());
+        for row in 0..self.list.len() {
+            if self.list.is_null(row) {
+                builder.append_null();
+                continue;
+            }
+            let Some(sum) = self.exact_sum(self.list.value_range(row)) else {
+                builder.append_null();
+                continue;
+            };
+            match R::Native::try_from(sum) {
+                Ok(total) => builder.append_value(total),
+                Err(_) => {
+                    builder.append_null();
+                    row_errors.push(
+                        row,
+                        SideError {
+                            reason: SideErrorReason::IntegerOverflow(IntegerOperation::Sum),
+                            span: self.span,
+                        },
+                    );
+                }
+            }
+        }
+        builder.finish()
+    }
+
+    /// The exact sum of the present values at `elements`, or `None` when none is present.
+    fn exact_sum(&self, elements: Range<usize>) -> Option<i128> {
+        const BOUND: &str = "a list holds fewer than 2^63 elements, so a sum of 64-bit integers \
+                             stays within an i128";
+        let mut total = 0_i128;
+        let mut present = false;
+        match self.values.nulls() {
+            None => {
+                for value in &self.values.values()[elements] {
+                    total = total.checked_add((*value).into()).assured(BOUND);
+                    present = true;
+                }
+            }
+            Some(nulls) => {
+                for index in elements {
+                    if nulls.is_null(index) {
+                        continue;
+                    }
+                    let value: i128 = self.values.value(index).into();
+                    total = total.checked_add(value).assured(BOUND);
+                    present = true;
+                }
+            }
+        }
+        present.then_some(total)
+    }
+}
+
+/// The `F64` sum of each list's present floating-point elements, each read exactly as an `F64`:
+/// `None` for a null list or one without a present element.
+fn list_float_sums<T>(
+    list: ListColumn<'_>,
+    widen: impl Fn(T::Native) -> f64,
+) -> error_stack::Result<Vec<Option<f64>>, RuntimeError>
+where
+    T: ArrowPrimitiveType,
+{
+    let values = list
+        .values()
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .ok_or_else(|| collection_backing_mismatch(list.element_data_type()))?;
+    let mut sums = Vec::with_capacity(list.len());
+    for row in 0..list.len() {
+        if list.is_null(row) {
+            sums.push(None);
+            continue;
+        }
+        let mut total = 0.0_f64;
+        let mut present = false;
+        for index in list.value_range(row) {
+            if values.is_null(index) {
+                continue;
+            }
+            total += widen(values.value(index));
+            present = true;
+        }
+        sums.push(present.then_some(total));
+    }
+    Ok(sums)
+}
+
+/// Each `F64` sum as an `F64` result; one that is not finite fails its row and yields null.
+fn float_sums_in_f64(sums: &[Option<f64>], row_errors: &mut RowErrors, span: Span) -> Float64Array {
+    let mut builder = PrimitiveBuilder::<Float64Type>::with_capacity(sums.len());
+    for (row, sum) in sums.iter().enumerate() {
+        match sum {
+            Some(total) if total.is_finite() => builder.append_value(*total),
+            Some(_) => {
+                builder.append_null();
+                row_errors.push(row, non_finite_sum(span));
+            }
+            None => builder.append_null(),
+        }
+    }
+    builder.finish()
+}
+
+/// Each `F64` sum rounded to the closest `F32` result; one that is not finite in `F32` fails its
+/// row and yields null.
+fn float_sums_in_f32(sums: &[Option<f64>], row_errors: &mut RowErrors, span: Span) -> Float32Array {
+    let mut builder = PrimitiveBuilder::<Float32Type>::with_capacity(sums.len());
+    for (row, sum) in sums.iter().enumerate() {
+        let Some(sum) = *sum else {
+            builder.append_null();
+            continue;
+        };
+        let total: f32 = sum.approx_into();
+        if sum.is_finite() && total.is_finite() {
+            builder.append_value(total);
+        } else {
+            builder.append_null();
+            row_errors.push(row, non_finite_sum(span));
+        }
+    }
+    builder.finish()
+}
+
+/// The error of a row whose floating-point sum is not finite in its result type.
+const fn non_finite_sum(span: Span) -> SideError {
+    SideError {
+        reason: SideErrorReason::NonFiniteResult(FloatOperation::Sum),
+        span,
     }
 }
 
@@ -6465,7 +6713,7 @@ mod tests {
 
         let mut row_errors = RowErrors::new(2);
         for report in [
-            execute_list_mean(&strings, &mut row_errors, span)
+            execute_list_mean(&strings, &DataType::Float64, &mut row_errors, span)
                 .expect_err("mean requires numeric elements"),
             execute_list_dot(&strings, &strings, &mut row_errors, span)
                 .expect_err("dot requires numeric elements"),
@@ -7055,9 +7303,10 @@ mod tests {
             Some(vec![]),
             None,
         ]));
-        let parsed =
-            parse_program("SET total = sum(input.integers), float_total = sum(input.floats)")
-                .expect("must parse");
+        let parsed = parse_program(
+            "SET total = sum::<I64>(input.integers), float_total = sum::<F64>(input.floats)",
+        )
+        .expect("must parse");
         let schema = schema(vec![
             Field::new("integers", integers.data_type().clone(), true),
             Field::new("floats", floats.data_type().clone(), true),
@@ -7137,8 +7386,8 @@ mod tests {
             .slice(1, 3),
         );
         let parsed = parse_program(
-            "SET total = sum(input.values), first_value = first(input.values), last_value = \
-             last(input.values), second_value = nth(input.values, 1), value_count = \
+            "SET total = sum::<I64>(input.values), first_value = first(input.values), last_value \
+             = last(input.values), second_value = nth(input.values, 1), value_count = \
              count(input.values), fixed_last = last(input.fixed)",
         )
         .expect("must parse");

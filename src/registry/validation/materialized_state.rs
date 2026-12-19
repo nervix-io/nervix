@@ -229,6 +229,7 @@ pub(super) fn expression_contains_nondeterministic_or_side_effect_call(
         Expression::Call {
             function,
             arguments,
+            ..
         } => {
             matches!(
                 function.as_str().to_ascii_lowercase().as_str(),
@@ -447,6 +448,7 @@ mod tests {
             function: BuiltinFunctionName::parse("uuid_v4")
                 .assured("uuid_v4 is a language-defined built-in function"),
             arguments: Vec::new(),
+            result_type: None,
         }
     }
 
