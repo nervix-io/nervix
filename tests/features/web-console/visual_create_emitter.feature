@@ -466,6 +466,8 @@ Feature: Web console visual emitter creation
     When selector ".create-emitter-input [data-value='visual_input']" is clicked
     And selector ".create-emitter-method" is filled with "POST"
     And selector ".create-emitter-path" is filled with "/visual"
+    # A new form retries every answer that is not a success; this service's 422 is a refusal.
+    And selector ".create-emitter-response-arms .create-response-any [data-outcome='REFUSED']" is clicked
     And selector ".create-emitter-publishing [data-mode='ACK']" is clicked
     And selector ".create-emitter-retry-backoff" is filled with "100ms"
     And selector ".create-emitter-retry-max" is filled with "1s"
@@ -490,6 +492,7 @@ Feature: Web console visual emitter creation
     Then selector ".create-preview" contains "CREATE HTTP REQUEST EMITTER visual_http_output"
     And selector ".create-preview" contains "ON REFUSED ERROR WHERE error.operation = 'publish' SEND TO visual_errors SET reason = error.message"
     And selector ".create-preview" contains "ON ANY ERROR LOG RETHROW"
+    And selector ".create-preview" contains "ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked

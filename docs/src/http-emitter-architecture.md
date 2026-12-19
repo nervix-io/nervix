@@ -47,6 +47,9 @@ CREATE HTTP REQUEST EMITTER <name>
     METHOD '<method>'
     PATH '<path>'
     [HEADERS { '<name>' = '<value>' | CLIENT SECRET '<key>', ... }]
+    ON RESPONSE <status>[, <status>, ...] <outcome>
+    ...
+    ON RESPONSE ANY <outcome>
     MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>
     (ENCODE USING <codec> | WITHOUT BODY)
 ```

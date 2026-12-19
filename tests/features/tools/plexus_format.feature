@@ -139,12 +139,22 @@ Feature: Plexus file formatting
       create HTTP REQUEST EMITTER deliver_event from outgoing ATTACHED to api method 'PATCH'
         path '/v1/events?notify=true'
         headers { 'content-type' = 'application/json', 'authorization' = client secret 'secret.api_token' }
+        on response 2xx ok
+        on response 403 misconfigured
+        on response 401, 407, 408, 425, 429, 5xx retry
+        on response 413 refused as destination limit
+        on response any refused
         mode ack retry policy backoff 250ms max 30s
         encode using event_body_codec inherit event_id, payload
         flush each 100ms max batch size 1MiB;
       create HTTP REQUEST EMITTER delete_event from outgoing where input.request_method = 'DELETE'
         DETACHED
         to api method 'DELETE' path '/v1/events'
+        on response 2xx ok
+        on response 403 misconfigured
+        on response 401, 407, 408, 425, 429, 5xx retry
+        on response 413 refused as destination limit
+        on response any refused
         mode ack retry policy backoff 250ms max 30s without body
         flush immediate;
       """
@@ -155,12 +165,7 @@ Feature: Plexus file formatting
       CREATE HTTP REQUEST EMITTER deliver_event
         FROM outgoing
         ATTACHED
-        TO api METHOD 'PATCH' PATH '/v1/events?notify=true' HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
-          ON RESPONSE 2xx OK
-          ON RESPONSE 403 MISCONFIGURED
-          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
-          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
-          ON RESPONSE ANY REFUSED
+        TO api METHOD 'PATCH' PATH '/v1/events?notify=true' HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' } ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING event_body_codec
         INHERIT event_id, payload
@@ -168,12 +173,7 @@ Feature: Plexus file formatting
       CREATE HTTP REQUEST EMITTER delete_event
         FROM outgoing WHERE input.request_method = 'DELETE'
         DETACHED
-        TO api METHOD 'DELETE' PATH '/v1/events'
-          ON RESPONSE 2xx OK
-          ON RESPONSE 403 MISCONFIGURED
-          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
-          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
-          ON RESPONSE ANY REFUSED
+        TO api METHOD 'DELETE' PATH '/v1/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           WITHOUT BODY
         FLUSH IMMEDIATE;

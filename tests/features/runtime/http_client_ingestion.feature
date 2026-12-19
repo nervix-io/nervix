@@ -485,7 +485,7 @@ Feature: HTTP client ingestion
       """
     Then the last command output contains
       """
-      METHOD 'POST' HEADERS { 'x-revision' = 'second' } MAX BODY SIZE 2MiB EVERY 1s
+      METHOD 'POST' HEADERS { 'x-revision' = 'second' } MAX BODY SIZE 2MiB ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
       """
     And HTTP receiver "api" eventually captures requests that are
       """

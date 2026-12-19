@@ -61,7 +61,7 @@ Feature: HTTP REQUEST emitter
     Then the last command output contains
       """
       to: HTTP REQUEST api
-      options: METHOD 'POST' PATH '/v1/events' HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
+      options: METHOD 'POST' PATH '/v1/events' HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' } ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED
       mode: ACK RETRY POLICY BACKOFF 250ms MAX 30s
       quiesce: none
       envelope: none
@@ -84,7 +84,7 @@ Feature: HTTP REQUEST emitter
     Then the last command output contains
       """
       to: HTTP REQUEST api
-      options: METHOD 'DELETE' PATH '/v1/events'
+      options: METHOD 'DELETE' PATH '/v1/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED
       mode: ACK RETRY POLICY BACKOFF 250ms MAX 30s
       quiesce: none
       envelope: none
@@ -100,7 +100,7 @@ Feature: HTTP REQUEST emitter
     When these Plexus commands are executed on the leader node
       """
       ALTER HTTP REQUEST EMITTER encoded SET CLIENT api,
-        SET ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK RETRY POLICY BACKOFF 500ms MAX 30s,
+        SET MODE ACK RETRY POLICY BACKOFF 500ms MAX 30s,
         SET ENCODE USING event_codec,
         SET METHOD 'PUT',
         SET PATH '/v2/events',
@@ -121,7 +121,7 @@ Feature: HTTP REQUEST emitter
     Then the last command output contains
       """
       to: HTTP REQUEST api
-      options: METHOD 'PUT' PATH '/v2/events'
+      options: METHOD 'PUT' PATH '/v2/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED
       mode: ACK RETRY POLICY BACKOFF 500ms MAX 30s
       """
     When these Plexus commands fail with "writes no HEADERS"
@@ -169,7 +169,7 @@ Feature: HTTP REQUEST emitter
     Then the last command output contains
       """
       to: HTTP REQUEST api
-      options: METHOD 'HEAD' PATH '/health'
+      options: METHOD 'HEAD' PATH '/health' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED
       mode: ACK RETRY POLICY BACKOFF 250ms MAX 30s
       quiesce: none
       envelope: none
