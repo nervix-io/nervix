@@ -1,6 +1,9 @@
 package io.nervix.client;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -114,6 +117,22 @@ public final class Properties {
             return result;
         }
     }
+    /** The digits of a drawn DECIMAL: any precision from {@code lowest} to {@code highest}, and any scale up to it. */
+    private static Nervix.Digits digits(Input input, int lowest, int highest) {
+        int precision = lowest + input.count(highest - lowest + 1);
+        return new Nervix.Digits(precision, input.count(precision + 1));
+    }
+    private static Nervix.FieldLevel decimal(Nervix.Digits digits) { return new Nervix.FieldLevel(Nervix.FieldType.DECIMAL, 0, digits); }
+    /** Adds a field by its levels, a DECIMAL one through the calls that name its digits. */
+    private static void add(Nervix.Fields fields, Expected field) {
+        var first = field.levels().getFirst();
+        if (first.digits() == null) fields.add(field.name(), first.type(), first.length(), field.nullable(), field.sensitive());
+        else fields.addDecimal(field.name(), first.digits().precision(), first.digits().scale(), field.nullable(), field.sensitive());
+        for (var level : field.levels().subList(1, field.levels().size())) {
+            if (level.digits() == null) fields.element(level.type(), level.length());
+            else fields.elementDecimal(level.digits().precision(), level.digits().scale());
+        }
+    }
     private record Expected(String name, List<Nervix.FieldLevel> levels, boolean nullable, boolean sensitive) {}
     private static void sameFields(List<Expected> expected, Object[] actual) {
         require(actual.length == expected.size(), "field count");
@@ -136,12 +155,12 @@ public final class Properties {
                     boolean fixed = input.count(2) == 1;
                     levels.add(new Nervix.FieldLevel(fixed ? Nervix.FieldType.FIXED_LIST : Nervix.FieldType.LIST, fixed ? 1 + input.count(4) : 0));
                 }
-                levels.add(new Nervix.FieldLevel(SCALARS[input.count(SCALARS.length)], 0));
+                int scalar = input.count(SCALARS.length + 1);
+                levels.add(scalar < SCALARS.length ? new Nervix.FieldLevel(SCALARS[scalar], 0) : decimal(digits(input, 1, 76)));
                 boolean nullable = input.count(2) == 1, sensitive = input.count(2) == 1;
-                String name = "field_" + index;
-                var first = levels.getFirst(); fields.add(name, first.type(), first.length(), nullable, sensitive);
-                for (var level : levels.subList(1, levels.size())) fields.element(level.type(), level.length());
-                expected.add(new Expected(name, List.copyOf(levels), nullable, sensitive));
+                var field = new Expected("field_" + index, List.copyOf(levels), nullable, sensitive);
+                add(fields, field);
+                expected.add(field);
             }
             try (var schema = fields.schema()) { sameFields(expected, schema.fields(Nervix.Part.ROWS).toArray()); }
             // Exercise the complete snapshot an endpoint open leases before releasing the monitor.
@@ -153,10 +172,13 @@ public final class Properties {
             } finally { Native.release(snapshot); }
         }
     }
-    private record Column(byte[] states, long[] offsets, byte[] data, boolean variable, int leaf) {}
-    /** Every scalar field type, the types a field's innermost level takes. */
+    /** A column's parts; {@code decimals} is the number each value of a DECIMAL level is, null where it is missing. */
+    private record Column(byte[] states, long[] offsets, byte[] data, boolean variable, int leaf, BigDecimal[] decimals) {
+        Column(byte[] states, long[] offsets, byte[] data, boolean variable, int leaf) { this(states, offsets, data, variable, leaf, null); }
+    }
+    /** Every scalar field type without parameters. A DECIMAL is drawn apart, with its digits. */
     private static final Nervix.FieldType[] SCALARS = Arrays.stream(Nervix.FieldType.values())
-        .filter(type -> type != Nervix.FieldType.LIST && type != Nervix.FieldType.FIXED_LIST)
+        .filter(type -> type != Nervix.FieldType.LIST && type != Nervix.FieldType.FIXED_LIST && type != Nervix.FieldType.DECIMAL)
         .toArray(Nervix.FieldType[]::new);
     private static int width(Nervix.FieldType type) {
         return switch (type) {
@@ -189,6 +211,39 @@ public final class Properties {
         }
         return new Column(states, offsets, output.toByteArray(), variable, 0);
     }
+    /** The unscaled integer of a value {@code digits} hold: the largest, the smallest, zero, or one the input draws. */
+    private static BigInteger unscaled(Input input, Nervix.Digits digits) {
+        var bound = BigInteger.TEN.pow(digits.precision());
+        return switch (input.count(4)) {
+            case 0 -> bound.subtract(BigInteger.ONE);
+            case 1 -> bound.subtract(BigInteger.ONE).negate();
+            case 2 -> BigInteger.ZERO;
+            default -> new BigInteger(input.bytes(digits.width())).remainder(bound);
+        };
+    }
+    /** {@code value} as a copied DECIMAL column holds it: two's complement of the digits' width, in native byte order. */
+    private static byte[] words(BigInteger value, Nervix.Digits digits) {
+        byte[] shortest = value.toByteArray(), words = new byte[digits.width()];
+        Arrays.fill(words, (byte) (value.signum() < 0 ? -1 : 0));
+        System.arraycopy(shortest, 0, words, words.length - shortest.length, shortest.length);
+        if (ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN) {
+            for (int low = 0, high = words.length - 1; low < high; low++, high--) { byte held = words[low]; words[low] = words[high]; words[high] = held; }
+        }
+        return words;
+    }
+    /** A column whose level {@code leaf} holds {@code values} decimals of {@code digits}, some missing where the column may be null. */
+    private static Column decimals(Input input, Nervix.Digits digits, byte[] states, long[] offsets, int values, boolean nullable, int leaf) {
+        var output = new java.io.ByteArrayOutputStream();
+        var numbers = new BigDecimal[values];
+        for (int index = 0; index < values; index++) {
+            boolean missing = nullable && input.count(3) == 1;
+            if (missing) states[index] = 2;
+            var value = missing ? BigInteger.ZERO : unscaled(input, digits);
+            output.writeBytes(words(value, digits));
+            numbers[index] = missing ? null : new BigDecimal(value, digits.scale());
+        }
+        return new Column(states, offsets, output.toByteArray(), false, leaf, numbers);
+    }
     private static void compare(Nervix.Batch batch, int index, Column expected) {
         require(Arrays.equals(batch.states(index), expected.states()), "all row states");
         if (expected.variable()) {
@@ -198,19 +253,26 @@ public final class Properties {
         } else {
             require(Arrays.equals(batch.fixed(index, expected.leaf()), expected.data()), "all fixed bits");
             if (expected.offsets() != null) require(Arrays.equals(batch.offsets(index, 0), expected.offsets()), "all list offsets");
+            if (expected.decimals() != null) require(Arrays.equals(batch.decimals(index, expected.leaf()), expected.decimals()), "every exact decimal");
         }
     }
     public static void columnsRoundTrip(byte[] bytes) {
         Input input = new Input(bytes); int rows = input.count(7); var columns = new ArrayList<Column>();
         var described = new ArrayList<Expected>();
         try (var fields = new Nervix.Fields()) {
-            for (Nervix.FieldType type : Nervix.FieldType.values()) {
-                if (type == Nervix.FieldType.LIST || type == Nervix.FieldType.FIXED_LIST) continue;
+            for (Nervix.FieldType type : SCALARS) {
                 boolean nullable = input.count(2) == 1, sensitive = input.count(2) == 1;
-                String name = "field_" + columns.size();
-                fields.add(name, type, 0, nullable, sensitive);
-                described.add(new Expected(name, List.of(new Nervix.FieldLevel(type, 0)), nullable, sensitive));
+                var field = new Expected("field_" + columns.size(), List.of(new Nervix.FieldLevel(type, 0)), nullable, sensitive);
+                add(fields, field); described.add(field);
                 columns.add(scalar(input, type, rows, nullable));
+            }
+            // A DECIMAL of each storage width: 128 bits hold up to 38 digits, and 256 up to 76.
+            for (var digits : List.of(digits(input, 1, 38), digits(input, 39, 76))) {
+                boolean nullable = input.count(2) == 1, sensitive = input.count(2) == 1;
+                var field = new Expected("field_" + columns.size(), List.of(decimal(digits)), nullable, sensitive);
+                add(fields, field); described.add(field);
+                byte[] states = new byte[rows]; Arrays.fill(states, (byte) 1);
+                columns.add(decimals(input, digits, states, null, rows, nullable, 0));
             }
             fields.add("list", Nervix.FieldType.LIST, 0, false, false).element(Nervix.FieldType.I16, 0);
             described.add(new Expected("list", List.of(new Nervix.FieldLevel(Nervix.FieldType.LIST, 0), new Nervix.FieldLevel(Nervix.FieldType.I16, 0)), false, false));
@@ -222,6 +284,12 @@ public final class Properties {
             fields.add("array", Nervix.FieldType.FIXED_LIST, length, false, false).element(Nervix.FieldType.DATETIME, 0);
             described.add(new Expected("array", List.of(new Nervix.FieldLevel(Nervix.FieldType.FIXED_LIST, length), new Nervix.FieldLevel(Nervix.FieldType.DATETIME, 0)), false, false));
             columns.add(new Column(present, null, input.bytes(rows * length * 8), false, 1));
+            var amounts = digits(input, 1, 76);
+            var amountList = new Expected("amounts", List.of(new Nervix.FieldLevel(Nervix.FieldType.LIST, 0), decimal(amounts)), false, false);
+            add(fields, amountList); described.add(amountList);
+            long[] amountOffsets = new long[rows + 1];
+            for (int row = 0; row < rows; row++) amountOffsets[row + 1] = amountOffsets[row] + input.count(3);
+            columns.add(decimals(input, amounts, present, amountOffsets, Math.toIntExact(amountOffsets[rows]), false, 1));
             try (var schema = fields.schema(); var builder = new Nervix.BatchBuilder(schema, rows)) {
                 for (int index = 0; index < columns.size(); index++) {
                     Column column = columns.get(index); builder.states(index, column.states());

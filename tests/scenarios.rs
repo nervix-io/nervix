@@ -27315,6 +27315,50 @@ async fn when_these_plexus_commands_fail_with(
     }
 }
 
+/// Sends every statement of the table to the leader on its own and requires each to be refused with
+/// its row's diagnostic. Every row is tried, so one failure names all the statements that were
+/// accepted or were refused with another message.
+#[when("each of these Plexus statements is refused with its diagnostic")]
+async fn when_each_plexus_statement_is_refused(world: &mut ScenarioWorld, #[step] step: &Step) {
+    world.last_command_error = None;
+    world.last_command_output = None;
+    world.last_server_error = None;
+    world.active_session = None;
+    world.active_session_node = None;
+    world.active_session_has_subscription = false;
+
+    let table = step
+        .table
+        .as_ref()
+        .expect("the step lists statements with their diagnostics");
+    let [header, refusals @ ..] = table.rows.as_slice() else {
+        panic!("the table names its columns");
+    };
+    assert_eq!(header.as_slice(), ["statement", "diagnostic"]);
+    assert!(!refusals.is_empty(), "the table lists at least one statement");
+    let mut unmet = Vec::new();
+    for refusal in refusals {
+        nervix_primitives::task::consume_budget().await;
+        let [statement, diagnostic] = refusal.as_slice() else {
+            panic!("a row holds one statement and one diagnostic: {refusal:?}");
+        };
+        let statement = expand_placeholders(world, statement);
+        let diagnostic = expand_placeholders(world, diagnostic);
+        match execute_plexus_commands_on_leader(world, &statement).await {
+            Ok(_) => unmet.push(format!("{statement}\n  was accepted")),
+            Err(error) => {
+                if !error.contains(&diagnostic) {
+                    unmet.push(format!(
+                        "{statement}\n  expected {diagnostic:?}\n  got {error}"
+                    ));
+                }
+                world.last_command_error = Some(error);
+            }
+        }
+    }
+    assert!(unmet.is_empty(), "{}", unmet.join("\n\n"));
+}
+
 #[when(
     expr = "within {string} these Plexus commands on node {string} eventually fail with {string}"
 )]

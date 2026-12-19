@@ -2,7 +2,9 @@
 //! of their digits.
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{DecimalDigits, DecimalType, DecimalValue, ParseAsType, ScalarKind, i256};
+use nervix_models::{
+    DecimalDigits, DecimalType, DecimalValue, DecimalWidth, ParseAsType, ScalarKind, i256,
+};
 
 use crate::Arbitrary;
 
@@ -19,6 +21,20 @@ impl Arbitrary<'_> {
                 .pick([1, widest_narrow, widest_narrow + 1, max]),
             _ => self.entropy().between(1..=max),
         };
+        let scale = self.entropy().boundary_biased(0..=precision);
+        DecimalType::new(precision, scale)
+            .verified("the precision and scale drawn are within the bounds")
+    }
+
+    /// The type of a `DECIMAL` that `width` stores: a precision of that width, landing on its lowest
+    /// and highest as often as between them, and a scale as [`Self::decimal_type`] draws it.
+    pub fn decimal_type_of(&mut self, width: DecimalWidth) -> DecimalType {
+        let widest_narrow = u64::from(DecimalDigits::MAX_PRECISION_IN_128_BITS);
+        let precisions = match width {
+            DecimalWidth::Bits128 => 1..=widest_narrow,
+            DecimalWidth::Bits256 => widest_narrow + 1..=u64::from(DecimalDigits::MAX_PRECISION),
+        };
+        let precision = self.entropy().boundary_biased(precisions);
         let scale = self.entropy().boundary_biased(0..=precision);
         DecimalType::new(precision, scale)
             .verified("the precision and scale drawn are within the bounds")

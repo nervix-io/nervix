@@ -26,7 +26,10 @@ Feature: Decimal values
         differs BOOL,
         higher DECIMAL< 10, 2 >,
         fallback DECIMAL< 10, 2 >,
-        chosen DECIMAL< 40, 4 > OPTIONAL
+        chosen DECIMAL< 40, 4 > OPTIONAL,
+        prices VEC< DECIMAL< 10, 2 > >,
+        lowest DECIMAL< 10, 2 > OPTIONAL,
+        listed BOOL
       );
       CREATE RELAY quotes SCHEMA quote UNPARAMETRIZED;
       CREATE RELAY judged_quotes SCHEMA judged_quote UNPARAMETRIZED;
@@ -47,7 +50,10 @@ Feature: Decimal values
               differs = input.floor IS DISTINCT FROM input.price,
               higher = greatest(input.price, coalesce(input.floor, input.price)),
               fallback = coalesce(input.floor, input.price),
-              chosen = IF input.price > input.notional THEN input.notional ELSE NULL END
+              chosen = IF input.price > input.notional THEN input.notional ELSE NULL END,
+              prices = vec(input.price, coalesce(input.floor, input.price)),
+              lowest = min(vec(input.price, coalesce(input.floor, input.price))),
+              listed = coalesce(contains(vec(coalesce(input.floor, input.price)), input.price), FALSE)
           FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION judged_quotes_subscription TO judged_quotes;
       START;
@@ -63,10 +69,10 @@ Feature: Decimal values
     Then batch "first" completes
     And within "30s" the relay subscription receives payloads containing all fragments
       """
-      "id":"q1" | "price":"19.90" | "notional":"19.9000" | "cheaper":false | "same":true | "within":true | "differs":true | "higher":"19.90" | "fallback":"10.00"
-      "id":"q2" | "price":"-0.05" | "notional":"0.0000" | "cheaper":true | "same":false | "differs":true | "higher":"-0.05" | "fallback":"-0.05"
-      "id":"q3" | "price":"99999999.99" | "notional":"999999999999999999999999999999999999.9999" | "cheaper":true | "same":false | "within":true | "higher":"99999999.99" | "fallback":"-99999999.99"
-      "id":"q4" | "price":"0.00" | "notional":"-999999999999999999999999999999999999.9999" | "cheaper":false | "same":false | "within":false | "differs":false | "higher":"0.00" | "fallback":"0.00" | "chosen":"-999999999999999999999999999999999999.9999"
+      "id":"q1" | "price":"19.90" | "notional":"19.9000" | "cheaper":false | "same":true | "within":true | "differs":true | "higher":"19.90" | "fallback":"10.00" | "prices":["19.90","10.00"] | "lowest":"10.00" | "listed":false
+      "id":"q2" | "price":"-0.05" | "notional":"0.0000" | "cheaper":true | "same":false | "differs":true | "higher":"-0.05" | "fallback":"-0.05" | "prices":["-0.05","-0.05"] | "lowest":"-0.05" | "listed":true
+      "id":"q3" | "price":"99999999.99" | "notional":"999999999999999999999999999999999999.9999" | "cheaper":true | "same":false | "within":true | "higher":"99999999.99" | "fallback":"-99999999.99" | "prices":["99999999.99","-99999999.99"] | "lowest":"-99999999.99" | "listed":false
+      "id":"q4" | "price":"0.00" | "notional":"-999999999999999999999999999999999999.9999" | "cheaper":false | "same":false | "within":false | "differs":false | "higher":"0.00" | "fallback":"0.00" | "chosen":"-999999999999999999999999999999999999.9999" | "prices":["0.00","0.00"] | "lowest":"0.00" | "listed":true
       """
     And the relay subscription does not receive a payload containing fragments within "1s"
       """
@@ -147,6 +153,20 @@ Feature: Decimal values
       """
       DESCRIBE RELAY trades WHERE (price = '19.95');
       """
+    And within "30s" client "app" sees deduplicator "first_per_size" section "keys" rows matching
+      """
+      {"branch":{"price":"19.90"},"fields":{"size":"0.2500"}}
+      {"branch":{"price":"19.90"},"fields":{"size":"1.5000"}}
+      {"branch":{"price":"20.00"},"fields":{"size":"1.5000"}}
+      {"branch":{"price":"20.00"},"fields":{"size":"2.0000"}}
+      """
+    # A state read selects one branch by an exact literal of each key field, and no literal is a
+    # DECIMAL yet.
+    When client "app" submits this Plexus command request
+      """
+      SHOW DEDUPLICATOR first_per_size STATE FOR BRANCH KEY { price = '19.90' } FORMAT JSON;
+      """
+    Then the typed inspection refuses the read with "invalid_selection"
     When these Plexus commands are executed on the leader node
       """
       DELETE SUBSCRIPTION first_sizes_subscription;
@@ -164,6 +184,74 @@ Feature: Decimal values
       key={"price":"19.90"} payload={"desk":"c","id":"t8","price":"19.90","size":"-1.0000"}
       key={"price":"19.90"} payload={"desk":"c","id":"t9","price":"19.90","size":"0.0000"}
       key={"price":"19.90"} payload={"desk":"c","id":"t6","price":"19.90","size":"3.0000"}
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @client_ingestor
+  Scenario Outline: A correlator pairs the records of a branch whose decimals are one number, whatever their digits
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA bid (desk STRING, id STRING, price DECIMAL< 10, 2 >);
+      CREATE SCHEMA ask (desk STRING, id STRING, price DECIMAL< 40, 4 >);
+      CREATE SCHEMA matched (desk STRING, bid_id STRING, ask_id STRING, bid DECIMAL< 10, 2 >, ask DECIMAL< 40, 4 >);
+      CREATE SCHEMA desk_branch (desk STRING);
+      CREATE PARAMETRIZER by_desk SCHEMA desk_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY bids SCHEMA bid PARAMETRIZED BY by_desk;
+      CREATE RELAY asks SCHEMA ask PARAMETRIZED BY by_desk;
+      CREATE RELAY matches SCHEMA matched PARAMETRIZED BY by_desk;
+      CREATE CLIENT PRODUCER INGESTOR bids_in
+        FROM SCHEMA bid
+          MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND
+        TIMESTAMP NOW
+        TO bids INHERIT ALL PARAMETRIZED BY by_desk SET desk = message.desk FLUSH IMMEDIATE;
+      CREATE CLIENT PRODUCER INGESTOR asks_in
+        FROM SCHEMA ask
+          MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND
+        TIMESTAMP NOW
+        TO asks INHERIT ALL PARAMETRIZED BY by_desk SET desk = message.desk FLUSH IMMEDIATE;
+      CREATE CORRELATOR match_prices
+        LEFT FROM bids
+        RIGHT FROM asks
+        CORRELATE WHERE left.price = right.price
+        MATCH EARLIEST
+        MAX TIME 10m
+        ON CORRELATION TIMEOUT DROP, DROP
+        PARAMETRIZED BY by_desk
+        TO matches
+        SET desk = left.desk, bid_id = left.id, ask_id = right.id, bid = left.price, ask = right.price
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION matches_subscription TO matches;
+      START;
+      """
+    And client "app" is connected to the leader node
+    When client "app" opens producer "bids" on ingestor "bids_in" expecting fields "desk STRING, id STRING, price DECIMAL< 10, 2 >"
+    And client "app" opens producer "asks" on ingestor "asks_in" expecting fields "desk STRING, id STRING, price DECIMAL< 40, 4 >"
+    And producer "bids" submits batch "bids" with rows
+      | desk  | id | price |
+      | rates | b1 | 19.90 |
+      | fx    | b2 | 19.90 |
+      | rates | b3 | -0.05 |
+    And producer "asks" submits batch "asks" with rows
+      | desk  | id | price   |
+      | rates | a1 | -0.05   |
+      | rates | a2 | 19.9    |
+      | fx    | a3 | 19.9000 |
+    Then batch "bids" completes
+    And batch "asks" completes
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"desk":"rates"} | "bid_id":"b1" | "ask_id":"a2" | "bid":"19.90" | "ask":"19.9000"
+      key={"desk":"fx"} | "bid_id":"b2" | "ask_id":"a3" | "bid":"19.90" | "ask":"19.9000"
+      key={"desk":"rates"} | "bid_id":"b3" | "ask_id":"a1" | "bid":"-0.05" | "ask":"-0.0500"
       """
 
     Examples:
@@ -297,24 +385,117 @@ Feature: Decimal values
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA priced (id STRING, price DECIMAL< 10, 2 >, prices VEC< DECIMAL< 40, 4 > >, count I64, amount F64);
-      CREATE SCHEMA scored (id STRING, score F64, total DECIMAL< 10, 2 > OPTIONAL);
+      CREATE SCHEMA priced (
+        id STRING, quoted_at DATETIME, price DECIMAL< 10, 2 >, prices VEC< DECIMAL< 40, 4 > >, count I64, amount F64
+      );
+      CREATE SCHEMA scored (
+        id STRING, score F64, total DECIMAL< 10, 2 > OPTIONAL, totals VEC< DECIMAL< 40, 4 > > OPTIONAL
+      );
+      CREATE SCHEMA price_only (price DECIMAL< 10, 2 >);
+      CREATE SCHEMA identified (id STRING);
+      CREATE WIRE JSON SCHEMA price_json MODE STRICT (price string);
+      CREATE WIRE CBOR SCHEMA price_cbor MODE STRICT (price text);
+      CREATE WIRE AVRO SCHEMA price_avro MODE STRICT (price string);
+      CREATE WIRE JSON SCHEMA identified_json MODE STRICT (id string);
+      CREATE WIRE JSON CODEC identified_codec FROM WIRE SCHEMA identified_json TO SCHEMA identified;
       CREATE RELAY priced_events SCHEMA priced UNPARAMETRIZED;
       CREATE RELAY scored_events SCHEMA scored UNPARAMETRIZED;
       CREATE POSTGRES CLIENT postgres_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'postgres://test:test@127.0.0.1:5432/test?sslmode=disable' };
+      CREATE MYSQL CLIENT mysql_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'mysql://test:test@127.0.0.1:3306/test' };
+      CREATE CLICKHOUSE CLIENT clickhouse_main CONFIG { 'addr' = 'http://127.0.0.1:8123', 'user' = 'default', 'database' = 'test', 'timeout_ms' = '1000' };
+      CREATE MONGODB CLIENT mongodb_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'mongodb://test:test@127.0.0.1:27017/test', 'database' = 'test' };
+      CREATE S3 CLIENT s3_main CONFIG { 'endpoint' = 'http://127.0.0.1:9000', 'region' = 'us-east-1', 'access_key_id' = 'declaration-key', 'secret_access_key' = 'declaration-secret', 'path_style_access' = true };
+      CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG { 'uri' = 'http://127.0.0.1:8181', 'warehouse' = 's3://test/warehouse' };
+      CREATE OTEL CLIENT otel_main CONFIG { 'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       """
-    When these Plexus commands fail with "<diagnostic>"
+    When each of these Plexus statements is refused with its diagnostic
+      | statement                                                                                                                                                                                                                                                                                                                      | diagnostic                                                                                                                 |
+      | CREATE JAQ JSON CODEC priced_codec TO SCHEMA priced WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';                                                                                                                                                                                                                               | cannot carry DECIMAL field 'price': no codec reads or writes a DECIMAL                                                     |
+      | CREATE UDF price_of WITH ROTO_0_13 ARGS (value DECIMAL< 10, 2 >) RETURNS I64 CODE $roto$ fn price_of(value: I64Column) -> I64Column { value } $roto$;                                                                                                                                                                          | cannot take DECIMAL argument 'value': a UDF does not read a DECIMAL                                                        |
+      | CREATE UDF total_of WITH ROTO_0_13 ARGS (value I64) RETURNS VEC< DECIMAL< 10, 2 > > CODE $roto$ fn total_of(value: I64Column) -> I64Column { value } $roto$;                                                                                                                                                                   | cannot return a DECIMAL: a UDF does not write one                                                                          |
+      | CREATE JUNCTION add_prices FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = input.price + input.price FLUSH IMMEDIATE;                                                                                                                                                               | a DECIMAL takes comparisons only                                                                                           |
+      | CREATE JUNCTION cast_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = CAST::< F64 >(input.price) FLUSH IMMEDIATE;                                                                                                                                                                           | a DECIMAL converts to no other type                                                                                        |
+      | CREATE JUNCTION parse_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = PARSE::< DECIMAL< 10, 2 > >(input.id) FLUSH IMMEDIATE;                                                                                                                                                  | a DECIMAL converts to no other type                                                                                        |
+      | CREATE JUNCTION compare_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0 WHERE input.price > input.amount FLUSH IMMEDIATE;                                                                                                                                                              | requires matching operand types                                                                                            |
+      | CREATE POSTGRES TABLE EMITTER outgoing FROM priced_events TO postgres_main TABLE 'Orders' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'id' = input.id, 'price' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                                                                   | VALUES key 'price' is a DECIMAL, which POSTGRES TABLE declares rejected                                                    |
+      | CREATE WIRE JSON CODEC priced_codec FROM WIRE SCHEMA price_json TO SCHEMA price_only;                                                                                                                                                                                                                                          | cannot carry DECIMAL field 'price': no codec reads or writes a DECIMAL                                                     |
+      | CREATE WIRE CBOR CODEC priced_codec FROM WIRE SCHEMA price_cbor TO SCHEMA price_only;                                                                                                                                                                                                                                          | cannot carry DECIMAL field 'price': no codec reads or writes a DECIMAL                                                     |
+      | CREATE WIRE AVRO CODEC priced_codec FROM WIRE SCHEMA price_avro TO SCHEMA price_only;                                                                                                                                                                                                                                          | cannot carry DECIMAL field 'price': no codec reads or writes a DECIMAL                                                     |
+      | CREATE JUNCTION read_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = JSON_VALUE(input.id, '$.price' AS DECIMAL< 10, 2 >) FLUSH IMMEDIATE;                                                                                                                                     | which a JSON read does not produce                                                                                         |
+      | CREATE JUNCTION drop_sign FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = abs(input.price) FLUSH IMMEDIATE;                                                                                                                                                                         | function 'abs' requires numeric input, found                                                                               |
+      | CREATE JUNCTION average_prices FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = mean(input.prices) FLUSH IMMEDIATE;                                                                                                                                                                               | function 'mean' requires numeric input, found                                                                              |
+      | CREATE JUNCTION add_lists FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, totals = list_add(input.prices, input.prices) FLUSH IMMEDIATE;                                                                                                                                                    | function 'list_add' requires numeric input, found                                                                          |
+      | CREATE WINDOW PROCESSOR top_prices FROM priced_events WIDTH 3 MESSAGES STEP 3 MESSAGES UNPARAMETRIZED TO scored_events SET id = FIRST(input.id), score = 1.0, total = MAX(input.price);                                                                                                                                        | function 'MAX' takes no DECIMAL argument                                                                                   |
+      | CREATE MYSQL TABLE EMITTER outgoing FROM priced_events TO mysql_main TABLE 'Orders' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'id' = input.id, 'price' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                                                                         | VALUES key 'price' is a DECIMAL, which MYSQL TABLE declares rejected: a MySQL emitter writes no DECIMAL                    |
+      | CREATE CLICKHOUSE TABLE EMITTER outgoing FROM priced_events TO clickhouse_main TABLE 'Orders' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND VALUES { 'id' = input.id, 'prices' = input.prices } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                                    | VALUES key 'prices' is a list of DECIMAL, which CLICKHOUSE TABLE declares rejected: a ClickHouse emitter writes no DECIMAL |
+      | CREATE MONGODB COLLECTION EMITTER outgoing FROM priced_events TO mongodb_main COLLECTION 'orders' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'id' = input.id, 'price' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                                                           | VALUES key 'price' is a DECIMAL, which MONGODB COLLECTION declares rejected: a MongoDB emitter writes no DECIMAL           |
+      | CREATE ICEBERG TABLE EMITTER outgoing FROM priced_events TO s3_main TABLE 'orders' NAMESPACE 'test' LOCATION 's3://test/tables/orders' CATALOG iceberg_catalog COMMIT EACH 1s MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'id' = input.id, 'price' = input.price } FLUSH EACH 100ms MAX BATCH SIZE 1MiB; | VALUES key 'price' is a DECIMAL, which ICEBERG TABLE declares rejected: an Iceberg emitter writes no DECIMAL               |
+      | CREATE OTEL LOGS EMITTER outgoing FROM priced_events TO otel_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'time' = input.quoted_at, 'body' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                                                                                   | VALUES key 'body' requires STRING, found Decimal128(10, 2)                                                                 |
+      | CREATE OTEL LOGS EMITTER outgoing FROM priced_events TO otel_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'time' = input.quoted_at, 'body' = input.id } ATTRIBUTES { 'price' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                                                 | ATTRIBUTES key 'price' requires a string, boolean, number, datetime or an ARRAY or VEC of those, found Decimal128(10, 2)   |
+      | CREATE KAFKA TOPIC EMITTER outgoing FROM priced_events TO kafka_main TOPIC 'orders' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING identified_codec SET id = input.id INVOKE write_header('price', input.price) FLUSH IMMEDIATE;                                                                                  | write_header value must be STRING, found Decimal128(10, 2)                                                                 |
+      | CREATE KAFKA TOPIC EMITTER outgoing FROM priced_events TO kafka_main TOPIC 'orders' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING identified_codec KEY input.price SET id = input.id FLUSH IMMEDIATE;                                                                                                            | envelope KEY requires an exact, non-null, non-sensitive STRING or BYTES value                                              |
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A WASM processor and an inferencer tensor refuse a DECIMAL when they are created
+    Given a <cluster_size> node nervix cluster is started
+    And node "node-1" has WASM processor fixture resource directory "wasm_processor"
+    And node "node-1" has ONNX fixture resource directory "onnx_model"
+    And the leader node is configured with these Plexus commands
       """
-      <statement>
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      CREATE RESOURCE guest;
+      UPLOAD RESOURCE guest VERSION '{{wasm_processor}}';
+      CREATE RESOURCE model;
+      UPLOAD RESOURCE model VERSION '{{onnx_model}}';
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA metric (value I32);
+      CREATE SCHEMA priced (value I32, price DECIMAL< 10, 2 >);
+      CREATE SCHEMA priced_list (value I32, prices VEC< DECIMAL< 40, 4 > >);
+      CREATE SCHEMA scored (score <score_type>);
+      CREATE RELAY metrics SCHEMA metric UNPARAMETRIZED;
+      CREATE RELAY priced_metrics SCHEMA priced UNPARAMETRIZED;
+      CREATE RELAY listed_metrics SCHEMA priced_list UNPARAMETRIZED;
+      CREATE RELAY scores SCHEMA scored UNPARAMETRIZED;
+      """
+    When these Plexus commands fail with "cannot pass DECIMAL field 'price' to its guest: a WASM guest does not read or write a DECIMAL"
+      """
+      CREATE WASM PROCESSOR filtering FROM priced_metrics
+        USING RESOURCE guest VERSION 1 FILE 'processors/filter_even.wasm'
+        MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
+        UNPARAMETRIZED TO metrics SET value = value;
+      """
+    And these Plexus commands fail with "cannot pass DECIMAL field 'prices' to its guest: a WASM guest does not read or write a DECIMAL"
+      """
+      CREATE WASM PROCESSOR filtering FROM metrics
+        USING RESOURCE guest VERSION 1 FILE 'processors/filter_even.wasm'
+        MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096
+        UNPARAMETRIZED TO listed_metrics SET value = value, prices = prices;
+      """
+    And these Plexus commands fail with "inference input 'features' requires"
+      """
+      CREATE INFERENCER scoring FROM listed_metrics
+        USING RESOURCE model VERSION 1
+        FILE 'models/simple_score.onnx' WORKING MEMORY RELEASED
+        INPUTS {'features' <tensor_type>[2] = input.prices}
+        OUTPUT SCHEMA {'score' <tensor_type>[1]}
+        UNPARAMETRIZED TO scores SET score = score FLUSH IMMEDIATE;
+      """
+    Then the last command error contains
+      """
+      Decimal256(40, 4)
       """
 
     Examples:
-      | cluster_size | statement                                                                                                                                                                                                                                    | diagnostic                                                              |
-      | 1            | CREATE JAQ JSON CODEC priced_codec TO SCHEMA priced WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';                                                                                                                                             | cannot carry DECIMAL field 'price': no codec reads or writes a DECIMAL  |
-      | 3            | CREATE UDF price_of WITH ROTO_0_13 ARGS (value DECIMAL<10, 2>) RETURNS I64 CODE $roto$ fn price_of(value: I64Column) -> I64Column { value } $roto$;                                                                                          | cannot take DECIMAL argument 'value': a UDF does not read a DECIMAL     |
-      | 1            | CREATE UDF total_of WITH ROTO_0_13 ARGS (value I64) RETURNS VEC<DECIMAL<10, 2>> CODE $roto$ fn total_of(value: I64Column) -> I64Column { value } $roto$;                                                                                     | cannot return a DECIMAL: a UDF does not write one                       |
-      | 3            | CREATE JUNCTION add_prices FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = input.price + input.price FLUSH IMMEDIATE;                                                                             | a DECIMAL takes comparisons only                                        |
-      | 1            | CREATE JUNCTION cast_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = CAST::<F64>(input.price) FLUSH IMMEDIATE;                                                                                           | a DECIMAL converts to no other type                                     |
-      | 3            | CREATE JUNCTION parse_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = PARSE::<DECIMAL<10, 2>>(input.id) FLUSH IMMEDIATE;                                                                    | a DECIMAL converts to no other type                                     |
-      | 1            | CREATE JUNCTION compare_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0 WHERE input.price > input.amount FLUSH IMMEDIATE;                                                                            | requires matching operand types                                         |
-      | 3            | CREATE POSTGRES TABLE EMITTER outgoing FROM priced_events TO postgres_main TABLE 'Orders' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'id' = input.id, 'price' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE; | VALUES key 'price' is a DECIMAL, which POSTGRES TABLE declares rejected |
+      | cluster_size | score_type    | tensor_type       |
+      | 1            | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | 3            | ARRAY<F32, 1> | DENSE TENSOR<F32> |

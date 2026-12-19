@@ -2757,7 +2757,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/subscription_row/__fuzz__/subscription_row__properties__bolero_arrow_rows_preserve_exact_values_or_explicit_redaction/corpus"
-domain_version = 32
+domain_version = 33
 features = ["testing"]
 id = "client-arrow-rows"
 invariant = "Arrow selection and frame segmentation preserve original logical values and validity with exact float bits, schema, branches and explicit sensitivity redaction."
@@ -2772,7 +2772,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/subscription_row/__fuzz__/subscription_row__properties__bolero_invalid_arrow_selection_has_no_partial_emission/corpus"
-domain_version = 32
+domain_version = 33
 features = ["testing"]
 id = "client-arrow-selection"
 invariant = "Invalid row order, bounds and branch alignment fail as a whole without partial emission or affecting subsequent valid encoding."
@@ -2787,7 +2787,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-ffi/src/tests/__fuzz__/tests__properties__bolero_shared_binding_keeps_complete_cells_and_retained_frames/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "client-binding-rows"
 invariant = "Shared-binding column states, native scalar bits, variable offsets and retained frame bytes agree with complete production Row views."
@@ -6267,7 +6267,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 30
 corpus = "crates/client-jvm/src/__fuzz__/tests__bolero_columns_round_trip_through_jni/corpus"
-domain_version = 1
+domain_version = 2
 features = ["jvm-tests"]
 id = "client-jvm-columns"
 invariant = "All scalar bits, UTF-8 and NUL bytes, null states, list and fixed-list values, every field flag and order, row count and canonical IPC survive Java builder and reader calls through the current instrumented JNI implementations; derived direct buffers retain their native batch after close."
@@ -6282,7 +6282,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 30
 corpus = "crates/client-jvm/src/__fuzz__/tests__bolero_field_descriptions_round_trip_through_jni/corpus"
-domain_version = 1
+domain_version = 2
 features = ["jvm-tests"]
 id = "client-jvm-fields"
 invariant = "Every generated field name, type level, fixed-list length, nullability, sensitivity and field order survives Java Fields, Schema and the complete native snapshot leased by endpoint opens."
@@ -6569,7 +6569,7 @@ test_target = "bin:nervix-web-console"
 [[target]]
 case_timeout_seconds = 30
 corpus = "crates/client-ruby/tests/__fuzz__/bolero_columns_round_trip_through_ruby/corpus"
-domain_version = 1
+domain_version = 2
 features = ["ruby-tests"]
 id = "client-ruby-columns"
 invariant = "Every significant scalar bit, UTF-8 and NUL byte, binary byte, null state, field flag and order, row count and list/fixed-list value survives the native Ruby builder, reader and IPC decode."
@@ -6584,7 +6584,7 @@ test_target = "test:columns"
 [[target]]
 case_timeout_seconds = 30
 corpus = "crates/client-ruby/tests/__fuzz__/bolero_field_descriptions_round_trip_through_ruby/corpus"
-domain_version = 1
+domain_version = 2
 features = ["ruby-tests"]
 id = "client-ruby-fields"
 invariant = "Every generated field name, type level, fixed-list length, nullability, sensitivity and field order survives native Ruby Fields and Schema; editing the draft preserves the complete earlier snapshot."
