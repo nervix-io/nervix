@@ -27,12 +27,12 @@ use nervix_models::{
     IngestorEntity, Inheritance, JsonType, JunctionName, KafkaConfigEntry, KafkaConsumerGroupName,
     KafkaEmitter, KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter,
     KafkaTopicIngestor, KafkaTopicName, MaterializedRelayState, Model, ModelIndex, ModelKind,
-    ModelName, NodeParametrization, NodePlacement, NodeRef, NodeSchedule, ParametrizerName,
-    ParseAsType, PlacementPolicy, ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName,
-    RelayParametrization, ResolvedParametrization, RetryPolicy, RouteParametrization,
-    ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName, SignalingProtocolOnConnect,
-    SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName, WindowBound,
-    WindowProcessorName, WireSchemaField, WireSchemaName,
+    ModelName, NodeParametrization, NodePlacement, NodeRef, NodeSchedule, NodeUnitRef,
+    ParametrizerName, ParseAsType, PlacementPolicy, ProcessorInputs, ProcessorOutputs,
+    ReingestorName, RelayName, RelayParametrization, ResolvedParametrization, RetryPolicy,
+    RouteParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
+    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat, Unit,
+    VhostName, WindowBound, WindowProcessorName, WireSchemaField, WireSchemaName,
 };
 use nonzero_ext::nonzero;
 
@@ -1086,6 +1086,14 @@ pub(in crate::registry) fn error_arms(text: &str) -> ErrorArms {
         panic!("the error arms are written on one junction");
     };
     junction.output_routes.routes[0].error_arms.clone()
+}
+
+/// The single unit of each of `nodes`.
+pub(in crate::registry) fn single_units(nodes: &[NodeRef]) -> Vec<NodeUnitRef> {
+    nodes
+        .iter()
+        .map(|node| NodeUnitRef::new(node.clone(), Unit::SINGLE))
+        .collect()
 }
 
 /// A parsed fixture model with the resource versions its source names. Registry fixtures build

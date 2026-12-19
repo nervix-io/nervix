@@ -16,8 +16,11 @@ use std::{
     num::{NonZeroU16, NonZeroU64},
 };
 
+use arch_into::ArchInto as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{ModelKind, NodeUnitRef, PlacementPolicy, Unit, UnitKind};
+use nervix_models::{
+    IngestorInstances, Model, ModelKind, NodeUnitRef, PlacedNode, PlacementPolicy, Unit, UnitKind,
+};
 use petgraph::unionfind::UnionFind;
 
 use super::{
@@ -238,6 +241,41 @@ impl UnitCorrespondence {
             index.checked_add(stride).filter(|next| *next < end)
         })
         .map(move |index| other.unit(index))
+    }
+}
+
+/// Whether rows can pass directly between `unit` of the scheduled `node` and the unit `relay_unit`
+/// of a relay that node reads or writes.
+///
+/// [`UnitCorrespondence`] relates all units of two nodes of a validated graph. A schedule carries
+/// the units alone, so this answers for one pair of them, and answers yes wherever the rows
+/// themselves decide which unit they reach.
+pub(in crate::registry) fn units_exchange_rows(
+    node: &PlacedNode<'_>,
+    unit: Unit,
+    relay_unit: Unit,
+) -> bool {
+    let UnitKind::Partition(partition) = relay_unit.kind() else {
+        return true;
+    };
+    match unit.kind() {
+        UnitKind::Single => true,
+        UnitKind::Partition(own) => own == partition,
+        UnitKind::Instance(index) => match node.node.config.as_ref() {
+            // Instance `p` reads the transport partition whose keys partition `p` holds.
+            Model::Ingestor(ingestor)
+                if ingestor.input.instances() == Some(IngestorInstances::PerTransportPartition) =>
+            {
+                index == u64::from(partition)
+            }
+            // Partition `p` goes to instance `p mod n`, which is instance `p` where each partition
+            // has an instance of its own.
+            Model::Emitter(_) => {
+                let instances: u64 = node.placement.units.len().arch_into();
+                u64::from(partition).checked_rem(instances) == Some(index)
+            }
+            _ => true,
+        },
     }
 }
 

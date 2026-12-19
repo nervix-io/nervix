@@ -64,6 +64,12 @@ impl DrainCount {
         self.word.load(Ordering::Acquire) & OBSERVED != 0
     }
 
+    /// Orders what this thread did before with every update of the count: an update that came first
+    /// shows in the loads that follow, and one that comes later acquires what this thread did.
+    pub(crate) fn synchronize(&self) {
+        self.word.fetch_add(0, Ordering::AcqRel);
+    }
+
     pub(crate) fn add(&self, items: usize) {
         self.word.fetch_add(items.arch_into(), Ordering::AcqRel);
     }
@@ -129,7 +135,7 @@ impl DrainCountObserver<'_> {
     /// After registering for the next wake, acquire any release that came before the wait's
     /// observation. The following count load can then use the owner's ordinary read order.
     pub(crate) fn synchronize(&self) {
-        self.0.word.fetch_add(0, Ordering::AcqRel);
+        self.0.synchronize();
     }
 }
 

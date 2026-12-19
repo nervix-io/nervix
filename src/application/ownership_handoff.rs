@@ -1644,10 +1644,10 @@ impl SessionServiceImpl {
                     .to_string(),
             })
         })?;
-        // A moved node that delivers into a relay the hold fences, because a node the move leaves
-        // alone writes into it too, drains before that relay closes.
-        let hold_order = gate_plan.hold_order(Some(&current.schedule));
-        let gate = nervix_primitives::declare_timer!(
+        // A moved node that delivers into a relay the hold fences drains and freezes before that
+        // relay closes.
+        let hold_order = gate_plan.hold_order(Some(current));
+        let mut gate = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout_at(
@@ -1677,7 +1677,7 @@ impl SessionServiceImpl {
         let coordination = gate.coordination.clone();
         #[cfg(feature = "testing")]
         self.inner.runtime.pause_entity_gate_if_armed(domain).await;
-        if let Err(error) = self
+        let drained = match self
             .wait_for_cluster_entity_drain(
                 &gate,
                 relays,
@@ -1688,6 +1688,14 @@ impl SessionServiceImpl {
             )
             .await
         {
+            // The whole hold froze everything the phases had frozen, so they can end.
+            Ok(()) => {
+                let recorder = impact.as_ref().map(|(impact, _)| *impact);
+                self.end_hold_phases(&mut gate, recorder).await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = drained {
             self.release_failed_ownership_gate(
                 gate,
                 impact.as_ref().map(|(impact, _)| *impact),

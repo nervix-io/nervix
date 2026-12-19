@@ -46,8 +46,9 @@ use thiserror::Error;
 
 use super::{
     BranchBufferTimingResult, BranchKey, DomainClock, DomainForceFlushCompletion,
-    DomainForceFlushParticipant, NodeQuiesceCounters, NodeQuiesceWorkGuard, RelayRecordBatch,
-    RelayRuntimeFanIn, RelayTryRecv, RuntimeInputCollectPolicy, RuntimeInputCollector,
+    DomainForceFlushParticipant, NodeQuiesceCounters, NodeQuiesceInputs, NodeQuiesceWorkGuard,
+    RelayRecordBatch, RelayRuntimeFanIn, RelayTryRecv, RuntimeInputCollectPolicy,
+    RuntimeInputCollector,
     branch_buffering::{BranchBufferDeadline, RuntimeWake, wait_for_branch_buffer_deadline},
     entity_drop,
 };
@@ -523,6 +524,9 @@ impl Drop for RelayInteractionSource {
 }
 
 struct RelayInteractionInputs {
+    /// Shows the backlog of every source to the drain of the graph node that reads them. It keeps
+    /// their queues, so it is declared, and dropped, before they are.
+    _queued: Option<NodeQuiesceInputs>,
     sources: Vec<RelayInteractionSource>,
     receive_cursor: usize,
     collection_cursor: usize,
@@ -560,7 +564,15 @@ impl RelayInteractionInputs {
                 closed: false,
             });
         }
+        let queued = quiesce_counters.as_ref().map(|counters| {
+            let mut queues = Vec::with_capacity(sources.len());
+            for source in &sources {
+                queues.push((source.relay.clone(), source.receiver.backlog()));
+            }
+            NodeQuiesceInputs::register(counters.clone(), queues)
+        });
         Ok(Self {
+            _queued: queued,
             sources,
             receive_cursor: 0,
             collection_cursor: 0,

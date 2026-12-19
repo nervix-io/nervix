@@ -917,13 +917,20 @@ the affected subgraph boundary on every live node that runs part of it, stops ne
 moved ingestor, and drains work already admitted to the moved unit. Ownership-handoff intake does
 not consult `ON QUIESCE`: an already admitted payload continues through its routes, while polling
 and endpoint admission stop. The drain includes relay rings, processor work, moved-ingestor ACK
-roots, emitter buffers and active publishing, and an Iceberg emitter's staged commit. Internal
-relays whose every producer moves with the same hard group remain open so admitted work can reach
-the group's output boundary. A producer is any entity that writes rows into the relay, whichever way
-it writes them: along a route, through an error arm of a route, of the entity itself or of an
-emitter, or along a correlation timeout ([Execution
-Plans](execution-plans.md#incremental-changes-and-rebuilds)). A relay that an entity the move leaves
-alone writes into, in any of those ways, is fenced.
+roots, emitter buffers and active publishing, and an Iceberg emitter's staged commit.
+
+A hold fences every relay the moved units take their work from, and every relay it moves, with one
+exception. A relay stays open when everything that writes into it moves too and its rows never leave
+one cluster node: the units that write into it, the relay and the moved units that read it all run
+there. What those writers still hold then reaches the readers inside that node, whose one drain
+reading counts all of it. For a partitioned relay only the partitions the moved units read decide,
+and each on its own, because a partition exchanges rows with the same partition alone. A producer is
+any entity that writes rows into the relay, whichever way it writes them: along a route, through an
+error arm of a route, of the entity itself or of an emitter, or along a correlation timeout
+([Execution Plans](execution-plans.md#incremental-changes-and-rebuilds)). A relay that a moved
+generator samples is always fenced, because a generator goes on producing for as long as that relay
+is open. A relay from which an entity the move leaves alone carries rows on into another fenced one
+is fenced too, because it has to empty before that one closes.
 
 The hold covers what the current schedule runs: the moved units and the other members of their hard
 groups. An entity the same change creates can join such a group, as an ingestor with `INSTANCES PER
@@ -933,13 +940,24 @@ of the hold waits for it and no freeze covers it. It starts beside the group onc
 place.
 
 The hold closes its relays upstream first, in the order an alteration's hold uses. When a moved
-entity delivers into a relay the hold fences, because an entity the move leaves alone writes into it
-too, the moved entity drains before that relay closes, so it never waits at the hold that waits for
-it. Each phase closes a fenced relay together with the first moved unit that reads it, and drains
-only moved units, so no phase holds more than the move itself does. Moved ingestors drain first only
-when their rows reach a fenced relay. Every phase stays in force until the whole hold is engaged,
-and the drain of the whole hold freezes the state for capture. A move without such a relay closes
-everything at once.
+entity delivers into a relay the hold fences, the moved entity drains and freezes before that relay
+closes, so it never waits at the hold that waits for it, and no timer of its own lets it deliver
+there later. Each phase closes a fenced relay together with the first moved unit that reads it, and
+drains only moved units, so no phase holds more than the move itself does.
+
+An entity the move leaves alone can read one fenced relay and write into another. Once the second
+one is closed, that entity soon takes nothing more in, and the first one could never hand on what it
+still has, also not to the moved unit that reads it. The first relay therefore closes in a phase of
+its own, for the moved units that read it, and the second one closes only once the first has handed
+on every batch it accepted. How far its readers are with those batches does not matter by then.
+
+Moved ingestors go first when their rows reach a fenced relay. They only have to hand on what they
+read: their rows may still wait in a moved entity, which a later phase drains, and their
+acknowledgements settle under the whole hold. Where an entity the move leaves alone could hold their
+rows on the way to a fenced relay, nothing would let it deliver them once that relay is closed, so
+such an ingestor's phase lasts until everything it read is acknowledged. Every phase stays in force
+until the whole hold has drained, so what a phase froze stays frozen until the whole hold freezes it.
+A move whose moved entities deliver into no fenced relay closes everything at once.
 
 The hold's participants are the live nodes on which the current or the target schedule runs a
 moved entity, a relay the hold fences, or an entity that writes rows into such a relay, in any of
@@ -954,14 +972,40 @@ cluster's membership finds that it left, the coordinator stops asking whether it
 never asks a node that had left before the hold engaged. A participant the coordinator cannot reach
 while it stays a member still fails the unit when that deadline passes.
 
-Before publishing the ownership freeze, each participant requests a force flush and drains its
-local affected work with the intake and boundary gates already closed. Routes and processors can
-therefore finish the obligations that make their state ready to capture. A held handoff denotes
-that completed drain and the installed freeze; frozen owners retain their state until capture and
-activation finish. Preparation retains its original deadline, which bounds neither the hold nor the
-activation. An engagement request waits for its participant's answer until the gate's own deadline,
-and a repeated one uses the same coordination identity and scope, observes the operation, and
-creates no other flush.
+**A moved unit freezes only when nothing can still reach it.** Its capture carries what the unit has
+taken in by then, and nothing that arrives later. One participant cannot tell that moment on its
+own: it can hold nothing while the owner of a fenced relay, on another node, still has accepted
+batches to hand on to it. So when the rows of a move can pass between cluster nodes, the coordinator
+asks every participant to drain twice:
+
+1. **Hand on.** Each participant requests a force flush and drains its local affected work, with the
+   intake and boundary gates already closed. It freezes nothing, so it takes in what the other
+   participants hand on meanwhile. Once every participant answered, no fenced relay holds a batch
+   anywhere, and none can accept another one.
+2. **Settle.** Each participant takes in what reached it after its first answer, and its moved
+   ingestors wait for their acknowledgements. The reading that finds nothing left freezes the units
+   this node moves.
+
+A reading counts, in the order rows travel, the batches each relay of the moved units holds on that
+node, the batches queued for those units, and the work the units have in hand, a timer that is
+running included. It reads each relay's admission sequence before and after, so a batch that moves on
+while it reads is never missed. An open relay between two moved units of one node counts in the same
+way, which is what lets it stay open. The backlog of another reader of one of these relays does not
+count, because that reader stays where it is: a slow or stuck emitter beside a moved window holds no
+move up. Only a fenced relay that moves itself has to be empty for every reader.
+
+When one cluster node runs every moved unit, every fenced relay and everything that writes into one,
+no row can arrive from elsewhere, so the coordinator asks the second question alone. The wait for the
+first answers ends the way the drain itself does, at the same preparation deadline, and adds no timer.
+
+A move drains the batches and the pending acknowledgements of its units this way. It carries none of
+them along with the state.
+
+A held handoff denotes that completed drain and the installed freeze; frozen owners retain their
+state until capture and activation finish. Preparation retains its original deadline, which bounds
+neither the hold nor the activation. An engagement request waits for its participant's answer until
+the gate's own deadline, and a repeated one uses the same coordination identity and scope, observes
+the operation, and creates no other flush.
 
 The coordinator prepares the moves of one handoff at the same time, not one after another. It
 captures each moved unit's state and prepares it on its destination and replicas. A reader whose
@@ -1301,9 +1345,10 @@ capture once the move is committed. The hold keeps the source from running past 
 producers from reaching the source, so it lasts for as long as the move needs it and no length of
 time ends it. Each participant's hold begins with the preparation deadline, so an engagement that
 reaches a participant after its coordinator gave the move up, or that never drains, ends by itself.
-The drain reading that finds the participant drained freezes its state for capture and takes the hold
-up, and from then on no deadline ends it. A participant lets only the node it sees leading engage or
-take up such a hold, because only the leader coordinates planned moves.
+Once every participant handed on what it held, the drain reading that finds a participant settled
+freezes its state for capture and takes the hold up, and from then on no deadline ends it. A
+participant lets only the node it sees leading engage or take up such a hold, because only the leader
+coordinates planned moves.
 
 A hold ends in one of two ways:
 

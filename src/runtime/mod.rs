@@ -56,10 +56,10 @@ use nervix_checkpoint_replication::{Announcer, AnnouncerStep, CheckpointReplicat
 use nervix_dns::DnsResolver;
 use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{
-    EntityGatePurpose, Envelope, InterconnectRequest, RelayAdmission, RelayAdmissionDecision,
-    RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery, RelayMessagePosition,
-    RelayMessageSpan, RelayPayload, RelayPayloadKind, RelayPayloadRoute, Transport,
-    WasmStateResetTarget,
+    EntityDrainStep, EntityGatePurpose, Envelope, InterconnectRequest, RelayAdmission,
+    RelayAdmissionDecision, RelayAdmissionStatus, RelayCancellationGuard, RelayDelivery,
+    RelayMessagePosition, RelayMessageSpan, RelayPayload, RelayPayloadKind, RelayPayloadRoute,
+    Transport, WasmStateResetTarget,
 };
 use nervix_models::{
     AckMode, BranchKeyFingerprint, ClientConfigEntry, ClientName, ClientProducerEndReason,
@@ -537,7 +537,7 @@ pub(crate) use endpoint_route_table::EndpointResolution;
 use endpoint_route_table::{EndpointBinding, EndpointIntakeRoute, EndpointIntakeRoutes};
 use entity_gate::{
     BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation, EntityGateTasks,
-    NodeQuiesceCounters, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
+    NodeQuiesceCounters, NodeQuiesceInputs, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
     OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopOutcome, TaskStopWait,
 };
 pub(crate) use entrypoint_routes::EntrypointBindingError;
@@ -746,7 +746,7 @@ use test_fixtures::{
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, row_value,
     runtime_with_dns, scheduled_model, scheduled_unit_without_reads, single_unit_base,
     single_unit_target, string_branch_key, test_domain_clock, test_domain_clock_authority,
-    test_execution_revision, test_ingestor_quiesce_control, test_inherited_key_plan,
+    test_execution_revision, test_ingestor_quiesce_control, test_inherited_key_plan, test_junction,
     test_key_declaration, test_key_plan, test_named_parametrization, test_optional_schema,
     test_parametrization, test_relay_boundary_services, test_schema, test_topology_revision,
     u32_branch_key, unpaced_domain_state, unparametrized_subscription_definition,

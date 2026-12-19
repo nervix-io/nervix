@@ -414,7 +414,10 @@ unsatisfied preferences: 1
 ```
 
 `coverage:` appears for the corridor form only. `gated relays:` lists the relays the hold gates, or
-`-` for a `DYNAMIC` plan. `group` numbers the hard groups in the unit and `reason` is `selected`,
+`-` for a `DYNAMIC` plan. A relay between two moving members is among them when its rows pass from one
+cluster node to another, and stays open when one node runs the relay and both members ([Planned
+Ownership Handoffs And Failover](control-plane.md#planned-ownership-handoffs-and-failover) lists
+every case). `group` numbers the hard groups in the unit and `reason` is `selected`,
 `required` for a hard-group mate, or `preferred` for a captured partner. `owner` is the current
 owner; a member that moves also reports its new replicas and whether the destination was already a
 replica. `unsatisfied preferences` counts, after the move, every `PREFER COLOCATION` relationship

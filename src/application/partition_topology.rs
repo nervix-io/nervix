@@ -277,7 +277,7 @@ impl SessionServiceImpl {
                     purpose,
                     participants: EntityGateParticipants::EveryAvailableNode,
                 },
-                &plan.hold_order(Some(&existing.schedule)),
+                &plan.hold_order(Some(existing)),
                 deadline,
                 None,
             )

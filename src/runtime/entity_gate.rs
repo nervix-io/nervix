@@ -22,6 +22,10 @@ use super::*;
 use crate::runtime_drain_count::DrainCount;
 
 mod drain;
+mod move_relays;
+
+pub(in crate::runtime) use move_relays::NodeQuiesceInputs;
+use move_relays::{MoveRelays, QuiesceInputs};
 
 /// How the owner of a task it stops waits for that task. A task has no time limit of its own: only
 /// the operation that stops it has one, set by whoever started that operation, and the operation
@@ -223,11 +227,13 @@ pub(super) struct EntityGateOperation {
     lease_changed: Notify,
 }
 
-/// The exact local operation identified by a drain question. Retaining it adds no second scope
-/// to the runtime, and it does not keep the hold active after release.
+/// The exact local operation identified by a drain question, and the step the question asks for.
+/// Retaining it adds no second scope to the runtime, and it does not keep the hold active after
+/// release.
 pub(crate) struct HeldEntityDrain {
     coordination: CoordinationIdentity,
     operation: Arc<EntityGateOperation>,
+    step: EntityDrainStep,
 }
 
 enum EntityGateOperationState {
@@ -587,6 +593,9 @@ pub(super) struct NodeQuiesceCounters {
     /// Rows or records the node's processors hold until their time or their partner, which no
     /// drain or handoff waits for and a stop cuts.
     held: AtomicUsize,
+    /// The relay queues the node's tasks read. A queued batch is none of the node's work until the
+    /// node takes it, and only the drain of a planned move tells one reader's backlog from another's.
+    inputs: QuiesceInputs,
 }
 
 /// What one publisher of processor depths contributes to its node's quiesce accounting.
@@ -1067,6 +1076,20 @@ impl OwnershipHandoffFreezeWatch {
 
     fn over(state: Arc<OwnershipHandoffFreezeState>) -> Self {
         Self { state }
+    }
+
+    /// Counts work the unit starts by itself, such as a timer that fell due, unless the unit is
+    /// frozen. The count is raised before the freeze is read, and a drain that freezes the unit reads
+    /// the count once more after it published the freeze, so one of the two sees the other.
+    pub(in crate::runtime) fn begin_own_work(
+        &self,
+        counters: &Arc<NodeQuiesceCounters>,
+    ) -> Option<NodeQuiesceWorkGuard> {
+        let work = NodeQuiesceWorkGuard::begin(counters.clone());
+        if self.state.is_frozen() {
+            return None;
+        }
+        Some(work)
     }
 
     /// One observation of the entity's freeze, with its wait registered before the read.
@@ -1618,8 +1641,14 @@ impl Runtime {
     }
 
     /// Publishes the capture freeze only after this participant's affected work has drained.
-    /// The caller already owns closed intake and boundary gates, so no new admission can race
-    /// between the drained observation and publication.
+    /// The caller already owns closed intake and boundary gates, and every participant handed on
+    /// what it held, so nothing reaches the units any more from outside this node.
+    ///
+    /// A unit can still start work of its own, when a timer falls due. It counts that work before it
+    /// looks at its freeze, and this drain updates the same count after it published the freeze. So
+    /// either the readings that follow show the work, or the unit saw the freeze and left the timer
+    /// alone. What the work sends on can be meant for another unit this hold has just frozen, so a
+    /// second reading that finds any lifts the freeze again and the drain goes on.
     pub(in crate::runtime) fn freeze_drained_ownership_handoff(
         &self,
         coordination: &CoordinationIdentity,
@@ -1627,18 +1656,31 @@ impl Runtime {
         relays: &[RelayName],
         targets: &EntityGateTargets,
     ) -> EntityDrainStatus {
-        let status =
-            self.entity_drain_status(domain, relays, targets, EntityGatePurpose::OwnershipHandoff);
-        if status.is_drained() {
-            for member in self.entity_gate_units(domain, targets) {
-                self.inner
-                    .frozen_ownership_handoff_entities
-                    .entry(DomainNodeUnitRef::new(
-                        member.node.in_domain(domain),
-                        member.unit,
-                    ))
-                    .or_default()
-                    .insert(coordination.clone());
+        let purpose = EntityGatePurpose::OwnershipHandoff;
+        let status = self.entity_drain_status(domain, relays, targets, purpose);
+        if !status.is_drained() {
+            return status;
+        }
+        let units = self.entity_gate_units(domain, targets);
+        let mut freezes = Vec::with_capacity(units.len());
+        for member in units {
+            let key = DomainNodeUnitRef::new(member.node.in_domain(domain), member.unit);
+            let freeze = self
+                .inner
+                .frozen_ownership_handoff_entities
+                .entry(key.clone())
+                .or_default()
+                .clone();
+            freeze.insert(coordination.clone());
+            freezes.push(freeze);
+            if let Some(counters) = self.inner.node_quiesce_counters.get(&key) {
+                counters.admitted.synchronize();
+            }
+        }
+        let status = self.entity_drain_status(domain, relays, targets, purpose);
+        if !status.is_drained() {
+            for freeze in &freezes {
+                freeze.remove(coordination);
             }
         }
         status
@@ -1664,13 +1706,39 @@ impl Runtime {
                 coordination: coordination.clone(),
             }));
         }
-        self.read_held_entity_gate(coordination, operation.value())
+        self.read_held_entity_gate(coordination, operation.value(), EntityDrainStep::Settle)
     }
 
+    /// What the relays a planned move's hold closed still have to hand on here, whatever the units
+    /// that read them hold.
+    fn closed_relay_drain_status(&self, scope: &EntityGateScope) -> EntityDrainStatus {
+        let revision = self
+            .inner
+            .executions
+            .get(&scope.domain)
+            .map(|execution| execution.revision.clone());
+        let closed = self.closed_move_relays(
+            &scope.domain,
+            &scope.relays,
+            &scope.targets,
+            revision.as_deref(),
+        );
+        EntityDrainStatus {
+            buffered_relay_batches: closed.held(),
+            node_work_items: 0,
+            outstanding_acks: 0,
+            emitter_publishing: Vec::new(),
+        }
+    }
+
+    /// What this node's share of the hold `coordination` keeps still holds, as `step` of its drain
+    /// counts it. The reading that finds a planned move's share settled freezes what the move takes
+    /// from this node and takes the hold up.
     fn read_held_entity_gate(
         &self,
         coordination: &CoordinationIdentity,
         operation: &EntityGateOperation,
+        step: EntityDrainStep,
     ) -> Result<EntityDrainStatus, Report<EntityGateOperationError>> {
         if !operation.is_held() {
             return Err(Report::new(
@@ -1680,6 +1748,21 @@ impl Runtime {
             ));
         }
         let scope = operation.scope();
+        match step {
+            EntityDrainStep::EmptyRelays => return Ok(self.closed_relay_drain_status(scope)),
+            EntityDrainStep::HandOn => {
+                let mut status = self.entity_drain_status(
+                    &scope.domain,
+                    &scope.relays,
+                    &scope.targets,
+                    scope.purpose,
+                );
+                // Other nodes settle these, some of them only in a later step of the same hold.
+                status.outstanding_acks = 0;
+                return Ok(status);
+            }
+            EntityDrainStep::Settle => {}
+        }
         // The caller keeps the exact operation registered while publishing its freeze. Its
         // release cannot remove the hold between this drained observation and capture readiness.
         let status = if scope.purpose == EntityGatePurpose::OwnershipHandoff {
@@ -1976,6 +2059,30 @@ impl Runtime {
             .is_some_and(|operation| operation.is_held())
     }
 
+    /// The batches `relays` hold on this node, in transit and queued for any of their readers, in the
+    /// partitions `targets` names units of.
+    fn batches_held_by(
+        &self,
+        domain: &DomainName,
+        relays: &[RelayName],
+        targets: &EntityGateTargets,
+        revision: Option<&ExecutionRevision>,
+    ) -> usize {
+        relays
+            .iter()
+            .filter_map(|relay| {
+                let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone());
+                let fanout = self.inner.relay_boundary_fanouts.get(&key)?;
+                Some(
+                    match Self::relay_partition_targets(revision, relay, targets) {
+                        Some(units) => fanout.unit_outstanding_work_len(&units),
+                        None => fanout.outstanding_work_len(),
+                    },
+                )
+            })
+            .sum()
+    }
+
     pub(crate) fn entity_drain_status(
         &self,
         domain: &DomainName,
@@ -1991,42 +2098,25 @@ impl Runtime {
                 .map(|execution| execution.revision.clone()),
             EntityGateTargets::Entities(_) => None,
         };
-        let buffered_relay_batches = relays
-            .iter()
-            .filter_map(|relay| {
-                self.inner
-                    .relay_boundary_fanouts
-                    .get(&DomainNodeRef::node_in(
-                        domain.clone(),
-                        ModelKind::Relay,
-                        relay.clone(),
-                    ))
-                    .map(|fanout| {
-                        match Self::relay_partition_targets(revision.as_deref(), relay, targets) {
-                            Some(units) => fanout.unit_outstanding_work_len(&units),
-                            None => fanout.outstanding_work_len(),
-                        }
-                    })
-            })
-            .sum();
-        #[cfg(feature = "testing")]
-        let buffered_relay_batches =
-            if self
-                .inner
-                .remote_dispatcher
-                .load()
-                .as_deref()
-                .is_some_and(|dispatcher| {
-                    self.inner
-                        .fault_injection
-                        .report_no_owner_buffered_batches(domain, dispatcher.local_node_id())
-                })
-            {
-                0
-            } else {
-                buffered_relay_batches
-            };
+        // A planned move follows the rows of its own units, also through the relays it leaves open.
+        // Any other hold empties the relays it closed. The order of these reads is the order in which
+        // a batch is counted: in its relay, in its reader's queue, then as the reader's work.
+        let (moving, held_by_relays) = match purpose {
+            EntityGatePurpose::OwnershipHandoff => {
+                let moving = self.move_relays(domain, relays, targets, revision.as_deref());
+                (moving, 0)
+            }
+            EntityGatePurpose::ModelAlteration
+            | EntityGatePurpose::PartitionChange
+            | EntityGatePurpose::WasmStateReset(_) => (
+                MoveRelays::default(),
+                self.batches_held_by(domain, relays, targets, revision.as_deref()),
+            ),
+        };
+        let admissions = moving.admissions();
+        let held_for_move = moving.held();
         let units = self.entity_gate_units(domain, targets);
+        let queued = self.queued_for_moved_units(domain, &units, &moving);
         let node_work_items = units
             .iter()
             .map(|member| {
@@ -2089,6 +2179,31 @@ impl Runtime {
                 .cmp(&right.emitter)
                 .then(left.unit.cmp(&right.unit))
         });
+        let buffered_relay_batches = [
+            held_by_relays,
+            held_for_move,
+            queued,
+            moving.admitting_since(&admissions),
+        ]
+        .iter()
+        .sum();
+        #[cfg(feature = "testing")]
+        let buffered_relay_batches =
+            if self
+                .inner
+                .remote_dispatcher
+                .load()
+                .as_deref()
+                .is_some_and(|dispatcher| {
+                    self.inner
+                        .fault_injection
+                        .report_no_owner_buffered_batches(domain, dispatcher.local_node_id())
+                })
+            {
+                0
+            } else {
+                buffered_relay_batches
+            };
         EntityDrainStatus {
             buffered_relay_batches,
             node_work_items,

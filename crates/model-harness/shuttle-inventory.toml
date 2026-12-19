@@ -327,6 +327,8 @@ checks = [
   "runtime::entity_gate::shuttle_tests::shuttle_a_failed_engagement_wakes_every_waiter_with_its_failure",
   "runtime::entity_gate::shuttle_tests::shuttle_alteration_release_wakes_two_waiters_and_grants_one_guard_at_a_time",
   "runtime::entity_gate::shuttle_tests::shuttle_cancelling_an_alteration_release_wait_removes_its_receiver",
+  "runtime::entity_gate::shuttle_tests::shuttle_a_batch_passing_between_moved_junctions_is_taken_in_before_the_freeze",
+  "runtime::entity_gate::shuttle_tests::shuttle_a_timer_racing_the_freeze_leaves_no_batch_at_a_frozen_junction",
   "runtime::entity_gate::shuttle_tests::shuttle_a_hold_dropped_before_its_fence_completes_reopens_every_relay_it_engaged",
   "runtime::entity_gate::shuttle_tests::shuttle_a_released_entity_drain_leaves_no_capture_freeze",
   "runtime::entity_gate::shuttle_tests::shuttle_a_work_item_parked_for_materialized_state_is_never_missing_from_a_drain",

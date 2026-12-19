@@ -26,10 +26,11 @@ use crate::{
     DescribeIngestorRequest, DomainDrainStatusEnvelope, DrainExchange, DrainProgress,
     DrainQuestion, DrainStatus, DrainUpdate, DrainWatch, DuplexCodec,
     EmitterPublishingDrainStateEnvelope, EmitterPublishingDrainStatusEnvelope, EntityDrainRequest,
-    EntityDrainStatusEnvelope, EntityGatePurpose, EntityGateReleaseRequest, EntityGateRequest,
-    OwnershipHandoffFailure, OwnershipHandoffResponse, PartitionTransitionDrainRequest,
-    PartitionTransitionDrainStatus, PausedDomainDrainRequest, PrepareOwnershipHandoffStateRequest,
-    RemoteOperationSubject, TransportError, UnitPartitionHoldings,
+    EntityDrainStatusEnvelope, EntityDrainStep, EntityGatePurpose, EntityGateReleaseRequest,
+    EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
+    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
+    PrepareOwnershipHandoffStateRequest, RemoteOperationSubject, TransportError,
+    UnitPartitionHoldings,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
     entity_drop::{DropReportAnswer, DropReportRequest},
     request::RkyvMessage,
@@ -1085,7 +1086,17 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             };
             let entity = DrainWatch::Entity(EntityDrainRequest {
                 coordination: coordination.clone(),
+                gate: CoordinationIdentity::new(
+                    coordination.coordinator().clone(),
+                    messages.number(),
+                    messages.number(),
+                ),
                 domain: domain.clone(),
+                step: match messages.arbitrary.entropy().byte() % 3 {
+                    0 => EntityDrainStep::EmptyRelays,
+                    1 => EntityDrainStep::HandOn,
+                    _ => EntityDrainStep::Settle,
+                },
             });
             let paused = DrainWatch::PausedDomain(PausedDomainDrainRequest {
                 coordination: coordination.clone(),

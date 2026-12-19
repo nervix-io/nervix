@@ -1373,6 +1373,25 @@ fn assert_unparametrized_schedule_fixture(
     Some(ResolvedParametrization::unparametrized())
 }
 
+/// The unparametrized junction `name`, which sends each row it reads from `input` on to `output` at
+/// once, placed on node-1.
+pub(super) fn test_junction(name: &str, input: &str, output: &str) -> NodeSchedule {
+    scheduled_model(nervix_models::Model::Junction(
+        nervix_models::CreateJunction {
+            labels: Default::default(),
+            name: named(name),
+            from: nervix_models::ProcessorInputs::single(named(input)),
+            output_routes: nervix_models::ProcessorOutputs::single(named(output))
+                .with_flush_policy(nervix_models::FlushPolicy::Immediate),
+            parametrized_by: nervix_models::NodeParametrization::unparametrized(),
+            mode: nervix_models::AckMode::Attached,
+            filter_where: None,
+            materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
+        },
+    ))
+}
+
 pub(super) fn install_test_domain_execution(
     runtime: &Runtime,
     domain: &DomainName,

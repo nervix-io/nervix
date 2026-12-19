@@ -26,6 +26,8 @@ use super::*;
 struct DrainOwners {
     counters: Vec<Arc<NodeQuiesceCounters>>,
     roots: Vec<Arc<AckRootTracker>>,
+    /// What the relays hold in transit on this node, and the relays whose readers free room.
+    transits: Vec<Arc<RelayTransit>>,
     relays: Vec<RelayBoundaryFanout>,
 }
 
@@ -64,9 +66,9 @@ impl DrainOwners {
             ),
             acknowledgements: status.outstanding_acks,
             relay_transit: self
-                .relays
+                .transits
                 .iter()
-                .map(|relay| relay.transit().drain_progress())
+                .map(|transit| transit.drain_progress())
                 .collect(),
         }
     }
@@ -78,9 +80,12 @@ impl Runtime {
         &self,
         request: &EntityDrainRequest,
     ) -> Result<HeldEntityDrain, RemoteOperationFailure> {
+        // The question's own identity ends with the exchange that carried it here.
         let EntityDrainRequest {
-            coordination,
+            coordination: _,
+            gate: coordination,
             domain,
+            step,
         } = request;
         let operation = {
             let Some(hold) = self.inner.entity_gate_holds.get(coordination) else {
@@ -103,11 +108,12 @@ impl Runtime {
         Ok(HeldEntityDrain {
             coordination: coordination.clone(),
             operation,
+            step: *step,
         })
     }
 
-    /// Drives a registered gate until it drains or its owner ends the hold. Dropping this
-    /// future removes all registrations immediately. It does not end the gate itself.
+    /// Drives a registered gate until its drain reached the asked step or its owner ends the hold.
+    /// Dropping this future removes all registrations immediately. It does not end the gate itself.
     /// The caller supplies its existing authority check before each observation.
     pub(crate) async fn drain_held_entity_gate(
         &self,
@@ -122,6 +128,7 @@ impl Runtime {
         let HeldEntityDrain {
             coordination,
             operation,
+            step,
         } = &hold;
         let scope = operation.scope();
         let domain = &scope.domain;
@@ -157,9 +164,9 @@ impl Runtime {
                 )
                 .chain(
                     owners
-                        .relays
+                        .transits
                         .iter()
-                        .map(|relay| relay.transit().drain_count().observe()),
+                        .map(|transit| transit.drain_count().observe()),
                 )
                 .collect::<Vec<_>>();
             let consumer_releases = owners
@@ -210,11 +217,11 @@ impl Runtime {
                     };
                     // Holding the registry entry joins the drained observation to the freeze
                     // and take-up of this exact lease while its release waits for the entry.
-                    self.read_held_entity_gate(coordination, current.value())
+                    self.read_held_entity_gate(coordination, current.value(), *step)
                         .map_err(|error| remote_failure(error.current_context().clone()))?
                 };
                 if status.is_drained() {
-                    tracing::trace!(%domain, %coordination, "entity gate drained");
+                    tracing::trace!(%domain, %coordination, ?step, "entity gate drained");
                     return Ok(status);
                 }
                 let motion = owners.motion(&status);
@@ -255,10 +262,27 @@ impl Runtime {
 
     fn entity_drain_owners(&self, scope: &EntityGateScope) -> DrainOwners {
         let mut owners = DrainOwners::default();
-        for relay in scope.relays.iter() {
-            let key = DomainNodeRef::node_in(scope.domain.clone(), ModelKind::Relay, relay.clone());
-            if let Some(fanout) = self.inner.relay_boundary_fanouts.get(&key) {
-                owners.relays.push(fanout.value().clone());
+        if scope.purpose == EntityGatePurpose::OwnershipHandoff {
+            let revision = self
+                .inner
+                .executions
+                .get(&scope.domain)
+                .map(|execution| execution.revision.clone());
+            self.move_relays(
+                &scope.domain,
+                &scope.relays,
+                &scope.targets,
+                revision.as_deref(),
+            )
+            .observe_with(&mut owners.transits, &mut owners.relays);
+        } else {
+            for relay in scope.relays.iter() {
+                let key =
+                    DomainNodeRef::node_in(scope.domain.clone(), ModelKind::Relay, relay.clone());
+                if let Some(fanout) = self.inner.relay_boundary_fanouts.get(&key) {
+                    owners.transits.push(fanout.value().transit().clone());
+                    owners.relays.push(fanout.value().clone());
+                }
             }
         }
         for unit in self.entity_gate_units(&scope.domain, &scope.targets) {

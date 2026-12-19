@@ -38,7 +38,7 @@ use super::{
 };
 use crate::registry::{
     ActiveGraph, RelocationCoverage, RelocationMemberReason, RelocationUnit, UnitRuleState,
-    ownership_handoff_relays_for_schedule,
+    ownership_handoff_relays,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -506,13 +506,7 @@ impl SessionServiceImpl {
             QuiesceLevel::Dynamic
         };
         let gated_relays = if let QuiesceLevel::EntityPause = level {
-            ownership_handoff_relays_for_schedule(
-                &current.schedule,
-                &moved
-                    .iter()
-                    .map(|member| member.node.clone())
-                    .collect::<Vec<_>>(),
-            )
+            ownership_handoff_relays(current, &moved)
         } else {
             Vec::new()
         };

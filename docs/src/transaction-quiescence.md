@@ -167,6 +167,10 @@ node reads and waits until it has drained, and a later phase gates the relay it 
 chain of such nodes takes one phase for each of them, in the order [Execution
 Plans](execution-plans.md#incremental-changes-and-rebuilds) describes.
 
+A node outside the pause can also read one gated relay and deliver into another. It takes nothing
+more in once the second relay is gated, so a phase gates the first one and waits until that relay is
+empty, and a later phase gates the second one. Such a phase pauses no node.
+
 Every phase stays engaged until the full subgraph hold is, so neither admission nor a gate reopens
 between the phases. They share the alteration's physical deadline and retain separate exact
 coordination identities. Failure releases the attempted holds and keeps the committed contract;
