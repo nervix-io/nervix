@@ -179,13 +179,14 @@ The metadata secret derives, each with its own purpose and within the scope:
 ## Protecting The Metadata Secret
 
 The metadata secret can be kept wrapped, encrypted under a separate wrapping key, instead of in the
-clear: a local key the operator keeps, a key in AWS KMS or a key held by Azure Key Vault.
-`nervix-cli storage-keys metadata` prepares such a wrapped document offline, before any cluster
-exists. It needs no node, cluster session, activation or license. It reads nothing but its
-configuration, the wrapping key's source and its input, and a key service's own network: with an
-AWS KMS key it reaches only AWS KMS and the sources of the provider's credentials ([AWS
-KMS](#aws-kms)), and with Azure Key Vault it needs network access to the vault and a
-Microsoft Entra identity allowed to use the configured key.
+clear: a local key the operator keeps, a key in AWS KMS, a Google Cloud KMS CryptoKey or a key held
+by Azure Key Vault. `nervix-cli storage-keys metadata` prepares such a wrapped document offline,
+before any cluster exists. It needs no node, cluster session, activation or license. It reads
+nothing but its configuration, the wrapping key's source and its input, and a key service's own
+network: with an AWS KMS key it reaches only AWS KMS and the sources of the provider's credentials
+([AWS KMS](#aws-kms)), with a Cloud KMS key only Cloud KMS and, for the workload's own token, its
+metadata server ([Google Cloud KMS Keys](#google-cloud-kms-keys)), and with Azure Key Vault it needs
+network access to the vault and a Microsoft Entra identity allowed to use the configured key.
 
 | Command | What it does |
 | --- | --- |
@@ -197,6 +198,8 @@ Microsoft Entra identity allowed to use the configured key.
 nervix-cli storage-keys metadata generate --config providers.json --provider site --key metadata --output metadata.json
 nervix-cli storage-keys metadata wrap --config providers.json --provider site --key metadata --input-file metadata.secret --output metadata.json
 nervix-cli storage-keys metadata rewrap --config providers.json --input metadata.json --provider site --key metadata-2027 --output next.json
+nervix-cli storage-keys metadata generate --config providers.json --provider analytics-google --key projects/acme/locations/europe-west3/keyRings/production/cryptoKeys/ledger-b9 --output metadata.json
+nervix-cli storage-keys metadata rewrap --config providers.json --input metadata.json --provider analytics-google --key projects/acme/locations/europe-west3/keyRings/production/cryptoKeys/ledger-b9 --output next.json
 ```
 
 Each command also takes `--replace` ([Writing The Output](#writing-the-output)). Rewrapping keeps the
@@ -228,6 +231,15 @@ metadata secret.
       "keys": {
         "metadata": { "key_id": "alias/nervix-metadata" }
       }
+    },
+    "analytics-google": {
+      "kind": "google_cloud_kms",
+      "endpoint": "https://cloudkms.googleapis.com",
+      "project": "acme",
+      "credentials": { "metadata": {} },
+      "timeout_ms": 30000,
+      "attempts": 3,
+      "retry_delay_ms": 1000
     }
   }
 }
@@ -237,8 +249,8 @@ metadata secret.
 | --- | --- |
 | `scope` | Required. The deployment's scope, as its key document names it. Every document a command writes is bound to it, and `rewrap` refuses a document of another scope. |
 | `providers` | Each provider by name, with its `kind`. A provider of a kind this build does not support is refused by name, whatever else the configuration holds. |
-| `kind` | `local` for keys held in local files or other key-document secret sources. `aws_kms` for keys in AWS KMS, with the members [AWS KMS](#aws-kms) lists. `azure_key_vault` for keys already provisioned in Azure Key Vault. |
-| `keys` | The provider's wrapping keys by name, at least one: a local key with its `secret` in one of the key document's three forms, an AWS KMS key with its `key_id`, an Azure Key Vault key with its name in the vault. |
+| `kind` | `local` for keys held in local files or other key-document secret sources. `aws_kms` for keys in AWS KMS, with the members [AWS KMS](#aws-kms) lists. `google_cloud_kms` for Cloud KMS CryptoKeys of one project, with the members [Google Cloud KMS Keys](#google-cloud-kms-keys) lists. `azure_key_vault` for keys already provisioned in Azure Key Vault ([Azure Key Vault](#azure-key-vault)). |
+| `keys` | The provider's wrapping keys by name, at least one: a local key with its `secret` in one of the key document's three forms, an AWS KMS key with its `key_id`, an Azure Key Vault key with its name in the vault. A Google Cloud KMS provider declares none: `--key` names the CryptoKey. |
 
 A local wrapping key is 32 random bytes written as standard base64, like every secret of the key
 document; `openssl rand -base64 32` writes one. The configuration follows the key document's rules
@@ -301,6 +313,63 @@ which shows no scope, provider or key name. The key's policy or the caller's IAM
 `kms:Encrypt` (`wrap`, and the key `rewrap` writes under) or `kms:Decrypt` (the key `rewrap` opens
 through). A policy can require the pair with the `kms:EncryptionContextKeys` condition key.
 
+### Google Cloud KMS Keys
+
+A `google_cloud_kms` provider wraps the metadata secret under a symmetric
+`GOOGLE_SYMMETRIC_ENCRYPTION` CryptoKey that already exists: Nervix creates, rotates and manages no
+key. `--key` names the CryptoKey by its full resource name,
+`projects/PROJECT/locations/LOCATION/keyRings/KEY_RING/cryptoKeys/KEY`, and the key must belong to the
+provider's `project`. A short name, an alias, a version's name or a key of another project is refused
+before any request is sent, so the document always names the whole resource and one provider never
+reaches another project's keys.
+
+| Member | Meaning |
+| --- | --- |
+| `endpoint` | Required. The Cloud KMS gRPC endpoint, an `https` origin with no path, such as `https://cloudkms.googleapis.com` or a regional endpoint. |
+| `project` | Required. The Google Cloud project ID every key the provider names must belong to. |
+| `credentials` | Required. `{"metadata": {}}` for the workload's own service account from the metadata server, with an optional `endpoint` origin, or `{"access_token": {"file": "<path>"}}` or `{"access_token": {"env": "<variable>"}}` for a short-lived access token. |
+| `ca_file` | Optional. A PEM file of certificate authorities the endpoint's certificate may chain to, beside the bundled public roots. |
+| `timeout_ms`, `attempts`, `retry_delay_ms` | Required. How long one request may take, dialling and its token request included; how many times one operation is tried while its failures are transient, at least 1; and how long to wait before each further attempt. |
+
+`generate` draws the 32-byte secret from AWS-LC, as for a local key, and sends it to Cloud KMS
+Encrypt; `wrap` sends the secret it read. Encrypt answers with the exact ciphertext and the
+CryptoKeyVersion it used, the key's primary version at that moment. The document keeps both.
+Opening sends the ciphertext to Decrypt under the CryptoKey, never a version: Cloud KMS finds the
+version that wrapped it, so a document still opens after the primary version changed, as long as
+its version is enabled. Both requests carry the canonical encoding of the document's scope and
+authority as additional authenticated data, so a ciphertext opens only for the scope and key it was
+wrapped for; changing either makes Decrypt refuse it. The secret is cleared from every buffer Nervix
+holds; the copy inside an Encrypt request is freed by the gRPC stack without being cleared.
+
+Every request carries the CRC32C of its plaintext or ciphertext and of its additional authenticated
+data, and every answer is checked as [Cloud KMS's data integrity
+guidelines](https://cloud.google.com/kms/docs/data-integrity-guidelines) ask: Encrypt must confirm
+both checksums it received and carry the ciphertext's checksum, Decrypt the plaintext's, and each
+checksum must match. CRC32C detects damage between the CLI and Cloud KMS; it authenticates nothing.
+Encrypt's answer must also name a version of the key asked for and report the `SOFTWARE`, `HSM` or
+`HSM_SINGLE_TENANT` protection of a `GOOGLE_SYMMETRIC_ENCRYPTION` key; an external key is refused.
+
+The CLI resolves the endpoint and the metadata server through its own resolver, configured by its
+`--dns-*` options, and negotiates TLS within the boundary's default outward policy, trusting the
+bundled public roots and the provider's `ca_file`. Every request carries an OAuth 2.0 access token
+for the `cloudkms` scope: the workload's own, which the metadata server of a Compute Engine VM or of
+GKE with Workload Identity issues and renews, or a short-lived token the operator obtained, such as
+by impersonating a service account. A provider never uses a service account key: metadata
+credentials are refused while `GOOGLE_APPLICATION_CREDENTIALS` names one. The token never appears in
+what a command prints, its errors or a document.
+
+A request that ends unavailable, out of quota, past its `timeout_ms`, internally failed or aborted,
+whose token endpoint cannot be reached, or whose answer fails a checksum, is tried again after
+`retry_delay_ms`, up to `attempts` times in all. Every other answer ends the operation at once:
+
+| Cloud KMS answers | The operation is refused as |
+| --- | --- |
+| `PERMISSION_DENIED`, `UNAUTHENTICATED` (an expired or unknown token) or `FAILED_PRECONDITION` (a disabled or destroyed version) | `access_denied` |
+| `NOT_FOUND` | `not_configured` |
+| Decrypt `INVALID_ARGUMENT` | the wrapped secret did not open: another key wrapped it, or it was altered |
+| Encrypt `INVALID_ARGUMENT`, an external key, or another code | `invalid_material` |
+| A transient failure on every attempt | `source_unreachable` |
+| An answer whose checksums stay wrong on every attempt, that lacks a verification or a checksum, or that names another key's version | the key service's answer failed its integrity checks |
 ### Azure Key Vault
 
 An Azure provider maps each Nervix key name to an existing RSA key in one Azure Key Vault. In this
@@ -388,13 +457,14 @@ A document an AWS KMS key wrapped also records the key's ARN:
 | Member | Meaning |
 | --- | --- |
 | `scope` | The deployment's scope. |
-| `authority` | The provider kind, logical provider and key names, and algorithm. A local key uses AES-256 key wrapping (`aes-256-kw`). An AWS KMS authority also records the `key_arn` of the key that wrapped the secret, 1 to 256 characters of letters, digits and `:/-_.`, and wraps with AWS KMS's symmetric encryption (`symmetric-default`). An Azure authority also records its `tenant` and the exact versioned key identifier (`kid`) returned by the vault. |
-| `wrapped` | The wrapped secret as standard base64: 1 to 8192 opaque bytes. Local wrapping produces 40 bytes. AWS KMS wrapping keeps the exact ciphertext AWS KMS returned. Azure wrapping keeps the RSA ciphertext bytes returned by the vault. |
-| `binding` | 32 bytes derived from the secret over the scope and the authority, with a purpose of their own ([The Derivation Input](#the-derivation-input)). |
+| `authority` | The provider kind, logical provider and key names, and algorithm. A local key uses AES-256 key wrapping, NIST SP 800-38F KW (`aes-256-kw`), whose integrity check refuses what another key wrapped. An AWS KMS authority also records the `key_arn` of the key that wrapped the secret, 1 to 256 characters of letters, digits and `:/-_.`, and wraps with AWS KMS's symmetric encryption (`symmetric-default`). A Cloud KMS authority names the CryptoKey's full resource name as `key` and the algorithm `google-symmetric-encryption`. An Azure authority also records its `tenant` and the exact versioned key identifier (`kid`) returned by the vault. |
+| `wrapped` | The wrapped secret as standard base64: 1 to 8192 opaque bytes. Local wrapping produces 40 bytes. AWS KMS wrapping keeps the exact ciphertext AWS KMS returned, a Cloud KMS key the exact ciphertext Encrypt answered with, and Azure wrapping the RSA ciphertext bytes returned by the vault. |
+| `version` | For a Cloud KMS key only, which always has one: the full name of the CryptoKeyVersion Encrypt reported it used, a version of the document's key. Refused for every other kind; an Azure authority names its version in its `kid`. |
+| `binding` | 32 bytes derived from the secret over the scope, the authority and any `version`, with a purpose of their own ([The Derivation Input](#the-derivation-input)). |
 
 Opening a document unwraps its secret through the key it names and derives the binding again. A
-document whose scope or authority was edited, or whose wrapped secret was exchanged, is refused, and
-so is a key that did not wrap it, even under the name of one that did. The document holds nothing
+document whose scope, authority or version was edited, or whose wrapped secret was exchanged, is
+refused, and so is a key that did not wrap it, even under the name of one that did. The document holds nothing
 secret: the wrapped secret opens only through its key, and the binding reveals no more of the secret
 than a generation identity does. A document is at most 16 KiB, and every member it does not list is
 refused.
@@ -428,6 +498,7 @@ The CLI exits with status `0` once the document is published, `1` when it refuse
 | The configuration | It cannot be read, is not valid, exceeds a bound, declares an unsupported kind or a member its kind does not declare, or holds an invalid member. |
 | The key | Its provider or name is not declared, or its secret is `source_unreachable`, `access_denied` or `invalid_material`, as a key document's would be. |
 | An AWS KMS key | `not_configured`: AWS KMS does not find it in the region or refuses its key ID as an invalid ARN. `access_denied`: no credentials were found, AWS KMS refused the request, its signature or its credentials, or the key is disabled, pending deletion or otherwise not enabled. `source_unreachable`: the endpoint's host did not resolve, the connection failed or broke, the request ran out of its bound, or AWS KMS was throttling, failing, unavailable or answered with an error code the CLI does not know. `invalid_material`: the CA file holds no certificate a TLS client can trust or exceeds 1 MiB, the key is of another account, not symmetric, not for encryption or managed by AWS, AWS KMS refused the request as invalid, or an answer was incomplete or named another key. A CA file that cannot be read is `source_unreachable` or `access_denied`, as a secret file would be. |
+| A Google Cloud KMS key | Not a CryptoKey's full resource name, or of another project than its provider's, before any request. Otherwise as Cloud KMS refuses it, as [Google Cloud KMS Keys](#google-cloud-kms-keys) lists. |
 | The secret file of `wrap` | It cannot be read, or does not hold the base64 of exactly 32 bytes. |
 | The document of `rewrap` | It is not a valid document, is of another scope than the configuration, names a provider of another kind or a key the configuration does not declare or that did not wrap it, or fails its binding. |
 
@@ -474,7 +545,7 @@ big-endian length bytes. The purpose byte selects the context's layout:
 | Lookup-token key | 2 | empty |
 | Private-header key | 3 | the 16-byte object identity |
 | Generation identity | 4 | `kind len8(key) key len8(generation) generation`, kind 1 single, 2 dictionary, 3 root |
-| Binding of a wrapped metadata document | 5 | `kind len8(provider) provider len8(key) key algorithm`, followed by the authority-specific fields. Local kind 1 uses algorithm 1 (`aes-256-kw`) and adds no fields. AWS KMS kind 3 uses algorithm 1 (`symmetric-default`) and adds `len16(key_arn) key_arn`. Azure kind 5 uses algorithm 1 (`RSA-OAEP-256`) and adds the 16-byte tenant UUID followed by the exact versioned key identifier in the remaining bytes. |
+| Binding of a wrapped metadata document | 5 | `kind len8(provider) provider len8(key) key algorithm`, followed by the authority-specific fields. Local kind 1 uses algorithm 1 (`aes-256-kw`) and adds no fields. AWS KMS kind 3 uses algorithm 1 (`symmetric-default`) and adds `len16(key_arn) key_arn`. Google Cloud KMS kind 4 uses algorithm 1 (`google-symmetric-encryption`) and adds no fields. Azure kind 5 uses algorithm 1 (`RSA-OAEP-256`) and adds the 16-byte tenant UUID followed by the exact versioned key identifier in the remaining bytes. A kind that reports a key version, Google Cloud KMS, then adds `len16(version) version` |
 
 A selector is a count byte followed by its components in order; each component is `len8(field)
 field`, a type byte, and the value: text (1) and bytes (2) as a two-byte big-endian length and the
@@ -492,7 +563,7 @@ selector, scope, purpose and generation derive the same key on every node.
 | A secret | Exactly 32 bytes; a secret file is read up to 47 bytes. |
 | A name | 1 to 255 bytes. |
 | A selector | 1 to 255 components and at most 4096 encoded bytes. |
-| A wrapped metadata document | At most 16 KiB, read up to one byte more; its wrapped secret 1 to 8192 bytes and its key ARN 1 to 256 bytes. |
+| A wrapped metadata document | At most 16 KiB, read up to one byte more; its wrapped secret 1 to 8192 bytes, its key ARN 1 to 256 bytes and its key version at most 294 bytes. |
 | An AWS KMS declaration | A region code of 1 to 63 bytes, a key ID of 1 to 2048 bytes and a CA file of at most 1 MiB. |
 
 The two settings are node capabilities ([Node Settings](node-settings.md#the-servers-settings));
