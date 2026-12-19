@@ -1515,8 +1515,7 @@ Once terminal teardown has finished, the process has the task grace period,
 that time it waits for the jobs its protected blocking threads still run, flushes its trace export
 when it has a collector, stops the native runtime, which waits for the blocking calls its blocking
 threads still run, and returns from `main`. The C library then runs the exit handlers of the
-libraries the process loaded, such as ONNX Runtime's, which every node loads to detect what it can
-run. That handler would wait, without a limit, for an upload of the library's telemetry that had not
+libraries the process loaded, such as ONNX Runtime's, which every node loads before it serves. That handler would wait, without a limit, for an upload of the library's telemetry that had not
 finished; a server keeps that telemetry off ([ONNX Runtime
 Telemetry](./node-settings.md#onnx-runtime-telemetry)), so it has no upload to wait for. These
 steps normally take milliseconds, and the process exits as soon as they end.
