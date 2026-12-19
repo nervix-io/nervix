@@ -1070,6 +1070,16 @@ class RenewalTests(unittest.TestCase):
         self.assertEqual(deployment.signals_sent(log, "nervix-1"), 2)
         self.assertEqual(deployment.signals_sent(log, "nervix-0"), 0)
 
+    def test_signals_are_counted_in_the_operators_coloured_log(self) -> None:
+        # The operator's own tracing output, as a pod log returns it.
+        line = ("\x1b[2m2026-12-19T05:51:16.605722Z\x1b[0m \x1b[32m INFO\x1b[0m nervix_k8s_operator::credential_reload: "
+                "sent SIGHUP so that the node loads its renewed interconnect credentials "
+                "\x1b[3mnode\x1b[0m\x1b[2m=\x1b[0mnode-2 \x1b[3mpod\x1b[0m\x1b[2m=\x1b[0mnervix-1 "
+                "\x1b[3msignals\x1b[0m\x1b[2m=\x1b[0m2")
+        self.assertEqual(deployment.signals_sent(line, "nervix-1"), 1)
+        self.assertTrue(deployment.signalled_pod(line, "nervix-1"))
+        self.assertFalse(deployment.signalled_pod(line, "nervix-2"))
+
     def test_subject_alternative_names_become_one_extension_value(self) -> None:
         output = ("X509v3 Subject Alternative Name: \n"
                   "    DNS:nervix-1.nervix-headless.nervix.svc.cluster.local, URI:nervix://cluster/nervix/node/node-2\n")

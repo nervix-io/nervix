@@ -284,9 +284,18 @@ def credentials_not_adopted(cluster: dict) -> bool:
                and condition.get("reason") == NOT_ADOPTED for condition in conditions)
 
 
+# The operator's log colours its fields with ANSI escape sequences, which a plain match would miss.
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def plain_lines(log: str) -> list[str]:
+    """The lines of a log with its ANSI colouring removed."""
+    return ANSI_ESCAPE.sub("", log).splitlines()
+
+
 def signals_sent(operator_log: str, pod: str) -> int:
     """How many SIGHUPs the operator's log records for `pod`."""
-    return sum(1 for line in operator_log.splitlines() if OPERATOR_SIGNALLED in line and f"pod={pod}" in line)
+    return sum(1 for line in plain_lines(operator_log) if OPERATOR_SIGNALLED in line and f"pod={pod}" in line)
 
 
 def subject_alt_names(extension: str) -> str:
@@ -309,7 +318,7 @@ def replacement_patch(node: str, certificate: bytes, private_key: bytes) -> str:
 
 def signalled_pod(operator_log: str, pod: str) -> bool:
     """Whether the operator's log records a SIGHUP it sent to `pod`."""
-    return any(OPERATOR_SIGNALLED in line and f"pod={pod}" in line for line in operator_log.splitlines())
+    return any(OPERATOR_SIGNALLED in line and f"pod={pod}" in line for line in plain_lines(operator_log))
 
 
 def cluster_ready(status: str) -> bool:
