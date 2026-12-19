@@ -1287,7 +1287,9 @@ is declared as it behaves, and a buffer that nothing bounds yet is declared unbo
 shows each gap until its connector closes it. A `PROMETHEUS QUERY` or `HTTP REQUEST` response is
 bounded by its statement's `MAX BODY SIZE` (16 MiB where omitted). A successful response that exceeds
 the bound fails the poll, which the ingestor reports as its transient error, and the next poll reads
-again. An `HTTP REQUEST` ingestor whose codec reads its payloads value by value, which the decision
+again. The body of an `HTTP REQUEST` answer its `ON RESPONSE` arms refuse is read
+whole within the same bound for the refused poll's error payload; a larger one, or one that cannot
+be read, leaves the error without a payload (`OmitPayload`). An `HTTP REQUEST` ingestor whose codec reads its payloads value by value, which the decision
 layer reads from the codec into the ingestor's plan, bounds each value by `MAX BODY SIZE` instead:
 the poll answers once the final response head arrived, with the body still arriving
 (`IngestorPollAnswer::Arriving`), and the host reads the body only as its decoding needs bytes. It
@@ -4278,14 +4280,16 @@ otherwise, so no HTTP is written or parsed by the connector itself. hyper refuse
 response head of more than 100 fields or 417,792 bytes, or an HTTP/2 header list of 16,384 bytes
 or more as HTTP/2 counts it,
 and invalid final framing, before the status is classified, and the connector refuses a status
-above `599`. Complete valid final
-`2xx` headers deliver one request, without awaiting or interpreting its body. `408`, `425`, `429`,
-`5xx`, `401`, `407`, a proxy that cannot be reached or refuses its tunnel, and transport or
-header failures end the attempt as transient, with the current and later requests unresolved.
-The declared `403` outcome leaves the same work unresolved and reports a misconfiguration. All
-three authentication or authorization statuses retain their code. Other `3xx`/`4xx`, including a redirect the
-client does not follow, and `101` reject their one request with a structured external message
-error, then publication continues with the next request. The host applies delivered and rejected
+above `599`. The statement's `ON RESPONSE` arms then judge complete valid final headers, without
+awaiting or interpreting the body: the first arm naming the status decides, and `ON RESPONSE ANY`
+takes every other one, so the connector holds no status table of its own. `OK` delivers the one
+request. `RETRY` ends the attempt as transient, with the current and later requests unresolved.
+`MISCONFIGURED` leaves the same work unresolved and reports a misconfiguration. `REFUSED` and
+`REFUSED AS DESTINATION LIMIT` reject the one request with a structured external message error of
+class `refused` or `destination_limit` that keeps the status as its code, then publication
+continues with the next request. A proxy that cannot be reached or refuses its tunnel, and
+transport, TLS or header failures, never reach the arms: they end the attempt as transient. The
+host applies delivered and rejected
 members, branches and acknowledgements and keeps unresolved prepared bytes for retry.
 
 A failed attempt keeps its cause beneath the attempt's own error: the resolver's lookup failure,
@@ -4297,7 +4301,7 @@ request without reopening it, and the failure stays reported until the request r
 host's sent metrics count a delivered request's codec record as payload, or nothing for a request
 without a body; the method, target and headers are request metadata.
 
-When the final head of a retryable or authentication status carries a `Retry-After`, the
+When the final head of a status the arms call `RETRY` carries a `Retry-After`, the
 connector reads it through the contract's one reading, described in
 [Back-off hints](#back-off-hints), with the actual UTC the contract's physical-time owner reports
 as the response arrives, and attaches the hint to the attempt's failure. An interim head and a
@@ -4352,7 +4356,7 @@ field it was stated in, `BackoffHintSource`.
 
 | Source | Field | Read by |
 | --- | --- | --- |
-| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on transient statuses, the OTLP/HTTP emitter on transient `429` and `5xx` responses, the Sentry emitter on every transient status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
+| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter and ingestor on every status their `ON RESPONSE` arms call `RETRY`, the OTLP/HTTP emitter on transient `429` and `5xx` responses, the Sentry emitter on every transient status, and the PROMETHEUS QUERY ingestor on `429` and `503` |
 | `gRPC RetryInfo` | The `google.rpc.RetryInfo` detail of a gRPC status | The OTLP/gRPC emitter on `RESOURCE_EXHAUSTED` and the codes OTLP lists as retryable |
 | `X-Sentry-Rate-Limits` | Sentry's rate-limit field, the longest wait its quotas name | The Sentry emitter, beside `Retry-After`; the longer of the two is the hint |
 
@@ -4365,7 +4369,9 @@ does any other value (fractional seconds, a signed number, a date in a zone othe
 number beyond 64 bits, a date already past or after 2262, and a delay that would end after 2262.
 A wait of zero states no hint either. `BackoffHint::slow_down` reads the hint of an HTTP answer
 asking its client to slow down, a `429 Too Many Requests` or a `503 Service Unavailable`, and of no
-other status. No connector parses `Retry-After` itself.
+other status; the PROMETHEUS QUERY ingestor reads its answers' hints so. An HTTP REQUEST entity reads
+the hint of every status its `ON RESPONSE` arms call `RETRY` with `BackoffHint::retry_after`. No
+connector parses `Retry-After` itself.
 
 A connector attaches the hint to a transient failure report. The host applies it within the
 entity's own schedule.
