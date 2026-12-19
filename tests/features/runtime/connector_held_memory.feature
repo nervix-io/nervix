@@ -69,7 +69,7 @@ Feature: Connector buffers contribute to the node's held memory
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}/events', 'timeout_ms' = 60000
       };
-      CREATE HTTP REQUEST INGESTOR intake FROM api METHOD 'GET' MAX BODY SIZE 1KiB EVERY 1s
+      CREATE HTTP REQUEST INGESTOR intake FROM api METHOD 'GET' MAX BODY SIZE 1KiB ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received TO events;

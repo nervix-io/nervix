@@ -49,8 +49,8 @@ use super::{
     state_memory::{StateMemoryMeasure, slots as state_slots},
     window_state::{
         AdmittedWindowSnapshot, WindowAccumulatorSnapshot, WindowProcessorStateSnapshot,
-        WindowPublishedSnapshot, WindowSnapshotError, WindowSnapshotLifetime,
-        WindowSnapshotSchemas, decode_window_processor_layout, layout::WindowCheckpointLayout,
+        WindowPublishedSnapshot, WindowSnapshotError, WindowSnapshotSchemas,
+        decode_window_processor_layout, layout::WindowCheckpointLayout,
     },
     window_state_charge::WindowStateCharge,
 };

@@ -184,6 +184,35 @@ fn whole_nodes_hold_domain_drain_questions_across_partitions_restarts_and_depart
 }
 
 #[test]
+fn whole_nodes_retire_a_partition_transition_through_lost_answers_restarts_and_leader_changes() {
+    for (fault, plan) in [
+        (
+            RetirementFault::OwnerPartition,
+            "partition the owner while it holds the leader's transition question, then repair it",
+        ),
+        (
+            RetirementFault::OwnerRestart,
+            "restart the owner while it holds the leader's transition question",
+        ),
+        (
+            RetirementFault::LeaderChange,
+            "move leadership while the owner holds the transition question",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::Retirement(fault))
+        });
+    }
+}
+
+#[test]
 fn whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling() {
     for (fault, plan) in [
         (
@@ -494,9 +523,23 @@ enum Check {
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     BranchFollowing,
+    Retirement(RetirementFault),
     UnreplicatedState,
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
+}
+
+/// A fault the owner of a parametrizer's keyed units meets while it holds the leader's question
+/// about the parametrizer's partition transition.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetirementFault {
+    /// The owner is partitioned while it holds the question, so the exchange that carried the
+    /// question ends with its link.
+    OwnerPartition,
+    /// The owner crashes while it holds the question and starts again with its own files.
+    OwnerRestart,
+    /// Leadership moves to the third node while the owner holds the question.
+    LeaderChange,
 }
 
 /// What a VHOST creation's HTTPS listener confirmation waits through, on the leader that runs the
@@ -743,6 +786,7 @@ impl Fixture {
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
+            | Check::Retirement(_)
             | Check::UnreplicatedState
             | Check::Listener(_)
             | Check::ClockAttachment(_) => run.simulate_with_control(setup, move |simulation| {
@@ -803,6 +847,10 @@ impl Fixture {
         if identity.allow_bootstrap && first_start {
             settings.parameter_seeds.password_iterations =
                 Some(nervix_models::PasswordIterations::MINIMUM);
+            if let Check::Retirement(_) = check {
+                settings.parameter_seeds.state_snapshot_interval =
+                    Some(RETIREMENT_SNAPSHOT_INTERVAL);
+            }
         }
         if check == Check::ForwardedConsumers {
             settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
@@ -933,6 +981,9 @@ async fn exercise(
         }
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
+        }
+        Check::Retirement(fault) => {
+            return retirement_fault_plan(trace, faults, pauses, leader, fault).await;
         }
         Check::UnreplicatedState => {
             return unreplicated_state_plan(trace, [&first, &second, &third], &faults, &leader)
@@ -3662,6 +3713,227 @@ async fn domain_drain_fault_plan(
         "the operation finished once every node answered",
     );
     Ok(())
+}
+
+const RETIREMENT_DOMAIN: &str = "retire_domain";
+
+/// Longer than the whole simulated run, so no cadence can retire the transition: only the owners'
+/// answers to the leader's question can.
+const RETIREMENT_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Eight keys over four partitions, so some move when the count grows to eight.
+const RETIREMENT_KEYS: std::ops::RangeInclusive<i64> = 1..=8;
+
+const PARTITIONED_GRAPH: &str = "
+    CREATE SCHEMA keyed_event ( tenant I64, seq I64 );
+    CREATE SCHEMA tenant_key ( tenant I64 );
+    CREATE SCHEMA seen_key ( seq I64 );
+    CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024
+        EVICT LRU;
+    CREATE RELAY keyed_inbound SCHEMA keyed_event PARAMETRIZED BY by_tenant;
+    CREATE RELAY keyed_deduped SCHEMA keyed_event PARAMETRIZED BY by_tenant;
+    CREATE CLIENT PRODUCER INGESTOR keyed_ingest FROM SCHEMA keyed_event
+        MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND
+        TIMESTAMP NOW TO keyed_inbound INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant FLUSH IMMEDIATE;
+    CREATE DEDUPLICATOR keyed_dedupe FROM keyed_inbound
+        DEDUPLICATE ON SCHEMA seen_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant
+        TO keyed_deduped INHERIT ALL FLUSH IMMEDIATE;
+";
+
+/// The leader asks the node that runs every unit of a deduplicator, pinned there, about the
+/// deduplicator's partition transition, and the node holds the question at the test's pause. The
+/// fault strikes while the question is held and before any key moved; the moved keys are sent
+/// once it healed. The transition must retire on the answer of the owner's current run to the
+/// current leader: a question lost with its link or its run is asked again, and a new leader asks
+/// its own.
+async fn retirement_fault_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    fault: RetirementFault,
+) -> io::Result<()> {
+    let coordinator = host_name(&leader)?;
+    let owner_name = NODES
+        .into_iter()
+        .find(|name| *name != coordinator)
+        .assured("three nodes have a follower");
+    let owner: ClusterNodeName = owner_name.parse().assured("the simulated owner is named");
+    let domain: DomainName = RETIREMENT_DOMAIN
+        .parse()
+        .assured("the test domain name is valid");
+    let client = ready(coordinator).await?;
+    command(
+        &client,
+        &format!("CREATE UNPACED DOMAIN {RETIREMENT_DOMAIN};"),
+    )
+    .await?;
+    client.set_domain(Some(domain.clone())).await;
+    command(&client, "BEGIN;").await?;
+    command(&client, PARTITIONED_GRAPH).await?;
+    command(
+        &client,
+        &format!(
+            "CREATE PLACEMENT pinned FOR keyed_dedupe REQUIRE NODES WHERE node.name = \
+             '{owner_name}';"
+        ),
+    )
+    .await?;
+    command(&client, "COMMIT;").await?;
+    command(&client, "START;").await?;
+    for tenant in RETIREMENT_KEYS {
+        publish_keyed(&client, &domain, tenant, 1).await?;
+    }
+    trace.record(
+        "observer",
+        format!("eight keys reached the deduplicator, whose units run on {owner_name}"),
+    );
+
+    let question = HeldDomainQuestion::PartitionTransition;
+    controls.pause_domain_question_on(owner.clone(), domain.clone(), question);
+    command(&client, "ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;").await?;
+    timeout(
+        READY,
+        controls.wait_for_domain_question_pause(&owner, &domain, question),
+    )
+    .await
+    .map_err(|_| io::Error::other("the owner did not receive the leader's transition question"))?;
+    trace.record(
+        "observer",
+        format!("the transition question is held on {owner_name}"),
+    );
+
+    let reader = match fault {
+        RetirementFault::OwnerPartition => {
+            request(&faults, Fault::Partition(owner_name)).await?;
+            controls.release_domain_question_pause(&owner, &domain, question);
+            sleep(DRAIN_PARTITION).await;
+            request(&faults, Fault::Repair(owner_name)).await?;
+            trace.record(
+                "observer",
+                format!("{owner_name} was partitioned and repaired"),
+            );
+            client
+        }
+        RetirementFault::OwnerRestart => {
+            request(&faults, Fault::Crash(owner_name)).await?;
+            controls.release_domain_question_pause(&owner, &domain, question);
+            request(&faults, Fault::Restart(owner_name)).await?;
+            trace.record("observer", format!("{owner_name} restarted"));
+            client
+        }
+        RetirementFault::LeaderChange => {
+            let successor: ClusterNodeName = NODES
+                .into_iter()
+                .find(|name| *name != coordinator && *name != owner_name)
+                .assured("three nodes have a third")
+                .parse()
+                .assured("the simulated successor is named");
+            controls.request_leadership_transfer(leader.clone(), successor.clone());
+            let observer = controls.consensus_observer(&owner);
+            timeout(READY, async {
+                loop {
+                    consume_budget().await;
+                    if let Some(tenure) = observer.current_leader_tenure()
+                        && tenure.leader_id() == &successor
+                    {
+                        return;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .map_err(|_| io::Error::other("leadership never moved to the successor"))?;
+            controls.release_domain_question_pause(&owner, &domain, question);
+            trace.record(
+                "observer",
+                format!("leadership moved to {successor} while {owner_name} held the question"),
+            );
+            let reader = ready(host_name(&successor)?).await?;
+            reader.set_domain(Some(domain.clone())).await;
+            reader
+        }
+    };
+
+    // Every key's second record reaches its partition under eight, which claims the keys that
+    // moved; the holders forget them and the owner's units settle.
+    for tenant in RETIREMENT_KEYS {
+        publish_keyed(&reader, &domain, tenant, 2).await?;
+    }
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(&reader, "DESCRIBE PARAMETRIZER by_tenant;").await
+                && outcome.message.contains("partition epoch: 2")
+                && !outcome.message.contains("previous partitions")
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("the partition transition never retired"))?;
+    trace.record(
+        "observer",
+        "the transition retired on the owner's answer to the current leader",
+    );
+    Ok(())
+}
+
+/// Sends one record of `tenant` with `seq` through the keyed client producer, and waits for its
+/// outcome.
+async fn publish_keyed(
+    client: &Client,
+    domain: &DomainName,
+    tenant: i64,
+    seq: i64,
+) -> io::Result<()> {
+    let limits = ClientProducerLimits {
+        batches: NonZeroU32::MIN,
+        bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),
+    };
+    let field = |name: &str| SchemaField {
+        name: name.parse().assured("the fixture column name is valid"),
+        ty: ParseAsType::I64,
+        optional: false,
+        sensitive: false,
+    };
+    let name: nervix_models::IngestorName = "keyed_ingest"
+        .parse()
+        .assured("the fixture ingestor name is valid");
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let producer = client
+                .open_ingestor(
+                    domain.clone(),
+                    name.clone(),
+                    vec![field("tenant"), field("seq")],
+                    limits,
+                )
+                .await;
+            if let Ok(producer) = producer {
+                let columns: Vec<arrow_array::ArrayRef> = vec![
+                    StdArc::new(Int64Array::from(vec![tenant])),
+                    StdArc::new(Int64Array::from(vec![seq])),
+                ];
+                let batch = RecordBatch::try_new(StdArc::new(producer.arrow_schema()), columns)
+                    .map_err(io::Error::other)?;
+                let batch = producer
+                    .batch(&batch)
+                    .map_err(|report| io::Error::other(report.into_error()))?;
+                if let Ok(ProducerOutcome::Completed) = producer.send(batch).await {
+                    return Ok(());
+                }
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("the record of tenant {tenant} was never delivered")))?
 }
 
 fn host_name(node: &ClusterNodeName) -> io::Result<&'static str> {
