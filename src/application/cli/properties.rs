@@ -334,8 +334,13 @@ impl<'bytes> GeneratedSettings<'bytes> {
 
     fn shutdown(&mut self) -> ShutdownSettings {
         let shutdown_timeout = self.duration();
+        let fatal_shutdown_timeout = self.duration();
         let task_grace_period = self.duration();
-        ShutdownSettings::resolve(Some(shutdown_timeout), Some(task_grace_period))
+        ShutdownSettings::resolve(
+            Some(shutdown_timeout),
+            Some(fatal_shutdown_timeout),
+            Some(task_grace_period),
+        )
     }
 
     fn cluster_duration(&mut self) -> Duration {

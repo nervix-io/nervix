@@ -334,6 +334,7 @@ fn lifecycle_policy_fits_each_local_shutdown_budget_independently() {
                 &node,
                 crate::ShutdownCapabilities {
                     shutdown_timeout: Duration::from_secs(29),
+                    fatal_shutdown_timeout: Duration::ZERO,
                     task_grace_period: Duration::from_secs(2),
                 }
             )
@@ -352,6 +353,7 @@ fn lifecycle_policy_fits_each_local_shutdown_budget_independently() {
             &node,
             crate::ShutdownCapabilities {
                 shutdown_timeout: Duration::from_secs(40),
+                fatal_shutdown_timeout: Duration::ZERO,
                 task_grace_period: Duration::from_secs(2),
             },
         )
