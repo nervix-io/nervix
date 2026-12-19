@@ -268,6 +268,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
+    And junction "resolve" takes "0s" to read its materialized state
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( tenant STRING, id STRING );
@@ -302,6 +303,8 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
     Then within "30s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 2
     # No setting exists for either tenant, so the junction retains both messages on REQUIRED WAIT.
+    # The relay counts a message as sent before the junction holds it, so this waits for the park.
+    And junction "resolve" has parked 2 messages on its materialized state
     And within "2s" Kafka consumer group "drop_wait_group_{{test_id}}" next offset for topic "drop_wait_{{test_id}}" partition 0 is "below 1"
     # A second session runs the drop, so the subscription stays open across it.
     Given client "operator" is connected to the leader node
@@ -312,13 +315,85 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
     Then the last command output contains
       """
-      junction 'resolve' discarded
-      """
-    And the last command output contains
-      """
-      waiting messages (2)
+      junction 'resolve' discarded waiting messages (2), state removed
       """
     And within "15s" Kafka consumer group "drop_wait_group_{{test_id}}" next offset for topic "drop_wait_{{test_id}}" partition 0 is "at least 1"
+    # A refused message comes back from its source, and the relay would send it again.
+    And within "5s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 2
+    And the relay subscription does not receive a payload within "3s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A branch reads the state a parked message waits for again, at its recheck interval and as state
+  # changes, and on several nodes that read goes to the node that owns the state. The message still
+  # waits while it is read for, so a drop that arrives then counts it like any other.
+  @drop_entity_required_wait_read
+  Scenario Outline: DROP JUNCTION discards the messages whose required state it is reading again on <cluster_size> nodes
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And Kafka topic "drop_reread_{{test_id}}" exists with 1 partitions
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And junction "resolve" takes "0s" to read its materialized state
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, id STRING );
+      CREATE SCHEMA tenant_setting ( tenant STRING, limit_value I64 );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY settings SCHEMA tenant_setting PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY resolved SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR ingestor
+        FROM kafka_main TOPIC 'drop_reread_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'drop_reread_group_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING ingest_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION resolve FROM incoming
+        PARAMETRIZED BY by_tenant
+        USING MATERIALIZED STATE settings REQUIRED WAIT
+        TO resolved INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION resolved_events TO resolved;
+      START;
+      """
+    Then Kafka consumer group "drop_reread_group_{{test_id}}" eventually has 1 consumers
+    When Kafka message is published to topic "drop_reread_{{test_id}}"
+      """
+      [{"tenant":"acme","id":"1"},{"tenant":"globex","id":"2"}]
+      """
+    Then within "30s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 2
+    # No setting exists for either tenant, so the junction retains both messages on REQUIRED WAIT.
+    # The relay counts a message as sent before the junction holds it, so this waits for the park.
+    And junction "resolve" has parked 2 messages on its materialized state
+    And within "2s" Kafka consumer group "drop_reread_group_{{test_id}}" next offset for topic "drop_reread_{{test_id}}" partition 0 is "below 1"
+    Given junction "resolve" takes "1h" to read its materialized state
+    Then junction "resolve" is reading its materialized state for 2 parked messages
+    # A second session runs the drop, so the subscription stays open across it.
+    Given client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    And within "15s" client "operator" executes these Plexus commands
+      """
+      DROP JUNCTION resolve;
+      """
+    Then the last command output contains
+      """
+      junction 'resolve' discarded waiting messages (2), state removed
+      """
+    And within "15s" Kafka consumer group "drop_reread_group_{{test_id}}" next offset for topic "drop_reread_{{test_id}}" partition 0 is "at least 1"
+    # A refused message comes back from its source, and the relay would send it again.
+    And within "5s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 2
     And the relay subscription does not receive a payload within "3s"
 
     Examples:
