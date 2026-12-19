@@ -205,6 +205,7 @@ fn bolero_node_tag_matches_exact_values_and_absence() {
             arguments: vec![Expression::Literal(Literal::String(
                 key.as_str().to_string(),
             ))],
+            result_type: None,
         };
         let equal = Expression::Binary {
             operator: BinaryOperator::Equal,
@@ -217,6 +218,7 @@ fn bolero_node_tag_matches_exact_values_and_absence() {
             function: BuiltinFunctionName::parse("is_null")
                 .assured("the null-check builtin name is valid"),
             arguments: vec![read],
+            result_type: None,
         };
         for (expression, expected) in [(equal, expected_match), (absent, expected_absent)] {
             let result = NodePredicate::compile(&expression)

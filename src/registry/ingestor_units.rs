@@ -1,8 +1,9 @@
 //! The intake units a validated ingestor declares.
 //!
 //! Layer: decisions.
-//! - **Owns.** Capability, offset-mode and partition-structure validation, and the resulting unit
-//!   set and corresponding relay units.
+//! - **Owns.** Capability validation, with the option choices an instancing form requires as its
+//!   entity declares them, partition-structure validation, and the resulting unit set and
+//!   corresponding relay units.
 //! - **Depends on.** Semantic Models, shared parametrization resolution and registry errors.
 //! - **Must not know.** Tasks, locks, connector drivers or node-local execution.
 
@@ -18,9 +19,9 @@ use std::{
 
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
-    CreateIngestor, DomainName, IngestorEntity, IngestorEntityKind, IngestorInstances,
-    IngestorInstancingCapability, KafkaIngestor, KafkaOffsetMode, ModelIndex, ModelName,
-    NodeParametrization, ParametrizerName, RelayName, Unit,
+    CreateIngestor, DomainName, IngestorEntityKind, IngestorInstances,
+    IngestorInstancingCapability, ModelIndex, ModelName, NodeParametrization, ParametrizerName,
+    RelayName, Unit, UnmetInstancingRequirement,
 };
 use thiserror::Error;
 
@@ -37,8 +38,9 @@ pub(crate) enum IngestorInstancingError {
     InstalledPartitionUnitCount { count: usize },
     #[error("{entity} does not support the declared instancing form")]
     Unsupported { entity: IngestorEntityKind },
-    #[error("{entity} INSTANCES PER TRANSPORT PARTITION requires OFFSET BY DOMAIN")]
-    KafkaOffsets { entity: IngestorEntityKind },
+    /// The form needs option choices its entity declares, which the statement does not make.
+    #[error("{0}")]
+    Requirement(UnmetInstancingRequirement),
     #[error(
         "INSTANCES PER TRANSPORT PARTITION requires constructing routes to one parametrizer \
          partition structure"
@@ -98,11 +100,10 @@ impl IngestorUnits {
             }
             IngestorInstances::PerTransportPartition => {}
         }
-        if let Some(IngestorEntity::Kafka(KafkaIngestor::Topic(source))) =
-            ingestor.input.transport_entity()
-            && !matches!(source.offset_mode, KafkaOffsetMode::Domain)
-        {
-            return Err(refusal(IngestorInstancingError::KafkaOffsets { entity }));
+        // The grammar refuses the form beside such choices on a statement it reads whole; an
+        // alteration of one part, such as `SET OFFSET BY`, reaches the complete Model here.
+        if let Some(unmet) = ingestor.input.unmet_instancing() {
+            return Err(refusal(IngestorInstancingError::Requirement(unmet)));
         }
         let identifier = ModelName::from(&ingestor.name);
         let mut structure = None;

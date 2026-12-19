@@ -350,9 +350,10 @@ struct FaultInjectionState {
     /// relay's records, once its domain's stop told it to write.
     delayed_stopped_state_writes: DashMap<DomainNodeRef, Duration, RandomState>,
     /// Relay processors, keyed by processor, whose reads of their materialized dependencies a
-    /// scenario slowed, with the messages each has parked on `REQUIRED WAIT` since.
+    /// scenario slowed, with the reads that wait now and the messages each has parked on `REQUIRED
+    /// WAIT` since.
     delayed_materialized_dependency_reads:
-        DashMap<DomainNodeRef, DelayedMaterializedReads, RandomState>,
+        DashMap<DomainNodeRef, Arc<DelayedMaterializedReads>, RandomState>,
     /// WASM processors, keyed by processor, whose owner page replies a scenario made too large for
     /// their request class, with which of their replies overflow.
     wasm_state_page_faults: DashMap<DomainNodeRef, WasmStatePageFault, RandomState>,
