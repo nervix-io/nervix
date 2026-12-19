@@ -528,5 +528,13 @@ mod tests {
             <crate::ApplicationProgressReport as InterconnectRequest>::ANSWER,
             RequestAnswer::Immediate
         );
+        assert_eq!(
+            <crate::DiscardForcedOwnershipRecoveryRequest as InterconnectRequest>::ANSWER,
+            RequestAnswer::Held
+        );
+        assert_eq!(
+            <crate::DiscardOwnershipHandoffStateRequest as InterconnectRequest>::ANSWER,
+            RequestAnswer::Held
+        );
     }
 }

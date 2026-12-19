@@ -695,6 +695,19 @@ pub struct ActivateOwnershipHandoffStateRequest {
     pub activation_budget: Duration,
 }
 
+/// What a participant does when its state store fails to discard a handoff preparation.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PreparationDiscardWait {
+    /// It answers the failure at once. A planned move's own first discard asks for this, so a
+    /// participant's storage never holds the move back: the move's clean-up sends the discard
+    /// again.
+    Answer,
+    /// It keeps the request and discards again, paced by its
+    /// `control-plane-ownership-preparation-discard-retry-interval`, until its store takes the
+    /// discard, and answers then. The clean-up that owes the discard asks for this.
+    UntilStored,
+}
+
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscardOwnershipHandoffStateRequest {
     pub coordination: CoordinationIdentity,
@@ -702,6 +715,8 @@ pub struct DiscardOwnershipHandoffStateRequest {
     pub domain: DomainName,
     pub entity: NodeRef,
     pub unit: Unit,
+    /// What the participant does when its state store fails the discard.
+    pub wait: PreparationDiscardWait,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

@@ -29,6 +29,12 @@ pub enum LinkBreakRequest {
     RecordAcknowledgement,
     /// A node's report of its application progress to the leader it observes.
     ApplicationProgressReport,
+    /// A planned move's request that a participant close its entity gate.
+    EntityGateEngagement,
+    /// The request that a participant end its hold of an entity gate.
+    EntityGateRelease,
+    /// A planned move's request that a participant confirm the state it prepared or still holds.
+    OwnershipHandoffConfirmation,
 }
 
 /// One-shot link breaks under the next request of one kind sent to a node, each keeping whether a

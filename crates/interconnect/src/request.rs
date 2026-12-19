@@ -2453,6 +2453,9 @@ impl InterconnectRequest for DiscardForcedOwnershipRecoveryRequest {
 
     const NAME: &'static str = "discard_forced_ownership_recovery";
     const CLASS: PoolClass = PoolClass::Replication;
+    // The destination holds the request until it observed the leadership term that sent it and its
+    // store took the discard.
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
 
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
         Some(&self.preparation.round.coordination)
@@ -2475,6 +2478,8 @@ impl InterconnectRequest for DiscardOwnershipHandoffStateRequest {
 
     const NAME: &'static str = "discard_ownership_handoff_state";
     const CLASS: PoolClass = PoolClass::Replication;
+    // A participant asked to wait until its store took the discard holds the request until then.
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
 
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
         Some(&self.coordination)

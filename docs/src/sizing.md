@@ -33,6 +33,12 @@ finds no room for its working set in the `bulk` memory class is skipped and retr
 `--control-plane-restore-staging-memory-retry-interval`, one second by default; a larger `bulk`
 class makes such skips rarer, and the interval changes only how soon a skipped round runs again.
 
+Planned moves send their gate and handoff requests again only when the link to their node returns,
+so an unreachable node costs no requests while it is away. A node whose own state store failed to
+discard a move's preparation discards it again on
+`--control-plane-ownership-preparation-discard-retry-interval`, 100 milliseconds by default, only
+while that discard is owed.
+
 ## The Two Inputs
 
 | Input | Option | Environment variable | Without the option |
