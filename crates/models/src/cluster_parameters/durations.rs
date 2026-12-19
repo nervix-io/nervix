@@ -344,11 +344,6 @@ coordination_duration!(
     Duration::from_millis(250)
 );
 coordination_duration!(
-    DomainDrainPollInterval,
-    "domain-drain-poll-interval",
-    Duration::from_millis(50)
-);
-coordination_duration!(
     RuntimeReadinessPropagationBound,
     "runtime-readiness-propagation-bound",
     Duration::from_secs(30)
