@@ -36,6 +36,8 @@ mod list_arithmetic;
 #[path = "vm/list_shapes.rs"]
 mod list_shapes;
 
+#[path = "vm/conversions.rs"]
+mod conversions;
 #[path = "vm/list_conversions.rs"]
 mod list_conversions;
 #[path = "vm/node_selectors.rs"]
@@ -678,8 +680,10 @@ fn compile_float_arithmetic() -> Arc<CompiledProgram> {
 }
 
 fn compile_nullable_casts() -> Arc<CompiledProgram> {
+    // The whole numbers of `divisor` convert to `I64`, so this measures the conversion kernels over
+    // nullable columns; the conversion benchmarks measure rows that fail.
     let program = parse_program(
-        "SET left_int = CAST::<I64>(input.left), right_f32 = CAST::<F32>(input.right)",
+        "SET left_int = CAST::<I64>(input.divisor), right_f32 = CAST::<F32>(input.right)",
     )
     .expect("benchmark program must parse");
     compile_program_with_options_for_bindings(
@@ -3114,6 +3118,7 @@ criterion_group!(
     list_statistics::list_statistic_benches,
     list_shapes::list_shape_benches,
     list_arithmetic::benches,
+    conversions::conversion_benches,
     list_conversions::list_conversion_benches,
     node_selectors::node_tag_benches
 );

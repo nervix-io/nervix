@@ -781,3 +781,54 @@ Feature: Parametrizers inherit their external producers' partitions
       | cluster_size | replicas | owners |
       | 1            | 0        | 1      |
       | 3            | 1        | 3      |
+
+  # Leadership is topology-specific: the topic watchers run on the leader, and the supervisor's
+  # poll interval is set far beyond the bound below, so only leadership's own announcement can
+  # start them on the new leader in time.
+  Scenario: A new leader's topic watchers start as leadership moves, not on the supervisor's poll
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And node-1 starts with connector-partition-topology-poll-interval = 10m
+    And node-2 starts with connector-partition-topology-poll-interval = 10m
+    And node-3 starts with connector-partition-topology-poll-interval = 10m
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "watched_input_{{test_id}}" exists with 12 partitions
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR watched_reader
+        FROM broker TOPIC 'watched_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      START;
+      """
+    Then the current leader node is saved as placeholder "first_leader"
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{first_leader}}" contains
+      """
+      partitions: 12
+      external partitions: 12
+      partition epoch: 1
+      """
+    And a node other than placeholder "first_leader" is saved as placeholder "next_leader"
+    When leadership is transferred to node "{{next_leader}}"
+    And Kafka topic "watched_input_{{test_id}}" partition count is changed to 16
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{next_leader}}" contains
+      """
+      partitions: 16
+      external partitions: 16
+      partition epoch: 2
+      """
