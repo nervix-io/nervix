@@ -8,7 +8,9 @@
 use std::{io, path::PathBuf, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use reqwest::{Client, Method};
+use meticulous::OptionExt as _;
+use nervix_primitives::time::Instant;
+use reqwest::{Client, Method, Response};
 use serde_json::Value;
 use testcontainers::{
     GenericImage, ImageExt,
@@ -22,6 +24,11 @@ pub const TENANT: &str = "cdf37f86-f193-4da3-9a9d-24ea52da81c0";
 pub const PROVISION: &str = "nv-azure-provision";
 pub const OPEN: &str = "nv-azure-open";
 const API_VERSION: &str = "7.4";
+/// How long a rotation may take until the vault answers with its version. The vault needs the rest
+/// of one second for it, and a loaded host needs time to create another RSA key.
+const ROTATION_TIMEOUT: Duration = Duration::from_secs(60);
+/// The pause before a rotation creates another version for one the vault does not answer with.
+const ROTATION_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Whether captured test output contains a fixture token or managed-identity header value.
 pub fn contains_credential(bytes: &[u8]) -> bool {
@@ -57,19 +64,46 @@ impl AzureKeyVault {
         Ok(name)
     }
 
-    /// A new version of the same pre-provisioned key.
-    pub async fn rotate(&self, name: &str) -> io::Result<()> {
-        self.request(
-            Method::POST,
-            &format!("/keys/{name}/create"),
-            Some(serde_json::json!({
-                "kty": "RSA",
-                "key_size": 3072,
-                "key_ops": ["wrapKey", "unwrapKey"],
-            })),
-        )
-        .await?;
-        Ok(())
+    /// Give the key a new version, and return the version's identifier once the vault answers with
+    /// it.
+    ///
+    /// The emulator dates a version to the whole second its request starts in, and answers with the
+    /// first version of the latest second. It never answers with a version that shares its second
+    /// with an earlier one, so the rotation creates another in that version's place.
+    pub async fn rotate(&self, name: &str) -> io::Result<String> {
+        let deadline = Instant::now()
+            .checked_add(ROTATION_TIMEOUT)
+            .assured("the rotation budget fits the monotonic clock");
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let created = self
+                .key_version(
+                    Method::POST,
+                    &format!("/keys/{name}/create"),
+                    Some(serde_json::json!({
+                        "kty": "RSA",
+                        "key_size": 3072,
+                        "key_ops": ["wrapKey", "unwrapKey"],
+                    })),
+                )
+                .await?;
+            let served = self
+                .key_version(Method::GET, &format!("/keys/{name}"), None)
+                .await?;
+            if served == created {
+                return Ok(created);
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "the vault still answers with {served} instead of the new {created} \
+                         {ROTATION_TIMEOUT:?} after the rotation began"
+                    ),
+                ));
+            }
+            nervix_primitives::time::sleep(ROTATION_INTERVAL).await;
+        }
     }
 
     /// Delete a scenario-owned key so a reusable emulator does not accumulate test keys.
@@ -81,7 +115,29 @@ impl AzureKeyVault {
         Ok(())
     }
 
-    async fn request(&self, method: Method, path: &str, body: Option<Value>) -> io::Result<()> {
+    /// The identifier of the key version the vault answers a request with.
+    async fn key_version(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> io::Result<String> {
+        let response = self.request(method, path, body).await?;
+        let answer: Value = response.json().await.map_err(io::Error::other)?;
+        let Some(version) = answer["key"]["kid"].as_str() else {
+            return Err(io::Error::other(format!(
+                "the vault answered {path} without a key version"
+            )));
+        };
+        Ok(version.to_owned())
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> io::Result<Response> {
         let mut request = self
             .setup
             .request(
@@ -93,8 +149,7 @@ impl AzureKeyVault {
             request = request.json(&body);
         }
         let response = request.send().await.map_err(io::Error::other)?;
-        response.error_for_status().map_err(io::Error::other)?;
-        Ok(())
+        response.error_for_status().map_err(io::Error::other)
     }
 }
 
