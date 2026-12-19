@@ -28,12 +28,12 @@ use crate::{
     lexer::{Identifier, Token},
     parser_support::{
         ParseError, client_ref, domain_clock_period_lit, kw, kw_phrase3, max_body_size_clause,
-        request_headers, string_lit,
+        request_headers, response_arms, string_lit,
     },
 };
 
-/// `FROM <client> METHOD '<method>' [HEADERS {…}] [MAX BODY SIZE <bytes>] EVERY <period>
-/// MODE NO ACK ON QUIESCE SUSPEND|BUFFER …`.
+/// `FROM <client> METHOD '<method>' [HEADERS {…}] [MAX BODY SIZE <bytes>] ON RESPONSE … ON
+/// RESPONSE ANY … EVERY <period> MODE NO ACK ON QUIESCE SUSPEND|BUFFER …`.
 pub(super) fn request_body<'src>()
 -> impl Parser<'src, &'src [Token], HttpRequestIngestor, extra::Err<ParseError<'src>>> + Clone {
     client_ref()
@@ -41,6 +41,7 @@ pub(super) fn request_body<'src>()
         .then(string_lit())
         .then(request_headers().or_not())
         .then(max_body_size_clause().or_not())
+        .then(response_arms())
         .then_ignore(kw(Identifier::Every))
         .then(domain_clock_period_lit())
         .then_ignore(kw(Identifier::Mode))
@@ -50,12 +51,16 @@ pub(super) fn request_body<'src>()
         ))
         .then(polling_quiesce_clause())
         .map(
-            |((((((client, method), headers), max_body_size), every), mode), quiesce)| {
+            |(
+                ((((((client, method), headers), max_body_size), responses), every), mode),
+                quiesce,
+            )| {
                 HttpRequestIngestor {
                     client,
                     method,
                     headers: headers.unwrap_or_default(),
                     max_body_size,
+                    responses,
                     every,
                     mode,
                     quiesce,
@@ -82,7 +87,7 @@ pub(super) fn endpoint_body<'src>()
 }
 
 /// `SET METHOD`, `SET HEADERS`, `DROP HEADERS`, `SET MAX BODY SIZE`, `DROP MAX BODY SIZE`,
-/// `SET EVERY` or `SET MODE`: one part of an `HTTP REQUEST` body.
+/// `SET ON RESPONSE …`, `SET EVERY` or `SET MODE`: one part of an `HTTP REQUEST` body.
 pub(super) fn request_change<'src>()
 -> impl Parser<'src, &'src [Token], HttpRequestIngestorChange, extra::Err<ParseError<'src>>> + Clone
 {
@@ -97,7 +102,9 @@ pub(super) fn request_change<'src>()
     let mode = kw(Identifier::Mode)
         .ignore_then(no_ack().to(HttpRequestIngestMode::NoAck))
         .map(HttpRequestIngestorChange::Mode);
-    let set = kw(Identifier::Set).ignore_then(choice((method, headers, limit, every, mode)));
+    let responses = response_arms().map(HttpRequestIngestorChange::Responses);
+    let set =
+        kw(Identifier::Set).ignore_then(choice((method, headers, limit, responses, every, mode)));
     let drop_headers = kw(Identifier::Headers).to(HttpRequestIngestorChange::DropHeaders);
     let drop_limit = kw_phrase3(Identifier::Max, Identifier::Body, Identifier::Size)
         .to(HttpRequestIngestorChange::DropMaxBodySize);
@@ -122,8 +129,8 @@ mod tests {
 
     use crate::conformance_support::{assert_offers_exactly, created_model, refused};
 
-    const TAIL: &str = "EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING codec TO events \
-                        UNPARAMETRIZED FLUSH IMMEDIATE;";
+    const TAIL: &str = "ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE \
+                        SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH IMMEDIATE;";
 
     #[test]
     fn polling_request_declares_method_headers_and_response_limit() {
@@ -226,7 +233,7 @@ mod tests {
             &[
                 "HEADERS { 'accept' = 'application/json' }",
                 "MAX BODY SIZE 1MiB",
-                "EVERY 1s",
+                "ON RESPONSE 2xx OK ON RESPONSE ANY RETRY",
             ],
         );
     }

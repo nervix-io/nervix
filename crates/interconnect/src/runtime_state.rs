@@ -17,8 +17,8 @@
 )]
 
 use nervix_models::{
-    DomainName, InferencerModelFingerprint, ModelKind, ModelName, SchemaFingerprint, Unit,
-    WasmStateGeneration,
+    DomainName, InferencerModelFingerprint, ModelKind, ModelName, OwnershipStateComponent,
+    SchemaFingerprint, Unit, WasmStateGeneration,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 use strum::{FromRepr, IntoStaticStr};
@@ -72,6 +72,28 @@ declare_runtime_state_kinds! {
 }
 
 impl RuntimeStateKind {
+    /// The kind a node stores and its replicas copy `component` as, or `None` for a state the
+    /// declaration holds without a replica, which no kind stores.
+    pub fn of_component(component: OwnershipStateComponent) -> Option<Self> {
+        let kind = match component {
+            OwnershipStateComponent::BranchAggregated => Self::BranchAggregated,
+            OwnershipStateComponent::BranchLifecycle => Self::BranchLru,
+            OwnershipStateComponent::Deduplicator => Self::Deduplicator,
+            OwnershipStateComponent::KafkaOffsets => Self::KafkaOffset,
+            OwnershipStateComponent::MaterializedRelay => Self::MaterializedRelay,
+            OwnershipStateComponent::WasmProcessor => Self::WasmProcessor,
+            OwnershipStateComponent::WindowProcessor => Self::WindowProcessor,
+            OwnershipStateComponent::Inferencer => Self::Inferencer,
+            OwnershipStateComponent::ReordererRows
+            | OwnershipStateComponent::CorrelatorRecords
+            | OwnershipStateComponent::RequiredWaitMessages
+            | OwnershipStateComponent::EmitterUncommittedRecords
+            | OwnershipStateComponent::IcebergStagedRows
+            | OwnershipStateComponent::RateLimitAllowances => return None,
+        };
+        Some(kind)
+    }
+
     /// Whether state of this kind belongs to one branch of its entity, which a placement names by
     /// the branch key's fingerprint. Every other kind is state of the whole entity.
     pub fn is_branch_local(self) -> bool {
@@ -365,6 +387,10 @@ impl InterconnectStreamRequest for FetchStateCheckpoint {
 ))]
 #[path = "runtime_state_properties.rs"]
 mod replication_properties;
+
+#[cfg(test)]
+#[path = "runtime_state_tests.rs"]
+mod tests;
 
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 mod wire_properties {

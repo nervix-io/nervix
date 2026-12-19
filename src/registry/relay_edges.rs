@@ -70,7 +70,7 @@ impl RelayEdgeSite<'_> {
         for RelayStateRead { relay, way } in state_reads {
             let relay = self.relay(relay)?;
             match way {
-                RelayStateReadWay::Dependency => {
+                RelayStateReadWay::Dependency(_) => {
                     graph.add_edge(relay, self.node, EdgeKind::MaterializedState);
                 }
                 // A generator's source takes the place of an input in the graph; `data_hop_to`

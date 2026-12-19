@@ -282,6 +282,9 @@ mod tests {
                     method: "POST".to_string(),
                     path: "/events".to_string(),
                     headers,
+                    responses: nervix_models::HttpResponseRules::every_status(
+                        nervix_models::HttpResponseOutcome::Retry,
+                    ),
                 },
             ))),
             batch: None,
@@ -323,6 +326,9 @@ mod tests {
                     method: "GET".to_string(),
                     headers,
                     max_body_size: None,
+                    responses: nervix_models::HttpResponseRules::every_status(
+                        nervix_models::HttpResponseOutcome::Retry,
+                    ),
                     every: "1s".parse().assured("the fixture cadence is positive"),
                     mode: HttpRequestIngestMode::NoAck,
                     quiesce: IngestQuiesceMode::Suspend,

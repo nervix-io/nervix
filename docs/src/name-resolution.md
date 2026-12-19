@@ -26,6 +26,9 @@ resolve through it keep their own facts, and this chapter links to them rather t
   committed request budget; a notification connection introduces no separate resolver.
 - [Client Session Protocol](./client-session-protocol.md#leader-discovery-redirect-and-reconnect)
   owns native session connections, their seeds, redirects and reconnection.
+- [Storage Keys](./storage-keys.md#protecting-the-metadata-secret) owns how `nervix-cli
+  storage-keys metadata` reaches a key service, as the paragraph below on offline commands
+  summarizes.
 - [Errors And Diagnostics](./errors-and-diagnostics.md) owns the error types that carry a failed
   lookup through each owner.
 - [Shutdown And Recovery](./shutdown.md#stopping-intake) owns how a stopping node ends a pending
@@ -60,6 +63,7 @@ port and a time budget, and receives addresses or a typed failure.
 | Each connector crate | Installing the resolver it takes from its host handle at its driver's hook, or resolving and dialling itself; its TLS, framing, protocol handshake, and the error it reports |
 | The host data plane | Retry, acknowledgement, intake, quiesce and shutdown decisions around a connection that could not be opened |
 | `nervix-client-core` | The native session client's resolver and the Tonic connector that dials through it |
+| `nervix-storage-keys` | The resolver of one offline `storage-keys metadata` command, loaded when the first key of a key service needs it, its installation on the AWS KMS Smithy HTTP client and credentials chain, and the Tonic and metadata-token connectors a Cloud KMS key dials through |
 
 Connector crates take the resolver from their
 [host handle](./connector-contract.md#host-handles-and-declared-services), so a connector never
@@ -104,6 +108,14 @@ host's files or from the configuration its caller names, and reuses it for the f
 seeds, redirects and reconnects. An owner that already holds a resolver hands its own over
 instead, and the CLI passes its DNS options through. The
 shared C binding always loads the host's `/etc/resolv.conf` and `/etc/hosts`.
+
+An offline `storage-keys metadata` command of the CLI loads one resolver from the same DNS options,
+with the declaration defaults, when the first key of a key service needs it; a command that uses
+only local keys reads neither file. An AWS KMS provider installs it on the Smithy HTTP client that
+carries its AWS KMS requests and every request of its credentials chain, so each of those hosts
+resolves through it. A Google Cloud KMS provider's gRPC channel and its metadata-server token
+requests dial through it with `hyper-util`'s `HttpConnector` hook. A resolver that cannot be loaded
+makes the key `source_unreachable`.
 
 ## Node Trace Export
 

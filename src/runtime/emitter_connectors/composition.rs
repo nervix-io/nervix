@@ -211,6 +211,7 @@ where
         emitter: &unit.context.emitter,
         mapping: plan.mapping(),
         input_schema: unit.input_schema.arrow_schema(),
+        input_sensitivity: unit.input_schema.vm_sensitivity(),
         udfs: unit.context.udfs.as_ref(),
     })
     .change_context(EmitterRuntimeError::InitializeConnector)

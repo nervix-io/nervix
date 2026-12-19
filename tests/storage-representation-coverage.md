@@ -72,7 +72,7 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `NERVIX JSON TYPE` registry signature and `raft_aae4ab3eaf9a9479_`
+The `NERVIX JSONRANGE` registry signature and `raft_7c8359d97a9ca94f_`
 consensus namespace identify the current Model layout before decoding. The expression generator
 draws each conversion function, and each `JSON_VALUE` and `TRY_JSON_VALUE` read, with and without
 a written result type. Archive and canonical
@@ -108,7 +108,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_aae4ab3eaf9a9479_` consensus namespace identifies the
+and the `raft_7c8359d97a9ca94f_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -116,7 +116,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_aae4ab3eaf9a9479_` namespace and `ClusterState` encoding 97
+`raft_7c8359d97a9ca94f_` namespace and `ClusterState` encoding 98
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of

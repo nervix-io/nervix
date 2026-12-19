@@ -91,6 +91,7 @@ fn source_surface(kind: IngestorEntityKind) -> IngestorSurface {
                 ("METHOD", true),
                 ("HEADERS", false),
                 ("MAX BODY SIZE", false),
+                ("ON RESPONSE", true),
                 ("EVERY", true),
             ],
         ),
@@ -265,7 +266,12 @@ fn emitter_surface(kind: EmitterEntityKind) -> EmitterSurface {
         },
         EmitterEntityKind::Http(HttpEmitterEntity::Request) => unlocated(
             ConnectorKind::Http,
-            &[("METHOD", true), ("PATH", true), ("HEADERS", false)],
+            &[
+                ("METHOD", true),
+                ("PATH", true),
+                ("HEADERS", false),
+                ("ON RESPONSE", true),
+            ],
         ),
         EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic) => EmitterSurface {
             envelope: &[
@@ -766,6 +772,7 @@ fn the_runtime_capabilities_of_a_pair_are_its_modes_options_metadata_batching_an
             "METHOD",
             "PATH",
             "HEADERS",
+            "ON RESPONSE",
             "error.external_code",
             "STALLED PEER timeout_ms"
         ]
