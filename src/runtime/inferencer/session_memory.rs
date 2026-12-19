@@ -111,11 +111,11 @@ impl LoadCount {
     }
 }
 
-/// The memory pool of one session that retains its working memory. The pool belongs to that session
-/// alone, so nothing another session or a thread keeps is in its figures. A thread's counters could
-/// not stand in for them: a thread keeps some scratch memory of its own after it ran a model.
+/// What is known of the memory pool of one session that retains its working memory. The pool belongs
+/// to that session alone, so nothing another session or a thread keeps is in its figures. A thread's
+/// counters could not stand in for them: a thread keeps some scratch memory of its own after it ran
+/// a model.
 struct SessionPool {
-    allocator: Allocator,
     /// What the pool kept for a later run when it was last read.
     idle: u64,
     /// What the jobs since took from the process allocator. The pool grows only by memory a job
@@ -142,7 +142,10 @@ impl SessionPool {
     /// The bytes of the pool in use, under ONNX Runtime's name for them.
     const IN_USE: &'static CStr = c"InUse";
 
-    fn open(session: &Session) -> error_stack::Result<Self, SessionPoolError> {
+    /// Reads what the pool of `session` keeps for a later run: what it has taken, less what is in
+    /// use. In use are the weights the library packed, which the load already counted, and the state
+    /// tensors the branch still holds, which are its state and not its session's.
+    fn read(session: &Session) -> error_stack::Result<Self, SessionPoolError> {
         let memory = MemoryInfo::new(
             AllocationDevice::CPU,
             0,
@@ -150,27 +153,14 @@ impl SessionPool {
             MemoryType::Default,
         )
         .change_context(SessionPoolError::Open)?;
-        let mut pool = Self {
-            allocator: Allocator::new(session, memory).change_context(SessionPoolError::Open)?,
-            idle: 0,
-            unread: 0,
-        };
-        pool.read()?;
-        Ok(pool)
-    }
-
-    /// Reads what the pool keeps for a later run: what it has taken, less what is in use. In use are
-    /// the weights the library packed, which the load already counted, and the state tensors the
-    /// branch still holds, which are its state and not its session's.
-    fn read(&mut self) -> error_stack::Result<(), SessionPoolError> {
-        let statistics = PoolStatistics::read(&self.allocator)?;
+        let allocator = Allocator::new(session, memory).change_context(SessionPoolError::Open)?;
+        let statistics = PoolStatistics::read(&allocator)?;
         let taken = statistics.bytes(Self::TAKEN)?;
         let in_use = statistics.bytes(Self::IN_USE)?;
-        self.idle = taken
+        let idle = taken
             .checked_sub(in_use)
             .ok_or_else(|| Report::new(SessionPoolError::InUse { taken, in_use }))?;
-        self.unread = 0;
-        Ok(())
+        Ok(Self { idle, unread: 0 })
     }
 }
 
@@ -248,10 +238,10 @@ impl SessionMemory {
         let loaded = count.kept();
         let pool = match working_memory {
             InferencerWorkingMemory::Released => None,
-            InferencerWorkingMemory::Retained => match SessionPool::open(&session) {
+            InferencerWorkingMemory::Retained => match SessionPool::read(&session) {
                 Ok(pool) => Some(pool),
                 Err(error) => {
-                    Err::<(), _>(error).reported("open an inference session's memory pool");
+                    Err::<(), _>(error).reported("read a loaded inference session's memory pool");
                     None
                 }
             },
@@ -279,10 +269,10 @@ impl SessionMemory {
         self.pool.as_ref().map(|_| ThreadCount::taken())
     }
 
-    /// Ends the job `taken` began, on the same thread, once its runs are over and it has dropped the
-    /// tensors they answered with. Counts again what the session's pool keeps when the jobs since
-    /// the last count can have grown it by [`SessionPool::LAG`].
-    pub(super) fn end_job(&mut self, taken: Option<ThreadCount>) {
+    /// Ends the job of `session` that `taken` began, on the same thread, once its runs are over and
+    /// it has dropped the tensors they answered with. Counts again what the session's pool keeps
+    /// when the jobs since the last count can have grown it by [`SessionPool::LAG`].
+    pub(super) fn end_job(&mut self, session: &Session, taken: Option<ThreadCount>) {
         let (Some(pool), Some(taken)) = (&mut self.pool, taken) else {
             return;
         };
@@ -291,22 +281,20 @@ impl SessionMemory {
             .checked_add(taken.bytes())
             .assured("one process never takes 2^64 bytes");
         if pool.unread >= SessionPool::LAG {
-            self.recount();
+            self.recount(session);
         }
     }
 
-    /// Counts again what the session's pool keeps. Figures that cannot be read leave the last count
-    /// in place.
-    fn recount(&mut self) {
-        let Some(pool) = &mut self.pool else {
-            return;
-        };
-        match pool.read() {
-            Ok(()) => {
+    /// Counts again what the pool of `session` keeps. Figures that cannot be read leave the last
+    /// count in place.
+    fn recount(&mut self, session: &Session) {
+        match SessionPool::read(session) {
+            Ok(pool) => {
                 let held = self
                     .model
                     .checked_add(pool.idle)
                     .assured("one process never holds 2^64 bytes");
+                self.pool = Some(pool);
                 self.counted.set(held);
             }
             Err(error) => {

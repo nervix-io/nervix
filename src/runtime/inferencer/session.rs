@@ -601,7 +601,7 @@ impl InferenceSession {
                             bound.run_groups(&definition, &mapped, &rows, cancellation)
                         }
                     };
-                    bound.memory.end_job(taken);
+                    bound.memory.end_job(&bound.session, taken);
                     (bound, outcome)
                 },
             )

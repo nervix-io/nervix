@@ -118,7 +118,7 @@ fn a_retained_session_is_counted_with_its_pool_and_a_released_one_as_it_was_load
     let job = memory.begin_job();
     assert!(job.is_none(), "a released session has no pool to count");
     score(&mut session);
-    memory.end_job(job);
+    memory.end_job(&session, job);
     assert_eq!(released.session_totals().bytes, loaded);
 
     let retained = recorder();
@@ -130,7 +130,7 @@ fn a_retained_session_is_counted_with_its_pool_and_a_released_one_as_it_was_load
     let loaded = retained.session_totals().bytes;
     let job = memory.begin_job();
     score(&mut session);
-    memory.end_job(job);
+    memory.end_job(&session, job);
     let after_one = retained.session_totals().bytes;
     assert!(
         after_one >= loaded + TABLE,
@@ -140,7 +140,7 @@ fn a_retained_session_is_counted_with_its_pool_and_a_released_one_as_it_was_load
     for _ in 0..4 {
         let job = memory.begin_job();
         score(&mut session);
-        memory.end_job(job);
+        memory.end_job(&session, job);
         assert!(retained.session_totals().bytes >= after_one);
     }
 }
@@ -150,7 +150,7 @@ fn a_retained_session_is_counted_with_its_pool_and_a_released_one_as_it_was_load
 #[test]
 fn jobs_that_take_little_share_one_read_of_the_pool() {
     let metrics = recorder();
-    let (_session, mut memory) = load(
+    let (session, mut memory) = load(
         "table_score.onnx",
         InferencerWorkingMemory::Retained,
         &metrics,
@@ -167,7 +167,7 @@ fn jobs_that_take_little_share_one_read_of_the_pool() {
         drop(std::hint::black_box(Vec::<u8>::with_capacity(
             usize::try_from(bytes).assured("a small block fits a usize"),
         )));
-        memory.end_job(job);
+        memory.end_job(&session, job);
     };
     take(&mut memory, SessionPool::LAG / 2);
     let first = unread(&memory);
@@ -198,9 +198,9 @@ fn a_tensor_still_held_is_not_counted_with_the_pool_it_came_from() {
     for (_, value) in answer {
         held.push(value);
     }
-    memory.recount();
+    memory.recount(&session);
     let while_held = metrics.session_totals().bytes;
     drop(held);
-    memory.recount();
+    memory.recount(&session);
     assert!(metrics.session_totals().bytes > while_held);
 }
