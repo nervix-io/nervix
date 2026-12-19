@@ -68,7 +68,7 @@ The bytes of a session have two parts:
   thread, and the process allocator counts what that thread took and kept.
 - **Retained working memory.** Under `WORKING MEMORY RETAINED`, what the session's pool keeps for a
   later run, as ONNX Runtime reports the pool. Nervix reads it once the branch's runs have taken
-  another 64 KiB, so the figure lags the pool by no more than that.
+  another 1 MiB, so the figure lags the pool by no more than that.
 
 The size of a model's file does not tell what its session holds. A matrix that the model both
 multiplies by and reads rows from is held twice, packed and as stored. Weights kept in a file beside

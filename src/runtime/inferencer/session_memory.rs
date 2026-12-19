@@ -126,7 +126,8 @@ struct SessionPool {
 impl SessionPool {
     /// How far the count of a session may lag what its pool took. Reading the pool's figures takes
     /// microseconds, which small jobs share this way: one that takes less leaves the read to a
-    /// later job.
+    /// later job. ONNX Runtime grows a pool by a mebibyte or more at a time, so the job that grew it
+    /// reads it.
     #[cfg_attr(
         nervix_lint,
         nervix::constant(
@@ -135,7 +136,7 @@ impl SessionPool {
                       under What A Model Session Holds"
         )
     )]
-    const LAG: u64 = 64 * 1024;
+    const LAG: u64 = 1024 * 1024;
     /// The bytes the pool has taken from the process allocator, under ONNX Runtime's name for them.
     const TAKEN: &'static CStr = c"TotalAllocated";
     /// The bytes of the pool in use, under ONNX Runtime's name for them.
