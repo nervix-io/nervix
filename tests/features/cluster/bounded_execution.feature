@@ -460,7 +460,7 @@ Feature: Bounded execution and transient memory
         'timeout_ms' = 5000
       } INGESTOR { 'idle_timeout_ms' = 5000 };
       CREATE HTTP REQUEST INGESTOR polled_ingestor
-        FROM polled_http METHOD 'GET' EVERY 1s
+        FROM polled_http METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
         TO polled_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;

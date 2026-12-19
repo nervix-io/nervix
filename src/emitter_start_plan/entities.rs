@@ -42,11 +42,13 @@ macro_rules! single_client_emitter_plan {
 
 single_client_emitter_plan! {
     /// An HTTP emitter: the head its statement fixes for every request, the method, the target on
-    /// its client's origin and the declared headers, and how many requests its client takes at once.
+    /// its client's origin and the declared headers, the arms that say what each answer means, and
+    /// how many requests its client takes at once.
     HttpRequestEmitterPlan {
         method: HttpMethod,
         target: HttpTarget,
         headers: Vec<HttpRequestHeader>,
+        responses: nervix_models::HttpResponseRules,
         max_requests: Option<std::num::NonZeroU32>,
     }
 }

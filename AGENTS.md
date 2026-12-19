@@ -295,7 +295,9 @@ checklists.
   path does not perform.
 - Every failed external answer has one [connector outcome](docs/src/connector-contract.md#failure-and-observation):
   record rejection, transient failure or misconfiguration. Classify at the transport boundary
-  from the entity's declared table. Preserve typed codes and declare any required text match.
+  from the entity's declared table, or, where the entity declares that its statement writes the
+  table, as HTTP's `ON RESPONSE` arms do, from the statement's arms alone, with no fixed table or
+  fallback beside them. Preserve typed codes and declare any required text match.
   Use the contract's [typed local rejection helpers](docs/src/connector-contract.md#typed-local-rejections)
   before sending a record the connector cannot publish.
 - Route [back-off hints](docs/src/connector-contract.md#back-off-hints) through the shared parser
