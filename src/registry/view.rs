@@ -921,17 +921,6 @@ impl Registry {
         self.view()?.active_graph(domain)
     }
 
-    pub(in crate::registry) fn active_graphs(&self) -> Vec<(DomainName, ActiveGraph)> {
-        match self.view() {
-            Some(view) => view.active_graphs(),
-            None => Vec::new(),
-        }
-    }
-
-    pub(in crate::registry) fn placement_plan(&self, domain: &DomainName) -> Option<PlacementPlan> {
-        self.view()?.placement_plan(domain)
-    }
-
     pub(in crate::registry) fn emitter_configuration(
         &self,
         domain: &DomainName,

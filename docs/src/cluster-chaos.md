@@ -1826,19 +1826,21 @@ The run proceeds in order:
 
    Its readiness and the schedule its own status reports are recorded. The survivors must keep
    delivering throughout the window. When the window opens, one `SHOW CREATE RELAY` of each domain
-   goes to the former owner in the background.
+   goes to the former owner in the background. Neither may answer a graph definition before the
+   node's admission: each is refused with the wait the node is in, such as `the node is waiting for
+   a live cluster parameter publication`, or answers after the admission.
 6. Healing must restore default rules and an open matrix. Within 90 seconds, the former owner must
    log runtime admission with its committed index, no earlier than the start of healing. The
    passing samples from step 5 show that the former owner waited for linearizable consensus
    catch-up through the isolation. Its first catch-up read can stay pending until the links
    reopen. The node logs a waiting warning when a read fails, and any warning must precede
    admission. `admission.json` records the evidence. [Recovered Ownership Is
-   Fenced](./shutdown.md#recovered-ownership-is-fenced) Neither background read may end before the
-   heal began, and both must answer with `registry_cut = 'after'`: a node answers no read of a graph
-   definition from the Models it held when it stopped, and never mixes two revisions. Its log must
-   hold no load of locally stored Models, and the publication of its registry view must follow its
-   admission. `registry-reads.json` records the verdict; the image of a revision whose registry
-   loads its stored Models answers both reads at once with `'before'`.
+   Fenced](./shutdown.md#recovered-ownership-is-fenced) Once admitted, the former owner must
+   answer a second `SHOW CREATE RELAY` of each domain with `registry_cut = 'after'`, both from the
+   revision it caught up to. Its log must hold no load of locally stored Models, and the publication
+   of its registry view must follow its admission. `registry-reads.json` records the verdict. The
+   image of a revision whose registry loads the Models it stored before it stopped fails these
+   last two checks.
 7. Within 150 seconds, every node must agree on a caught-up leader with every peer connected, and
    the former owner must report the changed owners through `DESCRIBE` and its own schedule. The
    consumer group must run only on the scheduled ingestor owner, output must advance, and a canary

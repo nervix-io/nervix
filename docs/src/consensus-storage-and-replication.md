@@ -1244,10 +1244,9 @@ creation policy and every recovered user before publishing the state. Snapshot m
 user records preserve the complete values. The namespace and state-encoding checks above fence
 this shape before rkyv reads any user record or log entry.
 
-Domain Model archives use a current fixed header followed by the four committed label acceptance
-limits as `u64` words and the Model archive. Readers validate the complete decoded map against
-those recorded limits; a permissive node-local default cannot reinterpret the stored policy.
-The consensus state and a backup domain cut carry their own committed policy publication, so
+Recovery checks every recovered label map against the committed label acceptance limits
+recovered with it; a permissive node-local default cannot reinterpret the stored policy. The
+consensus state and a backup domain cut carry their own committed policy publication, so
 snapshot/replay and restore validate metadata under the policy captured with that configuration.
 
 ## Declared Engine And Database Capacities

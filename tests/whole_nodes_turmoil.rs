@@ -2128,7 +2128,7 @@ async fn registry_admission_plan(
                 loop {
                     consume_budget().await;
                     if retention.raft_log_retention().purged_index > stopped_head {
-                        return Ok(());
+                        return Ok::<(), io::Error>(());
                     }
                     // Each round writes new labels, so each commits entries of its own.
                     round = round

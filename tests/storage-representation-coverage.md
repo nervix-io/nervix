@@ -280,15 +280,16 @@ allocation checks.
   transfer, catch-up and shutdown retain their Cucumber, Turmoil and Chaos evidence. No
   synchronization mechanism or ordering claim is added by this coverage.
 
-The public scenario **Persisted models reload from the on-disk tables a node flushed them into**
-covers the registry's on-disk read path on one- and three-node clusters.
+The public scenario **A cluster restarted from node databases moved into on-disk tables runs its
+committed graph again** covers the node database's on-disk read path on one- and three-node
+clusters, while the graph's Models return from consensus.
 
 ## Iceberg Model Coverage
 
 The Model generators include Iceberg declarations with the required case-preserving,
 dot-separated namespace, the storage backend and location, catalog reference and typed positive
-commit-size limit. Registry and Model archive properties compare those fields with the complete
-Model. The vocabulary owner separately checks namespace JSON/archive equality and backend
+commit-size limit. Consensus record and Model archive properties compare those fields with the
+complete Model. The vocabulary owner separately checks namespace JSON/archive equality and backend
 conversions in `models-iceberg-declarations`; `client-config-schema` covers ordered owned and
 delegated configuration values through JSON/archive equality and public inspection. The same property
 includes MySQL pool keys with nonnegative idle milliseconds, whole-second maximum ages,

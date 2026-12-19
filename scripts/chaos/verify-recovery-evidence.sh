@@ -16,7 +16,7 @@ usage:
       --output FILE
   verify-recovery-evidence.sh ownership --before FILE --after FILE --samples FILE --output FILE
   verify-recovery-evidence.sh registry-reads --reads FILE --expected-reads N --expected-cut VALUE
-      --heal-started-ms MS --log FILE --output FILE
+      --log FILE --output FILE
 
 snapshot-catch-up requires every survivor to have purged its log past the stopped follower's
 last possible index before the follower restarted, the restarted follower to hold a snapshot
@@ -38,11 +38,13 @@ admission read can wait for the link to return and succeed without a warning.
 ownership compares the owners before and after a whole-cluster restart with the verdicts the nodes
 reported: an owner may lose its work only if a status sample reports its run recorded lost.
 
-registry-reads judges the reads of graph definitions sent to a node cut off from consensus. All
---expected-reads must be recorded, none may end before --heal-started-ms, when the isolation began
-to heal, and every one must answer with the `registry_cut` label --expected-cut, the label the
-majority wrote while the node was down. The node's log must show no load of locally stored Models
-and a publication of the registry view of an admitted revision after its runtime admission.
+registry-reads judges the reads of graph definitions sent to a returning node, --expected-reads of
+them in each phase. A read sent while the node was isolated must answer no graph definition before
+the node's runtime admission: it is refused with the wait the node is in, or it answers after the
+admission with the `registry_cut` label --expected-cut, the label the majority wrote while the node
+was down. A read sent after the admission must answer with that label. The node's log must show no
+load of locally stored Models and a publication of the registry view of an admitted revision after
+its runtime admission.
 EOF
 }
 
@@ -271,16 +273,15 @@ admission() {
 }
 
 registry_reads() {
-    local reads="" expected_reads="" expected_cut="" heal_started_ms="" log="" output=""
+    local reads="" expected_reads="" expected_cut="" log="" output=""
     while [[ "$#" -gt 0 ]]; do
         case "$1" in
-            --reads | --expected-reads | --expected-cut | --heal-started-ms | --log | --output)
+            --reads | --expected-reads | --expected-cut | --log | --output)
                 [[ "$#" -ge 2 ]] || fail_usage "$1 requires a value"
                 case "$1" in
                     --reads) reads="$2" ;;
                     --expected-reads) expected_reads="$2" ;;
                     --expected-cut) expected_cut="$2" ;;
-                    --heal-started-ms) heal_started_ms="$2" ;;
                     --log) log="$2" ;;
                     --output) output="$2" ;;
                 esac
@@ -292,15 +293,16 @@ registry_reads() {
     [[ -n "${output}" ]] || fail_usage '--output is required'
     [[ "${expected_reads}" =~ ^[1-9][0-9]*$ ]] || fail_usage '--expected-reads must be a positive count'
     [[ "${expected_cut}" =~ ^[a-z]+$ ]] || fail_usage '--expected-cut must be a lowercase label value'
-    [[ "${heal_started_ms}" =~ ^[0-9]+$ ]] || fail_usage '--heal-started-ms must be a millisecond Unix time'
     require_file "${log}"
     [[ -e "${reads}" ]] || fail_usage "required evidence is missing: ${reads}"
     jq -s -e '
         all(.[]; (.label | type == "string")
+            and (.phase == "isolated" or .phase == "admitted")
             and (.started_ms | type == "number")
             and (.ended_ms | type == "number")
             and (.answered | type == "boolean")
-            and (.cut == null or (.cut | type == "string")))
+            and (.cut == null or (.cut | type == "string"))
+            and (.refusal == null or (.refusal | type == "string")))
     ' "${reads}" >/dev/null 2>&1 \
         || fail_usage "registry reads do not match their contract: ${reads}"
     local admitted_ns published_ns local_models_ns
@@ -310,27 +312,35 @@ registry_reads() {
     jq -s \
         --argjson expected "${expected_reads}" \
         --arg cut "${expected_cut}" \
-        --argjson heal_started_ms "${heal_started_ms}" \
         --argjson admitted "${admitted_ns:-null}" \
         --argjson published "${published_ns:-null}" \
         --argjson local_models "${local_models_ns:-null}" '
-        sort_by(.label) as $reads
+        # A node that has not caught up says which wait it is in rather than answering.
+        def explains_wait:
+            . != null
+            and test("waiting for a live cluster parameter publication|catching up with its live cluster parameter publication|completing initialization with its live cluster parameters");
+        def ended_after_admission: $admitted != null and .ended_ms * 1000000 >= $admitted;
+        sort_by(.phase, .label) as $reads
+        | [$reads[] | select(.phase == "isolated")] as $isolated
+        | [$reads[] | select(.phase == "admitted")] as $current
         | {
-            every_read_recorded: (($reads | length) == $expected),
-            none_ended_before_heal: all($reads[]; .ended_ms >= $heal_started_ms),
-            every_read_answered: all($reads[]; .answered),
-            answers_from_the_current_revision: all($reads[]; .cut == $cut),
+            every_read_recorded: (($isolated | length) == $expected and ($current | length) == $expected),
+            no_graph_answer_before_admission: all($isolated[];
+                ((.answered | not) and (.refusal | explains_wait))
+                or (.answered and ended_after_admission and .cut == $cut)),
+            current_answers_after_admission: all($current[];
+                .answered and ended_after_admission and .cut == $cut),
             no_local_models_loaded: ($local_models == null),
             view_published_after_admission: ($admitted != null and $published != null
                                              and $published >= $admitted)
           } as $checks
         | {
             verdict: (if all($checks[]; .) then "pass" else "fail" end),
-            heal_started_ms: $heal_started_ms,
             expected_cut: $cut,
-            reads: [$reads[] | {label, answered, cut,
+            reads: [$reads[] | {label, phase, answered, cut, refusal,
                                 waited_ms: (.ended_ms - .started_ms),
-                                ended_after_heal_ms: (.ended_ms - $heal_started_ms)}],
+                                ended_after_admission_ms: (if $admitted == null then null
+                                    else ((.ended_ms * 1000000 - $admitted) / 1000000 | floor) end)}],
             admitted_logged_ns: $admitted,
             view_published_ns: $published,
             local_models_loaded_ns: $local_models,
@@ -338,7 +348,7 @@ registry_reads() {
             failures: [$checks | to_entries[] | select(.value | not) | .key]
           }
     ' "${reads}" >"${output}"
-    finish_verdict "${output}" 'registry reads before admission'
+    finish_verdict "${output}" 'registry reads around admission'
 }
 
 ownership() {

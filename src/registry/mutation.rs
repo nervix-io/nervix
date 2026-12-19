@@ -18,9 +18,9 @@ use nervix_models::{
     AlterClient, AlterCorrelator, AlterDeduplicator, AlterEmitter, AlterGenerator, AlterInferencer,
     AlterIngestor, AlterJunction, AlterParametrizer, AlterPlacement, AlterReingestor, AlterRelay,
     AlterReorderer, AlterSchema, AlterWasmProcessor, AlterWindowProcessor, AlterWireSchema,
-    AvroType, CborType, DomainName, DomainSchedule, DropModel, JsonType, Model, ModelChangeAspect,
-    ModelIndex, ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion, ResourceName,
-    StatePurge, Statement,
+    AvroType, CborType, DomainSchedule, DropModel, JsonType, Model, ModelChangeAspect, ModelIndex,
+    ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion, ResourceName, StatePurge,
+    Statement,
 };
 use nervix_recovery::Discarded;
 use thiserror::Error;
