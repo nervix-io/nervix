@@ -16,7 +16,79 @@
 use std::{future::Future, time::Duration};
 
 use super::*;
-use crate::runtime::{lifecycle_offers::LifecycleOffers, state_replication::LifecycleAudience};
+use crate::runtime::{
+    RuntimeStatePlacement, lifecycle_offers::LifecycleOffers, state_replication::LifecycleAudience,
+};
+
+/// What a partition owner's offers of its registry act on: whom an offer would reach, the store
+/// and offer of the registry, and the publication interval that spaces the offers.
+trait RegistryOffers {
+    /// Whom an offer of the registry would reach now.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "read once for each offer the partition comes to owe, and once more when it \
+                      has its first replica"
+        )
+    )]
+    fn audience(&self) -> LifecycleAudience;
+
+    /// Store the registry and offer it to the partition's replicas. Returns how many creations the
+    /// registry names, or nothing once this node holds no owner of the partition.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a partition stores and offers its registry at most once every publication \
+                      interval after branches were created"
+        )
+    )]
+    fn offer(&self) -> impl Future<Output = Option<u64>> + Send;
+
+    /// The publication interval: the least time from one offer to the next.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(recurring, reason = "reads the node's resolved publication interval")
+    )]
+    fn interval(&self) -> Duration;
+}
+
+/// The registry of the partition this node owns, as its offers act on it.
+struct PartitionRegistry {
+    runtime: Runtime,
+    service: Arc<ParametrizerPartitionService>,
+    placement: RuntimeStatePlacement,
+}
+
+impl RegistryOffers for PartitionRegistry {
+    fn audience(&self) -> LifecycleAudience {
+        self.runtime.replica_audience(&self.placement)
+    }
+
+    async fn offer(&self) -> Option<u64> {
+        let mut guard = self.service.owner.lock().await;
+        let owner = guard.as_mut()?;
+        // The owner publishes each creation while it holds this lock, so the registry stored
+        // below names exactly the creations counted here.
+        let entered = *self.service.created.borrow();
+        let _backup_publication = self.runtime.backup_publication(&owner.subject.domain);
+        if let Err(error) = self.runtime.persist_partition_registry(owner) {
+            // The next branch the partition creates, or its maintenance, offers them.
+            tracing::warn!(
+                domain = owner.subject.domain.as_str(),
+                parametrizer = owner.subject.parametrizer.as_str(),
+                error = %format_args!("{error:#}"),
+                "failed to offer new parametrizer partition branches to its replicas"
+            );
+        }
+        Some(entered)
+    }
+
+    fn interval(&self) -> Duration {
+        *self.runtime.inner.state_publication_interval.value()
+    }
+}
 
 impl Runtime {
     /// Start the task that stores and offers the registry of the partition `service` holds to the
@@ -45,73 +117,20 @@ impl Runtime {
             )
             .ok()?;
         let created = service.created.subscribe();
-        let audience = {
-            let runtime = self.clone();
-            move || runtime.replica_audience(&placement)
+        let registry = PartitionRegistry {
+            runtime: self.clone(),
+            service: service.clone(),
+            placement,
         };
-        let offer = {
-            let runtime = self.clone();
-            let service = service.clone();
-            move || {
-                let runtime = runtime.clone();
-                let service = service.clone();
-                async move { runtime.offer_partition_registry(&service).await }
-            }
-        };
-        let interval = {
-            let runtime = self.clone();
-            move || *runtime.inner.state_publication_interval.value()
-        };
-        let task = nervix_primitives::task::spawn(follow_partition_creations(
-            created, audience, offer, interval,
-        ));
+        let task = nervix_primitives::task::spawn(follow_partition_creations(created, registry));
         Some(AbortOnDropHandle::new(task))
-    }
-
-    /// Store the registry of the partition `service` holds and offer it to the partition's
-    /// replicas. Returns how many creations the partition had published when the registry was
-    /// read, which the registry names, or nothing once this node holds no owner of it.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "a partition stores and offers its registry at most once every publication \
-                      interval after branches were created"
-        )
-    )]
-    async fn offer_partition_registry(
-        &self,
-        service: &ParametrizerPartitionService,
-    ) -> Option<u64> {
-        let mut guard = nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "the owner lock is taken at most once every publication interval, to store and offer \
-             the registry its new branches changed",
-            service.owner.lock().await,
-        );
-        let owner = guard.as_mut()?;
-        // The owner publishes each creation while it holds this lock, so the registry stored
-        // below names exactly the creations counted here.
-        let entered = *service.created.borrow();
-        let _backup_publication = self.backup_publication(&owner.subject.domain);
-        if let Err(error) = self.persist_partition_registry(owner) {
-            // The next branch the partition creates, or its maintenance, offers them.
-            tracing::warn!(
-                domain = owner.subject.domain.as_str(),
-                parametrizer = owner.subject.parametrizer.as_str(),
-                error = %format_args!("{error:#}"),
-                "failed to offer new parametrizer partition branches to its replicas"
-            );
-        }
-        Some(entered)
     }
 }
 
 /// Follow the count of the branches a partition's table created, which `created` carries, and make
-/// through `offer` the offers of the partition's registry they ask for: at once for the first
-/// creation, and at most once every `interval` after an offer. `audience` says whom an offer would
-/// reach, and `offer` stores and offers the registry and returns the count of creations it names,
-/// or nothing once the partition has no owner here, which ends the follow.
+/// the offers of the partition's `registry` they ask for: at once for the first creation, and at
+/// most once every publication interval after an offer. The follow ends once the partition has
+/// no owner here.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -120,15 +139,10 @@ impl Runtime {
                   creates, at most once every publication interval"
     )
 )]
-async fn follow_partition_creations<Offer, Offered>(
+async fn follow_partition_creations(
     mut created: watch::Receiver<u64>,
-    audience: impl Fn() -> LifecycleAudience,
-    mut offer: Offer,
-    interval: impl Fn() -> Duration,
-) where
-    Offer: FnMut() -> Offered,
-    Offered: Future<Output = Option<u64>>,
-{
+    registry: impl RegistryOffers,
+) {
     // The count starts at zero with the service, so every creation it counts is owed, those
     // published before this follow first runs included. The registry the owner began with owes no
     // offer, as the lifecycle a processor unit restored owes none.
@@ -137,12 +151,28 @@ async fn follow_partition_creations<Offer, Offered>(
         nervix_primitives::task::consume_budget().await;
         // The creations seen so far are marked before they are compared, so one that lands after
         // this read wakes the wait below.
-        offers.follow(*created.borrow_and_update(), &audience);
+        let entered = *created.borrow_and_update();
+        if offers.asks_audience(entered) {
+            let audience = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the partition learns whom an offer reaches once for each offer it comes to owe; \
+                 a further creation while one is owed asks nothing",
+                registry.audience(),
+            );
+            offers.follow(entered, audience);
+        }
         if offers.is_due() {
-            let Some(entered) = offer().await else {
+            let offered = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "creations share one stored offer of the partition's registry every publication \
+                 interval",
+                registry.offer(),
+            )
+            .await;
+            let Some(named) = offered else {
                 return;
             };
-            offers.published(entered, interval());
+            offers.published(named, registry.interval());
             continue;
         }
         let due = offers.due();

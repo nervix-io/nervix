@@ -41,14 +41,16 @@ impl LifecycleOffers {
         if template.offers_lifecycle_as_branches_appear() {
             return false;
         }
-        self.follow(instances.appearances(), || {
-            match branch_lru_placement(runtime, domain, template) {
+        let entered = instances.appearances();
+        if self.asks_audience(entered) {
+            let audience = match branch_lru_placement(runtime, domain, template) {
                 Ok(placement) => runtime.lifecycle_audience(&placement),
                 // Without the unit's published identity no branch of it can place the state it
                 // would publish either.
                 Err(_) => LifecycleAudience::NoPublishedState,
-            }
-        });
+            };
+            self.follow(entered, audience);
+        }
         if !self.is_due() {
             return false;
         }

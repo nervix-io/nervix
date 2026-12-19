@@ -23,11 +23,15 @@ const INTERVAL: Duration = Duration::from_secs(1);
 #[nervix_primitives::test(start_paused = true)]
 async fn the_first_branch_is_offered_at_once_and_later_ones_share_one_offer_an_interval() {
     let mut offers = LifecycleOffers::new();
-    offers.follow(0, || panic!("a unit without a new branch looks for no one"));
+    assert!(
+        !offers.asks_audience(0),
+        "a unit without a new branch looks for no one"
+    );
     assert_eq!(offers.due(), None);
 
     let began = Instant::now();
-    offers.follow(1, || LifecycleAudience::Replicas);
+    assert!(offers.asks_audience(1));
+    offers.follow(1, LifecycleAudience::Replicas);
     assert_eq!(offers.due(), Some(began));
     assert!(offers.is_due(), "the first branch is offered at once");
     offers.settle(1, began + INTERVAL);
@@ -36,20 +40,23 @@ async fn the_first_branch_is_offered_at_once_and_later_ones_share_one_offer_an_i
 
     // Two branches appear within the interval, at different moments, and share the next offer.
     nervix_primitives::time::advance(Duration::from_millis(200)).await;
-    offers.follow(2, || LifecycleAudience::Replicas);
+    assert!(offers.asks_audience(2));
+    offers.follow(2, LifecycleAudience::Replicas);
     assert_eq!(offers.due(), Some(began + INTERVAL));
     nervix_primitives::time::advance(Duration::from_millis(200)).await;
-    offers.follow(3, || {
-        panic!("the unit already owes the offer it looked for")
-    });
+    assert!(
+        !offers.asks_audience(3),
+        "the unit already owes the offer it looked for"
+    );
     assert_eq!(offers.due(), Some(began + INTERVAL));
     offers.settle(3, began + INTERVAL * 2);
-    offers.follow(3, || panic!("every branch is named"));
+    assert!(!offers.asks_audience(3), "every branch is named");
     assert_eq!(offers.due(), None);
 
     // A branch that appears after a quiet interval is offered at once again.
     nervix_primitives::time::advance(Duration::from_secs(5)).await;
-    offers.follow(4, || LifecycleAudience::Replicas);
+    assert!(offers.asks_audience(4));
+    offers.follow(4, LifecycleAudience::Replicas);
     assert_eq!(offers.due(), Some(Instant::now()));
 }
 
@@ -57,14 +64,18 @@ async fn the_first_branch_is_offered_at_once_and_later_ones_share_one_offer_an_i
 async fn a_unit_without_a_replica_offers_once_it_has_its_first() {
     let mut offers = LifecycleOffers::new();
     let (report, reported) = oneshot::channel();
-    offers.follow(1, || LifecycleAudience::NoReplica(reported));
+    assert!(offers.asks_audience(1));
+    offers.follow(1, LifecycleAudience::NoReplica(reported));
     assert!(offers.awaits_replica());
     assert_eq!(
         offers.due(),
         None,
         "a unit without a replica holds no timer"
     );
-    offers.follow(2, || panic!("the unit already waits for its first replica"));
+    assert!(
+        !offers.asks_audience(2),
+        "the unit already waits for its first replica"
+    );
     // The unit's loop drops its wait whenever other work comes first, and waits again after it.
     assert!(offers.until_replicated().now_or_never().is_none());
 
@@ -73,7 +84,8 @@ async fn a_unit_without_a_replica_offers_once_it_has_its_first() {
         .expect("the unit still waits for the report");
     offers.until_replicated().await;
     assert!(!offers.awaits_replica());
-    offers.follow(2, || LifecycleAudience::Replicas);
+    assert!(offers.asks_audience(2));
+    offers.follow(2, LifecycleAudience::Replicas);
     assert_eq!(offers.due(), Some(Instant::now()));
 }
 
@@ -81,18 +93,23 @@ async fn a_unit_without_a_replica_offers_once_it_has_its_first() {
 async fn a_unit_whose_runtime_stops_reporting_waits_for_no_replica() {
     let mut offers = LifecycleOffers::new();
     let (report, reported) = oneshot::channel();
-    offers.follow(1, || LifecycleAudience::NoReplica(reported));
+    assert!(offers.asks_audience(1));
+    offers.follow(1, LifecycleAudience::NoReplica(reported));
     drop(report);
     offers.until_replicated().await;
     assert!(!offers.awaits_replica());
-    offers.follow(2, || panic!("a stopping runtime reports no replica"));
+    assert!(
+        !offers.asks_audience(2),
+        "a stopping runtime reports no replica"
+    );
     assert_eq!(offers.due(), None);
 }
 
 #[nervix_primitives::test(start_paused = true)]
 async fn a_unit_whose_branches_publish_no_state_owes_no_offer() {
     let mut offers = LifecycleOffers::new();
-    offers.follow(1, || LifecycleAudience::NoPublishedState);
+    assert!(offers.asks_audience(1));
+    offers.follow(1, LifecycleAudience::NoPublishedState);
     assert_eq!(offers.due(), None);
     assert!(!offers.awaits_replica());
 }
@@ -102,20 +119,26 @@ async fn a_lifecycle_snapshot_and_a_restore_settle_what_the_unit_owes() {
     // The lifecycle a restore resumed names every branch it installed.
     let mut offers = LifecycleOffers::new();
     offers.resumed(3);
-    offers.follow(3, || panic!("the restored lifecycle names every branch"));
+    assert!(
+        !offers.asks_audience(3),
+        "the restored lifecycle names every branch"
+    );
     assert_eq!(offers.due(), None);
 
     // A lifecycle snapshot publishes the lifecycle the unit owes, so it counts as the offer.
     let now = Instant::now();
-    offers.follow(4, || LifecycleAudience::Replicas);
+    assert!(offers.asks_audience(4));
+    offers.follow(4, LifecycleAudience::Replicas);
     offers.settle(4, now + INTERVAL);
     assert_eq!(offers.due(), None);
-    offers.follow(5, || LifecycleAudience::Replicas);
+    assert!(offers.asks_audience(5));
+    offers.follow(5, LifecycleAudience::Replicas);
     assert_eq!(offers.due(), Some(now + INTERVAL));
 
     // A snapshot that names no new branch does not delay the next offer.
     let mut quiet = LifecycleOffers::new();
     quiet.settle(0, now + INTERVAL);
-    quiet.follow(1, || LifecycleAudience::Replicas);
+    assert!(quiet.asks_audience(1));
+    quiet.follow(1, LifecycleAudience::Replicas);
     assert_eq!(quiet.due(), Some(now));
 }

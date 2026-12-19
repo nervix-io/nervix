@@ -58,21 +58,21 @@ impl LifecycleOffers {
         }
     }
 
-    /// Follow the branches that entered the owner, `entered` of them so far. `audience` is read
-    /// once for each offer the owner comes to owe, and again once it has its first replica, so an
-    /// owner whose branches do not change reads nothing.
-    pub(in crate::runtime) fn follow(
-        &mut self,
-        entered: u64,
-        audience: impl FnOnce() -> LifecycleAudience,
-    ) {
-        if entered == self.named {
+    /// Whether the owner has to learn whom an offer would reach before it follows the `entered`
+    /// branches that entered it so far: more entered than it last named, and it owes no offer yet.
+    /// It asks once for each offer it comes to owe, and again once it has its first replica, so an
+    /// owner whose branches do not change asks nothing.
+    pub(in crate::runtime) fn asks_audience(&self, entered: u64) -> bool {
+        entered != self.named && matches!(&self.owed, OwedOffer::Nothing)
+    }
+
+    /// Follow the `entered` branches that entered the owner so far, given `audience`, whom an offer
+    /// would reach now, which the owner learns when [`Self::asks_audience`] says it has to.
+    pub(in crate::runtime) fn follow(&mut self, entered: u64, audience: LifecycleAudience) {
+        if !self.asks_audience(entered) {
             return;
         }
-        let OwedOffer::Nothing = &self.owed else {
-            return;
-        };
-        match audience() {
+        match audience {
             LifecycleAudience::NoPublishedState => self.named = entered,
             LifecycleAudience::NoReplica(report) => self.owed = OwedOffer::OnceReplicated(report),
             LifecycleAudience::Replicas => {

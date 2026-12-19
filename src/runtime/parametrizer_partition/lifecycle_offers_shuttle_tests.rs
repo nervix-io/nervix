@@ -18,17 +18,39 @@ use meticulous::OptionExt as _;
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_primitives::sync::{StdArc, watch};
 
-use super::{LifecycleAudience, follow_partition_creations};
+use super::{LifecycleAudience, RegistryOffers, follow_partition_creations};
 
 /// How many branches the partition creates while its offers follow.
 const CREATIONS: u64 = 2;
 
+/// The registry of a model partition that always has a replica. Each offer names the creations
+/// counted when it is made and tells the check how many that is, and a zero publication interval
+/// makes every offer owed due at once, so no timer takes part.
+struct ModelRegistry {
+    count: StdArc<watch::Sender<u64>>,
+    offered: watch::Sender<u64>,
+}
+
+impl RegistryOffers for ModelRegistry {
+    fn audience(&self) -> LifecycleAudience {
+        LifecycleAudience::Replicas
+    }
+
+    async fn offer(&self) -> Option<u64> {
+        let named = *self.count.borrow();
+        self.offered.send_replace(named);
+        Some(named)
+    }
+
+    fn interval(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
 /// The partition creates two branches, one after the other, while its offers follow from their
-/// start. Every offer names the creations counted when it stores the registry, and with a zero
-/// publication interval every offer owed is due at once, so no timer takes part. However the
-/// creations land against the follow's read, offer and wait, an offer names both: a follow that
-/// compared the count before it marked what it saw could miss the second one and wait for ever,
-/// which Shuttle reports as a deadlock.
+/// start. However the creations land against the follow's read, offer and wait, an offer names
+/// both: a follow that compared the count before it marked what it saw could miss the second one
+/// and wait for ever, which Shuttle reports as a deadlock.
 fn creations_racing_the_partition_offers() {
     shuttle::future::block_on(async {
         let (count, created) = watch::channel(0_u64);
@@ -36,16 +58,10 @@ fn creations_racing_the_partition_offers() {
         let (offered, mut offers) = watch::channel(0_u64);
         let follow = nervix_primitives::task::spawn(follow_partition_creations(
             created,
-            || LifecycleAudience::Replicas,
-            {
-                let count = count.clone();
-                move || {
-                    let named = *count.borrow();
-                    offered.send_replace(named);
-                    std::future::ready(Some(named))
-                }
+            ModelRegistry {
+                count: count.clone(),
+                offered,
             },
-            || Duration::ZERO,
         ));
         for _ in 0..CREATIONS {
             count.send_modify(|created| {
