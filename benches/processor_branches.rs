@@ -2,8 +2,9 @@
 //! owner: a junction, which passes every batch on, a reorderer, which holds what it takes for a
 //! millisecond and then releases it in order, a correlator, whose right batches match every row
 //! its left batches left waiting under a key of its own, and a correlator whose rows all share one
-//! key. After each measurement it reports the bytes the node's state memory still accounts for,
-//! which for a correlator are its waiting records and the keys they wait under.
+//! key. After each measurement it reports the bytes the node's state memory accounts for between
+//! whole rounds of batches and once the next round's first batch was taken, which for a correlator
+//! are its records waiting under their keys.
 
 use std::{num::NonZeroUsize, time::Duration};
 
@@ -59,8 +60,11 @@ fn processor_branch_benches(criterion: &mut Criterion) {
                 runtime.block_on(benchmark.passes_rows_on(Duration::from_secs(10))),
                 "the measured {label} passes rows on, so the measurement covered its output"
             );
+            let between_rounds = benchmark.held_bytes();
+            runtime.block_on(benchmark.run(1));
             println!(
-                "processor_branches/{label}/{rows}_rows retains {} held bytes",
+                "processor_branches/{label}/{rows}_rows retains {between_rounds} held bytes \
+                 between rounds and {} once the next first batch was taken",
                 benchmark.held_bytes()
             );
             runtime.block_on(benchmark.stop());
