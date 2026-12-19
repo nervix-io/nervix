@@ -477,7 +477,8 @@ A planned move holds the input relays of the units it moves, except a relay that
 write into, whichever way they write it, and holds no relay between two moved nodes. Its hold
 follows the same order, narrowed to the units it moves: a held relay closes in the phase that drains
 the first moved node that reads it, so a phase fences a relay only for moved units, and the moved
-ingestors drain first only when their rows reach a held relay ([Planned Ownership Handoffs And
+ingestors drain first only when their rows reach a held relay. The order names only nodes the domain
+runs, since a node the change creates has delivered nothing ([Planned Ownership Handoffs And
 Failover](control-plane.md#planned-ownership-handoffs-and-failover)).
 
 An entity swap stops the parts it replaces upstream first. Every part delivers what it holds as it

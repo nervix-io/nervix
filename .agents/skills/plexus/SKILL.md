@@ -704,6 +704,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   - write `NOT (a > b)` to negate a comparison and `CAST::<I8>(-128)` to convert a negative value;
   - `CAST` changes a type and `PARSE` reads text. Their `TRY_` forms yield null on conversion
     failure. Omit `::<TYPE>` only for the full value or conditional result of a declared assignment.
+    Both are strict: a value converts only when nothing is lost, so round a fraction with
+    `floor`, `ceil`, `trunc` or `round` before casting it to an integer, cast only `0` or `1` to
+    `BOOL`, and expect a float out of range, untrimmed text and `t`/`yes` booleans to fail. The error
+    shows the value unless the operand reads a sensitive field.
     See [Conversions](../../../docs/src/filter-map-functions.md#conversions);
   - a field, call, or `SET`/`INHERIT` target named like a reserved word (`end`, `from`, `in`, `all`,
     `null`, ...) is written between backticks where it stands bare (`` `end` = input.end ``), while
