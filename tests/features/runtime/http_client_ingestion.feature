@@ -19,7 +19,7 @@ Feature: HTTP client ingestion
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
-      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL SET city = read_header('x-city') UNPARAMETRIZED
         FLUSH IMMEDIATE;
@@ -57,7 +57,7 @@ Feature: HTTP client ingestion
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
-      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL SET city = read_header('x-city') UNPARAMETRIZED
         FLUSH IMMEDIATE;
@@ -108,7 +108,7 @@ Feature: HTTP client ingestion
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source
         METHOD 'GET' HEADERS { 'accept' = 'application/json' }
-        MAX BODY SIZE 1MiB EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
+        MAX BODY SIZE 1MiB ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO events INHERIT ALL
         SET status = metadata.status, polled_at = metadata.polled_at UNPARAMETRIZED
         FLUSH IMMEDIATE;
@@ -139,7 +139,7 @@ Feature: HTTP client ingestion
     When these Plexus statements fail with "BATCH"
       """
       CREATE HTTP REQUEST EMITTER batched FROM events TO source
-        METHOD 'POST' PATH '/events' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        METHOD 'POST' PATH '/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         WITHOUT BODY BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH IMMEDIATE;
       """
@@ -171,7 +171,7 @@ Feature: HTTP client ingestion
         'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR http_notifications
-      FROM http_main METHOD 'GET' EVERY 1s
+      FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
       MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
       FILTER WHERE payload.bytes > (CAST::< U64 >(0))
       TO notifications
@@ -221,7 +221,7 @@ Feature: HTTP client ingestion
           'timeout_ms' = 5000
         };
         CREATE HTTP REQUEST INGESTOR http_notifications
-        FROM http_main METHOD 'GET' EVERY 1s
+        FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
@@ -272,7 +272,7 @@ Feature: HTTP client ingestion
           'timeout_ms' = 5000
         };
         CREATE HTTP REQUEST INGESTOR http_notifications
-        FROM http_main METHOD 'GET' EVERY 1s
+        FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL
@@ -324,7 +324,7 @@ Feature: HTTP client ingestion
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
-      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
@@ -381,7 +381,7 @@ Feature: HTTP client ingestion
     When these Plexus statements are executed on the leader node
       """
       CREATE HTTP REQUEST INGESTOR polled FROM source
-        METHOD 'POST' HEADERS { 'accept' = 'application/json', 'X-Tenant' = 'north' } EVERY 1s
+        METHOD 'POST' HEADERS { 'accept' = 'application/json', 'X-Tenant' = 'north' } ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
@@ -421,7 +421,7 @@ Feature: HTTP client ingestion
       """
     When these Plexus statements are executed on the leader node
       """
-      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' MAX BODY SIZE 8B EVERY 1s
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' MAX BODY SIZE 8B ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
@@ -434,7 +434,7 @@ Feature: HTTP client ingestion
     When these Plexus statements are executed on the leader node
       """
       ALTER HTTP REQUEST INGESTOR polled
-        SET FROM source METHOD 'GET' MAX BODY SIZE 1KiB EVERY 1s MODE NO ACK ON QUIESCE SUSPEND;
+        SET FROM source METHOD 'GET' MAX BODY SIZE 1KiB ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND;
       """
     Then the relay subscription receives a payload
       """
@@ -465,7 +465,7 @@ Feature: HTTP client ingestion
     When these Plexus statements are executed on the leader node
       """
       CREATE HTTP REQUEST INGESTOR polled FROM source
-        METHOD 'GET' HEADERS { 'x-revision' = 'first' } EVERY 1s
+        METHOD 'GET' HEADERS { 'x-revision' = 'first' } ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
@@ -479,13 +479,13 @@ Feature: HTTP client ingestion
     When these Plexus statements are executed on the leader node
       """
       ALTER HTTP REQUEST INGESTOR polled
-        SET FROM source METHOD 'POST' HEADERS { 'x-revision' = 'second' } MAX BODY SIZE 2MiB EVERY 1s
+        SET FROM source METHOD 'POST' HEADERS { 'x-revision' = 'second' } MAX BODY SIZE 2MiB ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND;
       SHOW CREATE INGESTOR polled;
       """
     Then the last command output contains
       """
-      METHOD 'POST' HEADERS { 'x-revision' = 'second' } MAX BODY SIZE 2MiB EVERY 1s
+      METHOD 'POST' HEADERS { 'x-revision' = 'second' } MAX BODY SIZE 2MiB ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
       """
     And HTTP receiver "api" eventually captures requests that are
       """
@@ -520,6 +520,8 @@ Feature: HTTP client ingestion
       CREATE HTTP REQUEST INGESTOR polled FROM source
         METHOD 'GET'
         HEADERS { 'accept' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
+        ON RESPONSE 2xx OK
+        ON RESPONSE ANY RETRY
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
@@ -605,21 +607,21 @@ Feature: HTTP client ingestion
     When these Plexus statements fail with "<refusal>"
       """
       CREATE HTTP REQUEST INGESTOR polled FROM source
-        METHOD 'GET' HEADERS { <headers> } EVERY 1s
+        METHOD 'GET' HEADERS { <headers> } ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus statements are executed on the leader node
       """
       CREATE HTTP REQUEST INGESTOR polled FROM source
-        METHOD 'GET' HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' } EVERY 1s
+        METHOD 'GET' HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' } ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "<refusal>"
       """
       ALTER HTTP REQUEST INGESTOR polled
-        SET FROM source METHOD 'GET' HEADERS { <headers> } EVERY 1s MODE NO ACK ON QUIESCE SUSPEND;
+        SET FROM source METHOD 'GET' HEADERS { <headers> } ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND;
       """
 
     Examples:
@@ -649,21 +651,21 @@ Feature: HTTP client ingestion
       """
     When these Plexus statements fail with "ingestor 'polled' in domain '{{domain}}' cannot use its METHOD: method is not a supported HTTP token"
       """
-      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD '<method>' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD '<method>' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error message contains "method is not a supported HTTP token" exactly once
     When these Plexus statements are executed on the leader node
       """
-      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "ingestor 'polled' in domain '{{domain}}' cannot use its METHOD: method is not a supported HTTP token"
       """
       ALTER HTTP REQUEST INGESTOR polled
-        SET FROM source METHOD '<method>' EVERY 1s MODE NO ACK ON QUIESCE SUSPEND;
+        SET FROM source METHOD '<method>' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND;
       """
     Then the last command error message contains "method is not a supported HTTP token" exactly once
 
@@ -697,7 +699,7 @@ Feature: HTTP client ingestion
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
-      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 3s
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 3s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL SET polled_at = metadata.polled_at UNPARAMETRIZED
         FLUSH IMMEDIATE;
@@ -737,7 +739,7 @@ Feature: HTTP client ingestion
       CREATE HTTP CLIENT source CONFIG {
         'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
       };
-      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' EVERY 3s
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 3s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL SET polled_at = metadata.polled_at UNPARAMETRIZED
         FLUSH IMMEDIATE;
@@ -756,6 +758,149 @@ Feature: HTTP client ingestion
     And within "10s" DESCRIBE INGESTOR "polled" on the leader node contains
       """
       server back-off: -
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The statement's ON RESPONSE arms say what each answer to a poll means. A refused answer is an
+  # error of the ingestor's own, which its arms read with the answer's status and body, and the
+  # next poll runs on schedule.
+  @http_polling_responses
+  Scenario Outline: A poll the ON RESPONSE arms refuse reaches the ingestor's own error arms with its status and body on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond <status>; body {"error":"no such feed"}
+      respond 200; body {"user_id":42}
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (user_id I64);
+      CREATE SCHEMA refused_poll (
+        class STRING, operation STRING, external_code STRING OPTIONAL, body BYTES OPTIONAL
+      );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY refused_polls SCHEMA refused_poll UNPARAMETRIZED;
+      CREATE HTTP CLIENT source CONFIG {
+        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
+        EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        ON REJECTED ERROR SEND TO refused_polls
+          SET class = error.class, operation = error.operation,
+              external_code = error.external_code, body = leak_sensitive(error.payload)
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION refused_poll_subscription TO refused_polls;
+      START;
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "class":"<class>" | "operation":"poll" | "external_code":"<status>" | "body":"eyJlcnJvciI6Im5vIHN1Y2ggZmVlZCJ9"
+      """
+    And HTTP receiver "api" eventually receives at least 2 requests
+
+    Examples:
+      | cluster_size | status | class             |
+      | 1            | 404    | refused           |
+      | 3            | 404    | refused           |
+      | 1            | 413    | destination_limit |
+      | 3            | 413    | destination_limit |
+
+  # An answer the arms call OK is data whatever its status: this service answers 404 with a body
+  # that still carries records.
+  @http_polling_responses
+  Scenario Outline: A poll the ON RESPONSE arms call OK is decoded whatever its status on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 404; body {"user_id":7}
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (user_id I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE HTTP CLIENT source CONFIG {
+        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET'
+        ON RESPONSE 2xx, 404 OK ON RESPONSE ANY RETRY EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION event_subscription TO events;
+      START;
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      {"user_id":7}
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @http_polling_responses
+  Scenario Outline: A poll the ON RESPONSE arms call MISCONFIGURED is shown as misconfigured until the endpoint accepts it on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 401
+      respond 401
+      respond 200; body {"user_id":42}
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And node-1 starts with connector-reconnect-max-delay = 1s
+    And node-2 starts with connector-reconnect-max-delay = 1s
+    And node-3 starts with connector-reconnect-max-delay = 1s
+    And a <cluster_size> node nervix cluster is started
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (user_id I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE HTTP CLIENT source CONFIG {
+        'endpoint' = '{{http_receiver.api}}/poll', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR polled FROM source METHOD 'GET'
+        ON RESPONSE 2xx OK ON RESPONSE 401 MISCONFIGURED ON RESPONSE ANY RETRY EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION event_subscription TO events;
+      START;
+      """
+    Then within "20s" DESCRIBE INGESTOR "polled" on the leader node contains
+      """
+      HTTP ingestor returned status 401 Unauthorized
+      """
+    And within "30s" the relay subscription receives a payload
+      """
+      {"user_id":42}
+      """
+    And within "20s" DESCRIBE INGESTOR "polled" on the leader node contains
+      """
+      misconfigured: -
       """
 
     Examples:

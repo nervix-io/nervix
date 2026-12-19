@@ -373,7 +373,7 @@ Feature: Web console visual ingestor creation
     And selector ".create-ingestor-route .create-ingestor-inherit [data-inherit='all']" is clicked
     And selector ".create-ingestor-route .create-ingestor-flush [data-flush='immediate']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST INGESTOR visual_http_ingestor FROM visual_http_client METHOD 'GET'"
-    And selector ".create-preview" contains "HEADERS { 'x-nervix-poll' = 'visual', 'authorization' = CLIENT SECRET 'secret.visual_token' } MAX BODY SIZE 1MiB"
+    And selector ".create-preview" contains "HEADERS { 'x-nervix-poll' = 'visual', 'authorization' = CLIENT SECRET 'secret.visual_token' } MAX BODY SIZE 1MiB ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked

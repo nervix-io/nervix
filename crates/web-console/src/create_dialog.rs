@@ -137,6 +137,7 @@ mod resource_binding_draft;
 mod resource_binding_editor;
 mod resource_draft;
 mod resource_pin_draft;
+mod response_arms;
 mod schema_draft;
 mod schema_editor;
 mod signaling_draft;

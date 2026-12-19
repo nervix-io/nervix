@@ -6206,6 +6206,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/plexus/src/parser_support/__fuzz__/parser_support__http_responses__tests__bolero_arm_lists_read_back_and_judge_each_status_by_the_first_arm_naming_it/corpus"
+domain_version = 1
+features = []
+id = "plexus-http-response-arms"
+invariant = "The canonical Plexus of every generated valid list of ON RESPONSE arms reads back as the same list on both HTTP REQUEST statements, and the list judges every status from 100 to 599 by the first arm naming it, or by its ANY arm."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-plexus"
+random_iterations = 256
+source = "crates/plexus/src/parser_support/http_responses_tests.rs"
+test = "parser_support::http_responses::tests::bolero_arm_lists_read_back_and_judge_each_status_by_the_first_arm_naming_it"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/plexus/src/emitter/__fuzz__/emitter__envelope__tests__bolero_envelope_sections_read_back_as_the_envelopes_they_render/corpus"
 domain_version = 32
 features = []

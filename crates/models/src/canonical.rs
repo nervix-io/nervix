@@ -5766,13 +5766,16 @@ mod tests {
                         method: "GET".to_owned(),
                         headers: Vec::new(),
                         max_body_size: None,
+                        responses: crate::HttpResponseRules::every_status(
+                            crate::HttpResponseOutcome::Retry,
+                        ),
                         every: every("30s"),
                         mode: HttpRequestIngestMode::NoAck,
                         quiesce: crate::IngestQuiesceMode::Suspend,
                     }),
                 ),
-                "CREATE HTTP REQUEST INGESTOR http_ingestor\n  FROM http_main METHOD 'GET' EVERY \
-                 30s MODE NO ACK ON QUIESCE SUSPEND",
+                "CREATE HTTP REQUEST INGESTOR http_ingestor\n  FROM http_main METHOD 'GET' ON \
+                 RESPONSE ANY RETRY EVERY 30s MODE NO ACK ON QUIESCE SUSPEND",
             ),
             (
                 orders_ingestor(

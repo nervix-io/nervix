@@ -1247,12 +1247,12 @@ Feature: Ingestor rate limits
       """
 
     Examples:
-      | entity              | body                                        | quiesce                                | refusal                                                                                                |
-      | HTTP ENDPOINT       | http_ingress MODE NO ACK                    | BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE | HTTP ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT       |
-      | HTTP ENDPOINT       | http_ingress MODE ACK MAX 8 ACK TIMEOUT 5s  | REJECT RETRY AFTER 5s                  | HTTP ENDPOINT ingestors in MODE ACK cannot hold their source back, so they take no RATE LIMIT          |
-      | WEBSOCKETS ENDPOINT | ws_ingress MODE NO ACK                      | REJECT RETRY AFTER 5s                  | WEBSOCKETS ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT |
-      | HTTP REQUEST        | http_main METHOD 'GET' EVERY 1s MODE NO ACK | SUSPEND                                | HTTP REQUEST ingestors read on their EVERY cadence, so they take no RATE LIMIT                         |
-      | PROMETHEUS QUERY    | prom_main QUERY 'up' EVERY 15s MODE NO ACK  | SUSPEND                                | PROMETHEUS QUERY ingestors read on their EVERY cadence, so they take no RATE LIMIT                     |
+      | entity              | body                                                                                 | quiesce                                | refusal                                                                                                |
+      | HTTP ENDPOINT       | http_ingress MODE NO ACK                                                             | BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE | HTTP ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT       |
+      | HTTP ENDPOINT       | http_ingress MODE ACK MAX 8 ACK TIMEOUT 5s                                           | REJECT RETRY AFTER 5s                  | HTTP ENDPOINT ingestors in MODE ACK cannot hold their source back, so they take no RATE LIMIT          |
+      | WEBSOCKETS ENDPOINT | ws_ingress MODE NO ACK                                                               | REJECT RETRY AFTER 5s                  | WEBSOCKETS ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT |
+      | HTTP REQUEST        | http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK | SUSPEND                                | HTTP REQUEST ingestors read on their EVERY cadence, so they take no RATE LIMIT                         |
+      | PROMETHEUS QUERY    | prom_main QUERY 'up' EVERY 15s MODE NO ACK                                           | SUSPEND                                | PROMETHEUS QUERY ingestors read on their EVERY cadence, so they take no RATE LIMIT                     |
 
   Scenario: An alteration keeps a RATE LIMIT when RabbitMQ switches to MODE NO ACK
     Given a 1 node nervix cluster is started
