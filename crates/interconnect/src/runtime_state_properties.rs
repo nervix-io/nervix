@@ -563,7 +563,7 @@ impl<'a> Messages<'a> {
                 };
                 Message::KafkaStartResponse(result)
             }
-            16 => {
+            18 => {
                 let response = if self.arbitrary.entropy().flag() {
                     let state_recovery = self.arbitrary.entropy().pick([
                         nervix_models::OwnershipStateRecoveryOutcome::Complete,
