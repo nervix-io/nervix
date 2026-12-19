@@ -905,7 +905,7 @@ fn generated_key_part_at_depth(
     arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
     depth: usize,
 ) -> ReorderKeyPart {
-    let kind = arbitrary.entropy().byte() % if depth == 0 { 10 } else { 11 };
+    let kind = arbitrary.entropy().byte() % if depth == 0 { 11 } else { 12 };
     match kind {
         0 => ReorderKeyPart::Null,
         1 => ReorderKeyPart::Boolean(arbitrary.entropy().flag()),
@@ -919,6 +919,10 @@ fn generated_key_part_at_depth(
         9 => {
             let bytes = std::array::from_fn(|_| arbitrary.entropy().byte());
             ReorderKeyPart::Float32(OrderedFloat(f32::from_le_bytes(bytes)))
+        }
+        10 => {
+            let decimal = arbitrary.decimal_type();
+            ReorderKeyPart::Decimal(Box::new(arbitrary.decimal_value(decimal).unscaled()))
         }
         _ => ReorderKeyPart::List(
             arbitrary.records(|value| generated_key_part_at_depth(value, depth - 1)),

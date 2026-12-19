@@ -1422,6 +1422,8 @@ mod tests {
             DataType::Binary,
             DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
             DataType::Duration(TimeUnit::Nanosecond),
+            DataType::Decimal128(10, 2),
+            DataType::Decimal256(40, 4),
             DataType::List(StdArc::new(Field::new_list_field(DataType::Int64, true))),
         ];
         let schema = key_schema(&key_types);
@@ -1441,6 +1443,8 @@ mod tests {
             ReorderKeyPart::Bytes(vec![255; 32 * 1024 + 3]),
             ReorderKeyPart::Datetime(7),
             ReorderKeyPart::Duration(9),
+            ReorderKeyPart::Decimal(Box::new(i256::from_i128(-1_999))),
+            ReorderKeyPart::Decimal(Box::new(i256::from_i128(199_999))),
             ReorderKeyPart::Null,
         ]);
         assert_key_section_charge(&keyspace, &schema, 0..1);

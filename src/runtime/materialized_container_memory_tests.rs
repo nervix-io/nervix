@@ -11,8 +11,8 @@ use arrow_schema::{DataType, Field};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{BudgetedBuffer, ExecutionConfig};
 use nervix_models::{
-    DurationValue, ExternalPartition, FieldName, InheritedPartitionOrigin, PartitionEpochNumber,
-    Unit,
+    DecimalDigits, DecimalValue, DurationValue, ExternalPartition, FieldName,
+    InheritedPartitionOrigin, PartitionEpochNumber, Unit,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use ordered_float::OrderedFloat;
@@ -63,6 +63,15 @@ fn datetime() -> RuntimeValue {
     )
 }
 
+/// The longest decimal of 76 digits, whose text and canonical key bytes are the longest a scalar
+/// other than a text has.
+fn widest_decimal() -> RuntimeValue {
+    let digits = DecimalDigits::new(76, 38).assured("76 digits are within the bounds");
+    let text = format!("-{}.{}", "9".repeat(38), "9".repeat(38));
+    let value = DecimalValue::read(&text, digits).assured("the text has exactly 76 digits");
+    RuntimeValue::Decimal(Box::new(value))
+}
+
 /// The keys of the groups a relay's records carry: the unparametrized record; short and long texts,
 /// escaped ones among them; every scalar kind; lists; more fields than one B-tree leaf holds;
 /// inherited keys; and many records of small keys.
@@ -97,6 +106,7 @@ fn key_groups() -> Vec<Vec<Option<BranchKey>>> {
             ),
             ("g", RuntimeValue::String("x".repeat(40))),
             ("h", RuntimeValue::String(String::new())),
+            ("i", widest_decimal()),
         ])],
         vec![key(vec![(
             "list",
@@ -104,6 +114,7 @@ fn key_groups() -> Vec<Vec<Option<BranchKey>>> {
                 RuntimeValue::String("a".to_string()),
                 RuntimeValue::String("\u{2}".repeat(30)),
                 datetime(),
+                widest_decimal(),
             ]),
         )])],
         vec![key((0..30)

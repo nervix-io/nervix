@@ -359,44 +359,28 @@ async fn snapshot_decoder_refuses_bulk_wait_while_retaining_its_metadata_input()
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
 
+/// A schema type of any scalar kind, or, while `depth` remains, a list of one.
 fn generated_schema_type(
     arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
     depth: u8,
 ) -> nervix_models::ParseAsType {
-    use nervix_models::ParseAsType as T;
-    let scalar_types = [
-        T::U8,
-        T::U16,
-        T::U32,
-        T::U64,
-        T::I8,
-        T::I16,
-        T::I32,
-        T::I64,
-        T::F32,
-        T::F64,
-        T::Bool,
-        T::String,
-        T::Datetime,
-        T::Bytes,
-        T::Duration,
-    ];
-    let choice = usize::from(arbitrary.entropy().byte())
-        % if depth == 0 {
-            scalar_types.len()
-        } else {
-            scalar_types.len() + 2
-        };
+    use nervix_models::{ParseAsType, ScalarKind};
+
+    let Some(element_depth) = depth.checked_sub(1) else {
+        return arbitrary.scalar_type();
+    };
+    // Each of the two lists is drawn about as often as one scalar kind.
+    let choice = usize::from(arbitrary.entropy().byte()) % (ScalarKind::ALL.len() + 2);
     match choice {
-        15 => T::Vec {
-            element: Box::new(generated_schema_type(arbitrary, depth - 1)),
+        0 => ParseAsType::Vec {
+            element: Box::new(generated_schema_type(arbitrary, element_depth)),
         },
-        16 => T::Array {
-            element: Box::new(generated_schema_type(arbitrary, depth - 1)),
+        1 => ParseAsType::Array {
+            element: Box::new(generated_schema_type(arbitrary, element_depth)),
             len: NonZeroU32::new(u32::from(arbitrary.entropy().byte() % 4) + 1)
                 .assured("generated fixed-size lists contain one to four elements"),
         },
-        index => scalar_types[index].clone(),
+        _ => arbitrary.scalar_type(),
     }
 }
 
