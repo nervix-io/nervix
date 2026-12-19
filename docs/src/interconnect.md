@@ -2688,25 +2688,33 @@ requests however many branches the entity has.
 Checkpoint descriptions and catalog listings wait for their owner, admission, connection capacity,
 the answer and decoding included, for as long as the owner and its connection live: an owner that
 reads, admits and hashes a large state before it answers costs the replica latency, never the
-round. A selected checkpoint's bulk stream waits for its chunks the same way. The one-second
-replication poll interval schedules the next idle round; it never cuts a request in flight. A
-branch-aggregated replica uses the same checkpoint operation. Polls and announcements retry a
-failed exchange, and a guest checkpoint waits for its replicas' confirmations for as long as they
-live, as [WASM State And Recovery](./wasm-state.md) describes. Replica request diagnostics retain
+round. A selected checkpoint's bulk stream waits for its chunks the same way. A replica's request
+that fails on the way is sent again at once when a new connection to the owner exists, with no
+timer while none does, and after the shared back-off while the connection that carried the failure
+stays; the owner leaving, its run ending or a failure no later send avoids ends it. A
+branch-aggregated replica uses the same checkpoint operation, and fetches a checkpoint the owner's
+offer describes whole without describing it first. A guest checkpoint waits for its replicas'
+confirmations for as long as they live, as [WASM State And Recovery](./wasm-state.md) describes. Replica request diagnostics retain
 the typed transport cause beneath the target and placement context, so a departed owner can be
 distinguished from capacity, connection and framing failures without inspecting checkpoint bytes.
 
-The owner of a placement offers its newest checkpoint to the replicas the committed schedule
-assigns. It repeats the offer to each replica still missing the revision after the node's
-`--runtime-checkpoint-announcement-retry` (100 milliseconds by default), until every replica has
-acknowledged it, the node stops being the placement's primary, the
+The owner of a placement offers its newest checkpoint once to each replica the committed schedule
+assigns that takes its offers and lacks the revision. The dispatcher sends the offer until it is
+delivered or the replica leaves; nothing offers it again on a timer. An offer that ends because
+membership dropped the replica is made again, with the newest checkpoint, once membership lists the
+replica as live again. A replica that cannot take an
+offer answers `StateReplicaReadiness` saying it is not ready, and the owner offers it nothing more
+until a newer `StateReplicaReadiness` of that replica says it is ready, which has the owner offer it
+its newest checkpoint. Each switch carries the replica run's incarnation and a number the run raises
+at every switch, so a late one never overrides a newer one. The announcement ends once nobody is
+left to offer the revision to, the node stops being the placement's primary, the
 placement's state goes away, or the node stops. A newer checkpoint taken meanwhile raises the
 revision on offer instead of starting a second offer. Each announcer retains the installed route
 and reads its primary and replica set from the same assignment slot used by checkpoint execution.
 Removal, a replaced identity or loss of primary ownership ends its next step. Terminal runtime
-teardown cancels a pending announcement dispatch or retry wait after domain drain, then joins the
-announcers before withdrawing their routes. These messages are availability hints; the replica's
-periodic synchronization supplies a hint cancelled during shutdown. The owner records
+teardown cancels a pending announcement dispatch after domain drain, then joins the announcers
+before withdrawing their routes; a replica whose offer a stopping owner cancelled synchronizes with
+the placement's next owner when its replica task starts. The owner records
 the highest revision each
 replica acknowledged, so an acknowledgement delivered after a newer one never lowers it, and a
 Kafka offset commit waiting for its replica quorum, like a WASM checkpoint waiting for its replicas,
@@ -2719,8 +2727,12 @@ task that keeps its copy of that placement current, which keeps the announcement
 waits when it is busy; an announcement of a placement the replica holds no state for wakes nothing.
 The announcements of a branch-keyed entity's lifecycle and branch checkpoints wake the entity's one
 replica task, which takes the newest announcement of each at the start of its next round and
-fetches or acknowledges each announced revision then. The task also runs a round every replication
-poll interval, so a checkpoint whose announcement was lost reaches the replica within one interval.
+fetches or acknowledges each announced revision then. The owner also offers `BranchCheckpointsChanged`,
+its newest lifecycle revision and how far its catalog of the entity's branch checkpoints reached, to
+each replica that takes the entity's offers, at most once every `--runtime-state-publication-interval`
+while the entity's branches change; a round it alone starts asks for the lifecycle or reads the
+catalog only when the replica lacks what the offer names. The branch states of an entity share the
+readiness of its lifecycle placement.
 
 The owner publishes an empty final window checkpoint when it evicts a window branch, unless a later
 lifetime of the key published the checkpoint ([The lifetimes of a branch
@@ -2754,8 +2766,7 @@ Kafka offset replica catch-up first asks `describe_kafka_offsets` on the Command
 the owner's revision advanced. Its typed answer distinguishes an unchanged revision, a newer
 revision, and the shared remote-operation refusal classes. An unchanged checkpoint is neither
 encoded nor transferred. A newer checkpoint uses `sync_kafka_offsets` on Bulk with the Snapshot
-subquota, and waits for its chunks for as long as the owner and its connection live,
-independently of the replica polling cadence.
+subquota, and waits for its chunks for as long as the owner and its connection live.
 Its native checkpoint retains the optional applied-start generation beside every offset and topic
 schedule, so promotion does not reapply an explicit start.
 The owner retains the admitted offset topology and reads its conservative revision before the

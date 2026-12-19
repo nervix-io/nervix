@@ -52,7 +52,9 @@ use futures_util::{future::BoxFuture, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::{ApproxInto as _, CheckedApproxInto as _};
 use nervix_branches::{BranchRegistry, BranchSnapshotEntry, GetOrCreateBranch};
-use nervix_checkpoint_replication::{Announcer, AnnouncerStep, CheckpointReplication};
+use nervix_checkpoint_replication::{
+    Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch,
+};
 use nervix_dns::DnsResolver;
 use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{

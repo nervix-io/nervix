@@ -385,11 +385,18 @@ pub(in crate::runtime) struct RuntimeInner {
         nervix_primitives::sync::blocking::OnceLock<nervix_models::ClusterParameterRecord>,
     pub(in crate::runtime) outward_tls: nervix_tls::OutwardTlsPolicy,
     pub(in crate::runtime) cluster_parameters: ArcSwap<nervix_models::ClusterParameterValues>,
+    /// Announces every installation of the cluster parameters to the tasks whose timing follows
+    /// them, such as the checkpoint writers' snapshot interval. Each install raises the count.
+    pub(in crate::runtime) cluster_parameter_installs: watch::Sender<u64>,
+    /// Announces every change of the state assignment this node published for any unit: a
+    /// replaced replica, a new owner or an identity it dropped. Each change raises the count.
+    pub(in crate::runtime) state_assignment_publications: watch::Sender<u64>,
     pub(in crate::runtime) state_replication_poll_interval: Duration,
-    pub(in crate::runtime) checkpoint_announcement_retry:
-        nervix_models::Setting<nervix_models::RuntimeCheckpointAnnouncementRetry>,
-    pub(in crate::runtime) replica_confirmation_recheck:
-        nervix_models::Setting<nervix_models::RuntimeReplicaConfirmationRecheck>,
+    /// How often a changed runtime state's newest version reaches its replicas.
+    pub(in crate::runtime) state_publication_interval:
+        nervix_models::Setting<nervix_models::RuntimeStatePublicationInterval>,
+    /// The owners this node told, as a replica, that it cannot take their offers yet.
+    pub(in crate::runtime) replica_readiness: super::state_replication::ReplicaReadinessLedger,
     /// How long a graceful stop waits for a task before it reports, once, that the task is still
     /// finishing the work in its hands. It never ends the stop.
     pub(in crate::runtime) stop_report_after:

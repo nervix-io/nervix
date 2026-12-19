@@ -42,7 +42,7 @@ Restore](./backup-and-restore.md) owns the archive's statements, sections and li
 | Decisions | Registry validation and planning | Distinct model ports, fixed state shapes, deterministic exact `INITIAL` types, the derived snapshot bound, the model fingerprint computed once per scheduled revision, the typed state plan and the archive plan a restore must match. |
 | Data plane | The branch task | The branch's native session and carried tensors, the model run of each admitted batch, installing successors and publishing a generation after each batch that advanced the state. |
 | Data plane | The shared periodic branch-state owner | The published generations of one branch, their revision sequence, replica progress, checkpoint-catalog registration, and persistence through the inferencer snapshot codec. |
-| Data plane | The snapshot task and the replica poll task | Persisting the newest publication on the snapshot interval and once more when the branch stops, announcing it, and fetching newer checkpoints onto replicas. |
+| Data plane | The snapshot task and the replica task | Requesting a changed branch's publication, persisting the newest publication on the snapshot interval and once more when the branch stops, offering it, and fetching offered checkpoints onto replicas. |
 | Control plane | Ownership handoff and forced recovery | Capturing the frozen publication, transferring and restoring it before activation, and staging the newest surviving snapshot or recording a reset. |
 | Control plane | Backup and restore | Capturing each branch's tensors at a cut, checking their identity, and installing restored bits under the scheduled fingerprints. |
 | Control plane | Observation | Composing `DESCRIBE INFERENCER` from configuration, placement and typed owner reports, and paging `SHOW INFERENCER ... STATE` from the owners. |
@@ -229,12 +229,15 @@ which the parametrizer's `MAX BRANCHES` bounds. See [Capacity Planning](./capaci
 
 Each stateful branch has a snapshot task that runs under the runtime, not under its branch task:
 
-1. At each tick of the replication poll interval (`--runtime-replication-poll`, one second by
-   default), capped at the snapshot interval, the task observes the snapshot cadence.
-2. When the cluster's `RUNTIME_STATE_SNAPSHOT_INTERVAL` (thirty seconds by default) has elapsed, it encodes
-   the newest published generation, if it is newer than the last one persisted, writes it to the
-   state store under the branch's placement and announces the revision to the unit's replicas. A
-   changed interval starts a fresh period.
+1. The task wakes when the branch's state first changes after a publication and when the branch
+   publishes. It asks the branch to publish a changed state no sooner than
+   `--runtime-state-publication-interval` (one second by default) after its previous request, and
+   a branch whose state is not changing holds no timer.
+2. When the cluster's `RUNTIME_STATE_SNAPSHOT_INTERVAL` (thirty seconds by default) has elapsed since
+   its previous write, it encodes the newest published generation, if it is newer than the last one
+   persisted, writes it to the state store under the branch's placement and announces the revision
+   to the unit's replicas. Installing the cluster parameters wakes it, and a changed interval starts
+   a fresh period.
 3. When the branch stops, the task makes its last write of what the branch published last,
    including when an enforced stop already ended the branch task; an evicted branch's last
    write is its empty generation. A graceful domain stop completes only after these writes. When
@@ -247,8 +250,9 @@ it backwards. Every failure counts in `nervix_inferencer_snapshot_failures_total
 `warn` at most once per unit per snapshot interval.
 
 A replica learns of changed branches from the owner's checkpoint catalog, which records every
-publication, in rounds that run when the replica task starts, when the owner announces a checkpoint
-and once every replication poll interval. For each changed branch the owner answers with its newest
+publication, in rounds that run when the replica task starts, when the owner offers a checkpoint and
+when the owner offers what changed among the entity's branches, which it does at most once every
+publication interval while they change. For each changed branch the owner answers with its newest
 published generation, encoded at request time and stored before the owner describes it, and the
 replica fetches it through the bulk pool from the owner's store, writing each chunk to its own
 store as it arrives; the copy becomes the replica's checkpoint once its length and digest match. A

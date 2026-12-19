@@ -3,7 +3,7 @@ Feature: Relocating runtime nodes onto a named cluster node
   @ownership-state-handoff
   Scenario: Immediate materialized relay relocation transfers the final owner state
     Given runtime replication is configured with replica count 1 and snapshot interval "1h"
-    And runtime state replica polling is paused
+    And runtime state replicas skip their first synchronization
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     When these Plexus commands are executed on the leader node
@@ -143,7 +143,7 @@ Feature: Relocating runtime nodes onto a named cluster node
   @ownership-state-handoff
   Scenario: A persisted owner checkpoint promptly wakes its replica
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
-    And runtime state replica polling is paused
+    And runtime state replicas skip their first synchronization
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     When these Plexus commands are executed on the leader node
@@ -1416,7 +1416,7 @@ Feature: Relocating runtime nodes onto a named cluster node
   @ownership-state-handoff
   Scenario: Owner loss promotes a replica with visible unverified state
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
-    And runtime state replica polling is paused
+    And runtime state replicas skip their first synchronization
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     When these Plexus commands are executed on the leader node

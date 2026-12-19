@@ -10271,36 +10271,51 @@ fn given_raft_heartbeat_interval_is_configured(world: &mut ScenarioWorld, heartb
         .assured("the Cucumber scenario supplies a valid raft heartbeat interval");
 }
 
-#[given("runtime state replica polling is paused")]
-async fn given_runtime_state_replica_polling_is_paused(world: &mut ScenarioWorld) {
+/// Every replica task that starts waits for its owner's first offer instead of synchronizing at
+/// once, so a replica holds only what its owner offers it.
+#[given("runtime state replicas skip their first synchronization")]
+async fn given_runtime_state_replicas_skip_their_first_synchronization(world: &mut ScenarioWorld) {
     assert!(
         world.cluster.is_none(),
-        "replica polling must be paused before cluster startup"
+        "replicas skip their first synchronization from cluster startup"
     );
-    world.fault_injection.pause_state_replica_polling();
+    world
+        .fault_injection
+        .skip_state_replica_first_synchronization();
 }
 
-/// From now on, no replica learns of, fetches or installs an owner's newer runtime-state
-/// checkpoints, so each keeps the copy it holds, as replicas do when the owner fails before they
-/// catch up. A fetch already in flight is refused at installation.
+/// From now on, no replica takes, fetches or installs an owner's newer runtime-state checkpoints,
+/// so each keeps the copy it holds, as replicas do when the owner fails before they catch up. Each
+/// declines every offer, and a fetch already in flight is refused at installation.
 #[when("runtime state replicas stop following their owners")]
 async fn when_runtime_state_replicas_stop_following_their_owners(world: &mut ScenarioWorld) {
     assert!(
         world.cluster.is_some(),
         "replicas stop following a running cluster's owners"
     );
-    world.fault_injection.lose_state_checkpoint_announcements();
-    world.fault_injection.pause_state_replica_polling();
+    world.fault_injection.decline_state_replica_offers();
+    world
+        .fault_injection
+        .skip_state_replica_first_synchronization();
     world.fault_injection.fail_state_replica_installation();
 }
 
-#[given("runtime state checkpoint announcements are lost")]
-async fn given_runtime_state_checkpoint_announcements_are_lost(world: &mut ScenarioWorld) {
+/// Every replica answers every runtime-state checkpoint offer that it is not ready for it, so the
+/// owner offers it nothing more until it says it is ready again.
+#[given("runtime state replicas decline every offer")]
+async fn given_runtime_state_replicas_decline_every_offer(world: &mut ScenarioWorld) {
     assert!(
         world.cluster.is_none(),
-        "checkpoint announcements must be lost from cluster startup"
+        "replicas decline offers from cluster startup"
     );
-    world.fault_injection.lose_state_checkpoint_announcements();
+    world.fault_injection.decline_state_replica_offers();
+}
+
+/// Every replica takes offers again and tells each owner it declined that it is ready, which has
+/// the owner offer it its newest checkpoint.
+#[when("runtime state replicas take offers again")]
+async fn when_runtime_state_replicas_take_offers_again(world: &mut ScenarioWorld) {
+    world.fault_injection.accept_state_replica_offers();
 }
 
 #[when("WASM guest-state checkpoints fail to reach stable storage on every node")]

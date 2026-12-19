@@ -126,6 +126,20 @@ struct RelayStateRun {
 }
 
 impl RelayStateRun {
+    /// Whether a claimed row's holder waits for a revision of this unit to be persisted.
+    fn awaits_persistence(&self) -> bool {
+        self.moves
+            .as_ref()
+            .is_some_and(MaterializedPartitionMoves::awaits_persistence)
+    }
+
+    /// Lets the holders waiting for a persisted revision forget the rows it now covers.
+    fn persisted(&mut self) {
+        if let Some(moves) = self.moves.as_mut() {
+            moves.persisted(&self.runtime, self.state.read());
+        }
+    }
+
     /// Deletes the row of every key whose branch the parametrizer partition no longer holds: the
     /// partition alone decides which branches exist, and a removed branch's value goes with it.
     /// Outside a partition transition the unit's own table on this node decides. While the
@@ -404,8 +418,9 @@ impl Drop for RelayStateRun {
 
 /// What woke a materialized relay unit's state task.
 enum StateTaskWake<T> {
-    /// The unit's ownership freeze ended.
-    Unfrozen,
+    /// The unit's ownership freeze ended, or its persisted revision rose while a claimed row's
+    /// holder waited for it: the task looks again at what it waits for.
+    LookAgain,
     /// The parametrizer partition published a removal or a drain, or replaced its table here.
     PartitionChanged,
     /// The unit's relay interaction delivered its next event.
@@ -503,8 +518,12 @@ impl Runtime {
                 moves,
             };
             let mut next_holdings_recheck = Instant::now() + holdings_recheck_interval;
+            // A claimed row's holder forgets it once its revision is persisted here, which this
+            // announcement of each raise of the persisted revision wakes the task for.
+            let mut persisted = run.state.read().persisted_revisions();
             'state_task: loop {
                 nervix_primitives::task::consume_budget().await;
+                persisted.borrow_and_update();
                 let freeze = freeze_watch.observe();
                 let frozen = freeze.is_frozen();
                 let rechecks_holdings = run.moves.is_some() && followed_parametrizer.is_some();
@@ -520,7 +539,7 @@ impl Runtime {
                         .next_wake()
                         .is_some_and(|wake_at| Instant::now() >= wake_at)
                 {
-                    moves.wake(&run.runtime, run.state.read());
+                    moves.wake(&run.runtime);
                     continue;
                 }
                 // A frozen unit rechecks nothing. Its freeze's change wakes it to look again.
@@ -562,11 +581,16 @@ impl Runtime {
                     Some(moves) => moves.is_full(),
                     None => false,
                 };
+                let awaits_persistence = run.awaits_persistence();
                 // A frozen unit deletes nothing while its ownership hands off: a removal the partition
                 // publishes meanwhile stays unseen until the freeze ends, and is followed then.
                 let next = nervix_primitives::select! {
                     biased;
-                    () = freeze.changed(), if frozen => StateTaskWake::Unfrozen,
+                    () = freeze.changed(), if frozen => StateTaskWake::LookAgain,
+                    _ = persisted.changed(), if awaits_persistence => {
+                        run.persisted();
+                        StateTaskWake::LookAgain
+                    }
                     () = until_branch_partition_change(
                         &runtime,
                         &domain,
@@ -579,7 +603,7 @@ impl Runtime {
                     }
                 };
                 let next = match next {
-                    StateTaskWake::Unfrozen => continue 'state_task,
+                    StateTaskWake::LookAgain => continue 'state_task,
                     StateTaskWake::PartitionChanged => {
                         if run.follow_partition().is_break() {
                             break 'state_task;
