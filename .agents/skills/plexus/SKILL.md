@@ -249,7 +249,8 @@ Continuations](../../../docs/src/state-inspection.md#continuations) describes.
 For the rows a reorderer holds or a correlator's pending records, read
 [Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows) and
 [Inspect Pending Records](../../../docs/src/processors.md#inspect-pending-records); they take the
-same clauses and envelope. Read the CLI chapter for one-shot JSON output; programs consume
+same clauses and envelope. A pending record lists its fields, then the key it waits under as
+`key_<field>` columns in key schema order. Read the CLI chapter for one-shot JSON output; programs consume
 `CommandOutcome.state` directly.
 
 For Model, domain, logical resource and user metadata, read [Entity Labels](../../../docs/src/entity-labels.md)
@@ -715,8 +716,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     only through `coalesce`;
   - every route whose functions can fail has an `ON EVALUATION ERROR` arm, or one that covers it,
     which also receives a failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail
-    stay out of deduplication keys, reorderer `BY`, `CORRELATE WHERE`, inferencer `INPUTS`, and a
-    reingestor's `PARAMETRIZED BY ... SET`, which have no error route;
+    stay out of deduplication keys, reorderer `BY`, correlator `CORRELATE BY` keys, inferencer
+    `INPUTS`, and a reingestor's `PARAMETRIZED BY ... SET`, which have no error route;
   - equality and membership return required `BOOL`. Two `NULL` values compare equal, a simple
     `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
     operand's exact type. See [Comparison And Equality](../../../docs/src/filter-map-functions.md#comparison-and-equality);
@@ -804,6 +805,15 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `input.field` read the original record. `output.field` reads a key field initialized earlier.
   A change to the key definition, including a field rename, clears its history after the pause.
   Use `SET LABELS` for changes to the schema's descriptive labels.
+- Pair correlator records by a key: `CORRELATE BY SCHEMA <schema> LEFT <construction> RIGHT
+  <construction>`, where each side writes `INHERIT`, ordered `SET` assignments, or both, from its
+  own record only. A left `SET` reads `left.field` and a right `SET` reads `right.field`; either
+  may read `output.field` it set earlier, and neither reads a bare name, `input` or the other side.
+  Put every rule that must hold between a pair, such as an equal amount, into the key as a field
+  both sides write; normalize references with functions on each side, such as `lower`. Two records
+  pair only when every key field is equal: two nulls are equal, lists compare element by element in
+  order. A key that cannot be computed fails only the arriving record. See [Processors →
+  Correlator](../../../docs/src/processors.md#correlator).
 - Treat JSON, CBOR, and AVRO wire schemas as distinct entity kinds. Their names may coincide, so
   creation, alteration and addressing must select the exact format. For codec reference syntax,
   follow `Schemas And Codecs` → `Codecs`; its head supplies the wire format.
@@ -1217,7 +1227,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `Runtime Nodes` and `WASM Processor Guests` for the meaning of each stage.
 - Write error arms as `ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]` after a route's
   `FLUSH`, or an emitter's, or once before a node's first `TO` for the node's own failures before
-  any route (codec, `RATE LIMIT`, admission, `FILTER WHERE`, keys, `CORRELATE WHERE`, window
+  any route (codec, `RATE LIMIT`, admission, `FILTER WHERE`, keys, `CORRELATE BY` keys, window
   admission, WASM guest failures); a generator has no list of its own. The two lists are
   independent: what a route's arms rethrow or miss never reaches the node's arms. Always write the
   class: `ANY`, `REJECTED`, `FAILED` or one error

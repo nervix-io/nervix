@@ -2729,6 +2729,7 @@ async fn branch_following_plan(
 const HOLDING_GRAPH: &str = "
     CREATE SCHEMA tenant_event ( tenant STRING, value I64 );
     CREATE SCHEMA tenant_branch ( tenant STRING );
+    CREATE SCHEMA value_key ( value I64 );
     CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 16 EVICT LRU;
     CREATE RELAY incoming SCHEMA tenant_event PARAMETRIZED BY by_tenant;
     CREATE RELAY answers SCHEMA tenant_event PARAMETRIZED BY by_tenant;
@@ -2744,7 +2745,8 @@ const HOLDING_GRAPH: &str = "
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
     CREATE CORRELATOR pairs LEFT FROM incoming RIGHT FROM answers DETACHED
-        CORRELATE WHERE left.value = right.value MATCH EARLIEST MAX TIME 1h
+        CORRELATE BY SCHEMA value_key LEFT INHERIT value RIGHT INHERIT value
+        MATCH EARLIEST MAX TIME 1h
         ON CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY by_tenant
         TO paired SET tenant = left.tenant, value = left.value FLUSH IMMEDIATE;
     CREATE JUNCTION route FROM incoming PARAMETRIZED BY by_tenant

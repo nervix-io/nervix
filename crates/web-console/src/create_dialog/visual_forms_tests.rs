@@ -1880,7 +1880,7 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
                 assert!(rendered.contains("create-processor-key-schema"));
                 select_choice(
                     signals,
-                    ChoiceControl::DeduplicatorKeySchema,
+                    ChoiceControl::ProcessorKeySchema,
                     ChoiceValue::Model(node(ModelKind::Schema, "order_key")),
                 );
             }

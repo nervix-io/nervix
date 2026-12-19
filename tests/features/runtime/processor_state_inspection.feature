@@ -167,6 +167,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_event;
       CREATE WIRE JSON CODEC payment_codec FROM WIRE SCHEMA payment_wire TO SCHEMA payment_event;
       CREATE SCHEMA tenant_key ( tenant STRING SENSITIVE );
+      CREATE SCHEMA tenant_order_key ( tenant STRING SENSITIVE, order_id I64 );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant;
       CREATE RELAY payments SCHEMA payment_event PARAMETRIZED BY by_tenant;
@@ -185,7 +186,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE CORRELATOR settle_orders
         LEFT FROM orders
         RIGHT FROM payments
-        CORRELATE WHERE left.order_id = right.order_id
+        CORRELATE BY SCHEMA tenant_order_key LEFT INHERIT tenant, order_id RIGHT INHERIT tenant, order_id
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
@@ -212,8 +213,8 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the last state page reports private bytes and shared input
     And the last processor state section "left" rows match
       """
-      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":1,"note":"\u003cmasked\u003e"}}
-      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":1,"note":"\u003cmasked\u003e","key_tenant":"\u003cmasked\u003e","key_order_id":1}}
+      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e","key_tenant":"\u003cmasked\u003e","key_order_id":2}}
       """
     And the last processor state has no "right" rows
     And every "left" row of the last processor state times out "10m" after it was received
@@ -227,7 +228,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the typed inspection used its unit owner and a remote page when the cluster permits it
     And the last processor state section "left" rows match
       """
-      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e","key_tenant":"\u003cmasked\u003e","key_order_id":2}}
       """
     And the last inspection TEXT uses its typed rows after the owner header
     And client "reader" reads correlator "settle_orders" state one row per page with unchanged complete counts
@@ -261,7 +262,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the last state page reports less shared input
     And the last processor state section "left" rows match
       """
-      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e","key_tenant":"\u003cmasked\u003e","key_order_id":2}}
       """
     When http payload is posted to node "node-1" with host "correlator-state-{{test_id}}.example.com" path "/payments"
       """
@@ -270,11 +271,11 @@ Feature: Bounded typed reorderer and correlator state inspection
     Then within "30s" client "reader" sees correlator "settle_orders" hold 2 rows
     And the last processor state section "left" rows match
       """
-      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e"}}
+      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e","key_tenant":"\u003cmasked\u003e","key_order_id":2}}
       """
     And the last processor state section "right" rows match
       """
-      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":3,"amount":7}}
+      {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":3,"amount":7,"key_tenant":"\u003cmasked\u003e","key_order_id":3}}
       """
     And every "right" row of the last processor state times out "10m" after it was received
     And the relay subscription does not receive a payload within "1s"
@@ -373,6 +374,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( region string, sequence integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA region_key ( region STRING );
+      CREATE SCHEMA sequence_key ( sequence I64 );
       CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_region;
       CREATE RELAY settlements SCHEMA notification PARAMETRIZED BY by_region;
@@ -393,7 +395,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE CORRELATOR settle_notifications
         LEFT FROM incoming
         RIGHT FROM settlements
-        CORRELATE WHERE left.sequence = right.sequence
+        CORRELATE BY SCHEMA sequence_key LEFT INHERIT sequence RIGHT INHERIT sequence
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
@@ -792,6 +794,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA id_key (id I64);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY payments SCHEMA event PARAMETRIZED BY by_tenant;
@@ -803,7 +806,7 @@ Feature: Bounded typed reorderer and correlator state inspection
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE CORRELATOR pairing LEFT FROM orders RIGHT FROM payments
-        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 10m
+        CORRELATE BY SCHEMA id_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
         PARAMETRIZED BY by_tenant
         TO matched SET tenant = left.tenant, id = left.id FLUSH IMMEDIATE;
@@ -853,8 +856,8 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the last state page reports private bytes and shared input
     And the last processor state section "left" rows match
       """
-      {"branch":{"tenant":"east"},"fields":{"id":3,"tenant":"east"}}
-      {"branch":{"tenant":"west"},"fields":{"id":4,"tenant":"west"}}
+      {"branch":{"tenant":"east"},"fields":{"id":3,"tenant":"east","key_id":3}}
+      {"branch":{"tenant":"west"},"fields":{"id":4,"tenant":"west","key_id":4}}
       """
     And node "node-2" observability metric "nervix_graph_node_shared_state_input_bytes" with labels eventually reaches at least 1
       """

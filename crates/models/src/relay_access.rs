@@ -180,7 +180,7 @@ impl<'model> RelayAccess<'model> {
             right,
             output_routes,
             parametrized_by: _,
-            correlate_where: _,
+            correlate_by: _,
             match_policy: _,
             max_time: _,
             timeout_policy,

@@ -35,7 +35,7 @@ use super::{
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
     snapshot_staging::SnapshotStaging,
-    vm_compile::compile_named_key_projection,
+    vm_compile::{KeyProjectionKind, KeyProjectionTarget, compile_named_key_projection},
 };
 
 #[derive(Debug)]
@@ -484,10 +484,16 @@ pub(super) fn compile_deduplicator_key_program(
             },
         ));
     }
-    let compiled = compile_named_key_projection(processor, key, input_schema, udfs, vm_settings)
-        .change_context_lazy(|| ProcessorCompileError::DeduplicatorKeyProgram {
-            processor: processor.clone(),
-        })?;
+    let compiled = compile_named_key_projection(
+        KeyProjectionTarget::new(KeyProjectionKind::Deduplicator, processor.clone()),
+        key,
+        input_schema,
+        udfs,
+        vm_settings,
+    )
+    .change_context_lazy(|| ProcessorCompileError::DeduplicatorKeyProgram {
+        processor: processor.clone(),
+    })?;
     Ok(CompiledDeduplicatorKeyProgram {
         key_column_offset: 0,
         key_count: key.schema.fields.len(),

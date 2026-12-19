@@ -465,9 +465,10 @@ Feature: Plexus file formatting
       create reorderer peaks_in_order from sensors by max(input.readings) max time 10s unparametrized
         to ordered_readings inherit all flush immediate;
       create correlator suffix_matches left from sensors where right(left.name, 2) = right.suffix
-        right from labels where output.id > 0 correlate where left.id = right.id match earliest
-        max time 5s on correlation timeout drop, drop unparametrized to matched set id = left.id
-        flush immediate;
+        right from labels where output.id > 0 correlate by schema suffix_key
+        left set suffix = right(left.name, 2) right set suffix = right(right.suffix, 2)
+        match earliest max time 5s on correlation timeout drop, drop unparametrized
+        to matched set id = left.id flush immediate;
       alter junction peaks set filter where concat(input.name, replace(input.name, 'a', 'b')) != '',
         set detached;
       """
@@ -507,7 +508,9 @@ Feature: Plexus file formatting
         LEFT FROM sensors WHERE right(left.name, 2) = right.suffix
         RIGHT FROM labels WHERE output.id > 0
         ATTACHED
-        CORRELATE WHERE left.id = right.id
+        CORRELATE BY SCHEMA suffix_key
+          LEFT SET suffix = right(left.name, 2)
+          RIGHT SET suffix = right(right.suffix, 2)
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP
@@ -533,7 +536,8 @@ Feature: Plexus file formatting
       create reorderer ordered_trips from trips by input.by, max max time 10s unparametrized
         to ordered_trips_out inherit all except on flush immediate;
       create correlator matched_trips left from trips where left.to > 0 right from stops
-        correlate where left.to = right.match match earliest max time 5s
+        correlate by schema stop_key left set match = left.to right inherit match
+        match earliest max time 5s
         on correlation timeout drop, drop unparametrized to matched set to = left.to
         flush immediate;
       alter junction route_trips set filter where input.to > on,
@@ -579,7 +583,9 @@ Feature: Plexus file formatting
         LEFT FROM trips WHERE left.to > 0
         RIGHT FROM stops
         ATTACHED
-        CORRELATE WHERE left.to = right.match
+        CORRELATE BY SCHEMA stop_key
+          LEFT SET match = left.to
+          RIGHT INHERIT match
         MATCH EARLIEST
         MAX TIME 5s
         ON CORRELATION TIMEOUT DROP, DROP

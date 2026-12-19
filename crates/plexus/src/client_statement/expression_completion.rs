@@ -26,7 +26,7 @@ use super::{
 pub(super) struct ExpressionCompletion<'a> {
     tokens: &'a [Token],
     ingestor: Option<IngestorEntityKind>,
-    processor_key: Option<(nervix_models::SchemaName, SemanticReference)>,
+    processor_key: Option<crate::parser_support::KeyCompletion>,
 }
 
 impl<'a> ExpressionCompletion<'a> {
@@ -34,7 +34,8 @@ impl<'a> ExpressionCompletion<'a> {
         Self {
             tokens,
             ingestor: ingestor_source_kind(tokens),
-            processor_key: crate::deduplicator::key_completion(tokens),
+            processor_key: crate::deduplicator::key_completion(tokens)
+                .or_else(|| crate::correlator::key_completion::key_completion(tokens)),
         }
     }
 
@@ -60,7 +61,7 @@ impl<'a> ExpressionCompletion<'a> {
                 .processor_key
                 .as_ref()
                 .into_iter()
-                .map(|(_, input)| CompletionExpectation::Semantic(input.clone()))
+                .map(|key| CompletionExpectation::Semantic(key.input.clone()))
                 .collect(),
             "ref:expression_udf" => {
                 if self.selects_nodes() {
@@ -121,18 +122,12 @@ impl<'a> ExpressionCompletion<'a> {
             return self.node_fields();
         }
         let scope = self.tokens.last_chunk::<2>();
-        if let Some((schema, input)) = &self.processor_key {
+        if let Some(key) = &self.processor_key {
             return match scope {
-                Some(
-                    [
-                        Token::Word(Word::KnownWord {
-                            iden: Keyword::Input,
-                            ..
-                        }),
-                        Token::Dot,
-                    ],
-                ) => {
-                    vec![CompletionExpectation::Semantic(input.clone())]
+                Some([Token::Word(Word::KnownWord { iden, .. }), Token::Dot])
+                    if *iden == key.scope =>
+                {
+                    vec![CompletionExpectation::Semantic(key.input.clone())]
                 }
                 Some(
                     [
@@ -144,7 +139,7 @@ impl<'a> ExpressionCompletion<'a> {
                     ],
                 ) => {
                     vec![CompletionExpectation::Semantic(
-                        SemanticReference::SchemaField(schema.clone()),
+                        SemanticReference::SchemaField(key.schema.clone()),
                     )]
                 }
                 _ => Vec::new(),
@@ -220,9 +215,9 @@ impl<'a> ExpressionCompletion<'a> {
     }
 
     fn targets(&self) -> Vec<CompletionExpectation> {
-        if let Some((schema, _)) = &self.processor_key {
+        if let Some(key) = &self.processor_key {
             return vec![CompletionExpectation::Semantic(
-                SemanticReference::SchemaField(schema.clone()),
+                SemanticReference::SchemaField(key.schema.clone()),
             )];
         }
         if junction_input_relay(self.tokens).is_none() {

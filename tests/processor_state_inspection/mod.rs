@@ -462,6 +462,44 @@ async fn rows_eventually_match(
     }
 }
 
+/// Counts the typed NULL cells of one optional column across every returned row of a section, so a
+/// scenario can tell a NULL apart from an absent column or an empty list.
+#[then(expr = "the last processor state section {string} has {int} null cells in column {string}")]
+fn section_null_cells(world: &mut ScenarioWorld, name: String, expected: usize, column: String) {
+    let StateInspectionResult::Page(page) = &last_state(world).result else {
+        panic!("expected a page");
+    };
+    let mut actual = 0;
+    let mut seen = false;
+    for section in page
+        .units
+        .iter()
+        .flat_map(|unit| &unit.sections)
+        .filter(|section| section.name == name)
+    {
+        let index = section
+            .schema
+            .fields
+            .iter()
+            .position(|field| field.name.as_str() == column)
+            .unwrap_or_else(|| panic!("section {name:?} has no {column:?} column"));
+        assert!(
+            section.schema.fields[index].optional,
+            "column {column:?} of section {name:?} is optional"
+        );
+        seen = true;
+        for frame in &section.frames {
+            actual += frame
+                .batch()
+                .rows()
+                .filter(|row| matches!(row.get(index), Some(CellView::Null)))
+                .count();
+        }
+    }
+    assert!(seen, "the page returned a {name:?} section");
+    assert_eq!(actual, expected);
+}
+
 #[then(expr = "the last processor state has no {string} rows")]
 fn no_rows(world: &mut ScenarioWorld, name: String) {
     let observed = section_rows(last_state(world), &name);

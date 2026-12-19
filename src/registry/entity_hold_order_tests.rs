@@ -20,6 +20,7 @@ use crate::registry::{
 const BASE: &str = "
     CREATE UNPACED DOMAIN holds;
     CREATE SCHEMA rec ( k STRING, v I64 );
+    CREATE SCHEMA rec_key ( k STRING );
     CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( k string, v integer );
     CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
     CREATE VHOST edge holds.example.com;
@@ -202,7 +203,8 @@ fn a_relay_another_node_writes_into_closes_once_the_changed_node_has_drained_how
             way: "a correlation timeout",
             kind: ModelKind::Correlator,
             changed: "CREATE CORRELATOR changed LEFT FROM input RIGHT FROM second_input
-                        CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+                        CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
+                        MATCH EARLIEST MAX TIME 30s
                         ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
                         TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;",
             closes: &["input", "second_input"],
@@ -419,7 +421,8 @@ fn a_relay_another_node_writes_into_closes_once_the_moved_node_has_drained_howev
             "a correlation timeout",
             ModelKind::Correlator,
             "CREATE CORRELATOR changed LEFT FROM input RIGHT FROM second_input
-               CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+               CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
+               MATCH EARLIEST MAX TIME 30s
                ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
                TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;",
             &["input", "second_input"][..],

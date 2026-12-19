@@ -562,8 +562,9 @@ fn calls_and_scopes_named_like_clause_keywords_round_trip_in_every_region() {
         "CREATE REORDERER peaks_in_order FROM sensors BY (max(input.readings)) MAX TIME 10s \
          UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH IMMEDIATE;",
         "CREATE CORRELATOR suffix_matches LEFT FROM sensors WHERE (right(left.name, 2) = \
-         right.suffix) RIGHT FROM labels WHERE max(right.readings) > output.id CORRELATE WHERE \
-         left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
+         right.suffix) RIGHT FROM labels WHERE max(right.readings) > output.id CORRELATE BY \
+         SCHEMA id_key LEFT INHERIT id SET suffix = right(left.name, 2) RIGHT INHERIT id SET \
+         suffix = right.suffix MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
          UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
         "ALTER JUNCTION peaks SET FILTER WHERE concat(input.name, replace(input.name, 'a', 'b')) \
          != '', ADD FROM labels WHERE max(input.readings) > output.total, SET DETACHED;",

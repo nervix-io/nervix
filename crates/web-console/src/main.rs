@@ -14492,7 +14492,7 @@ mod tests {
             ChoiceControl::BranchSchema
             | ChoiceControl::RelaySchema
             | ChoiceControl::CodecSchema
-            | ChoiceControl::DeduplicatorKeySchema => nervix_client_wire::ChoiceTarget::Schema,
+            | ChoiceControl::ProcessorKeySchema => nervix_client_wire::ChoiceTarget::Schema,
             ChoiceControl::RelayParametrizer => nervix_client_wire::ChoiceTarget::Parametrizer,
             ChoiceControl::SubscriptionRelay => nervix_client_wire::ChoiceTarget::Relay,
             ChoiceControl::SubscriptionField => nervix_client_wire::ChoiceTarget::RelayField,

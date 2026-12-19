@@ -1413,9 +1413,9 @@ fn parametrization_clauses_parse_and_complete_across_runtime_definitions() {
         "CREATE WASM PROCESSOR filter_even FROM raw USING RESOURCE wasm_filter VERSION 1 FILE \
          'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS \
          4096 UNPARAMETRIZED TO projected;",
-        "CREATE CORRELATOR joined LEFT FROM incoming RIGHT FROM settlements CORRELATE WHERE \
-         left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
-         UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
+        "CREATE CORRELATOR joined LEFT FROM incoming RIGHT FROM settlements CORRELATE BY SCHEMA \
+         id_key LEFT INHERIT id RIGHT INHERIT id MATCH EARLIEST MAX TIME 5s ON CORRELATION \
+         TIMEOUT DROP, DROP UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
         "CREATE GENERATOR sample USING MATERIALIZED STATE readings EACH 100ms UNPARAMETRIZED TO \
          samples SET value = relay_state.readings.value FLUSH IMMEDIATE;",
         "ALTER RELAY raw SET UNPARAMETRIZED;",
@@ -1833,7 +1833,9 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
                 COLLECT FOR 10ms
                 RIGHT FROM right_current
                 COLLECT FOR 20ms MAX BATCH SIZE 1MiB
-                CORRELATE WHERE left.id = right.id
+                CORRELATE BY SCHEMA id_key
+                  LEFT INHERIT id
+                  RIGHT INHERIT id
                 MATCH EARLIEST
                 MAX TIME 5s
                 ON CORRELATION TIMEOUT DROP, DROP

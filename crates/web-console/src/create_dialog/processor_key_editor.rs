@@ -36,7 +36,7 @@ pub(super) fn ProcessorKeyEditor(
     let schema = named.then(|| {
         view! {
             <ChoiceGroup class_name="create-processor-key-schema" label="Key schema"
-                control=ChoiceControl::DeduplicatorKeySchema signals=signals request_tx=request_tx
+                control=ChoiceControl::ProcessorKeySchema signals=signals request_tx=request_tx
                 session_generation=session_generation />
             <label class="create-field"><span>"INHERIT fields (optional)"</span>
                 <input class="create-processor-key-inherit" type="text" autocomplete="off"

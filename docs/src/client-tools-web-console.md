@@ -475,9 +475,11 @@ output field inline while the draft stays editable.
 A correlator form chooses its exact parametrizer, or none, before its `LEFT FROM` and
 `RIGHT FROM` relays. The first right relay may use another schema than the left side; each side
 offers additional relays with its own first relay's schema and parametrization, and keeps its own
-input predicates and collection bounds. The correlation section inserts the left and right relays'
-fields as `left.<field>` and `right.<field>` into `CORRELATE WHERE`, and requires an explicit `MATCH
-EARLIEST` or `MATCH LATEST`, a `MAX TIME` duration, and each side's timeout action: `DROP`, or `SEND
+input predicates and collection bounds. The correlation section chooses the key schema of `CORRELATE
+BY SCHEMA` and edits each side's key construction as a deduplicator key's is edited: inherited
+fields of that side's first relay and ordered assignments to key fields, whose values insert that
+side's fields as `left.<field>` or `right.<field>`. It requires an explicit `MATCH EARLIEST` or
+`MATCH LATEST`, a `MAX TIME` duration, and each side's timeout action: `DROP`, or `SEND
 TO` a relay with that side's schema and branch. A correlator has no node-wide filter and no default
 input scope. Its set-only routes insert left and right fields into their last output assignment,
 require at least one assignment, and require an explicit flush policy. The registry reports a scope

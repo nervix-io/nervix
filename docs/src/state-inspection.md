@@ -76,7 +76,7 @@ leader.
 | `SHOW RELAY ... MATERIALIZED STATE` | The materialized row of every branch group | `records`: the relay's fields, then the row's low and high ingestion watermarks |
 | `SHOW DEDUPLICATOR ... STATE` | The keys each branch remembers | `keys` |
 | `SHOW REORDERER ... STATE` | The rows each route of a branch holds back | `pending` |
-| `SHOW CORRELATOR ... STATE` | The records each side of a branch waits to match | `left`, `right` |
+| `SHOW CORRELATOR ... STATE` | The records each side of a branch waits to match, each with the key it waits under | `left`, `right` |
 | `SHOW WINDOW PROCESSOR ... STATE` | The inputs each branch's window retains | `rows`, with the metadata sections `header` and `accumulators` |
 | `SHOW INFERENCER ... STATE` | The `STATE` tensors each branch carries | `header`, then `tensor_1` onwards in `STATE` declaration order |
 | `SHOW WASM PROCESSOR ... STATE` | The committed guest-state facts and the guest's description of each checkpoint | None: typed WASM facts instead |
@@ -397,7 +397,9 @@ schedule's output schemas for any result conversion whose type comes from the as
 - A field declared sensitive, and a sensitive field of a branch key, is a redacted cell in every
   read, local or remote; text renders it as `"<masked>"`.
 - A value derived from a sensitive field is redacted like it: a deduplicator key expression, a
-  reorderer order key or a window argument that reads one. An inferencer's whole `values` cell is
+  reorderer order key or a window argument that reads one. A correlator's `key_<field>` columns
+  carry the sensitivity the key schema declares, and a key field that can hold a value derived from
+  a sensitive field must be declared sensitive. An inferencer's whole `values` cell is
   redacted when any input or branch-key field is sensitive, while port names, shapes and lifecycle
   facts stay visible.
 - The columns an inspection adds, watermarks, sequences, arrival and deadline times and the metadata

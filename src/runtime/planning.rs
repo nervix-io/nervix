@@ -512,7 +512,7 @@ fn materialize_nodes(
                     output_routes,
                     left_relays,
                     right_relays,
-                    correlate_where,
+                    correlate_by,
                     match_policy,
                     max_time,
                     timeout_policy,
@@ -526,11 +526,11 @@ fn materialize_nodes(
                     )?,
                     left_relays: left_relays.clone(),
                     right_relays: right_relays.clone(),
-                    correlate_where: correlate_where.clone(),
+                    correlate_by: correlate_by.clone(),
                     match_policy: *match_policy,
                     max_time: parse_max_time(node.kind, &node.processor, max_time)?,
                     timeout_policy: timeout_policy.clone(),
-                    compiled_where_program: None,
+                    compiled_key_programs: None,
                     compiled_output_programs: (0..output_routes.routes.len())
                         .map(|_| None)
                         .collect(),
@@ -1142,8 +1142,8 @@ fn bind_processor_template_programs(
                 output_routes,
                 left_relays,
                 right_relays,
-                correlate_where,
-                compiled_where_program,
+                correlate_by,
+                compiled_key_programs,
                 compiled_output_programs,
                 ..
             } => {
@@ -1173,21 +1173,14 @@ fn bind_processor_template_programs(
                         relay: right_relay.clone(),
                     })
                 })?;
-                *compiled_where_program = Some(
-                    compile_correlator_where_program(
+                *compiled_key_programs = Some(
+                    compile_correlator_key_programs(
                         &processor.processor,
-                        correlate_where,
-                        left_relays,
+                        correlate_by,
                         left_schema,
-                        right_relays,
                         right_schema,
-                        runtime_udf_compile_options(
-                            udfs,
-                            VmCompileOptions {
-                                settings: vm_settings,
-                                ..VmCompileOptions::default()
-                            },
-                        ),
+                        udfs,
+                        vm_settings,
                     )
                     .change_context_lazy(compilation_error)?,
                 );

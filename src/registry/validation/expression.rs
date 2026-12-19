@@ -146,7 +146,11 @@ pub(in crate::registry) fn visit_model_expressions(
         Model::Correlator(model) => {
             visit_inputs(&model.left, visitor);
             visit_inputs(&model.right, visitor);
-            visitor(&model.correlate_where);
+            for side in nervix_models::CorrelatorSide::BOTH {
+                for assignment in &model.correlate_by.construction(side).assignments {
+                    visitor(&assignment.value);
+                }
+            }
             visit_outputs(&model.output_routes, visitor);
         }
         Model::Reorderer(model) => {

@@ -65,13 +65,14 @@ mod inferencer;
 pub(super) mod partition;
 
 /// One section of a processor's state before the owner appends its own columns: which section it
-/// is, the payload fields its rows carry, and, for a reorderer, whether each order key carries
-/// sensitive input.
+/// is, the payload fields its rows carry, for a reorderer whether each order key carries sensitive
+/// input, and for a correlator side the fields of the key its records wait under.
 #[derive(Debug, Clone)]
 struct SectionLayout {
     section: ProcessorStateSection,
     payload: Vec<SchemaField>,
     sensitive_keys: Vec<bool>,
+    key: Vec<SchemaField>,
 }
 
 /// The configuration an inspection of one processor reads at one committed control cut.
@@ -167,6 +168,23 @@ fn section_fields(
         | ProcessorStateSection::Accumulators
         | ProcessorStateSection::Tensor(_) => {}
         ProcessorStateSection::Left | ProcessorStateSection::Right => {
+            // The key a record waits under, field by field as its schema declares it.
+            if key_types.len() != layout.key.len()
+                || key_types
+                    .iter()
+                    .zip(&layout.key)
+                    .any(|((ty, optional), field)| ty != &field.ty || *optional != field.optional)
+            {
+                return Err(StateInspectionRejection::NotReady);
+            }
+            for field in &layout.key {
+                appended.push((
+                    format!("key_{}", field.name.as_str()),
+                    field.ty.clone(),
+                    field.optional,
+                    field.sensitive,
+                ));
+            }
             appended.push((
                 "received_at".to_string(),
                 ParseAsType::Datetime,
@@ -261,6 +279,7 @@ fn processor_layout(
                     section: ProcessorStateSection::Pending,
                     payload,
                     sensitive_keys,
+                    key: Vec::new(),
                 }],
             })
         }
@@ -270,6 +289,11 @@ fn processor_layout(
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
             let left = relay_schema_fields(schedule, correlator.config.left.relays())?;
             let right = relay_schema_fields(schedule, correlator.config.right.relays())?;
+            let key = schedule
+                .configured::<CreateSchema>(&correlator.config.correlate_by.schema)
+                .ok_or(StateInspectionRejection::NotReady)?
+                .fields
+                .clone();
             Ok(ProcessorLayout {
                 scheduled: correlator.placed.cloned(),
                 moving_partitions: None,
@@ -279,11 +303,13 @@ fn processor_layout(
                         section: ProcessorStateSection::Left,
                         payload: left,
                         sensitive_keys: Vec::new(),
+                        key: key.clone(),
                     },
                     SectionLayout {
                         section: ProcessorStateSection::Right,
                         payload: right,
                         sensitive_keys: Vec::new(),
+                        key,
                     },
                 ],
             })
@@ -303,6 +329,7 @@ fn processor_layout(
                     section: ProcessorStateSection::Keys,
                     payload: key_schema.fields.clone(),
                     sensitive_keys: Vec::new(),
+                    key: Vec::new(),
                 }],
             })
         }
@@ -371,6 +398,7 @@ fn window_layout(
         section: ProcessorStateSection::Rows,
         payload,
         sensitive_keys,
+        key: Vec::new(),
     }];
     for section in [
         ProcessorStateSection::Header,
@@ -380,6 +408,7 @@ fn window_layout(
             section,
             payload: section.metadata_fields(),
             sensitive_keys: Vec::new(),
+            key: Vec::new(),
         });
     }
     Ok(ProcessorLayout {

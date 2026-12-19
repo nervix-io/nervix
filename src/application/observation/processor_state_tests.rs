@@ -44,6 +44,7 @@ fn bolero_named_key_inspection_preserves_declared_fields_and_timestamp() {
                 section: ProcessorStateSection::Keys,
                 payload: fields.clone(),
                 sensitive_keys: Vec::new(),
+                key: Vec::new(),
             };
             let mut types = fields
                 .iter()
