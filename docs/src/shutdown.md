@@ -51,14 +51,24 @@ There is no Plexus statement, API call, or cluster command that stops a node. `C
 `DRAIN NODE`, `RELOCATE`, and `DROP NODE` move work and change eligibility; none of them ends a
 process. Stopping a process is an operator or supervisor action delivered as a signal.
 
-Both signals are registered before the node starts any other work, and they stay registered until
-the process exits. A node that cannot register them refuses to start, reporting
-`failed to register termination signal handlers` and exiting with status `1`. A diagnostic node,
-the server built in the `deloxide` mode, then installs its deadlock detector before it starts a
-runtime worker, so the detector's threads exist only once neither signal can end the process by its
-default action; a diagnostic node whose deadlock diagnostics cannot start refuses to start,
-reporting `failed to start the diagnostic node's deadlock diagnostics` and exiting with status `1`. A signal that arrives
-while the node is still starting is held rather than lost: it takes effect once startup completes.
+Both signals, and SIGHUP, are registered before the node starts any other work, and they stay
+registered until the process exits. A node that cannot register them refuses to start, reporting
+`failed to register process signal handlers` and exiting with status `1`. A diagnostic node, the
+server built in the `deloxide` mode, then installs its deadlock detector before it starts a runtime
+worker, so the detector's threads exist only once no signal can end the process by its default
+action; a diagnostic node whose deadlock diagnostics cannot start refuses to start, reporting
+`failed to start the diagnostic node's deadlock diagnostics` and exiting with status `1`. A signal
+that arrives while the node is still starting is held rather than lost: it takes effect once startup
+completes.
+
+SIGHUP never stops a node. It asks the node to [reload its files](node-settings.md#reloading-node-files)
+and logs `file reload signal received; reloading the node's files`. The signal thread only hands the
+request to the node's reload owner, so a reload whose file read never returns holds up neither a
+termination signal nor the forced exit a repeated one asks for. Once the node's stop was requested,
+SIGHUP reloads nothing and logs `file reload signal received while the node is stopping; reloading
+nothing`, and a reload still reading its files is abandoned with
+`node file reload abandoned because the node is stopping`; a reload that has started to apply what
+it read finishes first, so a stop never leaves a set of files half applied.
 
 Repeated requests are idempotent. A later stop request never restarts, extends, or replaces the
 first one; it can only end the process sooner.

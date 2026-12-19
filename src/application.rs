@@ -122,8 +122,7 @@ use shutdown::PublicListenerKind;
 use startup::ApplicationStartup;
 use subscription::{SubscriptionInterests, SubscriptionSampler};
 use tls::{
-    HttpsListenerCertificates, InterconnectTlsPaths, load_grpc_tls_server_config,
-    load_web_console_tls_server_config, reload_interconnect_tls,
+    HttpsListenerCertificates, InterconnectCredentials, InterconnectTlsPaths, ListenerCertificates,
 };
 use web_console::{serve_web_console_http, serve_web_console_https, web_console_advertise_url};
 
@@ -214,6 +213,8 @@ mod process;
 #[cfg(not(feature = "turmoil"))]
 mod process_exit;
 #[cfg(not(feature = "turmoil"))]
+mod process_signals;
+#[cfg(not(feature = "turmoil"))]
 pub use process::run_cli;
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 pub use process::run_server_process;
@@ -223,6 +224,7 @@ mod listener_io;
 mod listener_settings;
 mod partition_topology;
 pub use listener_settings::{ListenerOverrides, ListenerSettings, ListenerSettingsError};
+mod node_file_reload;
 mod node_rule_observation;
 mod public_listener;
 mod relocation;
@@ -247,8 +249,6 @@ mod statement_routing;
 mod storage_keys;
 mod subscription;
 mod teardown_report;
-#[cfg(not(feature = "turmoil"))]
-mod termination_signals;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
 mod tls;
@@ -264,6 +264,8 @@ pub use command_execution::{
 use join_supervision::{JoinStanding, JoinSupervision};
 use nervix_primitives::sync::Arc;
 pub use node_detection::NodeDetection;
+pub use node_file_reload::{FileReloadRequests, ReloadParticipant, ReloadRequest, ReloadVerdict};
+use node_file_reload::{NodeFileReload, ReloadParticipants};
 pub use node_identity::{GrpcTransport, NodeIdentity};
 pub use node_settings::NodeSettings;
 use preflight::{Preflight, PreflightOutcome};
@@ -318,6 +320,10 @@ pub struct Application {
         setter(skip)
     )]
     pub shutdown: ShutdownCoordinator,
+    /// Where the node is asked to reload its files: by SIGHUP in a server process, or directly by
+    /// the owner of an in-process node. A request made before the node serves requests is held.
+    #[builder(default, setter(skip))]
+    pub file_reloads: FileReloadRequests,
 }
 
 /// The scenario-owned entropy streams for one incarnation of a simulated Nervix node.
@@ -414,59 +420,11 @@ impl Application {
         let shutdown = shutdown_coordinator.drain_support_token();
         let fault_injection = self.fault_injection.clone();
         let outward_tls = nervix_tls::OutwardTlsPolicy::default();
-        let grpc_tls_server_config = match &self.identity.grpc_transport {
-            GrpcTransport::Http => None,
-            GrpcTransport::Https {
-                certificate,
-                private_key,
-                ..
-            } => {
-                let config =
-                    match load_grpc_tls_server_config(certificate, private_key, &outward_tls).await
-                    {
-                        Ok(config) => config,
-                        Err(error) => {
-                            error!(
-                                error = format!("{error:#}"),
-                                "failed to build grpc tls server config"
-                            );
-                            return Err(error);
-                        }
-                    };
-                Some(config)
-            }
-        };
-        let web_console_tls_server_config = match (
-            &self.identity.web_console_tls_cert,
-            &self.identity.web_console_tls_key,
-        ) {
-            (Some(cert_path), Some(key_path)) => {
-                let Some(_) = web_console_https_listen_addr else {
-                    return Err(Report::new(AppError::MissingWebConsoleHttpsListenAddress));
-                };
-                let config =
-                    match load_web_console_tls_server_config(cert_path, key_path, &outward_tls) {
-                        Ok(config) => config,
-                        Err(error) => {
-                            error!(?error, "failed to build web console tls server config");
-                            return Err(error);
-                        }
-                    };
-                Some(config)
-            }
-            (Some(_), None) => {
-                return Err(Report::new(AppError::MissingWebConsoleTlsPrivateKey));
-            }
-            (None, Some(_)) => {
-                return Err(Report::new(AppError::MissingWebConsoleTlsCertificate));
-            }
-            (None, None) => {
-                if web_console_https_listen_addr.is_some() {
-                    return Err(Report::new(AppError::MissingWebConsoleTlsCertificate));
-                }
-                None
-            }
-        };
+        let listener_certificates =
+            ListenerCertificates::load(&self.identity, web_console_https_listen_addr, &outward_tls)
+                .await?;
+        let grpc_tls_server_config = listener_certificates.client_session_config;
+        let web_console_tls_server_config = listener_certificates.web_console_config;
         let dns_configuration = self.identity.dns.clone();
         let preflight = Preflight {
             settings: &settings,
@@ -502,6 +460,7 @@ impl Application {
             }
         };
         runtime_settings.data_plane = data_plane;
+        let reload_resolver = dns.clone();
         let memory_pressure_controller = {
             let mapping_input = memory_pressure
                 .config()
@@ -943,12 +902,11 @@ impl Application {
             storage_key_source,
             &settings.operational.control_plane,
             &runtime.metrics(),
-            shutdown.clone(),
         )
         .await;
         #[cfg(feature = "testing")]
         fault_injection.observe_storage_keys(node_id.clone(), storage_keys.keys.clone());
-        // Nothing on this node protects data with these keys yet; its metrics and its reload loop
+        // Nothing on this node protects data with these keys yet; its metrics and its file reloads
         // keep the published provider observable and current until that consumer arrives.
         drop(storage_keys.keys);
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
@@ -959,7 +917,6 @@ impl Application {
             .control_plane
             .restore_staging_memory_retry_interval();
         let mut background_tasks = Vec::new();
-        background_tasks.extend(storage_keys.reload);
         // The node's failure detection, once initialization has started it: the one background task
         // that outlives the others, until the runtime has stopped.
         let mut failure_detection = None;
@@ -1003,22 +960,25 @@ impl Application {
         let administrator_for_membership_reconcile = consensus.administrator();
         let proposer_for_parameter_seeding = consensus.proposer();
         let membership_reconcile_shutdown = shutdown.clone();
-        let interconnect_tls_transport = interconnect.clone();
-        let interconnect_tls_shutdown = shutdown.clone();
-        let interconnect_tls_cluster = cluster.clone();
-        let tls_reload_interval = settings.operational.control_plane.tls_reload_interval();
-        background_tasks.push(nervix_primitives::task::spawn(async move {
-            reload_interconnect_tls(
-                interconnect_tls_transport,
-                interconnect_tls_cluster,
-                interconnect_identity,
-                interconnect_tls_paths,
-                interconnect_tls_fingerprint,
-                interconnect_tls_shutdown,
-                tls_reload_interval,
-            )
-            .await;
-        }));
+        let file_reload = NodeFileReload::new(
+            node_id.clone(),
+            ReloadParticipants {
+                interconnect: InterconnectCredentials::new(
+                    interconnect.clone(),
+                    cluster.clone(),
+                    interconnect_identity,
+                    interconnect_tls_paths,
+                    interconnect_tls_fingerprint,
+                ),
+                client_session: listener_certificates.client_session,
+                web_console: listener_certificates.web_console,
+                resolver: reload_resolver,
+                storage_keys: storage_keys.reload,
+            },
+            &self.file_reloads,
+            shutdown_coordinator.clone(),
+        );
+        background_tasks.push(nervix_primitives::task::spawn(file_reload.serve()));
         #[cfg(all(
             feature = "testing",
             not(any(feature = "shuttle", feature = "turmoil"))
@@ -2957,7 +2917,7 @@ impl Application {
 /// only through the names below.
 pub use error::AppError;
 #[cfg(not(feature = "turmoil"))]
-pub use termination_signals::TerminationSignals;
+pub use process_signals::ProcessSignals;
 pub use tracing_setup::{
     NodeTraceExport, TraceCollector, TracingGuard, init_tracing, init_tracing_to_file,
 };

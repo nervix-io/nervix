@@ -64,7 +64,9 @@ Feature: Internal TLS
   Scenario: Interconnect certificate authority rotates without restarting the cluster
     Given a 3 node nervix cluster is started
     When interconnect certificates are rotated to a new certificate authority
-    And node "node-4" is added to the cluster
+    And every node is asked to reload its files
+    Then every node's file reload was applied
+    When node "node-4" is added to the cluster
     Then node "node-1" eventually reports interconnect to "node-4" as "connected"
     And node "node-4" eventually reports interconnect to "node-2" as "connected"
     When the cluster is restarted
@@ -95,7 +97,9 @@ Feature: Internal TLS
   Scenario: A cluster keeps its interconnect trust when its certificate authority file is replaced by one that issued none of its certificates
     Given a 3 node nervix cluster is started
     When the interconnect certificate authority file is replaced by an unrelated certificate authority
-    Then an interconnect peer with credentials from the original certificate authority connects to node "node-1"
+    And every node is asked to reload its files
+    Then every node's file reload was refused
+    And an interconnect peer with credentials from the original certificate authority connects to node "node-1"
     And node "node-1" eventually reports interconnect to "node-2" as "connected"
     And node "node-2" eventually reports interconnect to "node-3" as "connected"
     And node "node-3" eventually reports interconnect to "node-1" as "connected"

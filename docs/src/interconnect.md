@@ -523,10 +523,10 @@ the node names, cluster name and database directories. During a CA change, a nod
 using a different trust set from its peers will have its new connections refused. After the
 restart, check voters and connectivity from the cluster status before returning it to service.
 
-For a renewal under the same CA, stage the certificate and key together and let the existing
-[credential watcher](#connection-and-credential-lifecycle) load them. If a candidate fails
-validation, the watcher keeps the active bundle and reports the failure. Plan a trust-anchor
-change across all nodes, including any that are offline when the other nodes change.
+For a renewal under the same CA, install the certificate and key together and then send the node
+SIGHUP, which [reloads its files](node-settings.md#reloading-node-files). If the candidate fails
+validation, the node keeps the active bundle and logs the refusal. Plan a trust-anchor change across
+all nodes, including any that are offline when the other nodes change.
 
 ## The Join Contract
 
@@ -3501,16 +3501,19 @@ connection, or the deadline its caller named passes first, which fails the excha
 [A Quorum Over A Lossy Link](./consensus-storage-and-replication.md#a-quorum-over-a-lossy-link)
 describes what it means for commits.
 
-Interconnect certificate, key, and CA files are watched as one credential bundle. A candidate must
-be complete, valid, and identical in two consecutive reads before it replaces the active bundle, so
-a multi-file update cannot install a mixed generation. Valid means it passes every check startup
-makes, as [Peer Identity And Authentication](#peer-identity-and-authentication) lists them, its own
-chain included, judged once the candidate is read and again at the one point where the transport
-publishes it. An invalid or partially written candidate leaves the current credentials active while
-the watcher continues trying, and the watcher logs each distinct refusal once.
+Interconnect certificate, key, and CA files are one credential bundle, which a node reads again only
+when SIGHUP asks it to [reload its files](node-settings.md#reloading-node-files). The operator
+signals once every file is installed, so a multi-file update cannot install a mixed generation. A
+candidate replaces the active bundle only when it is complete and valid, and only when every other
+file the reload reads passed its check too. Valid means it passes every check startup makes, as
+[Peer Identity And Authentication](#peer-identity-and-authentication) lists them, its own chain
+included, judged once the candidate is read and again at the one point where the transport publishes
+it. An invalid or partially written candidate refuses the whole reload: the current credentials stay
+active, the node logs the refusal, and nothing tries again until the next SIGHUP. A candidate that
+holds the bundle in use changes nothing, and no connection is retired for it.
 
 TLS loading identifies the CA certificate, node certificate, or node private key by kind and keeps
-PEM parsing failures as typed categories. Error reports and watcher logs omit credential file paths
+PEM parsing failures as typed categories. Error reports and reload logs omit credential file paths
 and malformed PEM input bytes.
 
 After a valid replacement, new outbound pools use the new credentials and existing inbound HTTP/2

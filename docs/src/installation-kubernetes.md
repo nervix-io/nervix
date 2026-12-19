@@ -207,8 +207,16 @@ Nodes authenticate all node-to-node traffic with mutual TLS, as
 operator generates a certificate authority for each `NervixCluster` and keeps it in the
 `<name>-interconnect-ca` Secret, which only the operator reads. It issues every node a certificate
 signed by that authority into the `<name>-interconnect-tls` Secret, which the pods mount, and issues
-a node's certificate again 30 days before it expires. Nodes reload changed certificates without a
-restart.
+a node's certificate again 30 days before it expires.
+
+A node reads its credentials again only when its process receives SIGHUP, as [Reloading Node
+Files](node-settings.md#reloading-node-files) describes, so the operator finishes every renewal
+itself, pod by pod, without a restart. It waits until the renewed files have reached the running pod
+the node runs in, then sends that pod's Nervix process SIGHUP, and then checks that the node presents
+the renewed certificate on its interconnect listener; a node that does not is signalled again on a
+later reconciliation, never more often than once a minute. A node whose credentials are current is
+never signalled. The operator signals only a server image that handles SIGHUP; an earlier image
+still reads its credentials on its own. A pod that is replaced reads the renewed files as it starts.
 
 Deleting the `<name>-interconnect-ca` Secret makes the operator generate a new authority and issue
 every node a new certificate. Until every node has reloaded its credentials, nodes that trust
@@ -349,6 +357,28 @@ common and per-node tags in the example. It deletes the bootstrap pod and waits 
 identity on the same persistent volume claim and all three pods ready on the tested image. It
 checks three-voter membership, the same replica policy revision and the same tags again. A missing
 node, missing or different tag, unapplied parameter value or changed policy revision fails the check.
+
+Each check also qualifies certificate renewal in both rollout orders. Before the tested image, it
+deploys the example on the server image the example ships, `al2023-latest`, the most recently
+verified one, and renews `node-2`'s interconnect certificate by removing it from the
+`nervix-interconnect-tls` Secret, so that the operator issues a new one from the same authority. It
+waits until the operator reports `InterconnectCredentialsCurrent` with no signal left waiting for
+adoption, requires that no pod was replaced or restarted, and checks three-voter membership again.
+An image whose server process does not catch SIGHUP must reach that state without any signal: its
+log shows no reload signal and the operator's log shows no SIGHUP sent to its pod. An image that
+catches SIGHUP must log `node file reload applied` with `changed=interconnect credentials`. The
+check then deletes that cluster with its namespace and volumes, and waits until the namespace is
+gone. After the bootstrap replacement on the tested
+image, it renews `node-2` the same way and requires the reload the operator's SIGHUP starts, the
+condition, the same pods and membership. It then gives `node-2` credentials that the node refuses
+and that the operator keeps: a certificate the cluster's authority signs with the node's exact names
+and a long validity but only the server-auth purpose. The operator signals the node, and the node
+logs `node file reload refused` naming its interconnect credentials and keeps its certificate. The
+operator reports `NotAdopted` and signals the node again a minute later. The check then removes
+those credentials. The operator issues valid ones, and the node applies them, with the same pods and
+membership. To sign the refused certificate, the check reads the test cluster's authority key into
+a private temporary directory, which it deletes. It writes the replacement into a file of that
+directory and never passes a private key on a command line or keeps one among its artifacts.
 
 While it waits, the check reads the deployment's pods. A container that ends with status 2, which
 the server uses only when it refuses its command line, ends the check at once: the same command line

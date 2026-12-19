@@ -88,9 +88,10 @@ use nervix_primitives::{
 use nervix_server::{
     FaultInjection, SchedulerMode,
     application::{
-        Application, CommandExecutionPolicy, GrpcTransport, InternalTransportMode, NodeDetection,
-        NodeIdentity, NodeSettings, SchedulingSettings, SettingOverride, ShutdownCoordinator,
-        ShutdownOutcome, ShutdownSettings, StorageKeySource, TransactionBounds, TransactionLimits,
+        Application, CommandExecutionPolicy, FileReloadRequests, GrpcTransport,
+        InternalTransportMode, NodeDetection, NodeIdentity, NodeSettings, ReloadVerdict,
+        SchedulingSettings, SettingOverride, ShutdownCoordinator, ShutdownOutcome,
+        ShutdownSettings, StorageKeySource, TransactionBounds, TransactionLimits,
         init_tracing_to_file,
     },
     cluster::{MembershipSettings, MembershipValues},
@@ -2078,6 +2079,41 @@ impl Cluster {
         Ok(())
     }
 
+    /// Asks `node_id` to reload its files, as SIGHUP asks a server process, and returns how the
+    /// attempt that served the request ended. A node not launched yet is refused.
+    pub(crate) async fn reload_files(&self, node_id: &str) -> io::Result<ReloadVerdict> {
+        let handle = self
+            .nodes
+            .get(node_id)
+            .ok_or_else(|| io::Error::other(format!("unknown node '{node_id}'")))?;
+        let Some(file_reloads) = &handle.file_reloads else {
+            return Err(io::Error::other(format!(
+                "node '{node_id}' has not been launched"
+            )));
+        };
+        let request = file_reloads.request();
+        timeout(FILE_RELOAD_DEADLINE, file_reloads.finished(request))
+            .await
+            .map_err(|_| {
+                io::Error::other(format!(
+                    "node '{node_id}' finished no file reload within {FILE_RELOAD_DEADLINE:?}"
+                ))
+            })
+    }
+
+    /// Asks every running node to reload its files, one after another, and returns how each
+    /// attempt ended, by node.
+    pub(crate) async fn reload_files_of_every_node(
+        &self,
+    ) -> io::Result<BTreeMap<String, ReloadVerdict>> {
+        let mut verdicts = BTreeMap::new();
+        for node_id in self.nodes.keys() {
+            nervix_primitives::task::consume_budget().await;
+            verdicts.insert(node_id.clone(), self.reload_files(node_id).await?);
+        }
+        Ok(verdicts)
+    }
+
     /// How the last stop of `node_id` that a scenario requested and waited for ended, or `None`
     /// when no such stop has finished its phases.
     pub(crate) fn last_shutdown_outcome(&self, node_id: &str) -> Option<ShutdownOutcome> {
@@ -2109,6 +2145,21 @@ impl Cluster {
         dns.publish(node_id, index, address.listen_ip);
         handle.spec.set_interconnect_address(address);
         Ok(())
+    }
+
+    /// Rewrite the cluster's hosts file so it gives `node_id`'s name the address the node listens
+    /// on now, as after it moved behind its name. The nodes read the file again only when they are
+    /// asked to reload their files.
+    pub(crate) fn name_node_in_hosts_file(&self, node_id: &str) -> io::Result<()> {
+        let Some(dns) = &self.dns else {
+            return Err(io::Error::other(
+                "only a cluster addressed by names has a hosts file to rewrite",
+            ));
+        };
+        let handle = self.nodes.get(node_id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("unknown node '{node_id}'"))
+        })?;
+        dns.name_in_hosts_file(node_id, handle.spec.interconnect_ip)
     }
 
     /// Answer `node_id`'s name with `answer` in place of its address.
@@ -2213,20 +2264,18 @@ impl Cluster {
             node.spec.interconnect_tls_key = key;
         }
         self.interconnect_ca = interconnect_ca;
-        sleep(Duration::from_secs(3)).await;
         Ok(())
     }
 
     /// Overwrite the CA file every node reads with a root that issued none of their certificates,
-    /// as a copy mistake would, and give every node's reload time to judge the result. The
-    /// harness's authority, which probes issue from, stays the one that issued them.
+    /// as a copy mistake would. The harness's authority, which probes issue from, stays the one
+    /// that issued them.
     pub(crate) async fn replace_interconnect_trust_with_unrelated_authority(
         &mut self,
     ) -> io::Result<()> {
         let profile = InterconnectCertificateProfile::default();
         let unrelated = InterconnectTestCa::unrelated_authority_pem(profile)?;
         std::fs::write(&self.interconnect_ca.path, unrelated)?;
-        sleep(Duration::from_secs(3)).await;
         Ok(())
     }
 
@@ -5375,6 +5424,10 @@ impl Cluster {
     }
 }
 
+/// How long a step waits for a node to finish the file reload it asked for, on a loaded host. A
+/// reload reads a handful of small files.
+const FILE_RELOAD_DEADLINE: Duration = Duration::from_secs(60);
+
 /// One node in a test cluster. Every fault is reached through the shared injection handle, so
 /// arming a fault and the node that observes it can never drift apart.
 #[derive(Debug)]
@@ -5386,6 +5439,9 @@ struct NodeHandle {
     config: TestClusterConfig,
     task: OwnedNodeTask,
     shutdown: Option<ShutdownCoordinator>,
+    /// Where the current launch is asked to reload its files, as SIGHUP asks a server process.
+    /// `None` until the node has been launched.
+    file_reloads: Option<FileReloadRequests>,
     /// How the last stop a scenario requested and waited for ended, kept after its coordinator
     /// is released so the scenario can read the outcome of each shutdown phase.
     last_shutdown: Option<ShutdownOutcome>,
@@ -5417,6 +5473,7 @@ impl NodeHandle {
             config,
             task: OwnedNodeTask::not_started(),
             shutdown: None,
+            file_reloads: None,
             last_shutdown: None,
             stop_clock: None,
             roots,
@@ -5560,6 +5617,7 @@ impl NodeHandle {
             .licensing_test_support(self.config.licensing_test_support.clone())
             .build();
         let shutdown = application.shutdown.clone();
+        self.file_reloads = Some(application.file_reloads.clone());
         self.launched_settings = Some(settings);
         // Published before the task is spawned and handed to that task, so the watchdog sees the
         // node for exactly as long as it runs: the registration leaves the registry when the task

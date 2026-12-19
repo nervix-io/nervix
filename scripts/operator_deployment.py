@@ -7,6 +7,13 @@ membership, and checks the requested replica policy and node tags across a boots
 replacement on its persistent volume. A container whose command line Nervix refuses ends the check
 at once, with the refused option. It collects diagnostics before deleting its own profile.
 
+Before the tested image, it renews one node's interconnect certificate on the server image the
+example ships, the most recently verified one, and then again on the tested image: each renewal must
+reach the running node through the operator, with no pod replaced or restarted. A node of an image
+that reads its files only on SIGHUP must apply the renewal when the operator signals it, and one of
+an earlier image that does not catch SIGHUP must never be signalled. On the tested image it then gives
+the node a certificate the node refuses, requires the operator to report it and signal it again, and
+corrects it.
 `publish` reads one run's records from both architectures and moves the server's `al2023-latest`
 and the operator's `latest` together to the pair both checks deployed. A run deployed with a task's
 unmerged operator branch publishes only its own manifest.
@@ -15,12 +22,14 @@ unmerged operator branch publishes only its own manifest.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 from pathlib import Path
 import re
 import shlex
 import signal
 import subprocess
+import tempfile
 import time
 import uuid
 
@@ -35,6 +44,27 @@ COMMAND_LINE_REFUSED = 2
 # The operator's Docker Build publishes a revision's image six to nine minutes after its push. A run
 # selects that revision before its own builds start, so the image is normally there long before.
 OPERATOR_PUBLICATION_WAIT = 600
+# The server image the shipped example names: the most recently verified one, which `publish` moves.
+EARLIER_SERVER_IMAGE = f"{SERVER_REPOSITORY}:al2023-latest"
+# The renewal renews the certificate of the node the pod with ordinal 1 runs.
+RENEWED_POD = "nervix-1"
+RENEWED_NODE = "node-2"
+CREDENTIALS_SECRET = "secret/nervix-interconnect-tls"
+CREDENTIALS_CONDITION = "InterconnectCredentialsCurrent"
+RELOAD_SIGNALLED = "file reload signal received"
+RELOAD_APPLIED = "node file reload applied"
+CHANGED_INTERCONNECT = "changed=interconnect credentials"
+OPERATOR_SIGNALLED = "sent SIGHUP so that the node loads its renewed interconnect credentials"
+# The kubelet projects a changed Secret into each pod on its own schedule, a minute or two on
+# minikube, before the operator may signal the node.
+RENEWAL_ADOPTION_WAIT = 420
+AUTHORITY_SECRET = "secret/nervix-interconnect-ca"
+RELOAD_REFUSED = "node file reload refused"
+REFUSED_INTERCONNECT = "refused=interconnect credentials"
+NOT_ADOPTED = "NotAdopted"
+# The operator signals a node that did not adopt its certificate again a minute after the last
+# signal; the wait allows for projection, that minute and the reconcile after it.
+RESIGNAL_WAIT = 300
 
 
 def image_reference(metadata: dict, requested: str, pull_output: str) -> str:
@@ -195,6 +225,105 @@ def pods_ready(pods: dict, image: str) -> bool:
         if not any(condition["type"] == "Ready" and condition["status"] == "True" for condition in conditions):
             return False
     return True
+
+
+def pod_incarnations(pods: dict) -> dict[str, dict]:
+    """Each pod's UID and how often its containers restarted."""
+    incarnations = {}
+    for pod in pods["items"]:
+        statuses = pod.get("status", {}).get("containerStatuses", [])
+        restarts = sum(status.get("restartCount", 0) for status in statuses)
+        incarnations[pod["metadata"]["name"]] = {"uid": pod["metadata"]["uid"], "restarts": restarts}
+    return incarnations
+
+
+def renewal_patch(node: str) -> str:
+    """The JSON patch that removes a node's certificate and key, so the operator issues new ones."""
+    return json.dumps([{"op": "remove", "path": f"/data/{node}.crt"},
+                       {"op": "remove", "path": f"/data/{node}.key"}])
+
+
+def reload_applied_lines(log: str) -> list[str]:
+    """The log lines of the reloads that applied renewed interconnect credentials."""
+    return [line for line in log.splitlines() if RELOAD_APPLIED in line and CHANGED_INTERCONNECT in line]
+
+
+def credentials_current(cluster: dict) -> bool:
+    """Whether the operator reports every running node presenting its intended certificate, with no
+    signal still waiting for adoption."""
+    status = cluster.get("status") or {}
+    if status.get("credentialReloads"):
+        return False
+    conditions = status.get("conditions") or []
+    return any(condition.get("type") == CREDENTIALS_CONDITION and condition.get("status") == "True"
+               for condition in conditions)
+
+
+def catches_sighup(process_status: str) -> bool | None:
+    """Whether the process whose /proc status this is catches SIGHUP, or None if it does not say."""
+    for line in process_status.splitlines():
+        if not line.startswith("SigCgt:"):
+            continue
+        try:
+            mask = int(line.split(":", 1)[1].strip(), 16)
+        except ValueError:
+            return None
+        return bool(mask & 1)
+    return None
+
+
+def refused_reload_lines(log: str) -> list[str]:
+    """The log lines of the reloads the node refused over its interconnect credentials."""
+    return [line for line in log.splitlines() if RELOAD_REFUSED in line and REFUSED_INTERCONNECT in line]
+
+
+def credentials_not_adopted(cluster: dict) -> bool:
+    """Whether the operator reports a node that did not adopt its certificate a minute after a signal."""
+    conditions = (cluster.get("status") or {}).get("conditions") or []
+    return any(condition.get("type") == CREDENTIALS_CONDITION and condition.get("status") == "False"
+               and condition.get("reason") == NOT_ADOPTED for condition in conditions)
+
+
+# The operator's log colours its fields with ANSI escape sequences, which a plain match would miss.
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def plain_lines(log: str) -> list[str]:
+    """The lines of a log with its ANSI colouring removed."""
+    return ANSI_ESCAPE.sub("", log).splitlines()
+
+
+def signals_sent(operator_log: str, pod: str) -> int:
+    """How many SIGHUPs the operator's log records for `pod`."""
+    return sum(1 for line in plain_lines(operator_log) if OPERATOR_SIGNALLED in line and f"pod={pod}" in line)
+
+
+def subject_alt_names(extension: str) -> str:
+    """The subject alternative names of `openssl x509 -ext subjectAltName` output, as one
+    `-addext` value."""
+    lines = [line.strip() for line in extension.splitlines() if line.strip()]
+    if len(lines) != 2 or not lines[0].startswith("X509v3 Subject Alternative Name"):
+        raise ValueError(f"unexpected subjectAltName output: {extension!r}")
+    return ",".join(name.strip() for name in lines[1].split(","))
+
+
+def replacement_patch(node: str, certificate: bytes, private_key: bytes) -> str:
+    """The JSON patch that replaces a node's certificate and key; it is passed in a private file,
+    never on a command line."""
+    return json.dumps([
+        {"op": "replace", "path": f"/data/{node}.crt", "value": base64.b64encode(certificate).decode()},
+        {"op": "replace", "path": f"/data/{node}.key", "value": base64.b64encode(private_key).decode()},
+    ])
+
+
+def namespace_deleted(returncode: int, stderr: str) -> bool:
+    """Whether `kubectl get namespace` reported the namespace gone, not merely failed."""
+    return returncode != 0 and "NotFound" in stderr
+
+
+def signalled_pod(operator_log: str, pod: str) -> bool:
+    """Whether the operator's log records a SIGHUP it sent to `pod`."""
+    return any(OPERATOR_SIGNALLED in line and f"pod={pod}" in line for line in plain_lines(operator_log))
 
 
 def cluster_ready(status: str) -> bool:
@@ -385,6 +514,167 @@ class DeploymentCheck:
         uid = bootstrap["metadata"]["uid"]
         return bool(uid) and uid != previous_uid
 
+    def node_certificate(self) -> str | None:
+        secret = json.loads(self.kubectl("-n", "nervix", "get", CREDENTIALS_SECRET, "-o", "json").stdout)
+        # Only the public certificate is read; no private key leaves the cluster or reaches a file.
+        return (secret.get("data") or {}).get(f"{RENEWED_NODE}.crt")
+
+    def renewal_finished(self, phase: str) -> bool:
+        cluster = json.loads(self.kubectl("-n", "nervix", "get", "nervixcluster/nervix", "-o", "json").stdout)
+        self.save(f"{phase}-cluster-after-renewal.json", cluster.get("status") or {})
+        return credentials_current(cluster)
+
+    def renew(self, phase: str, image: str, endpoint: str, password: str, signalled: bool) -> None:
+        """Renews one node's certificate and requires the running node to present it, with no pod
+        replaced or restarted: through the operator's SIGHUP when `signalled`, otherwise through the
+        node's own reading of its files, and then without any SIGHUP."""
+        pods = json.loads(self.kubectl("-n", "nervix", "get", "pods", "-o", "json").stdout)
+        before = pod_incarnations(pods)
+        previous = self.node_certificate()
+        self.save(f"{phase}-renewal-before.json", {"pods": before, "certificate": previous})
+        self.kubectl("-n", "nervix", "patch", CREDENTIALS_SECRET, "--type=json", "-p", renewal_patch(RENEWED_NODE))
+        self.wait(f"{phase}: the operator issues {RENEWED_NODE} a renewed certificate",
+                  lambda: self.node_certificate() not in (None, previous), 120)
+        if signalled:
+            def applied() -> bool:
+                log = self.kubectl("-n", "nervix", "logs", f"pod/{RENEWED_POD}", "-c", "nervix").stdout
+                lines = reload_applied_lines(log)
+                self.save(f"{phase}-reload-applied.json", lines)
+                return bool(lines)
+            self.wait(f"{phase}: {RENEWED_NODE} applies its renewed credentials on the operator's SIGHUP",
+                      applied, RENEWAL_ADOPTION_WAIT)
+        self.wait(f"{phase}: every node presents the certificate the operator wrote for it",
+                  lambda: self.renewal_finished(phase), RENEWAL_ADOPTION_WAIT)
+        after = pod_incarnations(json.loads(self.kubectl("-n", "nervix", "get", "pods", "-o", "json").stdout))
+        self.save(f"{phase}-renewal-after.json", {"pods": after, "certificate": self.node_certificate()})
+        if after != before:
+            raise RuntimeError(f"{phase}: a renewal replaced or restarted a pod: {before} became {after}")
+        if not signalled:
+            log = self.kubectl("-n", "nervix", "logs", f"pod/{RENEWED_POD}", "-c", "nervix").stdout
+            operator = self.kubectl("-n", "nervix-system", "logs", "deployment/nervix-k8s-operator",
+                                    "--tail=-1").stdout
+            (self.output / f"{phase}-operator.log").write_text(operator)
+            if RELOAD_SIGNALLED in log or signalled_pod(operator, RENEWED_POD):
+                raise RuntimeError(f"{phase}: the operator signalled a server that does not catch SIGHUP")
+        self.wait(f"{phase}: public three-voter cluster status after the renewal",
+                  lambda: self.public_status(image, endpoint, password), 120)
+
+    def operator_log(self) -> str:
+        return self.kubectl("-n", "nervix-system", "logs", "deployment/nervix-k8s-operator", "--tail=-1").stdout
+
+    def node_log(self) -> str:
+        return self.kubectl("-n", "nervix", "logs", f"pod/{RENEWED_POD}", "-c", "nervix").stdout
+
+    def mint_refused_credentials(self, private: Path) -> None:
+        """Writes into `private` a patch that gives node-2 a certificate the cluster's authority
+        signs for it, with its exact names and a long validity, but only the server-auth purpose:
+        the operator's own checks keep it, and the node refuses it for its client role. The
+        authority's key and the new key stay in `private`, which the caller deletes."""
+        authority = json.loads(self.kubectl("-n", "nervix", "get", AUTHORITY_SECRET, "-o", "json").stdout)["data"]
+        (private / "ca.crt").write_bytes(base64.b64decode(authority["tls.crt"]))
+        (private / "ca.key").write_bytes(base64.b64decode(authority["tls.key"]))
+        current = self.node_certificate()
+        if current is None:
+            raise RuntimeError(f"the credentials Secret holds no certificate of {RENEWED_NODE}")
+        (private / "current.crt").write_bytes(base64.b64decode(current))
+        names = subject_alt_names(self.command(
+            "openssl", "x509", "-noout", "-ext", "subjectAltName", "-in", str(private / "current.crt")).stdout)
+        self.command("openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+                     "-out", str(private / "node.key"))
+        self.command("openssl", "req", "-new", "-key", str(private / "node.key"), "-subj", "/CN=refused-renewal",
+                     "-addext", f"subjectAltName={names}", "-addext", "extendedKeyUsage=serverAuth",
+                     "-out", str(private / "node.csr"))
+        self.command("openssl", "x509", "-req", "-in", str(private / "node.csr"), "-CA", str(private / "ca.crt"),
+                     "-CAkey", str(private / "ca.key"), "-CAcreateserial", "-days", "60",
+                     "-copy_extensions", "copyall", "-out", str(private / "node.crt"))
+        patch = replacement_patch(RENEWED_NODE, (private / "node.crt").read_bytes(),
+                                  (private / "node.key").read_bytes())
+        (private / "patch.json").write_text(patch)
+
+    def refused_renewal(self, image: str, endpoint: str, password: str) -> None:
+        """Gives node-2 credentials it refuses and the operator keeps, requires the node to refuse
+        every signal and the operator to report it and signal it again, then removes them so the
+        operator issues credentials the node applies, with no pod replaced or restarted."""
+        before = pod_incarnations(json.loads(self.kubectl("-n", "nervix", "get", "pods", "-o", "json").stdout))
+        signals_before = signals_sent(self.operator_log(), RENEWED_POD)
+        log = self.node_log()
+        refused_before = len(refused_reload_lines(log))
+        applied_before = len(reload_applied_lines(log))
+        with tempfile.TemporaryDirectory(prefix="refused-renewal-") as private:
+            self.mint_refused_credentials(Path(private))
+            self.kubectl("-n", "nervix", "patch", CREDENTIALS_SECRET, "--type=json",
+                         "--patch-file", str(Path(private) / "patch.json"))
+
+        def refused() -> bool:
+            lines = refused_reload_lines(self.node_log())
+            self.save("refused-reload-refusals.json", lines)
+            return len(lines) > refused_before
+
+        def not_adopted() -> bool:
+            cluster = json.loads(self.kubectl("-n", "nervix", "get", "nervixcluster/nervix", "-o", "json").stdout)
+            self.save("refused-cluster-not-adopted.json", cluster.get("status") or {})
+            return credentials_not_adopted(cluster)
+
+        def signalled_again() -> bool:
+            operator = self.operator_log()
+            (self.output / "refused-operator.log").write_text(operator)
+            return signals_sent(operator, RENEWED_POD) >= signals_before + 2
+
+        self.wait(f"refused: {RENEWED_NODE} refuses a certificate without the client-auth purpose",
+                  refused, RENEWAL_ADOPTION_WAIT)
+        self.wait(f"refused: the operator reports {RENEWED_NODE} as {NOT_ADOPTED}", not_adopted, RESIGNAL_WAIT)
+        self.wait(f"refused: the operator signals {RENEWED_NODE} again", signalled_again, RESIGNAL_WAIT)
+        self.kubectl("-n", "nervix", "patch", CREDENTIALS_SECRET, "--type=json", "-p", renewal_patch(RENEWED_NODE))
+
+        def applied() -> bool:
+            lines = reload_applied_lines(self.node_log())
+            self.save("refused-reload-applied.json", lines)
+            return len(lines) > applied_before
+
+        self.wait(f"refused: {RENEWED_NODE} applies the credentials issued once the refused ones are removed",
+                  applied, RENEWAL_ADOPTION_WAIT)
+        self.wait("refused: every node presents the certificate the operator wrote for it",
+                  lambda: self.renewal_finished("refused"), RENEWAL_ADOPTION_WAIT)
+        after = pod_incarnations(json.loads(self.kubectl("-n", "nervix", "get", "pods", "-o", "json").stdout))
+        if after != before:
+            raise RuntimeError(f"refused: a refused reload replaced or restarted a pod: {before} became {after}")
+        self.wait("refused: public three-voter cluster status after the correction",
+                  lambda: self.public_status(image, endpoint, password), 120)
+
+    def earlier_namespace_deleted(self) -> bool:
+        found = self.kubectl("get", "namespace", "nervix", required=False)
+        return namespace_deleted(found.returncode, found.stderr)
+
+    def earlier_image_renewal(self, example: str, endpoint: str, password: str) -> None:
+        """Deploys the example on the server image it ships, renews a node there, and removes the
+        cluster with every volume, so the tested image starts on a fresh one."""
+        pulled = self.pull(EARLIER_SERVER_IMAGE)
+        metadata = json.loads(self.command("docker", "image", "inspect", EARLIER_SERVER_IMAGE).stdout)
+        earlier, = metadata
+        image = image_reference(earlier, EARLIER_SERVER_IMAGE, pulled.stdout)
+        manifest = with_server_image(example, image)
+        self.save("earlier-deployment.json", manifest)
+        self.kubectl("apply", "-f", str(self.output / "earlier-deployment.json"))
+        self.watching = True
+        self.wait("earlier image: operator initialization", self.initialized, 300)
+        self.wait("earlier image: the StatefulSet rollout", self.rolled_out, 330)
+        self.wait("earlier image: three ready pods", lambda: self.ready(image), 120)
+        self.wait("earlier image: public three-voter cluster status",
+                  lambda: self.public_status(image, endpoint, password), 120)
+        status = self.kubectl("-n", "nervix", "exec", f"pod/{RENEWED_POD}", "-c", "nervix", "--",
+                              "cat", "/proc/1/status").stdout
+        handler = catches_sighup(status)
+        self.save("earlier-image.json", {"image": image, "catches_sighup": handler})
+        if handler is None:
+            raise RuntimeError("the earlier image's server process does not say which signals it catches")
+        self.renew("earlier", image, endpoint, password, signalled=handler)
+        self.watching = False
+        # Each kubectl request is bounded at 30 s, and a namespace takes longer to empty, so the
+        # check deletes without waiting in kubectl and waits for the namespace to be gone itself.
+        self.kubectl("delete", "-f", str(self.output / "earlier-deployment.json"), "--wait=false")
+        self.wait("earlier image: the cluster's namespace and volumes are deleted",
+                  self.earlier_namespace_deleted, 300)
+
     def deploy(self) -> None:
         server_pull = self.pull(self.image)
         server = json.loads(self.command("docker", "image", "inspect", self.image).stdout)
@@ -417,6 +707,9 @@ class DeploymentCheck:
                      "--set-string", f"image.tag=latest@{digest}", timeout=210)
         example = self.kubectl("create", "--dry-run=client", "--validate=false", "-f",
                                str(self.source / "examples/nervix-cluster.yaml"), "-o", "json")
+        address = self.command("minikube", "-p", self.profile, "ip").stdout.strip()
+        endpoint = f"http://{address}:31390"
+        self.earlier_image_renewal(example.stdout, endpoint, example_password(with_server_image(example.stdout, image)))
         manifest = with_server_image(example.stdout, image)
         expected_tags = example_node_tags(manifest)
         password = example_password(manifest)
@@ -427,8 +720,6 @@ class DeploymentCheck:
         self.wait("operator initialization", self.initialized, 300)
         self.wait("the StatefulSet rollout", self.rolled_out, 330)
         self.wait("three ready pods on the tested image", lambda: self.ready(image), 120)
-        address = self.command("minikube", "-p", self.profile, "ip").stdout.strip()
-        endpoint = f"http://{address}:31390"
         self.wait("public three-voter cluster status", lambda: self.public_status(image, endpoint, password), 120)
         self.check_endpoint_listeners()
         self.wait("replica count 2 committed and running on every node",
@@ -453,6 +744,8 @@ class DeploymentCheck:
                   lambda: self.public_policy(image, endpoint, password, "after-restart"), 120)
         self.wait("every live node has the example's committed tags after bootstrap restart",
                   lambda: self.public_node_tags(image, endpoint, password, "after-restart", expected_tags), 120)
+        self.renew("tested", image, endpoint, password, signalled=True)
+        self.refused_renewal(image, endpoint, password)
 
     def diagnostics(self) -> None:
         if not self.started:

@@ -82,11 +82,11 @@ path = "src/runtime/source_readiness.rs"
 reason = "Thread creation is confined to this file's Shuttle test module, where model contenders exercise the production scalar owner; product readiness publication creates no thread."
 
 [[permission]]
-bound = "Two small files, read once for each resolver built; a node builds one when it starts."
+bound = "Two small files, read once for each resolver built and once for each file reload a node serves; a node builds one when it starts and serves one reload at a time."
 items = ["task::spawn_blocking"]
-owner = "The resolver's configuration load in nervix-dns."
+owner = "The resolver's configuration load and reload in nervix-dns."
 path = "crates/dns/src/lib.rs"
-reason = "The resolver names no executor: the Rust client and the CLI build it without one, and a node's startup preflight loads it through the same call."
+reason = "The resolver names no executor: the Rust client and the CLI build it without one, and a node's startup preflight and its file reloads read it through the same call."
 
 [[permission]]
 bound = "One rename of the archive the client already wrote and synchronized."
@@ -371,8 +371,8 @@ reason = "The watchdog and its diagnostic writer must remain independent of runt
 [[permission]]
 bound = "One supervisor per server process, parked between signals, whose lifetime ends with the process."
 items = ["thread::spawn_detached"]
-owner = "The process termination-signal supervisor."
-path = "src/application/termination_signals.rs"
+owner = "The process signal supervisor."
+path = "src/application/process_signals.rs"
 reason = "Signal delivery must remain available when runtime workers or the bounded executor cannot progress, since a repeated signal is how an operator ends a shutdown that stopped making progress."
 
 [[permission]]

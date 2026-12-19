@@ -268,8 +268,6 @@ const SETTING_NAMES: &[&str] = &[
     "control-plane-restore-admission-retry-interval",
     "control-plane-model-inspection-timeout",
     "control-plane-kafka-partition-watch-interval",
-    "interconnect-tls-reload-interval",
-    "storage-keys-reload-interval",
     "storage-keys-max-document-bytes",
     "storage-keys-max-entries",
     "authentication-attempts-per-second",

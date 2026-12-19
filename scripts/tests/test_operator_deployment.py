@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from pathlib import Path
@@ -23,6 +24,7 @@ OPERATOR_SOURCE = "c" * 40
 OPERATOR_TAG = f"ghcr.io/nervix-io/nervix-k8s-operator:main-{OPERATOR_SOURCE}"
 OPERATOR_LATEST = "ghcr.io/nervix-io/nervix-k8s-operator:latest"
 SERVER_LATEST = "ghcr.io/nervix-io/nervix:al2023-latest"
+EARLIER_IMAGE = "ghcr.io/nervix-io/nervix@sha256:" + "e" * 64
 BUILD = "20261215120000-49200000000-1"
 RUN_MANIFEST = "ghcr.io/nervix-io/nervix:20261215120000-al2023"
 PASSWORD = "nervix-development-password"
@@ -456,6 +458,13 @@ class ControllerTests(unittest.TestCase):
             check = deployment.DeploymentCheck(SERVER_TAG, REVISION, "amd64", OPERATOR_TAG, Path(directory), Path(directory) / "report")
             calls = []
             replaced = False
+            # The earlier image's cluster runs until its deployment is deleted, and each phase renews
+            # node-2's certificate once.
+            earlier = True
+            renewed = False
+            # The tested image's refused renewal: the refused credentials, then their correction.
+            refused = False
+            corrected = False
             common_tags = {"pool": "general", "zone": "local"}
             second_node_tags = {"pool": "analytics", "role": "data jobs"}
             expected_tags = {
@@ -465,12 +474,15 @@ class ControllerTests(unittest.TestCase):
             }
 
             def command(*args, **_kwargs):
-                nonlocal replaced
+                nonlocal replaced, earlier, renewed, refused, corrected
                 calls.append(args)
                 output = ""
                 if args[:2] == ("docker", "pull"):
-                    selected = IMAGE if args[2] == SERVER_TAG else OPERATOR_IMAGE
+                    selected = {SERVER_TAG: IMAGE, SERVER_LATEST: EARLIER_IMAGE}.get(args[2], OPERATOR_IMAGE)
                     output = "Digest: " + selected.partition("@")[2] + "\n"
+                elif args[:3] == ("docker", "image", "inspect") and args[3] == SERVER_LATEST:
+                    output = json.dumps([{"RepoDigests": [EARLIER_IMAGE], "Architecture": "amd64",
+                                          "Config": {"Labels": {}}}])
                 elif args[:3] == ("docker", "image", "inspect"):
                     metadata = {"RepoDigests": [IMAGE], "Architecture": "amd64",
                                 "Config": {"Labels": {deployment.REVISION_LABEL: REVISION}}}
@@ -492,12 +504,64 @@ class ControllerTests(unittest.TestCase):
                         "initialUserPasswordSecretRef": {"name": "nervix-initial-password", "key": "password"},
                         "nodeTags": common_tags, "nodes": [{"name": "node-2", "tags": second_node_tags}],
                     }})
+                elif args[0] == "openssl":
+                    if "-ext" in args:
+                        output = ("X509v3 Subject Alternative Name: \n"
+                                  "    DNS:nervix-1.nervix-headless.nervix.svc.cluster.local, "
+                                  "URI:nervix://cluster/nervix/node/node-2\n")
+                    if "-out" in args:
+                        Path(args[args.index("-out") + 1]).write_bytes(b"generated")
+                elif deployment.AUTHORITY_SECRET in args:
+                    encoded = base64.b64encode(b"authority").decode()
+                    output = json.dumps({"data": {"tls.crt": encoded, "tls.key": encoded}})
                 elif "nervixcluster/nervix" in args:
-                    output = json.dumps({"status": {"initializationPhase": "initialized"}})
+                    pending = refused and not corrected
+                    output = json.dumps({"status": {"initializationPhase": "initialized", "conditions": [
+                        {"type": deployment.CREDENTIALS_CONDITION, "status": "False" if pending else "True",
+                         "reason": deployment.NOT_ADOPTED if pending else "Current"}]}})
+                elif deployment.CREDENTIALS_SECRET in args and "patch" in args:
+                    if "--patch-file" in args:
+                        patch = json.loads(Path(args[args.index("--patch-file") + 1]).read_text())
+                        self.assertEqual([operation["path"] for operation in patch],
+                                         ["/data/node-2.crt", "/data/node-2.key"])
+                        refused = True
+                    elif refused:
+                        corrected = True
+                    else:
+                        renewed = True
+                elif deployment.CREDENTIALS_SECRET in args:
+                    certificate = b"corrected" if corrected else b"renewed" if renewed else b"issued"
+                    output = json.dumps({"data": {"node-2.crt": base64.b64encode(certificate).decode()}})
+                elif "delete" in args and any(str(arg).endswith("earlier-deployment.json") for arg in args):
+                    self.assertIn("--wait=false", args)
+                    earlier = False
+                    renewed = False
+                elif args[-3:] == ("get", "namespace", "nervix"):
+                    return subprocess.CompletedProcess(
+                        args, 0 if earlier else 1, "",
+                        "" if earlier else 'Error from server (NotFound): namespaces "nervix" not found')
+                elif "logs" in args and "pod/nervix-1" in args:
+                    applied = ("INFO node file reload applied node_id=node-2 "
+                               "changed=interconnect credentials\n")
+                    if renewed and not earlier:
+                        output += applied
+                    if refused:
+                        output += ("WARN node file reload refused; the node keeps every file it had "
+                                   "node_id=node-2 refused=interconnect credentials: invalid\n")
+                    if corrected:
+                        output += applied
+                elif "logs" in args and "deployment/nervix-k8s-operator" in args:
+                    output = "INFO reconciled NervixCluster\n"
+                    if refused:
+                        for count in (1, 2):
+                            output += (f"INFO {deployment.OPERATOR_SIGNALLED} node=node-2 pod=nervix-1 "
+                                       f"certificate_sha256=ab signals={count}\n")
+                elif "exec" in args and args[-1] == "/proc/1/status":
+                    output = "Name:\tnervix-server\nSigCgt:\t0000000180004002\n"
                 elif "pods" in args and args[-1] == "json":
                     output = json.dumps({"items": [{
                         "metadata": {"name": f"nervix-{i}", "uid": f"{'after' if replaced else 'before'}-{i}"},
-                        "spec": {"containers": [{"image": IMAGE}]},
+                        "spec": {"containers": [{"image": EARLIER_IMAGE if earlier else IMAGE}]},
                         "status": {"conditions": [{"type": "Ready", "status": "True"}],
                                    "containerStatuses": [{"ready": True, "imageID": IMAGE}]},
                     } for i in range(3)]})
@@ -544,11 +608,45 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(identity["operator_requested"], OPERATOR_TAG)
             self.assertEqual(check.identity, {"server": IMAGE, "server_revision": REVISION,
                                               "operator": OPERATOR_IMAGE, "operator_revision": OPERATOR_SOURCE})
-            self.assertEqual([args[2] for args in calls if args[:2] == ("docker", "pull")], [SERVER_TAG, OPERATOR_TAG])
-            # Every wait after the cluster is applied also watches its pods for a refused command line,
+            self.assertEqual([args[2] for args in calls if args[:2] == ("docker", "pull")],
+                             [SERVER_TAG, OPERATOR_TAG, SERVER_LATEST])
+            # Every wait after a cluster is applied also watches its pods for a refused command line,
             # including the StatefulSet's rollout, where the joining nodes start.
-            self.assertEqual(waits[:2], [("operator initialization", True), ("the StatefulSet rollout", True)])
-            self.assertTrue(all(watching for _description, watching in waits))
+            descriptions = [description for description, _watching in waits]
+            self.assertEqual(waits[:2], [("earlier image: operator initialization", True),
+                                         ("earlier image: the StatefulSet rollout", True)])
+            tested = descriptions.index("operator initialization")
+            self.assertEqual(descriptions[tested + 1], "the StatefulSet rollout")
+            # The earlier cluster's deletion is the one wait without that watch: its pods are going.
+            deletion = "earlier image: the cluster's namespace and volumes are deleted"
+            self.assertIn((deletion, False), waits)
+            self.assertTrue(all(watching for description, watching in waits if description != deletion))
+            # The earlier image does not catch SIGHUP, so its renewal waits for no reload line; the
+            # tested image's renewal waits for the reload the operator's signal starts.
+            self.assertIn("earlier: every node presents the certificate the operator wrote for it", descriptions[:tested])
+            self.assertFalse(any("SIGHUP" in description for description in descriptions[:tested]))
+            tested_renewal = descriptions.index("tested: node-2 applies its renewed credentials on the operator's SIGHUP")
+            self.assertEqual(descriptions[tested_renewal:], [
+                "tested: node-2 applies its renewed credentials on the operator's SIGHUP",
+                "tested: every node presents the certificate the operator wrote for it",
+                "tested: public three-voter cluster status after the renewal",
+                "refused: node-2 refuses a certificate without the client-auth purpose",
+                "refused: the operator reports node-2 as NotAdopted",
+                "refused: the operator signals node-2 again",
+                "refused: node-2 applies the credentials issued once the refused ones are removed",
+                "refused: every node presents the certificate the operator wrote for it",
+                "refused: public three-voter cluster status after the correction",
+            ])
+            self.assertEqual(json.loads((check.output / "earlier-image.json").read_text()),
+                             {"image": EARLIER_IMAGE, "catches_sighup": False})
+            patches = [args for args in calls if "patch" in args]
+            self.assertEqual(len(patches), 4)
+            refused_patch, = [args for args in patches if "--patch-file" in args]
+            self.assertEqual(patches[2], refused_patch)
+            self.assertTrue(all(json.loads(args[-1]) == json.loads(deployment.renewal_patch("node-2"))
+                                for args in patches if args is not refused_patch))
+            # No private key reaches a command line: the refused credentials travel in a file.
+            self.assertFalse(any("BEGIN" in str(arg) or "generated" in str(arg) for args in calls for arg in args))
             rollout = [args for args in calls if "rollout" in args]
             self.assertTrue(rollout and all("--timeout=10s" in args for args in rollout))
             self.assertEqual(json.loads((check.output / "endpoint-listeners.json").read_text()), {
@@ -558,17 +656,22 @@ class ControllerTests(unittest.TestCase):
             for i in range(3):
                 pod = f"pod/nervix-{i}"
                 commands_in_pod = [args for args in calls if "exec" in args and pod in args]
-                self.assertEqual([args[-1] for args in commands_in_pod], [
+                expected_in_pod = ["/proc/1/status"] if i == 1 else []
+                self.assertEqual([args[-1] for args in commands_in_pod], expected_in_pod + [
                     "http://127.0.0.1:8080/operator-endpoint-probe",
                     "exec 3<>/dev/tcp/127.0.0.1/8443",
                 ])
             commands = [args for args in calls if args[:2] == ("docker", "run")]
             self.assertEqual([args[-1] for args in commands], [
+                "SHOW CLUSTER STATUS;", "SHOW CLUSTER STATUS;",
                 "SHOW CLUSTER STATUS;", "DESCRIBE CLUSTER;", "SHOW NODES FORMAT JSON;",
                 "SHOW CLUSTER STATUS;", "DESCRIBE CLUSTER;", "SHOW NODES FORMAT JSON;",
+                "SHOW CLUSTER STATUS;", "SHOW CLUSTER STATUS;",
             ])
+            for cli in commands[:2]:
+                self.assertIn(EARLIER_IMAGE, cli)
             for cli in commands:
-                self.assertIn(IMAGE, cli)
+                self.assertIn(EARLIER_IMAGE if cli in commands[:2] else IMAGE, cli)
                 self.assertIn("/usr/local/bin/nervix-cli", cli)
                 self.assertIn("http://192.168.49.2:31390", cli)
                 self.assertEqual(cli[cli.index("--password") + 1], PASSWORD)
@@ -879,6 +982,138 @@ class PublicationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "the arm64 deployment check did not pass"):
                     deployment.main()
             self.assertEqual(registry.calls, [])
+
+
+class RenewalTests(unittest.TestCase):
+    """The oracles of the renewals the check makes on the earlier and the tested image."""
+
+    @staticmethod
+    def pods(*entries: tuple[str, str, int]) -> dict:
+        return {"items": [{"metadata": {"name": name, "uid": uid},
+                           "status": {"containerStatuses": [{"restartCount": restarts}]}}
+                          for name, uid, restarts in entries]}
+
+    def test_a_pod_keeps_its_incarnation_only_with_its_uid_and_restart_count(self) -> None:
+        before = deployment.pod_incarnations(self.pods(("nervix-0", "a", 0), ("nervix-1", "b", 1)))
+        self.assertEqual(before, {"nervix-0": {"uid": "a", "restarts": 0},
+                                  "nervix-1": {"uid": "b", "restarts": 1}})
+        self.assertEqual(before, deployment.pod_incarnations(self.pods(("nervix-0", "a", 0), ("nervix-1", "b", 1))))
+        restarted = deployment.pod_incarnations(self.pods(("nervix-0", "a", 0), ("nervix-1", "b", 2)))
+        replaced = deployment.pod_incarnations(self.pods(("nervix-0", "a", 0), ("nervix-1", "c", 1)))
+        self.assertNotEqual(before, restarted)
+        self.assertNotEqual(before, replaced)
+        self.assertEqual(deployment.pod_incarnations({"items": [{"metadata": {"name": "nervix-2", "uid": "d"},
+                                                                 "status": {}}]}),
+                         {"nervix-2": {"uid": "d", "restarts": 0}})
+
+    def test_the_renewal_removes_only_the_certificate_and_key_of_its_node(self) -> None:
+        self.assertEqual(json.loads(deployment.renewal_patch("node-2")),
+                         [{"op": "remove", "path": "/data/node-2.crt"},
+                          {"op": "remove", "path": "/data/node-2.key"}])
+
+    def test_only_an_applied_reload_that_changed_the_interconnect_credentials_counts(self) -> None:
+        applied = ("2026-12-18T07:00:00Z  INFO nervix_server::application::node_file_reload: node file reload "
+                   "applied node_id=node-2 changed=interconnect credentials")
+        log = "\n".join([
+            "INFO file reload signal received; reloading the node's files signal=SIGHUP",
+            "WARN node file reload refused; the node keeps every file it had node_id=node-2 refused=storage keys: x",
+            "INFO node file reload applied node_id=node-2 changed=client session certificate",
+            "INFO node file reload found no change node_id=node-2",
+            applied,
+        ])
+        self.assertEqual(deployment.reload_applied_lines(log), [applied])
+        self.assertEqual(deployment.reload_applied_lines(log.replace(applied, "")), [])
+
+    def test_credentials_are_current_only_when_the_condition_holds_and_no_signal_waits(self) -> None:
+        def cluster(status: str | None, reloads: list[dict] | None = None) -> dict:
+            conditions = [{"type": "NodeTagsValid", "status": "True"}]
+            if status is not None:
+                conditions.append({"type": "InterconnectCredentialsCurrent", "status": status})
+            result: dict = {"status": {"conditions": conditions}}
+            if reloads is not None:
+                result["status"]["credentialReloads"] = reloads
+            return result
+
+        self.assertTrue(deployment.credentials_current(cluster("True")))
+        self.assertTrue(deployment.credentials_current(cluster("True", [])))
+        self.assertFalse(deployment.credentials_current(cluster("True", [{"node": "node-2"}])))
+        self.assertFalse(deployment.credentials_current(cluster("False")))
+        self.assertFalse(deployment.credentials_current(cluster("Unknown")))
+        self.assertFalse(deployment.credentials_current(cluster(None)))
+        self.assertFalse(deployment.credentials_current({}))
+
+    def test_the_sighup_handler_is_read_from_bit_zero_of_the_caught_signals(self) -> None:
+        status = "Name:\tnervix-server\nSigBlk:\t0000000000000000\nSigCgt:\t{mask}\n"
+        self.assertTrue(deployment.catches_sighup(status.format(mask="0000000180004003")))
+        self.assertFalse(deployment.catches_sighup(status.format(mask="0000000180004002")))
+        self.assertIsNone(deployment.catches_sighup(status.format(mask="not-hex")))
+        self.assertIsNone(deployment.catches_sighup("Name:\tnervix-server\n"))
+
+    def test_only_an_interconnect_refusal_counts_as_the_refused_reload(self) -> None:
+        refused = ("WARN node file reload refused; the node keeps every file it had node_id=node-2 "
+                   "refused=interconnect credentials: the credentials are invalid")
+        log = "\n".join([
+            "WARN node file reload refused; the node keeps every file it had node_id=node-2 refused=storage keys: x",
+            "INFO node file reload applied node_id=node-2 changed=interconnect credentials",
+            refused,
+        ])
+        self.assertEqual(deployment.refused_reload_lines(log), [refused])
+        self.assertEqual(deployment.refused_reload_lines(log.replace(refused, "")), [])
+
+    def test_not_adopted_requires_the_false_condition_with_its_reason(self) -> None:
+        def cluster(status: str, reason: str) -> dict:
+            return {"status": {"conditions": [{"type": "InterconnectCredentialsCurrent", "status": status,
+                                               "reason": reason}]}}
+
+        self.assertTrue(deployment.credentials_not_adopted(cluster("False", "NotAdopted")))
+        self.assertFalse(deployment.credentials_not_adopted(cluster("False", "AwaitingAdoption")))
+        self.assertFalse(deployment.credentials_not_adopted(cluster("True", "Current")))
+        self.assertFalse(deployment.credentials_not_adopted({}))
+
+    def test_signals_are_counted_for_the_named_pod_only(self) -> None:
+        line = ("INFO sent SIGHUP so that the node loads its renewed interconnect credentials node=node-2 "
+                "pod={pod} certificate_sha256=ab signals={count}")
+        log = "\n".join([line.format(pod="nervix-1", count=1), line.format(pod="nervix-2", count=1),
+                         line.format(pod="nervix-1", count=2), "INFO reconciled NervixCluster"])
+        self.assertEqual(deployment.signals_sent(log, "nervix-1"), 2)
+        self.assertEqual(deployment.signals_sent(log, "nervix-0"), 0)
+
+    def test_only_a_not_found_answer_means_the_namespace_is_gone(self) -> None:
+        self.assertTrue(deployment.namespace_deleted(1, 'Error from server (NotFound): namespaces "nervix" not found'))
+        self.assertFalse(deployment.namespace_deleted(1, "Unable to connect to the server: net/http: TLS handshake timeout"))
+        self.assertFalse(deployment.namespace_deleted(0, ""))
+
+    def test_signals_are_counted_in_the_operators_coloured_log(self) -> None:
+        # The operator's own tracing output, as a pod log returns it.
+        line = ("\x1b[2m2026-12-19T05:51:16.605722Z\x1b[0m \x1b[32m INFO\x1b[0m nervix_k8s_operator::credential_reload: "
+                "sent SIGHUP so that the node loads its renewed interconnect credentials "
+                "\x1b[3mnode\x1b[0m\x1b[2m=\x1b[0mnode-2 \x1b[3mpod\x1b[0m\x1b[2m=\x1b[0mnervix-1 "
+                "\x1b[3msignals\x1b[0m\x1b[2m=\x1b[0m2")
+        self.assertEqual(deployment.signals_sent(line, "nervix-1"), 1)
+        self.assertTrue(deployment.signalled_pod(line, "nervix-1"))
+        self.assertFalse(deployment.signalled_pod(line, "nervix-2"))
+
+    def test_subject_alternative_names_become_one_extension_value(self) -> None:
+        output = ("X509v3 Subject Alternative Name: \n"
+                  "    DNS:nervix-1.nervix-headless.nervix.svc.cluster.local, URI:nervix://cluster/nervix/node/node-2\n")
+        self.assertEqual(deployment.subject_alt_names(output),
+                         "DNS:nervix-1.nervix-headless.nervix.svc.cluster.local,URI:nervix://cluster/nervix/node/node-2")
+        with self.assertRaises(ValueError):
+            deployment.subject_alt_names("No extensions in certificate\n")
+
+    def test_the_replacement_patch_carries_both_files_encoded(self) -> None:
+        patch = json.loads(deployment.replacement_patch("node-2", b"certificate", b"key"))
+        self.assertEqual(patch, [
+            {"op": "replace", "path": "/data/node-2.crt", "value": base64.b64encode(b"certificate").decode()},
+            {"op": "replace", "path": "/data/node-2.key", "value": base64.b64encode(b"key").decode()},
+        ])
+
+    def test_only_a_signal_the_operator_sent_to_the_renewed_pod_counts(self) -> None:
+        line = ("INFO nervix_k8s_operator::credential_reload: sent SIGHUP so that the node loads its renewed "
+                "interconnect credentials node=node-2 pod={pod} certificate_sha256=ab signals=1")
+        self.assertTrue(deployment.signalled_pod(line.format(pod="nervix-1"), "nervix-1"))
+        self.assertFalse(deployment.signalled_pod(line.format(pod="nervix-2"), "nervix-1"))
+        self.assertFalse(deployment.signalled_pod("INFO reconciled NervixCluster", "nervix-1"))
 
 
 if __name__ == "__main__":
