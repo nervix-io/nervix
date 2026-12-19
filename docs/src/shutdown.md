@@ -516,7 +516,12 @@ branch has a different endpoint: it drops the branch's retained rows and aggrega
 before the final checkpoint, so a later branch with the same key begins with an empty window.
 The lifecycle checkpoint carries each branch incarnation; window restore accepts retained state
 only from that same incarnation. A restarted owner resumes those incarnations before it accepts any
-input; see [Restoring Processor Branches](#restoring-processor-branches).
+input; see [Restoring Processor Branches](#restoring-processor-branches). A lifecycle checkpoint can
+be older than the windows its branches saved. The owner then resumes the incarnation that a key's
+present branch replaced, and leaves the present branch's window as it is: neither that incarnation's
+checkpoints nor its eviction publish over it. The present branch, which the owner builds again for
+the key's next record, continues the window it saved; see [The lifetimes of a branch
+key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key).
 
 The save ends with a confirmation pass. After a flush generation observes no work in motion, one
 more generation must also observe none, and no relay may have admitted or handed on a batch since
@@ -975,6 +980,19 @@ before its first lifecycle snapshot: an unparametrized deduplicator keeps droppi
 what its copy recorded. When no surviving node holds the lifecycle, every branch starts empty, and
 `SHOW CLUSTER STATUS` reports `state_recovery=reset` with `branch_lifecycle:missing_checkpoint` and
 `deduplicator:expired_branch_metadata` or `window_processor:expired_branch_metadata`.
+
+Some state a graph node keeps lives only in its owner's memory: nothing saves it and no replica
+copies it. It is the rows a reorderer holds, the records a correlator holds, the messages a
+`REQUIRED WAIT` retains, the records an emitter has not completed, the rows an Iceberg emitter
+staged for its next commit, and what an ingestor's `RATE LIMIT` still allows; [What Each Graph Node
+Keeps](control-plane.md#what-each-graph-node-keeps) lists them by kind. A forced recovery cannot
+continue any of them, whatever becomes of the replicated state, so the graph node starts without
+them. `SHOW CLUSTER STATUS` names each one the graph node keeps among the recovery's resets, with the
+cause `no_replica`: a reorderer whose replica continued its branch lifecycle and metrics reports
+`state_recovery=reset resets=reorderer_rows:no_replica`, and one that also lost those reports them
+beside it. The lost owner cannot say what it held, so the report claims no count, and a graph node
+that held nothing at that moment is reported the same way. A junction keeps no such state, so its
+recovery names none.
 
 ## Topology Cases
 

@@ -609,6 +609,9 @@ futures-channel = "0.3"
 futures-util = "0.3"
 globwalk = "0.9.1"
 gloo-net = "0.7"
+# The generated Cloud KMS gRPC messages and client, for the storage keys' Google Cloud KMS
+# authority. It enables tonic's code generation only, so the channel's TLS stays the workspace's.
+googleapis-tonic-google-cloud-kms-v1 = "0.46.0"
 governor = "0.10.4"
 h2 = "0.4.21"
 hdrhistogram = "7.5.4"
@@ -650,6 +653,7 @@ jaq-fmts = "0.1"
 jaq-json = "2"
 jaq-std = "3"
 jni = "0.22.4"
+lexical-core = "1"
 # The VM resolves time zone names only against the IANA database `jiff-tzdb` bundles, never against
 # the host, so every node running one build computes the same local times.
 jiff = { version = "0.2.35", default-features = false, features = ["std"] }
@@ -932,6 +936,9 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
 # The resolver service `hyper-util`'s connector resolves hosts through, implemented by nervix-dns.
 tower = { version = "0.5", default-features = false }
+# The storage keys' Google Cloud KMS authority sets each request's bearer authorization through its
+# maintained `auth` layer, which brings no cryptography into the product graph.
+tower-http = { version = "0.6.11", default-features = false }
 tower-service = "0.3"
 # Keep tonic/build on 0.13 for the workspace's Prost 0.13 API while selecting AWS-LC TLS.
 any_spawner = "0.3.0"
@@ -947,6 +954,7 @@ tonic = { version = "0.14.10", features = [
   "tls-aws-lc",
   "tls-webpki-roots",
 ] }
+tonic-prost = "0.14"
 tonic-types = "0.14"
 tracing = "0.1"
 tracing-opentelemetry = "0.32"
@@ -974,6 +982,13 @@ wat = "1.263"
 web-sys = "0.3"
 webpki-roots = "1"
 x509-parser = "0.18"
+# Google authentication for the storage keys' Google Cloud KMS authority, on a hyper client the
+# authority builds over the governed resolver. `service-account` is the feature that exposes the
+# metadata server's flow; `aws-lc-rs` gives rustls, which that feature needs, its AWS-LC provider.
+yup-oauth2 = { version = "12.1.2", default-features = false, features = [
+  "aws-lc-rs",
+  "service-account",
+] }
 zeroize = "1.9"
 zeromq = "0.4"
 

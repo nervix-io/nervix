@@ -324,9 +324,22 @@ fn an_aws_kms_document_records_its_key_arn_and_reads_back_exactly() {
     let with_tenant = edited(&|json| {
         json["authority"]["tenant"] = serde_json::json!("cdf37f86-f193-4da3-9a9d-24ea52da81c0");
     });
-    for refused in [without_arn, local_with_arn, with_tenant] {
-        assert_eq!(refused, Some(WrappedMetadataError::InvalidAwsKmsAuthority));
-    }
+    assert_eq!(
+        without_arn,
+        Some(WrappedMetadataError::InvalidAwsKmsAuthority)
+    );
+    assert_eq!(
+        local_with_arn,
+        Some(WrappedMetadataError::ForeignMember {
+            kind: AuthorityKind::Local
+        })
+    );
+    assert_eq!(
+        with_tenant,
+        Some(WrappedMetadataError::ForeignMember {
+            kind: AuthorityKind::AwsKms
+        })
+    );
     assert!(matches!(
         edited(&|json| json["authority"]["region"] = serde_json::json!("x")),
         Some(WrappedMetadataError::Syntax { .. })

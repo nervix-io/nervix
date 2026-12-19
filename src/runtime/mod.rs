@@ -627,7 +627,7 @@ use message_error_program::MessageErrorProgramScope;
 use nervix_connector::DomainOffsetPosition;
 pub(in crate::runtime) use nervix_models::IngestorMetadataDeclaration;
 use nervix_models::{DeduplicatorName, ReingestorName};
-pub(in crate::runtime) use node::RuntimeInner;
+pub(in crate::runtime) use node::{RuntimeInner, WeakRuntime};
 use planning::{
     ProcessorPlanBindingContext, bind_published_processor_plans,
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,

@@ -85,7 +85,7 @@ impl WrappedMetadata {
                 authority: association.authority().clone(),
             })
         })?;
-        let binding = Binding::derive(&generated.secret, &association);
+        let binding = Binding::derive(&generated.secret, &association, generated.wrapped.version());
         Ok(Self::new(association, generated.wrapped, binding))
     }
 
@@ -104,7 +104,7 @@ impl WrappedMetadata {
                     authority: association.authority().clone(),
                 })
             })?;
-        let binding = Binding::derive(secret, &association);
+        let binding = Binding::derive(secret, &association, wrapped.version());
         Ok(Self::new(association, wrapped, binding))
     }
 
@@ -130,7 +130,10 @@ impl WrappedMetadata {
                     authority: given.clone(),
                 })
             })?;
-        if !self.binding().binds(&secret, association) {
+        if !self
+            .binding()
+            .binds(&secret, association, self.wrapped().version())
+        {
             return Err(Report::new(ProvisioningError::BindingMismatch {
                 scope: association.scope().clone(),
                 authority: given,
@@ -160,6 +163,8 @@ pub struct Provisioner {
 }
 
 impl Provisioner {
+    /// A provisioner of the keys `config` declares. A remote key service is reached only once
+    /// [`Self::with_outward`] supplies the network to reach it through.
     #[must_use]
     pub fn new(config: ProvidersConfig) -> Self {
         Self {
