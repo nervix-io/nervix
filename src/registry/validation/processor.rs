@@ -32,10 +32,10 @@ use nervix_vm::{
 };
 use petgraph::prelude::NodeIndex;
 
-mod deduplicator_key;
+mod processor_key;
 mod sketch;
 
-use deduplicator_key::validate_deduplicator_key;
+use processor_key::validate_deduplicator_key;
 
 use crate::registry::{
     error::RegistryError,
