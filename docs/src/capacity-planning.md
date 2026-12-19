@@ -71,12 +71,16 @@ The bytes of a session have two parts:
   another 64 KiB, so the figure lags the pool by no more than that.
 
 The size of a model's file does not tell what its session holds. A matrix that the model both
-multiplies by and reads rows from is held twice, packed and as stored, and weights kept in a file of
-their own are not in the size of the `.onnx` file. Load the model in one branch and read its figure.
+multiplies by and reads rows from is held twice, packed and as stored. Weights kept in a file beside
+the `.onnx` file are not in its size, and a session holds a copy only of those that ONNX Runtime
+packs or rewrites. Load the model in one branch and read its figure.
 
 The figure leaves out:
 
 - the tensors a run computes while it runs, unless the session retains them;
+- weights kept in a file beside the `.onnx` file that ONNX Runtime reads as they are stored, such as
+  an embedding table. It maps that file instead of copying it, so all the sessions of a node share
+  its pages, and the operating system can take them back when memory runs short;
 - the state tensors the branch held when the pool was read: the ones it carries, which
   `state bytes:` reports, and the ones they had just replaced;
 - the pool's own index, about 3% of the memory the pool took;
