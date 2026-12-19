@@ -146,7 +146,7 @@ evidence = true
 features = ["testing"]
 id = "shared-pool-maintenance"
 kind = "libtest-each"
-marker = "runtime::shared_clients::tests::shared_pool_maintenance_ends_with_its_last_lease"
+marker = "runtime::shared_clients::tests::diagnostic_shared_pool_maintenance_ends_with_its_last_lease"
 package = "nervix-server"
 selections = [
   "deloxide",
@@ -167,7 +167,7 @@ selections = [
   "deloxide-stress",
   "deloxide-stress-restore",
 ]
-test = "runtime::shared_clients::tests::shared_pool_maintenance_ends_with_its_last_lease"
+test = "runtime::shared_clients::tests::diagnostic_shared_pool_maintenance_ends_with_its_last_lease"
 
 [[workload]]
 coverage = "The engine's selected blocking shard locks, concurrent key leases, exact rollback, global eviction, TTL removal and fresh keyed-store restoration; governor internals and atomic memory ordering are outside detector evidence."
