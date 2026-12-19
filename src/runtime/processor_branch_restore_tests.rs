@@ -19,12 +19,17 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
-        processor_branch_task::{ProcessorNodeChannels, run_processor_node_runtime},
+        processor_branch_task::{
+            PreparedProcessorBranch, ProcessorBranchLifetime, ProcessorBranchStopMode,
+            ProcessorBranchTask, ProcessorNodeChannels, run_processor_node_runtime,
+            stop_processor_branch_task,
+        },
         processor_partition_moves::{
             ClaimProgress, ClaimedKey, ProcessorPartitionMoves, ReleasedProcessorBranch,
         },
+        processor_template::RetainedStateOpening,
         window_state::{
-            WindowSnapshotLifetime, WindowSnapshotSchemas, decode_window_processor_snapshot,
+            WindowSnapshotSchemas, decode_window_processor_snapshot,
             encode_window_processor_snapshot,
         },
     },
@@ -340,7 +345,7 @@ impl OpenWindowFixture {
                 input: &input,
                 arguments: &arguments,
             },
-            WindowSnapshotLifetime::Branch(incarnation),
+            incarnation,
         )
         .await
         .expect("the published window decodes")?;
@@ -356,6 +361,50 @@ impl OpenWindowFixture {
             latencies.push(latency);
         }
         Some(latencies)
+    }
+
+    /// Build and start the branch of `key` in the lifetime `incarnation`, as a unit does that
+    /// restores the branch from its list (`Restored`) or builds it for a key it has no branch for
+    /// (`Appeared`).
+    async fn build_branch(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        key: &Option<BranchKey>,
+        lifetime: ProcessorBranchLifetime,
+        incarnation: u64,
+    ) -> ProcessorBranchTask {
+        PreparedProcessorBranch::prepare(
+            ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+            &self.template,
+            key.clone(),
+            lifetime,
+            incarnation,
+            &RetainedStateOpening::OnNodeExecutor,
+        )
+        .await
+        .expect("the window branch builds")
+        .start(VecDeque::new())
+    }
+
+    /// End the branch `task` runs for `key` in `mode`, as its unit ends it.
+    async fn end_branch(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        key: &Option<BranchKey>,
+        task: &ProcessorBranchTask,
+        mode: ProcessorBranchStopMode,
+    ) {
+        stop_processor_branch_task(
+            domain,
+            self.processor.clone(),
+            key,
+            task,
+            mode,
+            runtime.graceful_task_stop(),
+        )
+        .await;
     }
 
     fn input_batch(
@@ -1042,8 +1091,9 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
 /// on a task of its own. Here a window's build waits instead, because the test stores window state
 /// under the very lifetime the new branch is built for, so the build decodes it on the full bulk
 /// class. While the build waits the processor takes no new input and still names its branches for
-/// an inspection. A checkpoint follows the build, and once a place frees the branch installs, runs
-/// the input that waited for it and is named by the checkpoint and by every later inspection.
+/// an inspection. A checkpoint follows the build, and once a place frees the branch installs,
+/// continues the window its lifetime saved, runs the input that waited for it and is named by the
+/// checkpoint and by every later inspection.
 #[nervix_primitives::test]
 async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_inspections() {
     use nervix_models::StateInspectionBranchSelection as Selection;
@@ -1176,7 +1226,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
             if fixture
                 .published_latencies(&runtime, &domain, &alpha, 1)
                 .await
-                == Some(vec![20])
+                == Some(vec![10, 20])
             {
                 break;
             }
@@ -1184,7 +1234,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         }
     })
     .await
-    .expect("the new branch begins a fresh window and runs the input that waited for it");
+    .expect("the new branch continues its lifetime's window and runs the input that waited for it");
     processor.stop().await;
 }
 
@@ -1368,6 +1418,279 @@ async fn a_released_window_branch_its_partition_removes_leaves_no_rows() {
             .await,
         Some(vec![100]),
         "a branch that lives on keeps its window"
+    );
+}
+
+/// A crash can leave a processor's branch list older than the windows its branches saved: acme's
+/// present lifetime saved its open window, while the list still names the lifetime it replaced. The
+/// processor restores that former lifetime, and leaves the present lifetime's row where it is, for
+/// acme's present branch to continue from.
+#[nervix_primitives::test]
+async fn a_stale_branch_list_leaves_the_present_branchs_window_alone() {
+    const REPLACED: u64 = 4;
+    const PRESENT: u64 = 5;
+    let fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    let acme = string_branch_key("tenant", "acme");
+    fixture
+        .store_checkpoints(
+            &runtime,
+            &domain,
+            5,
+            &[OpenBranch {
+                key: acme.clone(),
+                incarnation: PRESENT,
+                latency: 10,
+            }],
+        )
+        .await;
+    let stale = encode_branch_lru_snapshot(&[BranchSnapshotEntry {
+        key: acme.clone(),
+        last_ingestion: Timestamp::from_unix_nanos(1_000),
+        incarnation: REPLACED,
+    }])
+    .expect("a current branch lifecycle encodes");
+    let lifecycle = branch_lru_placement(&runtime, &domain, &fixture.template)
+        .expect("the window processor's lifecycle is placed");
+    runtime
+        .inner
+        .state_store
+        .clone()
+        .expect("the runtime has a state store")
+        .persist_latest_snapshot(&lifecycle, 6, &stale)
+        .expect("the stale branch lifecycle is stored");
+    runtime.inner.domain_routings.remove(&domain);
+
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
+    processor
+        .checkpoint()
+        .await
+        .expect("the processor checkpoints its branches");
+    processor.stop().await;
+
+    let replaced = fixture
+        .published_latencies(&runtime, &domain, &acme, REPLACED)
+        .await;
+    let present = fixture
+        .published_latencies(&runtime, &domain, &acme, PRESENT)
+        .await;
+    assert_eq!(
+        (present, replaced),
+        (Some(vec![10]), None),
+        "the rows the present lifetime saved outlive a unit that restored the former one"
+    );
+}
+
+/// A unit restored from a list of branches older than acme's present lifetime builds the present
+/// branch again when acme's next record arrives, as for a key it has no branch for. The branch
+/// continues the window its own lifetime saved rather than starting over.
+#[nervix_primitives::test]
+async fn a_branch_built_again_for_its_key_continues_the_window_its_lifetime_saved() {
+    const PRESENT: u64 = 5;
+    let fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    let acme = string_branch_key("tenant", "acme");
+    fixture
+        .store_checkpoints(
+            &runtime,
+            &domain,
+            5,
+            &[OpenBranch {
+                key: acme.clone(),
+                incarnation: PRESENT,
+                latency: 10,
+            }],
+        )
+        .await;
+
+    let branch = fixture
+        .build_branch(
+            &runtime,
+            &domain,
+            &acme,
+            ProcessorBranchLifetime::Appeared,
+            PRESENT,
+        )
+        .await;
+    fixture
+        .end_branch(
+            &runtime,
+            &domain,
+            &acme,
+            &branch,
+            ProcessorBranchStopMode::Detach,
+        )
+        .await;
+
+    assert_eq!(
+        fixture
+            .published_latencies(&runtime, &domain, &acme, PRESENT)
+            .await,
+        Some(vec![10]),
+        "the present branch started over instead of continuing the window it saved"
+    );
+}
+
+/// A partition that lost its list of branches numbers them anew, so a branch built for a key
+/// withdraws the window any other lifetime of the key saved, a later number included, and starts
+/// empty.
+#[nervix_primitives::test]
+async fn a_branch_built_for_a_key_withdraws_the_window_another_lifetime_saved() {
+    const RENUMBERED: u64 = 4;
+    const ENDED: u64 = 7;
+    let fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    let acme = string_branch_key("tenant", "acme");
+    fixture
+        .store_checkpoints(
+            &runtime,
+            &domain,
+            5,
+            &[OpenBranch {
+                key: acme.clone(),
+                incarnation: ENDED,
+                latency: 10,
+            }],
+        )
+        .await;
+
+    let branch = fixture
+        .build_branch(
+            &runtime,
+            &domain,
+            &acme,
+            ProcessorBranchLifetime::Appeared,
+            RENUMBERED,
+        )
+        .await;
+    fixture
+        .end_branch(
+            &runtime,
+            &domain,
+            &acme,
+            &branch,
+            ProcessorBranchStopMode::Detach,
+        )
+        .await;
+
+    let ended = fixture
+        .published_latencies(&runtime, &domain, &acme, ENDED)
+        .await;
+    let created = fixture
+        .published_latencies(&runtime, &domain, &acme, RENUMBERED)
+        .await;
+    assert_eq!(
+        (created, ended),
+        (Some(Vec::new()), None),
+        "a created branch left the window of a lifetime that has ended"
+    );
+}
+
+/// The partition removes the lifetime a stale list restored. Its removal leaves the window acme's
+/// present lifetime saved, and the present branch continues from it.
+#[nervix_primitives::test]
+async fn removing_a_stale_lifetime_leaves_the_window_the_present_one_saved() {
+    const REPLACED: u64 = 4;
+    const PRESENT: u64 = 5;
+    let fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    let acme = string_branch_key("tenant", "acme");
+    fixture
+        .store_checkpoints(
+            &runtime,
+            &domain,
+            5,
+            &[OpenBranch {
+                key: acme.clone(),
+                incarnation: PRESENT,
+                latency: 10,
+            }],
+        )
+        .await;
+
+    let stale = fixture
+        .build_branch(
+            &runtime,
+            &domain,
+            &acme,
+            ProcessorBranchLifetime::Restored,
+            REPLACED,
+        )
+        .await;
+    fixture
+        .end_branch(
+            &runtime,
+            &domain,
+            &acme,
+            &stale,
+            ProcessorBranchStopMode::Evict,
+        )
+        .await;
+
+    let replaced = fixture
+        .published_latencies(&runtime, &domain, &acme, REPLACED)
+        .await;
+    let present = fixture
+        .published_latencies(&runtime, &domain, &acme, PRESENT)
+        .await;
+    assert_eq!(
+        (present, replaced),
+        (Some(vec![10]), None),
+        "the removal of the replaced lifetime cost the present one its window"
+    );
+}
+
+/// A branch the partition removes takes its window with it: its last copy holds no row.
+#[nervix_primitives::test]
+async fn a_removed_branch_withdraws_the_window_it_saved() {
+    const LIFETIME: u64 = 5;
+    let fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    let acme = string_branch_key("tenant", "acme");
+    fixture
+        .store_checkpoints(
+            &runtime,
+            &domain,
+            5,
+            &[OpenBranch {
+                key: acme.clone(),
+                incarnation: LIFETIME,
+                latency: 10,
+            }],
+        )
+        .await;
+
+    let branch = fixture
+        .build_branch(
+            &runtime,
+            &domain,
+            &acme,
+            ProcessorBranchLifetime::Restored,
+            LIFETIME,
+        )
+        .await;
+    fixture
+        .end_branch(
+            &runtime,
+            &domain,
+            &acme,
+            &branch,
+            ProcessorBranchStopMode::Evict,
+        )
+        .await;
+
+    assert_eq!(
+        fixture
+            .published_latencies(&runtime, &domain, &acme, LIFETIME)
+            .await,
+        Some(Vec::new()),
+        "a removed branch's rows outlive it"
     );
 }
 

@@ -1538,6 +1538,9 @@ fn http_polling_ingestor(method: &str) -> CreateIngestor {
         method: method.to_string(),
         headers: Vec::new(),
         max_body_size: None,
+        responses: nervix_models::HttpResponseRules::every_status(
+            nervix_models::HttpResponseOutcome::Retry,
+        ),
         every: "1s"
             .parse()
             .expect("the fixture cadence is a positive duration"),

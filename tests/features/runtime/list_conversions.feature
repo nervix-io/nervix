@@ -101,8 +101,8 @@ Feature: List conversions
       "id":"malformed" | "counts":[4.0,5.0,6.0] | "counts_converted":true | "grid":[[1.0,1.0],[1.0,1.0]] | "grid_rows":[[1,1],[1,1]] | "triple":[4,5,6] | "triple_converted":true | "numbers_converted":false
       "id":"fits" | "route":"strict" | "triple":[1,2,3] | "triple_converted":true | "numbers":[7,8] | "numbers_explicit":[7,8]
       "id":"missing" | "route":"strict" | "triple_converted":false | "numbers":[] | "numbers_explicit":[]
-      "input_id":"short" | cast_failed: cannot cast a list of length 2 to an ARRAY of length 3
-      "input_id":"malformed" | cast_failed: cannot cast list element to Int64
+      "input_id":"short" | cast_failed: CAST list of length 2 does not fit an ARRAY of length 3
+      "input_id":"malformed" | cast_failed: PARSE list element: text 'x' is not an integer
       """
     When these Plexus commands are executed on the leader node
       """
@@ -201,7 +201,7 @@ Feature: List conversions
       "id":"tolerant-valid" | "total":6 | "converted":true
       "id":"tolerant-invalid" | "converted":false
       "id":"strict-valid" | "total":15 | "converted":true
-      "input_id":"strict-invalid" | cast_failed: cannot cast a list of length 1 to an ARRAY of length 3
+      "input_id":"strict-invalid" | cast_failed: CAST list of length 1 does not fit an ARRAY of length 3
       "id":"unselected" | "total":-1 | "converted":true
       """
 

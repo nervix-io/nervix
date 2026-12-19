@@ -13,6 +13,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::num::NonZeroUsize;
+
 use arrow_array::{ArrayRef, BooleanArray, FixedSizeListArray, Int64Array, ListArray, StringArray};
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, FieldRef, Schema};
@@ -21,7 +23,7 @@ use nervix_primitives::sync::StdArc;
 use super::execute_program_sync;
 use crate::{
     CastTarget, CompileBinding, CompileError, CompileOptions, CompiledProgram, ConversionKind,
-    InstructionKind, SchemaSensitivity, SideErrorReason, TypedArray, TypedBatch,
+    Disclosure, InstructionKind, SchemaSensitivity, SideErrorReason, TypedArray, TypedBatch,
     compile_program_with_options_for_bindings,
     compile_program_with_options_for_bindings_with_sensitivity, program::CastFailure,
     test_support::parse_program,
@@ -248,6 +250,7 @@ fn a_conditional_arm_reports_the_failures_of_only_the_rows_it_selects() {
         [(
             1,
             SideErrorReason::ListCastLengthMismatch {
+                operation: ConversionKind::Cast,
                 expected: 2,
                 found: 1,
             }
@@ -564,6 +567,8 @@ fn convert_both(
             .convert(
                 TypedArray::Generic(StdArc::clone(column)),
                 on_failure,
+                Disclosure::Shown,
+                NonZeroUsize::MIN,
                 &mut errors,
                 PROPERTY_SPAN,
             )
@@ -704,6 +709,8 @@ fn bolero_list_conversions_equal_the_scalar_conversion_of_each_element() {
                         elements,
                         target_register,
                         CastFailure::Error,
+                        Disclosure::Shown,
+                        NonZeroUsize::MIN,
                         &mut scalar_errors,
                         PROPERTY_SPAN,
                     )
@@ -722,10 +729,20 @@ fn bolero_list_conversions_equal_the_scalar_conversion_of_each_element() {
                             converted.is_null(index),
                             "a list with a failed element is null"
                         );
+                        // The list reports its first failing element's own reason, marked as a list
+                        // element.
+                        let first_failure = scalar_errors
+                            .iter()
+                            .flatten()
+                            .next()
+                            .map(|error| error.reason.clone());
+                        let Some(SideErrorReason::Conversion(first_failure)) = first_failure else {
+                            panic!("a failed element records its conversion failure");
+                        };
                         let expected = match on_failure {
-                            CastFailure::Error => vec![SideErrorReason::ListElementCastFailed {
-                                target: target_register,
-                            }],
+                            CastFailure::Error => {
+                                vec![SideErrorReason::Conversion(first_failure.in_list())]
+                            }
                             CastFailure::Null => Vec::new(),
                         };
                         assert_eq!(reasons, expected);
@@ -824,6 +841,7 @@ fn bolero_vecs_of_another_length_than_the_array_fail_their_rows() {
                         assert!(converted.is_null(index), "a list of another length is null");
                         let expected = match on_failure {
                             CastFailure::Error => vec![SideErrorReason::ListCastLengthMismatch {
+                                operation: ConversionKind::Cast,
                                 expected: size,
                                 found,
                             }],
@@ -833,8 +851,15 @@ fn bolero_vecs_of_another_length_than_the_array_fail_their_rows() {
                         continue;
                     }
                     let elements = ElementPair::IntegerToItself.elements(&rows[row]);
-                    let expected = arrow_cast::cast(&elements, &target_element)
-                        .expect("I64 converts to F64 and to itself");
+                    let target_register = crate::RegisterType::from_data_type(&target_element)
+                        .expect("F64 and I64 have register types");
+                    let elements = TypedArray::try_from_array_ref(elements)
+                        .expect("I64 elements have a register type");
+                    let expected =
+                        crate::conversion::convert(&elements, target_register, NonZeroUsize::MIN)
+                            .expect("I64 converts to F64 and to itself")
+                            .column
+                            .into_array_ref();
                     assert!(converted.is_valid(index));
                     assert_eq!(slot(&converted, index).as_ref(), expected.as_ref());
                     assert!(reasons.is_empty());

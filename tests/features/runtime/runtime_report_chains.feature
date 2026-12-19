@@ -17,7 +17,7 @@ Feature: Runtime report chains
         'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR cadence_reader
-        FROM cadence_http METHOD 'GET' EVERY 1d
+        FROM cadence_http METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1d
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING cadence_codec
         TIMESTAMP NOW
         TO cadence_records

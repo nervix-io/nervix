@@ -15,6 +15,7 @@ use nervix_primitives::sync::StdArc;
 use crate::{
     batch::TypedArray,
     cast::{CastTarget, ConversionKind},
+    conversion::Disclosure,
     datetime::UnitLength,
     error::{CompileError, CompileErrorCode, SideErrorReason},
     ip_address::{self, IpNetwork, NetworkSource},
@@ -50,6 +51,8 @@ struct ColumnBinding {
     data_type: DataType,
     nullable: bool,
     sensitive: bool,
+    /// What a conversion error shows of the field's value.
+    disclosure: Disclosure,
     value: ColumnValue,
 }
 
@@ -95,6 +98,9 @@ pub struct CompileBinding {
     pub sensitivity: SchemaSensitivity,
     pub readable: bool,
     pub writable: bool,
+    /// Whether the binding's caller declared its sensitivity. A conversion error shows no value
+    /// of a binding whose sensitivity was never declared.
+    sensitivity_declared: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -149,6 +155,7 @@ impl CompileBinding {
             sensitivity: SchemaSensitivity::default(),
             readable: true,
             writable: true,
+            sensitivity_declared: false,
         }
     }
 
@@ -159,6 +166,7 @@ impl CompileBinding {
             sensitivity: SchemaSensitivity::default(),
             readable: false,
             writable: true,
+            sensitivity_declared: false,
         }
     }
 
@@ -169,6 +177,7 @@ impl CompileBinding {
             sensitivity: SchemaSensitivity::default(),
             readable: true,
             writable: false,
+            sensitivity_declared: false,
         }
     }
 
@@ -179,12 +188,27 @@ impl CompileBinding {
             sensitivity: SchemaSensitivity::default(),
             readable: true,
             writable: false,
+            sensitivity_declared: false,
         }
     }
 
+    /// The binding with `sensitivity` declared for its fields: every field it names is sensitive
+    /// and every other one is not, so a conversion error shows the value of a field it does not
+    /// name.
     pub fn with_sensitivity(mut self, sensitivity: SchemaSensitivity) -> Self {
         self.sensitivity = sensitivity;
+        self.sensitivity_declared = true;
         self
+    }
+
+    /// What a conversion error shows of `field_name`'s value: nothing for a sensitive field or one
+    /// whose sensitivity the binding's caller never declared.
+    fn disclosure(&self, field_name: &str) -> Disclosure {
+        if self.sensitivity_declared && !self.sensitivity.is_sensitive(field_name) {
+            Disclosure::Shown
+        } else {
+            Disclosure::Withheld
+        }
     }
 }
 
@@ -901,6 +925,7 @@ impl Compiler {
                         data_type: field.data_type().clone(),
                         nullable: field.is_nullable(),
                         sensitive: binding.sensitivity.is_sensitive(field.name()),
+                        disclosure: binding.disclosure(field.name()),
                         value,
                     },
                 );
@@ -1109,6 +1134,9 @@ impl Compiler {
                         data_type: field.data_type().clone(),
                         nullable: true,
                         sensitive: output_sensitivity.is_sensitive(field.name()),
+                        // An uninitialized field holds no value until an assignment gives it one,
+                        // which then carries what its own expression discloses.
+                        disclosure: Disclosure::Withheld,
                         value: ColumnValue::Uninitialized,
                     });
             }
@@ -1939,6 +1967,72 @@ impl Compiler {
         }
     }
 
+    /// What a conversion error shows of `expr`'s value: its value is shown only when every field it
+    /// reads discloses its own, or when it leaks its value explicitly.
+    fn expr_disclosure(&self, expr: &SpannedExpr) -> error_stack::Result<Disclosure, CompileError> {
+        match &expr.inner {
+            Expr::Literal(_) => Ok(Disclosure::Shown),
+            Expr::FieldRef(field_ref) => {
+                let binding = self.validate_field_ref(field_ref, expr.span)?;
+                Ok(binding.disclosure)
+            }
+            Expr::InternalFieldRef(field_ref) => {
+                let binding = self.validate_internal_field_ref(field_ref, expr.span)?;
+                Ok(binding.disclosure)
+            }
+            Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => self.expr_disclosure(expr),
+            Expr::Binary { left, right, .. } => Ok(self
+                .expr_disclosure(left)?
+                .and(self.expr_disclosure(right)?)),
+            Expr::Call { function, args } => {
+                if let FunctionName::LeakSensitive = function {
+                    self.leak_sensitive_arg(args, expr.span)?;
+                    return Ok(Disclosure::Shown);
+                }
+                self.exprs_disclosure(args)
+            }
+            Expr::Case {
+                operand,
+                branches,
+                else_result,
+            } => {
+                let mut disclosure = Disclosure::Shown;
+                if let Some(operand) = operand {
+                    disclosure = disclosure.and(self.expr_disclosure(operand)?);
+                }
+                for branch in branches {
+                    disclosure = disclosure
+                        .and(self.expr_disclosure(&branch.when)?)
+                        .and(self.expr_disclosure(&branch.result)?);
+                }
+                if let Some(else_result) = else_result {
+                    disclosure = disclosure.and(self.expr_disclosure(else_result)?);
+                }
+                Ok(disclosure)
+            }
+            Expr::Membership { operand, set } => Ok(self
+                .expr_disclosure(operand)?
+                .and(self.exprs_disclosure(set)?)),
+            Expr::Between { operand, low, high } => Ok(self
+                .expr_disclosure(operand)?
+                .and(self.expr_disclosure(low)?)
+                .and(self.expr_disclosure(high)?)),
+            Expr::Json { document, .. } => self.expr_disclosure(document),
+        }
+    }
+
+    /// What a conversion error shows of a value computed from every expression of `exprs`.
+    fn exprs_disclosure(
+        &self,
+        exprs: &[SpannedExpr],
+    ) -> error_stack::Result<Disclosure, CompileError> {
+        let mut disclosure = Disclosure::Shown;
+        for expr in exprs {
+            disclosure = disclosure.and(self.expr_disclosure(expr)?);
+        }
+        Ok(disclosure)
+    }
+
     fn validate_assignment_expr(
         &self,
         field_name: &str,
@@ -2234,6 +2328,7 @@ impl Compiler {
                 let target = CastTarget::between(&input_type, data_type, *kind).verified(
                     "type inference above accepted only conversions this pair of types takes",
                 );
+                let disclosure = self.expr_disclosure(inner)?;
                 let dst = self.alloc_temp(target.register_type());
                 self.emit(
                     InstructionKind::Cast {
@@ -2241,6 +2336,7 @@ impl Compiler {
                         input,
                         target,
                         on_failure: *on_failure,
+                        disclosure,
                     },
                     expr.span,
                 );
@@ -3938,6 +4034,8 @@ pub fn infer_set_expr_types_for_bindings_with_udfs(
                 data_type: data_type.clone(),
                 nullable,
                 sensitive,
+                // Type inference compiles no conversion, so nothing reads this disclosure.
+                disclosure: Disclosure::Withheld,
                 value: ColumnValue::Unsupported,
             },
         );
@@ -4029,6 +4127,14 @@ pub fn compile_program_with_options_for_bindings_with_sensitivity(
             options.allow_sensitive_output,
         )?;
         let nullable = compiler.expr_may_be_null(expr)?;
+        // The field holds exactly the assigned value from here on, so it shows what that value
+        // shows, and nothing at all when it is a sensitive field.
+        let field_disclosure = if field_sensitive {
+            Disclosure::Withheld
+        } else {
+            Disclosure::Shown
+        };
+        let disclosure = field_disclosure.and(compiler.expr_disclosure(expr)?);
         let previous_binding = compiler.validate_field_ref(field_ref, expr.span)?.clone();
         let fallback = match previous_binding.value {
             ColumnValue::Initialized(reg) => AssignmentFallback::Register(reg),
@@ -4061,6 +4167,7 @@ pub fn compile_program_with_options_for_bindings_with_sensitivity(
                 data_type: field.data_type().clone(),
                 nullable,
                 sensitive: field_sensitive,
+                disclosure,
                 value: ColumnValue::Initialized(reg),
             },
         );

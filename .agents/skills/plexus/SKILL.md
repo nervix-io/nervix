@@ -698,6 +698,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   - write `NOT (a > b)` to negate a comparison and `CAST::<I8>(-128)` to convert a negative value;
   - `CAST` changes a type and `PARSE` reads text. Their `TRY_` forms yield null on conversion
     failure. Omit `::<TYPE>` only for the full value or conditional result of a declared assignment.
+    Both are strict: a value converts only when nothing is lost, so round a fraction with
+    `floor`, `ceil`, `trunc` or `round` before casting it to an integer, cast only `0` or `1` to
+    `BOOL`, and expect a float out of range, untrimmed text and `t`/`yes` booleans to fail. The error
+    shows the value unless the operand reads a sensitive field.
     See [Conversions](../../../docs/src/filter-map-functions.md#conversions);
   - `SUM`, `AVG`, `sum`, and `mean` return the type of the field they fill, or the type written
     after the name in a filter, an operand, or an argument (`SUM::<I64>(input.small) > 1000`). A
@@ -960,6 +964,19 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   wait it bounds. Read `Ingestors` or
   `Emitters` → `Client Deadlines`, and `Connector Capabilities` for each entity's waits and what
   bounds them.
+- An `HTTP REQUEST` emitter or polling ingestor always says what each answer means with ordered
+  `ON RESPONSE` arms, written after `HEADERS` (after `MAX BODY SIZE` on the ingestor) and ending
+  with `ON RESPONSE ANY <outcome>`; there is no built-in status table. An arm names exact statuses
+  or whole hundreds (`409`, `4xx`, comma-separated) and one outcome: `OK`, `RETRY`,
+  `MISCONFIGURED`, `REFUSED` or `REFUSED AS DESTINATION LIMIT`. The first arm naming a status
+  decides, so put an exact status before its hundred; an arm an earlier one already covers is
+  refused. For example `ON RESPONSE 2xx, 409 OK ON RESPONSE 404 MISCONFIGURED ON RESPONSE 408,
+  429, 5xx RETRY ON RESPONSE ANY REFUSED`. A refused emitter record or refused poll is a `refused`
+  (or `destination_limit`) error with the status as `error.external_code`; a poll's refusal reaches
+  the ingestor's own error arms with operation `poll` and the body as `error.payload`. A connection
+  or TLS failure never reaches the arms and stays transient. `ALTER … SET ON RESPONSE …` restates
+  the whole list; see [Emitters](../../../docs/src/emitters.md#http-response-arms) and
+  [HTTP Poll Responses](../../../docs/src/ingestors.md#http-poll-responses).
 - For HTTP polling, keep a credential out of the statement: `SHOW CREATE` prints a `HEADERS` literal.
   Declare a `secret.<name>` key on the `HTTP` client and write
   `'authorization' = CLIENT SECRET 'secret.<name>'`; see
@@ -976,8 +993,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   and the producer's `queue.buffering.max.kbytes`. Lower them on a node that runs many such
   entities; each entity's manual lists its buffers and the key that bounds each one.
 - For an HTTP emitter, write `CREATE HTTP REQUEST EMITTER <name> FROM <relay> TO <client> METHOD
-  '<method>' PATH '<path>' [HEADERS { … }] MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>`
-  followed by exactly one of `ENCODE USING <codec>` or `WITHOUT BODY`. `METHOD` and `PATH` are
+  '<method>' PATH '<path>' [HEADERS { … }] ON RESPONSE <statuses> <outcome> … ON RESPONSE ANY
+  <outcome> MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>` followed by exactly one of
+  `ENCODE USING <codec>` or `WITHOUT BODY`. `METHOD` and `PATH` are
   string literals and `HEADERS` has the polling ingestor's form, so the statement fixes the head of
   every request and a record supplies only the body: send different paths through separate emitters
   with their own `WHERE`. Do not add an ACK window, `ACK TIMEOUT`, `NO ACK`, `BATCH` or

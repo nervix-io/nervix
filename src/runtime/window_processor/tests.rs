@@ -1223,7 +1223,7 @@ async fn linear_histogram_delay_retains_removed_step_values_until_expired() {
             input: &window.input_schema.arrow_schema(),
             arguments: &arguments,
         },
-        super::super::window_state::WindowSnapshotLifetime::Branch(window.state.incarnation),
+        window.state.incarnation,
     )
     .await
     .assured("the same histogram plan opens its sealed state")

@@ -6,10 +6,12 @@ use strum::IntoStaticStr;
 use thiserror::Error;
 
 use crate::{
+    cast::ConversionKind,
+    conversion::ConversionFailure,
     datetime::{UnreadableText, Zone},
     extremum::ClampBoundsDefect,
     ip_address::{IpFamily, NetworkDefect},
-    ir::{RegisterRef, RegisterType},
+    ir::RegisterRef,
     json::JsonDefect,
     list_statistics::FloatListStatistic,
     program::Span,
@@ -68,15 +70,20 @@ pub enum SideErrorReason {
     /// A statistic over one list whose list holds a value that is not finite.
     #[error("{0} input contains a non-finite element")]
     NonFiniteListElement(FloatListStatistic),
-    #[error("cannot cast value to {target}")]
-    CastFailed { target: RegisterType },
-    /// A list element that the conversion of its type cannot convert, which fails its whole list,
-    /// since a list holds no null element.
-    #[error("cannot cast list element to {target}")]
-    ListElementCastFailed { target: RegisterType },
+    /// A value a `CAST` or `PARSE` did not convert, or a list element whose failure fails its whole
+    /// list, with the value where the operand discloses it.
+    #[error("{0}")]
+    Conversion(ConversionFailure),
     /// A `VEC` converted to an `ARRAY` whose length it does not hold.
-    #[error("cannot cast a list of length {found} to an ARRAY of length {expected}")]
-    ListCastLengthMismatch { expected: usize, found: usize },
+    #[error(
+        "{} list of length {found} does not fit an ARRAY of length {expected}",
+        .operation.plexus_name()
+    )]
+    ListCastLengthMismatch {
+        operation: ConversionKind,
+        expected: usize,
+        found: usize,
+    },
     #[error("invalid regular expression: {0}")]
     InvalidRegularExpression(regex::Error),
     /// A datetime builtin whose result lies outside the signed Unix-nanosecond range.
@@ -186,8 +193,7 @@ impl SideErrorReason {
             | Self::InvalidIpNetwork(_) => ErrorCode::InvalidArgument,
             Self::InvalidBytesEncoding(_)
             | Self::InvalidUtf8Bytes
-            | Self::CastFailed { .. }
-            | Self::ListElementCastFailed { .. }
+            | Self::Conversion(_)
             | Self::ListCastLengthMismatch { .. }
             | Self::UnreadableDatetime(_)
             | Self::UnreadableIpAddress
@@ -815,6 +821,13 @@ pub enum RuntimeError {
     },
     #[error("injected function '{function}' failed: {message}")]
     InjectedFunctionFailed { function: String, message: String },
+    /// A conversion between two types no conversion joins, which validation refuses before any
+    /// program runs.
+    #[error("no conversion converts {value:?} to {target:?}")]
+    UnsupportedConversion { value: DataType, target: DataType },
+    /// A batch whose values written as text exceed the 2 GiB one STRING column holds.
+    #[error("CAST to STRING of {rows} messages exceeds the text one STRING column holds")]
+    ConvertedTextTooLarge { rows: usize },
     /// A batch whose formatted datetimes could exceed the 2 GiB of text one STRING column holds.
     #[error(
         "format_datetime values for {rows} messages of up to {longest} bytes each could exceed \
@@ -1072,25 +1085,30 @@ mod tests {
             ErrorCode::Overflow
         );
 
-        let cast = SideErrorReason::CastFailed {
-            target: RegisterType::Int64,
-        };
-        assert_eq!(cast.to_string(), "cannot cast value to Int64");
+        let conversion = crate::conversion::convert_constant(
+            &crate::TypedArray::Int64(arrow_array::Int64Array::from(vec![300])),
+            RegisterType::UInt8,
+        )
+        .expect_err("300 does not fit U8");
+        let cast = SideErrorReason::Conversion(conversion.clone());
+        assert_eq!(cast.to_string(), "CAST number 300 does not fit U8");
         assert_eq!(cast.code(), ErrorCode::CastFailed);
 
-        let element = SideErrorReason::ListElementCastFailed {
-            target: RegisterType::Float32,
-        };
-        assert_eq!(element.to_string(), "cannot cast list element to Float32");
+        let element = SideErrorReason::Conversion(conversion.in_list());
+        assert_eq!(
+            element.to_string(),
+            "CAST list element: number 300 does not fit U8"
+        );
         assert_eq!(element.code(), ErrorCode::CastFailed);
 
         let length = SideErrorReason::ListCastLengthMismatch {
+            operation: crate::ConversionKind::Parse,
             expected: 64,
             found: 3,
         };
         assert_eq!(
             length.to_string(),
-            "cannot cast a list of length 3 to an ARRAY of length 64"
+            "PARSE list of length 3 does not fit an ARRAY of length 64"
         );
         assert_eq!(length.code(), ErrorCode::CastFailed);
 
