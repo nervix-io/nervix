@@ -2147,6 +2147,21 @@ impl Cluster {
         Ok(())
     }
 
+    /// Rewrite the cluster's hosts file so it gives `node_id`'s name the address the node listens
+    /// on now, as after it moved behind its name. The nodes read the file again only when they are
+    /// asked to reload their files.
+    pub(crate) fn name_node_in_hosts_file(&self, node_id: &str) -> io::Result<()> {
+        let Some(dns) = &self.dns else {
+            return Err(io::Error::other(
+                "only a cluster addressed by names has a hosts file to rewrite",
+            ));
+        };
+        let handle = self.nodes.get(node_id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("unknown node '{node_id}'"))
+        })?;
+        dns.name_in_hosts_file(node_id, handle.spec.interconnect_ip)
+    }
+
     /// Answer `node_id`'s name with `answer` in place of its address.
     pub(crate) fn answer_node_name(&self, node_id: &str, answer: FixtureAnswer) -> io::Result<()> {
         let Some(dns) = &self.dns else {

@@ -355,8 +355,15 @@ log shows no reload signal and the operator's log shows no SIGHUP sent to its po
 catches SIGHUP must log `node file reload applied` with `changed=interconnect credentials`. The
 check then deletes that cluster with its volumes. After the bootstrap replacement on the tested
 image, it renews `node-2` the same way and requires the reload the operator's SIGHUP starts, the
-condition, the same pods and membership. Only the renewed certificate is ever read from the Secret;
-no private key leaves the cluster.
+condition, the same pods and membership. It then gives `node-2` credentials that the node refuses
+and that the operator keeps: a certificate the cluster's authority signs with the node's exact names
+and a long validity but only the server-auth purpose. The operator signals the node, and the node
+logs `node file reload refused` naming its interconnect credentials and keeps its certificate. The
+operator reports `NotAdopted` and signals the node again a minute later. The check then removes
+those credentials. The operator issues valid ones, and the node applies them, with the same pods and
+membership. To sign the refused certificate, the check reads the test cluster's authority key into
+a private temporary directory, which it deletes. It writes the replacement into a file of that
+directory and never passes a private key on a command line or keeps one among its artifacts.
 
 While it waits, the check reads the deployment's pods. A container that ends with status 2, which
 the server uses only when it refuses its command line, ends the check at once: the same command line

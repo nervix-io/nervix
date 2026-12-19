@@ -195,6 +195,10 @@ pub(crate) enum ServerProcessOption {
     /// interconnect authority issues into its root, which a scenario can renew while the process
     /// runs. The fixture's own clients trust that authority.
     RenewableGrpcTls,
+    /// `--web-console-https-listen-addr` on `port`, with a certificate the process's own
+    /// interconnect authority issues into its root, which a scenario can renew while the process
+    /// runs.
+    RenewableWebConsoleTls { port: u16 },
     /// Nothing in the environment turns ONNX Runtime's telemetry off, so only the server itself
     /// can: every variable with which the library turns it off on its own is removed. The library
     /// keeps any telemetry state in the process's own cache directory,
@@ -338,7 +342,7 @@ impl ServerProcessOption {
                     .arg(tls_directory.join("node-key.pem"));
             }
             Self::RenewableGrpcTls => {
-                let files = ClientSessionTlsFiles::under(root);
+                let files = ListenerTlsFiles::under(root, CLIENT_SESSION_TLS_DIRECTORY);
                 command
                     .arg("--client-session-grpc-server-transport-mode")
                     .arg("https")
@@ -349,6 +353,16 @@ impl ServerProcessOption {
                     .arg("--client-session-grpc-server-tls-cert")
                     .arg(files.certificate)
                     .arg("--client-session-grpc-server-tls-key")
+                    .arg(files.private_key);
+            }
+            Self::RenewableWebConsoleTls { port } => {
+                let files = ListenerTlsFiles::under(root, WEB_CONSOLE_TLS_DIRECTORY);
+                command
+                    .arg("--web-console-https-listen-addr")
+                    .arg(loopback(*port))
+                    .arg("--web-console-tls-cert")
+                    .arg(files.certificate)
+                    .arg("--web-console-tls-key")
                     .arg(files.private_key);
             }
             Self::OnnxRuntimeTelemetryLeftToServer => {
@@ -386,7 +400,12 @@ impl GrpcTransport {
             .iter()
             .any(|option| matches!(option, ServerProcessOption::RenewableGrpcTls));
         if renewable {
-            ClientSessionTlsFiles::issue(certificate_authority, node_id, root)?;
+            ListenerTlsFiles::issue(
+                certificate_authority,
+                node_id,
+                root,
+                CLIENT_SESSION_TLS_DIRECTORY,
+            )?;
             return Ok(Self::Tls {
                 authority: certificate_authority.path.clone(),
             });
@@ -405,36 +424,45 @@ impl GrpcTransport {
 /// The directory under a process's root that holds its renewable session certificate.
 const CLIENT_SESSION_TLS_DIRECTORY: &str = "client-session-tls";
 
-/// Where a process with a renewable session certificate reads it.
-struct ClientSessionTlsFiles {
+/// The directory under a process's root that holds its renewable web console certificate.
+const WEB_CONSOLE_TLS_DIRECTORY: &str = "web-console-tls";
+
+/// Where a process with a renewable listener certificate reads it.
+struct ListenerTlsFiles {
     certificate: PathBuf,
     private_key: PathBuf,
 }
 
-impl ClientSessionTlsFiles {
-    /// The files under `root`, where [`Self::issue`] wrote them.
-    fn under(root: &Path) -> Self {
-        let directory = root.join(CLIENT_SESSION_TLS_DIRECTORY);
+impl ListenerTlsFiles {
+    /// The files in `directory` under `root`, where [`Self::issue`] wrote them.
+    fn under(root: &Path, directory: &str) -> Self {
+        let directory = root.join(directory);
         Self {
             certificate: directory.join("interconnect.pem"),
             private_key: directory.join("interconnect-key.pem"),
         }
     }
 
-    /// Issues the node's session certificate from `authority` into `root`.
-    fn issue(authority: &InterconnectTestCa, node_id: &str, root: &Path) -> io::Result<()> {
-        let directory = root.join(CLIENT_SESSION_TLS_DIRECTORY);
-        std::fs::create_dir_all(&directory)?;
+    /// Issues a certificate for the node from `authority` into `directory` under `root`.
+    fn issue(
+        authority: &InterconnectTestCa,
+        node_id: &str,
+        root: &Path,
+        directory: &str,
+    ) -> io::Result<()> {
+        let issued_into = root.join(directory);
+        std::fs::create_dir_all(&issued_into)?;
         let (certificate, private_key) = authority.issue_node_with_identity(
             CLUSTER_ID,
             node_id,
             TestCertificateValidity::Current,
-            &directory,
+            &issued_into,
         )?;
-        let expected = Self::under(root);
+        let expected = Self::under(root, directory);
         if certificate != expected.certificate || private_key != expected.private_key {
             return Err(io::Error::other(
-                "the authority wrote the session certificate under names the fixture does not read",
+                "the authority wrote the listener certificate under names the fixture does not \
+                 read",
             ));
         }
         Ok(())
@@ -931,6 +959,17 @@ impl ServerProcess {
         };
         let grpc_transport =
             GrpcTransport::of(options, certificate_authority, node_id, root.path())?;
+        let web_console_tls = options
+            .iter()
+            .any(|option| matches!(option, ServerProcessOption::RenewableWebConsoleTls { .. }));
+        if web_console_tls {
+            ListenerTlsFiles::issue(
+                certificate_authority,
+                node_id,
+                root.path(),
+                WEB_CONSOLE_TLS_DIRECTORY,
+            )?;
+        }
         let configuration = ServerProcessConfiguration {
             launch,
             options: options.to_vec(),
@@ -1305,7 +1344,7 @@ impl ServerProcess {
         &self,
         authority: &InterconnectTestCa,
     ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
-        let files = ClientSessionTlsFiles::under(self.root.path());
+        let files = ListenerTlsFiles::under(self.root.path(), CLIENT_SESSION_TLS_DIRECTORY);
         if !files.certificate.exists() {
             return Err(io::Error::other(
                 "the process was not started with a renewable session certificate",
@@ -1329,7 +1368,7 @@ impl ServerProcess {
     /// Replaces the node's session private key with `contents`, which need not be a key.
     pub(crate) fn overwrite_client_session_private_key(&self, contents: &[u8]) -> io::Result<()> {
         std::fs::write(
-            ClientSessionTlsFiles::under(self.root.path()).private_key,
+            ListenerTlsFiles::under(self.root.path(), CLIENT_SESSION_TLS_DIRECTORY).private_key,
             contents,
         )
     }
@@ -1350,6 +1389,40 @@ impl ServerProcess {
     /// The address of the node's session listener.
     pub(crate) fn client_session_address(&self) -> SocketAddr {
         SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, self.configuration.ports.grpc))
+    }
+
+    /// The address of the node's web console HTTPS listener, when it was started with one.
+    pub(crate) fn web_console_https_address(&self) -> io::Result<SocketAddr> {
+        for option in &self.configuration.options {
+            if let ServerProcessOption::RenewableWebConsoleTls { port } = option {
+                return Ok(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, *port)));
+            }
+        }
+        Err(io::Error::other(
+            "the process was not started with a web console HTTPS listener",
+        ))
+    }
+
+    /// Renews the node's web console certificate and key from `authority`, replacing the files
+    /// it reads. Returns the new leaf certificate; the node reads it once asked to reload its files.
+    pub(crate) fn renew_web_console_certificate(
+        &self,
+        authority: &InterconnectTestCa,
+    ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+        let files = ListenerTlsFiles::under(self.root.path(), WEB_CONSOLE_TLS_DIRECTORY);
+        if !files.certificate.exists() {
+            return Err(io::Error::other(
+                "the process was not started with a renewable web console certificate",
+            ));
+        }
+        let staging = self.next_renewal_directory();
+        renew_certificate(
+            authority,
+            &self.configuration.node_id,
+            &files.certificate,
+            &files.private_key,
+            &staging,
+        )
     }
 
     /// Posts `payload` to an HTTP endpoint the process serves for virtual host `host`, returning

@@ -55,6 +55,7 @@ struct Renewal {
 pub(crate) struct ReloadScenario {
     interconnect: Option<Renewal>,
     client_session: Option<Renewal>,
+    web_console: Option<Renewal>,
     /// A session opened before a reload, held across it.
     held_session: Option<TestSession>,
     /// How the last reload each in-process node was asked for ended, by node.
@@ -68,6 +69,7 @@ pub(crate) struct ReloadScenario {
 enum Listener {
     Interconnect,
     ClientSession,
+    WebConsole,
 }
 
 impl Listener {
@@ -75,6 +77,7 @@ impl Listener {
         match name {
             "interconnect" => Self::Interconnect,
             "client session" => Self::ClientSession,
+            "web console" => Self::WebConsole,
             other => panic!("unknown listener '{other}'"),
         }
     }
@@ -83,6 +86,9 @@ impl Listener {
         match self {
             Self::Interconnect => process.interconnect_address(),
             Self::ClientSession => process.client_session_address(),
+            Self::WebConsole => process
+                .web_console_https_address()
+                .unwrap_or_else(|error| panic!("{error}")),
         }
     }
 
@@ -90,6 +96,7 @@ impl Listener {
         let renewal = match self {
             Self::Interconnect => &scenario.interconnect,
             Self::ClientSession => &scenario.client_session,
+            Self::WebConsole => &scenario.web_console,
         };
         renewal
             .as_ref()
@@ -124,6 +131,20 @@ async fn given_process_with_renewable_session_certificate(world: &mut ScenarioWo
     crate::start_ready_server_process(world, &[ServerProcessOption::RenewableGrpcTls]).await;
 }
 
+#[given("a nervix-server process is started with a renewable web console certificate")]
+async fn given_process_with_renewable_console_certificate(world: &mut ScenarioWorld) {
+    let port = crate::common::port_pool::next_ports(1)
+        .unwrap_or_else(|error| panic!("no port for the web console HTTPS listener: {error}"))
+        .into_iter()
+        .next()
+        .verified("the port pool returned the one port asked for");
+    crate::start_ready_server_process(
+        world,
+        &[ServerProcessOption::RenewableWebConsoleTls { port }],
+    )
+    .await;
+}
+
 #[given(expr = "a nervix-server process is started with storage keys from document {string}")]
 async fn given_process_with_storage_keys(world: &mut ScenarioWorld, name: String) {
     let path = crate::storage_keys::document_path(world, &name);
@@ -144,7 +165,7 @@ async fn given_client_session_is_opened(world: &mut ScenarioWorld) {
 }
 
 #[when(
-    regex = r"^the server process's (interconnect|client session) certificate is renewed by its authority$"
+    regex = r"^the server process's (interconnect|client session|web console) certificate is renewed by its authority$"
 )]
 async fn when_certificate_is_renewed(world: &mut ScenarioWorld, listener: String) {
     let listener = Listener::parse(&listener);
@@ -156,6 +177,7 @@ async fn when_certificate_is_renewed(world: &mut ScenarioWorld, listener: String
     let renewed = match listener {
         Listener::Interconnect => process.renew_interconnect_certificate(authority),
         Listener::ClientSession => process.renew_client_session_certificate(authority),
+        Listener::WebConsole => process.renew_web_console_certificate(authority),
     }
     .unwrap_or_else(|error| panic!("the {listener:?} certificate could not be renewed: {error}"));
     assert_ne!(previous, renewed, "a renewal issues a new certificate");
@@ -163,6 +185,7 @@ async fn when_certificate_is_renewed(world: &mut ScenarioWorld, listener: String
     match listener {
         Listener::Interconnect => world.node_file_reload.interconnect = renewal,
         Listener::ClientSession => world.node_file_reload.client_session = renewal,
+        Listener::WebConsole => world.node_file_reload.web_console = renewal,
     }
 }
 
@@ -176,12 +199,13 @@ fn when_private_key_is_overwritten(world: &mut ScenarioWorld, listener: String, 
         Listener::ClientSession => {
             process.overwrite_client_session_private_key(contents.as_bytes())
         }
+        Listener::WebConsole => panic!("no step overwrites the web console private key"),
     }
     .unwrap_or_else(|error| panic!("the private key could not be overwritten: {error}"));
 }
 
 #[then(
-    regex = r"^the server process eventually presents its renewed (interconnect|client session) certificate$"
+    regex = r"^the server process eventually presents its renewed (interconnect|client session|web console) certificate$"
 )]
 async fn then_process_presents_renewed_certificate(world: &mut ScenarioWorld, listener: String) {
     let listener = Listener::parse(&listener);
@@ -201,7 +225,7 @@ async fn then_process_presents_renewed_certificate(world: &mut ScenarioWorld, li
 }
 
 #[then(
-    regex = r"^the server process still presents its previous (interconnect|client session) certificate$"
+    regex = r"^the server process still presents its previous (interconnect|client session|web console) certificate$"
 )]
 async fn then_process_presents_previous_certificate(world: &mut ScenarioWorld, listener: String) {
     let listener = Listener::parse(&listener);
@@ -215,7 +239,7 @@ async fn then_process_presents_previous_certificate(world: &mut ScenarioWorld, l
 /// A node reloads nothing on its own, so a renewal stays unread for as long as nothing asks the
 /// node to reload, however long that is.
 #[then(
-    regex = r#"^the server process presents its previous (interconnect|client session) certificate for "([^"]+)"$"#
+    regex = r#"^the server process presents its previous (interconnect|client session|web console) certificate for "([^"]+)"$"#
 )]
 async fn then_process_keeps_presenting_previous_certificate(
     world: &mut ScenarioWorld,
@@ -432,5 +456,49 @@ fn then_member_log_lacks(world: &mut ScenarioWorld, node_id: String, fragment: S
     assert!(
         !member_log(world, &node_id).contains(&fragment),
         "the log of '{node_id}' contains {fragment:?}"
+    );
+}
+
+#[when(expr = "the hosts file gives node {string} the address it listens on now")]
+fn when_hosts_file_gives_node_its_address(world: &mut ScenarioWorld, node_id: String) {
+    let node_id = crate::expand_placeholders(world, &node_id);
+    world
+        .cluster()
+        .name_node_in_hosts_file(&node_id)
+        .unwrap_or_else(|error| panic!("the hosts file could not name '{node_id}': {error}"));
+}
+
+/// When the server logged the last line of `log` that contains `fragment`, by the RFC 3339 timestamp
+/// each line of its log begins with.
+fn logged_at(log: &str, fragment: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    let mut last = None;
+    for line in log.lines() {
+        if line.contains(fragment) {
+            last = Some(line);
+        }
+    }
+    let stamp = last?.split_whitespace().next()?;
+    chrono::DateTime::parse_from_rfc3339(stamp).ok()
+}
+
+/// Measures, from the server's own log, how long a reload took from the SIGHUP that asked for it
+/// to the applied outcome, reports it, and requires it within a bound generous for a loaded host.
+#[then(expr = "the server process applied its reload within {string} of the last SIGHUP")]
+fn then_reload_applied_within(world: &mut ScenarioWorld, bound: String) {
+    let bound = parse_duration_text(&bound).assured("the scenario writes a duration literal");
+    let log = process(world)
+        .log()
+        .unwrap_or_else(|error| panic!("the server process log is unreadable: {error}"));
+    let signalled = logged_at(&log, "file reload signal received")
+        .unwrap_or_else(|| panic!("the server process logged no reload signal with a timestamp"));
+    let applied = logged_at(&log, "node file reload applied")
+        .unwrap_or_else(|| panic!("the server process logged no applied reload with a timestamp"));
+    let took = (applied - signalled)
+        .to_std()
+        .unwrap_or_else(|_| panic!("the reload was applied before its signal was logged"));
+    eprintln!("node file reload: SIGHUP to applied reload took {took:?}");
+    assert!(
+        took <= bound,
+        "the reload took {took:?} from its SIGHUP to being applied, more than {bound:?}"
     );
 }

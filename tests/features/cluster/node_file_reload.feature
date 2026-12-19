@@ -16,6 +16,7 @@ Feature: Node file reload on SIGHUP
     When the server process receives SIGHUP
     Then the server process log eventually contains "node file reload applied"
     And the server process log contains "changed=interconnect credentials, client session certificate"
+    And the server process applied its reload within "10s" of the last SIGHUP
     And the server process eventually presents its renewed interconnect certificate
     And the server process eventually presents its renewed client session certificate
     And the client session opened before the reload runs "SHOW CLUSTER STATUS;"
@@ -87,3 +88,29 @@ Feature: Node file reload on SIGHUP
     When server process node "{{bystander}}" receives SIGHUP
     Then the log of server process node "{{bystander}}" eventually contains "node file reload found no change" 1 times
     And the log of server process node "{{leader}}" does not contain "node file reload"
+
+  Scenario: A node presents its renewed web console certificate once SIGHUP asks it to reload its files
+    Given a nervix-server process is started with a renewable web console certificate
+    When the server process's web console certificate is renewed by its authority
+    Then the server process presents its previous web console certificate for "3s"
+    When the server process receives SIGHUP
+    Then the server process log eventually contains "node file reload applied" 1 times
+    And the server process log contains "changed=web console certificate"
+    And the server process applied its reload within "10s" of the last SIGHUP
+    And the server process eventually presents its renewed web console certificate
+
+  Scenario: Peers reach a node at the address their hosts file gives it only once they reload their files
+    Given cluster peers are addressed by "hosts file names"
+    And a 3 node nervix cluster is started
+    When node "node-2" is stopped
+    And node "node-2" moves to another address behind its name
+    And the hosts file gives node "node-2" the address it listens on now
+    And node "node-1" is asked to reload its files
+    And node "node-3" is asked to reload its files
+    Then node "node-1"'s file reload changed its "name resolution"
+    And node "node-3"'s file reload changed its "name resolution"
+    When node "node-2" is started
+    Then node "node-1" eventually reports interconnect to "node-2" as "connected"
+    And node "node-3" eventually reports interconnect to "node-2" as "connected"
+    And node "node-1" eventually reports raft voters "node-1,node-2,node-3"
+    And the DNS fixture received no questions for node names
