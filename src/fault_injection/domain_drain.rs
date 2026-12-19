@@ -2,11 +2,11 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** A scenario's observation that the drain of a paused domain, or of a backup cut,
-//!   found some node still holding work, a paused domain's drain a scenario forces to time out,
-//!   and the questions of those drains, and of a drop's report, that a test holds on one node as
-//!   they arrive.
-//! - **Depends on.** Vocabulary identities, the drain exchange's questions and the shared test
-//!   pause.
+//!   found some node still holding work, the drain of a paused domain a scenario forces to time out
+//!   and the execution each such timeout refuses, and the questions of those drains, and of a
+//!   drop's report, that a test holds on one node as they arrive.
+//! - **Depends on.** Vocabulary identities, the durable domain mutation owner, the drain exchange's
+//!   questions and the shared test pause.
 //! - **Must not know.** Domain pauses, backup cuts or the runtime.
 
 #![cfg_attr(
@@ -16,9 +16,10 @@
 
 use ahash::RandomState;
 use meticulous::OptionExt as _;
+use nervix_consensus::DomainMutationOwner;
 use nervix_interconnect::{DrainWatch, backup::BackupCutDrainStep};
 use nervix_models::{ClusterNodeName, DomainName};
-use nervix_primitives::collections::DashMap;
+use nervix_primitives::collections::{DashMap, dash_map::Entry};
 
 use super::{Arc, FaultInjection, TestPause};
 
@@ -29,8 +30,20 @@ pub(super) struct DomainDrainFaults {
     pending_observations: DashMap<DomainName, Arc<TestPause>, RandomState>,
     /// Questions a test holds on one node as they arrive, until it releases them.
     held_questions: DashMap<HeldQuestionKey, Arc<TestPause>, RandomState>,
-    /// One-shot, domain-scoped timeouts consumed after the durable domain pause engages.
-    forced_timeouts: DashMap<DomainName, (), RandomState>,
+    /// Timeouts a drain meets after the durable domain pause engaged. Each keeps refusing the
+    /// domain's drain while the execution that first met it owns the domain's mutation.
+    forced_timeouts: DashMap<DomainName, ForcedDomainDrainTimeout, RandomState>,
+}
+
+/// A forced timeout of the drain of one paused domain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ForcedDomainDrainTimeout {
+    /// No drain of the domain has met the timeout yet.
+    Armed,
+    /// A drain met the timeout while this durable execution owned the domain's mutation, so the
+    /// timeout refuses the domain's drain whenever the execution drains it, until the execution no
+    /// longer owns the domain.
+    Refusing(DomainMutationOwner),
 }
 
 /// A question a coordinator asks a node about a whole domain, which a test can hold on the node.
@@ -66,16 +79,55 @@ struct HeldQuestionKey {
 
 impl FaultInjection {
     /// Forces the next domain drain to time out after the durable pause has engaged.
+    ///
+    /// When a durable execution owns the domain's mutation at the refused drain, the timeout
+    /// refuses the domain's drain whenever that execution drains it, until another execution or
+    /// none owns the domain. An execution whose refusal was never recorded runs again under its
+    /// reference, on a new leader or after a retry, and meets the same refusal. A drain that no
+    /// execution owns meets the timeout once.
     pub fn force_next_domain_drain_timeout(&self, domain: DomainName) {
-        self.inner.domain_drain.forced_timeouts.insert(domain, ());
-    }
-
-    pub(crate) fn take_forced_domain_drain_timeout(&self, domain: &DomainName) -> bool {
         self.inner
             .domain_drain
             .forced_timeouts
-            .remove(domain)
-            .is_some()
+            .insert(domain, ForcedDomainDrainTimeout::Armed);
+    }
+
+    /// Whether a forced timeout waits for or refuses a drain of `domain`, so that a coordinator
+    /// looks the domain's mutation owner up only then.
+    pub(crate) fn domain_drain_timeout_is_forced(&self, domain: &DomainName) -> bool {
+        self.inner.domain_drain.forced_timeouts.contains_key(domain)
+    }
+
+    /// Whether the drain of the paused `domain`, whose mutation `owner` holds if any execution
+    /// does, meets a forced timeout. Consumed only where a coordinator begins that drain.
+    pub(crate) fn take_forced_domain_drain_timeout(
+        &self,
+        domain: &DomainName,
+        owner: Option<&DomainMutationOwner>,
+    ) -> bool {
+        let Entry::Occupied(mut timeout) = self
+            .inner
+            .domain_drain
+            .forced_timeouts
+            .entry(domain.clone())
+        else {
+            return false;
+        };
+        match (timeout.get(), owner) {
+            (ForcedDomainDrainTimeout::Armed, Some(owner)) => {
+                timeout.insert(ForcedDomainDrainTimeout::Refusing(owner.clone()));
+                true
+            }
+            (ForcedDomainDrainTimeout::Armed, None) => {
+                timeout.remove();
+                true
+            }
+            (ForcedDomainDrainTimeout::Refusing(refused), Some(owner)) if refused == owner => true,
+            (ForcedDomainDrainTimeout::Refusing(_), _) => {
+                timeout.remove();
+                false
+            }
+        }
     }
 
     /// Arms the observation of the next drain of `domain` that finds a node still holding work.
