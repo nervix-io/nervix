@@ -1042,9 +1042,9 @@ could not be reached, a tunnel request the proxy did not answer or refused with 
 retryable or authentication status with its number. A failure to reach the proxy keeps its own DNS,
 connection or TLS failure beneath `HttpAttemptError::Proxy`. The emitter keeps the resolver's
 `DnsLookupError`, hyper's error for an exchange or a response head hyper could not complete, the
-socket or TLS error, or the `AddressShareElapsed` of an address that accepted no connection within
-its share of `timeout_ms` as the context beneath it, and attaches the
-description of the whole chain, such as
+socket or TLS error, rustls's refusal of a host no certificate can name, or the
+`AddressShareElapsed` of an address that accepted no connection within its share of `timeout_ms` as
+the context beneath it, and attaches the description of the whole chain, such as
 `HTTP TLS handshake failed: invalid peer certificate: UnknownIssuer`, to its publish failure. The
 emitter reports that description as its transient error and runtime event for as long as the
 request stays pending, which `DESCRIBE EMITTER` shows. It names the status or the cause of the
@@ -2031,7 +2031,9 @@ headers are checked against the host-captured caps at connector open; an over-li
 A polling ingestor's `METHOD` that HTTP cannot send is refused at `CREATE` and `ALTER` in the same
 shape: `HttpRequestFieldError` is the frame beneath the registry's `InvalidHttpRequestMethod`
 context, which names only the ingestor and its domain, as in `ingestor 'polled' in domain 'shop'
-cannot use its METHOD: method is not a supported HTTP token`.
+cannot use its METHOD: method is not a supported HTTP token`. A plan that names such a method all the
+same fails the connector's open as `HttpRequestIngestorError::InvalidMethod`, which names the method
+above the refusal of HTTP's own method type.
 An Iceberg emitter's location refusal names its domain, emitter and `LOCATION`, with the
 vocabulary's typed location failure beneath that context. A malformed URL retains its URL-parser
 cause; a storage-scheme mismatch names the found scheme and the schemes its declared client
