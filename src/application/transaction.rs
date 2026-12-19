@@ -31,22 +31,25 @@ use nervix_models::{
     CanonicalImpactSet, CommandExecutionReference, DomainLifecycleCommand, DomainName, DomainState,
     DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage, ImpactPlanningBasis, Model,
     ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName, ResourceUploads, ScheduledDomain,
-    Statement, TransactionOperationAdmission, TransactionOperationNumber, TransactionPosition,
-    TransactionPreviewIdentity, TransactionStatus, UserName,
+    Statement, Timestamp, TransactionOperationAdmission, TransactionOperationNumber,
+    TransactionPosition, TransactionPreviewIdentity, TransactionStatus, UserName,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::{
-    sync::{OwnedMutexGuard, Semaphore, StdArc, blocking::Mutex as ParkingMutex},
+    sync::{
+        OwnedMutexGuard, OwnedSemaphorePermit, Semaphore, StdArc, blocking::Mutex as ParkingMutex,
+    },
     time::uuid_v7,
 };
 use serde::Serialize;
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use super::{
     command_result::{CommandDiagnostic, CommandDisposition, CommandResult, OutcomeUnknownCause},
     domain_clock::{current_timestamp, subtract_timestamp_duration},
     entity_drop::dropped_entity_text,
+    maintenance::{LeaderPass, LeaderWork, StepFailure},
     model_mutation::{
         LatestResolutionReport, append_command_output, command_error, command_ok,
         command_ok_already_existed, quiesce_level_message, rebind_resource_message,
@@ -79,9 +82,10 @@ pub use limits::{
     TransactionMaxSourceBytes, TransactionMaxStatements, TransactionTombstoneRetention,
 };
 
+/// Bounded admission for the leader's recovery of durable COMMITTING work: a recovery waits for a
+/// permit, in arrival order, and a released permit starts the next one.
 pub(in crate::application) struct TransactionRecovery {
     permits: StdArc<Semaphore>,
-    cursor: ParkingMutex<Option<String>>,
 }
 
 impl Default for TransactionRecovery {
@@ -99,30 +103,16 @@ impl TransactionRecovery {
                 usize::try_from(concurrency.get())
                     .assured("the capability validates native semaphore capacity"),
             )),
-            cursor: ParkingMutex::new(None),
         }
     }
 
-    /// Returns COMMITTING identities after the last considered identity, wrapping once. Repeated
-    /// finite reconciliation passes therefore cannot favor the start of the ordered map.
-    fn candidates(&self, transactions: &BTreeMap<String, ReplicatedTransaction>) -> Vec<String> {
-        let mut candidates = Vec::new();
-        for (id, transaction) in transactions {
-            if matches!(transaction.state, TransactionState::Committing(_)) {
-                candidates.push(id.clone());
-            }
-        }
-        let cursor = self.cursor.lock().clone();
-        let Some(cursor) = cursor else {
-            return candidates;
-        };
-        let start = candidates.partition_point(|id| id <= &cursor);
-        candidates.rotate_left(start);
-        candidates
-    }
-
-    fn considered(&self, id: String) {
-        *self.cursor.lock() = Some(id);
+    /// Waits for a recovery permit behind every recovery that asked earlier. A released permit
+    /// starts the next waiting recovery, and dropping a wait gives its place to the one after it.
+    pub(in crate::application) async fn admit(&self) -> OwnedSemaphorePermit {
+        StdArc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .assured("the recovery permits are never closed")
     }
 }
 
@@ -278,6 +268,10 @@ pub(in crate::application) enum TransactionCommitError {
     ArchiveReport { id: String },
     #[error("transaction '{id}' commit was cancelled because the node's shutdown deadline passed")]
     ShutdownCancelled { id: String },
+    /// The transaction finished, but the wait for its outcome on every live node failed in a way no
+    /// further round waits out. The completion failure beneath says why.
+    #[error("transaction '{id}' finished, but its outcome could not be awaited on every live node")]
+    OutcomeVisibility { id: String },
 }
 
 impl TransactionCommitError {
@@ -709,6 +703,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::RefreshLicense(_) => "REFRESH LICENSE",
         Statement::ReleaseLicense(_) => "RELEASE LICENSE",
         Statement::RotateLicenseClusterKey(_) => "ROTATE LICENSE CLUSTER KEY",
+        Statement::RotateContinuationSecret(_) => "ROTATE CONTINUATION SECRET",
         Statement::CreateUser(_) => "CREATE USER",
         Statement::UploadResource(_) => "UPLOAD RESOURCE",
         Statement::Backup(_) => "BACKUP",
@@ -1638,10 +1633,15 @@ impl SessionServiceImpl {
         let Some(current) = self.inner.consensus.current_transaction(&id).await else {
             return command_error(format!("transaction '{id}' is unknown"));
         };
+        // The attempt that admits the commit holds the transaction's executor from before the
+        // transaction is committing, so the leader's recovery of the committing transaction waits
+        // for this attempt instead of executing the commit in its place.
+        let mut execution = None;
         let started = match &current.state {
             TransactionState::Open(_) => match self.prepare_transaction_commit(&current).await {
                 Ok(prepared) => {
                     let fenced_preview = expected_preview.unwrap_or(prepared.expected_preview);
+                    let executor = self.transaction_executor(&id).lock_owned().await;
                     match self
                         .inner
                         .consensus
@@ -1655,8 +1655,12 @@ impl SessionServiceImpl {
                         )
                         .await
                     {
-                        Ok(transaction) => transaction,
+                        Ok(transaction) => {
+                            execution = Some(executor);
+                            transaction
+                        }
                         Err(error) => {
+                            self.release_unexecuted_commit(&id, executor);
                             return self.transaction_commit_admission_response(error).await;
                         }
                     }
@@ -1682,15 +1686,23 @@ impl SessionServiceImpl {
             }
         };
         let finished = if matches!(started.state, TransactionState::Finished(_)) {
+            if let Some(execution) = execution.take() {
+                self.release_unexecuted_commit(&id, execution);
+            }
             Ok(started)
         } else {
             if started.statements.is_empty() {
                 self.pause_transaction_commit_if_armed(&started).await;
-                self.inner
+                let finished = self
+                    .inner
                     .consensus
                     .finish_empty_transaction_commit(id.clone(), current_timestamp())
                     .await
-                    .change_context(TransactionCommitError::Proposal)
+                    .change_context(TransactionCommitError::Proposal);
+                if let Some(execution) = execution.take() {
+                    self.release_unexecuted_commit(&id, execution);
+                }
+                finished
             } else {
                 // A replicated commit owns its execution independently of the session. Keep its
                 // model-mutation future off the session's poll stack as well.
@@ -1699,7 +1711,16 @@ impl SessionServiceImpl {
                 let commit = self
                     .inner
                     .service_tasks
-                    .spawn(async move { service.execute_replicated_commit(&commit_id).await })
+                    .spawn(async move {
+                        match execution {
+                            Some(execution) => {
+                                service
+                                    .execute_replicated_commit_locked(&commit_id, execution)
+                                    .await
+                            }
+                            None => service.execute_replicated_commit(&commit_id).await,
+                        }
+                    })
                     .await;
                 match commit {
                     Ok(Some(result)) => result,
@@ -1800,15 +1821,29 @@ impl SessionServiceImpl {
         &self,
         id: &str,
     ) -> Result<ReplicatedTransaction, Report<TransactionCommitError>> {
-        let execution = self
-            .inner
+        let execution_guard = self.transaction_executor(id).lock_owned().await;
+        self.execute_replicated_commit_locked(id, execution_guard)
+            .await
+    }
+
+    /// The executor of transaction `id`'s commit: only the attempt that holds it runs the commit.
+    fn transaction_executor(&self, id: &str) -> StdArc<nervix_primitives::sync::Mutex<()>> {
+        self.inner
             .transaction_executions
             .entry(id.to_string())
             .or_insert_with(|| StdArc::new(nervix_primitives::sync::Mutex::new(())))
-            .clone();
-        let execution_guard = execution.lock_owned().await;
-        self.execute_replicated_commit_locked(id, execution_guard)
-            .await
+            .clone()
+    }
+
+    /// Ends an attempt that held transaction `id`'s executor without running its commit. The
+    /// executor goes with it unless another attempt holds it or waits for it: the map's own
+    /// reference is then its only one, and a new attempt takes a reference only under the same
+    /// shard lock.
+    fn release_unexecuted_commit(&self, id: &str, execution: OwnedMutexGuard<()>) {
+        drop(execution);
+        self.inner
+            .transaction_executions
+            .remove_if(id, |_, executor| StdArc::strong_count(executor) == 1);
     }
 
     async fn execute_replicated_commit_locked(
@@ -2458,133 +2493,198 @@ impl SessionServiceImpl {
         .await
     }
 
-    fn schedule_transaction_recovery(
+    /// Expires the open transactions whose inactivity deadline passed, removes the tombstones that
+    /// aged out and recovers every transaction whose commit is in progress, on the leader. It reads
+    /// only the work that is due, and wakes the pass again when the next of it becomes due.
+    pub(in crate::application) async fn maintain_transactions(
         &self,
-        transactions: &BTreeMap<String, ReplicatedTransaction>,
+        pass: &mut LeaderPass<'_>,
+        now: Timestamp,
     ) {
-        for id in self.inner.transaction_recovery.candidates(transactions) {
-            let Ok(permit) = self
-                .inner
-                .transaction_recovery
-                .permits
-                .clone()
-                .try_acquire_owned()
-            else {
-                break;
-            };
-            let execution = self
-                .inner
-                .transaction_executions
-                .entry(id.clone())
-                .or_insert_with(|| StdArc::new(nervix_primitives::sync::Mutex::new(())))
-                .clone();
-            let execution_guard = execution.try_lock_owned();
-            self.inner.transaction_recovery.considered(id.clone());
-            let Ok(execution_guard) = execution_guard else {
+        let retention = self.cluster_parameters().transaction_tombstone_retention();
+        let finished_before = subtract_timestamp_duration(now, retention);
+        let maintenance = self
+            .inner
+            .consensus
+            .transaction_maintenance(now, finished_before)
+            .await;
+        for id in maintenance.inactive {
+            nervix_primitives::task::consume_budget().await;
+            let work = LeaderWork::Expiry(id.clone());
+            if !pass.may_start(&work) {
                 continue;
-            };
-            let service = self.clone();
-            self.inner.service_tasks.spawn(async move {
-                let _recovery_permit = permit;
-                if let Err(error) = service
-                    .execute_replicated_commit_locked(&id, execution_guard)
-                    .await
+            }
+            // A leader-local binding only routes commands. Keeping a socket open and reading
+            // transaction state do not renew this durable administrative deadline.
+            match self
+                .inner
+                .consensus
+                .expire_transaction(id.clone(), now)
+                .await
+            {
+                Ok(expired)
+                    if matches!(
+                        expired.finished_outcome(),
+                        Some(TransactionOutcome::Expired)
+                    ) =>
                 {
+                    self.inner.transaction_bindings.remove(&id);
+                    info!(
+                        transaction_id = id,
+                        owner = expired.owner.as_str(),
+                        "expired inactive Plexus transaction"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let failure = StepFailure::of_report(&error);
+                    if failure.is_fatal() {
+                        error!(
+                            transaction_id = id,
+                            error = %format_args!("{error:#}"),
+                            "failed to expire inactive Plexus transaction; not retried until a \
+                             later tenure or a restart"
+                        );
+                    } else {
+                        warn!(
+                            transaction_id = id,
+                            error = %format_args!("{error:#}"),
+                            "failed to expire inactive Plexus transaction"
+                        );
+                    }
+                    if pass.failed(work, failure) {
+                        return;
+                    }
+                }
+            }
+        }
+        if let Some(next) = maintenance.next_inactivity {
+            pass.due_at(next);
+        }
+        // A finished transaction keeps the binding of the session that holds it. That session's
+        // next transaction request is answered from the recorded outcome and releases the binding,
+        // as a commit another reference finished is reported to a session that attached before it
+        // finished.
+        if !maintenance.removable.is_empty() && pass.may_start(&LeaderWork::Tombstones) {
+            #[cfg(feature = "testing")]
+            self.pause_tombstone_cleanup_if_armed(&maintenance.removable)
+                .await;
+            if let Err(error) = self
+                .inner
+                .consensus
+                .remove_finished_transactions(finished_before)
+                .await
+            {
+                let failure = StepFailure::of_report(&error);
+                if failure.is_fatal() {
+                    error!(
+                        error = %format_args!("{error:#}"),
+                        "failed to remove expired transaction tombstones; not retried until a \
+                         later tenure or a restart"
+                    );
+                } else {
+                    warn!(error = %format_args!("{error:#}"), "failed to remove expired transaction tombstones");
+                }
+                if pass.failed(LeaderWork::Tombstones, failure) {
+                    return;
+                }
+            }
+        }
+        if let Some(finished) = maintenance.next_finished
+            && let Ok(ages_out) = finished.checked_add(retention)
+        {
+            pass.due_at(ages_out);
+        }
+        for id in maintenance.committing {
+            nervix_primitives::task::consume_budget().await;
+            let work = LeaderWork::Recovery(id.clone());
+            if !pass.may_start(&work) {
+                continue;
+            }
+            let service = self.clone();
+            pass.spawn(self, work, async move {
+                service.recover_committing_transaction(id).await
+            });
+        }
+    }
+
+    /// Recovers the committing transaction `id` once no other attempt runs it and a recovery permit
+    /// is free, and reports what can clear a failure that leaves it committing. It waits for the
+    /// transaction's executor before it takes a permit: a session's own commit holds the executor,
+    /// and a permit held while waiting for that commit would hold back the recovery of a
+    /// transaction nobody runs.
+    async fn recover_committing_transaction(&self, id: String) -> Option<StepFailure> {
+        let execution_guard = self.transaction_executor(&id).lock_owned().await;
+        let state = self
+            .inner
+            .consensus
+            .current_transaction(&id)
+            .await
+            .map(|transaction| transaction.state);
+        let permit = match state {
+            Some(TransactionState::Committing(_)) => self.inner.transaction_recovery.admit().await,
+            // The attempt that held the executor finished the commit. Ending it as a resume would
+            // release the executor's entry.
+            Some(TransactionState::Finished(_)) => {
+                let resumed = self
+                    .execute_replicated_commit_locked(&id, execution_guard)
+                    .await;
+                let Err(error) = resumed else {
+                    return None;
+                };
+                return Some(StepFailure::of_recovery(&error));
+            }
+            Some(TransactionState::Open(_)) => return None,
+            None => {
+                drop(execution_guard);
+                self.inner.transaction_executions.remove(&id);
+                return None;
+            }
+        };
+        let recovered = self
+            .execute_replicated_commit_locked(&id, execution_guard)
+            .await;
+        drop(permit);
+        match recovered {
+            Ok(transaction) if matches!(transaction.state, TransactionState::Finished(_)) => None,
+            Ok(_) => Some(StepFailure::Inputs),
+            Err(error) => {
+                let failure = StepFailure::of_recovery(&error);
+                if failure.is_fatal() {
+                    error!(
+                        transaction_id = id,
+                        error = %format_args!("{error:#}"),
+                        "failed to resume replicated Plexus commit; not retried until a later \
+                         tenure or a restart"
+                    );
+                } else {
                     warn!(
                         transaction_id = id,
                         error = %format_args!("{error:#}"),
                         "failed to resume replicated Plexus commit"
                     );
                 }
-            });
+                Some(failure)
+            }
         }
     }
 
-    pub(in crate::application) async fn reconcile_transactions_once(&self) {
-        if self.inner.consensus.current_leader().await.as_ref()
-            != Some(self.inner.consensus.local_node_id())
-        {
-            return;
-        }
-        let now = current_timestamp();
-        let finished_before = subtract_timestamp_duration(
-            now,
-            self.cluster_parameters().transaction_tombstone_retention(),
-        );
-        let command_retry_fence =
-            subtract_timestamp_duration(now, self.command_execution_policy().retry_validity());
-        self.reconcile_persistent_commands(command_retry_fence, command_retry_fence)
-            .await;
-        let transactions = self.inner.consensus.current_transactions().await;
-
-        for transaction in transactions.values() {
-            nervix_primitives::task::consume_budget().await;
-            match &transaction.state {
-                // A leader-local binding only routes commands. Keeping a socket open and reading
-                // transaction state do not renew this durable administrative deadline.
-                TransactionState::Open(activity) if activity.is_inactive_at(now) => {
-                    match self
-                        .inner
-                        .consensus
-                        .expire_transaction(transaction.id.clone(), now)
-                        .await
-                    {
-                        Ok(expired)
-                            if matches!(
-                                expired.finished_outcome(),
-                                Some(TransactionOutcome::Expired)
-                            ) =>
-                        {
-                            self.inner.transaction_bindings.remove(&transaction.id);
-                            info!(
-                                transaction_id = transaction.id,
-                                owner = transaction.owner.as_str(),
-                                "expired inactive Plexus transaction"
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            warn!(
-                                transaction_id = transaction.id,
-                                error = %format_args!("{error:#}"),
-                                "failed to expire inactive Plexus transaction"
-                            );
-                        }
-                    }
-                }
-                TransactionState::Committing(_) => {}
-                // A finished transaction keeps the binding of the session that holds it. That
-                // session's next transaction request is answered from the recorded outcome and
-                // releases the binding, as a commit another reference finished is reported to a
-                // session that attached before it finished.
-                TransactionState::Finished(_) => {
-                    #[cfg(feature = "testing")]
-                    self.inner
-                        .runtime
-                        .pause_transaction_cleanup_if_armed(
-                            self.inner.consensus.local_node_id(),
-                            &transaction.domain,
-                        )
-                        .await;
-                }
-                TransactionState::Open(_) => {}
+    /// Pauses before removing the tombstones of every domain a scenario holds, as each removal of
+    /// `removable` would.
+    #[cfg(feature = "testing")]
+    async fn pause_tombstone_cleanup_if_armed(&self, removable: &[String]) {
+        let mut domains = BTreeSet::new();
+        for id in removable {
+            if let Some(transaction) = self.inner.consensus.current_transaction(id).await {
+                domains.insert(transaction.domain);
             }
         }
-        let tombstone_removal_required = self
-            .inner
-            .consensus
-            .has_removable_finished_transactions(finished_before)
-            .await;
-        if tombstone_removal_required
-            && let Err(error) = self
-                .inner
-                .consensus
-                .remove_finished_transactions(finished_before)
-                .await
-        {
-            warn!(error = %format_args!("{error:#}"), "failed to remove expired transaction tombstones");
+        for domain in domains {
+            self.inner
+                .runtime
+                .pause_transaction_cleanup_if_armed(self.inner.consensus.local_node_id(), &domain)
+                .await;
         }
-        self.schedule_transaction_recovery(&transactions);
     }
 
     pub(in crate::application) async fn show_transactions(&self) -> CommandResult {
@@ -2634,3 +2734,7 @@ mod tests;
 #[cfg(all(test, feature = "testing"))]
 #[path = "transaction/maintenance_tests.rs"]
 mod maintenance_tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "transaction/recovery_shuttle_tests.rs"]
+mod recovery_shuttle_tests;

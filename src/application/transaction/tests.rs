@@ -10,9 +10,11 @@ use std::time::Duration;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::CommandRequest;
+#[cfg(feature = "testing")]
+use nervix_consensus::TransactionState;
 use nervix_consensus::{
     ConsensusError, ConsensusTransactionError, ReplicatedTransaction, TransactionActivity,
-    TransactionMutationError, TransactionOutcome, TransactionState,
+    TransactionMutationError, TransactionOutcome,
 };
 #[cfg(feature = "testing")]
 use nervix_consensus::{ConsensusTestProbe, StorageBoundary};
@@ -35,6 +37,7 @@ use super::{
     },
     TransactionAttachment, TransactionLimits,
 };
+use crate::application::domain_clock::current_timestamp;
 #[cfg(feature = "testing")]
 use crate::captured_logs::CapturedLogs;
 
@@ -537,36 +540,61 @@ async fn attaching_an_overdue_transaction_atomically_expires_it() {
     let _ = std::fs::remove_dir_all(&path);
 }
 
-#[test]
-fn transaction_recovery_rotates_fairly_after_the_last_considered_identity() {
-    let recovery = super::TransactionRecovery::default();
-    let owner =
-        nervix_models::UserName::parse("operator").assured("the test owner is an accepted literal");
-    let domain = DomainName::parse("default").assured("the test domain is an accepted literal");
-    let mut transactions = std::collections::BTreeMap::new();
-    for id in ["a", "b", "c"] {
-        let activity = TransactionActivity::from_timeout(
-            Timestamp::from_unix_nanos(1),
-            Duration::from_secs(1),
-        );
-        let mut transaction =
-            ReplicatedTransaction::open(id.to_string(), domain.clone(), owner.clone(), activity);
-        transaction.state =
-            TransactionState::Committing(Box::new(nervix_consensus::TransactionCommitProgress {
-                last_activity_at: Timestamp::from_unix_nanos(1),
-                next_statement: 0,
-                results: Vec::new(),
-                applying: None,
-                domain_mutation: None,
-            }));
-        transactions.insert(id.to_string(), transaction);
+/// A recovery waits for any attempt that holds the transaction's executor before it takes a
+/// recovery permit, so a session's own commit holds back no other recovery.
+#[nervix_primitives::test]
+async fn a_recovery_waits_for_the_running_commit_without_a_permit() {
+    let TestService {
+        service,
+        registry: _registry,
+        path,
+    } = build_test_service(false).await;
+    let id = "held-by-a-session".to_string();
+    let executor = nervix_primitives::sync::StdArc::new(nervix_primitives::sync::Mutex::new(()));
+    service
+        .inner
+        .transaction_executions
+        .insert(id.clone(), executor.clone());
+    let held = executor.lock_owned().await;
+    let recovering = {
+        let service = service.clone();
+        let id = id.clone();
+        nervix_primitives::task::spawn(
+            async move { service.recover_committing_transaction(id).await },
+        )
+    };
+    for _ in 0..16 {
+        nervix_primitives::task::yield_now().await;
     }
+    let concurrency = usize::try_from(
+        nervix_models::ControlPlaneCapabilities::default()
+            .transaction_recovery_concurrency()
+            .get(),
+    )
+    .assured("the default capability fits usize");
+    assert_eq!(
+        service
+            .inner
+            .transaction_recovery
+            .permits
+            .available_permits(),
+        concurrency,
+        "a recovery waiting for the running commit holds no permit"
+    );
+    drop(held);
+    let failure = recovering
+        .await
+        .assured("the recovery task ends once the executor is free");
+    assert_eq!(
+        failure, None,
+        "a transaction no one commits any more needs no recovery"
+    );
+    let _ = std::fs::remove_dir_all(path);
+}
 
-    assert_eq!(recovery.candidates(&transactions), ["a", "b", "c"]);
-    recovery.considered("a".to_string());
-    assert_eq!(recovery.candidates(&transactions), ["b", "c", "a"]);
-    recovery.considered("c".to_string());
-    assert_eq!(recovery.candidates(&transactions), ["a", "b", "c"]);
+#[test]
+fn transaction_recovery_admits_its_configured_concurrency() {
+    let recovery = super::TransactionRecovery::default();
     assert_eq!(
         recovery.permits.available_permits(),
         usize::try_from(
@@ -1112,7 +1140,7 @@ async fn a_session_that_held_a_transaction_another_commit_finished_commits_it_af
         .transaction_bindings
         .insert(transaction_id.clone(), resumed.session_id.clone());
 
-    service.reconcile_transactions_once().await;
+    service.run_leader_pass_at(current_timestamp()).await;
     let committed = service
         .test_command(
             CommandRequest {

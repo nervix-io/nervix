@@ -51,7 +51,10 @@ opened (1,024); `headerListBytes`, the largest header list the session accepts f
 call (16 KiB); `sendBufferBytes`, the request bytes one call queues before it waits for the node to
 read (1 MiB); `maxErrorResetStreams`, the calls reset for the node's protocol errors before the
 session ends the connection (1,024); `rememberedResetStreams`, the cancelled calls remembered at
-once so that frames the node had already sent for them are ignored (50); and, in seconds,
+once so that frames the node had already sent for them are ignored (50);
+`dataFrameBudgetPermille`, the framing overhead of small unread DATA frames a connection may hold,
+in thousandths of its connection window (500); `maxEmptyDataFrames`, the empty DATA frames beyond
+each call's allowance the node may send over a connection's life (100); and, in seconds,
 `resetStreamDuration`, how long each is remembered (1), and `connectionAttemptDelay`, how long an
 attempt to one address family of a node's host name runs before the other family is tried too (0.3,
 from 0.01 through 2 as RFC 8305 bounds it).
@@ -231,10 +234,13 @@ Use the handle the new event carries. Restoration sees subsequent rows and does 
 ```
 
 `RESTORATION_FAILED` says the new server session refused for now to open the subscription again.
-Its `restorationFailure()` carries the typed `RestorationCause`, the server's message and
-`waitNanos`, how long the client waits before it tries again; read it only for that event kind.
-The subscription stays and the client keeps trying. The suite asks its scenario to refuse one
-restoration, checks those details, then reads rows after a later attempt succeeds:
+Its `restorationFailure()` carries the typed `RestorationCause`, the server's message and the
+`RestorationWait` the client waits for before it tries again: `ANNOUNCEMENT` from the server,
+`TRANSACTION_END` of the session's transaction, `REQUEST_ANSWERED` for another of its requests, or
+a declared `RETRY`, the only wait whose `retryAfterNanos()` is not null; read it only for that event
+kind. The subscription stays and the client keeps trying. The suite asks its scenario to refuse one
+restoration with nothing to announce its end, checks those details, then reads rows after a later
+attempt succeeds:
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/RecoveryTests.java:restoration_failed}}
@@ -281,9 +287,10 @@ combine its ticks with the preceding generation.
 
 A session gap reports `INTERRUPTED` and preserves the last snapshot while the session restores its
 attachment. A temporary refusal reports `RESTORATION_FAILED` with a `RestorationFailure`: its
-typed cause, message and positive retry wait in nanoseconds. The library keeps trying; read the
-restored `STATE` without attaching again. The suite provokes an `IN_TRANSACTION` refusal before
-these checks:
+typed cause, message and wait. A transaction's refusal waits for `TRANSACTION_END` and has no retry
+length; a session that holds no transaction sends it again at once. The library attaches the clock
+again once the wait ends; read the restored `STATE` without attaching again. The suite provokes an
+`IN_TRANSACTION` refusal of a session that holds no transaction before these checks:
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClockTests.java:clock_restoration_failed}}

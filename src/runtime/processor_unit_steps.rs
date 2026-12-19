@@ -134,6 +134,8 @@ pub(super) enum LeaveCause {
     Expired,
     /// The unit held more branches than its limit of `max_branches`.
     Evicted { max_branches: NonZeroUsize },
+    /// The partition owner removed this lifetime from the published table.
+    OwnerRemoved,
 }
 
 impl LeaveCause {
@@ -141,7 +143,7 @@ impl LeaveCause {
     fn reason(self) -> BranchEvictionReason {
         match self {
             Self::Expired => BranchEvictionReason::Ttl,
-            Self::Evicted { .. } => BranchEvictionReason::Lru,
+            Self::Evicted { .. } | Self::OwnerRemoved => BranchEvictionReason::Lru,
         }
     }
 
@@ -150,7 +152,7 @@ impl LeaveCause {
     fn reach(self) -> StepReach {
         match self {
             Self::Expired => StepReach::Branches,
-            Self::Evicted { .. } => StepReach::Evicting,
+            Self::Evicted { .. } | Self::OwnerRemoved => StepReach::Evicting,
         }
     }
 }
@@ -464,6 +466,24 @@ pub(super) fn begin_eviction(
     true
 }
 
+/// Stop exactly the local handles whose lifetime the partition owner removed or replaced.
+pub(super) fn begin_owner_removals(
+    context: &ProcessorRuntimeContext,
+    template: &Arc<BranchTemplate>,
+    keys: impl IntoIterator<Item = Option<BranchKey>>,
+    instances: &mut ProcessorBranches,
+    steps: &mut UnitSteps,
+) {
+    begin_branch_stops(
+        context,
+        template,
+        LeaveCause::OwnerRemoved,
+        keys,
+        instances,
+        steps,
+    );
+}
+
 /// Whether the unit holds more branches than its limit, counting no branch a step is changing.
 pub(super) fn over_branch_limit(template: &BranchTemplate, instances: &ProcessorBranches) -> bool {
     let Some(max_branches) = template.branch_max_branches else {
@@ -489,15 +509,22 @@ fn passed_over(
     }
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the bounded branch-stop step visits each selected key once and only invokes the \
+                  already typed lifecycle callbacks"
+    )
+)]
 fn begin_branch_stops(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
     cause: LeaveCause,
-    keys: Vec<Option<BranchKey>>,
+    keys: impl IntoIterator<Item = Option<BranchKey>>,
     instances: &mut ProcessorBranches,
     steps: &mut UnitSteps,
 ) {
-    let mut stopping = Vec::with_capacity(keys.len());
+    let mut stopping = Vec::new();
     for key in keys {
         let Some(slot) = instances.get(&key) else {
             continue;
@@ -516,8 +543,19 @@ fn begin_branch_stops(
             instances.replace_state(&key, ProcessorBranchSlot::Changing);
             stopping.push(ChangingBranch { key, slot });
         } else {
-            // A released slot holds no running branch, so it leaves at once.
+            // A released slot holds no running branch, so it leaves at once, and no task of it ends
+            // here to empty the state it kept for its claimant.
             instances.remove(&key);
+            if let Some(placement) = retained_state_placement(context, template, &key) {
+                nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a released branch leaving its unit withdraws the exact state kept for its \
+                     claimant",
+                    context
+                        .runtime_handle
+                        .withdraw_released_branch_state(&placement)
+                );
+            }
             leave_unit(context, template, cause, &key);
         }
     }
@@ -550,6 +588,41 @@ pub(super) fn finish_branch_stops(
     }
 }
 
+/// Where this unit's branch of `key` keeps its published state on this node. Nothing for a processor
+/// that keeps none a departed branch leaves behind, and for one whose state is no longer placed.
+fn retained_state_placement(
+    context: &ProcessorRuntimeContext,
+    template: &BranchTemplate,
+    key: &Option<BranchKey>,
+) -> Option<RuntimeStatePlacement> {
+    let owner = &template.owner;
+    let state = match owner.node.kind {
+        ModelKind::Deduplicator => RuntimeStateKind::Deduplicator,
+        ModelKind::Inferencer => RuntimeStateKind::Inferencer,
+        ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
+        _ => return None,
+    };
+    // A partitioned processor keeps each branch under the unit that owns it.
+    let placement = context.runtime_handle.state_placement_for_unit(
+        &context.domain,
+        state,
+        owner.node.kind,
+        ModelName::from(&owner.node.identifier),
+        owner.unit,
+        key.clone(),
+    );
+    match placement {
+        Ok(placement) => Some(placement),
+        Err(error) => {
+            warn!(
+                error = %format_args!("{error:#}"),
+                "a departed branch's state is no longer placed"
+            );
+            None
+        }
+    }
+}
+
 /// What a branch leaving the unit by `cause` leaves behind besides its entry.
 fn leave_unit(
     context: &ProcessorRuntimeContext,
@@ -558,19 +631,14 @@ fn leave_unit(
     key: &Option<BranchKey>,
 ) {
     let processor = ModelName::from(&template.owner.node.identifier);
-    if template.owner.node.kind == ModelKind::WindowProcessor
-        && let Err(error) = nervix_primitives::expect_lint!(
+    if let Some(placement) = retained_state_placement(context, template, key) {
+        nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "the branch eviction withdraws its exact retained window placement",
-            context.runtime_handle.release_evicted_window_state(
-                &context.domain,
-                &processor,
-                template.owner.unit,
-                key
-            )
-        )
-    {
-        warn!(error = %format_args!("{error:#}"), "failed to release evicted window state");
+            "a branch leaving its unit withdraws its exact retained state placement",
+            context
+                .runtime_handle
+                .release_departed_branch_state(&placement)
+        );
     }
     match cause {
         LeaveCause::Expired => debug!(
@@ -586,6 +654,12 @@ fn leave_unit(
             max_branches,
             "evicted processor branch task by lru"
         ),
+        LeaveCause::OwnerRemoved => debug!(
+            domain = context.domain.as_str(),
+            processor = processor.as_str(),
+            scope = %BranchScope::from(key),
+            "removed processor branch after parametrizer partition decision"
+        ),
     }
 }
 
@@ -596,3 +670,11 @@ fn leave_unit(
 )]
 #[path = "processor_unit_steps_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "deduplicator_branch_removal_tests.rs"]
+mod deduplicator_branch_removal_tests;

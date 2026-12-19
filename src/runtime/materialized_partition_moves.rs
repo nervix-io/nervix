@@ -32,7 +32,7 @@ use nervix_interconnect::{
     RemoteOperationFailure, RemoteOperationSubject,
 };
 use nervix_models::{
-    DomainName, DomainNodeRef, DomainNodeUnitRef, NodeRef, PartitionEpochNumber, Timestamp, Unit,
+    DomainName, DomainNodeRef, DomainNodeUnitRef, NodeRef, PartitionEpochNumber, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, DropGuard, StdArc, mpsc, oneshot},
@@ -42,9 +42,8 @@ use nervix_recovery::NoReceiver as _;
 use tracing::{debug, warn};
 
 use super::{
-    BranchKey, BranchRegistry, BranchScope, MaterializedRelayStateOriginator,
-    MaterializedRelayStateRead, NodeQuiesceWorkGuard, RelayInteractionCommand, RelayRecordBatch,
-    Runtime,
+    BranchKey, BranchScope, MaterializedRelayStateOriginator, MaterializedRelayStateRead,
+    NodeQuiesceWorkGuard, RelayInteractionCommand, RelayRecordBatch, Runtime,
     materialized_state::PublishedMaterializedRow,
     partition_claims::{
         CatalogResolution, CatalogedKey, ClaimAdmission, ClaimRetries, ClaimStart,
@@ -53,9 +52,6 @@ use super::{
     partition_holdings::HoldingsTracker,
 };
 use crate::runtime_schema::{RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow};
-
-/// The keys a materialized relay unit holds rows for, with the time each was last written.
-pub(super) type MaterializedBranches = BranchRegistry<Option<BranchKey>, ()>;
 
 /// What a materialized relay unit's state task is asked while its parametrizer moves keys.
 pub(super) enum RelayStateCommand {
@@ -226,6 +222,11 @@ pub(super) struct MaterializedPartitionMoves {
 }
 
 impl MaterializedPartitionMoves {
+    /// The partition transition these moves belong to.
+    pub(super) fn transition(&self) -> &UnitPartitionTransition {
+        &self.transition
+    }
+
     /// Begins the moves of `moving`, which holds rows for `held`, publishing the keys it holds
     /// outside their partition. `capacity` bounds the batches it parks.
     pub(super) fn begin<'a>(
@@ -245,7 +246,8 @@ impl MaterializedPartitionMoves {
             DomainNodeRef::node_in(domain.clone(), entity.kind, entity.identifier.clone()),
             transition.unit,
         );
-        let holdings = HoldingsTracker::begin(runtime, unit, &transition, held);
+        let holdings =
+            HoldingsTracker::begin(runtime, unit, &transition, held.into_iter().cloned());
         let claims_catalog = transition.is_current_unit() && !transition.needs_key_lookup();
         let claimant = PartitionClaimant::for_transition(capacity, &transition);
         let releases = CancellationToken::new();
@@ -620,9 +622,7 @@ impl MaterializedPartitionMoves {
         &mut self,
         runtime: &Runtime,
         state: &mut MaterializedRelayStateOriginator,
-        branches: &mut MaterializedBranches,
         request: RowHolderRequest,
-        now: Timestamp,
     ) {
         let subject = || RemoteOperationSubject::Entity {
             domain: self.domain.clone(),
@@ -648,8 +648,7 @@ impl MaterializedPartitionMoves {
                     .means_peer_left("partition claimant");
             }
             RowHolderStep::ConfirmRelease { capture, response } => {
-                let outcome =
-                    self.confirm_release(state.read(), branches, &request.key, capture, now);
+                let outcome = self.confirm_release(state.read(), &request.key, capture);
                 response
                     .send(Ok(outcome))
                     .means_peer_left("partition claimant");
@@ -657,8 +656,7 @@ impl MaterializedPartitionMoves {
             RowHolderStep::Forget(response) => {
                 let outcome = match runtime.delete_materialized_stream_key(state, &request.key) {
                     Ok(()) => {
-                        branches.remove(&request.key);
-                        self.retain_held(branches);
+                        self.retain_held(state.read());
                         Ok(())
                     }
                     Err(error) => Err(RemoteOperationFailure::failed(
@@ -686,10 +684,8 @@ impl MaterializedPartitionMoves {
     fn confirm_release(
         &self,
         state: &MaterializedRelayStateRead,
-        branches: &mut MaterializedBranches,
         key: &Option<BranchKey>,
         capture: RowRelease,
-        now: Timestamp,
     ) -> ReleaseConfirmation {
         let Some(current) = state.published_record(key) else {
             return ReleaseConfirmation::NotHeld;
@@ -700,17 +696,15 @@ impl MaterializedPartitionMoves {
                 lifetime: capture.lifetime,
             });
         }
-        // The row's TTL counts from its successful release, in the state task's activity order.
-        branches.touch(key, now);
         ReleaseConfirmation::Released
     }
 
-    /// Drops from the published holdings every key this unit no longer holds a row for because it
-    /// forgot, expired or evicted it.
-    pub(super) fn retain_held(&mut self, branches: &MaterializedBranches) {
+    /// Drops from the published holdings every key this unit no longer holds a row for, because it
+    /// forgot it or the parametrizer partition removed its branch.
+    pub(super) fn retain_held(&mut self, state: &MaterializedRelayStateRead) {
         if self
             .holdings
-            .retain(|key| branches.contains_key(&Some(key.clone())))
+            .retain(|key| state.holds_row(&Some(key.clone())))
         {
             self.publish();
         }
@@ -927,6 +921,7 @@ mod tests {
     use nervix_interconnect::RuntimeState;
     use nervix_models::{
         ModelKind, ModelName, ParametrizerName, ResolvedParametrizerPartitions, SchemaFingerprint,
+        Timestamp,
     };
 
     use super::{super::RuntimeStatePlacement, *};
@@ -972,7 +967,6 @@ mod tests {
     struct Holder {
         runtime: Runtime,
         state: MaterializedRelayStateOriginator,
-        branches: MaterializedBranches,
         moves: MaterializedPartitionMoves,
         released: RuntimeRow,
     }
@@ -1008,27 +1002,19 @@ mod tests {
                 .apply_materialized_stream_records(&mut state, &beta, [released.clone()])
                 .await
                 .assured("the test relay's assignment stays authoritative");
-            let branches = state
-                .read()
-                .restored_branches(Timestamp::from_unix_nanos(1));
             let (commands, _command_rx) = mpsc::channel(1);
-            let held = branches.snapshot_entries();
-            let moves = MaterializedPartitionMoves::begin(
-                &runtime,
-                MovingRelayUnit {
-                    domain,
-                    entity: entity(),
-                    schema: state.read().schema().clone(),
-                    transition: transition(),
-                },
-                held.iter().map(|entry| &entry.key),
-                commands,
-                4,
-            );
+            let moving = MovingRelayUnit {
+                domain,
+                entity: entity(),
+                schema: state.read().schema().clone(),
+                transition: transition(),
+            };
+            let moves = state.read().with_held_keys(|held| {
+                MaterializedPartitionMoves::begin(&runtime, moving, held, commands, 4)
+            });
             Self {
                 runtime,
                 state,
-                branches,
                 moves,
                 released,
             }
@@ -1056,13 +1042,7 @@ mod tests {
                     let RelayStateCommand::PartitionKey(request) = command else {
                         panic!("the test request sends holder steps");
                     };
-                    self.moves.answer_holder(
-                        runtime,
-                        &mut self.state,
-                        &mut self.branches,
-                        request,
-                        Timestamp::from_unix_nanos(2),
-                    );
+                    self.moves.answer_holder(runtime, &mut self.state, request);
                 }
             };
             nervix_primitives::select! {
@@ -1144,7 +1124,7 @@ mod tests {
             .assured("the holder forgets the row its claimant installed");
         assert_eq!(forgotten, PartitionClaimOutcome::Forgotten);
         assert!(holder.state.read().record(&beta).is_none());
-        assert!(!holder.branches.contains_key(&beta));
+        assert!(!holder.state.read().holds_row(&beta));
         assert_eq!(
             holder.pending(),
             0,
@@ -1196,13 +1176,9 @@ mod tests {
             .await
             .assured("the holder can update the row it holds");
 
-        let confirmation = holder.moves.confirm_release(
-            holder.state.read(),
-            &mut holder.branches,
-            &beta,
-            capture,
-            Timestamp::from_unix_nanos(2),
-        );
+        let confirmation = holder
+            .moves
+            .confirm_release(holder.state.read(), &beta, capture);
         let ReleaseConfirmation::Replaced(current) = confirmation else {
             panic!("a release of the earlier row must recapture the current publication");
         };

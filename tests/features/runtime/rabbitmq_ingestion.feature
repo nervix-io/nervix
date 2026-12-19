@@ -21,7 +21,8 @@ Feature: RabbitMQ ingestion
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_stallable_addr}}' };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_stallable_addr}}' }
+        INGESTOR { 'max_message_size' = 1048576 };
       CREATE MQTT CLIENT mqtt_out CONFIG {
         'addr' = '{{mqtt_addr}}',
         'client_id' = 'rabbit-automatic-out-{{test_id}}'
@@ -83,6 +84,55 @@ Feature: RabbitMQ ingestion
       | 1            |
       | 3            |
 
+  # RabbitMQ sends a NO ACK consumer every message the moment it is queued. While the graph takes
+  # nothing, the driver holds at most no_ack_buffer_messages deliveries, 8 by default, and reads
+  # nothing more from the connection, so TCP holds the broker back. The broker reaches the node
+  # through an endpoint with a small send buffer, so what the endpoint delivered is what the node
+  # took, whatever buffers the host gives the broker. The connection's one-second heartbeat goes on
+  # through the wait, so the connection outlives it and every message still arrives once.
+  @rabbitmq_no_ack_window
+  Scenario Outline: A RabbitMQ NO ACK ingestor whose graph takes nothing stops reading its broker and loses none of its queue
+    Given RabbitMQ is running
+    And a RabbitMQ endpoint sending through a 64 KiB socket buffer is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "no_ack_window_{{test_id}}" exists
+    When 10000 RabbitMQ messages numbered by "seq" and padded to 8192 bytes are published to queue "no_ack_window_{{test_id}}"
+    # Unfolding a payload through an ON INGESTION transformation takes a data-path permit, so with
+    # every permit held the ingestor's first payload waits and it takes nothing more.
+    And data-path execution is saturated on every node
+    And these Plexus statements are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '{seq: .seq}';
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_stallable_addr}}?heartbeat=1' }
+        INGESTOR { 'max_message_size' = 1048576<ingestor_settings> };
+      CREATE RABBITMQ QUEUE INGESTOR windowed
+        FROM rabbit_main QUEUE 'no_ack_window_{{test_id}}' MODE NO ACK
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then RabbitMQ queue "no_ack_window_{{test_id}}" eventually has one automatic consumer with prefetch 0
+    # The 10,000 messages of 8 KiB are 80 MiB; the node takes its window and what its socket holds.
+    And the stallable endpoint "rabbitmq" delivers at most 40 MiB to its clients for "5s"
+    When data-path execution is released on every node
+    Then within "120s" the relay subscription receives 10000 payloads numbered by "seq" once
+    And RabbitMQ queue "no_ack_window_{{test_id}}" holds 0 messages
+
+    Examples:
+      | cluster_size | ingestor_settings              |
+      | 1            |                                |
+      | 3            |                                |
+      | 1            | , 'no_ack_buffer_messages' = 1 |
+      | 3            | , 'no_ack_buffer_messages' = 1 |
+
   Scenario Outline: RabbitMQ ingestor delivers JSON payloads to a subscribed relay
     Given RabbitMQ is running
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -109,11 +159,11 @@ Feature: RabbitMQ ingestion
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
           'addr' = '{{rabbitmq_addr}}'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'notifications_{{test_id}}' INSTANCES <instances> MODE <mode>
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        FILTER WHERE payload.bytes > (0 AS U64)
+        FILTER WHERE payload.bytes > (CAST::< U64 >(0))
         TO notifications
         INHERIT ALL
         PARAMETRIZED BY by_rabbit_notifications
@@ -173,7 +223,7 @@ Feature: RabbitMQ ingestion
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
           'addr' = '{{rabbitmq_addr}}'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
         CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'notifications_reconnect_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -237,7 +287,7 @@ Feature: RabbitMQ ingestion
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
           'addr' = '{{rabbitmq_addr}}'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -315,7 +365,7 @@ Feature: RabbitMQ ingestion
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
           'addr' = '{{rabbitmq_stallable_addr}}'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -411,7 +461,7 @@ Feature: RabbitMQ ingestion
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
           'addr' = '{{rabbitmq_stallable_addr}}'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -499,7 +549,7 @@ Feature: RabbitMQ ingestion
       CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
           'addr' = '{{rabbitmq_addr}}'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_poison
         FROM rabbit_main QUEUE 'poison_{{test_id}}' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING notification_codec
@@ -579,7 +629,7 @@ Feature: RabbitMQ ingestion
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
           'addr' = '{{rabbitmq_stallable_addr}}'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -709,7 +759,7 @@ Feature: RabbitMQ ingestion
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
           'addr' = '{{rabbitmq_stallable_addr}}'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
           'addr' = '{{mqtt_addr}}',
@@ -818,7 +868,7 @@ Feature: RabbitMQ ingestion
         CREATE RABBITMQ CLIENT rabbit_main
         CONFIG {
           'addr' = '{{rabbitmq_addr}}'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
         CREATE MQTT CLIENT mqtt_out
         CONFIG {
           'addr' = '{{mqtt_addr}}'
@@ -898,7 +948,8 @@ Feature: RabbitMQ ingestion
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
+        INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'unprovisioned_{{test_id}}'
           MODE <mode> ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s
@@ -955,7 +1006,8 @@ Feature: RabbitMQ ingestion
       CREATE WIRE JSON CODEC notification_codec
         FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_reader_addr}}' };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_reader_addr}}' }
+        INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR rabbit_notifications
         FROM rabbit_main QUEUE 'guarded_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 2s
@@ -992,3 +1044,57 @@ Feature: RabbitMQ ingestion
       | 3            | is unknown to the broker | RABBITMQ answered 403: ACCESS_REFUSED - Login was refused                                                                                      |
       | 1            | may access nothing       | access to RABBITMQ QUEUE 'guarded_{{test_id}}' was refused: RABBITMQ answered 403: ACCESS_REFUSED - read access to queue 'guarded_{{test_id}}' |
       | 3            | may access nothing       | access to RABBITMQ QUEUE 'guarded_{{test_id}}' was refused: RABBITMQ answered 403: ACCESS_REFUSED - read access to queue 'guarded_{{test_id}}' |
+
+  Scenario Outline: A RabbitMQ ingestor refuses a message larger than its client allows and reads the next one
+    Given RabbitMQ is running
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And client "observer" is connected to the leader node
+    And RabbitMQ queue "sized_{{test_id}}" exists
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (name STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (name string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
+        INGESTOR { 'max_message_size' = 65536 };
+      CREATE RABBITMQ QUEUE INGESTOR intake
+        FROM rabbit_main QUEUE 'sized_{{test_id}}' MODE <mode>
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION events_subscription TO events;
+      START;
+      """
+    Then RabbitMQ queue "sized_{{test_id}}" eventually has 1 consumers
+    # The broker accepts all three: its max_message_size is 1 MiB. The middle message spans several
+    # of its 128 KiB frames and only the client's 64 KiB limit refuses it; the last one is exactly
+    # 64 KiB, within the limit.
+    When a RabbitMQ message named "before" padded to 64 bytes is published to queue "sized_{{test_id}}"
+    And a RabbitMQ message named "oversized" padded to 307200 bytes is published to queue "sized_{{test_id}}"
+    And a RabbitMQ message named "after" padded to 65536 bytes is published to queue "sized_{{test_id}}"
+    Then within "30s" client "observer" receives a runtime error containing "has a body of 307200 bytes, larger than the client's max_message_size of 65536 bytes"
+    And within "30s" the relay subscription receives payloads in order
+      """
+      "name":"before"
+      "name":"after"
+      """
+    And RabbitMQ queue "sized_{{test_id}}" eventually has 0 unacknowledged deliveries
+    And RabbitMQ queue "sized_{{test_id}}" holds 0 messages
+    And within "30s" DESCRIBE INGESTOR "intake" on the leader node contains
+      """
+      nervix_ingestor_oversized_payloads_total: 1
+      """
+
+    Examples:
+      | cluster_size | replica_count | mode                                                                                    |
+      | 1            | 0             | NO ACK                                                                                  |
+      | 1            | 0             | ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s                        |
+      | 1            | 0             | ACK PARALLEL MAX 4 BATCH TIMEOUT 50ms ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s |
+      | 3            | 1             | NO ACK                                                                                  |
+      | 3            | 1             | ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s                        |
+      | 3            | 1             | ACK PARALLEL MAX 4 BATCH TIMEOUT 50ms ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s |

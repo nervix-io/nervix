@@ -25,7 +25,10 @@ use nervix_primitives::{
 };
 
 use super::*;
-use crate::runtime_ack::{AckCompletion, AckOutcome, AckSet};
+use crate::{
+    runtime::remote_dispatch::RemoteDispatchError,
+    runtime_ack::{AckCompletion, AckOutcome, AckSet},
+};
 
 /// A runtime on a loopback cluster of one node, `node-1`, with domain `default`, and the boundary
 /// of its relay `orders`, whose single unit `node-2` owns. Nothing routes to `node-2`, as nothing
@@ -45,7 +48,7 @@ async fn runtime_forwarding_to_a_departed_owner() -> (Runtime, Arc<RelayBoundary
         0,
         Vec::new(),
         Some(dispatcher),
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     services.replace_owner_routes(RelayOwnerRoutes::single(named::<ClusterNodeName>("node-2")));
@@ -120,7 +123,7 @@ impl FailoverInstallation {
                 &named("orders"),
                 Unit::SINGLE,
                 services.clone(),
-                RelayRetention::default(),
+                None,
             )
             .expect("a whole relay schedules its single unit");
         services.replace_owner_routes(self.route);
@@ -290,7 +293,7 @@ async fn a_producer_that_ends_during_the_failover_fails_its_forwarded_rows() {
         .expect("the delivery ends with its producer")
         .expect("the delivery task joins")
         .expect_err("a producer whose branch ended fails its rows");
-    assert_eq!(unadmitted.batch.batch().num_rows(), 1);
+    assert_eq!(unadmitted.rows.batch.batch().num_rows(), 1);
     assert!(
         matches!(completion.wait().await, AckOutcome::NoAck(_)),
         "the record fails for its source to retry"
@@ -468,7 +471,23 @@ async fn a_delivery_whose_owner_left_fails_only_when_its_admission_bound_passes(
         .expect_err("no route ever replaces the owner that left");
     let waited = started.elapsed();
 
-    assert_eq!(unadmitted.batch.batch().num_rows(), 1);
+    assert_eq!(unadmitted.rows.batch.batch().num_rows(), 1);
+    assert!(
+        matches!(
+            unadmitted.cause.current_context(),
+            RelayRefusal::RemoteAdmission
+        ),
+        "{:#}",
+        unadmitted.cause
+    );
+    assert!(
+        matches!(
+            unadmitted.cause.downcast_ref::<RemoteDispatchError>(),
+            Some(RemoteDispatchError::AdmissionTotalTimeout { .. })
+        ),
+        "{:#}",
+        unadmitted.cause
+    );
     assert!(
         waited >= bound,
         "the delivery waited for the route that replaces its owner for its whole admission bound \
@@ -504,7 +523,23 @@ async fn a_stopping_node_fails_a_delivery_whose_owner_left_at_once() {
     .expect("the delivery task joins")
     .expect_err("nothing replaces the owner that left on a stopping node");
 
-    assert_eq!(unadmitted.batch.batch().num_rows(), 1);
+    assert_eq!(unadmitted.rows.batch.batch().num_rows(), 1);
+    assert!(
+        matches!(
+            unadmitted.cause.current_context(),
+            RelayRefusal::RemoteAdmission
+        ),
+        "{:#}",
+        unadmitted.cause
+    );
+    assert!(
+        matches!(
+            unadmitted.cause.downcast_ref::<RemoteDispatchError>(),
+            Some(RemoteDispatchError::ReceiverLeftWhileStopping { .. })
+        ),
+        "{:#}",
+        unadmitted.cause
+    );
     let AckOutcome::NoAck(reason) = completion.wait().await else {
         panic!("a delivery a stopping node gives up fails its record");
     };
@@ -535,7 +570,23 @@ async fn a_delivery_waiting_for_its_departed_owner_fails_once_its_node_begins_st
         .expect("the delivery task joins")
         .expect_err("nothing replaces the owner that left on a stopping node");
 
-    assert_eq!(unadmitted.batch.batch().num_rows(), 1);
+    assert_eq!(unadmitted.rows.batch.batch().num_rows(), 1);
+    assert!(
+        matches!(
+            unadmitted.cause.current_context(),
+            RelayRefusal::RemoteAdmission
+        ),
+        "{:#}",
+        unadmitted.cause
+    );
+    assert!(
+        matches!(
+            unadmitted.cause.downcast_ref::<RemoteDispatchError>(),
+            Some(RemoteDispatchError::ReceiverLeftWhileStopping { .. })
+        ),
+        "{:#}",
+        unadmitted.cause
+    );
     let AckOutcome::NoAck(reason) = completion.wait().await else {
         panic!("a delivery a stopping node gives up fails its record");
     };

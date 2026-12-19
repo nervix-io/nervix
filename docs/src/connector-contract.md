@@ -140,11 +140,12 @@ listener: accepting an inbound request is a host intake boundary, not a third en
 connector crate. The [HTTP emitter architecture](./http-emitter-architecture.md) traces these
 layers for an outbound request.
 
-The WebSockets connection ingestor lives in its connector crate. Its endpoint entity and the HTTP
-endpoint entity are concrete host-owned ingestors over a shared private intake binding mechanism.
-The binding ends its exact intake lifetime before withdrawal, including when an ingestor drops.
-Native client producer and consumer entities also remain host-owned. Shared implementation
-mechanisms preserve these distinct entity types and declarations.
+The WebSockets connection ingestor lives in its connector crate. HTTP endpoints, WebSocket endpoints
+and native client producers open as host-owned request connectors. A listener routes each HTTP
+request or WebSocket frame to its bound intake. A session gives each client batch a turn in the
+producer acknowledgement window. Both use the host's request intake to run the ingestor's filter
+and routes. The sender receives the outcome for its own request or batch. Native client consumers
+open through the emitter composer.
 
 ### Public names and adding an entity
 
@@ -237,7 +238,7 @@ interface: intake, quiesce, readiness and acknowledgement records stay with `Ing
 which no connector sees. An emitter is opened with its handle and keeps it.
 
 A partition inspector runs outside every ingestor instance. The leader opens one for each Kafka or
-Pulsar source whose partitions it observes, as [Inherited Partitions](./partitioning.md) describes,
+Pulsar source whose partitions it observes, as [Inherited Partitions](./partitioned-branches.md#inherited-partitions) describes,
 keeps it while it watches the source, and opens a new one after an observation fails. The host
 builds the inspector's `PartitionInspectorHost` from the node's bounded executor and committed
 outward TLS policy and hands it to the inspector's constructor: Kafka's
@@ -262,7 +263,7 @@ Every public method of a handle hands over one service:
 | `staging` | `staging_directory` | Emitter | The directory an emitter stages local files in. |
 | `batch_failures` | `handle_batch_failure` | Emitter | The failure of a batch no row of which is at fault, reported and refused on the acknowledgements the emitter retained. |
 | `pool` | `pool::<K>` | Emitter | The pooled client the host leased for the emitter, as the [pooled-client service](#the-pooled-client-service) describes. |
-| `domain_offsets` | `domain_offsets` | Ingestor | The offsets an ingestor's domain keeps for it: a Kafka ingestor in `DOMAIN` offset mode reads, replaces and commits them through `DomainOffsets`, which the contract defines. |
+| `domain_offsets` | `domain_offsets` | Ingestor | The offsets an ingestor's domain keeps for it: a Kafka ingestor in `DOMAIN` offset mode reads, replaces and commits them, and registers for the next change of the partitions the cluster commits for it, through `DomainOffsets`, which the contract defines. |
 | `session_retirement` | `session_retirement` | Ingestor | The retirement an instance owes the broker session it resumes, which the cluster committed with the alteration that left the session holding a subscription the replacement does not declare. An MQTT topic ingestor takes it once when it opens, retires the session unless the handle says the host already did, records the retirement through `SessionRetirement` and only then subscribes, as [MQTT session retirement](#mqtt-session-retirement) describes. |
 | `listener` | `listener_bind_addr` | Ingestor | The address a listener of this node binds for the one its client configures. Only the test harness gives a node another address than the configured one; `SYSLOG LISTENER` takes it when it opens and binds it on every resume. |
 | `signaling` | `signaling_protocol::<P>` | Ingestor | The signaling protocol the host compiled for an ingestor that names one, as the shared value its connector reads. |
@@ -1238,6 +1239,11 @@ is full, each network wait with what ends it, and the limits its driver imposes 
 changes. The [Connector Capabilities](connector-capabilities.md) reference and each entity's manual
 render these bounds from the declaration, so a reader sees the same facts a reviewer checks.
 
+A wait that no outside system takes part in is declared as ended by the host's cancellation of the
+read, which the host makes at a stop, a pause, a quiesce change or the instance's replacement. The
+read of a Pulsar instance dealt no partition topic is such a wait: no peer can stall it, so no
+deadline bounds it.
+
 The node's held-memory report includes storage the connector itself keeps. A Syslog listener
 counts frame assembly and completed frames waiting for intake. `HTTP REQUEST` and `PROMETHEUS
 QUERY` ingestors count whole response bodies as their storage grows. OTLP emitters count the
@@ -1302,7 +1308,15 @@ already holds reading; the declaration shows this as `RefuseRequest`. Each held 
 assembly buffer holds at most `max_message_size + 11` bytes, and each may also hold one completed
 frame of at most `max_message_size` bytes while its queue send waits, so the listener holds at most
 `max_connections` times both. An oversized stream frame closes only its connection; it neither fails
-the listener's ingestor read nor makes the host reconnect. UDP admission separately drops and counts
+the listener's ingestor read nor makes the host reconnect. A listening ZeroMQ client (`'bind' =
+'true'`) requires `max_connections` the same way and a connecting one refuses it: its socket, in the
+ZeroMQ driver fork, counts a connection from its accept until it closes and closes one beyond the
+ceiling at once, so a PULL socket holds at most `max_connections` messages of `max_message_size`
+bytes and a PUSH socket at most `max_connections` handshakes, and after each handshake one PING
+command of at most 32 bytes while it skips the peer's heartbeats. A place is held only while its
+peer's handshake is on time: a listening ZeroMQ client also requires `handshake_timeout_ms`, and
+its socket closes a peer that has not completed its ZMTP handshake by then, which frees the place
+a silent program would otherwise keep. UDP admission separately drops and counts
 a datagram above `max_message_size`, after receiving it into a fixed 65,535-byte scratch buffer. The
 shared stream intake queue holds at most the node's `syslog-intake-queue-capacity` frames and
 applies backpressure.
@@ -1346,7 +1360,8 @@ operation deadline or `GIVE UP AFTER`. The deadline keys mean the same thing for
 | Key | What it bounds |
 | --- | --- |
 | `timeout_ms` | The whole of one request or operation: name resolution, connection setup, TLS and the answer. |
-| `connect_timeout_ms` | Establishing a connection: name resolution, the address attempts, TLS and the protocol's own handshake. |
+| `connect_timeout_ms` | Establishing a connection the connector opens itself: name resolution, the address attempts, TLS and the protocol's own handshake. |
+| `handshake_timeout_ms` | Everything between a listener accepting a connection and that connection being ready: TLS and the protocol's own opening handshake. Expiry closes that connection, and the listener goes on serving its other peers. |
 | `idle_timeout_ms` | Silence while waiting for peer activity on an established connection, including its liveness probe; expiry closes the connection. Each entity declares its activity and whether cancellation or handoff backpressure retains the activity deadline. |
 | `pool_acquire_timeout_ms` | Opening or testing a connection after a borrower receives a place in the pool, including name resolution, TLS and authentication. The accepted operation has its own deadline. |
 
@@ -1355,8 +1370,13 @@ A read that waits for whatever the peer sends next is bounded by the protocol's 
 number of milliseconds no longer than about 292 years, the vocabulary's `ClientDeadline` rule, and
 the connector contract's `ConfiguredDeadline` reads each key once, so no connector parses its own. A
 connector that dials for itself and reads `connect_timeout_ms` allows 30 seconds where the client
-leaves the key out, and so does a listener that bounds the TLS handshake of a connection it accepted
-by that key. A connection that runs out of its deadline is reported naming the key and its bound.
+leaves the key out. The keys split by direction: a connection the connector opens is bounded by
+`connect_timeout_ms`, and one a listener accepted by `handshake_timeout_ms`, which a listening
+ZeroMQ client requires with no default. The Syslog listener is the one exception: it still bounds
+the TLS handshake of a connection it accepted by `connect_timeout_ms`, 30 seconds where its client
+leaves the key out, until [its follow-up](https://app.clickup.com/t/1k5v1m77bp3) moves it to
+`handshake_timeout_ms`. A connection that runs out of its deadline is reported naming the key and
+its bound.
 
 A connector that dials for itself spends one `OperationBudget` from `nervix-dns` on an operation. The
 caller declares how much of it the name lookup may take: whatever is left for an operation that is
@@ -1501,14 +1521,17 @@ and runtime receives entries and pinned mounts rather than a Model.
 
 ZeroMQ uses its socket driver's endpoint parser for both TCP and IPC addresses. Its `bind` key
 uses the shared Boolean parser at the connector boundary, so a malformed value is a configuration
-refusal before either a PULL or PUSH socket opens; an omitted value selects connect. Its required
-`max_message_size` is read by the same reader that gives every socket of the client its limit, so
-a size above the most one allocation holds is refused before the client is stored.
+refusal before either a PULL or PUSH socket opens; an omitted value selects connect. A listening
+client's `max_connections` and every client's required `max_message_size` are read by the same
+readers that give every socket of the client its limits, so a size above the most one allocation
+holds is refused before the client is stored.
 
 The shared ingestor and emitter hosts pass the resolved client settings in each ZeroMQ entity's
 plan. `open` prepares the PULL ingestor or PUSH emitter without binding or connecting. On
 `resume`, the connector creates its socket if it has none, with the client's `max_message_size`
-on every frame its peers send, and binds or connects as configured.
+on every frame its peers send, a listening client's `max_connections`, and a send high-water mark
+of one message, since every send waits until the driver has written it, and binds or connects as
+configured.
 A failed bind or connect leaves the same connector instance available for the host to resume
 again.
 
@@ -1761,9 +1784,16 @@ The NATS connection reader uses the configured client's required `max_message_si
 incoming protocol frame, including handshake traffic, server replies and subscription messages.
 The driver checks the complete frame size when it reads the size line. The same cap bounds an
 unfinished protocol line. It runs before any per-subscription delivery checks and cannot be
-increased by a server announcement. If the frame exceeds it, the connection closes and the
-driver signals a typed client failure with both sizes. The host ends the connector instance
-and leaves ordinary transport retries and record settlement to their own contracts.
+increased by a server announcement. A server whose `INFO` announces a larger `max_payload` is
+refused: in the `INFO` that opens every connection, before the client sends `CONNECT`, and in an
+`INFO` the server sends later on an open connection. An announcement equal to `max_message_size`
+is accepted. `max_payload` counts a message's headers and payload but not its protocol line, so a
+message within the announced size can still arrive as a frame above `max_message_size`, and the
+frame check still refuses it. On either refusal the connection closes without a reconnect and the
+driver signals a typed client failure with both sizes, `Announced` or `Frame`, which the shared
+NATS client options hand the instance's `ClientReceiveStop`. The host ends the connector instance
+and leaves ordinary transport retries and record settlement to their own contracts. The refusal is
+never a record's outcome and never retried.
 
 One request at a time asks within the host's delivery window, the consumer's `MaxRequestBatch`
 and `max_pull_bytes`. It waits without expiry or for the consumer's `MaxRequestExpires`. The
@@ -2114,7 +2144,8 @@ entity whose transport keeps partitions that Nervix observes, KAFKA TOPIC and PU
 `PerTransportPartition`. Grammar, validation, console drafts, inspection and capability exports
 consume that declaration. Transport-partition ingestors bind instance `p` to each constructing
 destination's partition `p` and are dealt transport partition `k` by `k mod n`; Kafka requires
-domain offsets.
+domain offsets. [Instances](./partitioned-branches.md#instances) places both declarations, and the
+emitter's below, in the partition model.
 Before placement materializes fixed instances, the registry refuses a count whose execution-unit
 entry layout is unaddressable on the target. The connector receives only its validated unit plan.
 All constructing routes agree on key fields and partition count. A count change freezes the
@@ -2336,14 +2367,14 @@ Every host retains one scalar readiness handle and one intake buffer. Whole-enti
 select every current unit; ownership handoffs select only the units they transfer. Retiring a
 handle or buffer cannot modify a successor's lifetime.
 
-The host runs four ingestor loop families, with a listener using the broker loop:
+The host runs three ingestor loop families, with an external transport listener using the broker
+loop:
 
 | Family | Host behavior | Ingestor behavior |
 | --- | --- | --- |
 | Broker and listener | Open instances, manage readiness and quiesce, request batches and await each read to completion, cancelling a read that a quiesce change or a stop meets, decode and dispatch, wait for ACK roots when configured, then acknowledge or reject positions and pace retry. | Subscribe, receive and end a cancelled read with what it already took, expose transport positions and metadata, and perform transport ACK or rejection. Syslog is a listener with no broker ACK. |
 | Paced | Bind and wait on the domain cadence, hand the scheduled instant to one poll, admit its returned messages without broker ACKs in intake batches no larger than the bound its entity declares, each executed as its own ingest group, and report poll failures. | HTTP and Prometheus perform one transport poll; they do not bind a domain clock or choose the cadence. An HTTP poll answers one message; Prometheus declares 1024 samples per intake batch. |
-| Request scoped | Bind endpoint routes to request intake, admit and dispatch each request there, replay retained quiesce work, then unbind on close. | The endpoint ingestor has no polling transport or broker position. |
-| Client batches | Keep the producers of one client ingestor, admit their batches one at a time through one admission worker per execution, give each admitted batch one ACK root, and answer each batch with its outcome. | There is no ingestor connector: producers submit Arrow IPC batches through the session protocol. |
+| Request scoped | Bind the endpoint routes or the client producer execution to the host's intake. Dispatch the rows of each request through the bound filter and routes, and return its outcome to the sender. Replay any retained endpoint requests when the hold ends. | Endpoints supply HTTP bodies or WebSocket frames. Client producers submit Arrow batches, one at a time through the execution's intake, with one ACK root for each admitted batch. |
 
 The composition path opens every unit through `IngestorConnector::open`, handing over the plan it
 converted for that unit alone. A connector can move the parts it keeps for the life of its instance
@@ -2395,7 +2426,7 @@ does meanwhile:
 | Syslog | The kernel drops UDP datagrams beyond the socket's receive buffer; TCP and TLS connections fill the listener's 64-frame queue and then push back on their senders. |
 | Kafka | A consumer group's member pauses fetching and services its group through the hold hook, so it stays in its group; a domain-offset reader keeps its explicit assignment. |
 | Pulsar | The connection task answers the broker's pings, and the broker stops sending once the receiver queue's flow permits are spent. |
-| RabbitMQ | Heartbeats run on the client's own task. An acknowledged mode's prefetch bounds what the broker sends; under `NO ACK` Lapin's delivery queue keeps growing, without a bound. |
+| RabbitMQ | Heartbeats run on the client's own task. An acknowledged mode's prefetch bounds what the broker sends; under `NO ACK` Lapin stops reading the connection once its delivery queue holds the client's `no_ack_buffer_messages`, 8 by default, so TCP holds the broker back, and its heartbeats go on without counting the unread connection as a silent broker. |
 | MQTT | The driver leaves the next publish unread until the host asks for it. It continues to write keep-alive pings and requested acknowledgements. The broker and TCP govern unread publishes. |
 | Redis Pub/Sub | Nothing is read and no idle probe is sent: unread messages wait in the connection, where TCP holds Redis back. Redis closes the subscriber once its unsent messages pass its `client-output-buffer-limit`, and the ingestor subscribes again after its next read finds the connection closed. |
 | WebSocket client | The hold hook keeps reading, answering the server's pings and writing the client's own, and parks one data frame in a declared read-ahead that the next read hands over first. Once a frame is parked nothing further is read: unread frames stay with the transport, and a server that pings with a deadline can close the connection. The idle window restarts when reading resumes, so the held time is not counted as the peer's silence. |
@@ -2498,8 +2529,12 @@ starts with the hold, so the hold's own end neither advances nor resets the loop
 A paced ingestor's polls keep their `EVERY` beats: a failed poll is followed by the next beat, or by
 the instant of a [back-off hint](#back-off-hints). A misconfigured poll follows the same growing
 wait from `BACKOFF` to `MAX`, and the beats missed meanwhile coalesce.
-`IngestorResume::Waiting` is no failure. It names its own delay because the connector waits for an
-assignment only the cluster can make.
+`IngestorResume::Waiting` is no failure, and no timer ends it. The connector waits for something
+only its host can tell it, such as the partitions the cluster commits for a unit, so it answers
+with the `HostAnnouncement` it registered with its host before it read what it waits for. The host
+resumes the ingestor again once that announcement arrives, at a quiesce change, or not at all once
+the ingestor stops. A registration taken before the read cannot miss a change that lands between
+the read and the wait.
 
 A driver's retries do not stand beneath the cadence. A connector turns off every connection or
 request its driver would repeat by itself, or gives the driver the policy its plan carries, so the
@@ -2676,7 +2711,7 @@ in one of these ways:
 | --- | --- |
 | `KAFKA TOPIC`, `PULSAR TOPIC` | Ends at once, while it waits for a batch's first record or between the records of an `ACK PARALLEL` batch, with every record it gathered. |
 | `MQTT TOPIC` | Returns the publishes already gathered. Cancellation or batch timeout withdraws the request for the next publish, and if the driver has already read its reply, the next read takes that reply first. |
-| `RABBITMQ QUEUE` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. A transport failure found after gathering is retained and reported on the next read, after the gathered deliveries reach the host. |
+| `RABBITMQ QUEUE` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. A transport failure, or a delivery Lapin refused for a body above the client's `max_message_size`, found after gathering is retained and handed over on the next read, after the gathered deliveries reach the host. |
 | `NATS STREAM` | Ends at once while waiting for the first delivery or between deliveries of a parallel batch, returning every gathered delivery. Its pull request stays outstanding, so a delivery that reaches the instance's inbox afterwards waits there for the next read, which sends no new pull request until that one has brought what it asked for or ended. A transport failure found after gathering is retained and reported on the next read. |
 | `NATS SUBJECT`, `REDIS PUBSUB`, `ZEROMQ PULL`, `WEBSOCKETS CONNECTION`, `SYSLOG LISTENER` | Reads one message at a time and takes nothing until that read returns, so it ends at once while it waits. |
 | `SQS QUEUE` | Sends no further `ReceiveMessage`. SQS hides the messages it returns from other receives until their visibility timeout ends, so the ingestor waits for the receive already in flight and returns its messages with every message the `ACK PARALLEL` batch had already gathered. The receive asks for a long poll of at most one second. If SQS does not answer within 10 seconds of cancellation, or within the receive's `timeout_ms` after its long poll when that ends sooner, the read ends with a typed failure and a message SQS was returning stays invisible until its visibility timeout. A failure found after gathering, such as a failed receive or a message without a receipt handle, is reported on the next read, after the gathered messages reach the host. |
@@ -2809,6 +2844,18 @@ it for a message above its client's `max_message_size`, which the driver reads p
 it, since Redis announces every length. A stream ingestor that cannot
 identify the next frame closes that connection instead and counts nothing.
 
+An ingestor whose broker keeps an oversized delivery until a client settles it settles that
+delivery for good, then returns `IngestorBatch::OversizedRejection` with a typed error that names
+the delivery, its size and the limit. The host counts it in
+`nervix_ingestor_oversized_payloads_total` and reports the error as a `LIMIT` failure that names no
+row, before it reads again. A `NATS STREAM` ingestor sends `+TERM` for it. A `RABBITMQ QUEUE`
+ingestor's Lapin refuses a delivery whose content header announces a body above the client's
+`max_message_size` and drops each body frame as it arrives, so it holds at most one frame of that
+body. The ingestor then rejects the delivery without requeue in an acknowledged mode, so the broker
+drops it or routes it to the queue's dead-letter exchange, and settles nothing under `NO ACK`,
+where the broker removed it when it sent it. A refusal that ends a parallel batch reaches the host
+on the next read, after the deliveries gathered before it.
+
 ### MQTT session retirement
 
 MQTT ingestor identities default to `<domain>~<ingestor>` for one instance and
@@ -2912,7 +2959,10 @@ prepares its own client during `open` and first contacts the broker during `resu
 
 The installed ingestor's first `resume` connects the client, looks up the broker's partition topics
 if the plan has an assignment, then joins the subscription with that instance's consumer. A unit
-whose assignment selects no topics stays idle. Suspending a connected ingestor closes its consumer.
+whose assignment selects no topics stays idle: each of its reads waits until the host cancels it,
+at a stop, a pause, a quiesce change or the unit's replacement, and hands back nothing. A changed
+partition count or assignment replaces the unit with one that reads the topics it is dealt.
+Suspending a connected ingestor closes its consumer.
 The next resume rejoins using the connected client and its retained partition selection. A close
 that fails, on suspension or on the ingestor's own close, reports the driver's error beneath the
 ingestor's `Close` failure; the ingestor lets that consumer go either way, so the next resume joins
@@ -2928,6 +2978,22 @@ refused credential (`AuthenticationError`), a role the broker does not authorize
 (`TopicNotFound`, `SubscriptionNotFound`) the ingestor's setup: its resume then fails as a
 misconfiguration, which names a missing topic or subscription with the broker's answer beneath it.
 A `PROVISIONED` subscription that the ingestor's check finds missing is the same misconfiguration.
+
+### Pulsar client receive limit
+
+Every Pulsar connection a connector opens, for a lookup, a consumer, a producer or a partition
+inspection, keeps the client's required `max_message_size`, which the shared builder hands the
+driver with the instance's `ClientReceiveStop` from its host handle. The driver refuses a
+connection whose broker announces a larger `maxMessageSize` in its handshake, Pulsar's 5 MiB
+default when it announces none, and reads no frame above `max_message_size` and the 10 KiB of
+room a frame has for its command and metadata, whatever the broker announced. It reports either
+refusal to the stop handle before the operation that met it fails, so the host ends the ingestor
+or emitter instance with a typed client failure naming both sizes, `Announced` or `Frame`, even
+while the instance waits for a receipt or for nothing at all. The refusal is never a record's
+outcome and never retried: a consumer whose reconnection meets it ends with it, and neither
+connector maps it to a transport outcome of its own. A partition inspector's client keeps the same
+limit; its refused connection fails only that observation, since the ingestor's own client stops
+the ingestor.
 
 ### Pulsar subscription ownership
 
@@ -3073,8 +3139,13 @@ or its visibility timeout ended, so the rejection needs nothing more for it; an 
 fails on its side fails the rejection.
 
 RabbitMQ registers `NO ACK` as an automatically acknowledging AMQP consumer, with no `basic.qos`
-request and no later ACK or NACK traffic. Its existing Lapin delivery queue is unbounded without
-broker prefetch, and grows while a payload waits for a data-path permit. Closing the
+request and no later ACK or NACK traffic. With no broker prefetch to bound it, the connector bounds
+its Lapin delivery queue through the driver's `with_max_buffered_deliveries`, set from the client's
+`no_ack_buffer_messages`: once the queue holds that many deliveries, Lapin parses and reads nothing
+more from the connection, so TCP holds the broker back, until the ingestor took half of them. The
+acknowledged modes leave the queue to their prefetch. In every mode the connector bounds the body of
+each delivery through the driver's `with_max_delivery_size`, set from the client's required
+`max_message_size`; see [Oversized payloads](#oversized-payloads). Closing the
 connection drops any auto-acknowledged deliveries it still held, and
 there is no transport position to recover. The gathered batch itself is bounded by the host's
 request: one delivery under `NO ACK` or `ACK SEQUENTIAL`, and at most the parallel maximum otherwise.
@@ -4370,7 +4441,12 @@ scheduled, so a capped hint reads shorter there.
   again over the new set.
   With `OFFSET BY DOMAIN`, the host supplies typed access to replicated next-offset state and a
   committed partition schedule. The leader observes partition topology and commits assignments;
-  executing ingestors follow that schedule. An explicit `START AT` resolves every partition once per
+  executing ingestors follow that schedule. A unit that finds no partitions committed for it
+  answers its resume with `Waiting`, carrying the registration `DomainOffsets::assignment_change`
+  gave it before it read the schedule. The registration completes once this node installs a
+  revision of the domain that changes the partitions committed for the unit, and the host then
+  resumes the unit. A topic whose metadata lists no partitions fails the resume with the transient
+  `NoPartitions` error, on the declared retry cadence. An explicit `START AT` resolves every partition once per
   domain generation. The host stores that
   generation with the offset checkpoint, and serializes the first reset against concurrent
   instances. A later resume uses recorded positions and the original timestamp for an unrecorded
@@ -5931,8 +6007,8 @@ optionally adds zero through the selected percentage, and clamps it to the polic
 arithmetic overflow. Defaults preserve doubling without jitter. MQTT's event-loop reconnect uses the
 same law as ingestor and emitter host retries. Reset still restores the policy's initial delay.
 
-Kafka's domain-assignment retry and partition watch, and the Syslog stream intake queue and read
-chunk, likewise receive typed node capabilities. The stream queue remains bounded with
+Kafka's partition watch and the Syslog stream intake queue and read chunk likewise receive typed
+node capabilities. The stream queue remains bounded with
 backpressure, and each read remains bounded by the remaining frame allowance. Driver deadlines,
 prefetch, pool lifetimes and keep-alive depend on an external system and belong in that entity's
 declared client keys or Plexus clauses. The complete local options and defaults are in

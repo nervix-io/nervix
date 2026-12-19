@@ -128,6 +128,16 @@ class RestorationCause:
     def __hash__(self) -> int: ...
 
 @final
+class RestorationWait:
+    ANNOUNCEMENT: ClassVar[RestorationWait]
+    TRANSACTION_END: ClassVar[RestorationWait]
+    REQUEST_ANSWERED: ClassVar[RestorationWait]
+    RETRY: ClassVar[RestorationWait]
+    def __int__(self) -> int: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+@final
 class CellState:
     VALUE: ClassVar[CellState]
     NULL: ClassVar[CellState]
@@ -403,6 +413,8 @@ class Session:
         max_error_reset_streams: int | None = None,
         remembered_reset_streams: int | None = None,
         reset_stream_duration: float | None = None,
+        data_frame_budget_permille: int | None = None,
+        max_empty_data_frames: int | None = None,
         connection_attempt_delay: float | None = None,
         cancel: Cancel | None = None,
     ) -> None: ...
@@ -611,7 +623,9 @@ class RestorationFailure:
     @property
     def message(self) -> str: ...
     @property
-    def retry_after_nanos(self) -> int: ...
+    def wait(self) -> RestorationWait: ...
+    @property
+    def retry_after_nanos(self) -> int | None: ...
 
 _Cell = int | float | bool | str | bytes | list[_Cell] | Redacted | None
 

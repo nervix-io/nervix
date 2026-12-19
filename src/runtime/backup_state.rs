@@ -37,10 +37,11 @@ use meticulous::OptionExt as _;
 use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_interconnect::StatePlacementEnvelope;
 use nervix_models::{
-    BranchKeyFingerprint, ConnectorKind, DomainName, DomainStatus, ModelKind, ModelName, NodeRef,
-    NodeUnitRef, Timestamp,
+    BranchKeyFingerprint, ConnectorKind, DomainName, DomainNodeRef, DomainStatus, ModelKind,
+    ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent, Timestamp,
 };
 use nervix_recovery::Reported as _;
+use strum::IntoEnumIterator as _;
 use thiserror::Error;
 
 pub(in crate::runtime) mod stored_branch;
@@ -465,7 +466,7 @@ impl Runtime {
             .revision
             .nodes
             .iter()
-            .filter(|(entity, _)| Self::node_has_branch_lifecycle(entity.kind))
+            .filter(|(_, node)| node.keeps(OwnershipStateComponent::BranchLifecycle))
             .flat_map(|(entity, node)| {
                 node.units_executing_on(&local_node_id)
                     .into_iter()
@@ -478,7 +479,14 @@ impl Runtime {
         for member in entities {
             let entity = &member.node;
             nervix_primitives::task::consume_budget().await;
-            let snapshot = if entity.kind.is_processor() {
+            let snapshot = if entity.kind == ModelKind::Parametrizer {
+                self.checkpoint_parametrizer_partition(
+                    &DomainNodeRef::node_in(domain.clone(), entity.kind, entity.identifier.clone()),
+                    member.unit,
+                )
+                .await
+                .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
+            } else if entity.kind.is_processor() {
                 let commands = {
                     let execution = self.inner.executions.get(domain).ok_or_else(|| {
                         OwnershipHandoffError::checkpoint(format!(
@@ -662,6 +670,50 @@ impl Runtime {
         Ok(())
     }
 
+    /// Changes after the state store recorded work for restore staging maintenance, or `None`
+    /// when this runtime keeps no state store.
+    pub(crate) fn subscribe_restore_staging_signals(
+        &self,
+    ) -> Option<nervix_primitives::sync::watch::Receiver<u64>> {
+        let store = self.inner.state_store.as_ref()?;
+        Some(store.staging_signals().subscribe())
+    }
+
+    /// The work the state store recorded for restore staging maintenance since it was last taken.
+    pub(crate) fn take_restore_staging_work(&self) -> super::RestoreStagingWork {
+        match self.inner.state_store.as_ref() {
+            Some(store) => store.staging_signals().take(),
+            None => super::RestoreStagingWork::default(),
+        }
+    }
+
+    /// The bytes of the chunk sets header switches replaced since they were last taken.
+    pub(crate) fn take_replaced_chunk_bytes(&self) -> u64 {
+        match self.inner.state_store.as_ref() {
+            Some(store) => store.take_replaced_chunk_bytes(),
+            None => 0,
+        }
+    }
+
+    /// Reclaims the chunk sets whose last hold was released where nothing selects them, as
+    /// [`super::RuntimeStateStore::reclaim_released_copies`] does, and returns the bytes removed.
+    pub(crate) fn reclaim_released_copies(
+        &self,
+        addresses: &std::collections::BTreeSet<Vec<u8>>,
+        cancellation: &Cancellation,
+    ) -> error_stack::Result<u64, BackupStateCaptureError> {
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(0);
+        };
+        store
+            .reclaim_released_copies(addresses, || {
+                cancellation
+                    .check()
+                    .change_context(RuntimePersistenceError::Cancelled)
+            })
+            .change_context(BackupStateCaptureError::Storage)
+    }
+
     pub(crate) fn reclaim_restore_checkpoint_staging(
         &self,
         retains: impl Fn(&DomainName, u64) -> bool,
@@ -700,6 +752,32 @@ impl Runtime {
             },
             cancellation,
         )
+    }
+
+    /// The runtime state kinds a backup cut reads from this node's store: those every state the
+    /// declaration archives is stored as. A running domain's materialized relays are read from
+    /// their running state instead, so only a stopped domain's come from the store.
+    fn backup_stored_kinds(status: &DomainStatus) -> Vec<RuntimeStateKind> {
+        let mut kinds = Vec::new();
+        for component in OwnershipStateComponent::iter() {
+            if !component.is_archived() {
+                continue;
+            }
+            let Some(state) = RuntimeStateKind::of_component(component) else {
+                continue;
+            };
+            let read_live = match status {
+                DomainStatus::Stopped => false,
+                // A stopping domain still runs its graph until its stop ends.
+                DomainStatus::Running | DomainStatus::Paused | DomainStatus::Stopping => {
+                    state == RuntimeStateKind::MaterializedRelay
+                }
+            };
+            if !read_live {
+                kinds.push(state);
+            }
+        }
+        kinds
     }
 
     /// Publishes volatile state and reads it with durable WASM saves from one database snapshot.
@@ -768,28 +846,9 @@ impl Runtime {
                 .publish_sealed_snapshot(placement, snapshot.lsm, &snapshot.payload)
                 .change_context(BackupStateCaptureError::Storage)?;
         }
-        let kinds: &[RuntimeStateKind] = match status {
-            DomainStatus::Stopped => &[
-                RuntimeStateKind::WasmProcessor,
-                RuntimeStateKind::KafkaOffset,
-                RuntimeStateKind::BranchLru,
-                RuntimeStateKind::MaterializedRelay,
-                RuntimeStateKind::Deduplicator,
-                RuntimeStateKind::WindowProcessor,
-                RuntimeStateKind::Inferencer,
-            ],
-            // A stopping domain still runs its graph until its stop ends.
-            DomainStatus::Running | DomainStatus::Paused | DomainStatus::Stopping => &[
-                RuntimeStateKind::WasmProcessor,
-                RuntimeStateKind::KafkaOffset,
-                RuntimeStateKind::BranchLru,
-                RuntimeStateKind::Deduplicator,
-                RuntimeStateKind::WindowProcessor,
-                RuntimeStateKind::Inferencer,
-            ],
-        };
+        let kinds = Self::backup_stored_kinds(status);
         let listed = store
-            .snapshot_backup_domain(domain, kinds)
+            .snapshot_backup_domain(domain, &kinds)
             .change_context(BackupStateCaptureError::Storage)?;
         let mut current = Vec::new();
         for checkpoint in listed.checkpoints {
@@ -990,7 +1049,7 @@ impl Runtime {
     ) -> error_stack::Result<u64, BackupStateCaptureError> {
         let metadata_units = primaries
             .iter()
-            .filter(|primary| Self::node_has_branch_lifecycle(primary.node.kind))
+            .filter(|primary| primary.node.kind.keeps_branch_lifecycle())
             .cloned()
             .collect::<Vec<_>>();
         if metadata_units.is_empty() {
@@ -1032,6 +1091,25 @@ impl Runtime {
         Ok(bytes)
     }
 
+    /// The runtime state kinds a branch-keyed graph node of `kind` keeps as native metadata,
+    /// which a backup converts one at a time: its branch lifecycle, and the Kafka positions a kind
+    /// that can read `OFFSET BY DOMAIN` keeps. A placement its node does not keep is not current.
+    fn native_metadata_kinds(kind: ModelKind) -> Vec<RuntimeStateKind> {
+        let mut kinds = Vec::new();
+        for component in kind.kept_states() {
+            let Some(state) = RuntimeStateKind::of_component(*component) else {
+                continue;
+            };
+            if matches!(
+                state,
+                RuntimeStateKind::BranchLru | RuntimeStateKind::KafkaOffset
+            ) {
+                kinds.push(state);
+            }
+        }
+        kinds
+    }
+
     fn backup_native_metadata_placements<'a>(
         &'a self,
         domain: &'a DomainName,
@@ -1039,28 +1117,25 @@ impl Runtime {
     ) -> impl Iterator<Item = RuntimeStatePlacement> + 'a {
         metadata_units.iter().flat_map(move |primary| {
             let kind = primary.node.kind;
-            let metadata_kinds: &[RuntimeStateKind] = if kind == ModelKind::Ingestor {
-                &[RuntimeStateKind::BranchLru, RuntimeStateKind::KafkaOffset]
-            } else {
-                &[RuntimeStateKind::BranchLru]
-            };
-            metadata_kinds.iter().filter_map(move |state| {
-                let Ok(placement) = self.state_placement_for_unit(
-                    domain,
-                    *state,
-                    kind,
-                    primary.node.identifier.clone(),
-                    primary.unit,
-                    None,
-                ) else {
-                    return None;
-                };
-                if self.runtime_state_placement_is_current(&placement) {
-                    Some(placement)
-                } else {
-                    None
-                }
-            })
+            Self::native_metadata_kinds(kind)
+                .into_iter()
+                .filter_map(move |state| {
+                    let Ok(placement) = self.state_placement_for_unit(
+                        domain,
+                        state,
+                        kind,
+                        primary.node.identifier.clone(),
+                        primary.unit,
+                        None,
+                    ) else {
+                        return None;
+                    };
+                    if self.runtime_state_placement_is_current(&placement) {
+                        Some(placement)
+                    } else {
+                        None
+                    }
+                })
         })
     }
 

@@ -21,7 +21,8 @@
 //!
 //! When the budget expires the watchdog reads the registries before it changes anything, so the
 //! diagnostic is the state the run was actually in: every scenario still active, which attempt of
-//! it is running, the phase it is in, how long it has been in that phase, and the nodes it holds.
+//! it is running, the phase it is in, how long it has been in that phase, the step it is running,
+//! and the nodes it holds.
 //! It then asks every live node to stop and waits one [`WATCHDOG_CLEANUP_WINDOW`] for all of them
 //! together, and finally drops the run, which kills the child processes the scenario worlds
 //! started and leaves the nodes they still hold to their keepers. Those nodes end with the
@@ -63,7 +64,7 @@ use super::{
 pub(crate) const WORKFLOW_JOB_LIMIT: Duration = Duration::from_secs(115 * 60);
 /// A shard's work before the suite starts: its setup, and the download and restore of the archive
 /// the `scenarios-build` job packed, which holds about 1.4 GiB of compressed executables. A shard
-/// compiles nothing. Before sharding, the same job's setup steps took up to five minutes on Boat in
+/// compiles nothing. Before sharding, the same job's setup steps took up to five minutes in
 /// Check 41010408001. Fifteen minutes funds twice that setup with the archive's transfer and
 /// restore beside it.
 const SLOWEST_JOB_WORK_BEFORE_SUITE: Duration = Duration::from_secs(15 * 60);
@@ -84,7 +85,7 @@ pub(crate) const SUITE_BUDGET: Duration =
         },
         None => panic!("the workflow job limit must cover the work that precedes the suite"),
     };
-/// The longest a healthy shard of three runs. Unsharded on Boat, Check 41010408001 ran 4406
+/// The longest a healthy shard of three runs. Unsharded, Check 41010408001 ran 4406
 /// attempts, 240,698 slot-seconds of work, in 85.5 minutes at 97.8% utilization of its 48 run
 /// slots, and its longest attempt ran 37.5 minutes. A third of that work fills 48 slots for 28.5
 /// minutes, so a shard is bounded by its longest attempt instead: 40 minutes funds that attempt and

@@ -40,9 +40,9 @@ Current session behavior:
   as sensitive relay fields
 - subscriptions are read-only views; only an optional `WHERE` predicate is supported, and a
   selected record is delivered without construction or transformation
-- the predicate is an ordinary `BOOL` expression, including membership, range, and null-safe
-  equality tests such as `input.status IN ('open', 'held')`; it selects a record only where it is
-  true, so a null predicate, such as `IN` over a null field, does not select it
+- the predicate is an ordinary `BOOL` expression and selects a record where it is true.
+  `input.region = input.home_region` selects a record with both regions missing.
+  `input.status IN ('open', 'held', NULL)` includes records with a missing status
 - bare fields, `message.<field>`, and `input.<field>` all read the subscribed relay record; the
   compiler rejects `output`, `branch`, and `relay_state` scopes when the subscription is created
 - subscription syntax does not accept `INHERIT`, `SET`, `VALUES`, `INVOKE`, or other side effects
@@ -247,7 +247,9 @@ exposes it as `Client::open_ingestor`; see [Client Library](client-library.md#pr
   memory, and no node refuses a producer for lack of memory.
 - Before sending a batch, a client asks for credit for its bytes. The serving node, and the node
   the producer is forwarded to, each reserve those bytes in their `intake` memory pool and then
-  grant the credit; while memory is short, the credit waits and the producer slows down. An idle
+  grant the credit; while memory is short, the credit waits and the producer slows down. Each
+  node's reservation shows in its held memory, in the `ingest` line and the total, until the batch
+  that used the credit has its outcome or the producer gives the credit back unused. An idle
   producer holds no memory.
 - A credit request and a submitted batch are handed on without the session's receive loop waiting
   on them, so commands, subscriptions, domain clock frames, and every other request keep moving
@@ -280,15 +282,13 @@ exact output fields, including order, optionality, and sensitivity. Its window m
 maximum-sized Arrow delivery. A session holds at most 32 consumers and 32 MiB of consumer windows
 by default. No node refuses a consumer for lack of memory. Each batch the emitter's node prepares
 for a consumer is charged to its `bulk` memory pool until the application acknowledges or rejects
-it, and while the pool is full the emitter waits, which holds back the graph feeding it. A consumer
-on the emitter's own node reserves nothing when it opens. When the session's node forwards the
-consumer to another node, the session's node reserves the consumer's window in its own `bulk` pool
-when the consumer opens, waiting for room rather than refusing, and holds it until the consumer
-closes, so the deliveries it relays never wait for memory. While such an open waits, the session's
-later commands, subscriptions and opens wait behind it on the ordered lane until a consumer on that
-node closes or the session ends, so an application that must keep its commands answered opens such
-consumers on a session of their own ([Two Lanes](./client-session-protocol.md#two-lanes)). No
-consumer means retained output fills that memory and backpressures the graph.
+it, and while the pool is full the emitter waits, which holds back the graph feeding it. Until then
+the prepared batch counts once in that node's held memory, in the `emitters` line and the total. No
+consumer reserves anything when it opens, and no open waits for memory. When the emitter runs on
+another node than the session's, the session's node asks that node for one delivery at a time, the
+next as soon as the application takes the last one, so it holds at most one delivery the
+application has not read, and a slow application holds back only its own consumer. No consumer
+means retained output fills that memory and backpressures the graph.
 
 `OpenEmitter`, `ReadEmitterBatch`, `SettleEmitterBatch`, and `CloseEmitter` are session operations,
 not relay subscriptions. A read is concurrent with the session's ordered control lane; the

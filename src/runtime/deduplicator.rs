@@ -10,25 +10,31 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Cancellation, Executor};
 use nervix_expiry_map::ExpiryMap;
-use nervix_models::{Expression, ModelName, RelayName, Timestamp};
-use nervix_primitives::sync::{Arc, StdArc};
+use nervix_models::{ModelName, Timestamp};
+use nervix_primitives::sync::Arc;
 use nervix_vm::CompiledProgram as VmCompiledProgram;
 use ordered_float::OrderedFloat;
-use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use rkyv::{
+    Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize,
+    api::access_with_context,
+    rancor::Error as ArchiveError,
+    validation::{Validator, archive::ArchiveValidator, shared::SharedValidator},
+};
 
 pub(in crate::runtime) mod stored_view;
 
 use super::{
-    KeyPartErrors, KeyProjectionKind, PersistedRuntimeStateEntry, ProcessorCompileError,
+    CompiledSchema, KeyPartErrors, PersistedRuntimeStateEntry, ProcessorCompileError,
     ReorderKeyPart, RuntimePersistenceError, RuntimeStateKind, RuntimeStateOperationError,
     RuntimeStatePlacement, RuntimeStateResult, RuntimeStateStore, StoredStateIssue, UdfExecutor,
-    checked_add_duration_to_timestamp, compile_key_projection_program,
+    checked_add_duration_to_timestamp,
     native_checkpoint_encoding::{
         CancellableEntry, CancellableIterator, IteratorAsVec, scratch_bytes,
     },
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
     snapshot_staging::SnapshotStaging,
+    vm_compile::compile_named_key_projection,
 };
 
 #[derive(Debug)]
@@ -69,41 +75,37 @@ impl DeduplicatorKey {
     pub(super) fn state_allocation_bytes(&self) -> u64 {
         let header = crate::std_collection_memory::shared_allocation_bytes::<Self>()
             .assured("a shared key header fits in memory");
-        let mut bytes = super::state_memory::slots::<u8>(header)
-            + super::state_memory::slots::<ReorderKeyPart>(self.0.capacity());
-        for part in &self.0 {
-            bytes += part.private_heap_bytes();
-        }
-        bytes
+        super::state_memory::slots::<u8>(header)
+            .checked_add(self.resident_bytes())
+            .assured("the shared allocation and parts reside in addressable memory")
     }
 
-    /// The key's normalized parts, one per `DEDUPLICATE ON` expression.
+    /// The key's normalized parts in schema field order.
     pub(super) fn parts(&self) -> &[ReorderKeyPart] {
         &self.0
     }
 
-    /// What the key occupies as Arrow column values: eight bytes for a fixed-width or null part,
-    /// and its length for text and bytes.
-    pub(super) fn estimated_bytes(&self) -> u64 {
-        let mut bytes = 0_u64;
-        for part in &self.0 {
-            let part_bytes = match part {
-                ReorderKeyPart::Utf8(_) | ReorderKeyPart::Bytes(_) => part.value_bytes(),
-                ReorderKeyPart::Null
-                | ReorderKeyPart::Boolean(_)
-                | ReorderKeyPart::Int64(_)
-                | ReorderKeyPart::UInt64(_)
-                | ReorderKeyPart::Float64(_)
-                | ReorderKeyPart::Datetime(_)
-                | ReorderKeyPart::Duration(_) => 8,
-            };
-            bytes = bytes
-                .checked_add(part_bytes)
-                .assured("an addressable key's parts total fewer than 2^64 bytes");
+    /// An estimate for batching consecutive keys into typed archive groups.
+    pub(super) fn estimated_bytes(&self, masked_widths: &[u64]) -> Option<u64> {
+        if self.0.len() != masked_widths.len() {
+            return None;
         }
-        bytes
-            .checked_add(8)
-            .assured("an addressable key and its seen_at time total fewer than 2^64 bytes")
+        self.0
+            .iter()
+            .zip(masked_widths)
+            .map(|(part, masked)| match part {
+                ReorderKeyPart::Null => *masked,
+                _ => part.projected_bytes(),
+            })
+            .try_fold(8, u64::checked_add)
+    }
+
+    pub(super) fn part_count(&self) -> usize {
+        self.0
+            .iter()
+            .map(ReorderKeyPart::part_count)
+            .try_fold(0, usize::checked_add)
+            .assured("all parts are stored in one addressable key")
     }
 }
 
@@ -165,10 +167,42 @@ pub(super) struct PublishedDeduplicatorKey {
     pub(super) seen_at: Timestamp,
 }
 
+/// The keys one publication of a deduplicator holds, oldest first, and the branch lifetime they
+/// belong to.
+#[derive(Debug)]
+pub(super) struct PublishedKeys {
+    /// The incarnation of the branch that published the keys. Absent for unparametrized work, which
+    /// has no branch, and where no branch's keys are left: none was published yet, or the
+    /// partition removed the branch that published them.
+    pub(super) incarnation: Option<u64>,
+    pub(super) keys: Vec<PublishedDeduplicatorKey>,
+}
+
+impl PublishedKeys {
+    /// What a deduplicator starts from, and what is left of a branch the partition removed.
+    pub(super) fn none() -> Self {
+        Self {
+            incarnation: None,
+            keys: Vec::new(),
+        }
+    }
+
+    /// Whether the keys belong to a lifetime of their branch key that began after the lifetime
+    /// `incarnation`. A partition numbers the lifetimes of its branches in the order they begin.
+    fn began_after(&self, incarnation: Option<u64>) -> bool {
+        match (self.incarnation, incarnation) {
+            (Some(published), Some(incarnation)) => published > incarnation,
+            (Some(_), None) | (None, _) => false,
+        }
+    }
+}
+
 /// The keys one deduplicator branch admitted within its `MAX TIME`, owned by the branch task.
 #[derive(Debug)]
 pub(super) struct DeduplicatorKeyspace {
     state: Arc<ReplicatedDeduplicatorState>,
+    /// The branch lifetime the keys belong to, absent for unparametrized work.
+    incarnation: Option<u64>,
     recent_keys: ExpiryMap<DeduplicatorKey, Timestamp>,
     index_memory: Option<nervix_execution::HeldBytes>,
     index_capacity: usize,
@@ -176,7 +210,16 @@ pub(super) struct DeduplicatorKeyspace {
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct DeduplicatorSnapshot {
+    /// The branch lifetime the entries belong to, as [`PublishedKeys::incarnation`] describes it.
+    incarnation: Option<u64>,
     entries: Vec<DeduplicatorEntrySnapshot>,
+}
+
+/// One decoded keyspace checkpoint.
+#[derive(Debug)]
+pub(super) struct SavedKeys {
+    pub(super) incarnation: Option<u64>,
+    pub(super) recent_keys: ExpiryMap<DeduplicatorKey, Timestamp>,
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -189,17 +232,24 @@ struct DeduplicatorEntrySnapshot {
 struct DeduplicatorKeySnapshot(Vec<DeduplicatorKeyPartSnapshot>);
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
+#[rkyv(serialize_bounds(
+    __S: rkyv::ser::Writer + rkyv::ser::Allocator,
+    __S::Error: rkyv::rancor::Source,
+))]
+#[rkyv(deserialize_bounds(__D::Error: rkyv::rancor::Source))]
+#[rkyv(bytecheck(bounds(__C: rkyv::validation::ArchiveContext)))]
 enum DeduplicatorKeyPartSnapshot {
     Null,
     Boolean(bool),
     Int64(i64),
     UInt64(u64),
+    Float32(u32),
     Float64(u64),
     Utf8(String),
     Bytes(Vec<u8>),
     Datetime(i64),
-    /// Follows every earlier part, so a stored keyspace of those keeps its meaning.
     Duration(i64),
+    List(#[rkyv(omit_bounds)] Vec<DeduplicatorKeyPartSnapshot>),
 }
 
 /// A serialization view of the current archived keyspace root, whose entries are converted from
@@ -211,13 +261,25 @@ struct StreamingDeduplicatorSnapshot<
     'a,
     I: ExactSizeIterator<Item = DeduplicatorEntrySnapshot> + Clone,
 > {
+    incarnation: Option<u64>,
     #[rkyv(with = IteratorAsVec<CancellableEntry<'a, DeduplicatorEntrySnapshot>>, omit_bounds)]
     entries: CancellableIterator<'a, I>,
 }
 
 // The header identifies this persisted shape before rkyv interprets its contents. Its length
 // preserves the archive's alignment when the header is stripped on restore.
-const SNAPSHOT_HEADER: &[u8; 16] = b"NERVIX DEDUP KEY";
+const SNAPSHOT_HEADER: &[u8; 16] = b"NAMED DEDUP KEYS";
+
+/// A key's collections can nest as deeply as their schema in the durable consensus Model.
+/// The keyspace root has fewer enclosing records than the durable Model that declares it.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "bounds native archive validation at the durable Model depth"
+    )
+)]
+const SNAPSHOT_ARCHIVE_DEPTH: std::num::NonZeroUsize = nonzero_ext::nonzero!(64_usize);
 
 /// What each key adds to a streamed keyspace checkpoint's serializer scratch: the resolver of its
 /// entry, which stays there until the entries are written.
@@ -273,35 +335,28 @@ const ENCODED_PART_BYTES: u64 = 48;
 pub(super) const ENCODED_SNAPSHOT_BYTES: u64 = 128;
 
 impl DeduplicatorKey {
-    /// What the key's parts and their text and byte values occupy on the heap.
+    /// What the key's parts and their descendants occupy on the heap.
     pub(super) fn resident_bytes(&self) -> u64 {
-        let parts = self
-            .0
-            .len()
-            .checked_mul(std::mem::size_of::<ReorderKeyPart>())
-            .assured("an addressable key's parts occupy fewer bytes than the address space");
-        let mut bytes = u64::try_from(parts).assured("an addressable size fits 64 bits");
-        for part in &self.0 {
-            bytes = bytes
-                .checked_add(part.value_bytes())
-                .assured("an addressable key's values total fewer than 2^64 bytes");
-        }
-        bytes
+        let slots = super::state_memory::slots::<ReorderKeyPart>(self.0.capacity());
+        self.0
+            .iter()
+            .map(ReorderKeyPart::private_heap_bytes)
+            .try_fold(slots, u64::checked_add)
+            .assured("the key owns only addressable allocations")
     }
 
     /// The most this key can occupy in a keyspace checkpoint, alignment padding included.
     pub(super) fn encoded_bound(&self) -> u64 {
-        let mut bytes = ENCODED_ENTRY_BYTES;
-        for part in &self.0 {
-            let part_bytes = part
-                .value_bytes()
-                .checked_add(ENCODED_PART_BYTES)
-                .assured("an addressable value and its fixed overhead fit 64 bits");
-            bytes = bytes
-                .checked_add(part_bytes)
-                .assured("an addressable key's encoded parts total fewer than 2^64 bytes");
-        }
-        bytes
+        let parts = u64::try_from(self.part_count()).assured("a key part count fits in 64 bits");
+        let overhead = parts
+            .checked_mul(ENCODED_PART_BYTES)
+            .and_then(|bytes| bytes.checked_add(ENCODED_ENTRY_BYTES))
+            .assured("the bounded key parts fit the native size estimate");
+        self.0
+            .iter()
+            .map(ReorderKeyPart::value_bytes)
+            .try_fold(overhead, u64::checked_add)
+            .assured("the key's bounded overhead and values fit the native size estimate")
     }
 }
 
@@ -312,13 +367,15 @@ pub(super) fn streamed_snapshot_scratch_bytes(keys: usize, largest_parts: usize)
     scratch_bytes::<DeduplicatorEntrySnapshot>(keys, nested)
 }
 
-/// Write the current keyspace checkpoint of `keys`, oldest first, converting one entry at a time.
+/// Write the current keyspace checkpoint of `keys`, which belong to the branch lifetime
+/// `incarnation`, oldest first, converting one entry at a time.
 ///
 /// The encoding is exactly what [`encode_deduplicator_snapshot`] produces for the same keys, but
 /// neither the converted entries nor the encoded bytes collect into a second whole keyspace: only
 /// the entry resolvers occupy serializer scratch, sized by [`streamed_snapshot_scratch_bytes`]
 /// for `largest_parts`, the most parts any of the keys has.
 pub(super) fn write_deduplicator_snapshot<'k>(
+    incarnation: Option<u64>,
     keys: impl ExactSizeIterator<Item = (&'k DeduplicatorKey, &'k Timestamp)> + Clone,
     largest_parts: usize,
     writer: &mut dyn Write,
@@ -334,6 +391,7 @@ pub(super) fn write_deduplicator_snapshot<'k>(
         .map_err(|error| Report::new(error).change_context(encode_error()))?;
     let mut scratch = vec![MaybeUninit::uninit(); capacity];
     let snapshot = StreamingDeduplicatorSnapshot {
+        incarnation,
         entries: CancellableIterator {
             cancellation,
             entries: keys.map(|(key, seen_at)| DeduplicatorEntrySnapshot {
@@ -361,83 +419,81 @@ impl From<&DeduplicatorKey> for DeduplicatorKeySnapshot {
         Self(
             key.0
                 .iter()
-                .map(|part| match part {
-                    ReorderKeyPart::Null => DeduplicatorKeyPartSnapshot::Null,
-                    ReorderKeyPart::Boolean(value) => DeduplicatorKeyPartSnapshot::Boolean(*value),
-                    ReorderKeyPart::Int64(value) => DeduplicatorKeyPartSnapshot::Int64(*value),
-                    ReorderKeyPart::UInt64(value) => DeduplicatorKeyPartSnapshot::UInt64(*value),
-                    ReorderKeyPart::Float64(value) => {
-                        DeduplicatorKeyPartSnapshot::Float64(value.into_inner().to_bits())
-                    }
-                    ReorderKeyPart::Utf8(value) => DeduplicatorKeyPartSnapshot::Utf8(value.clone()),
-                    ReorderKeyPart::Bytes(value) => {
-                        DeduplicatorKeyPartSnapshot::Bytes(value.clone())
-                    }
-                    ReorderKeyPart::Datetime(value) => {
-                        DeduplicatorKeyPartSnapshot::Datetime(*value)
-                    }
-                    ReorderKeyPart::Duration(value) => {
-                        DeduplicatorKeyPartSnapshot::Duration(*value)
-                    }
-                })
+                .map(DeduplicatorKeyPartSnapshot::from)
                 .collect(),
         )
+    }
+}
+
+impl From<&ReorderKeyPart> for DeduplicatorKeyPartSnapshot {
+    fn from(part: &ReorderKeyPart) -> Self {
+        match part {
+            ReorderKeyPart::Null => Self::Null,
+            ReorderKeyPart::Boolean(value) => Self::Boolean(*value),
+            ReorderKeyPart::Int64(value) => Self::Int64(*value),
+            ReorderKeyPart::UInt64(value) => Self::UInt64(*value),
+            ReorderKeyPart::Float32(value) => Self::Float32(value.into_inner().to_bits()),
+            ReorderKeyPart::Float64(value) => Self::Float64(value.into_inner().to_bits()),
+            ReorderKeyPart::Utf8(value) => Self::Utf8(value.clone()),
+            ReorderKeyPart::Bytes(value) => Self::Bytes(value.clone()),
+            ReorderKeyPart::Datetime(value) => Self::Datetime(*value),
+            ReorderKeyPart::Duration(value) => Self::Duration(*value),
+            ReorderKeyPart::List(values) => Self::List(values.iter().map(Self::from).collect()),
+        }
     }
 }
 
 impl From<DeduplicatorKeySnapshot> for DeduplicatorKey {
     fn from(key: DeduplicatorKeySnapshot) -> Self {
-        Self::new(
-            key.0
-                .into_iter()
-                .map(|part| match part {
-                    DeduplicatorKeyPartSnapshot::Null => ReorderKeyPart::Null,
-                    DeduplicatorKeyPartSnapshot::Boolean(value) => ReorderKeyPart::Boolean(value),
-                    DeduplicatorKeyPartSnapshot::Int64(value) => ReorderKeyPart::Int64(value),
-                    DeduplicatorKeyPartSnapshot::UInt64(value) => ReorderKeyPart::UInt64(value),
-                    DeduplicatorKeyPartSnapshot::Float64(value) => {
-                        ReorderKeyPart::Float64(OrderedFloat(f64::from_bits(value)))
-                    }
-                    DeduplicatorKeyPartSnapshot::Utf8(value) => ReorderKeyPart::Utf8(value),
-                    DeduplicatorKeyPartSnapshot::Bytes(value) => ReorderKeyPart::Bytes(value),
-                    DeduplicatorKeyPartSnapshot::Datetime(value) => ReorderKeyPart::Datetime(value),
-                    DeduplicatorKeyPartSnapshot::Duration(value) => ReorderKeyPart::Duration(value),
-                })
-                .collect(),
-        )
+        Self::new(key.0.into_iter().map(ReorderKeyPart::from).collect())
+    }
+}
+
+impl From<DeduplicatorKeyPartSnapshot> for ReorderKeyPart {
+    fn from(part: DeduplicatorKeyPartSnapshot) -> Self {
+        match part {
+            DeduplicatorKeyPartSnapshot::Null => Self::Null,
+            DeduplicatorKeyPartSnapshot::Boolean(value) => Self::Boolean(value),
+            DeduplicatorKeyPartSnapshot::Int64(value) => Self::Int64(value),
+            DeduplicatorKeyPartSnapshot::UInt64(value) => Self::UInt64(value),
+            DeduplicatorKeyPartSnapshot::Float32(value) => {
+                Self::Float32(OrderedFloat(f32::from_bits(value)))
+            }
+            DeduplicatorKeyPartSnapshot::Float64(value) => {
+                Self::Float64(OrderedFloat(f64::from_bits(value)))
+            }
+            DeduplicatorKeyPartSnapshot::Utf8(value) => Self::Utf8(value),
+            DeduplicatorKeyPartSnapshot::Bytes(value) => Self::Bytes(value),
+            DeduplicatorKeyPartSnapshot::Datetime(value) => Self::Datetime(value),
+            DeduplicatorKeyPartSnapshot::Duration(value) => Self::Duration(value),
+            DeduplicatorKeyPartSnapshot::List(values) => {
+                Self::List(values.into_iter().map(Self::from).collect())
+            }
+        }
     }
 }
 
 pub(super) fn compile_deduplicator_key_program(
     processor: &ModelName,
-    input_relays: &[RelayName],
-    deduplicate_on: &[Expression],
-    input_schema: StdArc<arrow_schema::Schema>,
+    key: &crate::registry::ProcessorKeyPlan,
+    input_schema: &CompiledSchema,
     udfs: Option<&UdfExecutor>,
     vm_settings: nervix_vm::VmSettings,
 ) -> error_stack::Result<CompiledDeduplicatorKeyProgram, ProcessorCompileError> {
-    if deduplicate_on.is_empty() {
+    if key.schema.fields.is_empty() {
         return Err(Report::new(
             ProcessorCompileError::DeduplicatorWithoutKeys {
                 processor: processor.clone(),
             },
         ));
     }
-    let compiled = compile_key_projection_program(
-        KeyProjectionKind::Deduplicator,
-        processor,
-        input_relays,
-        deduplicate_on,
-        input_schema,
-        udfs,
-        vm_settings,
-    )
-    .change_context_lazy(|| ProcessorCompileError::DeduplicatorKeyProgram {
-        processor: processor.clone(),
-    })?;
+    let compiled = compile_named_key_projection(processor, key, input_schema, udfs, vm_settings)
+        .change_context_lazy(|| ProcessorCompileError::DeduplicatorKeyProgram {
+            processor: processor.clone(),
+        })?;
     Ok(CompiledDeduplicatorKeyProgram {
         key_column_offset: 0,
-        key_count: deduplicate_on.len(),
+        key_count: key.schema.fields.len(),
         program: Arc::new(compiled.program),
         part_errors: compiled.part_errors,
     })
@@ -460,9 +516,9 @@ impl ReplicatedDeduplicatorState {
         Self::from_checkpoint(placement, initial, Some(&line)).map(|state| {
             state.account(runtime, |generation, memory| {
                 memory.add_private(
-                    generation.owner_bytes + published_slots(generation.value.capacity()),
+                    generation.owner_bytes + published_slots(generation.value.keys.capacity()),
                 );
-                for entry in &generation.value {
+                for entry in &generation.value.keys {
                     memory.add_private(entry.key.state_allocation_bytes());
                 }
             })
@@ -476,27 +532,56 @@ impl ReplicatedDeduplicatorState {
     ) -> error_stack::Result<Self, RuntimePersistenceError> {
         let generations = match initial {
             Some(initial) => {
-                let recent_keys = decode_keys(&initial.payload, line)?;
+                let SavedKeys {
+                    incarnation,
+                    recent_keys,
+                } = decode_keys(&initial.payload, line)?;
                 let keys = Self::published_keys(&recent_keys);
                 let held = line.map(|line| line.hold(published_slots(keys.capacity())));
-                PublishedGenerations::restored_with_memory(initial.lsm, keys, held)
+                let published = PublishedKeys { incarnation, keys };
+                PublishedGenerations::restored_with_memory(initial.lsm, published, held)
             }
-            None => PublishedGenerations::restored(0, Vec::new()),
+            None => PublishedGenerations::restored(0, PublishedKeys::none()),
         };
         Ok(Self::from_generations(placement, generations))
     }
 
-    /// Build the keyspace a branch task owns from the keys published last.
-    pub(super) fn keyspace(state: &Arc<Self>) -> DeduplicatorKeyspace {
+    /// Publish that no key is left, unless the last publication already says so, and return whether
+    /// it had to.
+    pub(super) fn withdraw_keys(&self) -> bool {
+        if self.generations.load().value.keys.is_empty() {
+            return false;
+        }
+        self.publish(PublishedKeys::none());
+        true
+    }
+
+    /// Build the keyspace a branch task owns from the keys published last, for the branch lifetime
+    /// `incarnation`.
+    ///
+    /// A branch continues only from keys its own lifetime published. Keys an earlier lifetime of
+    /// its key left behind, in a checkpoint written before the partition removed that branch, are
+    /// withdrawn, so nothing reads them as this branch's. Keys of a later lifetime stay as they
+    /// are: a unit restored from a branch list saved before the key's present branch began finds
+    /// them under the branch that one replaced, and the present branch continues from them once the
+    /// unit follows its partition. No partition removes unparametrized work, so it continues from
+    /// whatever keys it finds.
+    pub(super) fn keyspace(state: &Arc<Self>, incarnation: u64) -> DeduplicatorKeyspace {
+        let incarnation = state.placement.branch_key.as_ref().map(|_| incarnation);
         let published = state.generations.load();
         let mut recent_keys = ExpiryMap::new();
-        for published_key in &published.value {
-            // Published keys come from one keyspace or one decoded snapshot, and each of those holds
-            // a key once, so every key is new to the keyspace rebuilt from them.
-            recent_keys.insert_shared(published_key.key.clone(), published_key.seen_at);
+        if published.value.incarnation == incarnation {
+            for published_key in &published.value.keys {
+                // Published keys come from one keyspace or one decoded snapshot, and each of those
+                // holds a key once, so every key is new to the keyspace rebuilt from them.
+                recent_keys.insert_shared(published_key.key.clone(), published_key.seen_at);
+            }
+        } else if !published.value.began_after(incarnation) {
+            state.withdraw_keys();
         }
         let mut keyspace = DeduplicatorKeyspace {
             state: state.clone(),
+            incarnation,
             index_memory: state.held_state.as_ref().map(|line| line.hold(0)),
             index_capacity: 0,
             recent_keys,
@@ -546,7 +631,7 @@ impl ReplicatedDeduplicatorState {
 
     fn snapshot_of(
         &self,
-        published: &Generation<Vec<PublishedDeduplicatorKey>>,
+        published: &Generation<PublishedKeys>,
     ) -> Result<PersistedRuntimeStateEntry, Report<RuntimePersistenceError>> {
         Ok(PersistedRuntimeStateEntry {
             lsm: published.revision,
@@ -556,7 +641,7 @@ impl ReplicatedDeduplicatorState {
 }
 
 impl BranchSnapshotCodec for DeduplicatorSnapshotCodec {
-    type Published = Vec<PublishedDeduplicatorKey>;
+    type Published = PublishedKeys;
 
     async fn persist_after(
         state: &ReplicatedDeduplicatorState,
@@ -688,13 +773,43 @@ impl DeduplicatorKeyspace {
             Some(memory) => memory.bytes(),
             None => 0,
         };
+        let published = PublishedKeys {
+            incarnation: self.incarnation,
+            keys: published,
+        };
         self.state.publish_with_memory(published, held, index);
+    }
+
+    /// Begin with a branch the partition has just created. Every other lifetime of its key has
+    /// ended, so keys one of them left behind are withdrawn, also those under a higher number: a
+    /// partition that lost its branches numbers them anew.
+    pub(super) fn begin_with_branch(&mut self) {
+        if self.state.generations.load().value.incarnation != self.incarnation {
+            self.state.withdraw_keys();
+        }
+    }
+
+    /// End with the branch the partition removed: drop every key, and publish that none is left.
+    ///
+    /// The publication takes the next revision, so it replaces every copy of the keys this node
+    /// saved or offered to a replica, and the next lifetime of the branch key publishes after it.
+    /// Keys a later lifetime of the branch key published are not this branch's to withdraw.
+    pub(super) fn remove_with_branch(&mut self) {
+        self.recent_keys = ExpiryMap::new();
+        self.index_capacity = 0;
+        self.measure_index();
+        self.state.generations.discard_live_changes();
+        let published = self.state.generations.load();
+        if !published.value.began_after(self.incarnation) {
+            self.state.withdraw_keys();
+        }
     }
 }
 
 pub(super) fn encode_deduplicator_snapshot(
-    keys: &[PublishedDeduplicatorKey],
+    published: &PublishedKeys,
 ) -> error_stack::Result<Vec<u8>, RuntimePersistenceError> {
+    let PublishedKeys { incarnation, keys } = published;
     let mut entries = Vec::with_capacity(keys.len());
     for published in keys {
         entries.push(DeduplicatorEntrySnapshot {
@@ -702,7 +817,11 @@ pub(super) fn encode_deduplicator_snapshot(
             seen_at: published.seen_at,
         });
     }
-    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&DeduplicatorSnapshot { entries })
+    let snapshot = DeduplicatorSnapshot {
+        incarnation: *incarnation,
+        entries,
+    };
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)
         .change_context(RuntimePersistenceError::EncodeState)?;
     let capacity = SNAPSHOT_HEADER
         .len()
@@ -717,19 +836,31 @@ pub(super) fn encode_deduplicator_snapshot(
 #[cfg(test)]
 pub(super) fn decode_deduplicator_snapshot(
     payload: &[u8],
-) -> error_stack::Result<ExpiryMap<DeduplicatorKey, Timestamp>, RuntimePersistenceError> {
+) -> error_stack::Result<SavedKeys, RuntimePersistenceError> {
     decode_keys(payload, None)
+}
+
+fn validated_key_archive(
+    payload: &[u8],
+) -> error_stack::Result<&ArchivedDeduplicatorSnapshot, RuntimePersistenceError> {
+    let archive = payload
+        .strip_prefix(SNAPSHOT_HEADER)
+        .ok_or_else(|| Report::new(RuntimePersistenceError::InvalidDeduplicatorSnapshotHeader))?;
+    let mut validator = Validator::new(
+        ArchiveValidator::with_max_depth(archive, Some(SNAPSHOT_ARCHIVE_DEPTH)),
+        SharedValidator::new(),
+    );
+    access_with_context::<ArchivedDeduplicatorSnapshot, _, ArchiveError>(archive, &mut validator)
+        .change_context(RuntimePersistenceError::DecodeState)
 }
 
 fn decode_keys(
     payload: &[u8],
     line: Option<&nervix_execution::HeldLine>,
-) -> error_stack::Result<ExpiryMap<DeduplicatorKey, Timestamp>, RuntimePersistenceError> {
-    let archive = payload
-        .strip_prefix(SNAPSHOT_HEADER)
-        .ok_or_else(|| Report::new(RuntimePersistenceError::InvalidDeduplicatorSnapshotHeader))?;
-    let snapshot = rkyv::from_bytes::<DeduplicatorSnapshot, rkyv::rancor::Error>(archive)
-        .change_context(RuntimePersistenceError::DecodeState)?;
+) -> error_stack::Result<SavedKeys, RuntimePersistenceError> {
+    let snapshot =
+        rkyv::deserialize::<DeduplicatorSnapshot, ArchiveError>(validated_key_archive(payload)?)
+            .change_context(RuntimePersistenceError::DecodeState)?;
     let mut recent_keys = ExpiryMap::new();
     for entry in snapshot.entries {
         let key = DeduplicatorKey::from(entry.key).account(line);
@@ -737,24 +868,41 @@ fn decode_keys(
             return Err(StoredStateIssue::DuplicateDeduplicatorKey.decode_failure());
         }
     }
-    Ok(recent_keys)
+    Ok(SavedKeys {
+        incarnation: snapshot.incarnation,
+        recent_keys,
+    })
 }
 
 /// One key part of any kind a deduplicator key holds, floats of any bit pattern included.
 #[cfg(test)]
 fn generated_key_part(arbitrary: &mut nervix_arbitrary::Arbitrary<'_>) -> ReorderKeyPart {
-    match arbitrary.entropy().byte() % 9 {
+    generated_key_part_at_depth(arbitrary, 2)
+}
+
+#[cfg(test)]
+fn generated_key_part_at_depth(
+    arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
+    depth: usize,
+) -> ReorderKeyPart {
+    let kind = arbitrary.entropy().byte() % if depth == 0 { 10 } else { 11 };
+    match kind {
         0 => ReorderKeyPart::Null,
         1 => ReorderKeyPart::Boolean(arbitrary.entropy().flag()),
         2 => ReorderKeyPart::Int64(arbitrary.entropy().any_i64()),
         3 => ReorderKeyPart::UInt64(arbitrary.entropy().any_u64()),
-        4 => ReorderKeyPart::Float64(ordered_float::OrderedFloat(f64::from_bits(
-            arbitrary.entropy().any_u64(),
-        ))),
+        4 => ReorderKeyPart::Float64(OrderedFloat(f64::from_bits(arbitrary.entropy().any_u64()))),
         5 => ReorderKeyPart::Utf8(arbitrary.string()),
         6 => ReorderKeyPart::Bytes(arbitrary.string().into_bytes()),
         7 => ReorderKeyPart::Datetime(arbitrary.entropy().any_i64()),
-        _ => ReorderKeyPart::Duration(arbitrary.entropy().any_i64()),
+        8 => ReorderKeyPart::Duration(arbitrary.entropy().any_i64()),
+        9 => {
+            let bytes = std::array::from_fn(|_| arbitrary.entropy().byte());
+            ReorderKeyPart::Float32(OrderedFloat(f32::from_le_bytes(bytes)))
+        }
+        _ => ReorderKeyPart::List(
+            arbitrary.records(|value| generated_key_part_at_depth(value, depth - 1)),
+        ),
     }
 }
 
@@ -765,7 +913,12 @@ fn same_key_part(left: &ReorderKeyPart, right: &ReorderKeyPart) -> bool {
         (ReorderKeyPart::Float64(left), ReorderKeyPart::Float64(right)) => {
             left.into_inner().to_bits() == right.into_inner().to_bits()
         }
-        (ReorderKeyPart::Float64(_), _) | (_, ReorderKeyPart::Float64(_)) => false,
+        (ReorderKeyPart::Float32(left), ReorderKeyPart::Float32(right)) => {
+            left.into_inner().to_bits() == right.into_inner().to_bits()
+        }
+        (ReorderKeyPart::List(left), ReorderKeyPart::List(right)) => {
+            left.len() == right.len() && left.iter().zip(right).all(|(a, b)| same_key_part(a, b))
+        }
         (left, right) => left == right,
     }
 }
@@ -785,11 +938,22 @@ pub(in crate::runtime) fn assert_generated_keys_survive(
         let parts = arbitrary.records(generated_key_part);
         keys.insert(DeduplicatorKey::new(parts), arbitrary.timestamp());
     }
-    let published = ReplicatedDeduplicatorState::published_keys(&keys);
+    let incarnation = arbitrary
+        .entropy()
+        .flag()
+        .then(|| arbitrary.entropy().any_u64());
+    let published = PublishedKeys {
+        incarnation,
+        keys: ReplicatedDeduplicatorState::published_keys(&keys),
+    };
     let payload =
         encode_deduplicator_snapshot(&published).assured("a bounded generated keyspace encodes");
-    let restored = decode_deduplicator_snapshot(&stored(payload))
+    let SavedKeys {
+        incarnation: restored_incarnation,
+        recent_keys: restored,
+    } = decode_deduplicator_snapshot(&stored(payload))
         .assured("a stored keyspace decodes from its own encoding");
+    assert_eq!(restored_incarnation, incarnation);
     assert_eq!(restored.len(), keys.len());
     for ((restored_key, restored_seen), (key, seen)) in restored.iter().zip(keys.iter()) {
         assert_eq!(restored_seen, seen);
@@ -810,12 +974,21 @@ pub(in crate::runtime) fn assert_key_payload_decodes_typed(payload: &[u8]) {
     use meticulous::ResultExt as _;
 
     match decode_deduplicator_snapshot(payload) {
-        Ok(keys) => {
-            let published = ReplicatedDeduplicatorState::published_keys(&keys);
+        Ok(SavedKeys {
+            incarnation,
+            recent_keys: keys,
+        }) => {
+            let published = PublishedKeys {
+                incarnation,
+                keys: ReplicatedDeduplicatorState::published_keys(&keys),
+            };
             let encoded =
                 encode_deduplicator_snapshot(&published).assured("a decoded keyspace encodes");
-            let again =
-                decode_deduplicator_snapshot(&encoded).assured("a re-encoded keyspace decodes");
+            let SavedKeys {
+                incarnation: again_incarnation,
+                recent_keys: again,
+            } = decode_deduplicator_snapshot(&encoded).assured("a re-encoded keyspace decodes");
+            assert_eq!(again_incarnation, incarnation);
             assert_eq!(again.len(), keys.len());
             for ((again_key, again_seen), (key, seen)) in again.iter().zip(keys.iter()) {
                 assert_eq!(again_seen, seen);
@@ -853,15 +1026,21 @@ mod tests {
     use ordered_float::OrderedFloat;
 
     use super::{
-        AdmittedKey, DeduplicatorKey, DeduplicatorKeyspace, ReorderKeyPart,
+        AdmittedKey, DeduplicatorKey, DeduplicatorKeyspace, PublishedKeys, ReorderKeyPart,
         ReplicatedDeduplicatorState, RowAdmission, RuntimeStatePlacement,
         decode_deduplicator_snapshot, encode_deduplicator_snapshot,
     };
-    use crate::runtime::RuntimeState;
+    use crate::runtime::{BranchKey, RuntimeState, test_fixtures::string_branch_key};
 
     const MAX_TIME: Duration = Duration::from_secs(600);
 
     fn empty_state() -> Arc<ReplicatedDeduplicatorState> {
+        state_of(None)
+    }
+
+    /// The state of the branch `branch_key` names, or of unparametrized work, before anything was
+    /// published in it.
+    fn state_of(branch_key: Option<BranchKey>) -> Arc<ReplicatedDeduplicatorState> {
         let placement = RuntimeStatePlacement {
             domain: DomainName::parse("test").assured("the domain name is well formed"),
             state: RuntimeState::Deduplicator {
@@ -870,7 +1049,7 @@ mod tests {
             kind: ModelKind::Deduplicator,
             identifier: ModelName::parse("dedup_orders").assured("the identifier is well formed"),
             unit: nervix_models::Unit::SINGLE,
-            branch_key: None,
+            branch_key,
         };
         Arc::new(
             ReplicatedDeduplicatorState::new(placement, None)
@@ -880,6 +1059,165 @@ mod tests {
 
     fn key(value: &str) -> DeduplicatorKey {
         DeduplicatorKey::new(vec![ReorderKeyPart::Utf8(value.to_string())])
+    }
+
+    /// What unparametrized work that holds `keys` publishes.
+    fn unparametrized_keys(keys: &ExpiryMap<DeduplicatorKey, Timestamp>) -> PublishedKeys {
+        PublishedKeys {
+            incarnation: None,
+            keys: ReplicatedDeduplicatorState::published_keys(keys),
+        }
+    }
+
+    /// The partition removed the branch: its keys go, and the publication that says so takes the
+    /// next revision, so it replaces every copy that still holds them.
+    #[test]
+    fn a_removed_branch_publishes_that_no_key_is_left() {
+        let state = state_of(string_branch_key("tenant", "acme"));
+        let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 4);
+        assert!(keyspace.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(1), MAX_TIME));
+        keyspace.publish();
+        assert!(keyspace.reserve_new_key(key("txn-2"), Timestamp::from_unix_nanos(2), MAX_TIME));
+
+        keyspace.remove_with_branch();
+
+        let left = state.generations.load();
+        assert_eq!(left.revision, 2);
+        assert!(left.value.keys.is_empty());
+        assert_eq!(left.value.incarnation, None);
+        assert!(
+            !state.generations.is_live_dirty(),
+            "a key the branch never published is published after its removal"
+        );
+        keyspace.publish();
+        assert_eq!(
+            state.generations.load().revision,
+            2,
+            "the branch task's last publication brought the removed branch back"
+        );
+        let saved = state.latest_snapshot().assured("an empty keyspace encodes");
+        let saved = decode_deduplicator_snapshot(&saved.payload)
+            .assured("the last checkpoint of a removed branch decodes");
+        assert_eq!(saved.incarnation, None);
+        assert_eq!(saved.recent_keys.len(), 0);
+    }
+
+    /// Nothing outside the branch task ever held a key of this branch, so its removal replaces no
+    /// copy and writes nothing.
+    #[test]
+    fn a_removed_branch_that_published_no_key_publishes_nothing() {
+        let state = state_of(string_branch_key("tenant", "acme"));
+        let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 4);
+        assert!(keyspace.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(1), MAX_TIME));
+
+        keyspace.remove_with_branch();
+        keyspace.publish();
+
+        assert_eq!(state.generations.load().revision, 0);
+        assert!(!state.generations.is_live_dirty());
+    }
+
+    /// A checkpoint of an earlier lifetime can outlive it: its node ended before the branch's last
+    /// checkpoint was written, or a replica copied it before the removal. The key's next branch
+    /// never reads it, and a branch that continues the same lifetime still does.
+    #[test]
+    fn a_branch_continues_only_from_the_keys_of_its_own_lifetime() {
+        let branch = string_branch_key("tenant", "acme");
+        let first = state_of(branch.clone());
+        let mut keyspace = ReplicatedDeduplicatorState::keyspace(&first, 4);
+        assert!(keyspace.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(1), MAX_TIME));
+        keyspace.publish();
+        let saved = first
+            .latest_snapshot()
+            .assured("a bounded keyspace encodes");
+        let reopened = || {
+            Arc::new(
+                ReplicatedDeduplicatorState::new(first.placement.clone(), Some(saved.clone()))
+                    .assured("the saved keyspace decodes"),
+            )
+        };
+
+        let same = reopened();
+        let mut continued = ReplicatedDeduplicatorState::keyspace(&same, 4);
+        assert!(!continued.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(2), MAX_TIME));
+        assert_eq!(same.generations.load().revision, saved.lsm);
+
+        let next = reopened();
+        let mut returned = ReplicatedDeduplicatorState::keyspace(&next, 5);
+        let withdrawn = next.generations.load();
+        assert!(
+            withdrawn.value.keys.is_empty(),
+            "a reader finds the earlier lifetime's keys under the new branch"
+        );
+        assert!(withdrawn.revision > saved.lsm);
+        assert!(returned.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(2), MAX_TIME));
+        returned.publish();
+        let published = next.generations.load();
+        assert_eq!(published.value.incarnation, Some(5));
+        assert!(published.revision > withdrawn.revision);
+    }
+
+    /// A unit that restores a branch list saved before its key's present branch began opens the
+    /// branch that one replaced. The keys the present branch saved stay through that branch's
+    /// opening and its removal, and the present branch continues from them.
+    #[test]
+    fn a_branch_a_stale_branch_list_restores_leaves_the_keys_of_the_branch_that_replaced_it() {
+        let state = state_of(string_branch_key("tenant", "acme"));
+        let mut present = ReplicatedDeduplicatorState::keyspace(&state, 5);
+        assert!(present.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(1), MAX_TIME));
+        present.publish();
+        drop(present);
+
+        let mut replaced = ReplicatedDeduplicatorState::keyspace(&state, 4);
+        assert_eq!(
+            replaced.recent_keys.len(),
+            0,
+            "a branch reads the keys of the branch that replaced it as its own"
+        );
+        replaced.publish();
+        replaced.remove_with_branch();
+        replaced.publish();
+        drop(replaced);
+
+        let mut present = ReplicatedDeduplicatorState::keyspace(&state, 5);
+        assert!(
+            !present.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(2), MAX_TIME),
+            "the removal of an earlier lifetime cost the present branch its keys"
+        );
+        assert_eq!(state.generations.load().revision, 1);
+    }
+
+    /// A branch its partition has just created follows every other lifetime of its key, whatever
+    /// their numbers: a partition that lost its branches numbers them anew.
+    #[test]
+    fn a_branch_its_partition_has_just_created_withdraws_every_other_lifetimes_keys() {
+        for other in [4, 6] {
+            let state = state_of(string_branch_key("tenant", "acme"));
+            let mut earlier = ReplicatedDeduplicatorState::keyspace(&state, other);
+            assert!(earlier.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(1), MAX_TIME));
+            earlier.publish();
+            drop(earlier);
+
+            let mut created = ReplicatedDeduplicatorState::keyspace(&state, 5);
+            created.begin_with_branch();
+            assert!(state.generations.load().value.keys.is_empty());
+            assert!(created.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(2), MAX_TIME));
+        }
+    }
+
+    /// No partition removes unparametrized work, so a run that numbers its one branch anew, as after
+    /// a crash that lost the lifecycle, still continues from the keys it saved.
+    #[test]
+    fn unparametrized_work_continues_from_its_keys_whatever_its_incarnation() {
+        let state = empty_state();
+        let mut first = ReplicatedDeduplicatorState::keyspace(&state, 4);
+        assert!(first.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(1), MAX_TIME));
+        first.publish();
+        drop(first);
+
+        let mut next = ReplicatedDeduplicatorState::keyspace(&state, 5);
+        next.begin_with_branch();
+        assert!(!next.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(2), MAX_TIME));
     }
 
     #[test]
@@ -903,11 +1241,11 @@ mod tests {
         keys.insert(text.clone(), Timestamp::from_unix_nanos(20));
         keys.insert(binary.clone(), Timestamp::from_unix_nanos(30));
 
-        let encoded =
-            encode_deduplicator_snapshot(&ReplicatedDeduplicatorState::published_keys(&keys))
-                .assured("the current key variants serialize into a snapshot");
+        let encoded = encode_deduplicator_snapshot(&unparametrized_keys(&keys))
+            .assured("the current key variants serialize into a snapshot");
         let decoded = decode_deduplicator_snapshot(&encoded)
-            .assured("the snapshot just encoded has the current header and archive shape");
+            .assured("the snapshot just encoded has the current header and archive shape")
+            .recent_keys;
 
         assert_eq!(decoded.get(&numeric), Some(&Timestamp::from_unix_nanos(10)));
         assert_eq!(decoded.get(&text), Some(&Timestamp::from_unix_nanos(20)));
@@ -919,7 +1257,7 @@ mod tests {
         let first = key("first");
         let second = key("second");
         let third = key("third");
-        let mut keyspace = ReplicatedDeduplicatorState::keyspace(&empty_state());
+        let mut keyspace = ReplicatedDeduplicatorState::keyspace(&empty_state(), 1);
         assert!(
             keyspace
                 .recent_keys
@@ -953,14 +1291,16 @@ mod tests {
         let seen_at = Timestamp::from_unix_nanos(1_000_000_000);
         let mut keys = ExpiryMap::new();
         assert!(keys.insert(original.clone(), seen_at));
-        let encoded =
-            encode_deduplicator_snapshot(&ReplicatedDeduplicatorState::published_keys(&keys))
-                .assured("the live keyspace encodes");
-        let restored = decode_deduplicator_snapshot(&encoded).assured("the keyspace restores");
+        let encoded = encode_deduplicator_snapshot(&unparametrized_keys(&keys))
+            .assured("the live keyspace encodes");
+        let restored = decode_deduplicator_snapshot(&encoded)
+            .assured("the keyspace restores")
+            .recent_keys;
         assert_eq!(restored.get(&original), Some(&seen_at));
 
         let mut keyspace = super::DeduplicatorKeyspace {
             state: empty_state(),
+            incarnation: None,
             recent_keys: restored,
             index_memory: None,
             index_capacity: 0,
@@ -980,7 +1320,7 @@ mod tests {
     #[test]
     fn a_key_reservation_proceeds_while_a_snapshot_reads_the_published_keys() {
         let state = empty_state();
-        let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state);
+        let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
         assert!(keyspace.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(1), MAX_TIME));
         keyspace.publish();
         let snapshot_read = state.generations.load();
@@ -990,15 +1330,15 @@ mod tests {
 
         assert_eq!(snapshot_read.revision, 1);
         assert_eq!(
-            snapshot_read.value.len(),
+            snapshot_read.value.keys.len(),
             1,
             "a later reservation changed the keys a snapshot was reading"
         );
         let latest = state.generations.load();
         assert_eq!(latest.revision, 2);
-        assert_eq!(latest.value.len(), 2);
+        assert_eq!(latest.value.keys.len(), 2);
         assert!(
-            Arc::ptr_eq(&snapshot_read.value[0].key, &latest.value[0].key),
+            Arc::ptr_eq(&snapshot_read.value.keys[0].key, &latest.value.keys[0].key),
             "publishing copied a key the keyspace already shared"
         );
     }
@@ -1008,7 +1348,7 @@ mod tests {
     #[test]
     fn the_next_keyspace_for_a_branch_restores_the_published_keys() {
         let state = empty_state();
-        let mut stopping = ReplicatedDeduplicatorState::keyspace(&state);
+        let mut stopping = ReplicatedDeduplicatorState::keyspace(&state, 1);
         assert!(stopping.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(1), MAX_TIME));
         assert!(stopping.reserve_new_key(key("txn-2"), Timestamp::from_unix_nanos(2), MAX_TIME));
         stopping.remove_reserved_keys(&[key("txn-2")]);
@@ -1022,7 +1362,7 @@ mod tests {
         );
         drop(stopping);
 
-        let mut next = ReplicatedDeduplicatorState::keyspace(&state);
+        let mut next = ReplicatedDeduplicatorState::keyspace(&state, 1);
         assert!(!next.reserve_new_key(key("txn-1"), Timestamp::from_unix_nanos(3), MAX_TIME));
         assert!(next.reserve_new_key(key("txn-2"), Timestamp::from_unix_nanos(3), MAX_TIME));
     }
@@ -1032,6 +1372,7 @@ mod tests {
     enum GeneratedPartKind {
         Integer,
         Text,
+        List,
     }
 
     /// One generated row's key: a part that cannot be computed in about one row of four, and
@@ -1054,6 +1395,11 @@ mod tests {
             let part = match kind {
                 GeneratedPartKind::Integer => ReorderKeyPart::Int64(i64::from(value)),
                 GeneratedPartKind::Text => ReorderKeyPart::Utf8(format!("order-{value}")),
+                GeneratedPartKind::List => ReorderKeyPart::List(match value {
+                    1 => Vec::new(),
+                    2 => vec![ReorderKeyPart::List(vec![ReorderKeyPart::Int64(1)])],
+                    _ => vec![ReorderKeyPart::List(vec![ReorderKeyPart::Int64(2)])],
+                }),
             };
             parts.push(part);
         }
@@ -1188,14 +1534,14 @@ mod tests {
                 let part_count = entropy.positive_count(nonzero!(2_usize));
                 let mut part_kinds = Vec::with_capacity(part_count);
                 for _ in 0..part_count {
-                    if entropy.flag() {
-                        part_kinds.push(GeneratedPartKind::Text);
-                    } else {
-                        part_kinds.push(GeneratedPartKind::Integer);
-                    }
+                    part_kinds.push(entropy.pick([
+                        GeneratedPartKind::Integer,
+                        GeneratedPartKind::Text,
+                        GeneratedPartKind::List,
+                    ]));
                 }
-                let mut keyspace = ReplicatedDeduplicatorState::keyspace(&empty_state());
-                let mut without_failures = ReplicatedDeduplicatorState::keyspace(&empty_state());
+                let mut keyspace = ReplicatedDeduplicatorState::keyspace(&empty_state(), 1);
+                let mut without_failures = ReplicatedDeduplicatorState::keyspace(&empty_state(), 1);
                 let mut reference = ReferenceKeyspace {
                     max_time_nanos,
                     held: Vec::new(),
@@ -1266,20 +1612,85 @@ mod tests {
     }
 
     #[test]
-    fn deduplicator_key_program_requires_deduplicate_on_expressions() {
+    fn a_restored_nested_key_keeps_the_first_float_bits_and_expiry() {
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+        let key = |zero, nan| {
+            DeduplicatorKey::new(vec![ReorderKeyPart::List(vec![
+                ReorderKeyPart::Float32(OrderedFloat(zero)),
+                ReorderKeyPart::List(vec![ReorderKeyPart::Float64(OrderedFloat(nan))]),
+            ])])
+        };
+        let first = key(-0.0, f64::from_bits(0x7ff8_0000_0000_0001));
+        let repeat = key(0.0, f64::from_bits(0x7ff8_0000_0000_0002));
+        let hash = |key: &DeduplicatorKey| {
+            let mut hasher = DefaultHasher::new();
+            key.hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_eq!(first, repeat);
+        assert_eq!(hash(&first), hash(&repeat));
+
+        let state = empty_state();
+        let mut live = ReplicatedDeduplicatorState::keyspace(&state, 1);
+        let max_time = Duration::from_nanos(100);
+        assert!(live.reserve_new_key(first.clone(), Timestamp::from_unix_nanos(10), max_time));
+        assert!(!live.reserve_new_key(repeat.clone(), Timestamp::from_unix_nanos(80), max_time));
+        live.publish();
+        let checkpoint = state
+            .latest_snapshot()
+            .assured("the nested key checkpoint encodes");
+        let restored = Arc::new(
+            ReplicatedDeduplicatorState::new(state.placement.clone(), Some(checkpoint))
+                .assured("the nested key checkpoint restores"),
+        );
+        let mut keys = ReplicatedDeduplicatorState::keyspace(&restored, 1);
+        let (held, seen) = keys
+            .recent_keys
+            .oldest()
+            .assured("the restored key is held");
+        assert!(super::same_key_part(&held.parts()[0], &first.parts()[0]));
+        assert_eq!(*seen, Timestamp::from_unix_nanos(10));
+        assert!(!keys.reserve_new_key(repeat.clone(), Timestamp::from_unix_nanos(109), max_time));
+        assert!(keys.reserve_new_key(repeat, Timestamp::from_unix_nanos(110), max_time));
+    }
+
+    #[test]
+    fn a_checkpoint_with_excessive_collection_nesting_is_refused() {
+        let mut part = ReorderKeyPart::Null;
+        for _ in 0..=super::SNAPSHOT_ARCHIVE_DEPTH.get() {
+            part = ReorderKeyPart::List(vec![part]);
+        }
+        let mut keys = ExpiryMap::new();
+        keys.insert(
+            DeduplicatorKey::new(vec![part]),
+            Timestamp::from_unix_nanos(1),
+        );
+        let snapshot = encode_deduplicator_snapshot(&unparametrized_keys(&keys))
+            .assured("the fixture reaches validation with a complete native archive");
+        let failure = decode_deduplicator_snapshot(&snapshot)
+            .expect_err("the checkpoint exceeds the supported validation depth");
+        assert!(matches!(
+            failure.current_context(),
+            super::RuntimePersistenceError::DecodeState
+        ));
+    }
+
+    #[test]
+    fn deduplicator_key_program_requires_fields_in_its_schema() {
+        let plan = crate::runtime::test_key_plan("INHERIT ALL", &[]);
         let Err(error) = super::compile_deduplicator_key_program(
             &ModelName::parse("dedup_orders").assured("the identifier is well formed"),
-            &[],
-            &[],
-            nervix_primitives::sync::StdArc::new(arrow_schema::Schema::empty()),
+            &plan,
+            &crate::runtime::test_schema(&[]),
             None,
             nervix_vm::VmSettings::default(),
         ) else {
-            panic!("a deduplicator without DEDUPLICATE ON expressions must not compile");
+            panic!("a deduplicator without fields in its key schema must not compile");
         };
         assert_eq!(
             error.current_context().to_string(),
-            "deduplicator 'dedup_orders' requires at least one DEDUPLICATE ON expression"
+            "deduplicator 'dedup_orders' requires at least one field in its key schema"
         );
     }
 }

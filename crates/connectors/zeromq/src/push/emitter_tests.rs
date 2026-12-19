@@ -23,10 +23,11 @@ use nervix_connector::{
 use nervix_models::{ClientConfigEntry, DEFAULT_CONNECT_TIMEOUT, DeadlineKey, Timestamp};
 use nervix_primitives::{
     net::{TcpListener, TcpSocket},
+    stream::{Stream, StreamExt as _},
     task::spawn,
     time::{Instant, pause, resume, sleep, timeout},
 };
-use zeromq::{PullSocket, Socket as _, SocketRecv as _, ZmqError};
+use zeromq::{PullSocket, Socket as _, SocketEvent, SocketRecv as _, ZmqError};
 
 use super::{ZEROMQ, ZeroMqPushEmitter, ZeroMqPushEmitterError};
 use crate::scripted_peer::{AnnouncedFrame, ScriptedPeer, TERABYTE};
@@ -47,6 +48,13 @@ const READ_BOUND: Duration = Duration::from_secs(60);
 /// The client's `max_message_size`: a PUSH socket reads only its peers' handshake, which is far
 /// smaller.
 const MESSAGE_SIZE: &str = "1048576";
+
+/// How long a listening socket of these tests waits after an accept fails for a reason of its
+/// own, the node's default. No accept of theirs fails that way.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// A `handshake_timeout_ms` no peer of these tests reaches unless it means to.
+const PEERS_GREET_WITHIN: &str = "60000";
 
 fn entries(pairs: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
     pairs
@@ -85,6 +93,7 @@ async fn prepared(config: &[(&str, &str)]) -> EmitterStartResult<ZeroMqPushEmitt
     ZeroMqPushEmitter::open(
         super::ZeroMqPushEmitterConfig {
             config: entries(config),
+            accept_retry_delay: ACCEPT_RETRY_DELAY,
         },
         nervix_connector_fake::FakeEmitterHost::default().host(),
     )
@@ -145,6 +154,8 @@ async fn a_failed_bind_keeps_its_typed_cause_and_the_same_owner_can_resume() {
         ("addr", &address),
         ("max_message_size", MESSAGE_SIZE),
         ("bind", "true"),
+        ("handshake_timeout_ms", PEERS_GREET_WITHIN),
+        ("max_connections", "16"),
     ])
     .await
     .assured("opening prepares the occupied address without binding it");
@@ -198,14 +209,23 @@ async fn a_failed_bind_keeps_its_typed_cause_and_the_same_owner_can_resume() {
 async fn opening_prepares_configuration_without_dialling_or_binding() {
     let (_occupied, address) = refusing_address();
     let started = Instant::now();
-    for bind in ["false", "true"] {
-        let mut emitter = prepared(&[
-            ("addr", &address),
+    for config in [
+        vec![
+            ("addr", address.as_str()),
             ("max_message_size", MESSAGE_SIZE),
-            ("bind", bind),
-        ])
-        .await
-        .assured("opening uses no socket even when the port is occupied");
+            ("bind", "false"),
+        ],
+        vec![
+            ("addr", address.as_str()),
+            ("max_message_size", MESSAGE_SIZE),
+            ("bind", "true"),
+            ("handshake_timeout_ms", PEERS_GREET_WITHIN),
+            ("max_connections", "16"),
+        ],
+    ] {
+        let mut emitter = prepared(&config)
+            .await
+            .assured("opening uses no socket even when the port is occupied");
         assert!(emitter.needs_resume());
         assert_eq!(started.elapsed(), Duration::ZERO);
     }
@@ -535,6 +555,8 @@ async fn a_send_with_no_peer_connected_fails_without_holding_the_message() {
         ("addr", "tcp://127.0.0.1:0"),
         ("max_message_size", MESSAGE_SIZE),
         ("bind", "true"),
+        ("handshake_timeout_ms", PEERS_GREET_WITHIN),
+        ("max_connections", "16"),
     ])
     .await
     .assured("a loopback TCP port is available");
@@ -604,6 +626,8 @@ async fn a_push_emitter_whose_peer_answers_nothing_fails_transiently_and_verifie
         ("addr", &address),
         ("max_message_size", MESSAGE_SIZE),
         ("bind", "true"),
+        ("handshake_timeout_ms", PEERS_GREET_WITHIN),
+        ("max_connections", "16"),
     ])
     .await
     .assured("opening prepares the occupied address without binding it");
@@ -762,6 +786,8 @@ async fn a_bound_socket_drops_a_peer_whose_handshake_announces_more_than_max_mes
         ("addr", &address),
         ("max_message_size", "1024"),
         ("bind", "true"),
+        ("handshake_timeout_ms", PEERS_GREET_WITHIN),
+        ("max_connections", "16"),
     ])
     .await
     .assured("the released loopback port binds");
@@ -778,4 +804,210 @@ async fn a_bound_socket_drops_a_peer_whose_handshake_announces_more_than_max_mes
         "the emitter keeps its bound socket for its other peers"
     );
     emitter.close().await.assured("the bound socket closes");
+}
+
+/// Connects a PULL peer to a listening emitter at `address`, connecting again while the emitter's
+/// socket closes its connections at once, as a ZeroMQ peer does by itself.
+async fn admitted_puller(address: &str) -> PullSocket {
+    timeout(READ_BOUND, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut puller = PullSocket::new();
+            if puller.connect(address).await.is_ok() {
+                return puller;
+            }
+        }
+    })
+    .await
+    .assured("the emitter's socket admits the peer once it has room")
+}
+
+/// A listening emitter on a loopback port that was free when it bound, the address its peers
+/// connect to, and its socket's monitor.
+async fn listening_emitter(
+    max_connections: &str,
+) -> (
+    ZeroMqPushEmitter,
+    SocketAddr,
+    impl Stream<Item = SocketEvent> + Unpin,
+) {
+    listening_emitter_greeted_within(max_connections, PEERS_GREET_WITHIN).await
+}
+
+/// A listening emitter that gives each peer `handshake_timeout_ms` to complete its handshake, the
+/// address its peers connect to, and its socket's monitor.
+async fn listening_emitter_greeted_within(
+    max_connections: &str,
+    handshake_timeout_ms: &str,
+) -> (
+    ZeroMqPushEmitter,
+    SocketAddr,
+    impl Stream<Item = SocketEvent> + Unpin,
+) {
+    let (listener, address) = scripted_listener().await;
+    let bound = listener
+        .local_addr()
+        .assured("a bound listener has an address");
+    drop(listener);
+    let mut emitter = connected(&[
+        ("addr", &address),
+        ("max_message_size", "1024"),
+        ("bind", "true"),
+        ("handshake_timeout_ms", handshake_timeout_ms),
+        ("max_connections", max_connections),
+    ])
+    .await
+    .assured("the released loopback port binds");
+    let events = emitter
+        .socket
+        .as_mut()
+        .assured("a resumed emitter holds its socket")
+        .monitor();
+    (emitter, bound, events)
+}
+
+/// Waits until the emitter's socket has taken a peer it accepted into its round of peers, past
+/// the connections it closed at once. A peer's own connect returns before that.
+async fn registered(events: &mut (impl Stream<Item = SocketEvent> + Unpin)) {
+    timeout(READ_BOUND, async {
+        loop {
+            match events.next().await {
+                Some(SocketEvent::Accepted(..)) => return,
+                Some(_) => {}
+                None => panic!("the socket's monitor closed"),
+            }
+        }
+    })
+    .await
+    .assured("the socket takes the peer it accepted");
+}
+
+/// A listening emitter holds at most its client's `max_connections`: one beyond them is closed
+/// before the socket sends anything, and the peer it holds keeps receiving.
+#[nervix_primitives::test]
+async fn a_listening_emitter_closes_a_connection_beyond_max_connections_and_sends_to_its_peer() {
+    let (mut emitter, bound, mut events) = listening_emitter("1").await;
+    let mut held = admitted_puller(&format!("tcp://{bound}")).await;
+    registered(&mut events).await;
+
+    let mut extra = ScriptedPeer::connect(bound).await;
+
+    assert_eq!(
+        extra.bytes_until_closed(READ_BOUND).await,
+        Some(0),
+        "the socket answered a connection beyond its max_connections"
+    );
+    let outcome = publish(&mut emitter, 64).await;
+    assert!(
+        outcome.infrastructure_error.is_none(),
+        "the held peer takes the message"
+    );
+    assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+    let message = timeout(READ_BOUND, held.recv())
+        .await
+        .assured("the held peer receives the message")
+        .assured("the receive succeeds");
+    assert_eq!(message.get(0).map(|frame| frame.len()), Some(64));
+}
+
+/// A peer that connects to a listening emitter and never sends its greeting is closed once the
+/// client's `handshake_timeout_ms` has passed since its accept, having taken only the socket's own
+/// greeting, and its place frees: a well-behaved peer then connects and receives.
+#[nervix_primitives::test]
+async fn a_listening_emitter_closes_a_peer_that_never_greets_at_its_handshake_timeout() {
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(300);
+    /// The length of the ZMTP 3.0 greeting the socket sends first (RFC 23).
+    const GREETING_BYTES: usize = 64;
+    let (mut emitter, bound, mut events) = listening_emitter_greeted_within("1", "300").await;
+
+    let connected = Instant::now();
+    let mut silent = ScriptedPeer::connect(bound).await;
+    assert_eq!(
+        silent.bytes_until_closed(READ_BOUND).await,
+        Some(GREETING_BYTES),
+        "the socket keeps the connection of a peer that never greets"
+    );
+    assert!(
+        connected.elapsed() >= HANDSHAKE_TIMEOUT,
+        "the socket closed the connection after {:?}, before its handshake timeout",
+        connected.elapsed()
+    );
+
+    let mut admitted = admitted_puller(&format!("tcp://{bound}")).await;
+    registered(&mut events).await;
+    let outcome = publish(&mut emitter, 64).await;
+    assert!(
+        outcome.infrastructure_error.is_none(),
+        "the admitted peer takes the message"
+    );
+    assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+    let message = timeout(READ_BOUND, admitted.recv())
+        .await
+        .assured("the admitted peer receives the message")
+        .assured("the receive succeeds");
+    assert_eq!(message.get(0).map(|frame| frame.len()), Some(64));
+}
+
+/// A listening client that names no `handshake_timeout_ms`, or one that breaks the deadline rule,
+/// never opens a socket: the open fails as invalid configuration.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_listening_client_without_a_valid_handshake_timeout_never_opens() {
+    let (_refusing, address) = refusing_address();
+    let mut configs = vec![vec![
+        ("addr", address.as_str()),
+        ("max_message_size", MESSAGE_SIZE),
+        ("bind", "true"),
+        ("max_connections", "16"),
+    ]];
+    for value in ["0", "1s", ""] {
+        configs.push(vec![
+            ("addr", address.as_str()),
+            ("max_message_size", MESSAGE_SIZE),
+            ("bind", "true"),
+            ("max_connections", "16"),
+            ("handshake_timeout_ms", value),
+        ]);
+    }
+    for config in configs {
+        let failure = prepared(&config)
+            .await
+            .err()
+            .assured("a listening client without a handshake deadline never opens a socket");
+        assert_eq!(
+            failure.current_context(),
+            &EmitterOpenError::InvalidConfiguration {
+                connector: ZEROMQ.keyword()
+            },
+            "{config:?}: {failure:?}"
+        );
+        assert!(
+            failure.contains::<crate::ZeroMqAttachmentError>(),
+            "{config:?}: the refusal names the attachment's key: {failure:?}"
+        );
+    }
+}
+
+/// A peer that leaves a listening emitter gives its place back at once, though the emitter sends
+/// nothing in between, so the next peer connects and receives.
+#[nervix_primitives::test]
+async fn a_listening_emitter_admits_a_new_peer_once_one_leaves_without_a_send() {
+    let (mut emitter, bound, mut events) = listening_emitter("1").await;
+    let first = admitted_puller(&format!("tcp://{bound}")).await;
+    registered(&mut events).await;
+    drop(first);
+
+    let mut second = admitted_puller(&format!("tcp://{bound}")).await;
+    registered(&mut events).await;
+
+    let outcome = publish(&mut emitter, 64).await;
+    assert!(
+        outcome.infrastructure_error.is_none(),
+        "the new peer takes the message"
+    );
+    assert_eq!(outcome.delivered, vec![EmitterRecordId::new(0)]);
+    let message = timeout(READ_BOUND, second.recv())
+        .await
+        .assured("the new peer receives the message")
+        .assured("the receive succeeds");
+    assert_eq!(message.get(0).map(|frame| frame.len()), Some(64));
 }

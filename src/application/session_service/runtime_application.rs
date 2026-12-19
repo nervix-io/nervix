@@ -27,8 +27,7 @@ use tracing::{debug, warn};
 use super::SessionServiceImpl;
 use crate::{
     application::completion::{
-        ApplicationRevisionParticipants, ApplicationRevisionPhase, BarrierNode,
-        wait_for_application_revision,
+        ApplicationRevisionParticipants, ApplicationRevisionPhase, wait_for_application_revision,
     },
     runtime::ApplicationWait,
 };
@@ -121,19 +120,7 @@ impl SessionServiceImpl {
             let shutdown = &inner.drain_support_shutdown;
             let consensus = &inner.consensus;
             let local_node_id = consensus.local_node_id();
-            let barrier_retry = nervix_primitives::expect_lint!(
-                nervix::hidden_tunable,
-                "the barrier retries every half admission retry interval until its repair task \
-                 declares that cadence https://app.clickup.com/t/86bd8j4cy",
-                inner.runtime_admission.retry_interval() / 2
-            );
-            let barrier_node = BarrierNode {
-                retry_interval: barrier_retry,
-                cluster: &inner.cluster,
-                consensus,
-                interconnect: &inner.interconnect,
-                progress: &inner.application_progress,
-            };
+            let barrier_node = self.barrier_node();
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let installation = inner.runtime_admission.begin_installation(shutdown);
@@ -342,7 +329,12 @@ impl SessionServiceImpl {
             .await;
         let Some(state) = inner
             .runtime_admission
-            .runtime_state(consensus, &inner.drain_support_shutdown)
+            .runtime_state(
+                consensus,
+                &inner.cluster,
+                &inner.interconnect,
+                &inner.drain_support_shutdown,
+            )
             .await
         else {
             return Ok(Installation::ShuttingDown);
@@ -396,7 +388,10 @@ impl SessionServiceImpl {
             .await;
         // The listener presents the certificates of the same revision before this node reports it
         // prepared. A failed installation keeps the certificates already presented and is reported
-        // to the command that changed them through its installation barrier.
+        // to the command that changed them through its installation barrier, which reads the
+        // listener's latest installation in this node's progress record. It is recorded in the
+        // same change as the revision prepared, or as the failure to prepare it, so one report to
+        // the leader carries both.
         if let Err(error) = inner
             .https_certificates
             .install(state.revision, &state.schedule)
@@ -409,11 +404,14 @@ impl SessionServiceImpl {
                 "failed to install the HTTPS listener TLS configuration"
             );
         }
+        let https_listener = inner.https_certificates.latest().await;
         if let Err(error) = &runtime_application {
             // The barriers waiting for this revision read why this node did not prepare it.
-            inner
-                .application_progress
-                .fail_runtime(state.revision, format!("{error:#}"));
+            inner.application_progress.fail_runtime(
+                state.revision,
+                format!("{error:#}"),
+                https_listener.clone(),
+            );
         }
         runtime_application.change_context(crate::runtime::RuntimeError::ApplyRevision {
             node: local_node_id.clone(),
@@ -429,7 +427,7 @@ impl SessionServiceImpl {
             .await;
         inner
             .application_progress
-            .advance(ApplicationProgressPhase::RuntimePrepared, state.revision);
+            .record_runtime_prepared(state.revision, https_listener);
         debug!(
             %local_node_id,
             revision = state.revision,
@@ -468,6 +466,10 @@ impl SessionServiceImpl {
             .change_context(crate::runtime::RuntimeError::StartIngestors {
                 revision: state.revision,
             })?;
+        inner
+            .runtime
+            .retire_previous_parametrizer_partitions(None)
+            .await;
         debug!(
             %local_node_id,
             revision = state.revision,

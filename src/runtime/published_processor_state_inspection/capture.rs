@@ -24,6 +24,7 @@ impl ReadPlan {
                     .checked_add(program.key_count)
                     .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
                 reserve_bytes(memory, page_memory::slots::<FieldRef>(program.key_count)?)?;
+                reserve_bytes(memory, page_memory::slots::<u64>(program.key_count)?)?;
                 let fields = program
                     .program
                     .output_schema
@@ -31,8 +32,16 @@ impl ReadPlan {
                     .get(program.key_column_offset..end)
                     .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?
                     .to_vec();
+                let masked_widths = fields
+                    .iter()
+                    .map(|field| {
+                        masked_key_bytes(field.data_type())
+                            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))
+                    })
+                    .collect::<ReadResult<Vec<_>>>()?;
                 ReadPlan::Keys {
                     fields,
+                    masked_widths,
                     max_time: *max_time,
                 }
             }
@@ -423,10 +432,13 @@ mod tests {
             owner_bytes: 0,
             _private: None,
             revision: 7,
-            value: vec![PublishedDeduplicatorKey {
-                key: Arc::new(DeduplicatorKey::new(vec![ReorderKeyPart::UInt64(42)])),
-                seen_at: Timestamp::from_unix_nanos(11),
-            }],
+            value: PublishedKeys {
+                incarnation: Some(1),
+                keys: vec![PublishedDeduplicatorKey {
+                    key: Arc::new(DeduplicatorKey::new(vec![ReorderKeyPart::UInt64(42)])),
+                    seen_at: Timestamp::from_unix_nanos(11),
+                }],
+            },
         });
         let retained = generation.clone();
         let excluded = BTreeSet::from([first.fingerprint()]);
@@ -461,6 +473,7 @@ mod tests {
                                 DataType::UInt64,
                                 true,
                             ))],
+                            masked_widths: vec![8],
                             max_time: std::time::Duration::from_secs(3600),
                         },
                         memory,
@@ -483,7 +496,10 @@ mod tests {
         };
         assert!(StdArc::ptr_eq(selected, &retained));
         assert_eq!(retained.revision, 7);
-        assert_eq!(retained.value.len(), 1);
-        assert_eq!(retained.value[0].seen_at, Timestamp::from_unix_nanos(11));
+        assert_eq!(retained.value.keys.len(), 1);
+        assert_eq!(
+            retained.value.keys[0].seen_at,
+            Timestamp::from_unix_nanos(11)
+        );
     }
 }

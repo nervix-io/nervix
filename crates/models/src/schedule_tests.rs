@@ -8,10 +8,10 @@ use crate::{
     DomainName, DomainSchedule, DomainWrites, EndpointIngestMode, FlushPolicy,
     HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity, Model, ModelKind,
     MoveId, MoveKind, MovePhase, MoveRecord, NodeParametrization, NodeRef, NodeRun, NodeSchedule,
-    NodeUnitRef, OwnershipStateComponent, PlacementGroup, ProcessorInputs, ProcessorOutput,
-    ProcessorOutputs, RelayParametrization, ResolvedParametrization, ScheduledDomain,
-    ScheduledNode, SchemaFingerprint, SyslogIngestMode, SyslogIngestor, SyslogListenerIngestor,
-    Unit, UnitMove, UnitRecord, WasmStateResetReason, WasmStateResetScope,
+    NodeUnitRef, PlacementGroup, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
+    RelayParametrization, ResolvedParametrization, ScheduledDomain, ScheduledNode,
+    SchemaFingerprint, SyslogIngestMode, SyslogIngestor, SyslogListenerIngestor, Unit, UnitMove,
+    UnitRecord, WasmStateResetReason, WasmStateResetScope,
 };
 
 #[test]
@@ -720,21 +720,6 @@ fn a_domain_names_the_owner_of_each_unit_a_gate_holds() {
         std::collections::BTreeMap::from([(member("orders"), None)]),
         "a unit without an owner keeps its entry"
     );
-}
-
-#[test]
-fn every_ownership_component_but_branch_aggregated_metrics_is_archived() {
-    assert!(!OwnershipStateComponent::BranchAggregated.is_archived());
-    for component in [
-        OwnershipStateComponent::BranchLifecycle,
-        OwnershipStateComponent::Deduplicator,
-        OwnershipStateComponent::KafkaOffsets,
-        OwnershipStateComponent::MaterializedRelay,
-        OwnershipStateComponent::WasmProcessor,
-        OwnershipStateComponent::WindowProcessor,
-    ] {
-        assert!(component.is_archived(), "{component:?}");
-    }
 }
 
 #[test]

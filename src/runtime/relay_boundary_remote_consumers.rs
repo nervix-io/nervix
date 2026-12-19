@@ -87,10 +87,7 @@ impl RelayBoundaryServices {
                 .iter()
                 .any(|consumer| consumer.mode_for(unit) == Some(AckMode::Attached))
             {
-                for ack in batch.acks.iter() {
-                    ack.no_ack("remote dispatcher unavailable for attached delivery");
-                }
-                return Err(Box::new(batch.clone()));
+                return RelayRejection::refuse(batch, RelayRefusal::RemoteDispatcherUnavailable);
             }
             return Ok(());
         };
@@ -116,10 +113,7 @@ impl RelayBoundaryServices {
                 unit,
             );
             let Some(_slot) = outbound_slot.lock_for_delivery().await else {
-                for ack in batch.acks.iter() {
-                    ack.no_ack("relay channel lifetime ended");
-                }
-                return Err(Box::new(batch.clone()));
+                return RelayRejection::refuse(batch, RelayRefusal::ChannelLifetimeEnded);
             };
             let remote_batch = match mode {
                 AckMode::Attached => batch.attached(),
@@ -142,17 +136,20 @@ impl RelayBoundaryServices {
                 match storage {
                     Ok(RemoteAckStorage::Stored(owner)) => Some(owner),
                     Ok(RemoteAckStorage::Cancelled { unstored }) => {
+                        let refusal = RelayRefusal::ChannelLifetimeEnded;
+                        let reason = refusal.to_string();
                         for ack in unstored.iter().chain(batch.acks.iter()) {
-                            ack.no_ack("relay channel lifetime ended");
+                            ack.no_ack(reason.clone());
                         }
-                        return Err(Box::new(batch.clone()));
+                        return Err(RelayRejection::new(batch.clone(), Report::new(refusal)));
                     }
                     Err(error) => {
                         let reason = format!("{error:#}");
                         for ack in &remote_batch.acks {
                             ack.no_ack(reason.clone());
                         }
-                        return Err(Box::new(batch.clone()));
+                        let cause = error.change_context(RelayRefusal::RemoteAcknowledgements);
+                        return Err(RelayRejection::new(batch.clone(), cause));
                     }
                 }
             } else {
@@ -182,7 +179,8 @@ impl RelayBoundaryServices {
                             for ack in batch.acks.iter() {
                                 ack.no_ack(format!("{error:#}"));
                             }
-                            return Err(Box::new(batch.clone()));
+                            let cause = error.change_context(RelayRefusal::RemoteEncoding);
+                            return Err(RelayRejection::new(batch.clone(), cause));
                         }
                         warn!(
                             error = %format_args!("{error:#}"),
@@ -236,7 +234,8 @@ impl RelayBoundaryServices {
                         }
                         ack_set.no_ack(reason.clone());
                     }
-                    return Err(Box::new(batch.clone()));
+                    let cause = error.change_context(RelayRefusal::RemoteAdmission);
+                    return Err(RelayRejection::new(batch.clone(), cause));
                 }
                 (AckMode::Detached, Err(error)) => {
                     warn!(
@@ -263,11 +262,12 @@ impl RelayBoundaryServices {
         &self,
         consumers: Vec<RemoteRuntimeConsumer>,
     ) {
-        if *self.remote_runtime_consumers.load().as_ref() == consumers {
+        let current = self.remote_runtime_consumers.load();
+        if *current.as_ref() == consumers {
             return;
         }
         self.channels
-            .replace_owner_of(&self.changed_consumer_units(&consumers));
+            .replace_owner_of(&self.changed_consumer_units(&current, &consumers));
         self.remote_runtime_consumers.store(StdArc::new(consumers));
     }
 
@@ -346,8 +346,11 @@ impl RelayBoundaryServices {
         true
     }
 
-    pub(super) fn changed_consumer_units(&self, next: &[RemoteRuntimeConsumer]) -> Vec<Unit> {
-        let current = self.remote_runtime_consumers.load();
+    pub(super) fn changed_consumer_units(
+        &self,
+        current: &[RemoteRuntimeConsumer],
+        next: &[RemoteRuntimeConsumer],
+    ) -> Vec<Unit> {
         self.partitioning
             .units()
             .into_iter()
@@ -365,5 +368,47 @@ impl RelayBoundaryServices {
                 !before.eq(after)
             })
             .collect()
+    }
+
+    /// Destinations a forced swap removes from changing units that keep their relay owner.
+    /// A destination that still receives the unit retains its settlement obligation, including
+    /// when its acknowledgement mode changes or another destination on that unit moves.
+    pub(super) fn removed_consumer_routes(
+        current: &[RemoteRuntimeConsumer],
+        next: &[RemoteRuntimeConsumer],
+        units: &[Unit],
+        moved_owners: &[Unit],
+    ) -> Vec<(Unit, RelayOutboundChannel)> {
+        let remaining = next
+            .iter()
+            .map(|consumer| ((&consumer.node_id, &consumer.relay), consumer))
+            .collect::<BTreeMap<_, _>>();
+        let mut removed = Vec::new();
+        for &unit in units {
+            if moved_owners.binary_search(&unit).is_ok() {
+                continue;
+            }
+            for consumer in current
+                .iter()
+                .filter(|consumer| consumer.mode_for(unit).is_some())
+            {
+                let destination = (&consumer.node_id, &consumer.relay);
+                if remaining
+                    .get(&destination)
+                    .is_some_and(|next| next.mode_for(unit).is_some())
+                {
+                    continue;
+                }
+                removed.push((
+                    unit,
+                    RelayOutboundChannel {
+                        node_id: consumer.node_id.clone(),
+                        relay: consumer.relay.clone(),
+                        kind: RelayPayloadKind::Routed,
+                    },
+                ));
+            }
+        }
+        removed
     }
 }

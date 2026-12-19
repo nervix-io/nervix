@@ -27,8 +27,11 @@ quarters of records whose value carries the retain marker, drop the duplicate of
 aggregate the survivors into tumbling windows, and publish one JSON summary per closed window. Its
 measured path is ingestor → deduplicator → window processor → emitter.
 
-All six Kafka workloads have `nervix`, `vector`, and `flink` implementations. The four `hot-path-*`
-workloads cover direct ingestion, a mapped processor, four-way fanout, and remote delivery.
+All seven Kafka workloads have `nervix`, `vector`, and `flink` implementations. The four
+`hot-path-*` workloads cover direct ingestion, a mapped processor, four-way fanout, and remote
+delivery. `branch-owner-below-limit` passes every record unchanged through a parametrized relay
+whose records all share one branch, far below the parametrizer's `MAX BRANCHES` limit, so it
+measures the branch owner on the hot path without eviction.
 
 ## Running implementations
 
@@ -80,7 +83,8 @@ client-core API:
 just benchmark-nervix-image nervix:benchmark
 ```
 
-Run all six Nervix graphs as a bounded codec-declaration smoke check against a local image:
+Run the Nervix graphs of the six workloads other than `branch-owner-below-limit` as a bounded
+codec-declaration smoke check against a local image:
 
 ```bash
 just benchmark-codec-heads nervix:benchmark
@@ -505,6 +509,8 @@ template = "nervix.plexus.upon"
 # Optional: start up to three Nervix nodes and run placement commands after START.
 nodes = 2
 after_start = "after-start.plexus.upon"
+# Defaults to true. Set false for a graph that manages its own Kafka offsets.
+require_consumer_group_membership = false
 
 [implementations.competitor]
 kind = "container"
@@ -530,6 +536,11 @@ directory per node, waits for the complete Raft membership, starts the graph, an
 rendered `after_start` statements. This lets a workload establish remote placement before load
 generation without embedding benchmark-only behavior in the server.
 
+`just test-benchmark-framework` renders every workload and splits each Nervix graph and its
+`after_start` statements with the statement grammar, as a run does before it submits them. A
+template the grammar refuses therefore fails the ordinary tests of the pull request that adds it,
+or of the grammar change that leaves it behind, instead of the next `benchmark` run.
+
 The typed dependency contract is Kafka-to-Kafka. The shared test-environment crate retains the
 other Cucumber dependency starters, but a workload using one of them needs a corresponding typed
 benchmark dependency before it is exposed in a manifest, and a workload whose output cardinality
@@ -542,6 +553,30 @@ The `hot-path-ingest`, `hot-path-relay-fanout`, `hot-path-remote-delivery`, and
 remote-delivery Nervix graph starts two nodes and pins its ingestors and destination relay on
 opposite nodes. Run the Nervix cases with 1, 4, and 16 partitions to reproduce the contentionless
 data-plane matrix.
+
+### Kafka branch partitions
+
+`kafka-branch-hashed` and `kafka-branch-inherited` run the same pass-through load. Both use three
+Nervix branch partitions and 12 Kafka partitions by default. The hashed graph assigns each key by
+its fingerprint. The inherited graph groups Kafka partitions by their native partition numbers.
+Both graphs use the Kafka source partition as the branch key. The load driver includes that number
+in the record so the graph can construct the key, and verifies it against the input assignment on
+every output. Both graphs use Nervix-managed offsets, so warm-up verifies that records reach the
+output topic without waiting for a Kafka consumer-group assignment.
+
+| Workload | Implementation | Placement |
+| --- | --- | --- |
+| `kafka-branch-hashed` | `nervix` | One server |
+| `kafka-branch-hashed` | `three-nodes` | Three servers, with the scheduler placing the readers and relay partitions |
+| `kafka-branch-inherited` | `nervix` | One server |
+| `kafka-branch-inherited` | `three-nodes-local` | One reader, relay partition and emitter on each server, with each relay and its emitter together |
+| `kafka-branch-inherited` | `three-nodes-remote` | The same readers and relays, with the emitter owners rotated so each record crosses one server-to-server link |
+
+Use identical load settings when comparing runs. The three-server inherited variants wait for the
+Kafka topology to give all three relay partitions owners before requesting placement. They record
+the status before relocation in `relay-partition-status.txt` and the installed placement in
+`after-start.txt` before the load starts. The benchmark verifies the same input and output records
+in every variant.
 
 ## Results
 

@@ -2,9 +2,12 @@
 //!
 //! Outside the layer order: a harness module.
 //! - **Owns.** Reading through `SHOW NODES` which runs a node reports lost and which nodes it
-//!   reports live, and waiting for a verdict to appear, to hold and to end.
-//! - **Depends on.** The scenario world, the cluster harness and the public session interface.
-//! - **Must not know.** Consensus stores, the probes the leader judges by, or gossip.
+//!   reports live, waiting for a verdict to appear, to hold and to end, and counting through a
+//!   node's metrics the verdict changes its loss judge proposed and the health probes it completed
+//!   meanwhile.
+//! - **Depends on.** The scenario world, the cluster harness, the public session interface and the
+//!   node's metrics endpoint.
+//! - **Must not know.** Consensus stores, what a probe found, or gossip.
 
 #![cfg_attr(
     nervix_lint,
@@ -31,6 +34,15 @@ use crate::{
 
 /// How often a wait on a verdict reads it again.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The verdict changes a node's loss judge proposed, by ruling and by how consensus answered them.
+const NODE_LOSS_PROPOSALS: &str = "nervix_control_plane_node_loss_proposals_total";
+
+/// The typed requests a node completed; its health probes are the `liveness` ones.
+const INTERCONNECT_REQUESTS: &str = "nervix_interconnect_requests_total";
+
+/// How long a node may take for each round of its health probes a step waits for, on a loaded host.
+const PROBE_ROUND_BOUND: Duration = Duration::from_secs(10);
 
 /// The verdict one node reports about another: the run it judges, when the leader recorded it and
 /// the leader term that recorded it.
@@ -176,6 +188,33 @@ impl ScenarioWorld {
         self.last_command_output = Some(status);
     }
 
+    /// The verdict changes the loss judge of `node` proposed so far, those consensus answered with
+    /// `outcome` or, without one, every one.
+    async fn node_loss_proposals(&self, node: &str, outcome: Option<&str>) -> f64 {
+        let labels = match outcome {
+            Some(outcome) => vec![format!("outcome=\"{outcome}\"")],
+            None => Vec::new(),
+        };
+        self.cluster()
+            .sum_observability_metric(node, NODE_LOSS_PROPOSALS, &labels)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("'{node}' did not expose the proposals of its loss judge: {error}")
+            })
+    }
+
+    /// The health probes `node` completed so far, answered or failed.
+    async fn completed_health_probes(&self, node: &str) -> f64 {
+        self.cluster()
+            .sum_observability_metric(
+                node,
+                INTERCONNECT_REQUESTS,
+                &[String::from("operation=\"liveness\"")],
+            )
+            .await
+            .unwrap_or_else(|error| panic!("'{node}' did not expose its health probes: {error}"))
+    }
+
     /// Reads the loss of `node` on `reader` until `accepts` holds for it.
     async fn wait_for_loss(
         &self,
@@ -251,6 +290,91 @@ async fn node_was_recorded_lost_no_sooner_than(
     );
 }
 
+/// The count never passes `expected` on the way: a judge that proposed once more than the step
+/// allows fails it as soon as the count shows it.
+#[then(expr = "within {string} node {string} counts {int} {word} node loss proposal(s)")]
+async fn node_counts_node_loss_proposals(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node: String,
+    expected: u32,
+    outcome: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let expected = f64::from(expected);
+    let observation = PhaseDeadline::after(
+        parse_duration_text(&duration).assured("the scenario duration is valid"),
+    );
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let counted = world.node_loss_proposals(&node, Some(&outcome)).await;
+        assert!(
+            counted <= expected,
+            "'{node}' counted {counted} {outcome} node loss proposals, more than {expected}"
+        );
+        if counted >= expected {
+            return;
+        }
+        assert!(
+            !observation.has_passed(),
+            "'{node}' counted {counted} {outcome} node loss proposals within {duration}, not \
+             {expected}"
+        );
+        observation.pause(POLL_INTERVAL).await;
+    }
+}
+
+/// The node's health probes are the measured events: each changes what its loss judge judges by,
+/// and none of them may cost a proposal. The node probes every other member in each round.
+#[then(expr = "node {string} sends no node loss proposal over {int} rounds of its health probes")]
+async fn node_sends_no_node_loss_proposal_over_probe_rounds(
+    world: &mut ScenarioWorld,
+    node: String,
+    rounds: u32,
+) {
+    let node = expand_placeholders(world, &node);
+    let peers = world
+        .cluster()
+        .node_ids()
+        .len()
+        .checked_sub(1)
+        .verified("the cluster lists the node the step observes");
+    let peers = u32::try_from(peers).assured("a scenario cluster has a handful of nodes");
+    let wanted = f64::from(
+        rounds
+            .checked_mul(peers)
+            .assured("a step waits for a handful of probe rounds"),
+    );
+    let bound = PROBE_ROUND_BOUND
+        .checked_mul(rounds)
+        .assured("a step waits for a handful of probe rounds");
+    let proposed = world.node_loss_proposals(&node, None).await;
+    let probed = world.completed_health_probes(&node).await;
+    let observation = PhaseDeadline::after(bound);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        // Read after the probes, so the proposals a probe causes are seen with it.
+        let completed = world.completed_health_probes(&node).await - probed;
+        let proposals = world.node_loss_proposals(&node, None).await - proposed;
+        assert!(
+            proposals <= 0.0,
+            "'{node}' sent {proposals} node loss proposals while it completed {completed} health \
+             probes"
+        );
+        if completed >= wanted {
+            crate::append_cucumber_log_line(&format!(
+                "'{node}' sent no node loss proposal while it completed {completed} health probes"
+            ));
+            return;
+        }
+        assert!(
+            !observation.has_passed(),
+            "'{node}' completed {completed} of {wanted} health probes within {bound:?}"
+        );
+        observation.pause(POLL_INTERVAL).await;
+    }
+}
+
 #[then(expr = "within {string} node {string} reports node {string} not lost")]
 async fn node_reports_node_not_lost(
     world: &mut ScenarioWorld,
@@ -263,6 +387,38 @@ async fn node_reports_node_not_lost(
     world
         .wait_for_loss(&reader, &node, &duration, |loss| loss.is_none())
         .await;
+}
+
+#[then(
+    expr = "node {string} withdraws the loss of node {string} within {string} of taking \
+            leadership from node {string}"
+)]
+async fn new_leader_withdraws_loss(
+    world: &mut ScenarioWorld,
+    successor: String,
+    lost: String,
+    duration: String,
+    previous: String,
+) {
+    let successor = expand_placeholders(world, &successor);
+    let lost = expand_placeholders(world, &lost);
+    let previous = expand_placeholders(world, &previous);
+    let requested = nervix_primitives::time::Instant::now();
+    world
+        .cluster()
+        .move_leadership(&previous, &successor)
+        .await
+        .expect("leadership transferred to the requested node");
+    let observed = nervix_primitives::time::Instant::now();
+    world
+        .wait_for_loss(&successor, &lost, &duration, |loss| loss.is_none())
+        .await;
+    crate::append_cucumber_log_line(&format!(
+        "withdrawal observed {:?} after requesting transfer and {:?} after the new leader \
+         reported itself",
+        requested.elapsed(),
+        observed.elapsed(),
+    ));
 }
 
 /// Runtime coordination counts on every node `reader` reports live, whether or not gossip lists it.

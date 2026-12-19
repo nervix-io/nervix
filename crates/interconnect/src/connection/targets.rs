@@ -46,13 +46,21 @@ impl Transport {
     pub fn local_receive_bounds(&self) -> nervix_models::PeerReceiveBounds {
         self.inner.local_receive_bounds()
     }
-    /// Publish committed claims without replacing a pool, a connection or a stream-release waiter.
+    /// Retain the single control plane publisher's committed claims for present and future
+    /// targets. An equal view leaves the pools alone, as when the publication only changed a cordon.
     pub fn publish_peer_capabilities(
         &self,
         records: &BTreeMap<ClusterNodeName, nervix_models::NodeCapabilityRecord>,
     ) {
-        let targets = self.inner.targets.load();
-        for (node, target) in targets.iter() {
+        if self.inner.targets.load().claims.as_ref() == records {
+            return;
+        }
+        let claims = StdArc::new(records.clone());
+        let preceding = self.inner.targets.rcu(|current| OutboundTargets {
+            peers: current.peers.clone(),
+            claims: StdArc::clone(&claims),
+        });
+        for (node, target) in preceding.iter() {
             target.pool.capabilities.publish(records.get(node));
         }
     }
@@ -100,6 +108,7 @@ impl TransportState {
             );
             self.ensure_preconnected_slots(&outbound);
         }
+        self.prune_links();
     }
 
     /// Makes `kept` the nodes whose target stays although membership does not hold them live. Each
@@ -136,6 +145,18 @@ impl TransportState {
         for node in departed {
             self.remove_target(&node);
         }
+        self.prune_links();
+    }
+
+    /// Dials every slot of `nodes` that waits to dial again as soon as the first delay after its
+    /// previous dial allows: membership reports each of them live again.
+    pub(crate) fn redial_returned_members(&self, nodes: &BTreeSet<ClusterNodeName>) {
+        let targets = self.targets.load();
+        for node in nodes {
+            if let Some(target) = targets.get(node) {
+                target.redial();
+            }
+        }
     }
 
     pub(crate) fn register_outbound_target(
@@ -166,15 +187,12 @@ impl TransportState {
             if let Some(registered) = current.get(&node_id) {
                 return registered.endpoint.clone();
             }
-            let outbound = Arc::new(OutboundTarget::new(
-                &node_id,
-                endpoint.clone(),
-                OutboundDial::Advertised,
-            ));
+            let outbound = current.new_target(&node_id, endpoint.clone(), OutboundDial::Advertised);
             let mut next = (*current).clone();
-            next.insert(node_id.clone(), outbound.clone());
+            next.peers.insert(node_id.clone(), outbound.clone());
             let observed = self.targets.compare_and_swap(&current, StdArc::new(next));
             if StdArc::ptr_eq(&current, &observed) {
+                self.publish_link(&node_id, None);
                 self.connection_changed.notify_waiters();
                 self.ensure_preconnected_slots(&outbound);
                 return endpoint;
@@ -224,12 +242,13 @@ impl TransportState {
                 if let Some(registered) = registered {
                     self.retire_target(registered);
                 }
-                Arc::new(OutboundTarget::new(&node_id, endpoint.clone(), dial))
+                current.new_target(&node_id, endpoint.clone(), dial)
             };
             let mut next = (*current).clone();
-            next.insert(node_id.clone(), outbound.clone());
+            next.peers.insert(node_id.clone(), outbound.clone());
             let observed = self.targets.compare_and_swap(&current, StdArc::new(next));
             if StdArc::ptr_eq(&current, &observed) {
+                self.publish_link(&node_id, None);
                 self.connection_changed.notify_waiters();
                 return outbound;
             }
@@ -257,9 +276,10 @@ impl TransportState {
                 return;
             }
             let mut next = (*current).clone();
-            next.remove(node_id);
+            next.peers.remove(node_id);
             let observed = self.targets.compare_and_swap(&current, StdArc::new(next));
             if StdArc::ptr_eq(&current, &observed) {
+                self.publish_link(node_id, None);
                 return;
             }
             current = StdArc::clone(&observed);

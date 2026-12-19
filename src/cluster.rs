@@ -76,14 +76,18 @@ mod membership;
 mod parameters;
 mod peer_health_watcher;
 mod prerequisites;
+#[cfg(feature = "testing")]
+pub(crate) use prerequisites::AdmissionGossipObservation;
 mod run_probes;
 mod settings;
 use membership::LiveMembers;
 pub(crate) use membership::MembershipChange;
 use peer_health_watcher::PeerHealthStateWatcher;
-pub use prerequisites::{ClockSkew, PrerequisitesView, register_clock_probe_handler};
+pub use prerequisites::{
+    ClockProbeError, ClockSkew, PrerequisitesView, register_clock_probe_handler,
+};
 use run_probes::PresentRunsWatcher;
-pub(crate) use run_probes::RunEvidence;
+pub(crate) use run_probes::{RunEvidence, RunProbesWatch};
 pub use settings::{
     ClockSkewTolerance, GossipInterval, GossipReceiveQueueCapacity, GossipTombstoneGracePeriod,
     MembershipSettings, MembershipSettingsError, MembershipValues, NodeUnavailabilityTimeout,
@@ -175,13 +179,16 @@ const _: () = assert!(
     "a gossip Syn's cluster identifier must fit beside the largest digest"
 );
 
+/// Chitchat and its state lock belong to the same unmodeled gossip service.
+type ChitchatState = nervix_primitives::unmodeled::sync::Mutex<Chitchat>;
+
 #[cfg_attr(
     nervix_lint,
     nervix::value(cluster_access, reason = "gossip membership and cluster observations")
 )]
 pub struct ClusterHandle {
     local_run: ClusterNodeIdentity,
-    chitchat: StdArc<nervix_primitives::unmodeled::sync::Mutex<Chitchat>>,
+    chitchat: StdArc<ChitchatState>,
     /// The membership task owns the other reference and replaces this snapshot whenever the
     /// Chitchat live-node state watcher changes.
     subscription_interest: StdArc<SubscriptionInterestPublication>,
@@ -194,7 +201,8 @@ pub struct ClusterHandle {
     peer_health_state: watch::Sender<PeerHealthStateSnapshot>,
     /// What this node's probes found of every member's recorded run.
     run_probes: watch::Sender<RunProbes>,
-    node_unavailability_timeout: nervix_primitives::publication::ArcSwap<Duration>,
+    /// The interval this node judges its probes by, shared with every run-probes watch taken.
+    node_unavailability_timeout: StdArc<nervix_primitives::publication::ArcSwap<Duration>>,
     membership_task: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -850,6 +858,25 @@ impl PeerHealthStateSnapshot {
 /// Application-health failure becomes effective after an elapsed monotonic deadline without a
 /// retained-input change. The watcher owns that deadline so consumers can re-evaluate cluster state
 /// without sampling it on an interval.
+/// A subscription to the live set gossip publishes. It reports the changes made after it: a node
+/// joining or leaving, and a change of a key a live node advertises, such as its endpoints.
+pub(crate) struct LiveNodeWatcher {
+    states: nervix_primitives::unmodeled::sync::watch::Receiver<BTreeMap<ChitchatId, NodeState>>,
+}
+
+impl LiveNodeWatcher {
+    /// Coalesce updates already published before the next read of the live set.
+    pub(crate) fn mark_seen(&mut self) {
+        self.states.mark_unchanged();
+    }
+
+    /// Waits for the next change after the subscription or after the previous wait returned.
+    /// `false` once gossip stopped publishing the live set.
+    pub(crate) async fn changed(&mut self) -> bool {
+        self.states.changed().await.is_ok()
+    }
+}
+
 pub(crate) struct ClusterStateWatcher<'a> {
     live_node_states:
         nervix_primitives::unmodeled::sync::watch::Receiver<BTreeMap<ChitchatId, NodeState>>,
@@ -1538,6 +1565,8 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
             Err(error) => return Err(io::Error::other(error.into_error())),
         }
     }
+    #[cfg(feature = "testing")]
+    let fault_injection = settings.fault_injection.clone();
     let transport = InterconnectGossipTransport::build(
         settings.interconnect.clone(),
         gossip_advertise_addr,
@@ -1609,6 +1638,19 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
 
     let events = ClusterEvents::for_session_notices(settings.session_notice_capacity);
     let chitchat_state = chitchat.chitchat();
+    #[cfg(feature = "testing")]
+    {
+        let node_id = node_id.clone();
+        let state = chitchat_state.clone();
+        let closed = transport.inner.closed.clone();
+        nervix_primitives::task::spawn(async move {
+            closed
+                .run_until_cancelled(
+                    fault_injection.take_gossip_state_turns(&node_id, || state.lock()),
+                )
+                .await;
+        });
+    }
     let mut live_nodes = chitchat_state.lock().await.live_nodes_watch_stream();
     let subscription_interest = StdArc::new(SubscriptionInterestPublication::new());
     let subscription_interest_publisher = subscription_interest.clone();
@@ -1645,8 +1687,10 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
         events,
         peer_health_state: watch::channel(PeerHealthStateSnapshot::default()).0,
         run_probes: watch::channel(RunProbes::default()).0,
-        node_unavailability_timeout: nervix_primitives::publication::ArcSwap::from_pointee(
-            settings.membership.node_unavailability_timeout(),
+        node_unavailability_timeout: StdArc::new(
+            nervix_primitives::publication::ArcSwap::from_pointee(
+                settings.membership.node_unavailability_timeout(),
+            ),
         ),
         membership_task: Mutex::new(Some(membership_task)),
     })
@@ -1734,6 +1778,13 @@ impl ClusterHandle {
         Self::live_node_changes_after(self.chitchat.lock().await.live_nodes_watcher())
     }
 
+    /// A subscription to the live set that an owner keeps for as long as it waits on it.
+    pub(crate) async fn watch_live_nodes(&self) -> LiveNodeWatcher {
+        LiveNodeWatcher {
+            states: self.subscribe_live_node_states().await,
+        }
+    }
+
     /// A subscription to the live set, made from the receiver Chitchat hands out.
     ///
     /// Chitchat keeps one receiver and never marks what it published as seen, and a clone keeps
@@ -1754,6 +1805,13 @@ impl ClusterHandle {
             peer_health_state: self.subscribe_peer_health_state(),
             present_runs: self.subscribe_present_runs(),
         }
+    }
+
+    /// Holds this node's gossip state until the returned guard drops, as a gossip round or a status
+    /// read briefly does, so a test can queue another task's read of that state behind it.
+    #[cfg(test)]
+    pub(crate) async fn hold_gossip_state(&self) -> impl Send + 'static {
+        StdArc::clone(&self.chitchat).lock_owned().await
     }
 
     pub async fn status_lines(&self) -> Vec<String> {

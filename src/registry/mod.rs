@@ -15,7 +15,12 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
+mod branch_ownership_decision;
 mod branch_state_schemas;
+pub(crate) use branch_ownership_decision::{
+    BranchLifetimeDecision, BranchLifetimeIntent, BranchPlacementDecision, decide_branch_lifetime,
+    decide_branch_placement,
+};
 mod cluster_parameters;
 pub(crate) use cluster_parameters::{validate_model_parameters, validate_resource_parameters};
 mod creation_order;
@@ -23,6 +28,7 @@ mod domain_activation_plan;
 mod domain_state;
 mod emitter_units;
 mod entity_gate;
+mod entity_hold_order;
 mod entrypoint_plan;
 mod error;
 mod execution_revision;
@@ -35,19 +41,20 @@ pub(crate) use inferencer_archive_plan::InferencerArchivePlan;
 pub(crate) use ingestor_delivery::BrokerAcknowledgement;
 mod ingestor_units;
 mod message_error_plan;
+mod model_run;
 mod mutation;
 mod node_capacity;
 mod node_rules;
 pub(crate) mod node_selector;
 mod ownership_fingerprint;
-mod ownership_hold_waves;
 mod partition_epochs;
 mod partition_topology;
 mod placement;
 mod processor_plan;
 mod rate_limit_plan;
-mod record_flow;
+mod references;
 mod reingestor_plan;
+mod relay_edges;
 mod relocation;
 mod resource_plan;
 mod restore_plan;
@@ -66,17 +73,18 @@ mod validation;
 
 pub(crate) use branch_state_schemas::{
     BranchStateSchemas, WindowAccumulatorShape, WindowStateSchemas, WindowStateSkip,
+    deduplicator_skip_reason,
 };
 pub(crate) use creation_order::creation_order;
 pub(crate) use domain_activation_plan::{
-    DomainActivationPlan, PlannedCodec, PlannedCodecWireFormat, PlannedRelayRetention,
-    PlannedSignalingProtocol,
+    DomainActivationPlan, PlannedCodec, PlannedCodecWireFormat, PlannedSignalingProtocol,
 };
 pub(crate) use entity_gate::{
     EntityGatePlan, entity_pause_relays_for_schedule, gate_boundary,
     ownership_handoff_gate_participants, ownership_handoff_relays_for_schedule,
     scheduled_impact_coverage,
 };
+pub(crate) use entity_hold_order::{EntityHoldOrder, EntityHoldPhase};
 #[cfg(test)]
 pub(crate) use entrypoint_plan::EntrypointPlanError;
 pub(crate) use entrypoint_plan::{
@@ -119,7 +127,6 @@ pub(crate) use node_rules::{
 };
 pub(in crate::registry) use ownership_fingerprint::OwnedModels;
 pub(crate) use ownership_fingerprint::OwnershipFingerprints;
-pub(crate) use ownership_hold_waves::{OwnershipHoldWave, OwnershipHoldWaves};
 pub(crate) use partition_topology::{
     KafkaPartitionSourcePlan, PartitionSourcePlan, PartitionSourceSpec, PulsarPartitionSourcePlan,
     decide as decide_partition_topology, source_specs as partition_source_specs,
@@ -129,9 +136,9 @@ pub(crate) use placement::{
     placement_members,
 };
 pub(crate) use processor_plan::{
-    InferencerStatePlan, InferencerStatePortPlan, ParametrizedNodeSpecs,
-    ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
-    ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
+    InferencerStatePlan, InferencerStatePortPlan, ParametrizedProcessorNodeSpec,
+    ParametrizedProcessorOperationSpec, ParametrizedProcessorOutputSpec,
+    ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec, ProcessorKeyPlan,
 };
 #[cfg(any(test, feature = "benchmarks"))]
 pub(crate) use processor_plan::{PlannedModel, parametrized_node_specs_from_models};
@@ -149,7 +156,7 @@ pub(crate) use restore_plan::{ArchiveToRestore, ExistingState, PlannedDomain, Re
 pub(crate) use schedule_delta::ScheduleDelta;
 #[cfg(feature = "testing")]
 pub use scheduler::SchedulerMode;
-pub(crate) use storage::Registry;
+pub(crate) use storage::{Registry, WindowConfiguration};
 pub(crate) use swap_stop_order::SwapStopOrder;
 pub(crate) use transaction::{
     PlannedTransaction, PlannedTransactionStep, PlannedTransactionStepKind,

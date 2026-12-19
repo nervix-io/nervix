@@ -1,11 +1,13 @@
 //! When a paced ingestor polls next: the cadence its loop waits on, the deferral a server's
-//! back-off hint asks of the next poll, and the wait before a failed resume is retried.
+//! back-off hint asks of the next poll, the wait before a failed resume is retried, and the wait
+//! of a resume for what its host announces.
 //!
 //! Layer: data plane.
 //!
 //! - **Owns.** The cadence a paced loop takes its beats from, deferring the poll after one whose
-//!   answer stated a back-off hint to the hinted instant by at most one beat, and the retry wait
-//!   after a failed resume, each of which a shutdown or a quiesce change ends at once.
+//!   answer stated a back-off hint to the hinted instant by at most one beat, the retry wait after
+//!   a failed resume, and the wait of a waiting resume for the announcement it registered for, each
+//!   of which a shutdown or a quiesce change ends at once.
 //! - **Depends on.** The domain clock's cadence, the connector contract's back-off hint and the
 //!   paced loop's host services.
 //! - **Must not know.** A connector driver, how a transport states a hint, or what the paced loop
@@ -117,5 +119,22 @@ where
         changed = shutdown.changed() => !(changed.is_err() || *shutdown.borrow()),
         _ = host.wait_for_quiesce_change() => true,
         _ = sleep(delay) => true,
+    }
+}
+
+/// Waits until the announcement a waiting resume registered for arrives, a quiesce change or the
+/// stop, and answers whether the ingestor keeps running. No timer ends it.
+pub(super) async fn wait_for_paced_announcement<H>(
+    host: &mut H,
+    shutdown: &mut watch::Receiver<bool>,
+    until: HostAnnouncement,
+) -> bool
+where
+    H: IngestorLoopServices,
+{
+    nervix_primitives::select! {
+        changed = shutdown.changed() => !(changed.is_err() || *shutdown.borrow()),
+        _ = host.wait_for_quiesce_change() => true,
+        () = until.arrived() => true,
     }
 }

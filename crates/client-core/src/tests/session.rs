@@ -218,6 +218,7 @@ struct SessionService {
 enum UploadReplyMode {
     WrongIdentity,
     WrongRequestId,
+    NoLeader,
     Redirect(Url),
     Reject,
     /// The server receives the whole archive and never answers it.
@@ -438,6 +439,10 @@ impl StreamingService<VerifiedFrame<UploadFrame>> for InstallUpload {
                     reply.request_id = Some(RequestId::new(
                         NonZeroU64::new(2).assured("the test request identity is non-zero"),
                     ));
+                }
+                Some(UploadReplyMode::NoLeader) => {
+                    reply.disposition =
+                        UploadDisposition::NotLeader(LeaderRedirect { leader: None });
                 }
                 Some(UploadReplyMode::Redirect(leader)) => {
                     reply.disposition = UploadDisposition::NotLeader(LeaderRedirect {
@@ -1345,6 +1350,17 @@ async fn an_uncertain_command_deadline_names_its_last_server_answer() {
                             &limits(),
                         )
                         .await;
+                    if answered == 0 {
+                        exchange
+                            .send(
+                                LeadershipObserved {
+                                    leadership: Leadership::ServingNode(node("node-1")),
+                                }
+                                .encode(&limits())
+                                .assured("a leadership observation fits a frame"),
+                            )
+                            .await;
+                    }
                     answered += 1;
                 }
             }
@@ -2363,6 +2379,15 @@ async fn a_command_waits_for_an_election_and_is_sent_again_with_its_reference() 
             &limits(),
         )
         .await;
+    exchange
+        .send(
+            LeadershipObserved {
+                leadership: Leadership::ServingNode(node("node-1")),
+            }
+            .encode(&limits())
+            .assured("a leadership observation fits a frame"),
+        )
+        .await;
 
     let retry = exchange.next_request().await;
     let ClientRequest::Command(retry_command) = retry.request else {
@@ -2628,6 +2653,71 @@ async fn a_lost_upload_reply_retries_with_the_same_identity_and_archive() {
         .resource_upload
         .assured("an answered upload reports its upload outcome");
     assert_eq!(upload.calls.get(), 2, "the lost reply's call and its retry");
+}
+
+#[nervix_primitives::test]
+async fn an_upload_resumes_on_the_serving_leaders_write_readiness_notice() {
+    let mut server = TestServer::start().await;
+    *server.upload_reply_mode.lock().await = Some(UploadReplyMode::NoLeader);
+    let backoff = Duration::from_secs(30);
+    let options = ConnectOptions {
+        retry_timeout: backoff,
+        retry_backoff: backoff,
+        retry_max_backoff: backoff,
+        ..ConnectOptions::default()
+    };
+    let client = within_deadline(Client::connect_with_options(
+        format!("http://{}", server.address),
+        Some(domain("tenant")),
+        options,
+    ))
+    .await
+    .assured("the server accepts the session");
+    let exchange = server.next_exchange().await;
+    let directory = tempfile::tempdir().assured("a temporary directory is available");
+    write_file(&directory.path().join("payload.bin"), &[7_u8; 1000]);
+    let identity = ResourceUploadIdentity::parse("waiting-upload").assured("a valid test identity");
+    let requested_identity = identity.clone();
+    let uploading = nervix_primitives::task::spawn(async move {
+        client
+            .upload_resource_from_directory_with_identity(
+                "model",
+                directory.path(),
+                domain("tenant"),
+                requested_identity,
+                |_| {},
+            )
+            .await
+    });
+    let first = within_deadline(server.uploads.recv())
+        .await
+        .assured("the server receives the initial upload");
+    exchange
+        .send(
+            crate::wire::LeaderWriteReady
+                .encode(&limits())
+                .assured("the notice fits"),
+        )
+        .await;
+    let second = within_deadline(server.uploads.recv())
+        .await
+        .assured("the server receives the resumed upload on the same session's node");
+    assert_eq!(first.start.upload_identity, identity);
+    assert_eq!(second.start.upload_identity, identity);
+    assert_eq!(first.archive, second.archive);
+    let outcome = within_deadline(uploading)
+        .await
+        .assured("the upload task completes")
+        .assured("the upload succeeds");
+    assert!(outcome.succeeded());
+    assert_eq!(
+        outcome
+            .resource_upload
+            .assured("the upload reports its outcome")
+            .calls
+            .get(),
+        2
+    );
 }
 
 #[nervix_primitives::test]
@@ -3278,9 +3368,10 @@ async fn deleting_an_unknown_subscription_on_a_closed_session_asks_a_new_session
         .reply(
             request.request_id,
             ReplyBody::Subscribe(SubscribeOutcome {
-                disposition: SubscribeDisposition::Refused(
-                    crate::SubscriptionRefusal::RelayNotFound,
-                ),
+                disposition: SubscribeDisposition::Refused {
+                    refusal: crate::SubscriptionRefusal::RelayNotFound,
+                    recovery: nervix_client_wire::RefusalRecovery::Retry,
+                },
                 message: "relay 'orders' does not exist".to_string(),
                 diagnostics: Vec::new(),
             }),
@@ -3574,13 +3665,14 @@ async fn a_refused_clock_restoration_is_repeated_on_the_same_session() {
             domain: domain("tenant"),
             cause: crate::DomainClockRestorationCause::InTransaction,
             message: "the session holds a transaction".to_string(),
-            retry_after: Duration::from_secs(1),
+            wait: crate::RestorationWait::TransactionEnd,
         })
     );
+    // The client holds no transaction, so the wait for its end is already over.
     let request = restored.next_request().await;
     assert!(
         matches!(request.request, ClientRequest::AttachDomainClock(_)),
-        "a refused restoration is sent again on the same session"
+        "a refused restoration is sent again on the same session once no transaction is open"
     );
     restored
         .reply(
@@ -3599,7 +3691,7 @@ async fn a_refused_clock_restoration_is_repeated_on_the_same_session() {
     let crate::DomainClockEvent::RestorationFailed(rejected) = rejected else {
         panic!("a rejected restoration is reported as a failed restoration: {rejected:?}");
     };
-    assert_eq!(rejected.retry_after, Duration::from_secs(2));
+    assert_eq!(rejected.wait, crate::RestorationWait::RequestAnswered);
     assert_eq!(
         rejected.cause,
         crate::DomainClockRestorationCause::Rejected(
@@ -3610,10 +3702,22 @@ async fn a_refused_clock_restoration_is_repeated_on_the_same_session() {
         rejected.message,
         "the session already has 64 requests in flight"
     );
+    // Another request of the client is answered, which frees a place among those in flight.
+    let listing = client.clone();
+    let listed = nervix_primitives::task::spawn(async move { listing.list_domains().await });
+    let request = restored.next_request().await;
+    assert!(matches!(request.request, ClientRequest::ListDomains));
+    restored
+        .reply(request.request_id, super::domain_list_reply(), &limits())
+        .await;
+    within_deadline(listed)
+        .await
+        .assured("the listing task completes")
+        .assured("the listing is answered");
     let request = restored.next_request().await;
     assert!(
         matches!(request.request, ClientRequest::AttachDomainClock(_)),
-        "a rejected restoration is sent again on the same session"
+        "a rejected restoration is sent again on the same session once a request is answered"
     );
     let stopped = clock_in(2, crate::DomainClockObservedState::Stopped);
     restored

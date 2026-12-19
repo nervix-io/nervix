@@ -20,7 +20,11 @@ use tokio::{
     process::{Child, Command},
 };
 
-use crate::{TlsConfigBundle, TlsConfigError, TlsPemFileKind, TransportClock, TransportError};
+use super::{ClusterNodeName, localhost_identity};
+use crate::{
+    CertificatePathFailure, TlsConfigBundle, TlsConfigError, TlsPemFileKind, TlsRole,
+    TransportClock, TransportError,
+};
 
 const CLUSTER: &str = "peer-interop";
 const TIME_LIMIT: Duration = Duration::from_secs(15);
@@ -184,12 +188,63 @@ impl Certificates {
     }
 
     fn bundle(&self) -> Result<TlsConfigBundle, Report<TlsConfigError>> {
+        self.bundle_trusting("ca.pem")
+    }
+
+    fn bundle_trusting(&self, anchors: &str) -> Result<TlsConfigBundle, Report<TlsConfigError>> {
         TlsConfigBundle::from_pem_files(
-            self.0.path().join("ca.pem"),
+            self.0.path().join(anchors),
             self.0.path().join("local-chain.pem"),
             self.0.path().join("local-key.pem"),
             TransportClock::system(),
         )
+    }
+
+    /// The local bundle, accepted only as the fixture cluster's `local` node can adopt it.
+    fn validated_bundle(&self) -> Result<TlsConfigBundle, Report<TlsConfigError>> {
+        self.validated_bundle_trusting("ca.pem")
+    }
+
+    /// The local bundle with the anchors in `anchors`, validated as [`Self::validated_bundle`].
+    fn validated_bundle_trusting(
+        &self,
+        anchors: &str,
+    ) -> Result<TlsConfigBundle, Report<TlsConfigError>> {
+        let bundle = self.bundle_trusting(anchors)?;
+        let node = ClusterNodeName::parse("local").assured("the fixture's node name is canonical");
+        bundle.validate_local(&localhost_identity(CLUSTER, node))?;
+        Ok(bundle)
+    }
+
+    /// Write `unrelated-ca.pem`, an ML-DSA-65 authority that issued none of the fixture's
+    /// certificates, and `several-anchors.pem`, which lists it before the fixture's own root.
+    async fn add_unrelated_authority(&self) {
+        self.run(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "ML-DSA-65",
+            "-noenc",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=Unrelated interconnect test CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+            "-keyout",
+            "unrelated-ca-key.pem",
+            "-out",
+            "unrelated-ca.pem",
+        ])
+        .await;
+        let mut anchors = std::fs::read(self.0.path().join("unrelated-ca.pem"))
+            .assured("read the unrelated test authority");
+        anchors
+            .extend(std::fs::read(self.0.path().join("ca.pem")).assured("read the fixture's root"));
+        std::fs::write(self.0.path().join("several-anchors.pem"), anchors)
+            .assured("write the trust file with both anchors");
     }
 }
 
@@ -231,7 +286,7 @@ async fn connect_openssl_server(socket: &Path) -> UnixStream {
 async fn openssl_client_and_server_authenticate_with_the_fips_interconnect() {
     let certificates = Certificates::generate(&["-newkey", "ML-DSA-65"]).await;
     let bundle = certificates
-        .bundle()
+        .validated_bundle()
         .assured("the complete OpenSSL chain and key satisfy the FIPS bundle policy");
 
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
@@ -327,7 +382,7 @@ async fn openssl_client_and_server_authenticate_with_the_fips_interconnect() {
 async fn fips_interconnect_refuses_classical_exchange_and_unauthenticated_peers() {
     let certificates = Certificates::generate(&["-newkey", "ML-DSA-65"]).await;
     let bundle = certificates
-        .bundle()
+        .validated_bundle()
         .assured("the fixture provides a valid FIPS bundle");
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
         .await
@@ -421,20 +476,50 @@ async fn a_classical_intermediate_refuses_an_otherwise_post_quantum_bundle() {
 async fn fips_interconnect_credentials_must_cover_both_tls_roles() {
     let certificates = Certificates::generate(&["-newkey", "ML-DSA-65"]).await;
     certificates.issue("local", "serverAuth").await;
-    let Err(error) = certificates.bundle() else {
+    let Err(error) = certificates.validated_bundle() else {
         panic!("a node must be able to present its certificate as a TLS client");
     };
     assert!(matches!(
         error.current_context(),
-        TlsConfigError::FipsClientCertificatePath
+        TlsConfigError::LocalCertificatePath {
+            role: TlsRole::Client,
+            failure: CertificatePathFailure::InvalidPurpose,
+        }
     ));
 
     certificates.issue("local", "clientAuth").await;
-    let Err(error) = certificates.bundle() else {
+    let Err(error) = certificates.validated_bundle() else {
         panic!("a node must be able to present its certificate as a TLS server");
     };
     assert!(matches!(
         error.current_context(),
-        TlsConfigError::FipsServerCertificatePath
+        TlsConfigError::LocalCertificatePath {
+            role: TlsRole::Server,
+            failure: CertificatePathFailure::InvalidPurpose,
+        }
+    ));
+}
+
+#[nervix_primitives::test]
+#[ignore = "requires the FIPS AWS-LC build and OpenSSL 3.5"]
+async fn fips_local_chain_must_reach_one_of_its_own_anchors() {
+    let certificates = Certificates::generate(&["-newkey", "ML-DSA-65"]).await;
+    certificates.add_unrelated_authority().await;
+    certificates
+        .validated_bundle_trusting("several-anchors.pem")
+        .assured("the root that issued the intermediate may be any of several anchors");
+
+    certificates
+        .bundle_trusting("unrelated-ca.pem")
+        .assured("the key matches the certificate, so the bundle builds");
+    let Err(error) = certificates.validated_bundle_trusting("unrelated-ca.pem") else {
+        panic!("an anchor that issued nothing on the path must not be accepted");
+    };
+    assert!(matches!(
+        error.current_context(),
+        TlsConfigError::LocalCertificatePath {
+            role: TlsRole::Client,
+            failure: CertificatePathFailure::UnknownIssuer,
+        }
     ));
 }

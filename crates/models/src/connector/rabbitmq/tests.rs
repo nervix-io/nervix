@@ -19,9 +19,10 @@ use rstest::rstest;
 
 use super::*;
 use crate::{
-    ClientConfigEntry, ClientConfigPresence, ClientConfigSchemaError, ClientConfigValue,
-    ClientPooling, EmitterEntityKind, EmitterPublishingModeKind, ExternalNameError,
-    IngestorEntityKind, LostInFlightAction, RuntimeCapability, ZeroMqIngestorEntity,
+    ClientConfigBlock, ClientConfigEntity, ClientConfigEntry, ClientConfigPresence,
+    ClientConfigReaders, ClientConfigSchemaError, ClientConfigValue, ClientPooling,
+    EmitterEntityKind, EmitterPublishingModeKind, ExternalNameError, IngestorEntityKind,
+    LostInFlightAction, RuntimeCapability, ZeroMqIngestorEntity,
 };
 
 #[rstest]
@@ -86,6 +87,74 @@ fn client_configuration_keeps_uri_queries_at_the_driver_boundary() {
         Some(ClientConfigValue::DriverAddress)
     );
     assert_eq!(declaration.options, &[]);
+}
+
+const QUEUE_INGESTOR: ClientConfigEntity =
+    ClientConfigEntity::Ingestor(IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue));
+
+fn entry(key: &str, value: &str) -> ClientConfigEntry {
+    ClientConfigEntry {
+        key: key.to_owned(),
+        value: value.to_owned(),
+    }
+}
+
+#[test]
+fn a_queue_ingestor_requires_the_largest_message_body_its_client_assembles() {
+    let schema = CreateClientRabbitMq::<u64>::DECLARATION.config;
+    let key = schema
+        .key(RABBITMQ_MAX_MESSAGE_SIZE)
+        .assured("RabbitMQ declares max_message_size");
+    assert_eq!(key.name, "max_message_size");
+    assert_eq!(key.presence, ClientConfigPresence::Required);
+    assert_eq!(key.value, ClientConfigValue::PositiveInteger);
+    assert_eq!(key.block, ClientConfigBlock::Ingestor);
+    assert_eq!(key.readers, ClientConfigReaders::Only(&[QUEUE_INGESTOR]));
+
+    let address = entry("addr", "amqp://broker.example.net:5672");
+    schema
+        .validate(std::slice::from_ref(&address))
+        .assured("a client that no queue ingestor reads through needs no limit");
+    let missing = schema
+        .validate_entity_requirements(std::slice::from_ref(&address), QUEUE_INGESTOR)
+        .expect_err("a queue ingestor refuses a client without the limit");
+    assert_eq!(
+        missing.current_context(),
+        &ClientConfigSchemaError::MissingEntityKey {
+            key: "max_message_size",
+            block: ClientConfigBlock::Ingestor,
+            entity: QUEUE_INGESTOR,
+        }
+    );
+    assert_eq!(
+        format!("{missing:#}"),
+        "missing client config key 'max_message_size' in INGESTOR, required by RABBITMQ QUEUE \
+         ingestor"
+    );
+    schema
+        .validate_entity_requirements(
+            &[address.clone(), entry(RABBITMQ_MAX_MESSAGE_SIZE, "1048576")],
+            QUEUE_INGESTOR,
+        )
+        .assured("a queue ingestor reads a client that sets the limit");
+    for emitter in [
+        RabbitMqEmitterEntity::Queue,
+        RabbitMqEmitterEntity::Exchange,
+    ] {
+        schema
+            .validate_entity_requirements(
+                std::slice::from_ref(&address),
+                ClientConfigEntity::Emitter(EmitterEntityKind::RabbitMq(emitter)),
+            )
+            .assured("an emitter never reads the limit, so it needs none");
+    }
+    let zero = schema
+        .validate(&[address, entry(RABBITMQ_MAX_MESSAGE_SIZE, "0")])
+        .expect_err("a limit of no bytes is refused before commit");
+    assert!(
+        format!("{zero:#}").contains("max_message_size"),
+        "the refusal names the key: {zero:#}"
+    );
 }
 
 #[rstest]
@@ -209,12 +278,27 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
     assert_eq!(
         declaration.bounds.buffers[0].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("32 times frame_max each way"),
+            capacity: BufferCapacity::Setting("one frame_max each way, at least 64 KiB"),
             overflow: BufferOverflow::Backpressure,
         }
     );
-    assert_eq!(declaration.bounds.buffers[1].bound, BufferBound::Unbounded);
-    assert_eq!(declaration.bounds.buffers[2].bound, BufferBound::Unbounded);
+    assert_eq!(
+        declaration.bounds.buffers[1].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Setting("max_message_size"),
+            overflow: BufferOverflow::DropAndCount,
+        }
+    );
+    assert_eq!(
+        declaration.bounds.buffers[2].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Setting(
+                "no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; ACK \
+                 PARALLEL MAX otherwise"
+            ),
+            overflow: BufferOverflow::Backpressure,
+        }
+    );
     assert_eq!(
         declaration.bounds.buffers[3].bound,
         BufferBound::Bounded {
@@ -332,7 +416,7 @@ fn assert_emitter_buffers(bounds: DeclaredBounds) {
     assert_eq!(
         bounds.buffers[0].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("32 times frame_max each way"),
+            capacity: BufferCapacity::Setting("one frame_max each way, at least 64 KiB"),
             overflow: BufferOverflow::Backpressure,
         }
     );

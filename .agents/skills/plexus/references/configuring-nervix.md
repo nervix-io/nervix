@@ -31,6 +31,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Executor CPU semaphore permits, memory ceilings, runtime threads and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
+| Preparing or moving the secret used for private lookups, including Azure Key Vault wrapping | `Storage Keys` → `Protecting The Metadata Secret` |
 | Internal/wire schemas, schema evolution, codecs, JAQ, Protobuf, and type mapping | `Schemas And Codecs` and `Control Plane` |
 | Expressions, operators, casts, built-in functions, window aggregates, and approximate sketches | `Expression Functions` |
 | Trusted Roto user-defined expression functions | `User-Defined Functions` |
@@ -59,6 +60,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
+| Partition declarations, execution units, ingestor and emitter instances, hop classes and repartitioning | `Partitioned Branches` |
 | Execution-unit colocation, spreading preferences, path-gated rules, and named domain-wide placement | `Placement Policies` and `Control Plane` |
 | Hash maps and lookup expressions | `Lookups` |
 | Session subscriptions and domain clock attachment | `Sessions` |
@@ -206,7 +208,7 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Decode an external feed and apply the initial parametrization | `<CONNECTOR> <ENTITY> INGESTOR`, such as `KAFKA TOPIC INGESTOR` |
 | Accept typed batches an application publishes and apply the initial parametrization | `CLIENT PRODUCER INGESTOR ... FROM SCHEMA` |
 | Filter, transform, or fan out records without changing branch identity | `JUNCTION` |
-| Suppress repeated keys for a time bound | `DEDUPLICATOR` |
+| Suppress repeated keys for a time bound, and no longer than their branch lives | `DEDUPLICATOR` with `DEDUPLICATE ON SCHEMA <schema>` and a key construction |
 | Order records by expressions within a time bound | `REORDERER` |
 | Produce width/step aggregates | `WINDOW PROCESSOR` |
 | Run an ONNX model | `INFERENCER`; read `Runtime Nodes` → `Execution` for when the model runs and how a `BATCH` model takes its batch from `COLLECT FOR` |
@@ -221,6 +223,11 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Read a session-local filtered view | `CREATE SUBSCRIPTION` |
 | Follow the active domain's clock from a client session | `ATTACH DOMAIN CLOCK` |
 
+For deduplication, define the identifying fields in an internal schema. `INHERIT` copies matching
+fields and `SET` computes or renames them in written order. The remembered key is separate from
+the branch key that places the record. Use `SHOW DEDUPLICATOR ... STATE` to read the typed fields
+and first-seen time.
+
 Use materialized relay dependencies when a node needs the latest record from another compatible
 relay. Do not use them to scan across branches.
 
@@ -233,20 +240,24 @@ declared reference kind and body; inspection and addressing use the Model kind a
 
 Client CONFIG keys follow the generated schema: lowercase, case-sensitive, present once, required keys supplied and TLS identity files paired. Only declared driver namespaces accept extra property names. Treat SHOW CREATE as a confidential inspection projection, and backups as complete secret-bearing configuration. Offline CREATE checks need no broker; runtime initialization still owns remote checks.
 
-For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'`
-on a socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission
-also selects connect. The Boolean accepts those two values ignoring letter case. Every ZeroMQ
+For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'` on a
+socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission also
+selects connect. The Boolean accepts those two values ignoring letter case. A listening client must
+set `max_connections`, without a default: its socket holds at most that many peer connections and
+closes one more at once, before its handshake. It must also set `handshake_timeout_ms`, without a
+default: a peer that has not completed its ZMTP handshake that long after it connected is closed,
+which frees its place. A connecting client refuses both keys. Every ZeroMQ
 client must set `max_message_size`, in bytes and without a default: a peer announcing a larger
 message, or a larger handshake frame, loses its connection before anything is reserved for it. So
-does a peer that sends a command after its handshake, such as a heartbeat or a second `READY`, or
-a command the socket cannot parse; the socket keeps serving its other peers. `ZEROMQ PULL`
-and `ZEROMQ PUSH` both use `MODE NO ACK`; only the first received frame is ingested, with no
-transport headers or peer metadata. Messages with no frames are skipped, while additional frames
-are discarded. A PUSH publish sends one payload frame and has no receiver delivery receipt. For
-TCP hostnames, the ZeroMQ driver uses the system resolver instead of the node resolver. Prefer a
-bound PULL ingestor with connecting PUSH peers when a peer can restart: a connecting PULL socket
-does not detect or recover a lost peer. Read the ZeroMQ sections of Ingestors and Emitters for the
-current connection, retry and deadline limits.
+does a peer that sends a command after its handshake, such as a heartbeat or a second `READY`, or a
+command the socket cannot parse; the socket keeps serving its other peers. `ZEROMQ PULL` and
+`ZEROMQ PUSH` both use `MODE NO ACK`; only the first received frame is ingested, with no transport
+headers or peer metadata. Messages with no frames are skipped, while additional frames are
+discarded. A PUSH publish sends one payload frame and has no receiver delivery receipt. For TCP
+hostnames, the ZeroMQ driver uses the system resolver instead of the node resolver. Prefer a bound
+PULL ingestor with connecting PUSH peers when a peer can restart: a connecting PULL socket does not
+detect or recover a lost peer. Read the ZeroMQ sections of Ingestors and Emitters for the current
+connection, retry and deadline limits.
 
 - Check [ingestor instancing](../../../../docs/src/ingestors.md#instancing) before adding placement
   rules. Validate connector capability, count addressability, the routes' partition structure and
@@ -320,9 +331,10 @@ current connection, retry and deadline limits.
   share, so it must be at least the partition count; `ALTER PARAMETRIZER <parametrizer> SET MAX
   BRANCHES <n>` changes it, and `DESCRIBE PARAMETRIZER` shows each partition's share; read `Streams
   And State` → `The Branch Maximum`.
-  For automatic or grouped external partition inheritance, source agreement and Kafka/Pulsar
-  reader placement, read `Inherited Partitions` before choosing a declaration. Do not invent a
-  count while discovery is pending or choose an external partition with a branch key expression.
+  For automatic or grouped transport partition inheritance, source agreement and Kafka/Pulsar
+  reader placement, read `Partitioned Branches` → `Inherited Partitions` before choosing a
+  declaration. Do not invent a count while discovery is pending or choose a transport partition
+  with a branch key expression.
   On native 64-bit targets, its positive integer range ends at `18446744073709551615`, and stored,
   replicated, and restarted definitions retain the exact accepted capacity.
 - Every ordinary processor input/output uses the same parametrizer, or all are unparametrized.
@@ -342,7 +354,8 @@ current connection, retry and deadline limits.
 - For Pulsar receipt deadlines and the final wait after `NO ACK` acceptance, read
   [Emitters → Pulsar](../../../../docs/src/emitters.md#pulsar) and
   [Finishing an emitter](../../../../docs/src/connector-contract.md#finishing-an-emitter).
-- For RabbitMQ consumer modes, per-instance prefetch, settlement, metadata and sorted headers, read
+- For RabbitMQ consumer modes, per-instance prefetch, the `NO ACK` window the client's `INGESTOR`
+  block sets with `no_ack_buffer_messages`, settlement, metadata and sorted headers, read
   [Ingestors → RabbitMQ](../../../../docs/src/ingestors.md#rabbitmq). For queue/default-exchange
   shorthand, named-exchange routing, `MANDATORY`, persistence, timestamp and typed properties, read
   [Emitters → RabbitMQ](../../../../docs/src/emitters.md#rabbitmq). Keep consumer acknowledgements,
@@ -826,7 +839,7 @@ Choose checks relevant to the configured graph:
   `DESCRIBE EMITTER` inspect runtime state and edge metrics. `SHOW INGESTORS;` lists every ingestor
   with the connector and entity it reads (`from=<CONNECTOR> <ENTITY>`), its owner and state, and a
   client ingestor's admission, producers, outstanding batches and bytes, and admitted batches. A
-  client emitter's description also counts active consumers, forwarded credit and retained output,
+  client emitter's description also counts active and forwarded consumers and retained output,
   incomplete application batches, retries, ACKs and rejections.
 - Read `Ingestors` and `Emitters` for the `SHOW INGESTORS`, `SHOW EMITTERS` and `DESCRIBE`
   inspection contracts, including effective options versus canonical `SHOW CREATE` configuration.
@@ -873,7 +886,8 @@ Choose checks relevant to the configured graph:
   materialized rows, deduplicator keys and windows. Paced mappings project downtime; normal `START`
   establishes a new generation and clears materialized state. Restored deduplicator keys expire at
   their archived first sighting plus `MAX TIME`; a window whose model or branch incarnation changed
-  starts empty and the restore warns about it. A window confirms each row as it admits it, so a
+  starts empty, as does a deduplicator branch whose incarnation changed, and the restore warns about
+  it. A window confirms each row as it admits it, so a
   Kafka ingestor restored with its offsets reads none of a quiesced cut's retained rows again; a
   window restored from a `WITHOUT PAUSE` archive continues without the rows it confirmed after its
   copy, and the restore reports it. `START` remains blocked until the complete state installation
@@ -887,18 +901,20 @@ Choose checks relevant to the configured graph:
   `START` gate stays closed. The same maintenance also reclaims restored chunks made unreachable
   by resumed checkpoints, module rebinding or entity removal; existing snapshot readers can
   retain their disk data.
-  Size the server's `--restore-staging-max-bytes` or
-  `NERVIX_RESTORE_STAGING_MAX_BYTES` allowance for all concurrent unpublished checkpoints on that
-  node; it defaults to the smaller of `128GiB` and the node database's volume, a larger value
-  refuses the node's start, and it counts keys and values, including incomplete chunks. It is
-  separate from archive-file staging and does not bound snapshot retention or filesystem
-  overhead. Observe `nervix_restore_staging_bytes`, `nervix_restore_staging_limit_bytes` and
-  `nervix_restore_staging_reclaimed_bytes_total` at `/metrics`; the backup chapter distinguishes
-  logical usage from SST allocation. Recover an uncertain applying restore by sending it again
-  under its exact execution reference, as the Rust client's `restore_with_reference` does;
-  `nervix-cli restore` starts every run under a fresh reference, while a `RESTORE` statement the CLI
-  reported as not known yet is sent again under its reference when it runs again at the prompt or
-  with `--execution-reference`. After a terminal failed restore, restore into a fresh target name.
+  Size the server's `--restore-staging-max-bytes` or `NERVIX_RESTORE_STAGING_MAX_BYTES` allowance
+  for all concurrent unpublished checkpoints on that node; it defaults to the smaller of `128GiB`
+  and the node database's volume, a larger value refuses the node's start, and it counts keys and
+  values, including incomplete chunks. It is separate from archive-file staging and does not bound
+  snapshot retention or filesystem overhead. Observe `nervix_restore_staging_bytes`,
+  `nervix_restore_staging_limit_bytes` and `nervix_restore_staging_reclaimed_bytes_total` at
+  `/metrics`, and the staged restore archives a node still retains as
+  `nervix_restore_archive_bytes`; the backup chapter distinguishes logical usage from SST allocation
+  and says when a node releases a restore's archive. Recover an uncertain applying restore by
+  sending it again under its exact execution reference, as the Rust client's
+  `restore_with_reference` does; `nervix-cli restore` starts every run under a fresh reference,
+  while a `RESTORE` statement the CLI reported as not known yet is sent again under its reference
+  when it runs again at the prompt or with `--execution-reference`. After a terminal failed restore,
+  restore into a fresh target name.
   Restore metadata preparation has a separate per-node `restore_metadata` memory grant, defaulting
   to 2 GiB and admitted before decoding or planning. Native lifecycle, Kafka, deduplicator and
   window checkpoints stream through quota-owned files and 64 KiB windows with a fixed 2 MiB bulk
@@ -934,6 +950,9 @@ Choose checks relevant to the configured graph:
   `does not exist` refusal means the cluster has no such domain, not that the node restarted.
 - `nervix-cli --domain <domain> domain-clock` follows that clock from a shell until Ctrl-C, or until
   the server ends the attachment, printing the attach reply, state changes, and tick lines.
+- When a clock loses its owner, first check cluster leadership and the domain's status. A refused
+  clock move waits for the event that lets the leader try again. See
+  [Domain Clock](../../../../docs/src/domain-clock.md) for authority recovery and progress delivery.
 - A host using the shared C binding executes attach and detach through `nx_session_execute`, reads
   the clock the attach reported, generation and paced mapping included, with
   `nx_session_domain_clock` before it uses a tick, and reads later states and ticks with

@@ -49,7 +49,8 @@ pub(super) fn ProcessorEditor(
     let draft = signals.processor(family);
     let pending = move || signals.progress.get().is_pending();
     let keys = family.key_clause().map(|clause| {
-        view! { <ProcessorKeyEditor family=family clause=clause signals=signals /> }
+        view! { <ProcessorKeyEditor family=family clause=clause signals=signals
+        request_tx=request_tx session_generation=session_generation /> }
     });
     let right_inputs = family.reads_right_side().then(|| {
         view! { <ProcessorInputEditor family=family list=InputList::Right signals=signals request_tx=request_tx session_generation=session_generation /> }

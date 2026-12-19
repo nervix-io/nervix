@@ -1047,7 +1047,7 @@ async fn subscription_predicate_reports_a_typed_evaluation_error() {
 #[nervix_primitives::test]
 async fn subscription_predicate_evaluates_only_selected_arrow_row() {
     let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
-    let where_clause = expression("input.value = (3 AS U32)");
+    let where_clause = expression("input.value = (CAST::<U32>(3))");
     let predicate = compile_subscription_predicate(
         &named("selected_row_subscription"),
         &where_clause,
@@ -1208,14 +1208,15 @@ async fn filter_map_internal_types_roundtrip_matches_http_logic_fixture() {
         IngestorMetadataDeclaration::NONE,
         true,
         &construction(
-            "INHERIT tenant SET u8_next = input.u8 + (1 AS U8), i8_abs = abs(input.i8), u16_keep \
-             = coalesce(input.u16, (0 AS U16)), i16_prev = input.i16 - (1 AS I16), u32_same = \
-             coalesce(nullif(input.u32, (999 AS U32)), (0 AS U32)), i32_neg = -input.i32, \
-             u64_next = input.u64 + (2 AS U64), i64_keep = input.i64, f32_next = input.f32 + (1.5 \
-             AS F32), f64_keep = input.f64, bool_copy = input.active, occurred_text = \
-             input.occurred_at AS STRING, occurred_copy = (input.occurred_at AS STRING) AS \
-             DATETIME WHERE input.active AND input.occurred_at > ('2026-04-07T00:00:00Z' AS \
-             DATETIME)",
+            "INHERIT tenant SET u8_next = input.u8 + (CAST::<U8>(1)), i8_abs = abs(input.i8), \
+             u16_keep = coalesce(input.u16, (CAST::<U16>(0))), i16_prev = input.i16 - \
+             (CAST::<I16>(1)), u32_same = coalesce(nullif(input.u32, (CAST::<U32>(999))), \
+             (CAST::<U32>(0))), i32_neg = -input.i32, u64_next = input.u64 + (CAST::<U64>(2)), \
+             i64_keep = input.i64, f32_next = input.f32 + (CAST::<F32>(1.5)), f64_keep = \
+             input.f64, bool_copy = input.active, occurred_text = \
+             CAST::<STRING>(input.occurred_at), occurred_copy = \
+             PARSE::<DATETIME>(CAST::<STRING>(input.occurred_at)) WHERE input.active AND \
+             input.occurred_at > (PARSE::<DATETIME>('2026-04-07T00:00:00Z'))",
         ),
         RuntimeVmSchemaPair {
             input: input_schema.arrow_schema(),

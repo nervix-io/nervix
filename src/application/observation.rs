@@ -16,6 +16,7 @@
     )
 )]
 
+mod continuations;
 mod describe_stream;
 use describe_stream::{PendingPart, StreamedDescribe, SummaryPart, concurrent_parts};
 mod inferencer;
@@ -47,17 +48,16 @@ use nervix_interconnect::{
 use nervix_models::{
     ClusterNodeName, CodecName, CreateCodec, CreateCorrelator, CreateDeduplicator, CreateEmitter,
     CreateEndpoint, CreateIngestor, CreateJunction, CreateLookup, CreatePlacement,
-    CreateReingestor, CreateReorderer, CreateUdf, CreateWasmProcessor, CreateWindowProcessor,
-    DescribeCorrelator, DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint,
-    DescribeIngestor, DescribeJunction, DescribeLookup, DescribePlacement, DescribeReingestor,
-    DescribeRelay, DescribeReorderer, DescribeResource, DescribeUdf, DescribeWasmProcessor,
+    CreateReingestor, CreateReorderer, CreateUdf, CreateWasmProcessor, DescribeCorrelator,
+    DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint, DescribeIngestor,
+    DescribeJunction, DescribeLookup, DescribePlacement, DescribeReingestor, DescribeRelay,
+    DescribeReorderer, DescribeResource, DescribeUdf, DescribeWasmProcessor,
     DescribeWindowProcessor, DomainName, DomainStatus, EmitterName, FieldName, HttpBodyReading,
     HttpIngestor, IngestorEntity, IngestorInput, IngestorName, LookupName, LookupQuery, Model,
     ModelKind, ModelName, NodeRef, NodeSchedule, ParseAsType, ResourceDescription, ResourceId,
     ResourceName, ResourceUsage, ResourceVersion, ResourceVersionDescription,
     ResourceVersionEntries, SchemaName, UniquelyKindedModel, Unit, UnitKind,
 };
-use nervix_vm::window::{WindowAggregateProgram, lower_window_assignments};
 use tracing::{debug, warn};
 
 use super::{

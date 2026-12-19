@@ -223,8 +223,9 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -307,8 +308,9 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       """
@@ -590,8 +592,9 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION audit_route FROM inbound PARAMETRIZED BY by_tenant
@@ -732,8 +735,9 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -890,8 +894,9 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -1040,8 +1045,9 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -1177,8 +1183,9 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -1550,8 +1557,9 @@ Feature: Relocating runtime nodes onto a named cluster node
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -1653,7 +1661,7 @@ Feature: Relocating runtime nodes onto a named cluster node
     And the production sticky scheduler is configured
     And entity gate deadline is configured as "20s"
     And a 3 node nervix cluster is started
-    And Kafka topic "waves_in_{{test_id}}" exists with 1 partitions
+    And Kafka topic "phases_in_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -1666,21 +1674,21 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
     And these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA wave_event ( event_id STRING, sequence I64 );
-      CREATE WIRE JSON SCHEMA wave_wire MODE STRICT ( event_id string, sequence integer );
-      CREATE WIRE JSON CODEC wave_codec FROM WIRE SCHEMA wave_wire TO SCHEMA wave_event;
-      CREATE RELAY fed SCHEMA wave_event UNPARAMETRIZED;
-      CREATE RELAY copied SCHEMA wave_event UNPARAMETRIZED;
-      CREATE RELAY passed SCHEMA wave_event UNPARAMETRIZED;
-      CREATE RELAY delivered SCHEMA wave_event UNPARAMETRIZED;
-      CREATE KAFKA CLIENT waves_kafka CONFIG {
+      CREATE SCHEMA phase_event ( event_id STRING, sequence I64 );
+      CREATE WIRE JSON SCHEMA phase_wire MODE STRICT ( event_id string, sequence integer );
+      CREATE WIRE JSON CODEC phase_codec FROM WIRE SCHEMA phase_wire TO SCHEMA phase_event;
+      CREATE RELAY fed SCHEMA phase_event UNPARAMETRIZED;
+      CREATE RELAY copied SCHEMA phase_event UNPARAMETRIZED;
+      CREATE RELAY passed SCHEMA phase_event UNPARAMETRIZED;
+      CREATE RELAY delivered SCHEMA phase_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT phases_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
       };
-      CREATE KAFKA TOPIC INGESTOR waves_source
-        FROM waves_kafka TOPIC 'waves_in_{{test_id}}'
-          OFFSET BY CONSUMER GROUP 'waves_group_{{test_id}}' START AT EARLIEST
+      CREATE KAFKA TOPIC INGESTOR phases_source
+        FROM phases_kafka TOPIC 'phases_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'phases_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
-          ON QUIESCE SUSPEND DECODE USING wave_codec
+          ON QUIESCE SUSPEND DECODE USING phase_codec
         TO fed INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION copy FROM fed UNPARAMETRIZED TO copied INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION stay FROM fed UNPARAMETRIZED TO passed INHERIT ALL FLUSH IMMEDIATE;
@@ -1696,7 +1704,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       CREATE SUBSCRIPTION delivered_seen TO delivered;
       """
-    When Kafka message is published to topic "waves_in_{{test_id}}"
+    When Kafka message is published to topic "phases_in_{{test_id}}"
       """
       {"event_id":"before","sequence":1}
       """
@@ -1704,10 +1712,10 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       "event_id":"before"
       """
-    And within "30s" Kafka consumer group "waves_group_{{test_id}}" next offset for topic "waves_in_{{test_id}}" partition 0 is "at least 1"
+    And within "30s" Kafka consumer group "phases_group_{{test_id}}" next offset for topic "phases_in_{{test_id}}" partition 0 is "at least 1"
     # The next record waits on the relay the moved ingestor writes while the relocation engages.
     Given relay owner fan-out of relay "fed" in domain "{{domain}}" is paused before dispatch
-    When Kafka message is published to topic "waves_in_{{test_id}}"
+    When Kafka message is published to topic "phases_in_{{test_id}}"
       """
       {"event_id":"in_flight","sequence":2}
       """
@@ -1715,7 +1723,7 @@ Feature: Relocating runtime nodes onto a named cluster node
     Given the entity gate for domain "{{domain}}" pauses after engagement
     When these Plexus commands begin executing in the background
       """
-      RELOCATE INGESTOR waves_source, JUNCTION copy, JUNCTION deliver ONTO NODE node-2 IGNORE PREFERENCES;
+      RELOCATE INGESTOR phases_source, JUNCTION copy, JUNCTION deliver ONTO NODE node-2 IGNORE PREFERENCES;
       """
     Then the entity gate pause for domain "{{domain}}" is reached
     When the relay owner fan-out pause of relay "fed" in domain "{{domain}}" is released
@@ -1729,7 +1737,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       "event_id":"in_flight"
       """
-    And within "30s" Kafka consumer group "waves_group_{{test_id}}" next offset for topic "waves_in_{{test_id}}" partition 0 is "at least 2"
+    And within "30s" Kafka consumer group "phases_group_{{test_id}}" next offset for topic "phases_in_{{test_id}}" partition 0 is "at least 2"
     When these Plexus commands are executed on the leader node
       """
       SHOW CLUSTER STATUS;
@@ -1742,7 +1750,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       - domain={{domain}} kind=junction name=stay owner=node-1
       """
-    When Kafka message is published to topic "waves_in_{{test_id}}"
+    When Kafka message is published to topic "phases_in_{{test_id}}"
       """
       {"event_id":"after","sequence":3}
       """
@@ -1750,7 +1758,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       "event_id":"after"
       """
-    And within "30s" Kafka consumer group "waves_group_{{test_id}}" next offset for topic "waves_in_{{test_id}}" partition 0 is "at least 3"
+    And within "30s" Kafka consumer group "phases_group_{{test_id}}" next offset for topic "phases_in_{{test_id}}" partition 0 is "at least 3"
 
   Scenario: A corridor selection moves every covered runtime node in one relocation
     Given the production sticky scheduler is configured
@@ -2581,15 +2589,22 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       - domain={{domain}} kind=emitter name=stalled_emitter owner=node-1
       """
+    Given client "operator" is connected to the leader node
+    And the next entity drain waiting for an emitter in domain "{{domain}}" is observed
+    When client "operator" begins executing these Plexus commands in the background
+      """
+      RELOCATE FROM JUNCTION abort_route TO EMITTER stalled_emitter
+        ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then the entity drain waiting for an emitter in domain "{{domain}}" is observed
     When emitter "stalled_emitter" leaves stall mode
-    Then the observed broker receives a payload
+    Then within "15s" the background Plexus execution succeeds after the release
+    And the observed broker receives a payload
       """
       "seq":1
       """
     When these Plexus commands are executed through the client on node "node-1"
       """
-      RELOCATE FROM JUNCTION abort_route TO EMITTER stalled_emitter
-        ONTO NODE node-2 IGNORE PREFERENCES;
       SHOW CLUSTER STATUS;
       """
     Then the last command output contains

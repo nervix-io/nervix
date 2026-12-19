@@ -1630,7 +1630,7 @@ impl SessionServiceImpl {
             Err(_) => {
                 warn!(
                     node_id = %local_node_id,
-                    timeout = ?budget.deadline.timeout(),
+                    shutdown_timeout = %humantime::format_duration(budget.deadline.timeout()),
                     "timed out reaching the leader before requesting a graceful shutdown drain"
                 );
                 return ShutdownOwnershipMove::NotRequested;
@@ -1655,7 +1655,7 @@ impl SessionServiceImpl {
             Err(_) => {
                 warn!(
                     node_id = %local_node_id,
-                    timeout = ?budget.deadline.timeout(),
+                    shutdown_timeout = %humantime::format_duration(budget.deadline.timeout()),
                     "timed out moving scheduled work off the local node before graceful shutdown"
                 );
                 return ShutdownOwnershipMove::Requested(ShutdownMoveOutcome::Disrupted);
@@ -2325,7 +2325,7 @@ impl SessionServiceImpl {
         let stateful_units = current_nodes
             .iter()
             .zip(&current_units)
-            .filter(|(node, _)| !node.ownership_state_components().is_empty())
+            .filter(|(node, _)| node.keeps_replicated_state())
             .map(|(_, unit)| *unit)
             .collect::<Vec<_>>();
         let replicated = if stateful_units.is_empty() {

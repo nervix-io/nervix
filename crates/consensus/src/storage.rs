@@ -27,7 +27,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Executor, MemoryClass, OrderedConsensusIo, Reservation};
 use nervix_primitives::sync::{
     Arc, OwnedSemaphorePermit, Semaphore, StdArc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
     blocking::{Mutex, RwLock},
     watch,
 };
@@ -44,6 +44,10 @@ use openraft::{
 };
 use rkyv::{Archive, Deserialize, Serialize};
 use thiserror::Error;
+
+mod snapshot_threshold;
+
+pub(crate) use snapshot_threshold::SnapshotThreshold;
 
 #[cfg(test)]
 use crate::apply_consensus_command;
@@ -66,6 +70,9 @@ use crate::{
     storage_decode,
     storage_fault::{StorageBoundary, StorageFault},
 };
+
+mod log_size;
+pub(crate) use log_size::RetainedLogSize;
 
 /// Consensus storage as opening it found the database, before anything it holds is published.
 struct OpenedStore {
@@ -110,7 +117,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "9bc57d4788494c65", "_", $role)
+        concat!("raft_", "e78ae180466e9dc9", "_", $role)
     };
 }
 
@@ -120,6 +127,7 @@ const KEYSPACE_STATE_MACHINE: &str = consensus_keyspace_name!("state");
 const KEYSPACE_SNAPSHOT: &str = consensus_keyspace_name!("snapshots");
 const KEY_CLUSTER_IDENTITY: &[u8] = b"K";
 const KEY_LICENSING: &[u8] = b"L";
+const KEY_CONTINUATION_SECRET: &[u8] = b"S";
 
 /// The budget one storage operation is charged against. Storage writes votes and metadata as
 /// management work, log entries and normalized state as commands, and snapshot sections as bulk
@@ -286,7 +294,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 86,
+    ClusterState = 99,
 }
 
 #[derive(Debug)]
@@ -438,8 +446,11 @@ impl StateMachineData {
             }
             _ => None,
         };
+        let continuation_secret: Option<crate::continuation_secret::ContinuationSecretRecord> =
+            read_key(sm, KEY_CONTINUATION_SECRET)?;
         let state = Self {
             cluster_identity: identity.map(Arc::new),
+            continuation_secret: continuation_secret.map(Arc::new),
             licensing: licensing.map(Arc::new),
             licensing_environment,
             licensing_verification,
@@ -464,7 +475,7 @@ impl StateMachineData {
             node_losses: Records::load(b'g', sm)?,
             domain_mutations: Records::load(b'x', sm)?,
             domain_restore_installations: Records::load(b'I', sm)?,
-            transactions: Records::load(b't', sm)?,
+            transactions: crate::transaction_records::TransactionRecords::load(sm)?,
             transaction_commit_plans: crate::transaction_plan::TransactionCommitPlanRecords::load(
                 sm,
             )?,
@@ -553,6 +564,7 @@ impl StateMachineData {
     fn stored_records(&self) -> Option<usize> {
         let families = [
             usize::from(self.cluster_identity.is_some()),
+            usize::from(self.continuation_secret.is_some()),
             usize::from(self.licensing.is_some()),
             self.schedule.stored_records()?,
             self.domains.len(),
@@ -634,18 +646,24 @@ impl StateMachineData {
         batch: &mut DurableBatch<'_>,
         sm: &Keyspace,
     ) -> io::Result<()> {
-        match (&self.cluster_identity, &preceding.cluster_identity) {
-            (Some(current), Some(previous)) if Arc::ptr_eq(current, previous) => {}
-            (Some(current), _) => batch.insert(sm, KEY_CLUSTER_IDENTITY, current.as_ref())?,
-            (None, Some(_)) => batch.remove(sm, KEY_CLUSTER_IDENTITY)?,
-            (None, None) => {}
-        }
-        match (&self.licensing, &preceding.licensing) {
-            (Some(current), Some(previous)) if Arc::ptr_eq(current, previous) => {}
-            (Some(current), _) => batch.insert(sm, KEY_LICENSING, current.as_ref())?,
-            (None, Some(_)) => batch.remove(sm, KEY_LICENSING)?,
-            (None, None) => {}
-        }
+        batch.write_singleton(
+            sm,
+            KEY_CLUSTER_IDENTITY,
+            self.cluster_identity.as_ref(),
+            preceding.cluster_identity.as_ref(),
+        )?;
+        batch.write_singleton(
+            sm,
+            KEY_LICENSING,
+            self.licensing.as_ref(),
+            preceding.licensing.as_ref(),
+        )?;
+        batch.write_singleton(
+            sm,
+            KEY_CONTINUATION_SECRET,
+            self.continuation_secret.as_ref(),
+            preceding.continuation_secret.as_ref(),
+        )?;
         self.schedule
             .write_changes(&preceding.schedule, batch, sm)?;
         self.domains
@@ -691,7 +709,7 @@ impl StateMachineData {
             sm,
         )?;
         self.transactions
-            .write_changes(&preceding.transactions, b't', batch, sm)?;
+            .write_changes(&preceding.transactions, batch, sm)?;
         self.transaction_commit_plans.write_changes(
             &preceding.transaction_commit_plans,
             batch,
@@ -716,6 +734,7 @@ impl StateMachineChanges {
         self.domains_changed |= applied.domains_changed;
         self.resources_changed |= applied.resources_changed;
         self.transactions_changed |= applied.transactions_changed;
+        self.placement_changed |= applied.placement_changed;
     }
 }
 
@@ -838,17 +857,24 @@ pub(super) struct StoreState {
     snapshot: Keyspace,
     pub(super) state_machine: RwLock<StateMachineData>,
     pub(super) snapshots: SnapshotGenerations,
-    /// Appended entry bytes since the last completed snapshot, which is what the byte-based
-    /// snapshot cadence watches. Truncation leaves it high, so the cadence only ever fires early.
-    log_bytes_since_snapshot: AtomicU64,
+    /// Appended entry bytes since the last completed snapshot, which the byte-based snapshot
+    /// cadence watches, and the announcement that they crossed its threshold. Truncation leaves
+    /// them high, so the cadence only ever fires early.
+    pub(super) snapshot_threshold: SnapshotThreshold,
     /// Encoded value bytes held by the current Raft log. The ordered storage worker updates this
     /// with each append, purge and truncation; opening the store rebuilds it from the log.
-    retained_log_bytes: AtomicU64,
+    retained_log: RetainedLogSize,
     pub(super) applied_tx: watch::Sender<u64>,
     pub(super) schedule_tx: watch::Sender<u64>,
     pub(super) domain_tx: watch::Sender<u64>,
+    pub(super) domain_mutation_tx: watch::Sender<u64>,
     pub(super) resource_tx: watch::Sender<u64>,
     pub(super) transaction_tx: watch::Sender<u64>,
+    pub(super) placement_tx: watch::Sender<u64>,
+    pub(super) command_execution_tx: watch::Sender<u64>,
+    pub(super) restore_retention_tx: watch::Sender<u64>,
+    pub(super) parameters_tx: watch::Sender<u64>,
+    pub(super) membership_tx: watch::Sender<u64>,
 }
 
 #[derive(Clone)]
@@ -907,7 +933,7 @@ impl GenerationSeal {
             start: Bound::Unbounded,
             section_count: 0,
             total_bytes: 0,
-            log_bytes_at_open: inner.log_bytes_since_snapshot.load(Ordering::Relaxed),
+            log_bytes_at_open: inner.snapshot_threshold.since_snapshot(),
             complete: false,
         })
     }
@@ -962,6 +988,13 @@ impl GenerationSeal {
 impl StoreInner {
     pub(super) fn state(&self) -> StateMachineData {
         self.state_machine.read().clone()
+    }
+
+    /// The continuation secret the published state holds.
+    pub(super) fn continuation_secret(
+        &self,
+    ) -> Option<Arc<crate::continuation_secret::ContinuationSecretRecord>> {
+        self.state_machine.read().continuation_secret.clone()
     }
 
     /// The newest entry the published state was applied through.
@@ -1076,15 +1109,13 @@ impl StoreInner {
 
     fn commit_append_batch(&self, batch: DurableBatch<'_>, encoded_bytes: u64) -> io::Result<()> {
         let retained_log_bytes = self
-            .retained_log_bytes
-            .load(Ordering::Relaxed)
+            .retained_log
+            .bytes()
             .checked_add(encoded_bytes)
             .ok_or_else(|| io::Error::other(StorageFailure::Capacity))?;
         self.commit("append", batch)?;
-        self.retained_log_bytes
-            .store(retained_log_bytes, Ordering::Relaxed);
-        self.log_bytes_since_snapshot
-            .fetch_add(encoded_bytes, Ordering::Relaxed);
+        self.retained_log.append_committed(retained_log_bytes);
+        self.snapshot_threshold.appended(encoded_bytes);
         Ok(())
     }
 
@@ -1106,7 +1137,7 @@ impl StoreInner {
         Ok(removed_bytes)
     }
 
-    /// Commit one log removal and publish the resulting retained byte count.
+    /// Commit one log removal, then count and announce the resulting retained byte count.
     fn commit_log_removal(
         &self,
         operation: &str,
@@ -1114,13 +1145,13 @@ impl StoreInner {
         removed_bytes: u64,
     ) -> io::Result<()> {
         let retained_log_bytes = self
-            .retained_log_bytes
-            .load(Ordering::Relaxed)
+            .retained_log
+            .bytes()
             .checked_sub(removed_bytes)
             .ok_or_else(|| io::Error::other(StorageFailure::InvalidState))?;
         self.commit(operation, batch)?;
-        self.retained_log_bytes
-            .store(retained_log_bytes, Ordering::Relaxed);
+        self.retained_log
+            .removal_committed(retained_log_bytes, removed_bytes);
         Ok(())
     }
 
@@ -1130,7 +1161,11 @@ impl StoreInner {
             None => 0,
         };
         // Swap one coherent revision; destruction and notifications run after releasing the lock.
-        let preceding = std::mem::replace(&mut *self.state_machine.write(), state);
+        // The derived announcements compare tree roots of the two revisions while both are held.
+        let mut current = self.state_machine.write();
+        let preceding = std::mem::replace(&mut *current, state);
+        let derived = current.derived_changes_since(&preceding);
+        drop(current);
         drop(preceding);
         self.applied_tx.send_replace(revision);
         if changes.schedule_changed {
@@ -1139,11 +1174,29 @@ impl StoreInner {
         if changes.domains_changed {
             self.domain_tx.send_replace(revision);
         }
+        if derived.domain_mutations {
+            self.domain_mutation_tx.send_replace(revision);
+        }
         if changes.resources_changed {
             self.resource_tx.send_replace(revision);
         }
         if changes.transactions_changed {
             self.transaction_tx.send_replace(revision);
+        }
+        if changes.placement_changed {
+            self.placement_tx.send_replace(revision);
+        }
+        if derived.command_executions {
+            self.command_execution_tx.send_replace(revision);
+        }
+        if derived.restore_retention {
+            self.restore_retention_tx.send_replace(revision);
+        }
+        if derived.cluster_parameters {
+            self.parameters_tx.send_replace(revision);
+        }
+        if derived.membership {
+            self.membership_tx.send_replace(revision);
         }
     }
 
@@ -1210,7 +1263,6 @@ impl StoreInner {
     /// The view is opened on the ordered consensus storage worker, so its records, applied index
     /// and membership belong to one committed revision. Each worker turn seals and synchronizes
     /// one section from that view, releasing its bulk reservation before the next turn.
-    #[allow(deprecated)] // until try_update is stabilized
     async fn seal_generation(&self) -> io::Result<SnapshotManifest> {
         let section_limit = self.executor.limits().snapshot_section_bytes.as_u64();
         let generation = self.snapshots.claim_generation();
@@ -1225,15 +1277,7 @@ impl StoreInner {
             let log_bytes_at_open = seal.log_bytes_at_open;
             let manifest = seal.into_manifest(generation);
             self.publish_manifest(manifest.clone(), None).await?;
-            #[allow(deprecated)] // until try_update is stabilized
-            self.log_bytes_since_snapshot
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                    current.checked_sub(log_bytes_at_open)
-                })
-                .assured(
-                    "one snapshot build runs at a time and appended-byte accounting only grows \
-                     while it seals",
-                );
+            self.snapshot_threshold.sealed(log_bytes_at_open);
             Ok(manifest)
         }
         .await;
@@ -1558,6 +1602,7 @@ impl FjallStore {
         db: Database,
         executor: Executor,
         operations: crate::RaftOperationSettings,
+        retention: crate::RaftRetentionSettings,
         licensing: crate::LicensingEnvironment,
     ) -> io::Result<Self> {
         Self::open(
@@ -1566,6 +1611,7 @@ impl FjallStore {
             StorageFault::default(),
             ApplicationHold::default(),
             operations,
+            retention,
             licensing,
         )
         .await
@@ -1578,9 +1624,19 @@ impl FjallStore {
         fault: StorageFault,
         application_hold: ApplicationHold,
         operations: crate::RaftOperationSettings,
+        retention: crate::RaftRetentionSettings,
         licensing: crate::LicensingEnvironment,
     ) -> io::Result<Self> {
-        Self::open(db, executor, fault, application_hold, operations, licensing).await
+        Self::open(
+            db,
+            executor,
+            fault,
+            application_hold,
+            operations,
+            retention,
+            licensing,
+        )
+        .await
     }
 
     async fn open(
@@ -1589,8 +1645,10 @@ impl FjallStore {
         fault: StorageFault,
         application_hold: ApplicationHold,
         operations: crate::RaftOperationSettings,
+        retention: crate::RaftRetentionSettings,
         licensing: crate::LicensingEnvironment,
     ) -> io::Result<Self> {
+        let snapshot_byte_threshold = retention.snapshot_byte_threshold.value().as_u64();
         let licensing_environment = Arc::new(licensing);
         let admission = WorkingSetAdmission::new(&executor)?;
         let WorkingSet { reservation, turn } =
@@ -1677,13 +1735,21 @@ impl FjallStore {
                                 snapshot,
                                 state_machine: RwLock::new(empty_state),
                                 snapshots: generations,
-                                log_bytes_since_snapshot: AtomicU64::new(0),
-                                retained_log_bytes: AtomicU64::new(retained_log_bytes),
+                                snapshot_threshold: SnapshotThreshold::opened(
+                                    snapshot_byte_threshold,
+                                ),
+                                retained_log: RetainedLogSize::new(retained_log_bytes),
                                 applied_tx: watch::channel(0).0,
                                 schedule_tx: watch::channel(0).0,
                                 domain_tx: watch::channel(0).0,
+                                domain_mutation_tx: watch::channel(0).0,
                                 resource_tx: watch::channel(0).0,
                                 transaction_tx: watch::channel(0).0,
+                                placement_tx: watch::channel(0).0,
+                                command_execution_tx: watch::channel(0).0,
+                                restore_retention_tx: watch::channel(0).0,
+                                parameters_tx: watch::channel(0).0,
+                                membership_tx: watch::channel(0).0,
                             }),
                         },
                     },
@@ -1703,6 +1769,7 @@ impl FjallStore {
                 domains_changed: true,
                 resources_changed: true,
                 transactions_changed: true,
+                placement_changed: true,
             },
         );
         Ok(store)
@@ -1760,14 +1827,19 @@ impl FjallStore {
             .await
     }
 
-    /// Appended entry bytes since the last completed snapshot.
-    pub(super) fn log_bytes_since_snapshot(&self) -> u64 {
-        self.inner.log_bytes_since_snapshot.load(Ordering::Relaxed)
-    }
-
     /// Encoded value bytes held by the current Raft log.
     pub(super) fn retained_log_bytes(&self) -> u64 {
-        self.inner.retained_log_bytes.load(Ordering::Relaxed)
+        self.retained_log_size().bytes()
+    }
+
+    pub(super) fn retained_log_size(&self) -> &RetainedLogSize {
+        &self.inner.retained_log
+    }
+
+    /// The appended bytes since the completed snapshot, and their announcement to retention when
+    /// they cross the snapshot byte threshold.
+    pub(super) fn snapshot_threshold(&self) -> &SnapshotThreshold {
+        &self.inner.snapshot_threshold
     }
 
     /// What this node is keeping in snapshot storage.
@@ -1844,7 +1916,7 @@ impl FjallStore {
         self.inner.open_sealed_snapshot(manifest)
     }
 
-    fn log_reader(&self) -> FjallLogReader {
+    pub(super) fn log_reader(&self) -> FjallLogReader {
         FjallLogReader {
             inner: self.inner.clone(),
         }
@@ -2314,6 +2386,7 @@ impl RaftStateMachine<TypeConfig> for FjallStore {
                 domains_changed: true,
                 resources_changed: true,
                 transactions_changed: true,
+                placement_changed: true,
             },
         );
         Ok(())

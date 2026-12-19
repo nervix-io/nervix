@@ -103,6 +103,13 @@ path = "crates/client-core/src/restore.rs"
 reason = "The client is not a node and has no executor; it measures and digests the archive on its own process's blocking pool before it uploads it."
 
 [[permission]]
+bound = "One open and one sequential read of the archive the client built, in upload-chunk buffers, for each attempt of an upload."
+items = ["task::spawn_blocking"]
+owner = "The Rust client's resource upload."
+path = "crates/client-core/src/upload.rs"
+reason = "The client is not a node and has no executor; it reads the archive it streams on its own process's blocking pool, through the boundary, so a simulated host finishes each read inside the step that awaits it."
+
+[[permission]]
 bound = "One thread for the life of the command, printing the lines a bounded channel delivers."
 items = ["task::spawn_blocking"]
 owner = "The CLI's event printer."
@@ -264,7 +271,7 @@ path = "crates/interconnect/src/request/shuttle_checks.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
-bound = "One scheduler thread per scenario attempt; run and cleanup each use the runner's physical deadline, normal cleanup joins the thread, and a missed deadline fails the disposable attempt process."
+bound = "One scheduler thread per scenario attempt, with the stack a node declares for each runtime worker; run and cleanup each use the runner's physical deadline, normal cleanup joins the thread, and a missed deadline fails the disposable attempt process."
 items = ["thread::Builder"]
 owner = "The Turmoil scenario scheduler runner."
 path = "crates/interconnect/tests/simulation/runner.rs"
@@ -313,6 +320,20 @@ path = "src/application/completion/progress.rs"
 reason = "Model participants exercise the progress owner concurrently outside a node executor under the selected scheduler."
 
 [[permission]]
+bound = "Each model creates its fixed finite participants for one case, at most two barriers and three writers, and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
+items = ["thread::spawn"]
+owner = "Command completion Shuttle checks: the leader's held view, a node's shared exchanges and the barrier's election wake."
+path = "src/application/completion/shuttle_tests.rs"
+reason = "Model participants drive the leader view, exchange and barrier owners concurrently outside a node executor under the selected scheduler."
+
+[[permission]]
+bound = "Each model creates its fixed finite participants for one case, one waiting wait and at most two of a reporter, a clock and an election, and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
+items = ["thread::spawn"]
+owner = "Command completion round Shuttle checks: a report between two rounds, a round's deadline and an election before a round."
+path = "src/application/completion/rounds_shuttle_tests.rs"
+reason = "Model participants drive the round driver, barrier and progress owners concurrently outside a node executor under the selected scheduler."
+
+[[permission]]
 bound = "At most two modeled participants, an observer and replacement handler or two attachment handlers, race the calling participant's finite attachment, availability observation and stop operations and are joined in every schedule; DFS explores at most 1,000 schedules under the model runner's step and wall bounds."
 items = ["thread::spawn"]
 owner = "Domain clock attachment observation, replacement and stop Shuttle checks."
@@ -334,11 +355,18 @@ path = "src/application/shutdown.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
-bound = "Two supervisors per server process, parked between signals or deadline changes, plus at most one forced-exit watchdog after the single exit claim. Their lifetime ends with the process; the watchdog waits only the forced-exit report budget. Tests create fixed participants, join ordinary participants, and end detached supervisors with their model execution."
+bound = "One exit-bound watchdog per server process, started once the node's run has ended and waiting at most the task grace period, and one report watchdog for each forced exit, of which a process has at most two, a repeated termination signal's and the exit bound's, each waiting only the forced-exit report budget. All of them end with the process. Tests join each thread a forced exit stops, and a watchdog a test starts ends that test's unwinding process when its budget passes."
 items = ["thread::spawn", "thread::spawn_detached"]
-owner = "The process termination-signal and shutdown-deadline supervisors, forced-exit watchdog, and their unit and Shuttle tests."
+owner = "The process's forced exit and exit bound, and their unit tests."
+path = "src/application/process_exit.rs"
+reason = "A forced exit and the exit bound must end the process when runtime workers, the bounded executor, standard output or the process's own exit cannot progress; tests use the same owner."
+
+[[permission]]
+bound = "One supervisor per server process, parked between signals, whose lifetime ends with the process."
+items = ["thread::spawn_detached"]
+owner = "The process termination-signal supervisor."
 path = "src/application/termination_signals.rs"
-reason = "Signal delivery and forced exit must remain available when runtime workers or the bounded executor cannot progress; tests use the same supervision owner."
+reason = "Signal delivery must remain available when runtime workers or the bounded executor cannot progress, since a repeated signal is how an operator ends a shutdown that stopped making progress."
 
 [[permission]]
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
@@ -416,13 +444,6 @@ items = ["thread::spawn"]
 owner = "Same-host materialized capture and update measurement."
 path = "src/runtime/materialized_state_cost_tests.rs"
 reason = "A benchmark participant measures concurrent synchronous capture outside a node executor; it carries no production execution work."
-
-[[permission]]
-bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
-items = ["thread::spawn"]
-owner = "Relay branch-presence publication Shuttle checks."
-path = "src/runtime/relay_branch_presence_shuttle_tests.rs"
-reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."

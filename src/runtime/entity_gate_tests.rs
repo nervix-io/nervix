@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use nervix_interconnect::EntityGatePurpose;
+use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose};
 use nervix_models::{
     AckMode, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateJunction, CreateRelay,
     EmitterEntity, EmitterName, GateOperation, IngestQuiesceMode, IngestorName, ModelKind,
@@ -291,6 +291,7 @@ async fn entity_gate_hold_quiesces_an_ingestor_without_stopping_it() {
             shutdown: StdArc::new(shutdown_tx),
             parametrized: Vec::new(),
             tasks: vec![task],
+            endpoint_intake: None,
             domain_offsets: None,
         },
     );
@@ -439,7 +440,7 @@ fn read_ownership_drain(
         std::slice::from_ref(relay),
         &EntityGateTargets::Entities(Vec::new()),
         EntityGatePurpose::OwnershipHandoff,
-        1,
+        EntityDrainStep::Freeze,
     )
 }
 
@@ -617,7 +618,7 @@ async fn reading_the_drain_of_an_alteration_leaves_its_hold_deadline_bound() {
             std::slice::from_ref(&relay),
             &targets,
             EntityGatePurpose::ModelAlteration,
-            1,
+            EntityDrainStep::Drain,
         )
         .assured("the alteration reads its drain");
     assert!(runtime.ownership_holds().is_empty());
@@ -664,6 +665,7 @@ async fn runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop() {
             shutdown: StdArc::new(shutdown_tx),
             parametrized: Vec::new(),
             tasks: vec![task],
+            endpoint_intake: None,
             domain_offsets: None,
         },
     );
@@ -1077,7 +1079,7 @@ async fn retries_require_the_same_scope_and_stale_operations_cannot_observe_or_r
             std::slice::from_ref(&held_relay),
             &nervix_models::EntityGateTargets::Entities(Vec::new()),
             EntityGatePurpose::ModelAlteration,
-            1,
+            EntityDrainStep::Drain,
         )
         .expect("the exact operation and scope should report status");
     assert!(
@@ -1088,7 +1090,7 @@ async fn retries_require_the_same_scope_and_stale_operations_cannot_observe_or_r
                 std::slice::from_ref(&held_relay),
                 &nervix_models::EntityGateTargets::Entities(Vec::new()),
                 EntityGatePurpose::ModelAlteration,
-                1,
+                EntityDrainStep::Drain,
             )
             .is_err()
     );
@@ -1155,7 +1157,7 @@ async fn releasing_one_coordinator_preserves_an_overlapping_ownership_freeze() {
                     &[],
                     &targets,
                     EntityGatePurpose::OwnershipHandoff,
-                    1,
+                    EntityDrainStep::Freeze,
                 )
                 .expect("each exact hold reports its drain and installs its freeze")
                 .is_drained()
@@ -1461,7 +1463,7 @@ async fn ownership_handoff_expiry_reopens_gates_after_an_unfinished_local_flush(
             std::slice::from_ref(&relay),
             &nervix_models::EntityGateTargets::Entities((std::slice::from_ref(&entity)).to_vec()),
             EntityGatePurpose::OwnershipHandoff,
-            1,
+            EntityDrainStep::Freeze,
         )
         .expect("the engaged operation reports its pending flush");
     assert_eq!(status.node_work_items, 1);
@@ -1495,68 +1497,92 @@ fn moved_units(name: &str) -> (NodeRef, EntityGateTargets) {
     (entity, targets)
 }
 
-/// A unit a planned move froze that holds work again, as one does when a batch still on its way
-/// reaches it after a reading found it drained, is thawed by the next reading so it takes that
-/// work in, and frozen again once a reading finds it drained. Only the freeze of the move that read
-/// it is lifted.
-#[nervix_primitives::test]
-async fn a_reading_that_finds_a_frozen_unit_holding_work_lifts_that_moves_freeze_only() {
+/// Answers one step of the drain of the hold kept for `held_for`, as this node does for the move's
+/// coordinator.
+async fn answer_drain_step(
+    runtime: &Runtime,
+    held_for: &GateOperation,
+    domain: &DomainName,
+    step: EntityDrainStep,
+) -> EntityDrainStatus {
+    let held = runtime
+        .entity_drain(&EntityDrainRequest {
+            coordination: CoordinationIdentity::new(named("leader-a"), 7, 100),
+            operation: held_for.clone(),
+            domain: domain.clone(),
+            step,
+        })
+        .assured("the question names a hold this node keeps");
+    runtime
+        .drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {})
+        .await
+        .assured("the hold stays engaged while its drain is asked for")
+}
+
+/// A planned move freezes its units only in its freezing step, so a node that drained first keeps
+/// taking in what another node still hands on. A drain asked again lifts the freeze of the move
+/// that asks, and never the freeze another move keeps on the same unit.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_moves_drain_freezes_nothing_and_lifts_the_freeze_that_move_made_only() {
     let runtime = Runtime::default();
     let domain = domain("default");
     let (entity, targets) = moved_units("moved");
     let counters = runtime.node_quiesce_counters(&domain, entity.clone());
     let freeze = OwnershipHandoffFreezeWatch::new(&runtime, entity.in_domain(&domain));
-    let reading = coordination("leader-a", 7, 1);
-    let other = coordination("leader-a", 7, 2);
-
-    assert!(
+    let first = coordination("leader-a", 7, 1);
+    let second = coordination("leader-a", 7, 2);
+    for held_for in [&first, &second] {
         runtime
-            .freeze_drained_ownership_handoff(&reading, &domain, &[], &targets)
-            .is_drained()
-    );
-    assert!(freeze.observe().is_frozen());
+            .engage_entity_gate_operation(
+                held_for,
+                &domain,
+                &[],
+                &targets,
+                EntityGatePurpose::OwnershipHandoff,
+                EntityGateLease {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    reason: "a planned move",
+                },
+            )
+            .await
+            .assured("the move's hold engages");
+    }
 
-    let work = NodeQuiesceWorkGuard::begin(counters.clone());
-    assert!(
-        !runtime
-            .freeze_drained_ownership_handoff(&reading, &domain, &[], &targets)
-            .is_drained()
-    );
+    let drained = answer_drain_step(&runtime, &first, &domain, EntityDrainStep::Drain).await;
+    assert!(drained.is_drained());
+    assert!(!drained.frozen);
     assert!(
         !freeze.observe().is_frozen(),
-        "the unit holding work again is thawed so it takes that work in"
+        "a unit whose node drained still takes in what another node hands on"
     );
 
+    let work = NodeQuiesceWorkGuard::begin(counters);
+    let busy = answer_drain_step(&runtime, &first, &domain, EntityDrainStep::Freeze).await;
+    assert!(!busy.frozen, "a unit that holds work is not frozen");
+    assert!(!freeze.observe().is_frozen());
     drop(work);
-    assert!(
-        runtime
-            .freeze_drained_ownership_handoff(&reading, &domain, &[], &targets)
-            .is_drained()
-    );
-    assert!(freeze.observe().is_frozen());
 
-    assert!(
-        runtime
-            .freeze_drained_ownership_handoff(&other, &domain, &[], &targets)
-            .is_drained()
-    );
-    let _work = NodeQuiesceWorkGuard::begin(counters);
-    assert!(
-        !runtime
-            .freeze_drained_ownership_handoff(&reading, &domain, &[], &targets)
-            .is_drained()
-    );
+    for held_for in [&first, &second] {
+        assert!(
+            answer_drain_step(&runtime, held_for, &domain, EntityDrainStep::Freeze)
+                .await
+                .frozen
+        );
+    }
+    answer_drain_step(&runtime, &first, &domain, EntityDrainStep::Drain).await;
     assert!(
         freeze.observe().is_frozen(),
-        "a reading of one move never lifts the freeze another move keeps"
+        "a move never lifts the freeze another move keeps"
     );
+    answer_drain_step(&runtime, &second, &domain, EntityDrainStep::Drain).await;
+    assert!(!freeze.observe().is_frozen());
 }
 
-/// A planned move's reading confirms the drained reading of the coordinator's round right before
-/// it, and only when no relay the hold drains admitted a batch in between, so a batch that moved
-/// between nodes while the coordinator read them one by one never goes unseen.
+/// A planned move's confirming step vouches for its freeze only while the freeze stands and nothing
+/// was admitted since, so a batch that moved between nodes while each of them froze never goes
+/// unseen.
 #[nervix_primitives::test(start_paused = true)]
-async fn a_moves_drained_reading_is_confirmed_only_by_the_next_round_with_nothing_admitted() {
+async fn a_moves_freeze_is_confirmed_only_while_it_stands_with_nothing_admitted_since() {
     let runtime = Runtime::default();
     let domain = domain("default");
     let relay = named::<RelayName>("events");
@@ -1580,46 +1606,40 @@ async fn a_moves_drained_reading_is_confirmed_only_by_the_next_round_with_nothin
         .assured("the hold's relay was installed above")
         .transit()
         .clone();
-    let read = |round| {
-        runtime
-            .entity_gate_operation_drain_status(
-                &held_for,
-                &domain,
-                std::slice::from_ref(&relay),
-                &EntityGateTargets::Entities(Vec::new()),
-                EntityGatePurpose::OwnershipHandoff,
-                round,
-            )
-            .assured("the move reads the drain of the hold it engaged")
-            .confirmation
+    let answer = |step| {
+        let runtime = runtime.clone();
+        let domain = domain.clone();
+        let held_for = held_for.clone();
+        async move { answer_drain_step(&runtime, &held_for, &domain, step).await }
     };
 
-    assert_eq!(
-        read(1),
-        Some(DrainConfirmation::Unconfirmed),
-        "the first round has no drained reading before it to confirm"
+    assert!(
+        !answer(EntityDrainStep::Confirm).await.frozen,
+        "there is no freeze to confirm yet"
     );
-    assert_eq!(read(2), Some(DrainConfirmation::Confirmed));
-    assert_eq!(
-        read(4),
-        Some(DrainConfirmation::Unconfirmed),
-        "a reading confirms only the round right before it"
-    );
-    // A batch enters the relay and leaves it again between two rounds.
+    assert!(answer(EntityDrainStep::Freeze).await.frozen);
+    assert!(answer(EntityDrainStep::Confirm).await.frozen);
+
+    // A batch enters the relay and leaves it again after the freeze.
     drop(RelayOwnerAdmission::new(transit));
-    assert_eq!(
-        read(5),
-        Some(DrainConfirmation::Unconfirmed),
-        "a batch entered a relay the hold drains after the round before"
+    let moved = answer(EntityDrainStep::Confirm).await;
+    assert!(!moved.frozen);
+    assert_eq!(moved.admitting_relays, 1);
+
+    answer(EntityDrainStep::Drain).await;
+    assert!(
+        !answer(EntityDrainStep::Confirm).await.frozen,
+        "a drain asked again lifted the freeze"
     );
-    assert_eq!(read(6), Some(DrainConfirmation::Confirmed));
+    assert!(answer(EntityDrainStep::Freeze).await.frozen);
+    assert!(answer(EntityDrainStep::Confirm).await.frozen);
 }
 
-/// A planned move's next wave extends the hold it keeps: the relays the wave adds hold back their
-/// producers, a repeated engagement of either wave observes the hold, a scope that is neither is
-/// refused, and the release ends every wave's hold.
+/// A planned move's next phase extends the hold it keeps: the relays the phase adds hold back their
+/// producers, a repeated engagement of either phase observes the hold, a scope that is neither is
+/// refused, and the release ends every phase's hold.
 #[nervix_primitives::test(start_paused = true)]
-async fn a_moves_next_wave_extends_its_hold_by_the_relays_and_units_it_adds() {
+async fn a_moves_next_phase_extends_its_hold_by_the_relays_and_units_it_adds() {
     let runtime = Runtime::default();
     let domain = domain("default");
     let held_for = coordination("leader-a", 7, 1);
@@ -1639,8 +1659,8 @@ async fn a_moves_next_wave_extends_its_hold_by_the_relays_and_units_it_adds() {
     };
     both_units.push(NodeUnitRef::new(downstream, Unit::SINGLE));
     let both_units = EntityGateTargets::Units(both_units);
-    let first_wave = [named::<RelayName>("first")];
-    let both_waves = [named::<RelayName>("first"), named::<RelayName>("second")];
+    let first_phase = [named::<RelayName>("first")];
+    let both_phases = [named::<RelayName>("first"), named::<RelayName>("second")];
     let engage = |relays: &'static [&'static str], targets: EntityGateTargets| {
         let runtime = runtime.clone();
         let domain = domain.clone();
@@ -1659,7 +1679,7 @@ async fn a_moves_next_wave_extends_its_hold_by_the_relays_and_units_it_adds() {
                     EntityGatePurpose::OwnershipHandoff,
                     EntityGateLease {
                         deadline: Instant::now() + Duration::from_secs(60),
-                        reason: "a planned move's wave",
+                        reason: "a planned move's phase",
                     },
                 )
                 .await
@@ -1668,20 +1688,20 @@ async fn a_moves_next_wave_extends_its_hold_by_the_relays_and_units_it_adds() {
 
     engage(&["first"], first_units.clone())
         .await
-        .assured("the move's first wave engages");
+        .assured("the move's first phase engages");
     assert!(gates[0].is_closed());
-    assert!(!gates[1].is_closed(), "the second wave's relay stays open");
+    assert!(!gates[1].is_closed(), "the second phase's relay stays open");
 
     engage(&["first", "second"], both_units.clone())
         .await
-        .assured("the move's second wave extends its hold");
-    assert!(gates[1].is_closed(), "the second wave holds its relay");
+        .assured("the move's second phase extends its hold");
+    assert!(gates[1].is_closed(), "the second phase holds its relay");
     engage(&["first"], first_units.clone())
         .await
-        .assured("a repeated engagement of the first wave observes the hold");
+        .assured("a repeated engagement of the first phase observes the hold");
     assert!(
         engage(&["third"], first_units.clone()).await.is_err(),
-        "a scope that is no wave of the hold is refused"
+        "a scope that is no phase of the hold is refused"
     );
     let read = |relays: &[RelayName], targets: &EntityGateTargets| {
         runtime.entity_gate_operation_drain_status(
@@ -1690,14 +1710,14 @@ async fn a_moves_next_wave_extends_its_hold_by_the_relays_and_units_it_adds() {
             relays,
             targets,
             EntityGatePurpose::OwnershipHandoff,
-            1,
+            EntityDrainStep::Freeze,
         )
     };
     assert!(
-        read(&first_wave, &first_units).is_err(),
-        "the hold is read by the scope it keeps since its second wave"
+        read(&first_phase, &first_units).is_err(),
+        "the hold is read by the scope it keeps since its second phase"
     );
-    read(&both_waves, &both_units).assured("the extended hold reports its drain");
+    read(&both_phases, &both_units).assured("the extended hold reports its drain");
 
     runtime
         .release_entity_gate_operation(&held_for, &domain)
@@ -1705,6 +1725,6 @@ async fn a_moves_next_wave_extends_its_hold_by_the_relays_and_units_it_adds() {
         .assured("the move's release ends its hold");
     assert!(
         gates.iter().all(|gate| !gate.is_closed()),
-        "the release reopens the relays of every wave"
+        "the release reopens the relays of every phase"
     );
 }

@@ -138,6 +138,11 @@ pub(crate) struct AppliedRuntimeRevisions {
 }
 
 impl AppliedRuntimeRevisions {
+    /// The newest revision this run applied, if it applied any.
+    pub(super) fn latest(&self) -> Option<u64> {
+        self.latest
+    }
+
     /// The revisions once this run applied `revision`.
     fn applied(self, revision: u64) -> Self {
         let first = match self.first {
@@ -171,9 +176,22 @@ impl Runtime {
         ledger.record(revision, discarded);
     }
 
-    /// What this node discarded for `domain` from `revision` through the optional end. The answer
-    /// is pending until this run reaches the first revision, and unknown when the requested
-    /// history no longer belongs to the retained ledger.
+    /// What this node discarded for `domain` from `revision` through the optional end, answered
+    /// once this run applied `revision`, and unknown when the requested history no longer belongs
+    /// to the retained ledger.
+    pub(crate) async fn drop_report_once_applied(
+        &self,
+        domain: &DomainName,
+        revision: u64,
+        through_revision: Option<u64>,
+    ) -> DropReportAnswer {
+        self.wait_until_applied(revision).await;
+        self.drop_report(domain, revision, through_revision)
+            .verified("the node applied the revision the report waited for")
+    }
+
+    /// What this node discarded for `domain` from `revision` through the optional end, or nothing
+    /// while this run has not applied `revision` yet.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -181,28 +199,28 @@ impl Runtime {
             reason = "the drop's coordinator collects what this node discarded"
         )
     )]
-    pub(crate) fn drop_report(
+    fn drop_report(
         &self,
         domain: &DomainName,
         revision: u64,
         through_revision: Option<u64>,
-    ) -> DropReportAnswer {
+    ) -> Option<DropReportAnswer> {
         let applied = *self.inner.applied_runtime_revisions.borrow();
         let (Some(first), Some(latest)) = (applied.first, applied.latest) else {
-            return DropReportAnswer::Pending;
+            return None;
         };
         if latest < revision {
-            return DropReportAnswer::Pending;
+            return None;
         }
         if revision < first {
-            return DropReportAnswer::Unknown;
+            return Some(DropReportAnswer::Unknown);
         }
         let mut discarded = NodeDropReport::default();
         if let Some(mut ledger) = self.inner.drop_ledgers.get_mut(domain) {
             if let Some(forgotten) = ledger.forgotten_through
                 && forgotten >= revision
             {
-                return DropReportAnswer::Unknown;
+                return Some(DropReportAnswer::Unknown);
             }
             for entry in &mut ledger.entries {
                 if entry.revision < revision {
@@ -222,7 +240,7 @@ impl Runtime {
                     .extend(entry.discarded.relay_messages.iter().cloned());
             }
         }
-        DropReportAnswer::Reported(discarded)
+        Some(DropReportAnswer::Reported(discarded))
     }
 
     /// Forgets the drops of `domain` once its execution ends on this node.
@@ -788,36 +806,30 @@ mod tests {
             kind: DiscardedWorkKind::UndeliveredRecords,
             items: 2,
         };
-        assert_eq!(
-            runtime.drop_report(&domain, 3, None),
-            DropReportAnswer::Pending
-        );
+        assert_eq!(runtime.drop_report(&domain, 3, None), None);
 
         runtime.record_applied_runtime_revision(3);
         assert_eq!(
             runtime.drop_report(&domain, 3, None),
-            DropReportAnswer::Reported(NodeDropReport::default()),
+            Some(DropReportAnswer::Reported(NodeDropReport::default())),
             "a node that ran none of the dropped entities discarded nothing"
         );
         assert_eq!(
             runtime.drop_report(&domain, 2, None),
-            DropReportAnswer::Unknown,
+            Some(DropReportAnswer::Unknown),
             "an earlier run of the node applied that revision"
         );
-        assert_eq!(
-            runtime.drop_report(&domain, 4, None),
-            DropReportAnswer::Pending
-        );
+        assert_eq!(runtime.drop_report(&domain, 4, None), None);
 
         runtime.record_drop(&domain, 4, report_with(held.clone()));
         runtime.record_applied_runtime_revision(4);
         assert_eq!(
             runtime.drop_report(&domain, 4, None),
-            DropReportAnswer::Reported(report_with(held.clone()))
+            Some(DropReportAnswer::Reported(report_with(held.clone())))
         );
         assert_eq!(
             runtime.drop_report(&domain, 4, None),
-            DropReportAnswer::Reported(report_with(held)),
+            Some(DropReportAnswer::Reported(report_with(held))),
             "a coordinator's retry reads the same report"
         );
 
@@ -826,13 +838,43 @@ mod tests {
         runtime.record_applied_runtime_revision(5);
         assert_eq!(
             runtime.drop_report(&domain, 4, None),
-            DropReportAnswer::Unknown,
+            Some(DropReportAnswer::Unknown),
             "a collected and superseded report cannot confirm that nothing was dropped"
         );
         runtime.forget_drop_ledger(&domain);
         assert_eq!(
             runtime.drop_report(&domain, 5, None),
-            DropReportAnswer::Reported(NodeDropReport::default())
+            Some(DropReportAnswer::Reported(NodeDropReport::default()))
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_held_drop_report_answers_once_the_node_applies_its_revision() {
+        let runtime = Runtime::default();
+        let domain = DomainName::parse("dropping").assured("the test domain name is valid");
+        let held = DiscardedWork {
+            entity_kind: ModelKind::Emitter,
+            entity: named("published"),
+            kind: DiscardedWorkKind::UndeliveredRecords,
+            items: 3,
+        };
+        runtime.record_applied_runtime_revision(3);
+        let asking = runtime.clone();
+        let asked = domain.clone();
+        let mut answer = nervix_primitives::task::spawn(async move {
+            asking.drop_report_once_applied(&asked, 4, None).await
+        });
+        assert!(
+            nervix_primitives::time::timeout(Duration::from_millis(50), &mut answer)
+                .await
+                .is_err(),
+            "a node that has not applied the drop holds its answer"
+        );
+        runtime.record_drop(&domain, 4, report_with(held.clone()));
+        runtime.record_applied_runtime_revision(4);
+        assert_eq!(
+            answer.await.assured("the held report's task returns"),
+            DropReportAnswer::Reported(report_with(held))
         );
     }
 
@@ -857,11 +899,11 @@ mod tests {
         runtime.record_applied_runtime_revision(8);
         assert_eq!(
             runtime.drop_report(&domain, 4, Some(6)),
-            DropReportAnswer::Reported(report_with(first)),
+            Some(DropReportAnswer::Reported(report_with(first))),
         );
         assert_eq!(
             runtime.drop_report(&domain, 8, Some(9)),
-            DropReportAnswer::Reported(report_with(later)),
+            Some(DropReportAnswer::Reported(report_with(later))),
         );
     }
 

@@ -109,8 +109,8 @@ sampled again.
 5. Every node applies the resulting control-plane revision to its local domain-clock lifecycle
    before materializing executable work from that revision.
 6. The selected authority produces progress once its own node has installed the mapping and
-   authority fence. It delivers progress to each live peer after that peer attaches with its
-   installed domain-clock revision; neither waits for graph activation.
+   authority fence. It delivers progress to each peer that attached with its installed
+   domain-clock revision; neither waits for graph activation.
 
 The mapping is therefore available before a graph task can bind its clock. A node joining later
 installs the existing mapping, logical origin, rate, generation, and authority fence. Its join time
@@ -231,7 +231,10 @@ it holds, authority fence included, matches a committed runtime revision. The re
 receiver's full process identity, the domain, the installed revision and the authority fence it
 addressed. It uses the installed-clock phase of the node's
 [application progress](./interconnect.md#application-progress). A newer installed revision replaces
-the attachment, and an authority reassignment causes a fresh attachment to the new authority.
+the attachment, and an authority reassignment causes a fresh attachment to the new authority. The
+receiver sends each request once. A request that fails on the way is sent again as soon as a
+connection to the authority can carry it ([Sending A Request
+Again](./interconnect.md#sending-a-request-again)); no timer sends it again.
 
 Node-to-node attachments establish delivery from an authority to a receiver's installed clock.
 [Session attachments](./client-session-protocol.md#domain-clock-attachment) expose that local clock
@@ -243,35 +246,59 @@ Attachment follows clock installation, ahead of graph preparation and activation
 graph installation waits on a departed node therefore still receives progress. A lifecycle change
 that only graph installation installs, such as a new generation of another domain, holds the
 installed-clock phase until graph installation installs it. An authority starts with no remote
-targets and accepts only authenticated live incarnations addressing its exact generation and
-authority fence, at its required installed revision or later. A late attachment cannot replace a
-newer revision of the same receiver incarnation. A replacement incarnation must meet the authority's
-minimum installed revision and inherits no progress from its predecessor. Replacing an attachment
-cancels its preceding delivery lifetime before publishing the replacement. Duplicate requests for
-the same attachment are idempotent.
+targets and accepts only the authenticated node a request names, addressing its exact generation
+and authority fence, at its required installed revision or later. The request's own connection
+proves that the receiver's process runs: the authority keeps the process epoch of that connection
+with the attachment and reads no gossip or availability view to accept it. A late attachment
+cannot replace a newer revision of the same receiver incarnation. A replacement incarnation must
+meet the authority's minimum installed revision and inherits no progress from its predecessor.
+Replacing an attachment cancels its preceding delivery lifetime before publishing the replacement.
+Duplicate requests for the same attachment are idempotent.
 
-The producer registers the attachment version before reading availability and membership. If a
-handler accepts an attachment during those reads, the producer leaves the targets unchanged and
-uses the retained notification to refresh its snapshots. A preceding snapshot cannot discard the
-new attachment, and a handler holding an earlier availability view cannot replace a newer accepted
-receiver incarnation.
+A receiver can install a committed revision before its authority does: both apply the same log,
+each at its own pace. An authority can also install a revision before it runs a clock that
+revision commits to it, while its runtime has not installed the domain's assignment yet or a
+retiring producer of the domain still runs. When a request names a revision newer than the one the
+authority last installed its clocks for, or addresses a clock committed to the authority that it
+does not run yet, and the authority holds no clock at the addressed fence, the authority answers
+`Registered` at once and keeps the request, at most one per receiver node and domain, a newer
+request of the node replacing it. When the authority installs that revision or a later one, it
+accepts each kept request its installed clock matches, as it would have accepted the request then,
+keeps those that address a clock it still waits to run, and drops the rest; the receiver's first
+tick is its confirmation. A dropped request needs no answer, because the receiver's request changes
+with every revision it installs and goes again. A kept request holds no exchange and no progress
+slot. A request the authority can never accept is answered at once: a foreign target, an authority
+or fence the authority has moved past, a newer run of the receiver already attached or kept, or an
+installed revision older than the authority requires.
+
+The producer registers the attachment version before reading membership and the interconnect's
+runs. If a handler accepts an attachment during those reads, the producer leaves the targets
+unchanged and uses the retained notification to refresh its snapshots. A preceding snapshot cannot
+discard the new attachment, and a handler cannot replace a newer accepted receiver incarnation.
 
 An accepted duplicate overlapping that snapshot read invalidates it once, while retaining the exact
 attachment and cancellation lifetime. Further duplicates before the refresh and duplicates outside
 the read publish no notification. Preparing the read marks its version seen and its phase under one
 existing value guard; it adds no receiver allocation or lock acquisition.
 
-Delivery targets are accepted attachments intersected with effective availability. Departure stops
-their delivery tasks. An unavailable committed member can retain its attachment metadata, with no
-delivery task or pending report, so the same incarnation resumes with the newest frontier when it
-becomes available again. Metadata is bounded by current members and live joiners, with one
-incarnation per node name; a replacement incarnation must attach for itself. Removing a domain or
-changing its authority fence ends every attachment for the preceding fence.
+Every accepted attachment has one delivery task. Only the interconnect and membership end an
+attachment, never gossip: another run of the receiver's node connecting replaces it, and so does
+membership no longer listing the node while no run of it is connected. The transport can also take
+a receiver out of its live membership while its clock attachment still exists. If a send ends for
+that reason, the producer waits for the receiver to return and sends its newest pending tick as
+soon as it can reach that process, under the same process fence, even if the clock has not
+published again. A send that ends because another run of the node connected ends the delivery, and
+the producer's next observation ends the attachment. Replacing the attachment or shutting down
+cancels each wait. Metadata is bounded by current members and connected joiners, with one
+incarnation per node name, and kept requests by the same bound for each domain; a replacement
+incarnation must attach for itself. Removing a domain or changing its authority fence ends every
+attachment for the preceding fence.
 
-Each attachment or progress attempt has a two-second physical deadline. Failure waits on a
-200-millisecond physical backoff; attachment retries its current request and delivery retries the
-newest report. Replacement and terminal shutdown cancel the corresponding in-flight request and
-backoff. Gossip carries membership and availability observations; clock installation reaches the
+Neither an attachment nor a progress request has a deadline of its own: each waits for its answer
+for as long as its peer and the connection to it live. One that fails on the way is sent again when
+a connection can carry it, or after the interconnect's retry back-off while the connection that
+carried the failure stays; the attachment sends its current request and delivery the newest report.
+Replacement and terminal shutdown cancel the corresponding request. Clock installation reaches the
 authority through attachment.
 
 A process stop request does not cancel clock authority reconciliation, progress production,
@@ -610,6 +637,14 @@ connector boundary. An Iceberg emitter's `COMMIT EACH` is not measured from that
 the host reads a fresh snapshot at the first cadence check after a flush stages rows and arms the
 commit's logical deadline from it, and a retry or drain forces the commit without a clock read.
 
+An emitter that cannot read its domain's clock for the deadline of its flush or commit cadence,
+as when the clock's authority is unassigned or its generation ended under the emitter, holds its
+buffered and staged rows unpublished: a logical cadence has no wall-clock fallback. It waits for the
+clock to change in the same wait that serves its commands, stop and force flush, takes no new input
+meanwhile and releases no collected input, and keeps the acknowledgements it holds alive on its
+keepalive beat. A change of the clock wakes it, and it evaluates its cadence again at once; the beat
+keeps acknowledgements alive and reads no clock.
+
 Emitter branch activity is measured at input acceptance in the domain's coordinate. TTL expiry is
 checked by physical maintenance against domain time, independently for each source's held
 branches. A wait for required materialized state belongs to that held work, so its branch outlives
@@ -891,11 +926,20 @@ request deliberately skips them, and a skip supplies no evidence of its mode.
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md#commands-and-enforcement) owns
 that policy.
 
-Clock-progress retry cadence is a local control-plane capability, 200ms by default. A leader
-whose proposal to reassign a clock authority Raft refused, for example because it could not yet
-confirm its lease, proposes it again after its own local control-plane capability,
-`--control-plane-domain-clock-authority-retry-interval`, also 200ms by default. A refusal changes
-nothing the reconciliation observes, so this cadence alone brings the next attempt; any topology,
-domain or cluster change brings one sooner. The Raft heartbeat does not set it.
-These waits retain their existing cancellation, authority-fencing and progress-ordering owners;
-a cadence changes no logical deadline, attachment identity or delivery guarantee.
+A clock-progress delivery that fails on the way is sent again with the newest progress: as soon
+as a connection to its receiver can carry it, or after the interconnect's retry back-off, 200ms at
+first and doubling to 5s by default, while the connection that carried the failure stays. The end
+of the receiver's run ends it ([Sending A Request
+Again](./interconnect.md#sending-a-request-again)). A receiver's attachment that fails on the way
+is sent again the same way. If the authority becomes temporarily unreachable before it answers,
+the receiver waits for it to return as long as its installed clock still names that authority. The
+authority keeps a request it registers early until it can settle it. Moving a clock authority
+follows cluster events. If the leader has lost contact with too many voters to
+record a move, it waits for enough voters to answer again. If the consensus log is full, it
+waits for the store to reclaim room. A domain change in progress can also hold the clock
+move until it releases the domain. Each wake starts a fresh check of the committed clock
+and the nodes that can run it.
+
+The committed clock mapping and authority revision fence progress. Delivery follows the
+attachment identity and logical tick order, and ends on cancellation. See the events
+that let a refused write proceed. [Waiting to write](./consensus-storage-and-replication.md#waiting-to-write)

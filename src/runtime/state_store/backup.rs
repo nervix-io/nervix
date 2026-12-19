@@ -112,7 +112,7 @@ impl RuntimeStateStore {
         mut reader: impl Read,
         mut check: impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        self.latest_snapshot_writer().with_installation(|| {
+        let outcome = self.latest_snapshot_writer().with_installation(|| {
             check()?;
             if self
                 .check_restore_authority(&placement.domain, authority)?
@@ -224,7 +224,10 @@ impl RuntimeStateStore {
             // The admitted footprint is exactly the keys and values written above.
             self.restore_staging_usage.keep(staged);
             Ok(())
-        })
+        });
+        // Whatever the outcome, what the restore namespaces hold changed: a whole sweep is owed.
+        self.staging_signals.sweep_owed();
+        outcome
     }
 
     /// Whether an earlier attempt left anything staged under `placement_key`: a receipt, a header,
@@ -352,7 +355,7 @@ impl RuntimeStateStore {
         expected: RestoreStateInventory,
         mut check: impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        self.latest_snapshot_writer().with_installation(|| {
+        let outcome = self.latest_snapshot_writer().with_installation(|| {
             check()?;
             // Selecting this generation ends its place in unpublished staging, and the cleanup
             // below removes what the selection supersedes. Either can be cut short.
@@ -394,7 +397,10 @@ impl RuntimeStateStore {
             })?;
             check()?;
             self.clean_published_restore(domain, authority.generation, &mut check)
-        })
+        });
+        // Whatever the outcome, what the restore namespaces hold changed: a whole sweep is owed.
+        self.staging_signals.sweep_owed();
+        outcome
     }
 
     fn clean_published_restore(

@@ -67,6 +67,7 @@ struct StreamSlotQuotasInner {
 )]
 enum StreamSlotPartition {
     Management(ManagementStreamSlotQuotas),
+    Commands(CommandsStreamSlotQuotas),
     Replication(ReplicationStreamSlotQuotas),
     Bulk(BulkStreamSlotQuotas),
     Shared {
@@ -86,6 +87,12 @@ struct ManagementStreamSlotQuotas {
     terminal: StdArc<Semaphore>,
 }
 
+struct CommandsStreamSlotQuotas {
+    shared_capacity: usize,
+    shared: StdArc<Semaphore>,
+    branch_table: StdArc<Semaphore>,
+}
+
 struct BulkStreamSlotQuotas {
     shared_capacity: usize,
     shared: StdArc<Semaphore>,
@@ -100,6 +107,29 @@ struct ReplicationStreamSlotQuotas {
     shared: StdArc<Semaphore>,
     append: StdArc<Semaphore>,
 }
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the interconnect chapter keeps 32 shared command streams beside one reserved \
+                  branch-table page stream"
+    )
+)]
+pub(crate) const COMMANDS_SHARED_STREAMS: usize = 32;
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a table page must progress while shared command streams hold branch places"
+    )
+)]
+const COMMANDS_BRANCH_TABLE_STREAMS: usize = 1;
+const _: () = assert!(
+    COMMANDS_SHARED_STREAMS + COMMANDS_BRANCH_TABLE_STREAMS
+        == PoolClass::Commands.stream_slots_per_connection(),
+    "command stream subquotas must exactly partition the HTTP/2 stream capacity",
+);
 
 #[cfg_attr(
     nervix_lint,
@@ -323,6 +353,11 @@ impl StreamSlotQuotas {
                 &mut quotas.shared_capacity,
                 MANAGEMENT_RESERVED_STREAMS,
             ),
+            StreamSlotPartition::Commands(quotas) => (
+                &quotas.shared,
+                &mut quotas.shared_capacity,
+                COMMANDS_BRANCH_TABLE_STREAMS,
+            ),
             StreamSlotPartition::Replication(quotas) => (
                 &quotas.shared,
                 &mut quotas.shared_capacity,
@@ -409,6 +444,13 @@ impl StreamSlotPartition {
                 terminal: StdArc::new(Semaphore::new(MANAGEMENT_TERMINAL_STREAMS)),
             });
         }
+        if class == PoolClass::Commands {
+            return Self::Commands(CommandsStreamSlotQuotas {
+                shared_capacity: COMMANDS_SHARED_STREAMS,
+                shared: StdArc::new(Semaphore::new(COMMANDS_SHARED_STREAMS)),
+                branch_table: StdArc::new(Semaphore::new(COMMANDS_BRANCH_TABLE_STREAMS)),
+            });
+        }
         if class == PoolClass::Replication {
             return Self::Replication(ReplicationStreamSlotQuotas {
                 shared_capacity: REPLICATION_SHARED_STREAMS,
@@ -433,6 +475,7 @@ impl StreamSlotPartition {
     fn for_subquota(&self, subquota: RequestSubquota) -> Option<&StdArc<Semaphore>> {
         match self {
             Self::Management(quotas) => quotas.for_subquota(subquota),
+            Self::Commands(quotas) => quotas.for_subquota(subquota),
             Self::Replication(quotas) => quotas.for_subquota(subquota),
             Self::Bulk(quotas) => quotas.for_subquota(subquota),
             Self::Shared { slots, .. } => {
@@ -449,6 +492,7 @@ impl StreamSlotPartition {
     fn available(&self) -> usize {
         match self {
             Self::Management(quotas) => quotas.available(),
+            Self::Commands(quotas) => quotas.available(),
             Self::Replication(quotas) => quotas.available(),
             Self::Bulk(quotas) => quotas.available(),
             Self::Shared { slots, .. } => slots.available_permits(),
@@ -458,12 +502,42 @@ impl StreamSlotPartition {
     async fn drain(&self) {
         match self {
             Self::Management(quotas) => quotas.drain().await,
+            Self::Commands(quotas) => quotas.drain().await,
             Self::Replication(quotas) => quotas.drain().await,
             Self::Bulk(quotas) => quotas.drain().await,
             Self::Shared { capacity, slots } => {
                 let permit = drain_quota(RequestSubquota::Shared, *capacity, slots).await;
                 drop(permit);
             }
+        }
+    }
+}
+
+impl CommandsStreamSlotQuotas {
+    fn available(&self) -> usize {
+        available_permits([&self.shared, &self.branch_table])
+    }
+
+    fn for_subquota(&self, subquota: RequestSubquota) -> Option<&StdArc<Semaphore>> {
+        match subquota {
+            RequestSubquota::Shared => Some(&self.shared),
+            RequestSubquota::BranchTable => Some(&self.branch_table),
+            _ => None,
+        }
+    }
+
+    async fn drain(&self) {
+        let quotas = [
+            (RequestSubquota::Shared, self.shared_capacity),
+            (RequestSubquota::BranchTable, COMMANDS_BRANCH_TABLE_STREAMS),
+        ];
+        let mut drained = Vec::with_capacity(quotas.len());
+        for (subquota, capacity) in quotas {
+            nervix_primitives::task::consume_budget().await;
+            let quota = self
+                .for_subquota(subquota)
+                .assured("the commands drain list names only commands subquotas");
+            drained.push(drain_quota(subquota, capacity, quota).await);
         }
     }
 }
@@ -490,7 +564,10 @@ impl ManagementStreamSlotQuotas {
             RequestSubquota::Admission => Some(&self.admission),
             RequestSubquota::Cancellation => Some(&self.cancellation),
             RequestSubquota::Terminal => Some(&self.terminal),
-            RequestSubquota::Append | RequestSubquota::Resource | RequestSubquota::Snapshot => None,
+            RequestSubquota::Append
+            | RequestSubquota::Resource
+            | RequestSubquota::Snapshot
+            | RequestSubquota::BranchTable => None,
         }
     }
 
@@ -535,7 +612,8 @@ impl ReplicationStreamSlotQuotas {
             | RequestSubquota::Progress
             | RequestSubquota::Admission
             | RequestSubquota::Cancellation
-            | RequestSubquota::Terminal => None,
+            | RequestSubquota::Terminal
+            | RequestSubquota::BranchTable => None,
         }
     }
 
@@ -572,7 +650,8 @@ impl BulkStreamSlotQuotas {
             | RequestSubquota::Progress
             | RequestSubquota::Admission
             | RequestSubquota::Cancellation
-            | RequestSubquota::Terminal => None,
+            | RequestSubquota::Terminal
+            | RequestSubquota::BranchTable => None,
         }
     }
 
@@ -630,6 +709,49 @@ fn available_permits<const QUOTAS: usize>(quotas: [&StdArc<Semaphore>; QUOTAS]) 
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_checks;
 
+/// h2's budget for the framing overhead of the small DATA frames a receiver holds, switched off on
+/// both ends of every node-to-node connection.
+///
+/// HTTP/2 flow control already bounds what a node holds from a peer: the receive windows in
+/// bytes, and in frames too, since every frame the budget counts carries at least one byte. A peer
+/// that sends past a window ends the connection with `FLOW_CONTROL_ERROR` before the budget counts
+/// the frame, so a budget could stop only frames the windows admitted, such as the backlog of a
+/// slow reader whose peer is live and healthy, and closing a connection for that breaks the
+/// interconnect's liveness rule. h2 takes the budget as a byte count with no way to switch it off,
+/// so the largest count it accepts stands for off.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "HTTP/2 flow control alone bounds what a node holds unread from another node, as \
+                  the interconnect chapter's Declared Transport Policy states; h2 takes its small \
+                  DATA frame budget as a byte count with no off switch, so the largest count it \
+                  accepts switches that guard off"
+    )
+)]
+const UNLIMITED_DATA_FRAME_BUDGET: usize = usize::MAX;
+
+/// How many empty DATA frames that do not end their stream, beyond each stream's allowance, a node
+/// accepts from another node over a connection's life: none.
+///
+/// No interconnect writer sends one. Each sends bytes only once flow control grants it credit, and
+/// sends an empty DATA frame only to end its stream, which h2 does not count. h2 lets each stream
+/// send one such frame uncounted when it opens and again after each nonempty DATA frame, and counts
+/// every other one, including any on a stream it discards. A counted frame therefore comes only
+/// from a peer that breaks the interconnect's framing, and h2 closes the connection with
+/// `ENHANCE_YOUR_CALM` at the first one. The frames carry no bytes, so flow control does not bound
+/// how many a peer sends, and this limit is never switched off.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "no interconnect writer sends an empty DATA frame that does not end its stream, \
+                  so any that h2 counts beyond each stream's allowance breaks the interconnect's \
+                  framing, as the interconnect chapter's Declared Transport Policy states"
+    )
+)]
+const EMPTY_DATA_FRAME_LIMIT: usize = 0;
+
 pub(super) fn configure_client_builder(
     builder: &mut client::Builder,
     state: &super::TransportState,
@@ -651,7 +773,9 @@ pub(super) fn configure_client_builder(
         .initial_max_send_streams(stream_slots)
         .max_local_error_reset_streams(Some(RESET_LIMIT))
         .max_pending_accept_reset_streams(RESET_LIMIT)
-        .max_send_buffer_size(BODY_CHUNK_BYTES);
+        .max_send_buffer_size(BODY_CHUNK_BYTES)
+        .data_frame_budget(UNLIMITED_DATA_FRAME_BUDGET)
+        .max_empty_data_frames(EMPTY_DATA_FRAME_LIMIT);
     Ok(())
 }
 
@@ -675,7 +799,9 @@ pub(super) fn configure_server_builder(
         .max_concurrent_streams(streams)
         .max_local_error_reset_streams(Some(RESET_LIMIT))
         .max_pending_accept_reset_streams(RESET_LIMIT)
-        .max_send_buffer_size(BODY_CHUNK_BYTES);
+        .max_send_buffer_size(BODY_CHUNK_BYTES)
+        .data_frame_budget(UNLIMITED_DATA_FRAME_BUDGET)
+        .max_empty_data_frames(EMPTY_DATA_FRAME_LIMIT);
     Ok(())
 }
 

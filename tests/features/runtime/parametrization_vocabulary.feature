@@ -11,9 +11,9 @@ Feature: The parametrization vocabulary on one revision
   domain, nervix_branches and the eviction counter carry the parametrizer label, and SHOW CREATE
   renders every statement written. The readings of two branches, eta and beta, are interleaved, and
   eta reads once more after beta's last reading, so beta is the least recently used branch. A third
-  tenant, theta, then joins eta's partition, which holds one branch: it evicts eta, its own least
-  recently used branch, in the ingestor's route on node-1, which keeps that parametrizer's keys, and
-  in the relay, while beta, alone in the other partition, stays.
+  tenant, theta, then joins eta's partition, which holds one branch: the scheduled partition owner
+  evicts eta, its least recently used branch, while beta stays in the other partition. The ingestor
+  route and processors follow the published removal.
 
   Scenario Outline: The parametrization vocabulary works together on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -61,8 +61,10 @@ Feature: The parametrization vocabulary on one revision
         TO recent_readings INHERIT ALL
         PARAMETRIZED BY by_recent_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA unique_sequences_key (sequence I64);
       CREATE DEDUPLICATOR unique_sequences FROM readings
-        DEDUPLICATE ON input.sequence MAX TIME 1h PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA unique_sequences_key
+        INHERIT sequence MAX TIME 1h PARAMETRIZED BY by_tenant
         TO unique_readings INHERIT ALL FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR counting_guest FROM unique_readings
         USING RESOURCE vocabulary_guest VERSION 1
@@ -135,17 +137,15 @@ Feature: The parametrization vocabulary on one revision
       "channel":"audit" | "tenant":"beta" | "sequence":4
       """
     And the relay subscription does not receive a payload within "1s"
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 2
+    And cluster observability metric "nervix_branches" with labels eventually totals 2
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="node-1"
       """
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 2
+    And cluster observability metric "nervix_branches" with labels eventually totals 2
       """
       domain="{{domain}}"
       parametrizer="by_recent_tenant"
-      physical_node_id="node-1"
       """
     Given client "reader" is connected to node "node-1"
     Then within "30s" client "reader" sees deduplicator "unique_sequences" hold 5 rows
@@ -208,18 +208,16 @@ Feature: The parametrization vocabulary on one revision
       key={"bucket":0} | "tenant":"theta" | "sequence":24
       "channel":"audit" | "tenant":"theta" | "sequence":24
       """
-    And node "node-1" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
       """
       domain="{{domain}}"
       parametrizer="by_recent_tenant"
-      physical_node_id="node-1"
       reason="lru"
       """
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 2
+    And cluster observability metric "nervix_branches" with labels eventually totals 2
       """
       domain="{{domain}}"
       parametrizer="by_recent_tenant"
-      physical_node_id="node-1"
       """
     And within "30s" node "node-1" eventually reports describe relay as "not exists"
       """
@@ -439,7 +437,8 @@ Feature: The parametrization vocabulary on one revision
       CREATE DEDUPLICATOR unique_sequences
         FROM readings
         ATTACHED
-        DEDUPLICATE ON input.sequence
+        DEDUPLICATE ON SCHEMA unique_sequences_key
+        INHERIT sequence
         MAX TIME 1h
         PARAMETRIZED BY by_tenant
         TO unique_readings

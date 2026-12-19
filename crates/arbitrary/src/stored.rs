@@ -124,7 +124,6 @@ impl Arbitrary<'_> {
                 u32::try_from(nanos).assured("subsecond nanoseconds fit u32"),
             )
         };
-        let assignment = duration();
         let topology_poll = duration();
         let mut positive = || {
             std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=65_536))
@@ -133,7 +132,6 @@ impl Arbitrary<'_> {
         nervix_models::ConnectorHostCapabilities {
             retry_multiplier: multiplier,
             retry_jitter_percent: jitter,
-            kafka_domain_assignment_retry: assignment,
             partition_topology_poll_interval: topology_poll,
             syslog_intake_queue_capacity: positive(),
             syslog_read_chunk_bytes: positive(),
@@ -249,6 +247,24 @@ impl Arbitrary<'_> {
             grpc_max_error_reset_streams: std::num::NonZeroU32::new(
                 u32::try_from(self.entropy.between(1..=65536))
                     .assured("the listener generator restricts reset counts to 1..=65536"),
+            )
+            .assured("the listener generator restricts this quantity to a positive range"),
+            grpc_remembered_reset_streams: std::num::NonZeroU32::new(
+                u32::try_from(self.entropy.between(1..=65536))
+                    .assured("the listener generator restricts reset counts to 1..=65536"),
+            )
+            .assured("the listener generator restricts this quantity to a positive range"),
+            grpc_reset_stream_duration: std::time::Duration::from_millis(
+                self.entropy.between(1..=120_000),
+            ),
+            grpc_data_frame_budget_permille: std::num::NonZeroU32::new(
+                u32::try_from(self.entropy.boundary_biased(1..=u64::from(u32::MAX)))
+                    .assured("the listener generator restricts permilles to positive u32 values"),
+            )
+            .assured("the listener generator restricts this quantity to a positive range"),
+            grpc_max_empty_data_frames: std::num::NonZeroU32::new(
+                u32::try_from(self.entropy.between(1..=65536))
+                    .assured("the listener generator restricts frame counts to 1..=65536"),
             )
             .assured("the listener generator restricts this quantity to a positive range"),
             grpc_keepalive_interval: std::time::Duration::from_secs(self.entropy.between(1..=120)),
@@ -378,17 +394,7 @@ impl Arbitrary<'_> {
                 u32::try_from(self.entropy.up_to(999_999_999))
                     .verified("generated subsecond nanos fit u32"),
             ),
-            retention_interval: std::time::Duration::new(
-                self.entropy.any_u64(),
-                u32::try_from(self.entropy.up_to(999_999_999))
-                    .verified("generated subsecond nanos fit u32"),
-            ),
             retention_admission_timeout: std::time::Duration::new(
-                self.entropy.any_u64(),
-                u32::try_from(self.entropy.up_to(999_999_999))
-                    .verified("generated subsecond nanos fit u32"),
-            ),
-            retention_admission_poll: std::time::Duration::new(
                 self.entropy.any_u64(),
                 u32::try_from(self.entropy.up_to(999_999_999))
                     .verified("generated subsecond nanos fit u32"),
@@ -625,7 +631,6 @@ impl Arbitrary<'_> {
             nervix_models::UndetectedReason::LibraryUnavailable,
             nervix_models::UndetectedReason::DriverUnavailable,
             nervix_models::UndetectedReason::QueryFailed,
-            nervix_models::UndetectedReason::DeadlineExpired,
             nervix_models::UndetectedReason::DetectionFailed,
             nervix_models::UndetectedReason::ExceedsRecordBound,
         ])
@@ -1173,7 +1178,7 @@ impl Arbitrary<'_> {
     }
 
     /// One component an ownership move reset, and why.
-    fn ownership_state_reset(&mut self) -> OwnershipStateReset {
+    pub fn ownership_state_reset(&mut self) -> OwnershipStateReset {
         let component = self.entropy.pick([
             OwnershipStateComponent::BranchAggregated,
             OwnershipStateComponent::BranchLifecycle,
@@ -1183,12 +1188,19 @@ impl Arbitrary<'_> {
             OwnershipStateComponent::WasmProcessor,
             OwnershipStateComponent::WindowProcessor,
             OwnershipStateComponent::Inferencer,
+            OwnershipStateComponent::ReordererRows,
+            OwnershipStateComponent::CorrelatorRecords,
+            OwnershipStateComponent::RequiredWaitMessages,
+            OwnershipStateComponent::EmitterUncommittedRecords,
+            OwnershipStateComponent::IcebergStagedRows,
+            OwnershipStateComponent::RateLimitAllowances,
         ]);
         let cause = self.entropy.pick([
             OwnershipStateResetCause::MissingCheckpoint,
             OwnershipStateResetCause::InvalidCheckpoint,
             OwnershipStateResetCause::ConflictingCheckpoint,
             OwnershipStateResetCause::ExpiredBranchMetadata,
+            OwnershipStateResetCause::NoReplica,
         ]);
         OwnershipStateReset { component, cause }
     }

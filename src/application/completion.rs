@@ -4,7 +4,8 @@
 //! Layer: control plane.
 //!
 //! - **Owns.** The barriers for a fixed revision over every live node or over named live nodes:
-//!   authoritative visibility, runtime preparation and readiness, and HTTPS listener installation.
+//!   authoritative visibility, runtime preparation and readiness, and HTTPS listener installation;
+//!   which of their failures a wait for a committed change waits out, and the rounds it runs them in.
 //! - **Depends on.** Consensus for the committed revision, cluster availability, and the
 //!   incarnation-bound application progress each node records, reports and answers queries for.
 //! - **Must not know.** Session transports, Plexus syntax, data-plane tasks, or payloads.
@@ -20,25 +21,41 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::Report;
-use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use meticulous::ResultExt as _;
 use nervix_consensus::{LeaderTenure, Observer};
 use nervix_interconnect::{
     ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationProgress,
     ApplicationProgressPhase, ApplicationRevisionRequest, HandlerRegistrationError,
-    HttpsListenerInstallation, HttpsListenerInstallationRequest, RuntimeApplicationFailure,
-    Transport,
+    HttpsListenerInstallation, RuntimeApplicationFailure, Transport,
 };
 use nervix_models::{ClusterNodeIdentity, ClusterNodeName};
-use nervix_primitives::{sync::Arc, task::AbortOnDropHandle};
-use nervix_recovery::Reported as _;
+use nervix_primitives::sync::Arc;
 use thiserror::Error;
 
-use super::{session_service::SessionServiceImpl, tls::HttpsListenerCertificates};
+use super::session_service::SessionServiceImpl;
 use crate::cluster::ClusterHandle;
 
+mod exchanges;
+#[cfg(test)]
+mod held_tests;
+#[cfg(test)]
+mod model;
+mod observation;
 mod progress;
+mod rounds;
+#[cfg(all(test, feature = "shuttle"))]
+mod rounds_shuttle_tests;
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;
 
+use exchanges::Followed;
+pub(in crate::application) use exchanges::{CompletionExchanges, TransportWire};
+#[cfg(all(test, feature = "shuttle"))]
+pub(in crate::application) use model::wait_for_model_runtime_revision_ready;
+use observation::{
+    AddressedTerm, AvailabilityWatch as _, LeadershipWatch as _, ObservedAvailability,
+    ObservedLeadership,
+};
 #[cfg(test)]
 pub(in crate::application) use progress::record_authoritative_progress;
 pub(in crate::application) use progress::{
@@ -46,30 +63,37 @@ pub(in crate::application) use progress::{
     register_application_progress_report_handler, spawn_application_progress_reporting,
     spawn_authoritative_progress_recording,
 };
+pub(in crate::application) use rounds::{CompletionRounds, FirstRound, Round, Rounds};
 
-/// Registers the handler that answers this incarnation's progress record to a revision query.
+/// Registers the handler that answers this incarnation's progress record to a revision query, once
+/// that record differs from the one the asker holds.
 pub(in crate::application) fn register_application_revision_handler(
     progress: ApplicationProgressState,
     interconnect: &Transport,
     #[cfg(feature = "testing")] fault_injection: crate::FaultInjection,
 ) -> Result<(), Report<HandlerRegistrationError>> {
-    interconnect.register_handler::<ApplicationRevisionRequest, _, _>(move |_context, _request| {
+    interconnect.register_handler::<ApplicationRevisionRequest, _, _>(move |_context, request| {
         let progress = progress.clone();
         #[cfg(feature = "testing")]
         let fault_injection = fault_injection.clone();
         async move {
-            let response = progress.local();
+            let ApplicationRevisionRequest { held } = request;
+            let answer = progress.record_differing_from(held.as_ref()).await;
             #[cfg(feature = "testing")]
-            fault_injection
-                .pause_application_revision_response_if_armed(response.identity.node_id())
-                .await;
-            response
+            let answer = {
+                fault_injection
+                    .pause_application_revision_response_if_armed(answer.identity.node_id())
+                    .await;
+                // A held response carries the record this incarnation reached by its release.
+                progress.local()
+            };
+            answer
         }
     })
 }
 
 /// Registers the handler that answers a follower's barrier with this leader's participants and the
-/// progress it holds for them.
+/// progress it holds for them, once they differ from the view the follower holds.
 pub(in crate::application) fn register_completion_peers_handler(
     cluster: Arc<ClusterHandle>,
     consensus: Observer,
@@ -77,31 +101,105 @@ pub(in crate::application) fn register_completion_peers_handler(
     interconnect: &Transport,
 ) -> Result<(), Report<HandlerRegistrationError>> {
     interconnect.register_handler::<ApplicationCompletionPeersRequest, _, _>(
-        move |_context, _request| {
+        move |_context, request| {
             let cluster = cluster.clone();
             let consensus = consensus.clone();
             let progress = progress.clone();
             async move {
-                let tenure = consensus.current_leader_tenure()?;
-                let leader = progress.identity();
-                if tenure.leader_id() != leader.node_id() {
-                    return None;
+                let ApplicationCompletionPeersRequest { term, held } = request;
+                LeaderView {
+                    leadership: &consensus,
+                    availability: &*cluster,
+                    progress: &progress,
                 }
-                let mut peers = cluster.availability_state().await.live_identities();
-                peers.insert(leader.clone());
-                if consensus.current_leader_tenure().as_ref() != Some(&tenure) {
-                    return None;
-                }
-                let held = progress.progress_of(&peers);
-                Some(ApplicationCompletionPeersResponse {
-                    leader,
-                    term: tenure.term(),
-                    peers: peers.into_iter().collect(),
-                    progress: held,
-                })
+                .answer(term, held)
+                .await
             }
         },
     )
+}
+
+/// What a leader's completion view is read from: the leadership its node observes, its
+/// availability view and the progress it holds.
+pub(in crate::application) struct LeaderView<'a, L, A> {
+    pub(in crate::application) leadership: &'a L,
+    pub(in crate::application) availability: &'a A,
+    pub(in crate::application) progress: &'a ApplicationProgressState,
+}
+
+impl<L: ObservedLeadership, A: ObservedAvailability> LeaderView<'_, L, A> {
+    /// The view this node gives while it leads `term`: its incarnation, the incarnations its
+    /// availability view holds live with its own, and the progress it holds for them. Absent once
+    /// the leadership `leadership` reads no longer names this node leading `term` after it read its
+    /// availability view.
+    async fn read(
+        &self,
+        term: u64,
+        leadership: &L::Watch,
+    ) -> Option<ApplicationCompletionPeersResponse> {
+        let leader = self.progress.identity();
+        let mut peers = self.availability.live().await;
+        peers.insert(leader.clone());
+        let still_leads = AddressedTerm::of(leader.node_id(), term, leadership.tenure().as_ref())
+            == AddressedTerm::Led;
+        if !still_leads {
+            return None;
+        }
+        let progress = self.progress.progress_of(&peers);
+        Some(ApplicationCompletionPeersResponse {
+            leader,
+            term,
+            peers: peers.into_iter().collect(),
+            progress,
+        })
+    }
+
+    /// Answers a follower that observes this node leading `term` and holds `held` from it: with this
+    /// node's view once it leads `term` and that view differs from `held`, or with nothing once it
+    /// observes `term` or a later term without leading it. It registers for a report, an advance of
+    /// its own record, a change of its availability view and a change of its leadership before it
+    /// reads them, so any of them after that read wakes it.
+    pub(in crate::application) async fn answer(
+        &self,
+        term: u64,
+        held: Option<ApplicationCompletionPeersResponse>,
+    ) -> Option<ApplicationCompletionPeersResponse> {
+        let local = self.progress.identity();
+        let mut observer = self.progress.observer();
+        let mut leadership = self.leadership.watch();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut availability = self.availability.watch().await;
+            drop(observer.observe());
+            match AddressedTerm::of(local.node_id(), term, leadership.tenure().as_ref()) {
+                AddressedTerm::Led => {
+                    if let Some(view) = self.read(term, &leadership).await
+                        && held.as_ref() != Some(&view)
+                    {
+                        return Some(view);
+                    }
+                }
+                AddressedTerm::NotLed => return None,
+                // The follower learned of this node's term from this node, which leads it already
+                // and does not observe that yet.
+                AddressedTerm::Unobserved => {
+                    if !leadership.changed().await {
+                        return None;
+                    }
+                    continue;
+                }
+            }
+            nervix_primitives::select! {
+                () = observer.changed() => {}
+                () = availability.changed() => {}
+                changed = leadership.changed() => {
+                    if !changed {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The participants of one barrier wake and the progress the leader held for them.
@@ -144,61 +242,6 @@ fn accepted_completion_participants(
     Some(CompletionParticipants { peers, progress })
 }
 
-/// All completion participants come from one leader health observation. A follower cannot retire
-/// a peer merely because its own interconnect is impaired, or keep waiting for a peer the leader
-/// has already removed from the active schedule. The local incarnation always participates. The
-/// leader also answers the progress it holds for the participants, so a follower's barrier sees
-/// the reports the other followers sent the leader.
-async fn completion_view(
-    cluster: &ClusterHandle,
-    consensus: &Observer,
-    interconnect: &Transport,
-    progress: &ApplicationProgressState,
-    local_identity: &ClusterNodeIdentity,
-) -> Option<CompletionView> {
-    let tenure = consensus.current_leader_tenure()?;
-    if tenure.leader_id() == local_identity.node_id() {
-        let mut peers = cluster.availability_state().await.live_identities();
-        peers.insert(local_identity.clone());
-        if consensus.current_leader_tenure().as_ref() != Some(&tenure) {
-            return None;
-        }
-        let held = progress.progress_of(&peers);
-        return Some(CompletionView {
-            tenure,
-            participants: CompletionParticipants {
-                peers,
-                progress: held,
-            },
-        });
-    }
-
-    let response = match interconnect
-        .request(tenure.leader_id(), ApplicationCompletionPeersRequest)
-        .await
-    {
-        Ok(Some(response)) => response,
-        Ok(None) => return None,
-        Err(error) => {
-            Err::<(), _>(error).reported("observe completion peers");
-            return None;
-        }
-    };
-    if consensus.current_leader_tenure().as_ref() != Some(&tenure) {
-        return None;
-    }
-    let participants = accepted_completion_participants(
-        response,
-        tenure.leader_id(),
-        tenure.term(),
-        local_identity,
-    )?;
-    Some(CompletionView {
-        tenure,
-        participants,
-    })
-}
-
 #[derive(Clone, Copy)]
 pub(in crate::application) enum ApplicationRevisionPhase {
     Authoritative,
@@ -215,6 +258,23 @@ impl ApplicationRevisionPhase {
             Self::RuntimeReady => ApplicationProgressPhase::RuntimeReady,
         }
     }
+}
+
+/// What a barrier reads in each participant's progress record: whether the record shows the
+/// barrier's revision done, and why a participant that has not done it cannot.
+trait RecordTarget: Copy {
+    /// Why a participant cannot do the barrier's revision.
+    type Failure: Clone;
+
+    /// Whether `progress` shows `revision`, or a later revision, done.
+    fn is_complete(self, progress: &ApplicationProgress, revision: u64) -> bool;
+
+    /// The failure that keeps `progress` from doing `revision`, absent while none does.
+    fn failure(self, progress: &ApplicationProgress, revision: u64) -> Option<Self::Failure>;
+}
+
+impl RecordTarget for ApplicationRevisionPhase {
+    type Failure = RuntimeApplicationFailure;
 
     /// Whether `progress` reached `revision`, or a later revision, in this phase. A phase the
     /// incarnation has not reached completes no revision.
@@ -232,7 +292,7 @@ impl ApplicationRevisionPhase {
         self,
         progress: &ApplicationProgress,
         revision: u64,
-    ) -> Option<&RuntimeApplicationFailure> {
+    ) -> Option<RuntimeApplicationFailure> {
         match self {
             Self::Authoritative => None,
             Self::RuntimePrepared | Self::RuntimeReady => {
@@ -240,9 +300,60 @@ impl ApplicationRevisionPhase {
                 if failure.revision < revision || self.is_complete(progress, revision) {
                     return None;
                 }
-                Some(failure)
+                Some(failure.clone())
             }
         }
+    }
+}
+
+/// A barrier that waits for every participant's HTTPS listener to install the TLS VHOSTs of its
+/// revision, or of a later one. The listener's latest installation, recorded with the revision its
+/// incarnation prepared or failed to prepare, answers: an installation of an earlier revision, or
+/// none, leaves the participant pending.
+#[derive(Clone, Copy)]
+struct HttpsListenerInstalled;
+
+/// A runtime revision, at or after the one a barrier waits for, that one incarnation's HTTPS
+/// listener could not install.
+#[derive(Clone)]
+struct HttpsListenerFailure {
+    revision: u64,
+    /// The failing incarnation's own description, because the installation ran inside it.
+    reason: String,
+}
+
+impl RecordTarget for HttpsListenerInstalled {
+    type Failure = HttpsListenerFailure;
+
+    fn is_complete(self, progress: &ApplicationProgress, revision: u64) -> bool {
+        let Some(HttpsListenerInstallation::Installed {
+            revision: installed,
+        }) = progress.https_listener()
+        else {
+            return false;
+        };
+        *installed >= revision
+    }
+
+    fn failure(
+        self,
+        progress: &ApplicationProgress,
+        revision: u64,
+    ) -> Option<HttpsListenerFailure> {
+        let Some(HttpsListenerInstallation::Failed {
+            revision: failed,
+            reason,
+        }) = progress.https_listener()
+        else {
+            return None;
+        };
+        if *failed < revision {
+            return None;
+        }
+        Some(HttpsListenerFailure {
+            revision: *failed,
+            reason: reason.clone(),
+        })
     }
 }
 
@@ -266,19 +377,19 @@ impl ApplicationRevisionParticipants<'_> {
     }
 }
 
-/// Why a revision barrier ended before every participant reached its revision.
-pub(in crate::application) enum ApplicationRevisionIncomplete {
-    /// The deadline passed while these nodes had not reached the revision.
+/// Why a revision barrier ended before every participant did its revision. A runtime barrier's
+/// failure is the runtime revision a participant failed to prepare, the default.
+#[derive(Debug)]
+pub(in crate::application) enum ApplicationRevisionIncomplete<F = RuntimeApplicationFailure> {
+    /// The deadline passed while these nodes had not done the revision.
     Timeout { pending_nodes: Vec<ClusterNodeName> },
-    /// A participant failed to prepare the revision, or a later one, and has not prepared it
-    /// since.
-    Failed {
-        node: ClusterNodeName,
-        failure: RuntimeApplicationFailure,
-    },
+    /// A participant cannot do the revision: it failed to prepare the revision, or a later one,
+    /// and has not prepared it since, or its HTTPS listener's latest installation, of the revision
+    /// or a later one, failed.
+    Failed { node: ClusterNodeName, failure: F },
 }
 
-impl ApplicationRevisionIncomplete {
+impl ApplicationRevisionIncomplete<RuntimeApplicationFailure> {
     /// The runtime error of a barrier for preparing runtime revision `revision`.
     pub(in crate::application) fn preparation_error(
         self,
@@ -329,309 +440,336 @@ impl ApplicationRevisionIncomplete {
     }
 }
 
-/// What the participants a barrier queried directly answered about its revision.
-#[derive(Default)]
-struct ProbedRevisions {
-    completed: BTreeSet<ClusterNodeIdentity>,
-    failed: BTreeMap<ClusterNodeIdentity, RuntimeApplicationFailure>,
-}
-
-/// What one participant answered a barrier's direct query.
-enum ProbedRevision {
-    Completed(ClusterNodeIdentity),
-    Failed(ClusterNodeIdentity, RuntimeApplicationFailure),
-    Pending,
-}
-
-async fn probe_application_revisions(
-    interconnect: Transport,
-    pending_nodes: BTreeSet<ClusterNodeIdentity>,
-    local_identity: ClusterNodeIdentity,
-    revision: u64,
-    phase: ApplicationRevisionPhase,
-) -> ProbedRevisions {
-    let mut probes = FuturesUnordered::new();
-    for expected_identity in pending_nodes {
-        if expected_identity == local_identity {
-            continue;
-        }
-        let interconnect = interconnect.clone();
-        probes.push(async move {
-            let response = match interconnect
-                .request(expected_identity.node_id(), ApplicationRevisionRequest)
-                .await
-            {
-                Ok(response) => response,
-                Err(error) => {
-                    Err::<(), _>(error).reported("observe application revision");
-                    return ProbedRevision::Pending;
-                }
-            };
-            if response.identity != expected_identity {
-                return ProbedRevision::Pending;
-            }
-            if phase.is_complete(&response, revision) {
-                return ProbedRevision::Completed(expected_identity);
-            }
-            match phase.failure(&response, revision) {
-                Some(failure) => ProbedRevision::Failed(expected_identity, failure.clone()),
-                None => ProbedRevision::Pending,
-            }
-        });
-    }
-
-    let mut probed = ProbedRevisions::default();
-    while let Some(answer) = probes.next().await {
-        nervix_primitives::task::consume_budget().await;
-        match answer {
-            ProbedRevision::Completed(identity) => {
-                probed.completed.insert(identity);
-            }
-            ProbedRevision::Failed(identity, failure) => {
-                probed.failed.insert(identity, failure);
-            }
-            ProbedRevision::Pending => {}
-        }
-    }
-    probed
-}
-
-/// What one live process incarnation answered about its HTTPS listener.
-struct ProbedHttpsListener {
-    identity: ClusterNodeIdentity,
-    installation: HttpsListenerInstallation,
-}
-
-/// Asks every expected incarnation where its HTTPS listener stands against `revision`. The local
-/// incarnation answers in process; a remote incarnation that cannot be reached, or that answers
-/// under another identity, is still pending.
-async fn probe_https_listeners(
-    interconnect: &Transport,
-    certificates: &HttpsListenerCertificates,
-    expected_nodes: &BTreeSet<ClusterNodeIdentity>,
-    local_identity: &ClusterNodeIdentity,
-    revision: u64,
-) -> Vec<ProbedHttpsListener> {
-    let mut probes = FuturesUnordered::new();
-    for expected_identity in expected_nodes {
-        let expected_identity = expected_identity.clone();
-        let is_local = &expected_identity == local_identity;
-        let interconnect = interconnect.clone();
-        let certificates = certificates.clone();
-        probes.push(async move {
-            if is_local {
-                let installation = certificates.installation(revision).await;
-                return ProbedHttpsListener {
-                    identity: expected_identity,
-                    installation,
-                };
-            }
-            let response = interconnect
-                .request(
-                    expected_identity.node_id(),
-                    HttpsListenerInstallationRequest { revision },
-                )
-                .await;
-            let installation = match response {
-                Ok(response) if response.identity == expected_identity => response.installation,
-                Ok(_) => HttpsListenerInstallation::Pending,
-                Err(error) => {
-                    Err::<(), _>(error).reported("observe HTTPS listener installation");
-                    HttpsListenerInstallation::Pending
-                }
-            };
-            ProbedHttpsListener {
-                identity: expected_identity,
-                installation,
-            }
-        });
-    }
-
-    let mut probed = Vec::new();
-    while let Some(listener) = probes.next().await {
-        nervix_primitives::task::consume_budget().await;
-        probed.push(listener);
-    }
-    probed
-}
-
-/// What a revision barrier on one node reads: its cluster view, consensus, transport and the
-/// application progress it records and holds.
-#[derive(Clone, Copy)]
-pub(in crate::application) struct BarrierNode<'a> {
-    pub(in crate::application) retry_interval: std::time::Duration,
-    pub(in crate::application) cluster: &'a ClusterHandle,
-    pub(in crate::application) consensus: &'a Observer,
-    pub(in crate::application) interconnect: &'a Transport,
+/// What a revision barrier on one node reads: the leadership and availability view it observes,
+/// the exchanges its node keeps open with other nodes, and the application progress it records and
+/// holds.
+pub(in crate::application) struct BarrierNode<'a, L = Observer, A = ClusterHandle> {
+    pub(in crate::application) leadership: &'a L,
+    pub(in crate::application) availability: &'a A,
+    pub(in crate::application) exchanges: &'a CompletionExchanges,
     pub(in crate::application) progress: &'a ApplicationProgressState,
+}
+
+impl<L, A> Clone for BarrierNode<'_, L, A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L, A> Copy for BarrierNode<'_, L, A> {}
+
+/// What a barrier waits for: `revision` as `reads` judges each participant's record, on
+/// `participants`.
+#[derive(Clone, Copy)]
+struct RevisionTarget<'a, T> {
+    revision: u64,
+    reads: T,
+    participants: ApplicationRevisionParticipants<'a>,
+}
+
+enum RevisionWait<'a> {
+    /// Reports why a participant cannot do the revision, or the nodes still pending when the
+    /// caller's deadline passes.
+    ReportIncomplete {
+        pending_nodes: &'a mut Vec<ClusterNodeName>,
+    },
+    /// Observes readiness for a session's availability notice, through application failures.
+    UntilReady,
+}
+
+/// What the records a barrier followed answered about its revision: the incarnations that did it,
+/// and those that cannot. An incarnation that did the revision stays complete after the barrier
+/// stops following its record: a phase only advances, and an HTTPS listener that installed the
+/// revision presented its certificates.
+struct FollowedOutcomes<F> {
+    completed: BTreeSet<ClusterNodeIdentity>,
+    failed: BTreeMap<ClusterNodeIdentity, F>,
+}
+
+impl<F> Default for FollowedOutcomes<F> {
+    fn default() -> Self {
+        Self {
+            completed: BTreeSet::new(),
+            failed: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T: RecordTarget> RevisionTarget<'_, T> {
+    /// Evaluates one pass over the participants a leader view named: the incarnations that have not
+    /// done the revision, empty once every participant has. A participant completes through
+    /// `local`, this node's own record, through the progress the leader held for it, or through its
+    /// `followed` record. A bounded request also reports the failure of a pending participant that
+    /// cannot do the revision.
+    fn evaluate(
+        &self,
+        participants: CompletionParticipants,
+        local: &ApplicationProgress,
+        followed: &BTreeMap<ClusterNodeIdentity, ApplicationProgress>,
+        outcomes: &mut FollowedOutcomes<T::Failure>,
+        wait: &RevisionWait<'_>,
+    ) -> Result<BTreeSet<ClusterNodeIdentity>, ApplicationRevisionIncomplete<T::Failure>> {
+        let CompletionParticipants {
+            peers: mut expected,
+            progress: held,
+        } = participants;
+        self.participants.retain(&mut expected);
+        outcomes
+            .completed
+            .retain(|identity| expected.contains(identity));
+        outcomes
+            .failed
+            .retain(|identity, _| expected.contains(identity));
+        for (identity, record) in followed {
+            if identity == &local.identity || !expected.contains(identity) {
+                continue;
+            }
+            if self.reads.is_complete(record, self.revision) {
+                outcomes.completed.insert(identity.clone());
+                continue;
+            }
+            if let RevisionWait::ReportIncomplete { .. } = wait
+                && let Some(failure) = self.reads.failure(record, self.revision)
+            {
+                outcomes.failed.insert(identity.clone(), failure);
+            }
+        }
+
+        let mut completed = BTreeSet::new();
+        if self.reads.is_complete(local, self.revision) {
+            completed.insert(local.identity.clone());
+        }
+        let mut held_by_identity = BTreeMap::new();
+        for progress in &held {
+            if progress.identity == local.identity {
+                continue;
+            }
+            if self.reads.is_complete(progress, self.revision) {
+                completed.insert(progress.identity.clone());
+            }
+            held_by_identity.insert(progress.identity.clone(), progress);
+        }
+        completed.extend(outcomes.completed.iter().cloned());
+        let mut pending = BTreeSet::new();
+        for identity in expected {
+            if !completed.contains(&identity) {
+                pending.insert(identity);
+            }
+        }
+
+        if let RevisionWait::UntilReady = wait {
+            return Ok(pending);
+        }
+        // A bounded request reports why a pending participant cannot do the revision. A participant
+        // retries on its own.
+        for identity in &pending {
+            let failure = if identity == &local.identity {
+                self.reads.failure(local, self.revision)
+            } else {
+                match held_by_identity.get(identity) {
+                    Some(progress) => self.reads.failure(progress, self.revision),
+                    None => None,
+                }
+            };
+            let failure = match failure {
+                Some(failure) => Some(failure),
+                None => outcomes.failed.get(identity).cloned(),
+            };
+            if let Some(failure) = failure {
+                return Err(ApplicationRevisionIncomplete::Failed {
+                    node: identity.node_id().clone(),
+                    failure,
+                });
+            }
+        }
+        Ok(pending)
+    }
 }
 
 /// Waits until every required live incarnation reached `revision` in `phase`, or `deadline`.
 ///
 /// A required incarnation completes through its own record on this node, through the progress the
-/// leader holds for it, or through a direct query. The barrier registers for progress changes
-/// before it reads the progress, so a report or an advance that arrives in between wakes it.
-pub(in crate::application) async fn wait_for_application_revision(
-    barrier_node: BarrierNode<'_>,
+/// leader holds for it, or through its record, which this node's exchanges follow while the barrier
+/// waits for it, unless it is the leader's, which the leader's view carries. The barrier registers
+/// for every input before it reads any of them, and then waits for one of them to change or for its
+/// deadline, its only timer: an advance or a report on this node, an answer of its node's
+/// exchanges, a change of its availability view, or a change of its leadership, an election
+/// included.
+pub(in crate::application) async fn wait_for_application_revision<L, A>(
+    barrier_node: BarrierNode<'_, L, A>,
     revision: u64,
     phase: ApplicationRevisionPhase,
     participants: ApplicationRevisionParticipants<'_>,
     deadline: nervix_primitives::time::Instant,
-) -> Result<(), ApplicationRevisionIncomplete> {
-    let BarrierNode {
-        retry_interval,
-        cluster,
-        consensus,
-        interconnect,
-        progress,
-    } = barrier_node;
-    let local_identity = progress.identity();
-    let mut observer = progress.observer();
-    let mut directly_completed_nodes = BTreeSet::new();
-    let mut directly_failed_nodes = BTreeMap::new();
-    let mut deadline_elapsed = false;
-    let mut pending_probes = None;
+) -> Result<(), ApplicationRevisionIncomplete>
+where
+    L: ObservedLeadership,
+    A: ObservedAvailability,
+{
+    let target = RevisionTarget {
+        revision,
+        reads: phase,
+        participants,
+    };
+    wait_for_revision_target(barrier_node, target, deadline).await
+}
 
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let mut cluster_state = cluster.subscribe_state_changes().await;
-        let cluster_change = cluster_state.wait_for_change_or_next_unavailability();
-        tokio::pin!(cluster_change);
-        let local_progress = observer.observe();
-        let Some(view) =
-            completion_view(cluster, consensus, interconnect, progress, &local_identity).await
-        else {
-            if deadline_elapsed || nervix_primitives::time::Instant::now() >= deadline {
-                let pending_node = match consensus.current_leader_tenure() {
-                    Some(tenure) => tenure.leader_id().clone(),
-                    None => local_identity.node_id().clone(),
-                };
-                return Err(ApplicationRevisionIncomplete::Timeout {
-                    pending_nodes: vec![pending_node],
-                });
+/// Waits until the record of every required live incarnation shows `target`'s revision done, or
+/// `deadline`, through the inputs [`wait_for_application_revision`] names.
+async fn wait_for_revision_target<L, A, T>(
+    barrier_node: BarrierNode<'_, L, A>,
+    target: RevisionTarget<'_, T>,
+    deadline: nervix_primitives::time::Instant,
+) -> Result<(), ApplicationRevisionIncomplete<T::Failure>>
+where
+    L: ObservedLeadership,
+    A: ObservedAvailability,
+    T: RecordTarget,
+{
+    let mut pending_nodes = Vec::new();
+    let waited = nervix_primitives::declare_timer!(
+        deadline,
+        "Bounds the wait by the operation's deadline",
+        nervix_primitives::time::timeout_at(
+            deadline,
+            barrier_node.wait(
+                target,
+                RevisionWait::ReportIncomplete {
+                    pending_nodes: &mut pending_nodes,
+                }
+            )
+        )
+    )
+    .await;
+    match waited {
+        Ok(completed) => completed,
+        Err(_elapsed) => Err(ApplicationRevisionIncomplete::Timeout { pending_nodes }),
+    }
+}
+
+impl<L: ObservedLeadership, A: ObservedAvailability> BarrierNode<'_, L, A> {
+    /// Waits for every live participant to make `revision` or a newer revision ready. A failed
+    /// participant stays pending until its progress advances or it leaves the live set.
+    pub(in crate::application) async fn wait_until_runtime_revision_ready(self, revision: u64) {
+        let target = RevisionTarget {
+            revision,
+            reads: ApplicationRevisionPhase::RuntimeReady,
+            participants: ApplicationRevisionParticipants::EveryLiveNode,
+        };
+        self.wait(target, RevisionWait::UntilReady)
+            .await
+            .assured("the readiness watch returns only once every live participant is ready");
+    }
+
+    /// Follows the participants' records to the target's revision. A bounded request records its
+    /// pending nodes for the deadline to report, or the leader or local node while their view is
+    /// unavailable, and ends at once when a pending participant cannot do the revision.
+    async fn wait<T: RecordTarget>(
+        self,
+        target: RevisionTarget<'_, T>,
+        mut wait: RevisionWait<'_>,
+    ) -> Result<(), ApplicationRevisionIncomplete<T::Failure>> {
+        let local_identity = self.progress.identity();
+        let mut observer = self.progress.observer();
+        let mut leadership = self.leadership.watch();
+        let mut follow = self.exchanges.follow();
+        let mut outcomes = FollowedOutcomes::default();
+        let mut leadership_published = true;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut availability = self.availability.watch().await;
+            let local_progress = observer.observe();
+            let followed = follow.observe();
+            match self.view(&leadership, &followed, &local_identity).await {
+                Some(CompletionView {
+                    tenure,
+                    participants,
+                }) => {
+                    let pending = target.evaluate(
+                        participants,
+                        &local_progress,
+                        &followed.records,
+                        &mut outcomes,
+                        &wait,
+                    )?;
+                    if pending.is_empty() {
+                        if leadership.tenure().as_ref() == Some(&tenure) {
+                            return Ok(());
+                        }
+                        // The tenure the pass read ended meanwhile: its change ends the wait below.
+                    } else {
+                        if let RevisionWait::ReportIncomplete { pending_nodes } = &mut wait {
+                            **pending_nodes = pending
+                                .iter()
+                                .map(|identity| identity.node_id().clone())
+                                .collect();
+                        }
+                        // The leader's view carries the leader's own record and answers each
+                        // change of it, over the link a record exchange with the leader would
+                        // take, so the leader's record is followed through the view alone.
+                        let mut followed = pending;
+                        followed.retain(|identity| identity.node_id() != tenure.leader_id());
+                        follow.follow_remote_records(followed, &local_identity);
+                    }
+                }
+                None => {
+                    if let RevisionWait::ReportIncomplete { pending_nodes } = &mut wait {
+                        let waiting_on = match leadership.tenure() {
+                            Some(tenure) => tenure.leader_id().clone(),
+                            None => local_identity.node_id().clone(),
+                        };
+                        **pending_nodes = vec![waiting_on];
+                    }
+                }
             }
             nervix_primitives::select! {
-                biased;
-                _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => deadline_elapsed = true,
-                _ = &mut cluster_change => {},
-                () = observer.changed() => {},
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Barrier has no leader view (no leader, leader did not answer). asks again. https://app.clickup.com/t/86bd9gpqx", nervix_primitives::time::sleep(retry_interval)) => {},
-            }
-            continue;
-        };
-        let CompletionView {
-            tenure,
-            participants:
-                CompletionParticipants {
-                    peers: mut expected_nodes,
-                    progress: held_progress,
-                },
-        } = view;
-        participants.retain(&mut expected_nodes);
-        directly_completed_nodes.retain(|identity| expected_nodes.contains(identity));
-        directly_failed_nodes.retain(|identity, _| expected_nodes.contains(identity));
-
-        let mut completed_nodes = BTreeSet::new();
-        if phase.is_complete(&local_progress, revision) {
-            completed_nodes.insert(local_identity.clone());
-        }
-        for held in &held_progress {
-            if held.identity != local_identity && phase.is_complete(held, revision) {
-                completed_nodes.insert(held.identity.clone());
-            }
-        }
-        completed_nodes.extend(directly_completed_nodes.iter().cloned());
-        let pending_nodes = expected_nodes
-            .difference(&completed_nodes)
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        if pending_nodes.is_empty() {
-            if consensus.current_leader_tenure().as_ref() == Some(&tenure) {
-                return Ok(());
-            }
-            continue;
-        }
-        // A pending participant that failed to prepare the revision ends the wait with that
-        // failure: it retries on its own cadence, and the barrier answers why it is not done.
-        for pending in &pending_nodes {
-            let failure = if pending == &local_identity {
-                phase.failure(&local_progress, revision).cloned()
-            } else {
-                let held = held_progress
-                    .iter()
-                    .find(|held| &held.identity == pending)
-                    .and_then(|held| phase.failure(held, revision).cloned());
-                match held {
-                    Some(failure) => Some(failure),
-                    None => directly_failed_nodes.get(pending).cloned(),
+                () = observer.changed() => {}
+                () = availability.changed() => {}
+                () = follow.changed() => {}
+                changed = leadership.changed(), if leadership_published => {
+                    leadership_published = changed;
                 }
-            };
-            if let Some(failure) = failure {
-                return Err(ApplicationRevisionIncomplete::Failed {
-                    node: pending.node_id().clone(),
-                    failure,
-                });
             }
         }
-        if deadline_elapsed {
-            return Err(ApplicationRevisionIncomplete::Timeout {
-                pending_nodes: pending_nodes
-                    .into_iter()
-                    .map(|identity| identity.node_id().clone())
-                    .collect(),
+    }
+
+    /// The participants a pass reads and the tenure it reads them under: this node's own view while
+    /// it leads, and otherwise the view its exchange holds from the leader of the tenure it
+    /// observes. Absent while it knows no leader, until that leader answers, and once the tenure
+    /// changed while the pass read.
+    async fn view(
+        &self,
+        leadership: &L::Watch,
+        followed: &Followed,
+        local_identity: &ClusterNodeIdentity,
+    ) -> Option<CompletionView> {
+        let tenure = leadership.tenure()?;
+        if tenure.leader_id() == local_identity.node_id() {
+            let mut peers = self.availability.live().await;
+            peers.insert(local_identity.clone());
+            if leadership.tenure().as_ref() != Some(&tenure) {
+                return None;
+            }
+            let progress = self.progress.progress_of(&peers);
+            return Some(CompletionView {
+                tenure,
+                participants: CompletionParticipants { peers, progress },
             });
         }
-
-        // Poll the batch independently of leader-view requests: an unpolled probe may already
-        // own the executor permit a view request needs. The barrier owns and cancels the batch.
-        let probes = pending_probes.get_or_insert_with(|| {
-            AbortOnDropHandle::new(nervix_primitives::task::spawn(probe_application_revisions(
-                interconnect.clone(),
-                pending_nodes,
-                local_identity.clone(),
-                revision,
-                phase,
-            )))
-        });
-        let completed_before_probe = directly_completed_nodes.len();
-        // A follower learns the other followers' reports only from the leader's view, so it reads
-        // that view again on the retry cadence while its queries are outstanding.
-        nervix_primitives::select! {
-            biased;
-            _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => {
-                deadline_elapsed = true;
-            }
-            observed_nodes = probes => {
-                pending_probes = None;
-                let observed = match observed_nodes {
-                    Ok(observed) => observed,
-                    Err(failure) => {
-                        let panic = failure.try_into_panic().assured(
-                            "the barrier owns the probe task's only abort handle, so nothing \
-                             cancelled it while the barrier awaited it",
-                        );
-                        std::panic::resume_unwind(panic)
-                    }
-                };
-                let observed_failure = !observed.failed.is_empty();
-                directly_completed_nodes.extend(observed.completed);
-                directly_failed_nodes.extend(observed.failed);
-                if directly_completed_nodes.len() == completed_before_probe && !observed_failure {
-                    nervix_primitives::select! {
-                        biased;
-                        _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => {
-                            deadline_elapsed = true;
-                        }
-                        _ = &mut cluster_change => {}
-                        () = observer.changed() => {}
-                        _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "After a probe finds no new progress, checks the leader's view and retries pending nodes. https://app.clickup.com/t/86bd9gpqx", nervix_primitives::time::sleep(retry_interval)) => {}
-                    }
-                }
-            }
-            _ = &mut cluster_change => {}
-            () = observer.changed() => {}
-            _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "While probes are outstanding, reads the leader's view again even if it has not announced an update. https://app.clickup.com/t/86bd9gpqx", nervix_primitives::time::sleep(retry_interval)) => {}
+        let held = followed.view.as_ref()?;
+        if held.tenure != tenure {
+            return None;
         }
+        let participants = accepted_completion_participants(
+            held.response.clone(),
+            tenure.leader_id(),
+            tenure.term(),
+            local_identity,
+        )?;
+        Some(CompletionView {
+            tenure,
+            participants,
+        })
     }
 }
 
@@ -674,6 +812,17 @@ pub(in crate::application) enum CompletionError {
     },
 }
 
+impl CompletionError {
+    /// Whether the failure only says that some live node had not applied an authoritative revision
+    /// by the barrier's deadline, which the change that committed the revision waits out with
+    /// another round instead of failing. Every other failure, the deadline that cannot be
+    /// represented included, ends the change that waits: a round that never waited would begin the
+    /// next one at once, again and again.
+    pub(in crate::application) fn waits_for_visibility(&self) -> bool {
+        matches!(self, Self::Visibility { .. })
+    }
+}
+
 impl SessionServiceImpl {
     /// When a completion barrier started now stops waiting: a node that cannot answer leaves the
     /// live set within the node-unavailability timeout, and a live node answers within the
@@ -711,10 +860,9 @@ impl SessionServiceImpl {
     /// What this node's revision barriers read.
     pub(in crate::application) fn barrier_node(&self) -> BarrierNode<'_> {
         BarrierNode {
-            retry_interval: self.inner.raft_timings.heartbeat_interval(),
-            cluster: &self.inner.cluster,
-            consensus: &self.inner.consensus,
-            interconnect: &self.inner.interconnect,
+            leadership: &*self.inner.consensus,
+            availability: &*self.inner.cluster,
+            exchanges: &self.inner.completion_exchanges,
             progress: &self.inner.application_progress,
         }
     }
@@ -750,93 +898,55 @@ impl SessionServiceImpl {
     }
 
     /// Waits until the HTTPS listener of every live process incarnation installed the TLS VHOSTs
-    /// of `revision` or of a later runtime revision. The first incarnation that reports a failed
-    /// installation ends the wait with that failure.
+    /// of `revision` or of a later runtime revision. The first incarnation whose latest
+    /// installation, of `revision` or a later revision, failed ends the wait with that failure.
+    ///
+    /// It is a revision barrier over the incarnations' progress records, which carry each
+    /// listener's latest installation with the revision its incarnation prepared or failed to
+    /// prepare, so it learns of an installation through the inputs of
+    /// [`wait_for_application_revision`] and asks no node again on a timer. Its deadline is its
+    /// only timer.
     pub(in crate::application) async fn wait_for_https_listener_installation(
         &self,
         revision: u64,
     ) -> Result<(), Report<CompletionError>> {
-        let deadline = self.completion_deadline()?;
-        let local_identity = self.inner.application_progress.identity();
-
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let Some(CompletionView {
-                tenure,
-                participants:
-                    CompletionParticipants {
-                        peers: expected_nodes,
-                        ..
-                    },
-            }) = completion_view(
-                &self.inner.cluster,
-                &self.inner.consensus,
-                &self.inner.interconnect,
-                &self.inner.application_progress,
-                &local_identity,
-            )
-            .await
-            else {
-                if nervix_primitives::time::Instant::now() >= deadline {
-                    let pending_node = match self.inner.consensus.current_leader_tenure() {
-                        Some(tenure) => tenure.leader_id().clone(),
-                        None => local_identity.node_id().clone(),
-                    };
-                    return Err(Report::new(CompletionError::HttpsListenerPending {
-                        revision,
-                        pending_nodes: vec![pending_node],
-                    }));
-                }
-                nervix_primitives::expect_lint!(nervix::undeclared_timer, "HTTPS installation wait has no leader view. plain sleep, no other wake. https://app.clickup.com/t/86bd9grhd", nervix_primitives::time::sleep(self.inner.raft_timings.heartbeat_interval())).await;
-                continue;
-            };
-            let probed = probe_https_listeners(
-                &self.inner.interconnect,
-                &self.inner.https_certificates,
-                &expected_nodes,
-                &local_identity,
-                revision,
-            )
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
+            .fault_injection()
+            .pause_https_listener_confirmation_if_armed(self.inner.consensus.local_node_id())
             .await;
-
-            let mut pending_nodes = Vec::new();
-            for listener in probed {
-                match listener.installation {
-                    HttpsListenerInstallation::Installed { .. } => {}
-                    HttpsListenerInstallation::Failed {
-                        revision: failed_revision,
-                        reason,
-                    } => {
-                        return Err(Report::new(CompletionError::HttpsListenerInstallation {
-                            node: listener.identity.node_id().clone(),
-                            revision: failed_revision,
-                            reason,
-                        }));
-                    }
-                    HttpsListenerInstallation::Pending => {
-                        pending_nodes.push(listener.identity.node_id().clone());
-                    }
-                }
-            }
-            if pending_nodes.is_empty() {
-                if self.inner.consensus.current_leader_tenure().as_ref() == Some(&tenure) {
-                    return Ok(());
-                }
-                continue;
-            }
-            if nervix_primitives::time::Instant::now() >= deadline {
-                pending_nodes.sort();
-                return Err(Report::new(CompletionError::HttpsListenerPending {
+        let deadline = self.completion_deadline()?;
+        let target = RevisionTarget {
+            revision,
+            reads: HttpsListenerInstalled,
+            participants: ApplicationRevisionParticipants::EveryLiveNode,
+        };
+        let installed = wait_for_revision_target(self.barrier_node(), target, deadline).await;
+        let Err(incomplete) = installed else {
+            return Ok(());
+        };
+        let error = match incomplete {
+            ApplicationRevisionIncomplete::Timeout { pending_nodes } => {
+                CompletionError::HttpsListenerPending {
                     revision,
                     pending_nodes,
-                }));
+                }
             }
-            nervix_primitives::select! {
-                biased;
-                _ = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep_until(deadline)) => {}
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Asks each live node again on every heartbeat for confirmation of the HTTPS installation. https://app.clickup.com/t/86bd9grhd", nervix_primitives::time::sleep(self.inner.raft_timings.heartbeat_interval())) => {}
-            }
-        }
+            ApplicationRevisionIncomplete::Failed {
+                node,
+                failure:
+                    HttpsListenerFailure {
+                        revision: failed_revision,
+                        reason,
+                    },
+            } => CompletionError::HttpsListenerInstallation {
+                node,
+                revision: failed_revision,
+                reason,
+            },
+        };
+        Err(Report::new(error))
     }
 
     pub(in crate::application) async fn wait_for_runtime_revision(
@@ -876,6 +986,17 @@ impl SessionServiceImpl {
         )
         .await
         .map_err(|incomplete| incomplete.readiness_error(revision))
+    }
+
+    /// Holds a wait for a committed change between two of its rounds, after a round whose barriers
+    /// waited out their whole budget, while a test armed that pause on this node.
+    pub(in crate::application) async fn pause_between_completion_rounds_if_armed(&self) {
+        #[cfg(feature = "testing")]
+        self.inner
+            .runtime
+            .fault_injection()
+            .pause_completion_round_if_armed(self.inner.consensus.local_node_id())
+            .await;
     }
 }
 
@@ -932,9 +1053,10 @@ impl SessionServiceImpl {
             querier: local_node.clone(),
             target: target.clone(),
         };
+        // The scenario reads the record as it is now, so the query holds none.
         self.inner
             .interconnect
-            .request(&target, ApplicationRevisionRequest)
+            .request(&target, ApplicationRevisionRequest { held: None })
             .await
             .change_context(failed)
     }
@@ -947,16 +1069,106 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_interconnect::{
         ApplicationCompletionPeersResponse, ApplicationProgress, ApplicationProgressPhase,
+        HttpsListenerInstallation,
     };
-    use nervix_models::{
-        ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule,
-    };
+    use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName};
 
     use super::{
         super::test_fixtures::{TestService, build_test_service},
         ApplicationRevisionIncomplete, ApplicationRevisionParticipants, ApplicationRevisionPhase,
-        CompletionParticipants, accepted_completion_participants, wait_for_application_revision,
+        CompletionError, CompletionParticipants, HttpsListenerInstalled, RevisionTarget,
+        accepted_completion_participants, wait_for_application_revision, wait_for_revision_target,
     };
+
+    #[nervix_primitives::test]
+    async fn a_completion_view_waits_for_the_same_leader_to_return() {
+        use nervix_consensus::LeaderTenure;
+        use nervix_interconnect::ApplicationCompletionPeersRequest;
+
+        use super::{
+            super::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
+            exchanges::{CompletionWire, TransportWire},
+        };
+
+        let TestService { service, path, .. } = build_test_service(false).await;
+        let ca = TestCertificateAuthority::generate();
+        let leader = ClusterNodeName::parse("node-2").expect("the leader name is valid");
+        let follower = ClusterNodeName::parse("node-1").expect("the follower name is valid");
+        let leader_id = ClusterNodeIdentity::new(leader.clone(), ClusterNodeIncarnation::new(1));
+        let follower_id =
+            ClusterNodeIdentity::new(follower.clone(), ClusterNodeIncarnation::new(1));
+        let sender = ca.interconnect("completion", &follower).await;
+        let peer = ca.interconnect("completion", &leader).await;
+        let expected_leader = leader_id.clone();
+        peer.register_handler::<ApplicationCompletionPeersRequest, _, _>(move |_, request| {
+            let leader_id = leader_id.clone();
+            async move {
+                Some(ApplicationCompletionPeersResponse {
+                    leader: leader_id,
+                    term: request.term,
+                    peers: Vec::new(),
+                    progress: Vec::new(),
+                })
+            }
+        })
+        .expect("the peer registers its completion view");
+        sender.replace_live_nodes(&BTreeSet::from([follower.clone()]));
+        let wire = TransportWire::new(
+            sender.clone(),
+            service.inner.consensus.observer(),
+            follower_id,
+        );
+        let tenure = LeaderTenure::new(leader.clone(), 2);
+
+        let request = wire.view(&tenure, None);
+        tokio::pin!(request);
+        assert!(
+            futures_util::poll!(request.as_mut()).is_pending(),
+            "the view exchange waits while the observed leader is absent from the transport"
+        );
+        sender.replace_live_nodes(&BTreeSet::from([follower, leader.clone()]));
+        sender.register_outbound_target(leader, peer.local_addr().into());
+        let view = nervix_primitives::time::timeout(Duration::from_secs(30), request)
+            .await
+            .expect("the returning leader answers the waiting request")
+            .expect("the transport exchange succeeds")
+            .expect("the leader answers for the requested tenure");
+        assert_eq!(view.leader, expected_leader);
+        assert_eq!(view.term, tenure.term());
+        sender.shutdown(test_teardown_ceiling()).await;
+        peer.shutdown(test_teardown_ceiling()).await;
+        drop(service);
+        std::fs::remove_dir_all(path).expect("the test database directory is removed");
+    }
+
+    /// Only an authoritative revision some live node had not applied by the barrier's deadline is
+    /// waited out with another round. A deadline that cannot be represented returns before any
+    /// wait, so it ends the change, as an HTTPS listener's failed or pending installation does.
+    #[test]
+    fn only_a_revision_some_node_had_not_applied_by_the_deadline_is_waited_out() {
+        let node = ClusterNodeName::parse("node-2").assured("the test node name is valid");
+        let visibility = CompletionError::Visibility {
+            revision: 7,
+            pending_nodes: vec![node.clone()],
+        };
+        let overflow = CompletionError::DeadlineOverflow {
+            node_unavailability_timeout: Duration::MAX,
+            propagation_bound: Duration::from_secs(1),
+        };
+        let failed = CompletionError::HttpsListenerInstallation {
+            node: node.clone(),
+            revision: 7,
+            reason: "the certificate did not load".to_string(),
+        };
+        let pending = CompletionError::HttpsListenerPending {
+            revision: 7,
+            pending_nodes: vec![node],
+        };
+        assert!(visibility.waits_for_visibility());
+        assert!(!overflow.waits_for_visibility());
+        assert!(!failed.waits_for_visibility());
+        assert!(!pending.waits_for_visibility());
+    }
 
     #[test]
     fn completion_peers_require_the_current_leader_and_include_the_local_incarnation() {
@@ -1103,30 +1315,93 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn the_https_listener_barrier_waits_until_the_listener_installs_the_revision() {
+    async fn the_https_listener_barrier_reads_each_listeners_latest_installation_in_its_record() {
         let bound = Duration::from_secs(30);
         let TestService { service, path, .. } =
             nervix_primitives::time::timeout(bound, build_test_service(false))
                 .await
                 .assured("the listener barrier fixture starts within its test deadline");
-        let certificates = service.inner.https_certificates.clone();
+        let progress = service.inner.application_progress.clone();
+        let local = progress.identity();
         let mut barrier = Box::pin(service.wait_for_https_listener_installation(4));
 
         assert!(
             futures_util::poll!(barrier.as_mut()).is_pending(),
             "no listener installed revision 4 yet"
         );
-        nervix_primitives::time::timeout(
-            bound,
-            certificates.install(4, &ClusterSchedule::default()),
-        )
-        .await
-        .assured("the listener installs within its test deadline")
-        .expect("a runtime state without TLS VHOSTs installs");
+        progress.record_runtime_prepared(
+            3,
+            Some(HttpsListenerInstallation::Installed { revision: 3 }),
+        );
+        assert!(
+            futures_util::poll!(barrier.as_mut()).is_pending(),
+            "an installation of an earlier revision leaves the listener pending"
+        );
+        progress.record_runtime_prepared(
+            4,
+            Some(HttpsListenerInstallation::Installed { revision: 4 }),
+        );
         nervix_primitives::time::timeout(bound, barrier)
             .await
             .assured("the listener barrier completes within its test deadline")
-            .expect("the barrier completes once the listener installed revision 4");
+            .expect("the barrier completes once the record holds the listener's revision 4");
+
+        let reason = "failed to load TLS resource 'tls_bundle@2' for VHOST 'edge'";
+        progress.fail_runtime(
+            5,
+            "the domain could not be rebuilt".to_owned(),
+            Some(HttpsListenerInstallation::Failed {
+                revision: 5,
+                reason: reason.to_owned(),
+            }),
+        );
+        for waited in [5, 4] {
+            let failed = nervix_primitives::time::timeout(
+                bound,
+                service.wait_for_https_listener_installation(waited),
+            )
+            .await
+            .assured("a failed installation ends the barrier within its test deadline");
+            let Err(error) = failed else {
+                panic!("a failed installation of revision 5 cannot confirm revision {waited}");
+            };
+            let CompletionError::HttpsListenerInstallation {
+                node,
+                revision,
+                reason: reported,
+            } = error.current_context()
+            else {
+                panic!(
+                    "the barrier for revision {waited} ends with the installation failure: \
+                     {error:?}"
+                );
+            };
+            assert_eq!(node, local.node_id());
+            assert_eq!(*revision, 5, "the failure names the revision that failed");
+            assert_eq!(
+                reported, reason,
+                "the failure keeps the node's own description"
+            );
+        }
+
+        let elapsed = nervix_primitives::time::Instant::now();
+        let Err(ApplicationRevisionIncomplete::Timeout { pending_nodes }) =
+            wait_for_revision_target(
+                service.barrier_node(),
+                RevisionTarget {
+                    revision: 6,
+                    reads: HttpsListenerInstalled,
+                    participants: ApplicationRevisionParticipants::EveryLiveNode,
+                },
+                elapsed,
+            )
+            .await
+        else {
+            panic!(
+                "a listener that has not attempted revision 6 holds the barrier to its deadline"
+            );
+        };
+        assert_eq!(pending_nodes, vec![local.node_id().clone()]);
 
         drop(service);
         std::fs::remove_dir_all(&path).expect("the test database directory is removed");

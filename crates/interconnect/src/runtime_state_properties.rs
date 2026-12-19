@@ -23,11 +23,14 @@ use nervix_models::{
 use super::*;
 use crate::{
     CaptureOwnershipHandoffStateRequest, ConfirmOwnershipHandoffStateRequest,
-    DescribeIngestorRequest, EmitterPublishingDrainStateEnvelope,
-    EmitterPublishingDrainStatusEnvelope, EntityDrainConfirmation, EntityDrainStatusEnvelope,
-    EntityDrainStatusRequest, EntityDrainStatusResponse, EntityGatePurpose,
-    EntityGateReleaseRequest, EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
+    DescribeIngestorRequest, DomainDrainStatusEnvelope, DrainExchange, DrainProgress,
+    DrainQuestion, DrainStatus, DrainUpdate, DrainWatch, DuplexCodec,
+    EmitterPublishingDrainStateEnvelope, EmitterPublishingDrainStatusEnvelope, EntityDrainRequest,
+    EntityDrainStatusEnvelope, EntityDrainStep, EntityGatePurpose, EntityGateReleaseRequest,
+    EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse, PausedDomainDrainRequest,
     PrepareOwnershipHandoffStateRequest, RemoteOperationSubject, TransportError,
+    backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
+    entity_drop::{DropReportAnswer, DropReportRequest},
     request::RkyvMessage,
 };
 
@@ -52,6 +55,7 @@ enum Message {
     CaptureResponse(OwnershipHandoffResponse<Vec<OwnershipHandoffCheckpoint>>),
     Confirm(ConfirmOwnershipHandoffStateRequest),
     ForcedPrepare(crate::PrepareForcedOwnershipRecoveryRequest),
+    ForcedPrepared(OwnershipHandoffResponse<crate::ForcedOwnershipRecoveryPreparation>),
     ForcedDiscard(crate::DiscardForcedOwnershipRecoveryRequest),
     KafkaStart(crate::KafkaStartRequest),
     KafkaStartResponse(Result<crate::KafkaStartResponse, RemoteOperationFailure>),
@@ -514,6 +518,26 @@ impl<'a> Messages<'a> {
                 };
                 Message::KafkaStartResponse(result)
             }
+            16 => {
+                let response = if self.arbitrary.entropy().flag() {
+                    let state_recovery = self.arbitrary.entropy().pick([
+                        nervix_models::OwnershipStateRecoveryOutcome::Complete,
+                        nervix_models::OwnershipStateRecoveryOutcome::Unverified,
+                        nervix_models::OwnershipStateRecoveryOutcome::Reset,
+                    ]);
+                    let count = self.arbitrary.entropy().count(4);
+                    let resets = (0..count)
+                        .map(|_| self.arbitrary.ownership_state_reset())
+                        .collect();
+                    Ok(crate::ForcedOwnershipRecoveryPreparation {
+                        state_recovery,
+                        resets,
+                    })
+                } else {
+                    Err(self.handoff_failure())
+                };
+                Message::ForcedPrepared(response)
+            }
             _ => {
                 let nanos = self
                     .arbitrary
@@ -669,6 +693,16 @@ impl Message {
                 )
                 .await;
             }
+            Self::ForcedPrepared(m) => {
+                drop(
+                    round_trip(
+                        executor,
+                        crate::PrepareForcedOwnershipRecoveryRequest::CLASS,
+                        m,
+                    )
+                    .await,
+                );
+            }
             Self::ForcedDiscard(m) => {
                 round_trip(
                     executor,
@@ -712,6 +746,9 @@ impl Message {
             Self::Prepare(m) => damaged!(m, PrepareOwnershipHandoffStateRequest::CLASS),
             Self::Capture(m) => damaged!(m, CaptureOwnershipHandoffStateRequest::CLASS),
             Self::ForcedPrepare(m) => {
+                damaged!(m, crate::PrepareForcedOwnershipRecoveryRequest::CLASS)
+            }
+            Self::ForcedPrepared(m) => {
                 damaged!(m, crate::PrepareForcedOwnershipRecoveryRequest::CLASS)
             }
             Self::ForcedDiscard(m) => {
@@ -1042,58 +1079,100 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 deadline_millis: messages.number(),
                 reason: messages.arbitrary.string(),
             };
-            let status = EntityDrainStatusRequest {
+            // Each drain question has its own identity, whatever the hold it asks about is kept for.
+            let coordination = CoordinationIdentity::new(
+                messages.arbitrary.cluster_node(),
+                messages.number(),
+                messages.number(),
+            );
+            let drain_step = match messages.arbitrary.entropy().byte() % 3 {
+                0 => EntityDrainStep::Drain,
+                1 => EntityDrainStep::Freeze,
+                _ => EntityDrainStep::Confirm,
+            };
+            let entity = DrainWatch::Entity(EntityDrainRequest {
+                coordination: coordination.clone(),
                 operation: operation.clone(),
                 domain: domain.clone(),
-                relays: gate.relays.clone(),
-                targets: gate.targets.clone(),
-                purpose,
-                round: messages.number(),
+                step: drain_step,
+            });
+            let paused = DrainWatch::PausedDomain(PausedDomainDrainRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                revision: messages.number(),
+            });
+            let step = match messages.arbitrary.entropy().byte() % 3 {
+                0 => BackupCutDrainStep::Quiet,
+                1 => BackupCutDrainStep::Confirm,
+                _ => BackupCutDrainStep::StillQuiet,
             };
-            let emitter_publishing = if messages.arbitrary.entropy().flag() {
-                vec![EmitterPublishingDrainStatusEnvelope {
-                    emitter: messages.arbitrary.rule_name(),
-                    unit: nervix_models::Unit::try_instance(u64::from(
-                        messages.arbitrary.entropy().byte(),
-                    ))
-                    .assured("the fixture index fits the execution-unit range"),
-                    state: match messages.arbitrary.entropy().byte() % 3 {
-                        0 => EmitterPublishingDrainStateEnvelope::AwaitingConfirmation,
-                        1 => EmitterPublishingDrainStateEnvelope::RetryingInfrastructure,
-                        _ => EmitterPublishingDrainStateEnvelope::RetryingCommit,
-                    },
-                    pending_messages: messages.number(),
-                    retry_backoff_millis: if messages.arbitrary.entropy().flag() {
-                        Some(messages.number())
-                    } else {
-                        None
-                    },
-                    retry_wait_millis: if messages.arbitrary.entropy().flag() {
-                        Some(messages.number())
-                    } else {
-                        None
-                    },
-                }]
-            } else {
-                Vec::new()
+            let cut = DrainWatch::BackupCut(BackupCutDrainRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                step,
+            });
+            let drop_report = DrainWatch::DropReport(DropReportRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                revision: messages.number(),
+                through_revision: if messages.arbitrary.entropy().flag() {
+                    Some(messages.number())
+                } else {
+                    None
+                },
+            });
+            let cancel = DrainQuestion::Cancel(coordination.clone());
+            let publishing = EmitterPublishingDrainStatusEnvelope {
+                emitter: messages.arbitrary.rule_name(),
+                unit: nervix_models::Unit::SINGLE,
+                state: EmitterPublishingDrainStateEnvelope::RetryingCommit,
+                pending_messages: messages.number(),
+                retry_backoff_millis: Some(messages.number()),
+                retry_wait_millis: Some(messages.number()),
             };
-            // A planned move's node confirms its drained reading or does not; any other hold's
-            // reading stands alone.
-            let confirmation = match messages.arbitrary.entropy().byte() % 3 {
-                0 => None,
-                1 => Some(EntityDrainConfirmation::Confirmed),
-                _ => Some(EntityDrainConfirmation::Unconfirmed),
+            let pending = EntityDrainStatusEnvelope {
+                buffered_relay_batches: messages.number(),
+                node_work_items: messages.number(),
+                outstanding_acks: messages.number(),
+                emitter_publishing: vec![publishing],
+                admitting_relays: messages.number(),
+                frozen: messages.arbitrary.entropy().flag(),
             };
-            let drained = EntityDrainStatusResponse {
-                result: Ok(EntityDrainStatusEnvelope {
-                    buffered_relay_batches: messages.number(),
-                    node_work_items: messages.number(),
-                    outstanding_acks: messages.number(),
-                    emitter_publishing,
-                    admitting_relays: messages.number(),
-                    confirmation,
-                }),
+            let drained = EntityDrainStatusEnvelope {
+                buffered_relay_batches: 0,
+                node_work_items: 0,
+                outstanding_acks: 0,
+                emitter_publishing: Vec::new(),
+                admitting_relays: 0,
+                frozen: messages.arbitrary.entropy().flag(),
             };
+            let paused_status = DomainDrainStatusEnvelope {
+                active_ingestors: messages.number(),
+                active_generators: messages.number(),
+                outstanding_acks: messages.number(),
+                buffered_emitter_messages: messages.number(),
+                emitter_publishing: pending.emitter_publishing.clone(),
+            };
+            let cut_status = BackupDrainStatus {
+                admitting_ingestors: messages.number(),
+                active_generators: messages.number(),
+                admitted_acks: messages.number(),
+                admitting_relays: messages.number(),
+                buffered_relay_batches: messages.number(),
+                node_work_items: messages.number(),
+                buffered_emitter_messages: messages.number(),
+                publishing_emitters: messages.number(),
+                parked_required_waits: messages.number(),
+                force_flush_obligations: messages.number(),
+            };
+            let statuses = [
+                DrainStatus::Entity(pending),
+                DrainStatus::Entity(drained),
+                DrainStatus::PausedDomain(paused_status),
+                DrainStatus::BackupCut(cut_status),
+                DrainStatus::DropReport(DropReportAnswer::Unknown),
+            ];
+            let failed = messages.failure();
             let release = EntityGateReleaseRequest {
                 operation,
                 domain: domain.clone(),
@@ -1118,11 +1197,53 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             let executor = Executor::default();
             runtime.block_on(async {
                 round_trip(&executor, EntityGateRequest::CLASS, &gate).await;
-                round_trip(&executor, EntityDrainStatusRequest::CLASS, &status).await;
-                round_trip(&executor, EntityDrainStatusRequest::CLASS, &drained).await;
+                let codec = DuplexCodec::of::<DrainExchange>(&executor);
+                round_trip_drain_frame(&codec, DrainExchange).await;
+                for watch in [entity, paused, cut, drop_report] {
+                    round_trip_drain_frame(&codec, DrainQuestion::Watch(watch)).await;
+                }
+                round_trip_drain_frame(&codec, cancel).await;
+                for status in statuses {
+                    for update in [
+                        DrainUpdate::Pending(status.clone()),
+                        DrainUpdate::Answered(Ok(status)),
+                    ] {
+                        round_trip_drain_frame(
+                            &codec,
+                            DrainProgress {
+                                coordination: coordination.clone(),
+                                update,
+                            },
+                        )
+                        .await;
+                    }
+                }
+                round_trip_drain_frame(
+                    &codec,
+                    DrainProgress {
+                        coordination: coordination.clone(),
+                        update: DrainUpdate::Answered(Err(failed)),
+                    },
+                )
+                .await;
                 round_trip(&executor, EntityGateReleaseRequest::CLASS, &release).await;
                 round_trip(&executor, DescribeIngestorRequest::CLASS, &describe).await;
             });
             assert_no_charge(&executor);
         });
+}
+
+async fn round_trip_drain_frame<M: RkyvMessage + Clone + Debug + PartialEq>(
+    codec: &DuplexCodec,
+    value: M,
+) {
+    let encoded = codec
+        .encode(value.clone())
+        .await
+        .expect("the drain frame encodes");
+    let decoded = codec
+        .decode::<M>(encoded.bytes)
+        .await
+        .expect("the drain frame decodes");
+    assert_eq!(value, decoded.item);
 }

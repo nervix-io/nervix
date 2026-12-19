@@ -196,7 +196,8 @@ Feature: Visual connector choices follow the entity declarations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = 'amqp://127.0.0.1:5672' };
+      CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = 'amqp://127.0.0.1:5672' }
+        INGESTOR { 'max_message_size' = 1048576 };
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists

@@ -47,6 +47,8 @@ pub(crate) enum WasmStateResetRuntimeError {
     InvalidScope { processor: ModelName },
     #[error("WASM processor '{}' has no active execution for the selected branch", .processor.as_str())]
     BranchUnavailable { processor: ModelName },
+    #[error("WASM processor '{}' cannot read its partition's branch decision", .processor.as_str())]
+    BranchDecisionUnavailable { processor: ModelName },
     #[error("WASM processor '{}' reset branch key is invalid", .processor.as_str())]
     InvalidBranchKey { processor: ModelName },
     #[error(

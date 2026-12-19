@@ -50,6 +50,8 @@ use super::{
 };
 
 mod backup;
+#[path = "branch_ownership.rs"]
+mod branch_ownership;
 #[path = "transport/infrastructure.rs"]
 mod infrastructure;
 mod isolation;
@@ -58,10 +60,16 @@ mod relay;
 
 #[path = "capabilities.rs"]
 mod capabilities;
+#[path = "client_endpoints.rs"]
+mod client_endpoints;
 #[path = "connection_replacement.rs"]
 mod connection_replacement;
 #[path = "entity_drop.rs"]
 mod entity_drop;
+#[path = "link_state.rs"]
+mod link_state;
+#[path = "local_credentials.rs"]
+mod local_credentials;
 #[path = "materialized.rs"]
 mod materialized;
 #[path = "node_loss.rs"]

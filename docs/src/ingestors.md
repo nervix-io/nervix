@@ -323,10 +323,9 @@ ingestor take nothing more from its transport, which keeps what the allowance ca
   for the allowance leaves its position unconfirmed, so its transport presents it again by its own
   redelivery contract. A payload that `BUFFER` retains was admitted when it arrived, so replaying it
   charges nothing again.
-- A `CLIENT PRODUCER` batch waits for the allowance in the ingestor's admission worker, the batches
-  behind it wait in the endpoint's queue, and producers are told admission stays open, since sending
-  again would not help. A batch no allowance can ever admit is answered `processing_failed` with
-  cause `rejected`.
+- A `CLIENT PRODUCER` batch waits for the allowance in the ingestor's request intake. Later batches
+  wait in the endpoint's queue, and the endpoint reports admission as open. A batch no allowance
+  can ever admit is answered `processing_failed` with cause `rejected`.
 
 A held transport keeps what it holds within its own bounds, as under any other hold of the loop;
 see [When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). A `SYSLOG
@@ -341,9 +340,13 @@ poll. An actual membership change, such as another consumer joining, can still m
 partitions. Fetching resumes at the next unread offset when the allowance returns. Kafka's
 retention governs records the ingestor has yet to read, including copies prefetched by the driver.
 
+A `RABBITMQ QUEUE` in `MODE NO ACK` holds its source as its acknowledged modes do: its client
+stops reading the connection once it holds `no_ack_buffer_messages` deliveries the ingestor has
+not taken, so TCP holds the broker back and what the broker has not sent stays in its queue.
+
 `NATS SUBJECT`, `REDIS PUBSUB` and `WEBSOCKETS CONNECTION` accept `RATE LIMIT` in `MODE NO ACK`.
-`RABBITMQ QUEUE` and `MQTT TOPIC` accept it in `MODE NO ACK` as well as their acknowledged modes.
-These five modes cannot hold their source back. They read each payload and admit it only when all
+`MQTT TOPIC` accepts it in `MODE NO ACK` as well as its acknowledged modes. These four modes
+cannot hold their source back. They read each payload and admit it only when all
 clauses have room at that instant. An excess payload is consumed at once as a `THROTTLED` message
 error with operation `rate_limit`; it is neither buffered nor retried. The ingestor's own
 `ON THROTTLED ERROR` arms may read its metadata, headers, sensitive `error.payload` bytes and
@@ -365,7 +368,7 @@ whose `EVERY` cadence already decides how often it reads also refuses the clause
 | `MQTT TOPIC` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK` | None | The transport can hold its source in acknowledged modes. In `NO ACK`, excess payloads become `THROTTLED` errors at arrival. |
 | `NATS SUBJECT` | None | `NO ACK` | None | The source cannot be held back; excess payloads become `THROTTLED` errors at arrival. |
 | `NATS STREAM` | `ACK SEQUENTIAL`, `ACK PARALLEL` | None | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
-| `RABBITMQ QUEUE` | `ACK SEQUENTIAL`, `ACK PARALLEL` | `NO ACK` | None | The transport can hold its source in acknowledged modes. In `NO ACK`, excess payloads become `THROTTLED` errors at arrival. |
+| `RABBITMQ QUEUE` | `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL` | None | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
 | `REDIS PUBSUB` | None | `NO ACK` | None | The source cannot be held back; excess payloads become `THROTTLED` errors at arrival. |
 | `PROMETHEUS QUERY` | None | None | `NO ACK` | The entity reads on its `EVERY` cadence, which already decides how often it reads. |
 | `ZEROMQ PULL` | `NO ACK` | None | None | In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing. |
@@ -815,7 +818,7 @@ While a payload waits, its ingestor keeps its transport within the transport's o
 | `SYSLOG LISTENER` | The listener stays bound. The kernel drops UDP datagrams beyond the socket's receive buffer, and TCP and TLS senders wait once the listener's 64-frame queue is full. |
 | `KAFKA TOPIC` | A consumer group's member stays in its group: from half of `max.poll.interval.ms` after the consumer's last poll, Nervix pauses fetching and services the group for as long as the payload waits, and fetching resumes at the next unread offset. A domain-offset reader keeps its assignment. Kafka's retention keeps what the ingestor has not read. |
 | `PULSAR TOPIC` | The consumer keeps its connection, and the broker stops sending once the receiver queue's flow permits are spent. |
-| `RABBITMQ QUEUE` | The connection keeps its heartbeats. In an acknowledged mode the prefetch bounds what the broker sends; in `MODE NO ACK` the client keeps receiving deliveries into a buffer without a bound, as it does whenever the ingestor falls behind. |
+| `RABBITMQ QUEUE` | The connection keeps its heartbeats. In an acknowledged mode the prefetch bounds what the broker sends; in `MODE NO ACK` the client stops reading the connection once it holds `no_ack_buffer_messages` deliveries the ingestor has not taken, 8 by default, so TCP holds the broker back and what the broker has not sent stays in the queue. |
 | `MQTT TOPIC` | The connection waits for a host read before taking the next publish. Keep-alive pings and requested acknowledgements still go out. The broker and TCP govern unread publishes. |
 | `REDIS PUBSUB` | Nothing is read and no idle probe is sent, so unread messages wait in the connection. Redis closes a subscriber whose output buffer passes its `client-output-buffer-limit`, and the ingestor subscribes again once its next read finds the connection closed. |
 | `WEBSOCKETS CONNECTION` | The connection keeps reading, so the client answers the server's pings and writes its own on their cadence, and it parks the first data frame it reads. Once a frame is parked it reads nothing further, so a server that pings with a deadline shorter than the rest of the wait closes the connection until the ingestor reconnects. |
@@ -949,8 +952,8 @@ Common expression patterns include:
 - nested conditions such as `(active AND amount > 5) OR NOT flagged`
 - chained calls such as `lower(trim(raw))`
 - arithmetic expressions such as `(amount + fee) / divisor`
-- explicit casts such as `raw AS INT64`, and tolerant conversions such as
-  `TRY_CAST(raw AS INT64)`, which yield a typed null instead of failing the message
+- explicit conversions such as `PARSE(raw)` in an assignment to an `I64` field.
+  `TRY_PARSE(raw)` yields a typed null when the text cannot be read as an integer.
 - typed reads of JSON text held in a `STRING` field, such as
   `JSON_VALUE(raw, '$.order.id' AS INT64)`; see
   [JSON Documents](filter-map-functions.md#json-documents)
@@ -990,7 +993,7 @@ fact columns a program reads, shares them across selected views and routes, and 
 body to measure it. For example:
 
 ```plexus,ignore
-FILTER WHERE payload.bytes > (1024 AS U64)
+FILTER WHERE payload.bytes > CAST::<U64>(1024)
 TO measured INHERIT ALL SET size = payload.bytes
   UNPARAMETRIZED FLUSH IMMEDIATE
 ```
@@ -1789,7 +1792,7 @@ polling and emitting alike:
 
 ### Kafka
 
-Kafka topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+Kafka topic ingestors can parametrize rows by [inherited parametrizers](partitioned-branches.md#inherited-partitions). With
 `OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION`, each reader takes its group's external
 partitions and is placed with the matching parametrizer partition. Consumer-group readers using a
 fixed instance count still inherit the native partition and route records to its owner.
@@ -2086,7 +2089,7 @@ absent. Quiescing does not change the auto-commit loss windows of `MODE NO ACK`.
 
 ### Pulsar
 
-Pulsar topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+Pulsar topic ingestors can parametrize rows by [inherited parametrizers](partitioned-branches.md#inherited-partitions). With
 `INSTANCES PER TRANSPORT PARTITION`, of any subscription type, each reader consumes only its group's
 partition topics and is placed with the matching parametrizer partition. Readers using a fixed count
 continue to route inherited keys to their branch owners.
@@ -2126,9 +2129,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | replayable |
 | Acknowledgement confirmation | answered |
 | External outcomes | `AuthenticationError`: misconfigured<br>`AuthorizationError`: misconfigured<br>`TopicNotFound`: misconfigured<br>`SubscriptionNotFound`: misconfigured |
-| Buffers | the frame the broker is sending, held whole once its length is read; only the broker's maxMessageSize bounds it: unbounded<br>messages the broker sends each partition consumer under its flow-permit window, in the driver's channels before the receiver queue; the driver asks for more once fewer than half its permits remain, and one batch entry can exceed the window: driver default, a flow-permit window of 1000 messages; when full, holds back what fills it<br>messages each partition consumer receives ahead of the host: driver default, a receiver queue of 1000 messages; when full, holds back what fills it |
-| Network waits | name resolution: unbounded<br>connection: TCP, TLS and CONNECT: driver default, 10 s per address, one attempt<br>topic lookup and subscribe: driver default, 30 s, one attempt<br>partition topology observation, including resolution and connection: driver default, one operation timeout per connection or metadata lookup<br>an idle inherited group with no assigned partition topics: driver default, the batch timeout or one driver operation timeout; cancellation ends it earlier<br>an acknowledgement under ACK: driver default, 30 s operation timeout<br>close: unbounded |
-| Driver limits | Inbound frames have no size limit. |
+| Buffers | the frame the broker is sending, held whole once its length is read: a message of up to max_message_size and 10 KiB of room for the frame's command and metadata: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>messages the broker sends each partition consumer under its flow-permit window, in the driver's channels before the receiver queue; the driver asks for more once fewer than half its permits remain, and one batch entry can exceed the window: driver default, a flow-permit window of 1000 messages; when full, holds back what fills it<br>messages each partition consumer receives ahead of the host: driver default, a receiver queue of 1000 messages; when full, holds back what fills it |
+| Network waits | name resolution: unbounded<br>connection: TCP, TLS and CONNECT: driver default, 10 s per address, one attempt<br>topic lookup and subscribe: driver default, 30 s, one attempt<br>partition topology observation, including resolution and connection: driver default, one operation timeout per connection or metadata lookup<br>the read of an instance dealt no partition topic: the host's cancellation of the read<br>an acknowledgement under ACK: driver default, 30 s operation timeout<br>close: unbounded |
+| Driver limits | A broker that announces a larger maximum message size than the client's max_message_size, 5 MiB when it announces none, is refused whenever a connection opens, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [PULSAR TOPIC capability and mirror reference](connector-capabilities.md#pulsar-topic-ingest).
@@ -2256,6 +2259,30 @@ A role the broker does not authorize for the topic is the ingestor's setup inste
 lookup before it shows `misconfigured: the PULSAR broker refused a consumer of subscription 'readers'
 of topic 'persistent://public/default/orders' with AuthorizationError: ...`, and the instance joins
 again on its retry policy's growing delay from `BACKOFF` to `MAX` until an operator grants the role.
+
+Every `PULSAR CLIENT` requires a positive `max_message_size` in its `CONFIG` block, at most
+4294967295: the largest message, in bytes, its connections take from a broker. Each broker
+announces its own `maxMessageSize` when a connection opens, Pulsar's 5 MiB default when it
+announces none, and no announcement changes the client's limit. Set it to at least the
+`maxMessageSize` of every broker the client reaches, such as
+`CREATE PULSAR CLIENT orders CONFIG { 'addr' = 'pulsar://pulsar.example.net:6650', 'max_message_size' = 5242880 }`
+for brokers that keep Pulsar's default.
+
+A broker that announces more than the client's `max_message_size`, on the first connection or on
+one that replaces a lost connection, as after the broker restarts with a larger limit, is refused as
+soon as it answers. The ingestor using the client stops at once and reports a client error naming
+both sizes: `client receive limit exceeded: the peer announced a maximum message size of 10485760
+bytes, configured maximum is 5242880 bytes`. It opens no further connection and does not try again,
+and the refusal is no record's error: the messages the ingestor did not acknowledge stay in its
+subscription. To resume, bring the client's `max_message_size` and the broker's limit into line,
+then restart the ingestor.
+
+A connection reads a frame of at most `max_message_size` and 10 KiB of room for the frame's command
+and metadata, as Pulsar's Java client allows a frame beyond its message, whatever its broker
+announced. A broker that sends a larger frame than its announcement allows cannot make the client
+hold more: the connection refuses the frame from its length, before reading it, and the ingestor
+stops the same way. Its client error names the frame's size and the client's frame limit, such as
+`configured maximum is 75776 bytes` for a `max_message_size` of 65536.
 
 `ALTER PULSAR TOPIC INGESTOR <name> SET TYPE SHARED|KEY_SHARED|FAILOVER|EXCLUSIVE` changes the type
 the ingestor's next join reads as. The subscription keeps its cursor and its backlog, and the
@@ -2424,7 +2451,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Instancing | instances |
 | External partitions | No enumerable external partition set. |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
-| RATE LIMIT | Holds its source in `ACK SEQUENTIAL`, `ACK PARALLEL`; raises THROTTLED in `NO ACK`. |
+| RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
 | Metadata | metadata.exchange: STRING OPTIONAL<br>metadata.routing_key: STRING OPTIONAL<br>metadata.delivery_tag: U64 OPTIONAL<br>metadata.redelivered: BOOL OPTIONAL<br>metadata.content_type: STRING OPTIONAL<br>metadata.content_encoding: STRING OPTIONAL<br>metadata.message_id: STRING OPTIONAL<br>metadata.correlation_id: STRING OPTIONAL<br>metadata.reply_to: STRING OPTIONAL<br>metadata.type: STRING OPTIONAL<br>metadata.app_id: STRING OPTIONAL<br>metadata.user_id: STRING OPTIONAL<br>metadata.priority: U8 OPTIONAL<br>metadata.expiration: STRING OPTIONAL<br>metadata.timestamp: DATETIME OPTIONAL |
 | Payload facts | payload.bytes: U64 |
 | Every live node | no; scheduled owner |
@@ -2433,9 +2460,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | written |
 | External outcomes | `403`: misconfigured<br>`404`: misconfigured |
-| Buffers | Lapin's receive and send buffers, each 32 times the negotiated frame_max and allocated whole when the connection opens; frame_max is the URI's frame_max query or the broker's (RabbitMQ's default is 131,072 bytes): set by 32 times frame_max each way; when full, holds back what fills it<br>the body of one delivery Lapin assembles frame by frame; only the broker's maximum message size bounds it: unbounded<br>Lapin's existing consumer delivery queue; broker prefetch bounds it in acknowledged modes, but automatic acknowledgements do not apply that bound: unbounded<br>deliveries gathered for one host read: set by 1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535; when full, holds back what fills it |
+| Buffers | Lapin's receive and send buffers, each starting at 64 KiB and grown to hold one frame, up to the negotiated frame_max; frame_max is the smaller of the URI's frame_max query and the broker's (RabbitMQ's default is 131,072 bytes), and at most 16 MiB where the URI leaves it out: set by one frame_max each way, at least 64 KiB; when full, holds back what fills it<br>the body of one delivery Lapin assembles frame by frame; a delivery whose content header announces a larger body is read past without being held, one frame at a time, then rejected without requeue in an acknowledged mode and reported as a LIMIT failure: set by max_message_size; when full, drops and counts what does not fit<br>deliveries the broker sent that the host has not taken, in Lapin's consumer queue; broker prefetch bounds it in acknowledged modes, and under NO ACK Lapin stops reading the connection once the queue is full and reads again once half of it is taken: set by no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise; when full, holds back what fills it<br>deliveries gathered for one host read: set by 1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535; when full, holds back what fills it |
 | Network waits | gathering further deliveries after the first under ACK PARALLEL; cancellation hands over every delivery already gathered: `BATCH TIMEOUT`<br>connection: name resolution, address attempts, TLS, the AMQP handshake, channel open and consume: `connect_timeout_ms`; 30s when omitted<br>a silent connection: driver default, twice the negotiated heartbeat |
-| Driver limits | Consumer prefetch is 1 under ACK SEQUENTIAL and ACK PARALLEL MAX under ACK PARALLEL, at most 65,535; the broker holds back deliveries beyond that window.<br>NO ACK has no prefetch bound; auto-acknowledged deliveries can accumulate in Lapin's existing consumer queue while the host is not reading.<br>A frame above the negotiated frame_max ends the connection. |
+| Driver limits | Consumer prefetch is 1 under ACK SEQUENTIAL and ACK PARALLEL MAX under ACK PARALLEL, at most 65,535; the broker holds back deliveries beyond that window.<br>NO ACK has no prefetch window: while the deliveries Lapin holds wait for the host, Lapin reads nothing more from the connection, so TCP holds the broker back and what the broker has not sent stays in the queue. Heartbeats continue, and the unread connection does not count as a silent broker. What TCP and the broker's flow control hold in flight is lost with the connection, as every NO ACK delivery is.<br>A frame above the negotiated frame_max ends the connection.<br>AMQP lets a client decline no message body, so the body of a delivery above max_message_size still crosses the network: Lapin reads it, one frame at a time, before the next delivery. The broker drops a rejected delivery, or routes it to the queue's dead-letter exchange where one is configured. |
 | Stalled-peer checks | `STALLED PEER connect_timeout_ms` |
 
 See the [RABBITMQ QUEUE capability and mirror reference](connector-capabilities.md#rabbitmq-queue-ingest).
@@ -2491,10 +2518,16 @@ a parallel read. Neither replaces consumer prefetch. These are consumer controls
 `NO ACK` registers an automatically acknowledging consumer, sends no prefetch request and sends
 no delivery acknowledgements or rejections. RabbitMQ considers a delivery complete when it sends
 it, so connection loss, broker restart or a stopped consumer can lose a delivery the graph has not
-processed. Lapin's existing delivery queue has no bound in this mode; a publisher that outpaces the
-host can grow that queue, and so does a payload that waits for a data-path permit. See
-[When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). Use an acknowledged
-mode when the broker must retain unprocessed deliveries.
+processed. RabbitMQ also sends such a consumer every message the moment it is queued, so the client
+holds at most `no_ack_buffer_messages` deliveries the ingestor has not taken, 8 when the client's
+`INGESTOR` block leaves it out; see [RabbitMQ client](#rabbitmq-client). Once it holds that many,
+it reads nothing more from the connection, so TCP holds the broker back and what the broker has not
+sent stays in its queue, and it reads again once the ingestor took half of them. The connection
+keeps its heartbeats while it is not read, so a graph that takes nothing for a while, such as a
+payload that waits for a data-path permit, does not end it. See
+[When Every Data-Path Permit Is Held](#when-every-data-path-permit-is-held). What the client holds
+and what TCP and the broker hold in flight are lost with the connection, as every `NO ACK`
+delivery is. Use an acknowledged mode when the broker must retain unprocessed deliveries.
 
 `ACK SEQUENTIAL` uses a prefetch of one. `ACK PARALLEL MAX n` uses a prefetch of `n` per instance,
 where `n` is in `1..=65535`, the range of AMQP's prefetch field. Each read gathers up to that count,
@@ -2510,6 +2543,28 @@ cannot overtake downstream work from that connection.
 A payload its codec refuses is consumed and acknowledged, and its decode rejection is offered to the
 ingestor's own error arms; see [When The Codec Refuses A
 Payload](#when-the-codec-refuses-a-payload).
+
+#### Messages larger than the client allows
+
+A `RABBITMQ QUEUE` ingestor never holds a message body larger than its client's
+`max_message_size`; see [RabbitMQ client](#rabbitmq-client). A delivery announces the size of its
+body before any of the body arrives. When it announces more than the limit, the client reads the
+body past one frame at a time and keeps none of it. AMQP gives a client no way to decline a body,
+so its bytes still cross the network, at no more than one frame in memory. The message never
+becomes a row, so no error arm sees it, and what happens to it depends on the mode:
+
+- In `ACK SEQUENTIAL` and `ACK PARALLEL`, the instance rejects the delivery without requeue. The
+  broker drops it, or routes it to the queue's dead-letter exchange where one is configured, and
+  never delivers it again. Give the queue a dead-letter exchange to keep such messages.
+- In `MODE NO ACK`, the broker removed the message when it sent it.
+
+Either way, Nervix counts the message in `nervix_ingestor_oversized_payloads_total`, which
+`DESCRIBE INGESTOR` shows, and always reports it as a `LIMIT` failure naming the queue, the body's
+size and the limit, for example `RABBITMQ delivery from queue 'orders' has a body of 307200 bytes,
+larger than the client's max_message_size of 65536 bytes`. The deliveries after it are read as
+usual; one read before it in the same `ACK PARALLEL` batch reaches the graph first. A message the
+broker itself refuses is larger than the broker's own `max_message_size`, which no client can
+raise.
 
 #### Queue verification and broker errors
 
@@ -2564,6 +2619,32 @@ client's `connect_timeout_ms`, 30 seconds when it is left out; the broker certif
 host `addr` names. A connection that fails or runs out of that deadline, including a name that does
 not resolve, cannot start a consumer or acknowledge any deliveries. For how Nervix reports and
 retries these failures, see [queue verification and broker errors](#queue-verification-and-broker-errors).
+
+Every `RABBITMQ QUEUE` ingestor reads `max_message_size` in the client's `INGESTOR` block: the
+largest message body, in bytes, the client assembles for an instance. It is a positive count with
+no default, and `CREATE RABBITMQ QUEUE INGESTOR` refuses a client that does not set it before commit,
+with `missing client config key 'max_message_size' in INGESTOR, required by RABBITMQ QUEUE
+ingestor`. A client used only by emitters needs none, and emitters do not read it. RabbitMQ never
+tells a client its own `max_message_size`, 16 MiB by default since RabbitMQ 4.0.1 and at most 512
+MiB, so choose the limit from the messages the queue carries and the memory the node can give
+them: every delivery an instance holds may be that large, up to `no_ack_buffer_messages` deliveries
+under `NO ACK`, one under `ACK SEQUENTIAL` and `MAX` under `ACK PARALLEL`. A larger message is
+handled as [Messages larger than the client allows](#messages-larger-than-the-client-allows)
+describes.
+
+```plexus
+CREATE RABBITMQ CLIENT orders_broker CONFIG { 'addr' = 'amqp://rabbitmq.example.net:5672' }
+  INGESTOR { 'max_message_size' = 1048576 };
+```
+
+A `RABBITMQ QUEUE` ingestor in `MODE NO ACK` reads `no_ack_buffer_messages` in the client's
+`INGESTOR` block: the most deliveries the client holds for an instance before it stops reading the
+connection, a positive count, 8 when omitted. It reads again once the instance took half of them,
+rounded up, so a window of 1 or 2 wakes the connection for every delivery taken, which reads
+fewer messages per second when the graph, not the broker, is the bottleneck. A larger window keeps
+up with a faster graph, and holds, and loses with a lost connection, that many more deliveries. An
+ingestor in an acknowledged mode ignores the key, because the broker's prefetch window already
+bounds what it sends.
 
 The client's `addr` is an AMQP URI whose scheme is `amqp` or `amqps`, which names a host, and whose
 port, when it names one, is not 0. Lapin would take `localhost` for an address that names no host,
@@ -3089,15 +3170,29 @@ to its subject as it receives a Core one, so either entity reads what either
 
 Every `NATS CLIENT` requires a positive `max_message_size` in its `CONFIG` block. It is the
 maximum byte count of one incoming NATS protocol frame, including the protocol line, headers,
-payload and terminators. The same cap applies during the handshake and after reconnecting.
-Changes to the server's advertised `max_payload` cannot change this receive cap.
-Allow room for those protocol bytes when choosing a limit for a payload near the server's maximum.
+payload and terminators. The same cap applies during the handshake and after reconnecting, and no
+announcement of the server changes it.
 
-If an incoming frame exceeds the cap, the driver closes the connection before reading the whole
-frame. The ingestor stops and reports the required and configured sizes as a client error. To
-resume, correct the server's traffic or the client configuration and restart the ingestor. A
-JetStream delivery that fits this connection cap but exceeds `max_pull_bytes` still follows
-the STREAM delivery rule below.
+Each NATS server announces the largest message it accepts, its `max_payload`, 1 MiB unless its
+operator set another. A server that announces more than the client's `max_message_size` is
+refused. The refusal comes in the greeting of the first connection or of one that replaces a lost
+connection, as after the server restarts with a larger limit, before the client logs in, or in an
+update the server sends on an open connection. The ingestor using the client stops at once and
+reports a client error naming both sizes: `client receive limit exceeded: the peer announced a
+maximum message size of 8388608 bytes, configured maximum is 2097152 bytes`. It opens no further
+connection and does not try again, and the refusal is no record's error: a `NATS STREAM`
+ingestor's unacknowledged deliveries stay with its consumer. A server announcing exactly the
+client's `max_message_size` is accepted, so `'max_message_size' = 1048576` works with a server at
+its default. To resume, bring the client's `max_message_size` and the server's `max_payload` into
+line, then restart the ingestor.
+
+`max_payload` counts a message's headers and payload but not its protocol line, so a message within
+the server's limit can still arrive as a frame above `max_message_size`. Allow room for those
+protocol bytes when choosing a limit for a payload near the server's maximum. If an incoming frame
+exceeds the cap, the driver closes the connection before reading the whole frame. The ingestor
+stops and reports the required and configured sizes as a client error. To resume, correct the
+server's traffic or the client configuration and restart the ingestor. A JetStream delivery that
+fits this connection cap but exceeds `max_pull_bytes` still follows the STREAM delivery rule below.
 
 Both ingestors preserve header order, including repeated names separated by other headers.
 For headers `Trace=one`, `Route=blue`, `Trace=two` in that order, `read_header('Trace')`
@@ -3138,9 +3233,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured |
-| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, closes only that peer's session<br>messages the subscription holds ahead of the host: driver default, 65,536 messages; when full, drops what does not fit without counting it |
+| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>messages the subscription holds ahead of the host: driver default, 65,536 messages; when full, drops what does not fit without counting it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the subscription's flush: unbounded<br>a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered |
-| Driver limits | None declared. |
+| Driver limits | A server that announces a larger max_payload than the client's max_message_size, when a connection opens or later on an open connection, is refused, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [NATS SUBJECT capability and mirror reference](connector-capabilities.md#nats-subject-ingest).
@@ -3238,9 +3333,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`10014`: misconfigured |
-| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, closes only that peer's session<br>deliveries a pull request brought ahead of the host, including the original subject, acknowledgement subject, serialized headers and payload: set by max_pull_bytes; when full, holds back what fills it<br>the pull's inbox subscription, which holds one request's deliveries and two completion statuses: set by ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL; when full, holds back what fills it |
+| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>deliveries a pull request brought ahead of the host, including the original subject, acknowledgement subject, serialized headers and payload: set by max_pull_bytes; when full, holds back what fills it<br>the pull's inbox subscription, which holds one request's deliveries and two completion statuses: set by ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement, negative acknowledgement or terminal acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
-| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The consumer's MaxRequestMaxBytes must be at least max_pull_bytes when it is set.<br>The driver holds at most 2^61 - 1 messages on a 64-bit node, including two completion statuses, so a pull request asks for at most 2^61 - 3 deliveries.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
+| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The consumer's MaxRequestMaxBytes must be at least max_pull_bytes when it is set.<br>The driver holds at most 2^61 - 1 messages on a 64-bit node, including two completion statuses, so a pull request asks for at most 2^61 - 3 deliveries.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release.<br>A server that announces a larger max_payload than the client's max_message_size, when a connection opens or later on an open connection, is refused, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-ingest).
@@ -3377,10 +3472,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | the message a peer is sending, every frame of it with the driver's handle for each frame, per connection: set by max_message_size; when exceeded, closes only that peer's session<br>one message from each connected peer, across unlimited connections: unbounded |
-| Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake: unbounded<br>receiving the next message: unbounded |
-| Driver limits | The driver has no high-water mark or heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
-| Stalled-peer checks | None: no client deadline key bounds a wait. |
+| Buffers | connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once, and one that has not completed its handshake within handshake_timeout_ms is closed then: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the message a peer is sending, every frame of it with the driver's handle for each frame, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session |
+| Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake of a connecting socket: unbounded<br>the ZMTP handshake of a peer a listening socket accepted: `handshake_timeout_ms`; required<br>accepting again after an accept failed for a reason of the listening socket's own, such as running out of file descriptors: node setting `--listener-accept-retry-delay`; at the bound, accepts again<br>receiving the next message: unbounded |
+| Driver limits | The driver has no heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt.<br>A listening socket notices that a peer closed its connection while the ingestor reads, and only then frees the connection's place. |
+| Stalled-peer checks | `STALLED PEER handshake_timeout_ms` |
 
 See the [ZEROMQ PULL capability and mirror reference](connector-capabilities.md#zeromq-pull-ingest).
 <!-- connector-matrix:ingest-zeromq-pull:end -->
@@ -3418,15 +3513,41 @@ taking its message past `max_message_size` loses its connection, and nothing of 
 reaches the ingestor. The socket keeps reading its other peers, and the ingestor reports no error.
 A PUSH peer usually reconnects and sends the same message again, so a message above the limit
 never gets in until the client's `max_message_size` grows. Each connected peer holds at most one
-such message at a time, and the number of connected peers has no limit, as the **Buffers** row
-above declares.
+such message at a time.
 
-The ingestor reads no deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms` bound
-only an emitter's waits. A connecting socket connects when the ingestor starts. The driver retries a
-refused connection on its own, without limit, about 1.4 s after the first refusal and then at most
-about 5.4 s apart, as its driver limits declare, and waits for the peer's ZMTP handshake without a
-deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the ingestor not ready, and the refused
-attempts are not reported as a transient error. Any other failure to bind or connect, such as
+A listening client, one with `'bind' = 'true'`, also sets `max_connections`, the most connections
+its socket holds from the peers that connect to it. The key has no default: `CREATE CLIENT` refuses
+a listening client without it or with a value that is not a positive whole number, and refuses the
+key on a connecting client, which opens its one connection itself. A connection counts from the
+moment the socket accepts it, its handshake included, until it closes. One more is accepted and
+closed at once, before the socket sends it anything, and the driver logs the peer's address and the
+limit at debug level; the peers already connected keep delivering. A ZeroMQ peer connects again by
+itself, libzmq every 100 ms by default, so a refused peer gets in once a place frees. A peer that
+closes its connection gives its place back as soon as the socket notices, which it does while the
+ingestor reads. The socket therefore holds at most `max_connections` messages of
+`max_message_size` bytes, as the **Buffers** row above declares.
+
+A listening client also sets `handshake_timeout_ms`, the time each peer has, from the moment the
+socket accepts its connection, to complete its ZMTP handshake: its greeting and its `READY`
+command. The key has no default: `CREATE CLIENT` refuses a listening client without it or with a
+value that is not a positive whole number of milliseconds, and refuses the key on a connecting
+client, which accepts no peer. A peer that has not completed its handshake by then, such as a port
+scanner, a health check that only opens the port or a hung process, has its connection closed,
+which gives its place back, and the driver logs the peer's address and the timeout at debug level.
+The ingestor keeps reading its other peers meanwhile. Without the bound, a few programs that
+connect and say nothing would hold every place, and every real peer would be closed at once.
+
+When an accept fails for a reason of the listening socket's own, such as the process running out of
+file descriptors, the socket waits the node's `--listener-accept-retry-delay`, the pause every
+listener of the node takes, before it accepts again. An accept that failed because of the arriving
+connection alone, a peer that reset its connection before the socket took it, is retried at once.
+
+The ingestor reads no other deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms`
+bound only an emitter's waits. A connecting socket connects when the ingestor starts. The driver
+retries a refused connection on its own, without limit, about 1.4 s after the first refusal and
+then at most about 5.4 s apart, as its driver limits declare, and waits for the peer's ZMTP
+handshake without a deadline. Until a peer accepts, `DESCRIBE INGESTOR` shows the ingestor not
+ready, and the refused attempts are not reported as a transient error. Any other failure to bind or connect, such as
 another socket holding the address or a host name that does not resolve, is the ingestor's
 transient error. The ingestor then opens a new socket on its [retry cadence](#retry-cadence), the
 node's reconnect policy. A stop or a quiesce change ends a connection attempt that is still waiting.
@@ -3604,7 +3725,7 @@ metadata fields:
 A field the service omits is null. Invalid numeric system attributes fail the read with a typed
 error naming the attribute; they never become zero or null. Timestamps must fit Nervix's signed
 Unix-nanosecond range. `TIMESTAMP AT metadata.sent_at` selects the service's send time for event
-admission and downstream windows. A route may use `WHERE metadata.receive_count >= (2 AS U32)`
+admission and downstream windows. A route may use `WHERE metadata.receive_count >= CAST::<U32>(2)`
 to direct redeliveries to a retry relay. The values remain attached to their exact message through
 ingest grouping and an in-flight receive completed during quiesce.
 
@@ -4153,8 +4274,16 @@ input memory and WebSocket message and frame sizes follow the node's separately 
 [Listener Bounds](node-settings.md#listener-bounds).
 
 In `MODE NO ACK`, admission still answers HTTP 202 without waiting for downstream acknowledgement.
-A codec refusal becomes a decode rejection offered to the ingestor's own error arms; it also
-answers 202.
+A codec refusal becomes a decode rejection offered to the ingestor's own error arms and also
+answers 202. During a planned stop or replacement, an intake closes to new requests first. A
+request it already admitted can finish handing its records to the graph before the ingestor's
+routes stop. The same order applies when a node retries a change.
+
+If Nervix cuts a request during that handoff, for example when an enforced stop ends its wait,
+HTTP answers 503 with `{"outcome":"outcome_unknown","cause":"interrupted"}` while the connection can
+still carry a reply. Some records might already have reached the graph. Retrying the whole request
+can repeat those records.
+
 WebSocket data frames receive no per-frame graph-completion reply in this mode; signaling replies
 still follow their protocol. Under `RESPOND AFTER RESUME`, an unacknowledged HTTP request waits
 until resume, it disconnects, or the intake ends. A request still waiting when the domain stops
@@ -4167,9 +4296,11 @@ permit becomes available. See
 
 Quiesce is enforced independently on every serving node. `REJECT` refuses new requests and
 WebSocket upgrades with 503. A stopped or absent intake refuses new requests too. A route shared
-by unacknowledged ingestors accepts when at least one accepts; it includes `Retry-After` only when
-all refusals supply a delay. When an acknowledged binding participates, success waits for its root;
-a failure after any binding admitted the input is not reported as `not_admitted`.
+by unacknowledged ingestors accepts when at least one accepts and each admitted handoff finishes
+without interruption. A cut handoff makes the HTTP outcome uncertain even when another ingestor
+received its copy. When all bindings refuse admission, the reply includes `Retry-After` only when
+all refusals supply a delay. When an acknowledged binding participates, success waits for its root.
+After any binding admits input, the reply describes the resulting delivery or processing outcome.
 
 Each acknowledged WebSocket connection can hold one frame during a pause, including during
 `ACCEPT DATA`. If it sends another data frame while its first is still buffered, Nervix closes that
@@ -4693,14 +4824,16 @@ permits `INSTANCES PER TRANSPORT PARTITION`. KAFKA TOPIC and PULSAR TOPIC declar
 `PerTransportPartition`, because their transports keep partitions that Nervix observes. NATS
 SUBJECT, RABBITMQ QUEUE, SQS QUEUE and MQTT TOPIC declare `Instances`: their transports have no
 partitions, so their instances compete for the same subject, queue or topic. Polling, connection,
-listener, and client-producer entities declare `Single`.
+listener, and client-producer entities declare `Single`. [Partitioned
+Branches](partitioned-branches.md#instances) describes how instances correspond to parametrizer
+partitions and how placement treats each form.
 
 A transport without partitions is not followed even when an operator splits it into several
 queues, subjects, topics or channels and publishes each key to one of them. Such a layout is a
 convention of the broker configuration or the publishers that Nervix cannot observe: its count
 would only be declared, growth and a key routed to two shards would go unnoticed, and a change has
-no point at which state could move safely. Declare `INSTANCES <n>` and let the parametrizer's
-`PARTITIONS n` divide the keys.
+no point at which state could move safely. Declare `INSTANCES <n>` where the entity accepts it, and
+let the parametrizer's `PARTITIONS n` divide the keys.
 
 `INSTANCES <n>` uses a positive 64-bit count (1 through 18,446,744,073,709,551,615). Before
 placement, Nervix refuses a count whose execution-unit entries cannot be addressed on the target.
@@ -4719,20 +4852,23 @@ contract and partition count. Parametrizer names and retention settings may diff
 route must be parametrized; additional unparametrized routes do not define its partition structure.
 Instance `p` is colocated with partition `p` of every constructed relay. A parametrizer with one
 partition places instance `0` with the relay's `Single` unit and deals it every transport partition.
-Under an [inherited parametrizer](partitioning.md), instance `p` reads exactly the transport
+Under an [inherited parametrizer](partitioned-branches.md#inherited-partitions), instance `p` reads exactly the transport
 partitions of parametrizer partition `p`, so no record crosses a node. Under a parametrizer that
 divides its keys by fingerprint (`PARTITIONS n`), a transport partition still carries keys of every
 parametrizer partition, and a record travels once to its key's partition.
 
 For Pulsar, every subscription type deals partition topics this way: each instance subscribes only
-to the partition topics dealt to it, and an instance dealt none stays idle. Its instances wait,
+to the partition topics dealt to it, and an instance dealt none stays idle. An idle instance reads
+nothing and wakes for nothing until Nervix stops, pauses or replaces it. Its instances wait,
 without reading, until the leader has observed the topic's partitions, and a later change of that
 count deals the partition topics again. An unpartitioned topic is one transport partition, read by
 instance `0`.
 
 For Kafka, `PER TRANSPORT PARTITION` requires `OFFSET BY DOMAIN`. Each unit owns the offsets of the
 topic partitions dealt to its global index, and commits through the originator on that unit's
-primary. Changing a domain-offset ingestor's unit count preserves its recorded positions while
+primary. An `OFFSET BY DOMAIN` unit that starts before the leader has committed the topic's
+partitions for it waits, asking the broker nothing, until its node installs the change that commits
+them, and then reads at once. Changing a domain-offset ingestor's unit count preserves its recorded positions while
 running or stopped. Nervix drains the affected units and prepares their redistributed state on the
 new primaries and replicas before publishing the layout. A failed preparation retains the preceding
 layout. Changing the broker topic's partition set with a fixed instance count retains its existing

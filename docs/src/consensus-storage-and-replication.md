@@ -124,23 +124,36 @@ the tenure and with the node's consensus. A leader cut off before its first entr
 waits until it reaches a quorum or its tenure ends. Reads through an `Observer` keep their contract:
 they return what their node applied, and wait for nothing.
 
-### A Leader's Renewed Lease
+### Waiting To Write
 
-A leader writes only while a majority of the voters has acknowledged it recently: its lease. When
-none has, as for a moment on a slow network, Raft refuses its proposal before appending it, and the
-node still leads. Nothing a waiter on the leadership or on the record observes changes when the
-majority answers again. So a step whose proposal was refused for an unconfirmed lease reads the
-majority acknowledgement its node's Raft reported last, and waits for the leader's renewed lease,
-the `Proposer` operation the move executor's takeover uses.
+The leader can accept a new write while its lease is confirmed. A lease is the period during
+which the leader can record changes after a majority of voters acknowledged it.
+The consensus crate reads the most recent majority acknowledgement from Raft and uses Raft's
+configured lease length. The sole voter in a one-node cluster can write as soon as it leads.
+Unrelated log and heartbeat metrics leave a waiting writer asleep.
 
-Raft publishes the moment of the last majority acknowledgement with every report of its metrics,
-and a later acknowledgement renews the lease. The wait ends once its node holds an acknowledgement
-other than the one it read, which within one tenure is a later one, or at once on a node that alone
-is every voter, whose lease needs no acknowledgement. It grants nothing: a proposal made after it is
-still refused if the lease lapses again in between, and the step then waits again under the
-acknowledgement it read. A step therefore never proposes twice under one acknowledgement. The wait
-has no limit of its own. It ends with the renewal, when its caller gives up, and, as a loss of
-leadership, with the tenure and with the node's consensus.
+The wait returns once the leader has a usable lease in the term the writer was waiting for.
+A writer that was refused can require an acknowledgement newer than the one it used. Raft
+checks again when a write reaches it. The wait ends with loss of the term, Raft shutdown,
+or caller cancellation.
+
+| Why a proposal was refused | What lets the operation continue |
+| --- | --- |
+| Another node leads, a transfer forwards the write, or an election has left the leader unknown | The topology publication reports the next election. A clock move is reconsidered by the node that leads. |
+| The same leader has an unconfirmed lease | A majority replies and confirms its lease in the same term. |
+| The domain is held for a mutation | The committed-state publication lets the clock reconciler see the hold's release. It can keep reconciling other domains. |
+| The retained log stays above its cap for the admission deadline | The store announces a successful removal after recording the new byte count. The same event covers purges and truncations. The waiter reads the current size and retries when it fits. |
+| A voter promotion or another membership change times out | Membership reconciliation follows Raft's progress for the learner. |
+| Raft stops after a storage failure or a fatal write failure | The local wait ends. A new leader or restarted node needs its usual readiness before it proposes. |
+| The state machine returns a response that does not belong to the command | The operation ends with a diagnostic because its outcome is unknown. |
+
+Before it proposes a domain lease acquisition, a backup reads the committed lease and domain
+status together. The store keeps one notification with the latest mutation-lease revision and
+publishes it when the set of leases changes. Command and transaction completion, explicit
+release, and recovery all publish through the same store. An unrelated applied entry, including a
+refused lease acquisition, leaves that notification unchanged. The domain status notification
+also lets a waiting backup see when a stop finishes or is withdrawn. The backup's cut deadline
+limits these waits and any wait for log room before it proposes.
 
 ### Storage Working Sets
 
@@ -215,6 +228,13 @@ the same eligibility decision to avoid cleanup proposals while every aged tombst
 application rechecks it so a proposal cannot race a newly admitted consumer. Once the last consumer
 finishes, the original terminal timestamp determines eligibility, without an additional window.
 
+Each revision keeps three indexes of its transactions in memory: open transactions by inactivity
+deadline, the transactions whose commit is in progress, and finished transactions by the instant
+each finished. Every mutation keeps them in step with the records and loading rebuilds them, so
+they add nothing to the stored shape. The leader reads its due expiries, recoveries and removals
+from them, so a pass costs the transactions that are committing or due, never every open
+transaction or retained tombstone.
+
 Transaction application completion persists the actual quiescence history and actual effects in
 the same applied state-machine boundary that changes the step from applying to applied or failed.
 Recovery therefore sees ordered requested, confirmed, failed or uncertain, and released outcomes
@@ -226,20 +246,21 @@ buffers, and handoff bytes remain volatile data-plane state.
 
 Restore checkpoint reclamation borrows the applied state through `with_restore_state_reclamation`
 and retains its read guard across node-local bounded storage deletion. Its caller takes the
-checkpoint installation barrier after this guard, in the same order as staging and publication.
-The retention view keeps the current generation of every applying restore and any generation
-ahead of the applied log; without an applied log it keeps all generations. Leadership and lease
-expiry alone do not end an applying execution's retry lifetime. Terminal, expired, missing or
-superseded executions no longer retain an applied unpublished generation. The runtime store
-protects its selected durable publication independently. Within the selected initial or restored namespace, the store
-retains only chunk sets referenced by the same view's segmented header and exact checkpoint
-revision; segmented or inline replacement, header purge and incomplete unpublished revisions
-permit bounded chunk deletion. Snapshot retention
-preserves preexisting readers, while the installation barrier serializes ordinary, replica and
-ownership writes with cleanup. This adds no consensus record or log
-mutation and never removes a replicated incomplete-installation gate. Because the sweep holds that
-read guard for its whole duration, as staging and publication jobs do, the node publishes its next
-applied revision only after the job finishes. See [Restore Staging
+checkpoint installation barrier after this guard, in the same order as staging and publication. The
+retention view keeps the current generation of every applying restore and any generation ahead of
+the applied log; without an applied log it keeps all generations. Leadership and lease expiry alone
+do not end an applying execution's retry lifetime. Terminal, expired, missing or superseded
+executions no longer retain an applied unpublished generation. The runtime store protects its
+selected durable publication independently. Within the selected initial or restored namespace, the
+store retains only chunk sets referenced by the same view's segmented header and exact checkpoint
+revision; segmented or inline replacement, header purge and incomplete unpublished revisions permit
+bounded chunk deletion. Snapshot retention preserves preexisting readers, while the installation
+barrier serializes ordinary, replica and ownership writes with cleanup. This adds no consensus
+record or log mutation and never removes a replicated incomplete-installation gate. Because the
+sweep holds that read guard for its whole duration, as staging and publication jobs do, the node
+publishes its next applied revision only after the job finishes. A targeted reclamation of released
+chunk sets reads no consensus state and takes no such guard: it checks the store's own selected
+publication, holds and headers under the installation barrier. See [Restore Staging
 Maintenance](backup-and-restore-architecture.md#restore-staging-maintenance) for the node-local
 cleanup boundary, and [Backup And
 Restore](backup-and-restore.md#restore-checkpoint-storage-quota-and-metrics) for the quota and its
@@ -277,6 +298,16 @@ acknowledged early. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
 The leader keeps one ordered append stream to each follower. That stream uses the replication pool;
 heartbeats and leadership probes use a separate management connection so a slow or flow-controlled
 log transfer cannot consume the path that maintains the leader lease.
+
+When the leader cannot reach a follower, OpenRaft pauses before it replicates to that follower
+again: 200 milliseconds at first, doubling to one second, set by `--raft-replication-backoff` and
+`--raft-replication-backoff-maximum`. OpenRaft sleeps that pause itself, and only the end of the
+replication stream cuts it short: the adapter supplies the series of pauses and cannot end one
+that has started. The return of the follower's link therefore does not end the pause, unlike a
+request the interconnect sends again ([Sending A Request
+Again](./interconnect.md#sending-a-request-again)), and copying to a follower whose connection
+returns resumes at most one pause later. It is the one retry towards another node that keeps its own
+settings, a declared retry of the library.
 
 Before opening an append stream, the network adapter consumes the caller's first request. OpenRaft
 applies its retry delay and cancellation while producing that input; even an immediate local
@@ -514,13 +545,28 @@ A node starts one snapshot after either of these thresholds is crossed:
 Only a completed snapshot permits covered log entries to be purged. By default the node retains the
 newest 1,000 covered entries or 64 MiB of covered suffix, whichever bound is reached first. Entries
 newer than the snapshot remain regardless of those settings. A failed or unfinished build therefore
-does not remove the log needed to recover. On every retention pass, the retention boundary scan
-walks back from the snapshot index until it reaches either bound, reading each covered entry it
-passes, as Commands work ([Storage Working Sets](#storage-working-sets)).
+does not remove the log needed to recover. The retention boundary scan walks back from the snapshot
+index until it reaches either bound, reading each covered entry it passes, as Commands work
+([Storage Working Sets](#storage-working-sets)).
+
+Retention acts when the log changes and never on a schedule. The ordered storage operation that
+changes a counter announces the change: the append whose bytes take the count since the completed
+snapshot from below the byte threshold to it announces the crossing, and every purge and truncation
+that removes entries announces the removal once it has recorded the bytes the log retains. Other
+appends announce nothing and take no lock. The retention task waits for the crossing, for a removal
+and for Raft's snapshot progress, which changes only when a snapshot completes, and ends when Raft
+stops. It asks for a snapshot once the byte threshold is reached, at most once per completed
+snapshot, and runs the boundary scan only after a snapshot completed or a removal finished, because
+nothing else changes the covered suffix; an idle node runs none. Announcements that arrive while a
+pass runs cost one more pass. A snapshot or purge request fails only once Raft has stopped, and Raft
+defers a purge that a replication stream still reads and performs it itself. A scan that cannot read
+the log, which only a device error or corrupt data causes, is reported and runs again at the next
+snapshot or removal.
 
 When `retained_bytes` is already above the 1 GiB admission cap, a new control-plane mutation waits
-up to 30 seconds for snapshotting and purge to reclaim space. If it remains above the cap, the write
-fails with:
+up to 30 seconds for snapshotting and purge to reclaim space. It subscribes to the store's removal
+announcements before it reads the retained bytes, and proposes as soon as a removal leaves them at
+or under the cap. If it remains above the cap, the write fails with:
 
 ```text
 the retained raft log holds <retained> bytes against a <cap>-byte cap and did not reclaim within 30s
@@ -629,10 +675,26 @@ withdrawing one that does not stand changes nothing. A verdict ends in the same 
 that replaces its run's record with a new run's, or that removes the record when the node's
 admission is fenced.
 
+The store's placement-input watch keeps one applied index. After the durable write, the store
+publishes its final index if an entry in that range changed a cordon, node record or loss verdict.
+It also publishes the index on store open and snapshot installation. Callers subscribe before
+reading the current state. A burst coalesces into the latest published index, and a no-op command
+or a write to an unrelated record does not notify this watch.
+
+Three more watches each keep the applied index of the last publication that changed what they
+announce: a command execution that was admitted, advanced, finished, expired or reclaimed; what
+restore staging retention reads, a domain's restore installation or whether the execution of a
+restore that is installing still applies; and the committed cluster parameters. The store derives
+them when it publishes a revision, by comparing the persistent record maps' tree roots, the few
+installations and the parameter record with the revision it replaces, so deriving them costs the
+same at any state size. A mutation that leaves equal contents can still announce, which costs a
+waiter one extra read. Callers subscribe before reading, and a burst coalesces in the same way.
+
 The current emitter Models carry explicit key expressions, source-partition routing and
-expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_9bc57d4788494c65_logs`, `raft_9bc57d4788494c65_meta`, `raft_9bc57d4788494c65_state` and
-`raft_9bc57d4788494c65_snapshots`, named by the stored-shape marker `9bc57d4788494c65` ([Keyspace
+expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
+construction. The dedicated database owns exactly four current keyspaces:
+`raft_e78ae180466e9dc9_logs`, `raft_e78ae180466e9dc9_meta`, `raft_e78ae180466e9dc9_state` and
+`raft_e78ae180466e9dc9_snapshots`, named by the stored-shape marker `e78ae180466e9dc9` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -640,8 +702,7 @@ validates their complete pair before returning the record. The parameters also c
 group, payload unfold policy and UDF compile budget. Their durations use validated, lossless seconds
 and nanoseconds projections so ordinary Raft records keep their inline footprint bound. Admitted node
 capabilities carry runtime capacities, the local relay and replica cadences and the threshold at
-which a stop still under way is reported. They also carry the control-plane cadences, among
-them the domain clock's authority retry, the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
+which a stop still under way is reported. They also carry the control-plane cadences and the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
 size of the volume that holds the node's database directory.
 This namespace also includes durable cluster identity rotation and activation release operations.
 It identifies the current Model and stored transaction statement layouts, including
@@ -679,7 +740,8 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 85. The state carries the outcome a `CANCEL` or
+requires the current `ClusterState` encoding, 98. Stored expressions carry the conversion function
+and its optional written result type. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response
@@ -961,7 +1023,8 @@ follower's applied log and the public catch-up samples to distinguish repeated c
 from a stream that stalled. Invalid or foreign batches appear at `debug`; a stalled generation
 reports that the stream neither answered nor accepted bytes for its idle bound, five seconds by
 default. Snapshot requests
-caused by the byte threshold appear at `info`, and byte-retention purge requests appear at `debug`.
+caused by the byte threshold appear at `info`, byte-retention purge requests appear at `debug`, and
+a covered-suffix scan that cannot read the log appears at `warn`.
 
 ## Tuning
 
@@ -1070,6 +1133,30 @@ Backup archives carry the source UUID as display metadata. They carry no private
 state, and restore retains the target cluster's identity. Rebuilding from an archive is a clone;
 recovering a licensed installation requires an administrative transfer to the rebuilt cluster.
 [Backup And Restore](backup-and-restore.md#what-a-restore-recreates) owns that archive contract.
+
+## The Continuation Secret
+
+The applied state owns at most one continuation secret: 256 random bits under a nonzero generation,
+from which every node derives the keys that seal its [state inspection
+continuations](state-inspection.md#sealing). The secret lives at state key `S`, only in the
+consensus store, its snapshots and memory. Its bytes clear when the record is dropped, and its
+diagnostics show the generation only. No `DESCRIBE`, log line, metric, settings report or backup
+archive carries it, so a restored cluster keeps sealing with its own.
+
+`InstallContinuationSecret` installs the first secret, under generation 1. The leader's maintenance
+proposes it whenever the committed state holds none, as a newly formed cluster's does, and the first
+committed secret wins: a later proposal changes nothing and its unused bytes are dropped.
+`RotateContinuationSecret` replaces the secret under the next generation for the applying `ROTATE
+CONTINUATION SECRET` execution it names, and records that generation in the execution's effect in
+the same write. A second proposal of the same rotation, by a leader that resumed the execution,
+changes nothing, and one whose execution is not an applying rotation is refused with
+`ContinuationSecretExecutionMissing`. Both commands draw their bytes from the cryptography boundary
+before proposing, so applying them reads no randomness and every node applies the same secret. Their log
+entries and the applied record carry the bytes; their labels and the record's diagnostics never do.
+
+Recovery reads the singleton with the rest of the applied state, and snapshot installation carries
+it like every other keyed record, so a restart, a leader transfer or a joining node keeps the secret
+its cluster committed.
 
 ## Licensing Record
 

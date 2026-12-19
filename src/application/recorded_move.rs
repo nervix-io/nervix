@@ -581,11 +581,15 @@ impl SessionServiceImpl {
                 TakeoverAttempt::TookOver => break,
                 TakeoverAttempt::LeaseUnconfirmed => {
                     // Read after the refusal, so a write is never proposed twice under one
-                    // acknowledgement.
-                    let refused = self.inner.consensus.lease_acknowledgement();
+                    // acknowledgement: a lease the refusal found unconfirmed reads as none, and
+                    // one renewed since is waited past.
+                    let refused = self.inner.consensus.current_writable_tenure();
                     nervix_primitives::select! {
                         _ = self.inner.drain_support_shutdown.cancelled() => {}
-                        renewed = self.inner.consensus.renewed_lease(&tenure, &refused) => {
+                        renewed = self.inner.consensus.wait_for_write_after_refusal(
+                            tenure.term(),
+                            refused.as_ref(),
+                        ) => {
                             renewed.discarded(
                                 "a tenure that ended is read from the leadership right below",
                             );

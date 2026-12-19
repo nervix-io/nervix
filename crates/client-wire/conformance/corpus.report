@@ -463,6 +463,8 @@ FRAME server_emitter_opened.nxsm
 REPLY 22 EMITTER_OPENED domain=tenant emitter=app_output generation=4 contract=0707070707070707070707070707070707070707070707070707070707070707 window=parallel:8 ack_timeout=30000000000 retry=100000000/1000000000 granted=8/4194304 max_batch=1048576/16 message=str:636f6e73756d6572206174746163686564
 FIELD order_id U64 required public
 FIELD card STRING nullable sensitive
+FRAME server_emitter_refused.nxsm
+REPLY 22 EMITTER_REFUSED refusal=EndpointUnavailable recovery=Announced message=str:656d697474657220276170705f6f757470757427206973206e6f742072756e6e696e67206f6e206e6f64652d32
 FRAME server_emitter_settled.nxsm
 REPLY 24 EMITTER_SETTLED disposition=Confirmed message=str:
 FRAME server_ingestor_closed.nxsm
@@ -472,7 +474,9 @@ REPLY 19 INGESTOR_OPENED domain=tenant ingestor=orders_in generation=18446744073
 FIELD order_id U64 required public
 FIELD card STRING nullable sensitive
 FRAME server_ingestor_refused.nxsm
-REPLY 19 INGESTOR_REFUSED refusal=SchemaMismatch message=str:6669656c6420276361726427206469666665727320696e2073656e7369746976697479
+REPLY 19 INGESTOR_REFUSED refusal=SchemaMismatch recovery=Retry message=str:6669656c6420276361726427206469666665727320696e2073656e7369746976697479
+FRAME server_leader_write_ready.nxsm
+EVENT LEADER_WRITE_READY
 FRAME server_notice_cluster_parameters.nxsm
 EVENT NOTICE level=Info kind=ClusterParameters message=str:636c757374657220706172616d657465727320636f6d6d6974746564206174207265766973696f6e2033
 FRAME server_notice_control_plane.nxsm
@@ -495,6 +499,8 @@ FRAME server_producer_credit_too_large.nxsm
 REPLY 27 PRODUCER_CREDIT not_granted refusal=BatchTooLarge message=str:61206261746368206f662070726f64756365722031392063617272696573206174206d6f73742031303438353736206279746573
 FRAME server_producer_ended.nxsm
 EVENT PRODUCER_ENDED producer=19 reason=Relocated message=str:696e676573746f7220276f72646572735f696e27206d6f76656420746f206e6f64652d32
+FRAME server_refused_open_available.nxsm
+EVENT REFUSED_OPEN_AVAILABLE kind=Consumer request=22
 FRAME server_rejected.nxsm
 REPLY 5 REJECTED InvalidRequest field=SubscribeRequest.subscription_type message=str:60537562736372696265526571756573742e737562736372697074696f6e5f7479706560206973207265717569726564
 FRAME server_request_progress.nxsm
@@ -545,7 +551,7 @@ KEY tenant STRING required public
 KEY region U16 nullable public
 KEY token STRING required sensitive
 FRAME server_subscription_refused.nxsm
-REPLY 26 SUBSCRIBE_REFUSED refusal=RelayNotFound message=str:73747265616d20276f72646572732720646f6573206e6f7420657869737420696e20646f6d61696e202774656e616e7427
+REPLY 26 SUBSCRIBE_REFUSED refusal=RelayNotFound recovery=Retry message=str:73747265616d20276f72646572732720646f6573206e6f7420657869737420696e20646f6d61696e202774656e616e7427
 DIAGNOSTIC span=none message=str:73747265616d20276f726465727327206e6f7420666f756e64
 FRAME server_suggest.nxsm
 REPLY 8 SUGGEST status=Ready continuation=next-page

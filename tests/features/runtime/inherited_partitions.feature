@@ -136,6 +136,124 @@ Feature: Parametrizers inherit their external producers' partitions
       | 1            | 16 INHERITED | 16        | 1      | 7               | 12, 13, 14, 15 |
       | 3            | 16 INHERITED | 16        | 3      | 7               | 12, 13, 14, 15 |
 
+  # Relocation is topology-specific: a unit moves onto another node.
+  Scenario: RELOCATE moves the published partitions of an inherited parametrizer with their reader instances
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "inherited_input_{{test_id}}" exists with 12 partitions
+    And Kafka topic "inherited_output_{{test_id}}" exists with 12 partitions
+    And Kafka topic "inherited_output_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker
+        CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR inherited_reader
+        FROM broker TOPIC 'inherited_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER inherited_writer FROM events INSTANCES PER PARTITION
+        TO broker TOPIC 'inherited_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" every instance of ingestor "inherited_reader" reports running and ready on its scheduled owner
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status lists 12 partitions of relay "events" on 3 distinct owners
+    And the owner of every partition of relay "events" is saved with placeholder prefix "before"
+    And a partition owner of relay "events" other than placeholder "before_3" is saved as placeholder "destination"
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY events PARTITION 3 ONTO NODE {{destination}} IGNORE PREFERENCES;
+      DESCRIBE RELOCATION RELAY events PARTITION 3 ONTO NODE {{destination}} IGNORE PREFERENCES;
+      """
+    Then the last command output contains
+      """
+      kind=relay name=events unit=partition:3
+      """
+    And the last command output contains
+      """
+      owner={{destination}} moves=no
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the owner of every partition of relay "events" is saved with placeholder prefix "after"
+    And placeholder "after_3" equals placeholder "destination"
+    And placeholder "after_7" equals placeholder "before_7"
+    And the last cluster status colocates every instance of ingestor "inherited_reader" with the corresponding partition of relay "events"
+    And the last cluster status colocates every instance of emitter "inherited_writer" with the corresponding partition of relay "events"
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY events ONTO NODE {{destination}} IGNORE PREFERENCES;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status lists 12 partitions of relay "events" on 1 distinct owners
+    And the last cluster status lists 12 instances of ingestor "inherited_reader" on 1 distinct owners
+    And the last cluster status colocates every instance of ingestor "inherited_reader" with the corresponding partition of relay "events"
+    When Kafka message is published to topic "inherited_input_{{test_id}}" partition 3
+      """
+      {"tenant":"alpha","seq":1}
+      """
+    And Kafka message is published to topic "inherited_input_{{test_id}}" partition 7
+      """
+      {"tenant":"beta","seq":2}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"alpha","seq":1} | none       | 3         |
+      | {"tenant":"beta","seq":2}  | none       | 7         |
+
+    # The benchmark uses a counted emitter to put one branch across a server-to-server link
+    # while keeping its reader and relay together. Check that layout and its Kafka output.
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER KAFKA TOPIC EMITTER inherited_writer SET INSTANCES 12;
+      RELOCATE EMITTER inherited_writer INSTANCE 3 ONTO NODE {{before_3}} IGNORE PREFERENCES;
+      RELOCATE EMITTER inherited_writer INSTANCE 7 ONTO NODE {{destination}} IGNORE PREFERENCES;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status colocates every instance of ingestor "inherited_reader" with the corresponding partition of relay "events"
+    And the owner of every partition of relay "events" is saved with placeholder prefix "relay_owner"
+    And the owner of every instance of emitter "inherited_writer" is saved with placeholder prefix "writer_owner"
+    And placeholder "relay_owner_3" equals placeholder "destination"
+    And placeholder "writer_owner_3" equals placeholder "before_3"
+    And placeholder "relay_owner_7" equals placeholder "destination"
+    And placeholder "writer_owner_7" equals placeholder "destination"
+    And within "60s" every instance of emitter "inherited_writer" reports running on its scheduled owner
+    When Kafka message is published to topic "inherited_input_{{test_id}}" partition 3
+      """
+      {"tenant":"alpha","seq":2}
+      """
+    And Kafka message is published to topic "inherited_input_{{test_id}}" partition 7
+      """
+      {"tenant":"beta","seq":3}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"alpha","seq":2} | none       | 3         |
+      | {"tenant":"beta","seq":3}  | none       | 7         |
+
   Scenario Outline: An HTTP producer cannot parametrize rows by an inherited parametrizer
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -193,7 +311,7 @@ Feature: Parametrizers inherit their external producers' partitions
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA positioned_event PARAMETRIZED BY by_tenant;
-      CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_addr}}' };
+      CREATE PULSAR CLIENT broker CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
       CREATE KAFKA CLIENT downstream CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE PULSAR TOPIC INGESTOR inherited_reader
         FROM broker TOPIC 'inherited_pulsar_{{test_id}}'
@@ -273,8 +391,9 @@ Feature: Parametrizers inherit their external producers' partitions
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_events_key (seq I64);
       CREATE DEDUPLICATOR distinct_events FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM unique_events INSTANCES PER PARTITION
         TO broker TOPIC 'growing_output_{{test_id}}'
@@ -393,8 +512,9 @@ Feature: Parametrizers inherit their external producers' partitions
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA distinct_events_key (seq I64);
       CREATE DEDUPLICATOR distinct_events FROM events
-        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA distinct_events_key INHERIT seq MAX TIME 10m PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER inherited_writer FROM unique_events INSTANCES PER PARTITION
         TO broker TOPIC 'growing_output_{{test_id}}'

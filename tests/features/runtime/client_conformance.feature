@@ -164,8 +164,8 @@ Feature: Cross-language client conformance
               i16v = message.i16v,
               u32v = message.u32v,
               i32v = message.i32v,
-              u64v = coalesce(message.u64v, 0 AS U64),
-              i64v = coalesce(message.i64v, 0 AS I64),
+              u64v = coalesce(message.u64v, CAST::< U64 >(0)),
+              i64v = coalesce(message.i64v, CAST::< I64 >(0)),
               f32v = message.f32v,
               f64v = message.f64v,
               flag = message.flag,
@@ -175,8 +175,8 @@ Feature: Cross-language client conformance
               maybe = nullif(message.maybe, -1),
               secret = concat(message.secret, ''),
               wait = CASE message.id
-                WHEN 1 AS U32 THEN 106751d 23h 47m 16s 854ms 775us 807ns
-                WHEN 2 AS U32 THEN 0s
+                WHEN CAST::< U32 >(1) THEN 106751d 23h 47m 16s 854ms 775us 807ns
+                WHEN CAST::< U32 >(2) THEN 0s
                 ELSE 1ns
               END
           PARAMETRIZED BY by_tenant
@@ -342,7 +342,7 @@ Feature: Cross-language client conformance
       | c++     | 1            |
       | c++     | 3            |
 
-  Scenario Outline: A <runtime> client reads the cause, message and retry wait of a restoration refused for now
+  Scenario Outline: A <runtime> client reads the cause, message and typed wait of a restoration refused for now
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -362,7 +362,7 @@ Feature: Cross-language client conformance
       """
       SUBSCRIBED
       INTERRUPTED
-      RESTORATION cause=unavailable message=the serving node could not open the subscription now wait=positive
+      RESTORATION cause=unavailable message=the serving node could not open the subscription now wait=retry after=positive
       CHECKS ok
       PASS
       """

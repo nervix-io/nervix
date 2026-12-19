@@ -16,42 +16,63 @@ use nervix_client_wire::{
     CloseEmitterOutcome, CloseEmitterRequest, ConsumerId, EmitterBatchDecision,
     EmitterBatchReceived, EmitterCloseDisposition, EmitterOpenRefusal, EmitterOpened,
     EmitterSettlement, OpenEmitterDisposition, OpenEmitterOutcome, OpenEmitterRequest,
-    ReadEmitterBatchOutcome, ReadEmitterBatchRequest, ReadEmitterDisposition, ReplyBody, RequestId,
-    SettleEmitterBatchOutcome, SettleEmitterBatchRequest,
+    ReadEmitterBatchOutcome, ReadEmitterBatchRequest, ReadEmitterDisposition, RefusedOpenAvailable,
+    RefusedOpenKind, ReplyBody, RequestId, SettleEmitterBatchOutcome, SettleEmitterBatchRequest,
 };
+use nervix_interconnect::{ClientEndpoint, ClientEndpointEntity};
 use nervix_models::{
     ClientEndpointContract, CreateEmitter, DomainStatus, EmitterEntity, FlushPolicy,
     MAX_CLIENT_CONSUMERS_PER_SESSION, SchemaField,
 };
 use nervix_primitives::sync::{
-    Arc, Mutex as AsyncMutex, StdArc, StdWeak,
+    Arc, StdArc, StdWeak,
     atomic::{AtomicBool, Ordering},
     blocking::Mutex,
-    mpsc,
+    watch,
 };
 use tracing::debug;
 
-use super::{QueuedReply, SessionShared};
+use super::{
+    QueuedReply, SessionShared,
+    refused_opens::{EndpointRefusalCause, RefusalWatch, RegisteredOpen},
+};
 use crate::{
-    application::client_consumers::{ConsumerDelivery, ConsumerOpenFailure, ConsumerResponder},
+    application::client_consumers::{ConsumerDeliveries, ConsumerOpenFailure, ConsumerResponder},
     runtime::{ClientEmitterAnswer, ClientEmitterRefusal},
 };
 
 /// Why an open attached no consumer.
 enum AttachFailure {
-    /// The open was refused, with the reason and message its client receives.
+    /// The open was refused, with the reason and message its client receives and, for a refusal
+    /// that can pass, what the session announces it after.
     Refused {
         refusal: EmitterOpenRefusal,
         message: String,
+        /// Boxed, since a cause that names a link carries that link's subscription.
+        cause: Option<Box<EndpointRefusalCause>>,
     },
-    /// The session ended while the open waited for room for the consumer's window on its serving
-    /// node, which withdrew it. No consumer was attached, and no one is left to answer.
+    /// The session ended while the open waited for the node that executes the emitter to attach
+    /// the consumer, which withdrew it. No consumer was attached, and no one is left to answer.
     SessionEnded,
 }
 
-impl From<(EmitterOpenRefusal, String)> for AttachFailure {
-    fn from((refusal, message): (EmitterOpenRefusal, String)) -> Self {
-        Self::Refused { refusal, message }
+impl AttachFailure {
+    /// A refusal nothing announces: opening again cannot cure it, or nothing can say when it can.
+    fn refused(refusal: EmitterOpenRefusal, message: &str) -> Self {
+        Self::Refused {
+            refusal,
+            message: message.to_string(),
+            cause: None,
+        }
+    }
+
+    /// A refusal the session announces once `cause` has passed.
+    fn passing(refusal: EmitterOpenRefusal, message: String, cause: EndpointRefusalCause) -> Self {
+        Self::Refused {
+            refusal,
+            message,
+            cause: Some(Box::new(cause)),
+        }
     }
 }
 
@@ -65,11 +86,13 @@ struct ConsumerState {
     open: HashMap<ConsumerId, Arc<AttachedConsumer>>,
     held_count: usize,
     held_bytes: u64,
+    /// Changes whenever a consumer returns the room it held of the session's limits.
+    released: watch::Sender<()>,
 }
 
 struct AttachedConsumer {
     responder: ConsumerResponder,
-    deliveries: AsyncMutex<mpsc::UnboundedReceiver<ConsumerDelivery>>,
+    deliveries: ConsumerDeliveries,
     closed: AtomicBool,
     _capacity: ConsumerCapacityReservation,
 }
@@ -91,6 +114,7 @@ impl Drop for ConsumerCapacityReservation {
             let mut state = state.lock();
             state.held_count -= 1;
             state.held_bytes -= self.bytes;
+            state.released.send_replace(());
         }
     }
 }
@@ -124,6 +148,12 @@ impl SessionConsumers {
         Ok(ClientEndpointContract::from_digest(
             *hasher.finalize().as_bytes(),
         ))
+    }
+
+    /// Subscribes to the consumers of the session returning their room. Subscribe before an open
+    /// reserves room, so a release while it is judged wakes the wait.
+    pub(super) fn subscribe_released(&self) -> watch::Receiver<()> {
+        self.state.lock().released.subscribe()
     }
 
     fn reserve(
@@ -160,6 +190,9 @@ impl SessionConsumers {
         let consumer = ConsumerId::opened_by(request_id);
         let domain = open.domain.clone();
         let emitter = open.emitter.clone();
+        // Every input a refusal's cause can read is subscribed to before the open is judged.
+        let inputs = shared.endpoint_refusal_inputs(self.subscribe_released());
+        let mut watch = None;
         let outcome = match self.attach(shared, consumer, open, in_transaction).await {
             Ok(opened) => {
                 debug!(
@@ -173,16 +206,35 @@ impl SessionConsumers {
                     message: "consumer attached".to_string(),
                 }
             }
-            Err(AttachFailure::Refused { refusal, message }) => {
+            Err(AttachFailure::Refused {
+                refusal,
+                message,
+                cause,
+            }) => {
+                watch = match cause {
+                    Some(cause) => {
+                        let passed = Box::pin(inputs.passed(*cause, shared.service.clone()));
+                        let available = RefusedOpenAvailable {
+                            kind: RefusedOpenKind::Consumer,
+                            request_id,
+                        };
+                        shared
+                            .refused_opens
+                            .register(RegisteredOpen::Consumer, available, passed)
+                    }
+                    None => None,
+                };
+                let recovery = RefusalWatch::recovery(watch.as_ref());
                 debug!(
                     domain = domain.as_str(),
                     emitter = emitter.as_str(),
                     refusal = ?refusal,
+                    ?recovery,
                     message = message.as_str(),
                     "a consumer open was refused"
                 );
                 OpenEmitterOutcome {
-                    disposition: OpenEmitterDisposition::Refused(refusal),
+                    disposition: OpenEmitterDisposition::Refused { refusal, recovery },
                     message,
                 }
             }
@@ -191,14 +243,19 @@ impl SessionConsumers {
                     domain = domain.as_str(),
                     emitter = emitter.as_str(),
                     %consumer,
-                    "a consumer open was withdrawn: its session ended while it waited for memory"
+                    "a consumer open was withdrawn: its session ended while it waited for the \
+                     node that executes its emitter"
                 );
                 return;
             }
         };
-        let announced = shared
-            .finish_with(request_id, ReplyBody::OpenEmitter(outcome))
-            .await;
+        let announced = SessionShared::finish_refused(
+            shared,
+            request_id,
+            ReplyBody::OpenEmitter(outcome),
+            watch,
+        )
+        .await;
         if !matches!(announced, QueuedReply::Reply) {
             self.close_handle(consumer);
         }
@@ -211,10 +268,7 @@ impl SessionConsumers {
         open: OpenEmitterRequest,
         in_transaction: bool,
     ) -> Result<EmitterOpened, AttachFailure> {
-        let refuse = |refusal, message: &str| AttachFailure::Refused {
-            refusal,
-            message: message.to_string(),
-        };
+        let refuse = AttachFailure::refused;
         if in_transaction {
             return Err(refuse(
                 EmitterOpenRefusal::InTransaction,
@@ -223,9 +277,10 @@ impl SessionConsumers {
         }
         let service = &shared.service;
         let parameters = service.available_cluster_parameters().map_err(|error| {
-            (
+            AttachFailure::passing(
                 EmitterOpenRefusal::EndpointUnavailable,
                 format!("{error:#}"),
+                EndpointRefusalCause::NodeNotReady,
             )
         })?;
         let maximum_bytes = parameters.client_consumer_session_bytes();
@@ -236,9 +291,10 @@ impl SessionConsumers {
             ));
         }
         if !service.inner.runtime_admission.is_admitted() {
-            return Err(refuse(
+            return Err(AttachFailure::passing(
                 EmitterOpenRefusal::EndpointUnavailable,
-                "the serving node is catching up with committed domain state",
+                "the serving node is catching up with committed domain state".to_string(),
+                EndpointRefusalCause::NodeNotReady,
             ));
         }
         let Some(domain_state) = service.inner.consensus.current_domain(&open.domain).await else {
@@ -257,9 +313,10 @@ impl SessionConsumers {
             .emitter_target_from_schedule(&open.domain, &open.emitter)
             .await
             .map_err(|error| {
-                refuse(
+                AttachFailure::passing(
                     EmitterOpenRefusal::EndpointUnavailable,
-                    &format!("emitter target could not be inspected: {error:#}"),
+                    format!("emitter target could not be inspected: {error:#}"),
+                    EndpointRefusalCause::Schedule,
                 )
             })?;
         let Some((model, scheduled)) = target else {
@@ -274,21 +331,32 @@ impl SessionConsumers {
                 "emitter has an external emitter",
             ));
         }
-        let Some(owner) = scheduled.placed().execution_node() else {
-            return Err(refuse(
+        let Some(owner) = scheduled.placed().execution_node().cloned() else {
+            return Err(AttachFailure::passing(
                 EmitterOpenRefusal::EndpointUnavailable,
-                "emitter has no execution owner",
+                "emitter has no execution owner".to_string(),
+                EndpointRefusalCause::Schedule,
             ));
         };
-        let contract = self.endpoint_contract(model, &open.expected_fields)?;
+        let contract = self
+            .endpoint_contract(model, &open.expected_fields)
+            .map_err(|(refusal, message)| {
+                AttachFailure::passing(refusal, message, EndpointRefusalCause::Schedule)
+            })?;
         let capacity = self
             .reserve(open.limits.bytes.get(), maximum_bytes)
-            .map_err(|why| (why, "session consumer budget is full".to_string()))?;
+            .map_err(|why| {
+                AttachFailure::passing(
+                    why,
+                    "session consumer budget is full".to_string(),
+                    EndpointRefusalCause::SessionCapacity,
+                )
+            })?;
         let attached = service
             .inner
             .client_consumers
             .open(
-                owner,
+                &owner,
                 open.domain.clone(),
                 open.emitter.clone(),
                 open.expected_fields.clone(),
@@ -296,10 +364,44 @@ impl SessionConsumers {
                 shared.ended(),
             )
             .await;
+        let endpoint = ClientEndpoint {
+            domain: open.domain.clone(),
+            entity: ClientEndpointEntity::Emitter(open.emitter.clone()),
+        };
         let attached = match attached {
             Ok(value) => value,
+            Err(ConsumerOpenFailure::Refused(EmitterOpenRefusal::EndpointUnavailable)) => {
+                return Err(AttachFailure::passing(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                    format!("emitter is not running on node '{owner}' right now"),
+                    EndpointRefusalCause::EndpointNotExecuting { owner, endpoint },
+                ));
+            }
             Err(ConsumerOpenFailure::Refused(why)) => {
                 return Err(refuse(why, "consumer could not attach to this emitter"));
+            }
+            Err(ConsumerOpenFailure::LinkEnded(link)) => {
+                return Err(AttachFailure::passing(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                    format!(
+                        "the stream to node '{owner}', which runs the emitter, ended before it \
+                         answered"
+                    ),
+                    EndpointRefusalCause::LinkFailed {
+                        owner,
+                        endpoint,
+                        link,
+                    },
+                ));
+            }
+            Err(ConsumerOpenFailure::Unanswered) => {
+                return Err(AttachFailure::passing(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                    format!(
+                        "node '{owner}', which runs the emitter, did not answer the open in time"
+                    ),
+                    EndpointRefusalCause::EndpointNotExecuting { owner, endpoint },
+                ));
             }
             Err(ConsumerOpenFailure::SessionEnded) => return Err(AttachFailure::SessionEnded),
         };
@@ -310,7 +412,7 @@ impl SessionConsumers {
         } = attached;
         let handle = Arc::new(AttachedConsumer {
             responder,
-            deliveries: AsyncMutex::new(deliveries),
+            deliveries,
             closed: AtomicBool::new(false),
             _capacity: capacity,
         });
@@ -355,8 +457,7 @@ impl SessionConsumers {
                 message: "consumer is not open".to_string(),
             };
         };
-        let mut deliveries = handle.deliveries.lock().await;
-        let received = deliveries.recv().await;
+        let received = handle.deliveries.next().await;
         if handle.closed.load(Ordering::Acquire) {
             return ReadEmitterBatchOutcome {
                 disposition: ReadEmitterDisposition::Ended,
@@ -379,12 +480,14 @@ impl SessionConsumers {
             None => {
                 debug!(
                     consumer = %request.consumer,
-                    "a consumer read found its delivery stream ended"
+                    "a consumer read found its consumer ended"
                 );
                 self.close_handle(request.consumer);
                 ReadEmitterBatchOutcome {
                     disposition: ReadEmitterDisposition::Ended,
-                    message: "emitter endpoint ended".to_string(),
+                    message: "the consumer ended: its emitter endpoint ended, or it left a batch \
+                              unanswered past the emitter's ACK TIMEOUT"
+                        .to_string(),
                 }
             }
         }
@@ -396,7 +499,9 @@ impl SessionConsumers {
     ) -> SettleEmitterBatchOutcome {
         let disposition = match self.handle(request.consumer) {
             None => EmitterSettlement::ConsumerEnded,
-            Some(handle) if handle.closed.load(Ordering::Acquire) => {
+            Some(handle)
+                if handle.closed.load(Ordering::Acquire) || handle.deliveries.has_ended() =>
+            {
                 EmitterSettlement::ConsumerEnded
             }
             Some(handle) => {

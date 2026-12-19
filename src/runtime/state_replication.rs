@@ -92,6 +92,7 @@ mod handoff_capture;
 mod ingestor_unit_layout;
 mod preparation;
 mod published_branch_state;
+mod replicated_states;
 
 pub(in crate::runtime) use checkpoint_announcement::CheckpointAnnouncementTasks;
 pub(in crate::runtime) use checkpoint_listing::OwnerCheckpointListing;
@@ -144,7 +145,12 @@ impl Runtime {
         if let Some(store) = self.inner.state_store.as_ref() {
             store.persist_latest_snapshot(&placement, lsm, &snapshot.payload)?;
         }
-        let lifecycle = self.replicated_branch_lifecycle(&placement);
+        let lifecycle = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a changed partition registry publishes one lifecycle checkpoint to its retained \
+             replicas",
+            self.replicated_branch_lifecycle(&placement),
+        );
         lifecycle.publish(snapshot);
         self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
         Ok(())
@@ -203,6 +209,26 @@ impl Runtime {
             snapshot: stored,
             transferred: None,
         }))
+    }
+
+    /// Carries an unrestored lifecycle to a same-node replacement whose schema identity changed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "an outgoing processor copies its unread lifecycle once for its replacement"
+        )
+    )]
+    pub(super) fn copy_branch_lru_snapshot(
+        &self,
+        source: &RuntimeStatePlacement,
+        destination: RuntimeStatePlacement,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let _publication = self.backup_publication(&destination.domain);
+        if let Some(lifecycle) = self.restorable_branch_lru_snapshot(source)? {
+            self.persist_branch_lru_snapshot(destination, lifecycle.snapshot)?;
+        }
+        Ok(())
     }
 
     /// Release `restored` once its task has installed every branch it names. A checkpoint a
@@ -787,6 +813,12 @@ impl Runtime {
             .is_some_and(|owners| owners.contains(held_for))
     }
 
+    /// The branch lifecycle checkpoint of the entry point `unit` of `entity` runs, or `None` for a
+    /// node that has no entry point or a domain whose execution is passive.
+    ///
+    /// A running entry point checkpoints its branch record as it stands. An ingestor unit whose
+    /// installed plan keeps it suspended runs no entry point, and its checkpoint is the lifecycle
+    /// the unit kept when its readers stopped.
     pub(super) async fn checkpoint_entrypoint_branch_lifecycle(
         &self,
         domain: &DomainName,
@@ -809,7 +841,17 @@ impl Runtime {
                 return Ok(None);
             }
             if entity.kind == ModelKind::Ingestor {
+                let suspended = execution
+                    .revision
+                    .entrypoints
+                    .ingestor(&IngestorName::from(&entity.identifier), unit)
+                    .is_some_and(|plan| plan.suspended);
                 drop(execution);
+                if suspended {
+                    return self
+                        .suspended_ingestor_branch_lifecycle(domain, entity, unit)
+                        .map(Some);
+                }
                 let key = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
                 if let Some(ingestor) = self.inner.ingestors.get(&key) {
                     ingestor
@@ -889,6 +931,40 @@ impl Runtime {
         }))
     }
 
+    /// The branch lifecycle of an ingestor unit whose installed plan keeps it suspended.
+    ///
+    /// Its readers stopped when the sources of its inherited parametrizer disagreed on their
+    /// partition count, and nothing changes the lifecycle while the unit is suspended. The unit
+    /// keeps the lifecycle a start of it would restore, which it reads without consuming a copy a
+    /// transfer left for that start; a unit that kept none has no branches.
+    fn suspended_ingestor_branch_lifecycle(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        unit: Unit,
+    ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
+        let placement = self
+            .state_placement_for_unit(
+                domain,
+                RuntimeStateKind::BranchLru,
+                entity.kind,
+                entity.identifier.clone(),
+                unit,
+                None,
+            )
+            .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
+                kind: entity.kind,
+                identifier: entity.identifier.clone(),
+            })?;
+        let kept = self
+            .restorable_branch_lru_snapshot(&placement)
+            .change_context(OwnershipHandoffError::Persistence)?;
+        match kept {
+            Some(kept) => Ok(kept.snapshot),
+            None => self.empty_ownership_handoff_snapshot(&placement),
+        }
+    }
+
     fn ownership_handoff_scheduled_node(
         &self,
         domain: &DomainName,
@@ -940,10 +1016,6 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn node_has_branch_lifecycle(kind: ModelKind) -> bool {
-        kind.is_processor() || matches!(kind, ModelKind::Ingestor | ModelKind::Reingestor)
-    }
-
     fn expected_ownership_handoff_placements(
         &self,
         domain: &DomainName,
@@ -976,7 +1048,7 @@ impl Runtime {
                 .change_context_lazy(unplaceable)?;
             expected.insert(placement);
         }
-        if !Self::node_has_branch_lifecycle(node.kind()) {
+        if !node.keeps(OwnershipStateComponent::BranchLifecycle) {
             return Ok(expected);
         }
         let branch_lru = self
@@ -997,16 +1069,7 @@ impl Runtime {
             ))
         })?;
         expected.insert(branch_lru);
-        let state_kind = match node.kind() {
-            ModelKind::Inferencer if node.inferencer_model.is_some() => {
-                Some(RuntimeStateKind::Inferencer)
-            }
-            ModelKind::Deduplicator => Some(RuntimeStateKind::Deduplicator),
-            ModelKind::WasmProcessor => Some(RuntimeStateKind::WasmProcessor),
-            ModelKind::WindowProcessor => Some(RuntimeStateKind::WindowProcessor),
-            _ => None,
-        };
-        if let Some(state_kind) = state_kind {
+        if let Some((_, state_kind)) = Self::replicated_branch_state(node) {
             for entry in decode_branch_lru_snapshot(&snapshot.payload)
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
             {
@@ -2915,6 +2978,13 @@ mod inferencer_handoff_tests;
 
 #[cfg(all(test, not(feature = "loom")))]
 mod schedule_installation_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod suspended_ingestor_tests;
 
 #[cfg(test)]
 #[cfg_attr(

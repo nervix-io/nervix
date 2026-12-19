@@ -1,4 +1,5 @@
-//! The terminal error from a client whose peer sends more than the client can receive.
+//! The terminal error from a client whose peer sends, or announces it may send, more than the
+//! client can receive.
 //!
 //! Layer: engines and infrastructure.
 //!
@@ -11,16 +12,27 @@
     nervix::layer(engine, reason = "owns the failure at the connector client boundary")
 )]
 
-/// An incoming frame needs more bytes than Nervix configured its client to receive.
+/// A peer exceeded what Nervix configured its client to receive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "client receive limit exceeded: incoming frame requires {required} bytes, configured maximum \
-     is {maximum} bytes"
-)]
-pub struct ClientReceiveLimitExceeded {
-    /// Bytes required by the incoming frame, or its lower bound while reading its line.
-    pub required: u128,
-    pub maximum: usize,
+pub enum ClientReceiveLimitExceeded {
+    /// An incoming frame needs more bytes than the client receives.
+    #[error(
+        "client receive limit exceeded: incoming frame requires {required} bytes, configured \
+         maximum is {maximum} bytes"
+    )]
+    Frame {
+        /// Bytes required by the incoming frame, or its lower bound while reading its line.
+        required: u128,
+        maximum: usize,
+    },
+    /// The peer announced a larger maximum message size than the client's own, when a connection
+    /// opened or later on an open connection, so the client refused it before reading another
+    /// message.
+    #[error(
+        "client receive limit exceeded: the peer announced a maximum message size of {announced} \
+         bytes, configured maximum is {maximum} bytes"
+    )]
+    Announced { announced: u64, maximum: usize },
 }
 
 /// The first terminal receive-limit failure of one connector instance.
@@ -82,12 +94,12 @@ mod shuttle_tests {
             let stop = ClientReceiveStop::default();
             let first = stop.clone();
             let second = stop.clone();
-            let first_fault = ClientReceiveLimitExceeded {
+            let first_fault = ClientReceiveLimitExceeded::Frame {
                 required: 2048,
                 maximum: 1024,
             };
-            let second_fault = ClientReceiveLimitExceeded {
-                required: 4096,
+            let second_fault = ClientReceiveLimitExceeded::Announced {
+                announced: 4096,
                 maximum: 1024,
             };
             shuttle::future::block_on(async {

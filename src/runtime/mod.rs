@@ -51,9 +51,7 @@ use fjall::Database;
 use futures_util::{future::BoxFuture, stream::FuturesUnordered};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::{ApproxInto as _, CheckedApproxInto as _};
-use nervix_branches::{
-    BranchPresence, BranchRegistry, BranchSnapshotEntry, GetOrCreateBranch, OwnedBranches,
-};
+use nervix_branches::{BranchRegistry, BranchSnapshotEntry, GetOrCreateBranch};
 use nervix_checkpoint_replication::{Announcer, AnnouncerStep, CheckpointReplication};
 use nervix_dns::DnsResolver;
 use nervix_execution::{ChargedBytes, Executor};
@@ -171,15 +169,14 @@ use crate::{
     registry::{
         BranchAckBoundary, ClientIngestorPlan, ClientIngestorStartPlan, DomainActivationPlan,
         DynamicExecutionUpdate, EndpointIntakeStartPlan, EndpointRequestPlan, EntitySwapExecution,
-        EntrypointPlans, ErrorArmActionSpec, ErrorArmSpec, ErrorArmsSite, ErrorArmsSpec,
-        ErrorArmsSpecs, ExecutionDelta, ExecutionNode, ExecutionRevision, ExecutionUnit,
-        GeneratorExecutionPlan, GeneratorRoutePlan, HttpEndpointIngestorStartPlan,
-        HttpIngestorStartPlan, HttpRequestIngestorStartPlan, IngestorConnectorPlan,
-        IngestorInputPlan, IngestorSpec, IngestorStartPlan, KafkaIngestorStartPlan,
-        KafkaOffsetPlan, KafkaTopicIngestorStartPlan, LookupResourcePlan, LoweredConstruction,
-        MessageErrorCompileSchemas, MessageErrorRouteKey, MessageErrorRouteSpec,
-        MqttIngestorStartPlan, MqttTopicIngestorStartPlan, NatsIngestorStartPlan,
-        NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan, ParametrizedNodeSpecs,
+        ErrorArmActionSpec, ErrorArmSpec, ErrorArmsSite, ErrorArmsSpec, ErrorArmsSpecs,
+        ExecutionDelta, ExecutionNode, ExecutionRevision, ExecutionUnit, GeneratorExecutionPlan,
+        GeneratorRoutePlan, HttpEndpointIngestorStartPlan, HttpIngestorStartPlan,
+        HttpRequestIngestorStartPlan, IngestorConnectorPlan, IngestorInputPlan, IngestorSpec,
+        IngestorStartPlan, KafkaIngestorStartPlan, KafkaOffsetPlan, KafkaTopicIngestorStartPlan,
+        LookupResourcePlan, LoweredConstruction, MessageErrorCompileSchemas, MessageErrorRouteKey,
+        MessageErrorRouteSpec, MqttIngestorStartPlan, MqttTopicIngestorStartPlan,
+        NatsIngestorStartPlan, NatsStreamIngestorStartPlan, NatsSubjectIngestorStartPlan,
         ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
         ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec,
         ParametrizedProcessorSpec, PlannedClusterRevision, PlannedCodec, PlannedCodecWireFormat,
@@ -227,6 +224,7 @@ mod correlator;
 mod deduplicator;
 mod deduplicator_archive;
 mod domain_clock;
+mod domain_drain;
 mod domain_execution;
 mod domain_rebuild;
 mod domain_stop;
@@ -270,6 +268,7 @@ mod held_batches;
 mod held_rows_journal;
 mod inferencer;
 mod inferencer_admission;
+pub use inferencer::OnnxRuntimeTelemetry;
 pub(crate) use inferencer::{onnx_runtime_library_path, probe_onnx_runtime};
 mod inferencer_archive;
 #[cfg(any(test, feature = "benchmarks"))]
@@ -327,6 +326,7 @@ mod node;
 mod node_settings;
 mod observability;
 mod ownership_handoff_error;
+mod parametrizer_partition;
 mod partition_claims;
 mod partition_holdings;
 mod partition_retirement;
@@ -338,6 +338,7 @@ pub mod processor_branch_benchmark;
 mod processor_branch_events;
 mod processor_branch_restore;
 mod processor_branch_task;
+mod processor_key_columns;
 mod processor_output;
 mod processor_partition_moves;
 mod processor_plan_binding;
@@ -360,6 +361,7 @@ mod relay_interaction;
 pub mod relay_interaction_benchmark;
 mod relay_memory_hold;
 mod relay_processor_node;
+mod relay_refusal;
 mod relay_repartition;
 mod relay_send_attempts;
 mod relay_slicing;
@@ -376,10 +378,6 @@ mod resources;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod revision_index_inspection;
-#[cfg(feature = "benchmarks")]
-#[doc(hidden)]
-pub mod route_branch_limit_benchmark;
-mod route_branch_shares;
 pub(crate) use resources::RuntimeResourceError;
 mod connector_host_settings;
 mod runtime_lifecycle;
@@ -447,9 +445,12 @@ use branch_runtime::{
     publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
+#[cfg(test)]
+pub(crate) use client_emitter::ClientAttemptFailure;
 pub(crate) use client_emitter::{
-    ClientEmitterAnswer, ClientEmitterDelivery, ClientEmitterDescription, ClientEmitterEndpoint,
-    ClientEmitterPayload, ClientEmitterRefusal, ClientEmitterResponder, ClientEmitterResult,
+    ClientEmitterAnswer, ClientEmitterAttempts, ClientEmitterDelivery, ClientEmitterDescription,
+    ClientEmitterEndpoint, ClientEmitterPayload, ClientEmitterRefusal, ClientEmitterResponder,
+    ClientEmitterResult,
 };
 pub(crate) use client_ingestor::{
     ClientIngestorGauges, ClientProducerEvent, ClientProducerEvents, ClientProducerHandle,
@@ -472,7 +473,7 @@ pub(crate) use deduplicator_archive::{
     restored_keyspace_bytes,
 };
 use domain_clock::{
-    DomainCadenceOccurrence, DomainCadenceStart, DomainClockAccessResult, LogicalDeadline,
+    DomainCadenceOccurrence, DomainCadenceStart, LogicalDeadline,
     checked_add_duration_to_timestamp, wait_for_branch_deadline,
 };
 #[cfg(test)]
@@ -484,8 +485,6 @@ use domain_execution::{
     DomainExecution, DomainRoutingError, DomainRoutingSnapshot, MessageErrorCounters,
     ObservedDomainTick, RelayUnitRef, RuntimeDomainState,
 };
-#[cfg(test)]
-use domain_rebuild::branch_relays_from_plans;
 use emitter_buffer::{
     DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterHeldMessages,
     EmitterPublication, EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows,
@@ -534,8 +533,8 @@ pub(crate) use endpoint_pause::EndpointFramePause;
 pub(crate) use endpoint_route_table::EndpointResolution;
 use endpoint_route_table::{EndpointBinding, EndpointIntakeRoute, EndpointIntakeRoutes};
 use entity_gate::{
-    ActiveDomainAlter, BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation,
-    EntityGateTasks, NodeQuiesceCounters, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
+    BranchQuiesceGauges, DomainActivityGuard, EntityGateOperation, EntityGateTasks,
+    NodeQuiesceCounters, NodeQuiesceWorkGuard, OutputBufferQuiesceGauge,
     OwnershipHandoffFreezeState, OwnershipHandoffFreezeWatch, TaskStopOutcome, TaskStopWait,
 };
 pub(crate) use entrypoint_routes::EntrypointBindingError;
@@ -562,8 +561,9 @@ use ingest_decoding::{
 };
 use ingest_group::{
     BoundIngestor, BoundIngestorInput, ClientBatchDispatch, ClientBatchMetadata, EntrypointInput,
-    IngestGroupDispatch, IngestRouteCollector, IngestRun, IngestorDependencies,
-    IngestorRouteRuntimes, PayloadRoot, RefusedPayloadBytes, prepare_parametrized_entrypoint_input,
+    IngestGroupContext, IngestGroupDispatch, IngestRouteCollector, IngestRun, IngestorDependencies,
+    IngestorRouteRuntimes, PayloadRoot, RefusedPayloadBytes, RequestIntake,
+    prepare_parametrized_entrypoint_input,
 };
 use ingest_metadata::{
     BRANCH_NAMESPACE, INGEST_METADATA_NAMESPACE, INGEST_PAYLOAD_NAMESPACE,
@@ -588,6 +588,7 @@ use kafka_offset_state::{
     KafkaOffsetStateOriginator, KafkaOffsetStatePersistence, ReplicatedKafkaOffsetState,
     UnitOffsetOriginator,
 };
+pub(crate) use local_drain::LocalDomainDrainStatus;
 use local_drain::LocalIntake;
 use local_save::NodeSave;
 use lookup_hash_map::{
@@ -679,15 +680,12 @@ use record_metadata::RecordMetadataColumns;
 use reingestor::{
     PlannedReingestorInput, ReingestorInputConsumer, ReingestorRuntimes, ReingestorTask,
 };
-pub(in crate::runtime) use relay_batch::RelayDispatchResult;
 use relay_batch::build_stream_record_batch_preserving_acks;
-#[cfg(any(test, feature = "benchmarks"))]
-use relay_boundary::RelayRetention;
 use relay_boundary::{
     BranchRelayDispatchGateLease, ConcreteRelayRuntime, ConcreteRelayRuntimeBuild, OwnerDelivery,
     RelayBoundaryBuilder, RelayBoundaryFanout, RelayBoundaryFanoutMap, RelayBoundaryServices,
-    RelayBranchPresence, RelayBranchPresences, RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask,
-    RelayRuntimeFanIn, RemoteRuntimeConsumer, addressable_count,
+    RelayOutboundSlot, RelayOwnerRoutes, RelayOwnerTask, RelayRuntimeFanIn, RemoteRuntimeConsumer,
+    addressable_count,
 };
 pub(in crate::runtime) use relay_channel::{
     OwnedRelayDispatchPermit, RelayDispatchGate, RelayDispatchGateHold, RelayDispatchGateLease,
@@ -697,6 +695,7 @@ use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionInput,
 };
 use relay_processor_node::RelayProcessorError;
+pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
     RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayRoutedAdmission,
@@ -704,9 +703,7 @@ use relay_transit::{
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
-use reorderer::{
-    ReordererFlushContext, RowKey, flush_branch_reorderer_output, reorder_key_part, row_key,
-};
+use reorderer::{ReordererFlushContext, RowKey, flush_branch_reorderer_output, row_key};
 use schedule_apply::ScheduleApplication;
 use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,
@@ -740,14 +737,15 @@ use test_fixtures::{
     assert_no_runtime_events, attach_loopback_cluster, batch_value, bind_ingestor_route_for_test,
     branch_key, branch_lifecycle_snapshot, construction, domain, execute_filter_map_for_test,
     expression, ingest_metadata_for_test, install_test_domain_execution,
-    install_unpaced_test_domain, junction_branch_template, key_label, named, nonzero_capacity,
-    offloaded_route_program, offloaded_vm_settings, paced_domain_state, parametrized_by,
-    parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
+    install_test_domain_revision, install_unpaced_test_domain, junction_branch_template, key_label,
+    named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings, paced_domain_state,
+    parametrized_by, parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, row_value,
     runtime_with_dns, scheduled_model, scheduled_unit_without_reads, single_unit_base,
     single_unit_target, string_branch_key, test_domain_clock, test_domain_clock_authority,
-    test_execution_revision, test_ingestor_quiesce_control, test_named_parametrization,
-    test_optional_schema, test_parametrization, test_relay_boundary_services, test_schema,
+    test_execution_revision, test_ingestor_quiesce_control, test_inherited_key_plan,
+    test_key_declaration, test_key_plan, test_named_parametrization, test_optional_schema,
+    test_parametrization, test_relay_boundary_services, test_schema, test_topology_revision,
     u32_branch_key, unpaced_domain_state, unparametrized_subscription_definition,
     validate_wasm_test_output_groups, validate_wasm_test_outputs, vm_input_from_test_rows,
     wait_for_persisted_runtime_state_lsm, wasm_generated_pool, wasm_guest_column,
@@ -760,7 +758,7 @@ pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
-    compile_emitter_filter_map_program, compile_key_projection_program,
+    compile_emitter_filter_map_program,
 };
 use vm_compile::{
     CompiledMessageErrorSites, GeneratorSetProgramSchemas, OutputNamespaceInput, RouteProgram,
@@ -772,7 +770,7 @@ use vm_compile::{
     compile_message_error_condition, compile_message_error_set_program,
     compile_processor_output_filter_map_program, compile_reorderer_program,
     compile_scoped_filter_program, compile_wasm_output_filter_map_program,
-    compiled_message_error_sites, evaluate_constant_expression_vm,
+    compiled_message_error_sites, evaluate_constant_expression_vm, lower_constant_expression_vm,
     referenced_materialized_stream_bindings, relay_schema_for_routing, runtime_udf_compile_options,
     runtime_udf_signatures,
 };
@@ -875,6 +873,8 @@ mod window_state_charge;
 #[doc(hidden)]
 pub use branch_key::BranchKey;
 pub(crate) use branch_key::{BranchKeyShapeError, RelayPartitionError, RelayPartitioning};
+#[cfg(feature = "testing")]
+pub(crate) use domain_clock::WithdrawnDomainClock;
 pub(crate) use domain_clock::{
     DomainClock, DomainClockAccessError, DomainClockLifecycle, DomainClockObserver,
     DomainExecutionSnapshot,
@@ -1088,8 +1088,8 @@ pub mod subscription_predicate_capability_compile_tests {
 /// `pub(in crate::runtime)` or narrower, so the layers above reach the runtime only through the
 /// names below.
 pub(crate) use entity_gate::{
-    DrainConfirmation, EmitterPublishingDrainState, EmitterPublishingDrainStatus, EntityGateLease,
-    EntityGateOperationError, OwnershipHold,
+    DomainAlterGuard, DomainDrainStatus, EmitterPublishingDrainState, EmitterPublishingDrainStatus,
+    EntityDrainStatus, EntityGateLease, EntityGateOperationError, HeldEntityDrain, OwnershipHold,
 };
 pub(crate) use error::{ApplicationWait, RuntimeError};
 pub(crate) use events::RuntimeEvent;
@@ -1131,6 +1131,7 @@ pub(crate) use state_replication::{OwnershipHandoffActivationFailure, StateSyncA
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};
 pub(crate) use state_store::{
     PersistedRuntimeStateEntry, RuntimePersistenceError, RuntimeStatePlacement,
+    staging_signals::RestoreStagingWork,
 };
 pub(crate) use subscription_interests::{
     AdvertisedSubscriptionInterest, SubscriptionInterestIndex,

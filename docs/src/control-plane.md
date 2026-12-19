@@ -42,6 +42,11 @@ owner beginning to terminate leaves that set unchanged, while its loss or replac
 still invalidates the plan. The consensus publication fence independently checks the captured
 membership, cordons, node records and loss verdicts.
 
+Consensus announces changes to committed cordons, node records and loss verdicts through the
+placement-input watch. Node-record publication, runtime admission, failure detection and the
+loss judge use it to read the new committed facts. Membership and leadership come from the
+separate Raft topology watch.
+
 In practice, the control plane covers:
 
 - domain creation and selection
@@ -52,6 +57,7 @@ In practice, the control plane covers:
 - node cordon and uncordon with `CORDON NODE <node_id>` and `UNCORDON NODE <node_id>`
 - node drain with `DRAIN NODE <node_id>`, which cordons the node and moves scheduled graph nodes away one at a time
 - explicit relocation with `RELOCATE <selection> ONTO NODE <node_id>`, which moves a selected subgraph onto a named cluster node, and `DESCRIBE RELOCATION`, which shows the plan without executing it
+- the continuation secret that seals state inspection continuations, committed by the leader's maintenance and replaced with `ROTATE CONTINUATION SECRET`
 - primary and replica assignment
 - Kafka `OFFSET BY DOMAIN` partition-to-instance assignment and rebalance
 - domain `START` and `STOP`
@@ -60,24 +66,32 @@ This is the part of Nervix where Raft-backed consistency matters. It keeps clust
 
 ## Durability And Recovery
 
-Reconciliation cadences and local concurrency are node capabilities. Membership, scheduling,
-application-health probing, transaction/archive maintenance and restore staging each use the
-immutable settings of their node incarnation. Resource replication wakes when a version or replica
-status commits, node availability changes, leadership changes, or an in-flight upload installation
-ends while the leader waits to recover it. Only a failed copy with no recovery notification uses
-the node's resource replication retry interval. Transaction recovery
-retains its rotating cursor while bounding concurrent recoveries; lowering its concurrency does not
-favor the first transaction identities. Resource replication keeps its independent concurrency
-bound. [Node Settings](node-settings.md#control-plane-and-session-capabilities) owns the
-declarations, defaults and inspection of these capabilities.
+Reconciliation cadences, retry delays and local concurrency are node capabilities. Scheduling and
+application-health probing use the immutable settings of their node incarnation. Membership
+reconciliation wakes when the live admission candidates, Raft topology or committed admission
+fences change. A leader advances a newcomer from learner to voter as soon as its log has caught up.
+If an attempt times out, the leader can retry when membership commits, the learner makes replication
+progress, or its replication link returns. The mutation deadline still bounds each attempt.
+
+Resource replication wakes when a version or replica status commits, node availability
+changes, leadership changes, or an in-flight upload installation ends while the leader waits to
+recover it. Only a failed copy with no recovery notification uses the node's resource replication
+retry interval. Resource replication keeps its independent concurrency bound. The leader's
+maintenance has no cadence, as [The Leader's Maintenance](#the-leaders-maintenance) describes.
+[Node Settings](node-settings.md#control-plane-and-session-capabilities) owns the declarations,
+defaults and inspection of these capabilities.
 
 Coordination guarantees use the committed parameter record: forced-recovery budgets, handoff
-reconciliation polling, entity-gate polling, domain-drain polling and readiness propagation.
-An operation captures its applicable values at admission. A polling tick never restarts or
-extends the operation's deadline. An RPC an operation sends waits for its peer for as long as the
-peer lives, bounded only by the operation's remaining budget, as
-[Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) states. Startup reconciliation
-waits derive from the gossip round and remain cancellable during shutdown.
+reconciliation polling, domain-drain polling and readiness propagation. An operation captures its
+applicable values at admission. A polling tick never restarts or extends the operation's deadline.
+An entity gate, a paused domain's drain, a backup cut's drain and a DROP's report ask every node
+at once, and each node replies, or announces its reading, as soon as it reaches the state they wait
+for. An exchange an operation sends
+waits for its peer for as long as the peer lives, bounded only by the operation's remaining budget, as
+[Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) states. Startup subscribes to
+gossip when it needs settings from a running peer and to committed parameter changes when it needs
+its own copy to catch up. Both waits end on shutdown. A new cluster's first node fails startup with
+the underlying error if it cannot prepare the cluster signing key.
 
 A control-plane mutation returns its semantic result only after Raft has committed it and the
 leader has durably applied it. The applied write stores the changed semantic records together with
@@ -108,6 +122,66 @@ revision value is reserved to mean that a node has applied nothing yet, so every
 can publish, including the largest one, still suppresses the stale revisions that follow it. A
 revision whose application fails is not recorded as applied, so the node applies that revision again
 instead of treating the failed attempt as its current state.
+
+### The Leader's Maintenance
+
+Every node runs the leader's maintenance, which never polls: it sleeps until an input changes what
+it would do, or until the exact instant something it read becomes due. A node notices its own
+leadership changing from the Raft topology watch, which reports each election. It then clears the
+transaction bindings it holds, because only the leader routes transaction commands and only for its
+own tenure, and synchronizes its registry with the committed schedule. A synchronization that fails
+is tried again after `--control-plane-leadership-sync-retry`, armed only while that retry is owed,
+or as soon as a new schedule commits.
+
+On the leader, the maintenance also wakes when a transaction change commits, a command execution
+changes, the committed cluster parameters change, a restore archive arrives on this node, this
+node's application progress changes, or a resumption or recovery it started ends. A leader whose
+committed state holds no continuation secret, as a newly formed cluster's does, commits one: 256
+random bits that seal [state inspection continuations](state-inspection.md#sealing). The first
+secret committed wins, so a later leader that finds one installed changes nothing, and a leader
+whose write was refused tries again when what refused it clears, as below. Without such an input it
+wakes only at the earliest instant something it read becomes due:
+
+- the inactivity deadline of an open transaction, `TRANSACTION_IDLE_TIMEOUT` after its last
+  activity;
+- the instant a transaction tombstone ages out, `TRANSACTION_TOMBSTONE_RETENTION` after the
+  transaction finished;
+- the instant the oldest entry of the command history ages out: a finished command's retained
+  result `COMMAND_RETRY_VALIDITY` after the command finished, and a command's tombstone
+  `COMMAND_RETRY_VALIDITY` after its reference was issued;
+- the end of the retry validity of an applying restore whose archive this node does not hold.
+
+An idle transaction therefore expires at its deadline. A pass reads only the work that is due,
+through the indexes consensus keeps of open transactions by inactivity deadline, committing
+transactions and finished transactions by the instant each finished, so it never reads every
+retained tombstone.
+
+A new leader resumes every command a previous leader left applying, and recovers every `COMMITTING`
+transaction, as soon as it is elected. A resumption first waits for any attempt that still owns the
+command's execution reference, and never skips the execution. The attempt that admits a commit
+holds the transaction's executor from before the transaction is committing until its execution
+ends, so the recovery that the committing transaction wakes never runs a commit in place of the
+attempt that admitted it. A recovery first waits for any commit attempt still running the
+transaction, holding no permit, and only a transaction that is still committing then waits for one
+of the `--control-plane-transaction-recovery-concurrency` permits in the order the recoveries asked
+for them, so a lower concurrency delays recoveries and skips none, and a session's own commit holds
+back no other recovery. A restore whose archive this node does not hold waits for its client to
+send the archive again, as [Restoring A Backup](#restoring-a-backup) describes.
+
+A failed step waits for what can clear it. A leader without a confirmed write lease, such as one cut
+off from the majority, attempts no maintenance write and logs nothing on a timer: it waits until
+consensus confirms its lease again or another node leads. A retained log without room for a write
+holds the maintenance's writes until a purge or truncation makes room. A recovery whose domain drain
+spent its `DOMAIN_DRAIN_TIMEOUT` starts again at once. Any other failed step runs again when one of
+the inputs above changes. An expiry, a tombstone removal, a history reclamation, a commit recovery
+or a resumed command that fails in one of two ways is reported once, as an error, and never retried
+by the tenure that saw it: a failure that only a defect in Nervix can cause, such as recorded commit
+progress that contradicts its plan, a commit or maintenance task that panicked, or consensus
+answering a write with a response of the wrong kind; and a failure of consensus storage. Its work
+stays where it stopped until a later leader tenure or a restart takes it up. A resumed command keeps
+the consensus failure beneath the outcome its client would see: when consensus refuses the record of
+its outcome, or the recovery of an orphaned domain pause it needs, the command waits for log room or
+is reported and parked as above, while its client still sees it applying.
 
 ## Replicated Plexus Transactions
 
@@ -170,9 +244,9 @@ that bind the named resource.
 Read-only `SHOW`, `DESCRIBE`, and `LOOKUP` statements are rejected at queue time. A single
 `SHOW LABELS` request reads beside the queue. `CREATE DOMAIN`, `CREATE USER` and domain or
 user label edits are administrative commands that run outside the transaction.
-Session subscriptions, `UPLOAD RESOURCE`, `BACKUP`, `RESTORE`, and node scheduling or membership
-operations (`CORDON`, `UNCORDON`, `DRAIN`, `DROP NODE`, and `RELOCATE`) are also immediate,
-non-transaction content. Run those statements outside `BEGIN`/`COMMIT`.
+Session subscriptions, `UPLOAD RESOURCE`, `BACKUP`, `RESTORE`, `ROTATE CONTINUATION SECRET`, and
+node scheduling or membership operations (`CORDON`, `UNCORDON`, `DRAIN`, `DROP NODE`, and `RELOCATE`)
+are also immediate, non-transaction content. Run those statements outside `BEGIN`/`COMMIT`.
 
 Queue admission is not a blind append. The leader replays the replicated transaction prefix into a
 side-effect-free ordered plan, then checks the new statement against that plan. The planner uses one
@@ -261,9 +335,11 @@ Within a transaction, each consecutive run of model mutations can mix `CREATE`,
 `ALTER SCHEMA`, `ALTER WIRE ... SCHEMA`, `ALTER RELAY`, `ALTER JUNCTION`, `ALTER DEDUPLICATOR`,
 `ALTER REORDERER`, `ALTER <CONNECTOR> <ENTITY> EMITTER`, `ALTER <CONNECTOR> <ENTITY> INGESTOR`, `ALTER REINGESTOR`,
 `ALTER GENERATOR`, `ALTER PLACEMENT`, `ALTER CLIENT`, and `DROP`. Nervix applies that run as one registry
-mutation: all operations are evaluated in written order against one candidate model map, the
-complete domain graph is revalidated, and one atomic storage batch persists the base-to-final
-result. Drop/recreate and multi-ALTER sequences are therefore classified jointly; cancelling
+mutation: all operations are applied in written order to one candidate model map, the complete
+domain graph is built and validated once, from the result, and one atomic storage batch persists the
+base-to-final result. The order of the operations never decides whether that graph is accepted.
+[Transaction Quiescence](./transaction-quiescence.md#from-accepted-operations-to-execution-steps)
+states which checks follow the written order. Drop/recreate and multi-ALTER sequences are therefore classified jointly; cancelling
 changes can produce a no-op. A drop that the base-to-final diff keeps is a hard operation: it is
 `DYNAMIC`, every node destroys the dropped entity at once with what it holds, and the answer reports
 what was discarded, as the drop statements in the [Plexus Overview](plexus-overview.md) describe.
@@ -348,7 +424,8 @@ moves that operation, its own contribution, and its step to the front. `FORMAT J
 same inspection as one JSON document holding the status, the selected operation or `null`, and the
 whole report. Every format carries the same typed envelope in the command result.
 
-A new leader automatically resumes every `COMMITTING` transaction from its recorded applying step.
+A new leader automatically resumes every `COMMITTING` transaction from its recorded applying step
+as soon as it is elected, as [The Leader's Maintenance](#the-leaders-maintenance) describes.
 Completed effects are not repeated, and a failed remaining step records its statement number and
 error while preserving the applied prefix. A model step whose earlier coordinator paused the domain
 and stopped before publishing it runs again under the pause it finds: the step adopts that pause as
@@ -384,11 +461,12 @@ removal the id is unknown. The configured retention is a minimum age from the te
 A finished transaction remains retained while an applying command request targets its identity,
 or while its mutation owner names an applying ordinary command. The latter includes every internal
 planning refresh attempt of that command. Its commit plan and report records remain with it.
-Once all such executions finish, an already aged transaction is eligible for the next cleanup;
-finishing the command does not start another retention window. Cleanup checks these references in
-the same replicated state that applies removal, so leadership changes and recovery cannot remove
-the outcome an applying execution still needs. The leader proposes cleanup only when at least one
-transaction is eligible for removal.
+Once all such executions finish, an already aged transaction is eligible for cleanup, which the
+leader runs as soon as the last of them finishes; finishing the command does not start another
+retention window. Cleanup checks these references in the same replicated state that applies
+removal, so leadership changes and recovery cannot remove the outcome an applying execution still
+needs. The leader proposes cleanup only when at least one transaction is eligible for removal, and
+otherwise waits for the instant the next tombstone ages out.
 `SHOW TRANSACTIONS;`
 can be served by any node from locally applied replicated state and lists the id, owner, domain,
 state, pending count, progress, age, and idle time for live transactions and retained tombstones.
@@ -396,10 +474,11 @@ It also runs on its own beside an attached transaction without entering its queu
 session binding.
 
 An `OPEN` transaction expires once it has been inactive for its idle timeout, whether or not a
-session is bound to it. Attaching it, appending to it, and a commit's admission or failure renew
-that deadline; an open connection, a session binding, and reads of the transaction do not. The
-deadline is a durable UTC instant, so time the cluster spends stopped counts toward it. A
-`COMMITTING` transaction never expires. Defaults and server settings are:
+session is bound to it; the leader expires it at that deadline. Attaching it, appending to it, and a
+commit's admission or failure renew that deadline; an open connection, a session binding, and reads
+of the transaction do not. The deadline is a durable UTC instant, so time the cluster spends
+stopped counts toward it. A `COMMITTING` transaction never expires. Defaults and server settings
+are:
 
 | Setting | Environment variable | Default |
 | --- | --- | --- |
@@ -434,7 +513,9 @@ health targets it establishes or retires, are no input, so neither changing disc
 
 The leader's effective availability view also defines the required process incarnations for
 authoritative visibility, runtime preparation and readiness, and HTTPS listener installation.
-Connected followers fetch that view with the leader's Raft term before completing a command. If
+Connected followers follow that view, with the leader's Raft term, through a request the leader
+answers each time the view changes, and use it only while that leader and term are the ones they
+observe ([Application Progress](interconnect.md#application-progress)). If
 the leader has retired an unreachable node, a follower's independent healthy observation of that
 node does not keep its runtime barrier open. The local incarnation must still finish its own work.
 
@@ -673,8 +754,9 @@ runs these steps:
 5. **Readiness.** It waits until every live node runs the domain at that revision. A failure to
    reconcile the runtime right after the commit is reported to the attached sessions as a
    control-plane notice. A node that is not ready by the readiness deadline keeps it waiting: the
-   revision is applied again and the wait goes on. Nothing undoes the commit; any other activation
-   failure answers failed with the domain running.
+   revision is applied again and the next round of the wait begins at once, with no pause between
+   two rounds ([All-live-node barriers](command-completion.md#all-live-node-barriers)). Nothing
+   undoes the commit; any other activation failure answers failed with the domain running.
 
 The answer is `starting domain '<domain>'`. A leader that takes over an applying `START` resumes it
 from its execution record: with a recorded start revision it only waits for readiness, so the
@@ -815,8 +897,10 @@ never applies a step's effect twice, whether or not an earlier leader's last pro
 Only the node a client streamed the archive to holds it. Reconciliation therefore leaves an
 applying restore alone on a leader without its archive, and the restore resumes from its first
 step not recorded when a retry streams the archive to that leader. Once the retry validity of the
-execution reference ends without one, the leader finishes the restore as failed, and the steps it
-recorded stay applied.
+execution reference ends without one, the leader finishes the restore as failed at that instant,
+and the steps it recorded stay applied. Every node that holds a copy of a restore's archive releases
+it as soon as the restore no longer applies, on whichever leader it ended, and an attempt still
+reading the archive keeps its file until that read ends.
 
 ## Planned Ownership Handoffs And Failover
 
@@ -837,24 +921,30 @@ not consult `ON QUIESCE`: an already admitted payload continues through its rout
 and endpoint admission stop. The drain includes relay rings, processor work, moved-ingestor ACK
 roots, emitter buffers and active publishing, and an Iceberg emitter's staged commit. Internal
 relays whose every producer moves with the same hard group remain open so admitted work can reach
-the group's output boundary. The drain counts what those relays still hold on its way to a moved
-unit, in transit on the node that runs the relay and queued for a moved unit that reads it, so the
-move copies no unit's state while a batch is still on its way to it.
+the group's output boundary. A producer is any entity that writes rows into the relay, whichever way
+it writes them: along a route, through an error arm of a route, of the entity itself or of an
+emitter, or along a correlation timeout ([Execution
+Plans](execution-plans.md#incremental-changes-and-rebuilds)). A relay that an entity the move leaves
+alone writes into, in any of those ways, is fenced. The drain counts what the relays the moved
+units read still hold on its way to a moved unit, in transit on the node that runs the relay and
+queued for a moved unit that reads it, so the move copies no unit's state while a batch is still on
+its way to it.
 
-A unit that stays can sit between two moved units: rows of a moved unit reach it, and it writes a
-relay a moved unit reads. The hold fences that relay, but fencing it at once would stop the unit
-that stays from taking anything more in, and a relay hands a batch on only when every unit that
-reads it has room, so the moved units upstream could never drain. The hold therefore engages in
-waves. The first wave fences the relays no moved unit's rows reach, and drains and freezes the
-moved units that read only those relays and the open relays between moved units. Each later wave
-fences the relays the moved units of the waves before it reach, through units that stay, and
-drains and freezes the moved units that read them. A domain's graph has no loops, so the waves
-always exist, and a move whose units no unit that stays connects has one wave. Every wave grows
-the same hold, which the move's end releases whole.
+The hold closes its relays upstream first, in the order an alteration's hold uses. When a moved
+entity delivers into a relay the hold fences, because an entity the move leaves alone writes into it
+too, the moved entity drains before that relay closes, so it never waits at the hold that waits for
+it. Each phase closes a fenced relay together with the first moved unit that reads it, and drains
+only moved units, so no phase holds more than the move itself does. Moved ingestors drain first only
+when their rows reach a fenced relay. A move keeps one hold, which its record ends, so the hold
+grows phase by phase instead of taking a hold per phase: each phase extends it by the relays and
+units the phase adds, nothing it already holds reopens, and the move's end releases it whole. The
+hold's last scope is the whole move, whose frozen state is captured. A move without such a relay
+holds everything at once.
 
 The hold's participants are the live nodes on which the current or the target schedule runs a
-moved entity, a relay the hold drains, or an entity that writes to a relay the hold fences. The
-hold drains the relays it fences and every other relay a moved entity reads. An ingestor that
+moved entity, a relay the hold drains, or an entity that writes rows into a relay the hold fences,
+in any of the ways above. The hold drains the relays it fences and every other relay a moved entity
+reads. An ingestor that
 runs on every node counts on each node it is assigned to. Only those nodes can admit work into the
 moved unit, hold work it must drain, or run the unit once the handoff activates. The coordinator
 asks no other node to hold anything and waits for none of them, so a live node that runs none of
@@ -871,20 +961,23 @@ therefore finish the obligations that make their state ready to capture. A held 
 that completed drain and the installed freeze; frozen owners retain their state until capture and
 activation finish.
 
-The coordinator reads the participants one after another, so a batch can leave a node it has not
-read yet and reach one it has already read, and a round of readings can find every node empty
-while that batch is on its way. Each reading therefore also reads the admission sequences of the
-relays the hold drains on its node, before and after everything else, and a participant freezes
-its moved units on a reading that finds them drained. A reading that finds a frozen unit holding
-work again, as when a batch still on its way from another node reaches it, lifts the freeze of
-that unit, which takes the work in and freezes again once a later reading finds it drained. The
-coordinator counts the move drained only when a whole round finds every participant drained and
-each reading confirms the node's drained reading of the round before: the node read drained in
-both rounds, its units stayed frozen in between, and none of the relays the hold drains admitted a
-batch. A batch that moves between nodes enters a relay on the node it reaches, so it either shows
-in a reading or breaks a confirmation. The coordinator reads the confirming round as soon as a
-round finds every participant drained, without waiting for its next poll. Preparation retains its original deadline, which bounds neither the hold nor the
-activation. An engagement request waits for its participant's answer until the gate's own deadline,
+The participants drain at the same time and each answers on its own, so a batch can leave one node
+and reach another that already answered. Each reading therefore also reads the admission sequences
+of the relays the hold drains on its node, and the coordinator takes the drain in three steps:
+
+1. **Drain.** Each participant answers once it drained. It freezes nothing, so a unit whose node
+   already answered still takes in what another node hands on.
+2. **Freeze.** Once every participant drained, each answers at once, and freezes its moved units if
+   it is drained at that moment.
+3. **Confirm.** Once every participant froze, each answers at once whether its units are still frozen
+   and drained, with nothing admitted into the relays the hold drains since it froze them.
+
+A frozen unit produces nothing, and a batch that moves between nodes enters a relay on the node it
+reaches, so once every participant confirms, nothing is on its way to a moved unit. When a
+participant finds work in either later step, the coordinator starts again with the first, which lifts
+the freeze before it drains, so no participant waits for a batch that a frozen unit holds.
+
+Preparation retains its original deadline, which bounds neither the hold nor the activation. An engagement request waits for its participant's answer until the gate's own deadline,
 and a repeated one uses the same coordination identity and scope, observes the operation, and
 creates no other flush.
 
@@ -942,6 +1035,35 @@ absent. They do not block the handoff; destroying the old task negatively acknow
 attached work. Replicated state is available immediately when the destination was already a replica.
 Otherwise the state kind starts from its normal empty or local recovery boundary. When the schedule
 has a replica slot, the live former owner is the first replica candidate after the new primary.
+
+### What Each Graph Node Keeps
+
+Every kind of graph node declares once, in the vocabulary beside the ownership state components,
+each state it keeps and whether a replica keeps a copy of it. Forced recovery, planned handoff,
+replica polling, backup capture and `DESCRIBE` read that declaration, and none of them keeps a list
+of kinds of its own. The declaration names every kind, so a new kind does not compile until it says
+what it keeps. A graph node keeps some states only under the configuration the table names.
+
+| Graph node | State its replicas keep | State only its owner holds |
+| --- | --- | --- |
+| Parametrizer | branch lifecycle | none |
+| Relay | materialized rows, `WITH MATERIALIZED STATE` | none |
+| Generator, hash map | branch-aggregated metrics | none |
+| Ingestor | branch-aggregated metrics, branch lifecycle, Kafka positions read `OFFSET BY DOMAIN` | what its `RATE LIMIT` still allows |
+| Reingestor, junction | branch-aggregated metrics, branch lifecycle | messages a `REQUIRED WAIT` retains |
+| Deduplicator | branch-aggregated metrics, branch lifecycle, the keys it has seen | messages a `REQUIRED WAIT` retains |
+| Window processor | branch-aggregated metrics, branch lifecycle, its open windows | messages a `REQUIRED WAIT` retains |
+| WASM processor | branch-aggregated metrics, branch lifecycle, its guest's saves | messages a `REQUIRED WAIT` retains |
+| Inferencer | branch-aggregated metrics, branch lifecycle, its tensors with `STATE` | messages a `REQUIRED WAIT` retains |
+| Reorderer | branch-aggregated metrics, branch lifecycle | the rows it holds, messages a `REQUIRED WAIT` retains |
+| Correlator | branch-aggregated metrics, branch lifecycle | the records it holds, messages a `REQUIRED WAIT` retains |
+| Emitter | branch-aggregated metrics | records it has not completed, rows staged for an Iceberg commit, messages a `REQUIRED WAIT` retains |
+
+Nothing saves a state only its owner holds, and no replica copies it, so a forced recovery cannot
+continue it. Each such state is known debt that only shrinks: the declaration names the open task
+that gives it a replica, and a test fails when one is added. [When The Former Owner Is
+Gone](shutdown.md#when-the-former-owner-is-gone) describes how a recovery reports it. What passes
+through relays, route buffers and collect buffers is not state of any kind here.
 
 `RELOCATE` differs from the others in one respect: it holds and commits its whole unit at once,
 because the unit is the plan the operator inspected and approved. A hold that cannot complete
@@ -1055,7 +1177,13 @@ Unexpected owner loss remains a termination and uses the failover path. The fail
 volatile buffers disappear immediately, attached work is negatively acknowledged, and the scheduler
 promotes a live replica or chooses a fresh owner. Failover does not wait for the planned handoff gate.
 If a former owner disappears while a planned hold is active, that hold aborts without publishing its
-candidate; ordinary failover then relocates from the last committed schedule.
+candidate; ordinary failover then relocates from the last committed schedule. A placement or model
+change planned after a run was recorded lost moves none of that run's units: its schedule keeps them
+where the committed schedule places them, and failover moves them once the change ends. A planned
+handoff from that run could not complete, since the run can neither drain nor hand its state over,
+and its hold would first wait, until the gate deadline, for work in motion to the run, which no
+answer ends. The leader starts no failover of a domain while a transaction or an alteration of that
+domain is under way, so the change delays the failover of its domain by its own commit.
 
 Every survivor applies the failover revision on its own, and a partitioned parametrizer promotes
 each unit's replica separately, so a relay unit and an attached consumer it routes to can continue
@@ -1211,9 +1339,10 @@ it has to take over at once. A takeover that fails, as one whose destination can
 yet does, keeps the move until something that can clear its failure changes, and is then tried
 again: the move's record, leadership or the voters, the cluster's live state, which changes when a
 participant joins, leaves, returns or becomes unavailable and also as members gossip, or a
-participant's report that it prepared or applied another revision. A takeover whose write the leader's unconfirmed lease refused waits instead until a majority
-acknowledges the leader again ([a leader's renewed
-lease](consensus-storage-and-replication.md#a-leaders-renewed-lease)), and proposes nothing before.
+participant's report that it prepared or applied another revision. A takeover whose write the
+leader's unconfirmed lease refused waits instead until a majority acknowledges the leader again
+([waiting to write](consensus-storage-and-replication.md#waiting-to-write)), and proposes nothing
+before.
 One whose write found the consensus log over its byte cap for the write's whole admission wait is
 tried again at once, its next write waiting for room in the log. No timer repeats a takeover.
 
@@ -1251,9 +1380,9 @@ A move's source gives its state away when it is captured, and its destination st
 capture once the move switched. The hold keeps the source from running past the capture and the
 producers from reaching the source, so it lasts for as long as the move needs it and no length of
 time ends it. Each participant's hold begins with the preparation deadline, so an engagement that
-reaches a participant after its move was given up, or that never drains, ends by itself. The drain
-reading that finds the participant drained freezes its state for capture and takes the hold up, and
-from then on no deadline ends it. A participant lets only the leadership it sees leading engage or
+reaches a participant after its move was given up, or that never drains, ends by itself. The step
+that freezes the drained participant's state for capture takes the hold up, and from then on no
+deadline ends it. A participant lets only the leadership it sees leading engage or
 take up such a hold, because only the executor of the leader runs recorded moves.
 
 A hold ends with its move's end:
@@ -1298,6 +1427,19 @@ retryable. A later leader can finish an interrupted bootstrap without replacing 
 identity. First-commit-wins application needs no graph notification or new coordination protocol.
 [Consensus Storage](consensus-storage-and-replication.md#permanent-cluster-identity) owns persistence
 and recovery; [Node Settings](node-settings.md#permanent-cluster-identity) owns public inspection.
+
+## Continuation Secret Rotation
+
+`ROTATE CONTINUATION SECRET;` replaces the cluster's continuation secret without a selected domain.
+It runs outside domain transactions, as an admitted command under its execution reference. The
+leader draws 256 new random bits and commits them under the next generation of the secret; the
+command answers `continuation secret rotated` once every live node applied the change, so a
+continuation sealed before it is refused as `stale_continuation` through any node, and a read that
+starts after it pages normally. The write that replaces the secret records the new generation in
+the command's execution, so a command the next leader resumes after a leader change only waits for
+that generation and never rotates again. [State Inspection](state-inspection.md#sealing) owns how a
+continuation is sealed and [Consensus
+Storage](consensus-storage-and-replication.md#the-continuation-secret) owns the record.
 
 ## Cluster Policy Administration
 

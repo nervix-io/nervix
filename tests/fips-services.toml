@@ -7,15 +7,18 @@ outcome = "approved"
 owner = "Nervix cryptography and node identity"
 parameters = ["module", "entropy_source", "boot_and_identity_paths"]
 reason = "These values protect credentials, keys and fresh identities."
-scope = "Every dispatched server payload at boot, cluster identity creation and rotation, password salt generation and interconnect entropy."
+scope = "Every dispatched server payload at boot, cluster identity creation and rotation, continuation secret creation and rotation, each node's continuation start identity, password salt generation and interconnect entropy."
 service = "Random number generation with DRBG"
 sources = [
   "crates/crypto/src/random.rs",
   "crates/interconnect/src/entropy.rs",
   "crates/consensus/src/cluster_identity.rs",
+  "crates/consensus/src/continuation_secret.rs",
+  "src/state_inspection_cursor.rs",
 ]
 
 [[operation]]
+assumptions = ["password-verifier"]
 id = "password-login"
 outcome = "approved"
 owner = "Nervix password authentication"
@@ -26,19 +29,29 @@ parameters = [
   "iterations",
   "equal_work_parameters",
 ]
-qualification_blocker = "Written coverage is required for the exact verifier and its use for Nervix sign-in. See https://app.clickup.com/t/86bd9khk8."
-reason = "A login must verify a password without revealing whether an account exists."
-scope = "Credential creation, successful and failed login, and the equal-work path for an account that cannot authenticate."
+reason = "A login must verify a password without revealing whether an account exists. NIST SP 800-63B-4 section 3.1.1.2 is the written basis for PBKDF2 at a verifier; see the Service Coverage For Sign-In section of docs/src/cryptography.md."
+scope = "Credential creation for CREATE USER and the default user, successful and failed login, and the equal-work dummy verification and padding, each within the module's approved PBKDF2 bounds."
 service = "Key derivation with PBKDF"
-sources = ["src/application/authentication.rs", "crates/crypto/src/password.rs"]
+sources = [
+  "src/application/authentication.rs",
+  "src/application/command_execution.rs",
+  "crates/crypto/src/password.rs",
+  "crates/models/src/password_credential.rs",
+]
 
 [[operation]]
 id = "password-unsupported-profile"
 outcome = "refused"
 owner = "Nervix password authentication"
-reason = "The selected module must accept the parameters of both the real and equal-work paths."
-scope = "Credential input outside the approved password profile, including a previously stored credential checked at login."
-sources = ["src/application/authentication.rs", "crates/crypto/src/password.rs"]
+reason = "Every refusal comes before any password calculation, so the module never receives parameters it does not approve."
+scope = "A password outside the password profile at user creation, at the default user's bootstrap and at sign-in; an iteration count below the module's minimum in ALTER CLUSTER, the bootstrap seed and a stored or restored credential."
+sources = [
+  "src/application/authentication.rs",
+  "src/application/cli/node.rs",
+  "crates/crypto/src/password.rs",
+  "crates/models/src/password_credential.rs",
+  "crates/models/src/cluster_parameters/limits.rs",
+]
 
 [[operation]]
 id = "peer-authentication"
@@ -233,6 +246,29 @@ scope = "Encryption and decryption in the installed Iceberg and Parquet dependen
 sources = ["crates/connectors/iceberg", "Cargo.lock"]
 
 [[operation]]
+id = "state-inspection-continuation-sealing"
+outcome = "approved"
+owner = "Nervix state inspection"
+parameters = [
+  "prf",
+  "derivation_mode",
+  "fixed_input_encoding",
+  "key_bits",
+  "iv_generation",
+  "tag_bits",
+  "invocations_per_key",
+]
+reason = "A continuation token must keep a read's position confidential from the client and refuse any token the cluster did not seal for that read."
+scope = "Each node's continuation key derivation from the cluster's continuation secret, sealing with an internally generated IV, opening on any node, a key's next generation after its invocation limit, and ROTATE CONTINUATION SECRET."
+service = "KBKDF and authenticated encryption with AES-GCM"
+sources = [
+  "src/state_inspection_cursor.rs",
+  "crates/consensus/src/continuation_secret.rs",
+  "crates/crypto/src/aead.rs",
+  "crates/crypto/src/kdf.rs",
+]
+
+[[operation]]
 id = "storage-key-wrap"
 outcome = "approved"
 owner = "Nervix local storage key provider"
@@ -279,11 +315,56 @@ sources = [
 id = "storage-external-kms"
 outcome = "unreachable"
 owner = "Nervix storage key provider"
-reason = "The local key provider does not call an external KMS. An external provider requires its own service, credential and recovery evidence when it ships."
-scope = "External key stores, signing and key wrapping outside the local provider."
+reason = "Nervix nodes still use the local provider for saved state. A node-side external provider requires service, credential and recovery evidence when it ships."
+scope = "External key operations while a Nervix node writes or recovers saved state."
 sources = [
   "crates/storage-keys/src/provider.rs",
   "src/application/storage_keys.rs",
+]
+
+[[operation]]
+id = "storage-metadata-aws-kms"
+outcome = "customer-managed"
+owner = "Customer AWS KMS deployment"
+reason = "The customer's AWS KMS key wraps and opens the metadata secret inside AWS KMS. The provider's endpoint, account, key and credentials select that service and its endpoint, and the AWS SDK signs each request outside AWS-LC, as the SQS connector's requests are signed."
+scope = "The offline storage-keys metadata commands of nervix-cli with an aws_kms provider: GenerateDataKey, Encrypt and Decrypt in AWS KMS, SigV4 request signing, the SDK's default credentials chain and its connections, whose TLS configuration the SDK owns."
+sources = [
+  "crates/storage-keys/src/provisioning/aws_kms",
+  "crates/nervix-cli/src/storage_keys.rs",
+  "Cargo.lock",
+]
+
+[[operation]]
+id = "azure-metadata-provisioning-tls"
+indicator_unavailable = "Use the executed vault and Entra handshakes and the applicable module-level operation evidence."
+outcome = "approved"
+owner = "Nervix offline metadata provisioning"
+parameters = [
+  "protocol",
+  "signature_scheme",
+  "negotiated_group",
+  "cipher_suite",
+  "endpoint_coverage",
+]
+reason = "Vault requests and workload identity exchanges need TLS to authenticate the endpoint and protect credentials and material."
+scope = "The offline CLI's vault HTTPS and Microsoft Entra HTTPS exchanges for Azure Key Vault."
+service = "TLS authentication, key establishment and record protection"
+sources = [
+  "crates/storage-keys/src/provisioning/azure.rs",
+  "crates/storage-keys/src/provisioning/outward.rs",
+  "crates/tls/src",
+  "Cargo.lock",
+]
+
+[[operation]]
+id = "azure-key-vault-wrap"
+outcome = "customer-managed"
+owner = "Customer Azure Key Vault deployment"
+reason = "The operator chooses the vault, tenant, identity and provisioned key. The service applies RSA-OAEP-256 under that key."
+scope = "The Azure vault's wrapKey and unwrapKey operations for offline metadata provisioning."
+sources = [
+  "crates/storage-keys/src/provisioning/azure.rs",
+  "docs/src/storage-keys.md",
 ]
 
 [[operation]]
@@ -331,10 +412,11 @@ sources = [
 id = "optional-native-engine-cryptography"
 outcome = "unreachable"
 owner = "Nervix inferencer and image runtime"
-reason = "Inspect the shipped engine and each provider library, including CUDA, and classify any reachable security operation before using it in the image claim."
+reason = "Inspect the shipped engine and each provider library, including CUDA, and classify any reachable security operation before using it in the image claim. The official engine's telemetry uploader carries its own libcurl and mbedTLS; every server keeps that telemetry off before it starts any thread, so the uploader never starts."
 scope = "Security operations in ONNX Runtime, its selected CPU or CUDA provider and every native library loaded through that engine."
 sources = [
   "src/runtime/inferencer.rs",
+  "src/application/process.rs",
   "scripts/download_onnxruntime.sh",
   "tests/fips-module.toml",
 ]

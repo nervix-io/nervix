@@ -1456,7 +1456,12 @@ impl SessionServiceImpl {
                 };
                 let deadline = nervix_primitives::time::Instant::now()
                     + self.inner.runtime.entity_gate_deadline();
-                let gate = match Box::pin(self.engage_cluster_entity_gates(
+                let hold_order = model_gate.hold_order(
+                    expected_schedule
+                        .as_ref()
+                        .map(|expected| &expected.schedule),
+                );
+                let gate = match Box::pin(self.engage_cluster_entity_gates_in_order(
                     ClusterEntityGateScope {
                         domain: &domain,
                         relays,
@@ -1465,6 +1470,7 @@ impl SessionServiceImpl {
                         holder: GateHolder::Coordinator,
                         participants: EntityGateParticipants::EveryAvailableNode,
                     },
+                    &hold_order,
                     deadline,
                     transaction_step.as_ref().map(|step| {
                         (
@@ -2630,6 +2636,9 @@ impl SessionServiceImpl {
             }
             Statement::RotateLicenseClusterKey(_) => command_error(
                 "ROTATE LICENSE CLUSTER KEY requires durable command admission".to_owned(),
+            ),
+            Statement::RotateContinuationSecret(_) => command_error(
+                "ROTATE CONTINUATION SECRET requires durable command admission".to_owned(),
             ),
             Statement::AlterCluster(_) => {
                 command_error("ALTER CLUSTER SET requires durable command admission".to_string())

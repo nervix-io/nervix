@@ -108,6 +108,9 @@ pub(crate) struct ExecutionNode {
     pub(crate) inferencer_model: Option<nervix_models::InferencerModelFingerprint>,
     pub(crate) units: IndexMap<Unit, ExecutionUnit>,
     pub(crate) materialized_relay: bool,
+    /// The declaration of a scheduled parametrizer; its runtime owner reads the validated TTL
+    /// and resolved limit once when its partition is installed.
+    pub(crate) parametrizer: Option<nervix_models::CreateParametrizer>,
     pub(crate) ownership_state_components: Vec<OwnershipStateComponent>,
     pub(crate) gate_relays: Vec<nervix_models::RelayName>,
     pub(crate) executes_on_every_cluster_node: bool,
@@ -181,6 +184,10 @@ impl ExecutionNode {
             nervix_models::Model::Relay(relay) => relay.materialized_state.is_some(),
             _ => false,
         };
+        let parametrizer = match node.config.as_ref() {
+            nervix_models::Model::Parametrizer(parametrizer) => Some(parametrizer.clone()),
+            _ => None,
+        };
         Self {
             identifier: node.identifier.clone(),
             identity,
@@ -204,6 +211,7 @@ impl ExecutionNode {
                 })
                 .collect(),
             materialized_relay,
+            parametrizer,
             ownership_state_components: node.ownership_state_components(),
             gate_relays: entity_pause_relays_for_schedule(
                 &scheduled.schedule,
@@ -282,6 +290,24 @@ impl ExecutionNode {
 
     pub(crate) fn ownership_state_components(&self) -> Vec<OwnershipStateComponent> {
         self.ownership_state_components.clone()
+    }
+
+    /// Whether this node keeps `component`. A node keeps each state at most once, of the handful
+    /// its kind declares, so the lookup scans a short list.
+    pub(crate) fn keeps(&self, component: OwnershipStateComponent) -> bool {
+        self.ownership_state_components.contains(&component)
+    }
+
+    /// The states this node keeps that no replica keeps a copy of, in component order: a failover
+    /// cannot continue them.
+    pub(crate) fn unreplicated_states(&self) -> Vec<OwnershipStateComponent> {
+        let mut unreplicated = Vec::new();
+        for component in &self.ownership_state_components {
+            if !component.replication().is_replicated() {
+                unreplicated.push(*component);
+            }
+        }
+        unreplicated
     }
 
     /// Whether any unit of this node is assigned to `node`, as its primary or a replica.
@@ -1218,14 +1244,19 @@ mod tests {
                     key_schema,
                     partitions,
                 );
-                let parametrizer = ScheduledNode::new(
+                let parametrizer = NodeSchedule::new(
                     Model::Parametrizer(parametrizer),
                     SchemaFingerprint::from_digest([7; 32]),
-                );
+                )
+                .placed_on(Some(owner.clone()), vec![owner.clone()]);
+                let parametrizer_id = parametrizer.identity();
+                before
+                    .placement
+                    .place(parametrizer_id.clone(), parametrizer.placement);
                 before
                     .schedule
                     .nodes
-                    .insert(parametrizer.identity(), parametrizer);
+                    .insert(parametrizer_id, parametrizer.node);
                 let node = before
                     .take_node(&relay)
                     .assured("the fixture schedules its relay");
@@ -1612,5 +1643,161 @@ mod tests {
             change.reassignments,
             vec![NodeUnitRef::new(relay(), Unit::SINGLE)]
         );
+    }
+
+    /// A graph node keeps a state its kind keeps only under some configuration exactly when its
+    /// statement writes that configuration, and every other state its kind declares always.
+    #[test]
+    fn a_graph_node_keeps_each_state_its_statement_declares() {
+        use OwnershipStateComponent as State;
+        let processor = [State::BranchAggregated, State::BranchLifecycle];
+        let cases: [(&str, Vec<State>); 15] = [
+            ("CREATE RELAY plain SCHEMA event UNPARAMETRIZED", Vec::new()),
+            (
+                "CREATE RELAY kept SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE \
+                 LAST BY TIMESTAMP",
+                vec![State::MaterializedRelay],
+            ),
+            (
+                "CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT \
+                 LRU",
+                vec![State::BranchLifecycle],
+            ),
+            (
+                "CREATE KAFKA TOPIC INGESTOR by_domain FROM broker TOPIC 'events' OFFSET BY \
+                 DOMAIN MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT \
+                 ALL UNPARAMETRIZED FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::BranchLifecycle,
+                    State::KafkaOffsets,
+                ],
+            ),
+            (
+                "CREATE KAFKA TOPIC INGESTOR by_group FROM broker TOPIC 'events' OFFSET BY \
+                 CONSUMER GROUP 'group' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s \
+                 RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND DECODE USING event_codec TO \
+                 events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE",
+                processor.to_vec(),
+            ),
+            (
+                "CREATE KAFKA TOPIC INGESTOR limited FROM broker TOPIC 'events' OFFSET BY \
+                 CONSUMER GROUP 'group' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s \
+                 RETRY POLICY BACKOFF 200ms MAX 5s RATE LIMIT 1KiB OF payload.bytes PER 1s BURST \
+                 16 ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL \
+                 UNPARAMETRIZED FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::BranchLifecycle,
+                    State::RateLimitAllowances,
+                ],
+            ),
+            (
+                "CREATE JUNCTION route FROM events PARAMETRIZED BY by_tenant TO routed INHERIT \
+                 ALL FLUSH IMMEDIATE",
+                processor.to_vec(),
+            ),
+            (
+                "CREATE DEDUPLICATOR waiting FROM events DEDUPLICATE ON SCHEMA event_key INHERIT \
+                 value MAX TIME 10m PARAMETRIZED BY by_tenant USING MATERIALIZED STATE kept \
+                 REQUIRED WAIT TO out INHERIT ALL FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::BranchLifecycle,
+                    State::Deduplicator,
+                    State::RequiredWaitMessages,
+                ],
+            ),
+            (
+                "CREATE REORDERER defaulted FROM events BY input.value MAX TIME 10m PARAMETRIZED \
+                 BY by_tenant USING MATERIALIZED STATE kept DEFAULT { tenant = \"unknown\" } TO \
+                 out INHERIT ALL FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::BranchLifecycle,
+                    State::ReordererRows,
+                ],
+            ),
+            (
+                "CREATE CORRELATOR pairs LEFT FROM events RIGHT FROM answers CORRELATE WHERE \
+                 left.value = right.value MATCH EARLIEST MAX TIME 10m ON CORRELATION TIMEOUT \
+                 DROP, DROP PARAMETRIZED BY by_tenant TO out SET tenant = left.tenant FLUSH \
+                 IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::BranchLifecycle,
+                    State::CorrelatorRecords,
+                ],
+            ),
+            (
+                "CREATE INFERENCER stateless FROM features USING RESOURCE inference VERSION 1 \
+                 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
+                 TENSOR<F32>[2] = input.vector } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } \
+                 PARAMETRIZED BY by_tenant TO scored SET tenant = branch.tenant, score = score \
+                 FLUSH IMMEDIATE",
+                processor.to_vec(),
+            ),
+            (
+                "CREATE INFERENCER running FROM features USING RESOURCE inference VERSION 1 FILE \
+                 'models/running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
+                 TENSOR<F32>[2] = input.vector } STATE { 'state_in' FROM 'state_out' DENSE \
+                 TENSOR<F32>[2] INITIAL ZEROS } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } \
+                 PARAMETRIZED BY by_tenant TO scored SET tenant = branch.tenant, score = score \
+                 FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::BranchLifecycle,
+                    State::Inferencer,
+                ],
+            ),
+            (
+                "CREATE KAFKA TOPIC EMITTER published FROM events TO broker TOPIC 'out' MODE NO \
+                 ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL \
+                 FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
+                vec![State::BranchAggregated, State::EmitterUncommittedRecords],
+            ),
+            (
+                "CREATE ICEBERG TABLE EMITTER staged FROM events TO storage TABLE 'Orders' \
+                 NAMESPACE 'analytics' LOCATION 's3://warehouse/orders' CATALOG catalog COMMIT \
+                 EACH 1m MAX SIZE 64MiB MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'seq' \
+                 = input.seq } FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::EmitterUncommittedRecords,
+                    State::IcebergStagedRows,
+                ],
+            ),
+            (
+                "CREATE ICEBERG TABLE EMITTER waiting FROM events USING MATERIALIZED STATE kept \
+                 REQUIRED WAIT TO storage TABLE 'Orders' NAMESPACE 'analytics' LOCATION \
+                 's3://warehouse/orders' CATALOG catalog COMMIT EACH 1m MAX SIZE 64MiB MODE ACK \
+                 RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'seq' = input.seq } FLUSH IMMEDIATE",
+                vec![
+                    State::BranchAggregated,
+                    State::RequiredWaitMessages,
+                    State::EmitterUncommittedRecords,
+                    State::IcebergStagedRows,
+                ],
+            ),
+        ];
+        for (source, expected) in cases {
+            let nervix_models::Statement::Create(statement) =
+                nervix_plexus::statement::parse_statement(source)
+                    .assured("the fixture writes complete current statements")
+            else {
+                panic!("the fixture only creates graph Models: {source}");
+            };
+            let model: Model = (*statement.body)
+                .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
+                    Ok(1)
+                })
+                .assured("pinning every resource at one version cannot fail");
+            let scheduled = NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]));
+            assert_eq!(
+                scheduled.node.ownership_state_components(),
+                expected,
+                "{source}"
+            );
+        }
     }
 }

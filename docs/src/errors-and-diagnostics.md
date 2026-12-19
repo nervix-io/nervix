@@ -142,6 +142,10 @@ Transaction model preflight adds its operation identity with `change_context` ab
 report. It does not nest that report in a context field: the ordinary typed report chain remains
 inspectable, so command projection can retain the schema's invalid-key diagnosis.
 
+A model run that drops an entity its result still uses is refused with `RegistryError::DeleteInUse`,
+which names every remaining user. The decision reads the Models the complete run leaves, before
+their graph is built, because the build would stop at the first reference it cannot resolve.
+
 Reingestor preflight reports `RegistryError::ReingestorParametrizationConflict` when a named
 output matches an input relay's parametrization. The command error identifies the reingestor,
 the parametrization, and both relay names.
@@ -164,14 +168,8 @@ flow. Expanding an error projection into an explicit Result branch preserves its
 context and recovery disposition. The source parser reports malformed authored Rust through a
 typed path/location context over the original parse cause; rendering includes that cause once.
 
-Emitter branch TTL/LRU retirement is a normal lifetime outcome. It NoACKs only unresolved
-host-owned rows, releases their prepared content and parked materialized-state wait, and
-preserves acknowledgements transferred to a connector. `EmitterBranchRetentionError` retains
-typed domain-clock and physical-deadline causes; a parametrized input without its concrete key has
-a distinct failure. An unavailable clock postpones a maintenance scan and records a transient
-failure; it never turns held rows into decode rejections or blocks a physical retry or stop
-deadline. New input whose retention activity cannot be established is a batch failure of the
-emitter, which is always reported and refuses that input.
+An emitter has no branch retirement: it is not a part of any branch, so a branch's removal by TTL
+or by the limit is no outcome of the emitter's and never NoACKs a row it holds.
 
 Nervix gives a failure its meaning at the boundary that can decide what went wrong. That meaning
 travels through the graph as a semantic error and an `error-stack` report. A public edge renders a
@@ -451,7 +449,9 @@ failed, and not whether the leader could not confirm its lease, lost its leaders
 saturated or could not store the entry. The compiler architecture gate refuses such a field, as
 [The Reported-Error Guard](#the-reported-error-guard) describes. The transaction maintenance pass
 and the command-history reclamation report a failed commit resume, inactive-transaction expiry,
-tombstone removal or history reclamation with that whole chain.
+tombstone removal or history reclamation with that whole chain: at `warn`, or at `error`, once, for
+a failure that no retry by the same leader tenure can clear, as [The Leader's
+Maintenance](./control-plane.md#the-leaders-maintenance) describes.
 
 Reports remain typed until these reporting decisions; sensitivity rules continue to apply to every
 context. A boundary renders a failure once and reuses the text: an error arm that fails
@@ -503,7 +503,7 @@ subsections after the boundary table follow this order.
 | Language | `ParseFromSourceError` for the lexer and parser, `FormatError` for the formatter | A report whose context holds the stage, the rejected text and every diagnostic's byte span |
 | Engines and infrastructure | The VM's `CompileError`, `RuntimeError` and row errors; `UdfError`; `JaqProgramError` and `JaqFormatError`; `CodecError`; the WASM `ProtocolError`, `GuestError` and `WasmGuestError`; the connector contract's `IngestorError`, `EmitterOpenError`, `EmitterWriteError` and `EmitterFinishError` above each connector's own errors; `ConsensusError` and `StorageFailure`; the interconnect's `TransportError`, `RequestError` and `RemoteOperationFailure`; `DnsConfigurationError` and `DnsLookupError`; `AdmissionError`, `BufferGrowthError` and `ExecutionError`; `ArchiveWriteError` and `ArchiveReadError` | A report, a typed per-row or per-record outcome, or a typed class of a remote result. An engine decides nothing about the graph, so its errors name no node policy |
 | Decisions | `RegistryError`, `RelocationPlanError`, `RestorePlanError` and `TransactionPlanningError` | A report that names the node, route, operation and fields of the refused model or plan |
-| Data plane | `RuntimeError` above `ExecutionBuildError`; `IngestorStartError`, `EmitterStartError` and `GeneratorError`; `PlannedGeneralError`, `RouteOutputError`, `RelayProcessorError` and the other node contexts; `RuntimePersistenceError`; the domain clock's `DomainClockAccessError` and `DomainClockWaitError` | A report for the node's policy, with the acknowledgements of the work that failed, or a structured message error for a route |
+| Data plane | `RuntimeError` above `ExecutionBuildError`; `IngestorStartError`, `EmitterStartError` and `GeneratorError`; `PlannedGeneralError`, `RouteOutputError`, `RelayProcessorError` and the other node contexts; `RelayRefusal` beneath a forward a relay refused; `RuntimePersistenceError`; the domain clock's `DomainClockAccessError` and `DomainClockWaitError` | A report for the node's policy, with the acknowledgements of the work that failed, or a structured message error for a route |
 | Control plane | `AppError`, `DomainAlterError`, `BackupError`, `RestoreRefusal` and the transaction and lifecycle errors | A report the session edge turns into a command result |
 | Edges | The session service's `GrpcAuthenticationError`, `SessionTransactionBindingError` and `SnapshotEncodingError`; `ClientError` and the Rust client's `DomainClockReadError`; the CLI's and the benchmark command's own contexts | A command disposition, a status, an `NX_ERROR_*` kind, or the rendered chain |
 
@@ -2104,7 +2104,7 @@ partitions; every partition needs room for at least one branch`. `CREATE PARAMET
 `ALTER PARAMETRIZER ... SET PARTITIONS` and `ALTER PARAMETRIZER ... SET MAX BRANCHES` meet it alike,
 since registry validation reads the declaration they leave. An automatic inherited count is
 observed after the commit and is never refused; see
-[Inherited Partitions](./partitioning.md#the-branch-maximum-of-an-observed-count).
+[Inherited Partitions](./partitioned-branches.md#the-branch-maximum-of-an-observed-count).
 
 `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` to a count other than the current one, while the
 parametrizer's previous partition count still has keys to move, is refused before anything is
@@ -2990,6 +2990,16 @@ Each failure reports its owner's typed context above the cause it kept:
   parametrized entrypoint on the node, and a relay that refused the forwarded output. A clock that
   cannot be read while output is released fails the output of every route the node holds, as one
   report.
+- `RelayRefusal` beneath a refused forward, a correlator's included: a relay that does not take a
+  batch hands back the rows it did not take with the reason, and the node keeps it beneath its own
+  context; a generator whose flush a relay refused renders it after its reported flush failure. The reason is the relay's producer, channel or service lifetime that ended, its owner or
+  owner buffer that is unavailable, a routing change before the owner's fan-out or a routed
+  delivery, an attached delivery no consumer can take, a batch whose relay partition cannot be
+  resolved, a domain time the relay cannot read, a branch that holds no part of the relay, or a
+  delivery to another node whose acknowledgements could not be stored, whose body could not be
+  encoded or that was not admitted, with that failure beneath. A refusal that answers the rows'
+  acknowledgements answers them with the same reason. A forward handed to a branch task or branch
+  sender that has already ended reaches no relay, so it keeps no reason beneath.
 - `RelayProcessorError` for a relay processor's input and its own operation: collected input that
   cannot be inspected or concatenated, an unprepared `FROM WHERE` or `FILTER WHERE` program, an
   execution time that cannot be read, a `DEDUPLICATE ON` or reorderer `BY` key program whose input
@@ -3365,6 +3375,9 @@ outcome of membership reconciliation, logged once while it holds, and never fail
 reconciliation. The leader publishes a refused run's `AdmissionVerdict` in gossip, and the joining
 node turns its own into the `JoinRefusedError` it stops with, the mismatch reversed to read from its
 side.
+
+If a new cluster cannot prepare its first signing key, the node fails startup. The startup error
+retains the key preparation failure so the operator can see which step failed.
 
 The durable store's own failure is a `StorageFailure`: a write beyond its admitted byte budget, a
 record that does not encode, a failed database write, stored state of an unrecognized shape, a
@@ -4780,8 +4793,10 @@ the previous and target quota and the affected usage, and explains that growth f
 and that remediation means reducing usage, restoring the plan or contacting the organization
 administrator. A removed capability's notice, such as one for `storage.encryption`, explains that
 its existing uses stay permitted until the deadline, that the capability is disabled from then on,
-and that remediation means restoring the plan or contacting the organization administrator.
-Licensing does not remove existing work at the deadline. The current catalog declares no cluster
+and that remediation means restoring the plan or contacting the organization administrator. A
+transition that removes several capabilities at once, such as two of `storage.encryption`'s
+external key providers, gives one notice for each of them, all with the same transition identity
+and deadline. Licensing does not remove existing work at the deadline. The current catalog declares no cluster
 quota, so no quota transition starts until a capability's own limit brings one.
 
 An unacknowledged grant also ends at its original signed offline deadline, even if a later refresh renews the

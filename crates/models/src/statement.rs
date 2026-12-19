@@ -48,9 +48,9 @@ use crate::{
     ParametrizerName, ParametrizerPartitions, PlacementName, ProcessorOutput, ProcessorOutputs,
     RebindResource, RefreshLicense, ReingestorName, RelayName, ReleaseLicense, ReordererName,
     RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions, ResourceName,
-    Restore, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState, SignalingProtocolName,
-    SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName, Unit, UserName, VhostName,
-    WindowProcessorName, WireSchemaName,
+    Restore, RotateContinuationSecret, RotateLicenseClusterKey, SchemaName, ShowWasmProcessorState,
+    SignalingProtocolName, SubscriptionName, Timestamp, TransactionInspectionRequest, UdfName,
+    Unit, UserName, VhostName, WindowProcessorName, WireSchemaName,
 };
 
 #[derive(
@@ -64,6 +64,7 @@ pub enum Statement {
     RefreshLicense(RefreshLicense),
     ReleaseLicense(ReleaseLicense),
     RotateLicenseClusterKey(RotateLicenseClusterKey),
+    RotateContinuationSecret(RotateContinuationSecret),
     CreateDomain(CreateStatement<CreateDomain>),
     CreateUser(CreateStatement<CreateUser>),
     CreateResource(CreateStatement<CreateResource>),
@@ -195,6 +196,7 @@ impl Statement {
             | Self::RefreshLicense(_)
             | Self::ReleaseLicense(_)
             | Self::RotateLicenseClusterKey(_)
+            | Self::RotateContinuationSecret(_)
             | Self::CreateDomain(_)
             | Self::CreateUser(_)
             | Self::CreateResource(_)
@@ -427,7 +429,8 @@ impl ModelKind {
     pub fn is_schedulable(self) -> bool {
         matches!(
             self,
-            Self::Generator
+            Self::Parametrizer
+                | Self::Generator
                 | Self::Inferencer
                 | Self::Ingestor
                 | Self::Reingestor
@@ -1526,7 +1529,10 @@ impl Model {
     /// parametrizer's partition count moves that state between the model's units.
     pub fn keeps_state_per_key(&self) -> bool {
         match self {
-            Self::Deduplicator(_) | Self::WindowProcessor(_) | Self::WasmProcessor(_) => true,
+            Self::Deduplicator(_)
+            | Self::WindowProcessor(_)
+            | Self::WasmProcessor(_)
+            | Self::Parametrizer(_) => true,
             Self::Inferencer(inferencer) => !inferencer.state.is_empty(),
             Self::Relay(relay) => relay.materialized_state.is_some(),
             _ => false,
@@ -1536,23 +1542,11 @@ impl Model {
     /// The relays this model reads as materialized state. State is resolved by key rather than
     /// delivered as records, so these are dependencies and not record inputs.
     pub fn materialized_state_relays(&self) -> Vec<&RelayName> {
-        let dependencies = match self {
-            Self::Generator(generator) => return vec![&generator.materialized_relay],
-            Self::Emitter(model) => &model.materialized_state,
-            Self::Reingestor(model) => &model.materialized_state,
-            Self::Inferencer(model) => &model.materialized_state,
-            Self::WasmProcessor(model) => &model.materialized_state,
-            Self::Junction(model) => &model.materialized_state,
-            Self::Deduplicator(model) => &model.materialized_state,
-            Self::Correlator(model) => &model.materialized_state,
-            Self::Reorderer(model) => &model.materialized_state,
-            Self::WindowProcessor(model) => &model.materialized_state,
-            _ => return Vec::new(),
-        };
-        dependencies
-            .iter()
-            .map(|dependency| &dependency.relay)
-            .collect()
+        let mut relays = Vec::new();
+        for read in self.relay_access().state_reads {
+            relays.push(read.relay);
+        }
+        relays
     }
 
     /// The declared output routes of a producing model, in written order.

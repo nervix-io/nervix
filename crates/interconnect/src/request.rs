@@ -57,7 +57,7 @@ use crate::{
         EncodedMessage, FrameReader, OutboundByteStreamRequest, PeerProcessFence, RawDuplexRequest,
         StreamLease,
     },
-    observation::{ConnectionDirection, RequestOutcome, TransportObservations},
+    observation::{ConnectionDirection, RequestAnswer, RequestOutcome, TransportObservations},
     settings::within,
 };
 
@@ -163,11 +163,14 @@ impl RemoteRequestFailure {
         Self::InvalidPayload(format!("{error:#}"))
     }
 
+    /// The status a refused stream opening answers with. A refusal a later send may avoid, and
+    /// only such a refusal, answers 503 Service Unavailable, because a stream opening carries no
+    /// typed failure: [`TransportError::refused_until_later`] reads it back.
     pub(crate) fn status(&self) -> http::StatusCode {
         match self {
-            Self::MemoryBudgetClosed { .. } | Self::ExecutionPoolClosed { .. } => {
-                http::StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::HandlerNotRegistered
+            | Self::MemoryBudgetClosed { .. }
+            | Self::ExecutionPoolClosed { .. } => http::StatusCode::SERVICE_UNAVAILABLE,
             Self::MemoryBudgetExceeded { .. } => http::StatusCode::PAYLOAD_TOO_LARGE,
             Self::PreconditionChanged => http::StatusCode::PRECONDITION_FAILED,
             _ => http::StatusCode::BAD_REQUEST,
@@ -198,7 +201,8 @@ impl RequestContext {
         &self.peer_advertised_host
     }
 
-    fn authenticates(&self, identity: &CoordinationIdentity) -> bool {
+    /// Whether this connection's authenticated process owns the coordination identity.
+    pub fn authenticates(&self, identity: &CoordinationIdentity) -> bool {
         identity.coordinator() == &self.peer_node_id
             && identity.process_epoch() == self.peer_process_epoch
     }
@@ -344,6 +348,8 @@ pub enum RequestSubquota {
     Admission,
     Cancellation,
     Terminal,
+    /// A branch-table page needed to answer a placement that holds a command stream.
+    BranchTable,
 }
 
 impl RequestSubquota {
@@ -360,6 +366,7 @@ impl RequestSubquota {
             Self::Admission => 7,
             Self::Cancellation => 8,
             Self::Terminal => 9,
+            Self::BranchTable => 10,
         }
     }
 }
@@ -406,6 +413,13 @@ pub trait InterconnectRequest: RkyvMessage {
     /// Discovery requests are permitted before the first live-membership view exists.
     const REQUIRES_LIVE_TARGET: bool = true;
 
+    /// Asks the receiving connection to hold a capacity refusal open until it has a free slot.
+    const CAPACITY_NOTICE: bool = false;
+
+    /// When the receiving node answers: at once, or once what it would answer changes. A request
+    /// whose answer may be held counts apart from the latency of the requests answered at once.
+    const ANSWER: RequestAnswer = RequestAnswer::Immediate;
+
     /// Coordination requests name their issuer so the transport can bind the identity to the
     /// authenticated connection before application code sees the request.
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
@@ -437,7 +451,8 @@ impl InterconnectRequest for ApplicationHealthProbe {
 ///
 /// Each phase holds the newest revision the incarnation reached in it, and is absent until the
 /// incarnation reaches one. A phase only advances, and a new incarnation starts with every phase
-/// absent, so no incarnation reports progress its predecessor made.
+/// absent and no HTTPS listener installation, so no incarnation reports progress its predecessor
+/// made.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApplicationProgress {
     pub identity: ClusterNodeIdentity,
@@ -452,6 +467,9 @@ pub struct ApplicationProgress {
     /// The newest runtime revision the incarnation failed to prepare, until it prepares that
     /// revision or a later one.
     pub runtime_failure: Option<RuntimeApplicationFailure>,
+    /// The latest installation of the incarnation's HTTPS listener, absent until the incarnation
+    /// attempted one.
+    pub https_listener: Option<HttpsListenerInstallation>,
 }
 
 /// A runtime revision one process incarnation failed to prepare, and why.
@@ -483,6 +501,7 @@ impl ApplicationProgress {
             runtime_ready: None,
             domain_clock_installed: None,
             runtime_failure: None,
+            https_listener: None,
         }
     }
 
@@ -545,9 +564,69 @@ impl ApplicationProgress {
         self.runtime_failure.as_ref()
     }
 
+    /// Records `installation` as the latest installation of the incarnation's HTTPS listener, and
+    /// answers whether that changed the progress. A listener attempts each runtime revision once,
+    /// in order, so an installation for the revision of the one already recorded, or an earlier
+    /// one, changes nothing.
+    pub fn install_https_listener(&mut self, installation: HttpsListenerInstallation) -> bool {
+        if let Some(latest) = &self.https_listener
+            && latest.revision() >= installation.revision()
+        {
+            return false;
+        }
+        self.https_listener = Some(installation);
+        true
+    }
+
+    /// The latest installation of the incarnation's HTTPS listener, absent until it attempted one.
+    pub const fn https_listener(&self) -> Option<&HttpsListenerInstallation> {
+        self.https_listener.as_ref()
+    }
+
+    /// Records that the incarnation prepared runtime revision `revision`, together with
+    /// `https_listener`, the latest installation of its HTTPS listener, and answers whether that
+    /// changed the progress. The incarnation installs its listener just before it prepares a
+    /// revision, so the two land in one change.
+    pub fn prepare_runtime(
+        &mut self,
+        revision: u64,
+        https_listener: Option<HttpsListenerInstallation>,
+    ) -> bool {
+        let installed = self.install_latest_https_listener(https_listener);
+        let prepared = self.advance(ApplicationProgressPhase::RuntimePrepared, revision);
+        installed || prepared
+    }
+
+    /// Records that the incarnation failed to prepare runtime revision `revision` for `reason`,
+    /// together with `https_listener`, the latest installation of its HTTPS listener, and answers
+    /// whether that changed the progress. The incarnation installs its listener just before it
+    /// prepares a revision, so the two land in one change.
+    pub fn fail_runtime_preparation(
+        &mut self,
+        revision: u64,
+        reason: String,
+        https_listener: Option<HttpsListenerInstallation>,
+    ) -> bool {
+        let installed = self.install_latest_https_listener(https_listener);
+        let failed = self.fail_runtime(revision, reason);
+        installed || failed
+    }
+
+    /// Records `https_listener` when the incarnation attempted an installation, and answers whether
+    /// that changed the progress.
+    fn install_latest_https_listener(
+        &mut self,
+        https_listener: Option<HttpsListenerInstallation>,
+    ) -> bool {
+        match https_listener {
+            Some(installation) => self.install_https_listener(installation),
+            None => false,
+        }
+    }
+
     /// Takes every phase `report`, a later report of the same incarnation, reached beyond this
-    /// progress, and answers whether any phase advanced. A report that arrives late moves no
-    /// phase back.
+    /// progress, its newer runtime failure and its newer HTTPS listener installation, and answers
+    /// whether anything advanced. A report that arrives late moves nothing back.
     pub fn absorb(&mut self, report: &Self) -> bool {
         let mut advanced = false;
         for phase in [
@@ -568,13 +647,27 @@ impl ApplicationProgress {
         {
             advanced = true;
         }
+        if let Some(installation) = &report.https_listener
+            && self.install_https_listener(installation.clone())
+        {
+            advanced = true;
+        }
         advanced
     }
 }
 
-/// Requests the current application progress from one authenticated node.
+/// Requests the application progress record of the incarnation one authenticated node runs, once
+/// that record differs from the one the asker holds.
+///
+/// The node answers at once when its record already differs from `held`, and otherwise holds the
+/// request until its record changes: a phase advances, or a runtime failure or an HTTPS listener
+/// installation is recorded. An asker follows an incarnation by asking again after every answer,
+/// naming the record it was answered.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApplicationRevisionRequest;
+pub struct ApplicationRevisionRequest {
+    /// The record the asker holds for the incarnation the node runs, absent when it holds none.
+    pub held: Option<ApplicationProgress>,
+}
 
 impl InterconnectRequest for ApplicationRevisionRequest {
     type Response = ApplicationProgress;
@@ -582,6 +675,7 @@ impl InterconnectRequest for ApplicationRevisionRequest {
     const NAME: &'static str = "application_revision";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
 }
 
 /// One process incarnation's application progress, reported to the Raft leader it observes.
@@ -625,10 +719,22 @@ pub struct ApplicationCompletionPeersResponse {
     pub progress: Vec<ApplicationProgress>,
 }
 
-/// Requests the current leader's effective application-health view. A follower must fence the
-/// response against its Raft leader and term before using it for a completion barrier.
+/// Requests the effective application-health view of the leader of `term`, once that view differs
+/// from the one the asking follower holds. A follower must fence the response against its Raft
+/// leader and term before using it for a completion barrier.
+///
+/// A node that leads `term` answers its view when that view differs from `held`, and otherwise
+/// holds the request until its participants or the progress it holds for them change. It answers
+/// nothing once it observes `term`, or a later term, without leading it. A node that has not
+/// observed `term` yet holds the request until it does, since a follower learns of a leader only
+/// from that leader, which may lead before it observes that it does.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ApplicationCompletionPeersRequest;
+pub struct ApplicationCompletionPeersRequest {
+    /// The Raft term in which the asking follower observes this node leading.
+    pub term: u64,
+    /// The view the asking follower holds from this leader, absent when it holds none.
+    pub held: Option<ApplicationCompletionPeersResponse>,
+}
 
 impl InterconnectRequest for ApplicationCompletionPeersRequest {
     type Response = Option<ApplicationCompletionPeersResponse>;
@@ -636,54 +742,33 @@ impl InterconnectRequest for ApplicationCompletionPeersRequest {
     const NAME: &'static str = "application_completion_peers";
     const CLASS: PoolClass = PoolClass::Management;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
 }
 
-/// Where one process incarnation's HTTPS listener stands against a requested runtime revision.
+/// How one process incarnation's HTTPS listener ended its installation of the TLS VHOSTs of a
+/// runtime revision.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum HttpsListenerInstallation {
-    /// The listener has not yet installed the TLS VHOSTs of the requested revision or a later one.
-    Pending,
-    /// The listener serves the TLS VHOSTs of `revision`, which is at or after the requested one.
+    /// The listener serves the TLS VHOSTs of `revision`.
     Installed { revision: u64 },
-    /// The TLS VHOSTs of `revision`, at or after the requested one, could not be installed, so the
-    /// listener still presents the certificates it presented before. The reason names the VHOST
-    /// and the resource version, never the contents of their files.
+    /// The TLS VHOSTs of `revision` could not be installed, so the listener still presents the
+    /// certificates it presented before. The reason is the failing incarnation's own description,
+    /// because the installation ran inside it: it names the VHOST and the resource version, never
+    /// the contents of their files.
     Failed { revision: u64, reason: String },
 }
 
 impl HttpsListenerInstallation {
-    /// The runtime revision an installation attempt was made for, absent while one is pending.
-    pub const fn revision(&self) -> Option<u64> {
+    /// The runtime revision the installation was made for.
+    pub const fn revision(&self) -> u64 {
         match self {
-            Self::Pending => None,
-            Self::Installed { revision } | Self::Failed { revision, .. } => Some(*revision),
+            Self::Installed { revision } | Self::Failed { revision, .. } => *revision,
         }
     }
 }
 
-/// The HTTPS listener installation one process incarnation reports.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HttpsListenerInstallationResponse {
-    pub identity: ClusterNodeIdentity,
-    pub installation: HttpsListenerInstallation,
-}
-
-/// Asks one authenticated node whether its HTTPS listener installed the TLS VHOSTs of a runtime
-/// revision.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HttpsListenerInstallationRequest {
-    pub revision: u64,
-}
-
-impl InterconnectRequest for HttpsListenerInstallationRequest {
-    type Response = HttpsListenerInstallationResponse;
-
-    const NAME: &'static str = "https_listener_installation";
-    const CLASS: PoolClass = PoolClass::Management;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Progress;
-}
-
-/// Opens progress delivery after this receiver installed the addressed clock authority.
+/// Opens progress delivery after this receiver installed the addressed clock authority. A receiver
+/// sends each request once; only a failure on the way sends it again.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DomainClockAttachRequest {
     pub domain_id: DomainName,
@@ -694,13 +779,23 @@ pub struct DomainClockAttachRequest {
     pub authority: ClusterNodeIdentity,
 }
 
-/// The addressed authority's evaluation of one receiver attachment.
+/// The addressed authority's answer to one receiver attachment. Every answer but `Registered` is
+/// final for the request, and `Registered` asks nothing more of the receiver either.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DomainClockAttachReceipt {
+    /// The authority delivers the addressed clock's progress to the receiver.
     Accepted,
+    /// The request names a revision the authority has not installed yet. The authority keeps it
+    /// and accepts it once it installs that revision with the addressed clock; the first progress
+    /// is the receiver's confirmation.
+    Registered,
+    /// The request names another node than the authenticated sender.
     ForeignTarget,
-    UnavailableTarget,
+    /// A newer run of the receiver's node is attached or kept.
+    SupersededTarget,
+    /// The authority does not hold, or no longer holds, the addressed authority fence.
     SupersededAuthority,
+    /// The installed revision precedes the one the authority requires.
     StaleRevision,
 }
 
@@ -745,6 +840,9 @@ pub trait InterconnectStreamRequest: RkyvMessage {
     const CLASS: PoolClass = PoolClass::Bulk;
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
     const REQUIRES_LIVE_TARGET: bool = true;
+    /// A bulk request whose opening waits for a receiver slot before the producer is called.
+    /// An opening that requires a live target stops waiting if the target leaves.
+    const WAIT_FOR_INBOUND_SLOT: bool = false;
 
     /// Bind a coordinated stream to the authenticated peer process before its handler runs.
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
@@ -818,6 +916,13 @@ impl StreamingResponse {
         }
     }
 }
+
+/// The peer refused an exchange and its response completed once it had a free slot. The
+/// capacity error carries this frame so the opted-in sender can distinguish the notice from an
+/// ordinary local refusal.
+#[derive(Debug, Error)]
+#[error("a peer request slot became available after the refusal")]
+pub(crate) struct RemoteCapacityReady;
 
 #[derive(Debug, Error)]
 pub enum RequestError {
@@ -1086,6 +1191,7 @@ fn subquota_belongs_to_class(subquota: RequestSubquota, class: PoolClass) -> boo
         RequestSubquota::Shared => true,
         RequestSubquota::Append => class == PoolClass::Replication,
         RequestSubquota::Resource | RequestSubquota::Snapshot => class == PoolClass::Bulk,
+        RequestSubquota::BranchTable => class == PoolClass::Commands,
         RequestSubquota::Discovery
         | RequestSubquota::Liveness
         | RequestSubquota::Progress
@@ -1120,10 +1226,11 @@ impl RequestState {
         &self,
         subquota: RequestSubquota,
         outcome: RequestOutcome,
+        answer: RequestAnswer,
         elapsed: Duration,
     ) {
         self.observations
-            .request_completed(subquota, outcome, elapsed);
+            .request_completed(subquota, outcome, answer, elapsed);
     }
 
     /// Requests admitted and not yet resolved, by direction and reserved subquota.
@@ -1688,9 +1795,25 @@ impl RequestState {
         }
     }
 
-    pub(crate) fn replace_live_nodes(&self, live_nodes: &BTreeSet<ClusterNodeName>) {
-        self.live_nodes.store(Some(StdArc::new(live_nodes.clone())));
+    /// Publishes `live_nodes` as the live membership, and returns the nodes it lists that the live
+    /// membership it replaces did not. The first live membership returns none.
+    pub(crate) fn replace_live_nodes(
+        &self,
+        live_nodes: &BTreeSet<ClusterNodeName>,
+    ) -> BTreeSet<ClusterNodeName> {
+        let preceding = self
+            .live_nodes
+            .rcu(|_| Some(StdArc::new(live_nodes.clone())));
         self.membership_changed.notify_waiters();
+        let mut returned = BTreeSet::new();
+        if let Some(preceding) = preceding {
+            for node in live_nodes {
+                if !preceding.contains(node) {
+                    returned.insert(node.clone());
+                }
+            }
+        }
+        returned
     }
 
     pub(crate) async fn target_left(&self, node: &ClusterNodeName) {
@@ -1868,9 +1991,13 @@ impl Transport {
             .map_err(|error| RequestError::stream_with_cause(error, node.clone(), M::NAME))
     }
 
+    /// Makes `live_nodes` the live membership: retires the targets of the members it no longer
+    /// lists, unless they are kept, and dials a member it lists again at once where its slots
+    /// wait to dial.
     pub fn replace_live_nodes(&self, live_nodes: &BTreeSet<ClusterNodeName>) {
-        self.inner.requests().replace_live_nodes(live_nodes);
+        let returned = self.inner.requests().replace_live_nodes(live_nodes);
         self.inner.retire_departed_connections(live_nodes);
+        self.inner.redial_returned_members(&returned);
     }
 
     /// Whether membership keeps `node` live: the live set the node last published to this
@@ -1913,6 +2040,25 @@ impl Transport {
         M: InterconnectRequest,
     {
         self.request_with_fence(node, message, None, ()).await
+    }
+
+    /// Send a control request again only when the peer that refused admission signals that a
+    /// stream slot opened. A lost connection is still reported to the caller.
+    pub async fn request_with_capacity_notice<M>(
+        &self,
+        node: &ClusterNodeName,
+        message: M,
+    ) -> Result<M::Response, Report<RequestError>>
+    where
+        M: InterconnectRequest + Clone,
+    {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            match self.request(node, message.clone()).await {
+                Err(error) if error.contains::<RemoteCapacityReady>() => {}
+                result => return result,
+            }
+        }
     }
 
     /// Refuses `message` when one typed request of its kind could not carry it on this node: its
@@ -2041,6 +2187,27 @@ impl Transport {
                 request: M::NAME,
             }));
         }
+        let opening = self.open_admitted_byte_stream(node, message, deadline);
+        if M::WAIT_FOR_INBOUND_SLOT && M::REQUIRES_LIVE_TARGET {
+            nervix_primitives::select! {
+                biased;
+                result = opening => result,
+                () = self.target_left(node) => Err(Report::new(RequestError::TargetLeft {
+                    node: node.clone(),
+                    request: M::NAME,
+                })),
+            }
+        } else {
+            opening.await
+        }
+    }
+
+    async fn open_admitted_byte_stream<M: InterconnectStreamRequest>(
+        &self,
+        node: &ClusterNodeName,
+        message: M,
+        deadline: Option<crate::ExchangeDeadline>,
+    ) -> Result<super::IncomingByteStream, Report<RequestError>> {
         let admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
         // The payload's copy goes uncharged while the envelope's encoding waits for room, so the
         // request leases its stream before it encodes its payload: the streams of its class and
@@ -2079,6 +2246,7 @@ impl Transport {
                     deadline,
                     admission,
                     lease,
+                    wait_for_inbound_slot: M::WAIT_FOR_INBOUND_SLOT,
                 },
             )
             .await
@@ -2147,6 +2315,10 @@ impl Transport {
             let lease = self
                 .lease_control_stream::<M, F>(node, deadline, fence)
                 .await?;
+            #[cfg(feature = "testing")]
+            self.inner
+                .break_armed_link_for_test(node, M::NAME, &lease)
+                .await;
             let (payload, payload_reservation) = message
                 .encode_rkyv(
                     self.inner.executor().clone(),
@@ -2165,7 +2337,7 @@ impl Transport {
             });
             let response = self
                 .inner
-                .exchange_control(&lease, request, deadline)
+                .exchange_control(&lease, request, deadline, M::CAPACITY_NOTICE)
                 .await
                 .map_err(|error| RequestError::control_with_cause(error, node, M::NAME))?;
             // The stream bounds the answer's copy, so it is kept while that answer decodes.
@@ -2238,9 +2410,12 @@ impl Transport {
             Ok(_) => RequestOutcome::Answered,
             Err(_) => RequestOutcome::Failed,
         };
-        self.inner
-            .requests()
-            .record_request(M::SUBQUOTA, outcome, submitted_at.elapsed());
+        self.inner.requests().record_request(
+            M::SUBQUOTA,
+            outcome,
+            M::ANSWER,
+            submitted_at.elapsed(),
+        );
         result
     }
 }
@@ -2471,29 +2646,6 @@ mod tests {
     }
 
     #[test]
-    fn https_listener_installation_uses_reserved_management_progress_capacity() {
-        fn assert_installation_response<M>()
-        where
-            M: InterconnectRequest<Response = HttpsListenerInstallationResponse>,
-        {
-        }
-
-        assert_installation_response::<HttpsListenerInstallationRequest>();
-        assert_eq!(
-            HttpsListenerInstallationRequest::NAME,
-            "https_listener_installation"
-        );
-        assert_eq!(
-            HttpsListenerInstallationRequest::CLASS,
-            PoolClass::Management
-        );
-        assert_eq!(
-            HttpsListenerInstallationRequest::SUBQUOTA,
-            RequestSubquota::Progress
-        );
-    }
-
-    #[test]
     fn application_progress_requests_use_reserved_management_progress_capacity() {
         fn assert_progress_response<M>()
         where
@@ -2567,6 +2719,7 @@ mod tests {
             runtime_ready: None,
             domain_clock_installed: Some(2),
             runtime_failure: None,
+            https_listener: None,
         };
         assert!(progress.absorb(&late));
         assert_eq!(
@@ -2578,6 +2731,7 @@ mod tests {
                 runtime_ready: None,
                 domain_clock_installed: Some(2),
                 runtime_failure: None,
+                https_listener: None,
             },
             "a report takes every phase it reached further and keeps every phase it reached less"
         );
@@ -2585,6 +2739,65 @@ mod tests {
             !progress.absorb(&late),
             "absorbing the same report again advances nothing"
         );
+    }
+
+    #[test]
+    fn an_https_listener_installation_keeps_the_newest_revision_whatever_its_outcome() {
+        let identity = ClusterNodeIdentity::new(
+            ClusterNodeName::parse("node-a")
+                .assured("the test node name follows the public node-name grammar"),
+            nervix_models::ClusterNodeIncarnation::new(7),
+        );
+        let mut progress = ApplicationProgress::new(identity.clone());
+        assert_eq!(
+            progress.https_listener(),
+            None,
+            "an incarnation that attempted no installation records none"
+        );
+        let failed = HttpsListenerInstallation::Failed {
+            revision: 4,
+            reason: "bundle 'tls@2' names no certificate".to_owned(),
+        };
+        assert!(progress.install_https_listener(failed.clone()));
+        assert!(
+            !progress.install_https_listener(HttpsListenerInstallation::Installed { revision: 4 }),
+            "a listener attempts each revision once, so the first outcome of a revision stays"
+        );
+        assert!(
+            !progress.install_https_listener(HttpsListenerInstallation::Installed { revision: 3 }),
+            "an earlier installation never replaces a later one"
+        );
+        assert_eq!(progress.https_listener(), Some(&failed));
+        let installed = HttpsListenerInstallation::Installed { revision: 5 };
+        assert!(
+            progress.install_https_listener(installed.clone()),
+            "a later success replaces the failure"
+        );
+        assert_eq!(progress.https_listener(), Some(&installed));
+
+        let mut held = ApplicationProgress::new(identity.clone());
+        assert!(held.install_https_listener(installed.clone()));
+        let late = ApplicationProgress {
+            https_listener: Some(failed),
+            ..ApplicationProgress::new(identity.clone())
+        };
+        assert!(
+            !held.absorb(&late),
+            "a late report of an earlier failure leaves the newer installation"
+        );
+        assert_eq!(held.https_listener(), Some(&installed));
+        let newer = ApplicationProgress {
+            https_listener: Some(HttpsListenerInstallation::Failed {
+                revision: 6,
+                reason: "bundle 'tls@3' names no certificate".to_owned(),
+            }),
+            ..ApplicationProgress::new(identity)
+        };
+        assert!(
+            held.absorb(&newer),
+            "a report of a newer installation replaces the one held, even when it failed"
+        );
+        assert_eq!(held.https_listener(), newer.https_listener());
     }
 
     #[test]

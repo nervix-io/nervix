@@ -60,9 +60,12 @@ by default). The other connection limits are integers too: `call_queue_capacity`
 queue while a connection is opened (1,024); `header_list_bytes`, the largest header list the session
 accepts from the node on one call (16 KiB); `send_buffer_bytes`, the request bytes one call queues
 before it waits for the node to read (1 MiB); `max_error_reset_streams`, the calls reset for the
-node's protocol errors before the session ends the connection (1,024); and
+node's protocol errors before the session ends the connection (1,024);
 `remembered_reset_streams`, the cancelled calls remembered at once so that frames the node had
-already sent for them are ignored (50). `reset_stream_duration` is how long each is remembered and
+already sent for them are ignored (50); `data_frame_budget_permille`, the framing overhead of small
+unread DATA frames a connection may hold, in thousandths of its connection window (500); and
+`max_empty_data_frames`, the empty DATA frames beyond each call's allowance the node may send over a
+connection's life (100). `reset_stream_duration` is how long each is remembered and
 `connection_attempt_delay` how long an attempt to one address family of a node's host name runs
 before the other family is tried too, in seconds (1 and 0.3 by default; the delay takes 0.01 through
 2, as RFC 8305 bounds it). Optional connection keywords accept `nil`.
@@ -242,8 +245,10 @@ verified frame as a read-only `IO::Buffer`; `get_string` makes a binary copy (R-
 
 `INTERRUPTED` reports a lost session. Restoration opens a new generation without your resubmitting
 the statement. `RESTORATION_FAILED` reports a temporary refusal with its typed cause, message and
-retry wait; keep the subscription while the client retries. This example's transport relay and
-scenario action inject that refusal before the included recovery checks:
+`RestorationWait`: `ANNOUNCEMENT`, `TRANSACTION_END`, `REQUEST_ANSWERED` or a declared `RETRY`, the
+only wait whose `retry_after_nanos` is not `nil`. Keep the subscription while the client retries.
+This example's transport relay and scenario action inject a refusal nothing announces before the
+included recovery checks:
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/subscriptions_test.rb:subscription_restoration}}
@@ -286,9 +291,11 @@ to the generation and paced mapping it names:
 ```
 
 A session gap reports `INTERRUPTED`. If the next session temporarily refuses the attachment,
-`RESTORATION_FAILED` carries a `RestorationFailure` with its typed cause, message and positive retry
-wait in nanoseconds. The library keeps the attachment desired and retries until a `STATE` reports
-its restoration. The suite provokes an `IN_TRANSACTION` refusal before these checks:
+`RESTORATION_FAILED` carries a `RestorationFailure` with its typed cause, message and wait; a
+transaction's refusal waits for `TRANSACTION_END` and has no retry length; a session that holds no
+transaction sends it again at once. The library keeps the attachment desired and attaches it again
+once the wait ends, until a `STATE` reports its restoration. The suite provokes an `IN_TRANSACTION`
+refusal of a session that holds no transaction before these checks:
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/clocks_test.rb:clock_restoration_failed}}

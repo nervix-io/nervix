@@ -482,6 +482,10 @@ pub(super) struct RuntimeDomainState {
     /// How this node tears the domain down for the stop that just ended it, while that stop's
     /// report is not committed.
     pub(super) stop_teardown: Option<super::domain_stop::StopTeardown>,
+    /// Announces each execution revision of the domain this node installs, to the waits that read
+    /// what the installed revision commits for them, such as the partitions of a unit. It holds
+    /// one value, how many revisions it announced, so a burst of installations wakes a waiter once.
+    pub(super) installed_revisions: watch::Sender<u64>,
 }
 
 impl RuntimeDomainState {
@@ -685,6 +689,7 @@ impl Runtime {
                     clock,
                     progress: watch::channel(None).0,
                     stop_teardown: super::domain_stop::StopTeardown::of(state),
+                    installed_revisions: watch::channel(0).0,
                 }
             });
             if entry.lifecycle_revision > revision {
@@ -783,6 +788,29 @@ impl Runtime {
         installation
     }
 
+    /// Announces that this node installed a new execution revision of `domain`, to every wait that
+    /// reads what the installed revision commits for it. Each place that installs a revision calls
+    /// it once the revision is installed, never while it holds the domain's execution.
+    pub(super) fn announce_installed_revision(&self, domain: &DomainName) {
+        let Some(state) = self.inner.domains.get(domain) else {
+            // A domain whose lifecycle this node does not hold has no unit, so nothing waits on it.
+            return;
+        };
+        state.installed_revisions.send_modify(|announced| {
+            *announced = announced
+                .checked_add(1)
+                .assured("a node installs fewer than 2^64 revisions of one domain");
+        });
+    }
+
+    /// The announcements of the execution revisions of `domain` this node installs, absent while
+    /// the node holds no lifecycle of the domain. A waiter subscribes before it reads what the
+    /// installed revision commits for it.
+    pub(super) fn installed_revisions(&self, domain: &DomainName) -> Option<watch::Receiver<u64>> {
+        let state = self.inner.domains.get(domain)?;
+        Some(state.installed_revisions.subscribe())
+    }
+
     #[cfg(test)]
     pub(in crate::runtime) async fn rebuild_domain_execution(
         &self,
@@ -798,7 +826,6 @@ impl Runtime {
 
         let Some(revision) = revision else {
             self.withdraw_undeclared_relay_subscriptions(domain, |_| false);
-            self.clear_relay_branch_presences_for_domain(domain);
             return Ok(());
         };
         let stopped = self
@@ -807,7 +834,6 @@ impl Runtime {
             .get(domain)
             .is_some_and(|state| matches!(state.status, nervix_models::DomainStatus::Stopped));
         if stopped || !self.inner.domains.contains_key(domain) {
-            self.clear_relay_branch_presences_for_domain(domain);
             return Ok(());
         }
         let domain_clock = self
@@ -838,7 +864,6 @@ impl Runtime {
             .change_context_lazy(build)?;
         let entrypoints = &revision.entrypoints;
         let emitter_plans = &revision.emitters;
-        let branch_relays = branch_relays_from_plans(parametrized_specs, entrypoints);
         let ActivatedDomainSurfaces {
             codecs,
             signaling_protocols,
@@ -848,17 +873,7 @@ impl Runtime {
             .await?;
 
         for relay in activation_plan.relays.values() {
-            // A branch relay shares the presence of each unit with the unit's state placement,
-            // which outlives this execution; any other relay starts from presences of its own. An
-            // unplaced graph owns every unit wherever it runs.
             let partitioning = RelayPartitioning::of(Some(&relay.parametrization));
-            let shared = branch_relays.contains(&relay.name);
-            let branch_presences = self
-                .relay_branch_presences(domain, &relay.name, partitioning, |_| shared)
-                .change_context_lazy(|| ExecutionBuildError::RelayBranchPresence {
-                    relay: relay.name.clone(),
-                })
-                .change_context_lazy(build)?;
             let fanout = self
                 .relay_boundary_fanout_with_capacity(
                     domain,
@@ -877,7 +892,7 @@ impl Runtime {
                     attached_runtime_consumer_count: 0,
                     detached_runtime_consumer_count: 0,
                     unit_runtime_consumer_counts: BTreeMap::new(),
-                    branch_presences,
+                    partitioning,
                     remote_runtime_consumers: Vec::new(),
                 },
             );
@@ -1013,7 +1028,7 @@ impl Runtime {
                             relay.detached_runtime_consumer_count,
                             relay.remote_runtime_consumers,
                             None,
-                            relay.branch_presences,
+                            relay.partitioning,
                             self.domain_ack_root_tracker(domain),
                         )
                         .with_unit_runtime_consumer_counts(relay.unit_runtime_consumer_counts),
@@ -1024,6 +1039,9 @@ impl Runtime {
         // An unplaced graph owns every unit of every relay on this node.
         let mut relay_owner_tasks = BTreeMap::new();
         for (relay, services) in &relay_services {
+            let parametrizer = relay_parametrizations
+                .get(relay)
+                .and_then(|parametrization| parametrization.parametrizer().cloned());
             for unit in services.partitioning.units() {
                 let task = self
                     .spawn_relay_owner_task(
@@ -1031,7 +1049,7 @@ impl Runtime {
                         relay,
                         unit,
                         services.clone(),
-                        RelayRetention::default(),
+                        parametrizer.clone(),
                     )
                     .change_context_lazy(build)?;
                 relay_owner_tasks.insert(RelayUnitRef::new(relay.clone(), unit), task);

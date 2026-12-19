@@ -47,7 +47,9 @@ must cover the host in the advertised address, and clients need the issuing CA. 
 to the node's normal identity, storage and interconnect configuration:
 
 On a fresh node, set `NERVIX_INITIAL_USER_PASSWORD` to provision the `default` user. The CLI
-prompts for this password when connecting.
+prompts for this password when connecting. The password needs at least 15 characters and at most 128 bytes
+([The Password Profile](cryptography.md#the-password-profile)), and a node refuses to start with
+any other.
 
 ```bash
 nervix-server \

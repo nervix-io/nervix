@@ -135,13 +135,16 @@ Window routes have their own lowering in `window.rs`, described under
 
 `SemanticScopePolicy` decides what a bare read or write means. A scope the route kind does not
 expose is a typed `FrontendError`, never a fabricated name that later fails name resolution.
-Lowering also removes surface forms the compiler does not need to know about:
+Lowering settles each conversion's type from its written argument or the declared assignment
+field. The whole result of each conditional arm shares the assignment's type context. Conditions,
+operands and arguments receive no assignment type. Window routes and inspection use the same rule
+with the output schema captured for that graph. Lowering also translates these surface forms.
 
 | Surface form | Lowered to |
 | --- | --- |
 | `IF` | `CASE` |
 | `NOT IN`, `NOT BETWEEN` | negated membership and range tests |
-| `TRY_CAST` | a cast whose failure yields a typed null |
+| `CAST`, `PARSE` and their `TRY_` forms | a typed conversion with the cast or parse operation and its failure policy |
 | `INHERIT` | plain assignments; a field inherited with `LEAK SENSITIVE` is wrapped in `leak_sensitive` |
 | `udf::name(...)` | `FunctionName::Udf` |
 
@@ -213,8 +216,8 @@ value the contract defines. This is what keeps `upper('grüßen')` and `upper(in
 
 The compiler in `compiler.rs` infers every expression's type from its input bindings and the
 catalog. Argument types match by Arrow `DataType` equality. No numeric widening, parsing,
-stringification, or datetime–text interchange happens unless the program spells it out as a cast,
-`TRY_CAST`, or `JSON_VALUE`. Messages name types by their Arrow names, which the
+stringification, or datetime–text interchange happens unless a conversion or a declared
+JSON extraction requests it. Messages name types by their Arrow names, which the
 [reference](./filter-map-functions.md#errors) maps back to Plexus names. A result is optional when
 any argument is, unless the catalog or `expr_may_be_null` records an exception. The exceptions are
 listed in [Function Properties](./filter-map-functions.md#function-properties).
@@ -277,8 +280,10 @@ constant that fails. The folder is deliberately small. It folds only:
 - among binary operators, comparisons, `AND`, `OR`, and `+` and `-` over two `DURATION` values
 - among unary operators, `NOT` and `-` over a `DURATION`
 
-Casts, numeric arithmetic, membership, ranges, JSON, and every other builtin are never folded. No
-`DATETIME` is a literal, so no other temporal form meets two folded values.
+Casts, numeric arithmetic, ranges, JSON, and every other builtin are left to execution. Membership
+prepares its constant elements at compilation and can answer a literal null probe from the set's
+null membership. Equality folding compares literal and typed nulls by the same rule as execution.
+A `DATETIME` value reaches a constant expression through a conversion.
 
 Folding applies the catalog's value contracts rather than calling the runtime kernels, so a folded
 call and an executed call agree by construction. The duration operators fold through
@@ -302,7 +307,7 @@ spans. An expression is shared only when all of these hold:
 
 - it has no side effects and cannot fail
 - it is not volatile
-- inside a conditional arm, it contains no injected call, `TRY_CAST`, or JSON extraction, because
+- inside a conditional arm, it contains no injected call, tolerant conversion, or JSON extraction, because
   those answer only the rows the arm selects and leave nulls on the others
 
 A failing expression is compiled at each occurrence, so each occurrence reports its own error. A
@@ -871,8 +876,10 @@ cases:
 - **Numeric comparisons.** Arrow's comparison kernels order floats by the IEEE 754 total order.
   Plexus comparison is IEEE 754 equality and ordering, in which NaN equals nothing and the two zeros
   are equal. `numeric::Comparison` evaluates every numeric comparison, integers included, over the
-  value buffers. `IS DISTINCT FROM`, `nullif`, list `contains`, `IN`, `greatest`, `least`, and
-  `clamp` apply the same float rules.
+  value buffers. All four equality spellings share the numeric equality result. Simple `CASE`,
+  `nullif`, and membership use the same equality rule. List `contains` uses IEEE equality for
+  present values. `greatest`, `least`, and `clamp` follow the ordering contracts in the
+  [expression reference](filter-map-functions.md#extrema).
 - **Arithmetic.** Arrow's wrapping or erroring arithmetic cannot report which rows failed. The
   checked lanes described below compute arithmetic instead.
 - **List `sum` and fixed-width float `dot`.** These keep ordered accumulation, checked integer
@@ -1004,12 +1011,14 @@ records the generated instructions and interleaved Criterion rounds of the expli
 
 ### Nulls, NaN, Overflow, And Unicode
 
-- **Nulls.** A strict kernel's result is null wherever any operand is null. Membership
-  and length results reuse the input's null buffer as it is. `IS [NOT] DISTINCT FROM` combines both
-  validity bitmaps into a never-null result.
+- **Nulls.** A strict kernel's result is null wherever any operand is null. Length reuses the
+  input's validity. Equality uses the operands' validity and the comparison of present values to
+  produce a required Boolean for each lane. A prepared membership set records whether it includes
+  null. The kernel selects the lookup strategy once per batch and adjusts the result bitmap in
+  place for missing values.
 - **Cast failures.** A strict cast runs Arrow's safe cast, which nulls a value it cannot convert. It
   then reports the rows that became null without being null in the input, and skips that check
-  when the null counts are equal. `TRY_CAST` keeps those nulls silently.
+  when the null counts are equal. `TRY_CAST` and `TRY_PARSE` keep those nulls silently.
 - **NaN.** Comparisons are IEEE 754 everywhere except list `min` and `max`. An `IN` set stores
   floats by bit pattern after canonicalizing `-0.0`, and never matches NaN.
 - **Overflow.** Integer overflow, division by zero, and `MIN / -1` fail their lane. Datetime results
@@ -1090,7 +1099,7 @@ The reference owns each family's contract. These notes describe its implementati
   - Search, capture, and normalization are described [above](#operations-that-do-not-reduce-to-simd).
   - Only NFC normalization exists.
 - **Arrays and vectors.** `ListColumn` reads a variable list's offsets or a fixed list's width.
-  - Construction and `concat` use Arrow `interleave`. `slice` builds indices for one `take`.
+  - Construction and `concat` use Arrow `interleave`. `list_range` builds indices for one `take`.
   - `ListElements` in the catalog decides, when the call is compiled, which functions reject
     nested elements, so no batch reaches a kernel with an element type it cannot read.
   - `list_reshape` resolves positive literal dimensions at lowering and validates their product
@@ -1136,10 +1145,11 @@ The reference owns each family's contract. These notes describe its implementati
   integer.
   - A network is a network and mask pair, so containment is one mask and compare.
   - URLs parse with the `url` crate, and the functions never resolve a host or fetch anything.
-- **Conversions.** `AS` and `TRY_CAST` share one cast path through Arrow's safe cast. A `STRING`
-  read as a number follows Arrow's parser.
+- **Conversions.** All four functions share the compiled conversion kernels. `CAST` selects
+  value conversion and `PARSE` selects text reading during validation. A `STRING` read as a
+  number follows Arrow's parser.
   - `CastTarget::between` alone decides which pairs of types convert. Validation, compilation and
-    constant set elements read it, so a refused pair has one `CastRefusal` with one message.
+    constant set elements use its operation-specific pair check, so a refused pair has one `CastRefusal` with one message.
   - A list cast compiles to a `ListCast` plan prepared once from the validated pair. The plan holds
     each level's container change and the item field it converts to, and the element conversion.
   - The kernel converts the innermost child values with the scalar conversion. It then rebuilds

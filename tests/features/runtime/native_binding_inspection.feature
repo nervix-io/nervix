@@ -45,7 +45,7 @@ Feature: Typed state inspection through the native host libraries
     Then within "180s" the client probe reports
       """
       INSPECTION nodes names=node-1
-      INSPECTION license rows=3
+      INSPECTION license rows=7
       INSPECTION license summary mode STRING required public
       INSPECTION license summary transitions_active U64 required public
       INSPECTION license summary policy STRING required public

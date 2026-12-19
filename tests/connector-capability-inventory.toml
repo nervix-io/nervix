@@ -1365,6 +1365,7 @@ capability = "MODE ACK SEQUENTIAL"
 entity = "RABBITMQ QUEUE INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "RabbitMQ ACK SEQUENTIAL delivers again a delivery acknowledged after its connection was lost" },
+  { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "A RabbitMQ ingestor refuses a message larger than its client allows and reads the next one" },
 ]
 
 [[capability]]
@@ -1915,6 +1916,13 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "STALLED PEER handshake_timeout_ms"
+entity = "ZEROMQ PULL INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/zeromq_ingestion.feature", scenario = "A listening ZeroMQ ingestor closes a peer that never completes its handshake at handshake_timeout_ms and keeps receiving from its other peers" },
+]
+
+[[capability]]
 capability = "BATCH"
 entity = "ZEROMQ PUSH EMITTER"
 scenarios = [
@@ -1935,6 +1943,13 @@ entity = "ZEROMQ PUSH EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/stalled_peers.feature", scenario = "A ZeroMQ emitter whose peer never answers its handshake is reported within connect_timeout_ms" },
   { feature = "tests/features/runtime/zeromq_emission.feature", scenario = "A connect-mode ZeroMQ emitter whose peer never accepts is reported within connect_timeout_ms and delivers once the peer appears" },
+]
+
+[[capability]]
+capability = "STALLED PEER handshake_timeout_ms"
+entity = "ZEROMQ PUSH EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/zeromq_emission.feature", scenario = "A listening ZeroMQ emitter closes a peer that never completes its handshake at handshake_timeout_ms and keeps sending to its other peers" },
 ]
 
 [[capability]]
@@ -1963,6 +1978,7 @@ capability = "MODE NO ACK"
 entity = "RABBITMQ QUEUE INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "RabbitMQ NO ACK consumes automatically without prefetch or pending transport acknowledgements" },
+  { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "A RabbitMQ ingestor refuses a message larger than its client allows and reads the next one" },
 ]
 
 [[capability]]
@@ -1972,6 +1988,7 @@ scenarios = [
   { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "RabbitMQ ACK PARALLEL preserves all four deliveries when it must reject them after its connection was lost" },
   { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "RabbitMQ ACK PARALLEL preserves all four deliveries when it must acknowledge them after its connection was lost" },
   { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "RabbitMQ ACK PARALLEL settles successful deliveries while another delivery is rejected" },
+  { feature = "tests/features/runtime/rabbitmq_ingestion.feature", scenario = "A RabbitMQ ingestor refuses a message larger than its client allows and reads the next one" },
 ]
 
 [[capability]]

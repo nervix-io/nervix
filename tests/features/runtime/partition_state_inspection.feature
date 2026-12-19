@@ -27,9 +27,11 @@ Feature: A moving processor key has one inspection partition
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR quick FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h
+      CREATE IF NOT EXISTS SCHEMA quick_key (seq I64);
+      CREATE DEDUPLICATOR quick FROM incoming DEDUPLICATE ON SCHEMA quick_key INHERIT seq MAX TIME 1h
         PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;
-      CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h
+      CREATE IF NOT EXISTS SCHEMA remembered_key (seq I64);
+      CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON SCHEMA remembered_key INHERIT seq MAX TIME 1h
         PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT quickest FOR quick REQUIRE NODES WHERE node.name = 'node-1';
       CREATE PLACEMENT slowest FOR remembered REQUIRE NODES WHERE node.name = '<held_owner>';
@@ -68,13 +70,13 @@ Feature: A moving processor key has one inspection partition
     Then within "30s" the background DESCRIBE has streamed these lines
       """
       keys pending: 2
-      keys claimed: 0
+      keys claimed: 1
       """
-    And the background DESCRIBE has streamed node "node-1" in progress groups "<owner_groups>"
+    And the background DESCRIBE has streamed node "node-1" in at least <min_groups> progress groups of at most 15 units, covering at least <min_units> units
     And within "30s" the background DESCRIBE completes with every unit in order
       """
       keys pending: 2
-      keys claimed: 0
+      keys claimed: 1
       deduplicator quick partition 0: owner=node-1 held=0 claiming=0 waiting=0 claimed=0
       deduplicator quick partition 1: owner=node-1 held=1 claiming=0 waiting=0 claimed=0
       deduplicator remembered partition 0: owner=<held_owner> held=0 claiming=0 waiting=0 claimed=0
@@ -95,9 +97,9 @@ Feature: A moving processor key has one inspection partition
     When node "<held_owner>" has its holdings answer hold released for parametrizer "by_tenant"
 
     Examples:
-      | cluster_size | held_owner | ready_units | owner_groups |
-      | 1            | node-1     | 0           | 15,1         |
-      | 3            | node-2     | 8           | 8            |
+      | cluster_size | held_owner | ready_units | min_groups | min_units |
+      | 1            | node-1     | 0           | 2          | 24        |
+      | 3            | node-2     | 8           | 1          | 8         |
 
   Scenario Outline: A <kind> lists the holder before installation and the claimant before forget as <before> partitions become <after> on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -109,6 +111,7 @@ Feature: A moving processor key has one inspection partition
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event (tenant STRING, seq I64);
+      CREATE SCHEMA partition_read_key (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
@@ -148,7 +151,7 @@ Feature: A moving processor key has one inspection partition
     And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
       """
       keys pending: 2
-      keys claimed: 0
+      keys claimed: 1
       <model> remembered partition <holder>: held=1 claiming=0 waiting=0 claimed=0
       <model> remembered partition <claimant>: held=0 claiming=1 waiting=1 claimed=0
       """
@@ -159,7 +162,7 @@ Feature: A moving processor key has one inspection partition
     And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
       """
       keys pending: 1
-      keys claimed: 1
+      keys claimed: 2
       <model> remembered partition <holder>: held=1 claiming=0 waiting=0 claimed=0
       <model> remembered partition <claimant>: held=0 claiming=0 waiting=0 claimed=1
       """
@@ -174,12 +177,12 @@ Feature: A moving processor key has one inspection partition
 
     Examples:
       | cluster_size | kind         | model            | before | after | holder | claimant | definition                                                                                                                                                                                                        |
-      | 1            | deduplicator | deduplicator     | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
-      | 3            | deduplicator | deduplicator     | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
+      | 1            | deduplicator | deduplicator     | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON SCHEMA partition_read_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                  |
+      | 3            | deduplicator | deduplicator     | 4      | 8     | 1      | 5        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON SCHEMA partition_read_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                  |
       | 1            | window       | window_processor | 4      | 8     | 1      | 5        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
       | 3            | window       | window_processor | 4      | 8     | 1      | 5        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
-      | 1            | deduplicator | deduplicator     | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
-      | 3            | deduplicator | deduplicator     | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                                              |
+      | 1            | deduplicator | deduplicator     | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON SCHEMA partition_read_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                  |
+      | 3            | deduplicator | deduplicator     | 8      | 4     | 5      | 1        | CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON SCHEMA partition_read_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;                                  |
       | 1            | window       | window_processor | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
       | 3            | window       | window_processor | 8      | 4     | 5      | 1        | CREATE WINDOW PROCESSOR remembered FROM incoming WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant TO outgoing SET tenant = FIRST(input.tenant), seq = SUM(input.seq); |
 

@@ -26,7 +26,7 @@ Feature: MySQL operation deadlines
         TO db TABLE 'deadline_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
         VALUES {
           'mysql_user_id' = input.user_id,
-          'mysql_now' = NOW() AS STRING,
+          'mysql_now' = CAST::< STRING >(NOW()),
           'mysql_action' = LOWER(input.action)
         } ON CONFLICT DO UPDATE
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;

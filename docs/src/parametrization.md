@@ -41,15 +41,18 @@ CREATE RELAY orders_by_tenant SCHEMA order_record PARAMETRIZED BY by_tenant;
   fingerprint as a little-endian integer and take its remainder modulo `n`. The fingerprint
   comes from the key fields. All relays using the same parametrizer therefore place that key
   in the same partition index. With inherited partitions, the source's Kafka or Pulsar partition
-  supplies the coordinate. The parametrizer can follow the observed count or group the external
-  partitions into a declared count. [Inherited Partitions](partitioning.md) describes discovery,
-  the eligible sources and the grouping rules.
+  supplies the coordinate. The parametrizer can follow the observed count or group the transport
+  partitions into a declared count. [Partitioned Branches](partitioned-branches.md) describes the
+  three declarations, the execution units each partition runs as and, under
+  [Inherited Partitions](partitioned-branches.md#inherited-partitions), discovery, the eligible
+  sources and the grouping rules.
 - `MAX BRANCHES n EVICT LRU` is required, and `n` must be at least the declared partition count.
   It is the parametrizer's total across all its partitions, and each partition holds its share of
   it: partition `i` of `P` holds `floor(n / P)` branches, plus one when `i < n mod P`. A count of
   100 with four partitions allows up to 100 live branches in all, 25 in each partition. Each
-  partition starts with zero branches. When a partition needs room for another key, it evicts its
-  own least recently used branch, never a branch of another partition.
+  partition starts with zero branches. Its scheduled owner decides when it needs room for another
+  key and evicts its own least recently used branch, never a branch of another partition. Entry
+  points, processors and generators follow that decision.
   [The Branch Maximum](relay.md#the-branch-maximum) covers an inherited count that outgrows `n`.
   The [relay](relay.md#ttl), [processor](processors.md#partitioned-processing) and
   [emitter](emitters.md#branch-semantics) contracts describe their handling of held work.
@@ -77,8 +80,8 @@ transition and how to inspect it.
        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
    ```
 
-2. **Keep the key through processing.** A parametrized relay holds the branch's presence and, when
-   materialized, its last row. Its partition buffer may carry separate batches for different
+2. **Keep the key through processing.** A parametrized relay holds the branch's part on that relay
+   and, when materialized, its last row. Its partition buffer may carry separate batches for different
    branches. A processor keeps its mutable state for each branch, such as a deduplicator's history,
    a window's retained rows or an inferencer's tensors. Processor and generator routes that
    preserve parametrization use the same parametrizer and carry the same key. A new `acme` order
@@ -89,7 +92,10 @@ transition and how to inspect it.
    preserving the input key. An emitter takes records from its source branches and keeps their
    identity through collection and delivery. A successfully emitted record leaves the graph.
 4. **Retire a branch's state.** Idle expiry and eviction retire the runtime parts for the affected
-   key under their lifecycle rules. A later record for that key can create those parts again.
+   key under their lifecycle rules. A later record for that key can create those parts again, and
+   they start empty: a deduplicator's keys, a window's rows and an inferencer's tensors ended with
+   their branch. WASM guest state is the exception:
+   [a returning key finds it](wasm-state.md#branch-ownership).
    Sending an individual record through a reingestor boundary or out of an emitter ends that
    record's path. Other records can still use the branch while it is live.
 

@@ -482,8 +482,8 @@ Feature: Stateful inference state lifetimes
     When these Plexus commands are executed on node "{{infer_replica}}"
       """
       CREATE SUBSCRIPTION recovered TO scored
-        WHERE (input.tenant = 'acme' AND first(input.score) >= (66.0 AS F32))
-           OR (input.tenant = 'beta' AND first(input.score) >= (6600.0 AS F32));
+        WHERE (input.tenant = 'acme' AND first(input.score) >= (CAST::< F32 >(66.0)))
+           OR (input.tenant = 'beta' AND first(input.score) >= (CAST::< F32 >(6600.0)));
       """
     And http payload is posted to node "{{infer_replica}}" with host "infer-persist-{{test_id}}.example.com" path "/features"
       """

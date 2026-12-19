@@ -255,7 +255,7 @@ impl SessionServiceImpl {
         let deadline =
             nervix_primitives::time::Instant::now() + self.inner.runtime.entity_gate_deadline();
         let gate = self
-            .engage_cluster_entity_gates(
+            .engage_cluster_entity_gates_in_order(
                 ClusterEntityGateScope {
                     domain,
                     relays: plan.relays(),
@@ -264,6 +264,7 @@ impl SessionServiceImpl {
                     holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::EveryAvailableNode,
                 },
+                &plan.hold_order(Some(&existing.schedule)),
                 deadline,
                 None,
             )
@@ -474,6 +475,18 @@ impl WatcherSpec {
                     _ = nervix_primitives::declare_timer!(outside, "Asks the broker for a topic's partitions", sleep(interval)) => {},
                 }
                 continue;
+            }
+            // A scenario can hold what the watcher observed before it is published, so the
+            // domain's units wait for partitions the cluster has not committed yet.
+            #[cfg(feature = "testing")]
+            nervix_primitives::select! {
+                _ = cancel.cancelled() => return,
+                _ = service.inner.drain_support_shutdown.cancelled() => return,
+                _ = service
+                    .inner
+                    .runtime
+                    .fault_injection()
+                    .hold_partition_observation_if_armed(domain) => {},
             }
             let publish = async {
                 let graph = ActiveGraph::from_scheduled_models(scheduled).change_context(

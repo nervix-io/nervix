@@ -732,6 +732,56 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 1            |
       | 3            |
 
+  # Every node answers what it discarded once it applied the drop, and the leader asks every node
+  # at once. The drain poll interval is far longer than the bound, and the bound stays when the poll
+  # interval is gone.
+  @drop_entity_report_answer
+  Scenario Outline: DROP reports what each node discarded as soon as the node applied it on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET DOMAIN_DRAIN_POLL_INTERVAL = 1m;
+      CREATE SCHEMA amount ( tenant STRING, amount I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY amounts SCHEMA amount PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY totals SCHEMA amount PARAMETRIZED BY by_tenant;
+      CREATE GENERATOR tenant_totals
+        USING MATERIALIZED STATE amounts
+        EACH 100ms
+        PARAMETRIZED BY by_tenant
+        TO totals
+          SET tenant = relay_state.amounts.tenant,
+              amount = relay_state.amounts.amount
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      START;
+      """
+    Given client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    And within "10s" client "operator" executes these Plexus commands
+      """
+      DROP GENERATOR tenant_totals;
+      """
+    Then the last command output contains
+      """
+      generator 'tenant_totals' discarded nothing, state removed
+      """
+    And the last command output does not contain
+      """
+      not reported by
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @drop_entity_configuration
   Scenario: A parametrizer and a signaling protocol are refused while something names them and dropped once nothing does
     Given a 1 node nervix cluster is started
@@ -1014,8 +1064,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE IF NOT EXISTS SCHEMA dedup_events_key (id STRING);
       CREATE DEDUPLICATOR dedup_events FROM incoming
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA dedup_events_key INHERIT id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -1029,8 +1080,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
       BEGIN;
       DROP DEDUPLICATOR dedup_events;
+      CREATE IF NOT EXISTS SCHEMA dedup_events_key (id STRING);
       CREATE DEDUPLICATOR dedup_events FROM incoming
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA dedup_events_key INHERIT id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -1074,8 +1126,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_events_key (id STRING);
       CREATE DEDUPLICATOR dedup_events FROM incoming
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA dedup_events_key INHERIT id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -1102,8 +1155,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
       BEGIN;
       DROP DEDUPLICATOR dedup_events;
+      CREATE IF NOT EXISTS SCHEMA dedup_events_key (id STRING);
       CREATE DEDUPLICATOR dedup_events FROM incoming
-        DEDUPLICATE ON input.id
+        DEDUPLICATE ON SCHEMA dedup_events_key INHERIT id
         MAX TIME 20m
         PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
@@ -1171,8 +1225,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM incoming
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO unique_txns INHERIT ALL FLUSH IMMEDIATE;
@@ -1203,8 +1258,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
     # The session that ran the drop is the one the subscription reads from now.
     Then within "60s" these Plexus commands complete on node "node-1"
       """
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM incoming
-        DEDUPLICATE ON input.transaction_id
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO unique_txns INHERIT ALL FLUSH IMMEDIATE;

@@ -12,13 +12,26 @@ classes, validation and change contracts, [Capacity Planning](capacity-planning.
 workload within these budgets, and the [nervix-server Reference](nervix-server-reference.md) lists
 every option `nervix-server` accepts. Every setting option has an environment variable named
 `NERVIX_` followed by the option in upper case with its hyphens replaced by underscores, such as
-`NERVIX_NODE_CPU_COUNT` for `--node-cpu-count`.
+`NERVIX_NODE_CPU_COUNT` for `--node-cpu-count`. Each name starts with the service or operation it
+configures, as [Option Names](node-settings.md#option-names) describes.
+
+Membership reconciliation runs when an admission input changes, so there is no periodic membership
+work to size on an idle cluster. Gossip keeps its own configured round for peer discovery and for
+carrying admission verdicts and cluster parameters.
 
 Resource replication has no idle polling rate to size. A node checks for a missing copy when the
 catalog, source availability or leadership changes. Only a copy whose fetch or local installation
 failed is retried on `--control-plane-resource-replication-retry-interval`, which defaults to one
 second and is independent of CPU and memory sizing. More failed copies can add transfer and disk
 work; changing the interval changes their retry pace, not the work of healthy copies.
+
+The leader's maintenance, archive retention and restore staging maintenance have no polling rate
+either: each runs when what it reads changes and at the exact instant something it keeps becomes
+due. A failed registry synchronization after a leadership change is retried on
+`--control-plane-leadership-sync-retry`, 250 milliseconds by default. A restore staging round that
+finds no room for its working set in the `bulk` memory class is skipped and retried on
+`--control-plane-restore-staging-memory-retry-interval`, one second by default; a larger `bulk`
+class makes such skips rarer, and the interval changes only how soon a skipped round runs again.
 
 ## The Two Inputs
 
@@ -163,10 +176,14 @@ budgets come to a little under half of its memory:
 Client producers and consumers add nothing to these budgets. A producer's credit is held in the
 `intake` pool for each batch it is about to send, and a consumer's deliveries in the `bulk` pool
 until the application settles them, so they wait for room there rather than being refused
-([Client Session Protocol](client-session-protocol.md)). A consumer attached through another node
-holds its whole window in that node's `bulk` pool while it is open, so a node serves at most as many
-such consumers at once as its `bulk` pool holds windows, fewer while backups or state copies use the
-pool: four default 8 MiB windows on a 1 GiB node. The next one's open waits for room.
+([Client Session Protocol](client-session-protocol.md)). Both show in the node's held memory. A
+credit counts in the `ingest` line of the node serving the producer, and of the node running its
+ingestor when that is another node, until its batch's outcome. A delivery counts once in the
+`emitters` line of the emitter's node until the application settles it. A consumer attached
+through another node holds no window on that node: the node holds at most one delivery the client
+has not read, at most the emitter's batch maximum (`BATCH … MAX SIZE`), outside every pool, so it
+serves any number of such consumers, and their deliveries wait on the emitter's node until each
+client reads.
 
 These are ceilings that admission charges work against, not memory allocated at startup. Graph
 state, engines and thread stacks need memory beside them; the 8 MiB `--execution-thread-stack-bytes`
@@ -284,8 +301,7 @@ node-unavailability-timeout (1s) must exceed node 'node-1' control-plane-health-
 | --- | --- | --- | --- |
 | `DOMAIN_DRAIN_TIMEOUT` | `30s` | Within every admitted node's shutdown timeout | How long a domain drain waits for the domain's admitted work |
 | `ENTITY_GATE_DEADLINE` | `30s` | Within every admitted node's shutdown timeout | How long a coordinated entity gate may take to engage and drain |
-| `DOMAIN_DRAIN_POLL_INTERVAL` | `50ms` | | How often a domain drain observes the work it waits for |
-| `ENTITY_GATE_POLL_INTERVAL` | `25ms` | | How often an entity gate observes the drain it waits for |
+| `DOMAIN_DRAIN_POLL_INTERVAL` | `50ms` | | How often a stopping domain's drain, its teardown reports and a node's local save observe the work they wait for |
 | `OWNERSHIP_HANDOFF_POLL_INTERVAL` | `250ms` | | How often planned ownership handoffs are reconciled |
 | `OWNERSHIP_FORCED_RECOVERY_BUDGET` | `5s` | | How long a forced ownership recovery gives its destination to prepare; an attempt that passes it is not published, every replica keeps its state, and the next scheduling pass prepares the recovery again |
 | `RUNTIME_READINESS_PROPAGATION_BOUND` | `30s` | | How long a live node has to report an applied revision ready; a completion barrier waits at most the node-unavailability timeout plus this bound |
@@ -300,7 +316,7 @@ its claim until `DROP NODE` removes it, so it counts too.
 
 | Parameter | Default | What the cluster promises |
 | --- | --- | --- |
-| `REMOTE_ACK_ALIVE_INTERVAL` | `100ms` | How often a receiver reports on a remote delivery it retains, and held local work reports the acknowledgements it holds alive; a delivery's retries start at a quarter of it and back off to twenty-five of it |
+| `REMOTE_ACK_ALIVE_INTERVAL` | `100ms` | How often a receiver reports on a remote delivery it retains, and held local work reports the acknowledgements it holds alive; a relay delivery's retries start at a quarter of it and back off to twenty-five of it, while a report or an outcome another node needs goes again when the link to that node returns |
 | `REMOTE_ACK_SWEEP_INTERVAL` | `1s` | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
 | `REMOTE_RELAY_TOTAL_TIMEOUT` | `5m` | The whole budget of one remote admission, from storing its records to its admission |
 
@@ -381,7 +397,7 @@ restart its node, so that the node's claim carries the new size.
 | `OUTWARD_TLS_CIPHER_SUITES` | The `fips` alias | At least one TLS 1.3 suite | The cipher suites of outward TLS connections, in order |
 | `OUTWARD_TLS_KEY_EXCHANGE_GROUPS` | The `fips` alias | A TLS 1.2 group whenever a TLS 1.2 suite is listed | The key-exchange groups of outward TLS connections, in order |
 | `USER_PASSWORD_PBKDF2_ITERATIONS` | `210000` | 1 to 1,000,000 | The PBKDF2 iterations of newly created user credentials |
-| `LICENSING_REQUEST_TIMEOUT` | `30s` | | One licensing request, including resolution, TLS and the response body |
+| `LICENSING_REQUEST_TIMEOUT` | `30s` | | One licensing service request, including resolution, TLS and the response body. Also sets the initial service retry backoff and the spacing between automatic attempts. |
 | `LICENSING_RETRY_BACKOFF_MAX` | `10m` | | The ceiling of the exponential licensing retry |
 | `LICENSING_STREAM_IDLE_TIMEOUT` | `90s` | | How long the licensing notification stream may stay idle |
 
@@ -491,7 +507,7 @@ node=node-3 cluster parameters running=not installed
 | `record: revision 41 (incarnation 1763746870315562047)` | The node's committed record, with its detected properties and tags after it; `record: not announced` before the first one |
 | `node: node-3 (departed)` | A member that is no longer live. Its last claim and record stay until `DROP NODE` removes them |
 | `cluster-effective receive bounds:` | The smallest of each receive bound among live nodes whose committed claim is for their current run; `awaiting committed live claims` until one is |
-| `adopted peer receive bounds: node=node-2 incarnation=1763745911204836625` | The receive bounds the answering node's connections use for each peer. A peer's newly committed claim is adopted on the cadence of `--control-plane-runtime-state-retry-interval`, `500ms` by default |
+| `adopted peer receive bounds: node=node-2 incarnation=1763745911204836625` | The receive bounds the answering node's connections use for each peer. A peer's claim is adopted when its record commits. A new connection target receives the last committed claim at creation |
 | `runtime-state-replica-count committed=2 revision=4` | The committed value of each parameter and the revision that committed it |
 | `node=node-3 runtime-state-replica-count running=2 revision=4` | The value each live node has installed and its revision; `node=node-3 cluster parameters running=not installed` while a node has installed none |
 | `local execution capacity:` | The answering node's own blocking threads and semaphore permits, memory pools and operation limits, such as `blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1 control_permits=1` |

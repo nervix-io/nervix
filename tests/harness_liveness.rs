@@ -7,7 +7,7 @@
 //!   convergence, cluster-teardown, scenario-phase, suite-watchdog, Redis-client, HTTP-receiver,
 //!   Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, materialized-state diagnostic, gRPC-receiver, NATS-observer, runner-lag,
 //!   runner-offload, Syslog TLS sender, server-executable, stallable-TCP-proxy, unaccepted-address,
-//!   process-observation, process-program, process-report, WebSocket close-reply, console-connection and WebSocket peer regressions
+//!   process-observation, thread-stack, process-program, process-report, WebSocket close-reply, console-connection and WebSocket peer regressions
 //!   with Rust's test runner, and the stand-in nodes, clients, images and processes those regressions
 //!   talk to.
 //!   It also owns registration of generator cadence, paced-interconnect cadence, bounded
@@ -17,12 +17,14 @@
 //!   It also registers causal reply/pause ordering checks for command recovery probes and
 //!   the in-process status reader's committed-uniform readiness cases, and the client suite's
 //!   declared action/confirmation exchange.
-//!   It also registers focused feature-file, directory and glob selection regressions.
+//!   It also registers focused feature-file, directory and glob selection regressions, those of
+//!   the step a running scenario publishes, and the run slots each scenario suite takes from the
+//!   CPUs the sizing owner grants it.
 //! - **Depends on.** The node-liveness, node-startup, node-stop, phase-deadline, status-request,
 //!   port-pool, node-bound address, process-cluster convergence, cluster-teardown, scenario-phase,
 //!   suite-watchdog, Redis-client, HTTP-receiver, Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, gRPC-receiver,
 //!   NATS-observer, runner-lag, runner-offload, Syslog TLS sender, server-executable, stallable-TCP-proxy,
-//!   unaccepted-address, process-observation, process-program, process-report, WebSocket close-reply,
+//!   unaccepted-address, process-observation, thread-stack, process-program, process-report, WebSocket close-reply,
 //!   console-connection, WebSocket peer and materialized-state diagnostic harness modules, the product's shutdown
 //!   coordinator a stopping
 //!   node is read through, and the client wire session protocol the stand-in nodes answer status
@@ -159,12 +161,18 @@ mod runner_offload_tests;
 mod runtime_applications;
 #[path = "common/runtime_applications_tests.rs"]
 mod runtime_applications_tests;
+#[path = "common/scenario_parallelism.rs"]
+mod scenario_parallelism;
+#[path = "common/scenario_parallelism_tests.rs"]
+mod scenario_parallelism_tests;
 #[path = "common/scenario_phase.rs"]
 #[allow(
     dead_code,
     reason = "the scenario binary uses the measurement APIs shared by this harness test"
 )]
 mod scenario_phase;
+#[path = "common/scenario_phase_tests.rs"]
+mod scenario_phase_tests;
 #[path = "common/scenario_schedule.rs"]
 #[allow(
     dead_code,
@@ -175,6 +183,10 @@ mod scenario_schedule;
 mod scenario_shard;
 #[path = "common/scenario_shard_tests.rs"]
 mod scenario_shard_tests;
+#[path = "common/scenario_steps.rs"]
+mod scenario_steps;
+#[path = "common/scenario_steps_tests.rs"]
+mod scenario_steps_tests;
 #[path = "common/scenario_weight_tests.rs"]
 mod scenario_weight_tests;
 #[path = "common/server_executable.rs"]
@@ -201,6 +213,10 @@ mod suite_watchdog;
 mod syslog_tls;
 #[path = "common/syslog_tls_tests.rs"]
 mod syslog_tls_tests;
+#[path = "common/thread_stacks.rs"]
+mod thread_stacks;
+#[path = "common/thread_stacks_tests.rs"]
+mod thread_stacks_tests;
 #[path = "common/unaccepted_address.rs"]
 mod unaccepted_address;
 #[path = "common/unaccepted_address_tests.rs"]
@@ -670,6 +686,170 @@ mod tests {
         assert!(futures_util::poll!(behind.as_mut()).is_pending());
         drop(retried);
         assert!(futures_util::poll!(behind.as_mut()).is_ready());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_grown_pool_admits_the_scenarios_its_added_slots_cover_and_never_shrinks() {
+        use std::num::NonZeroUsize;
+
+        use crate::scenario_schedule::{
+            FeatureLimit, ScenarioLength, ScenarioRun, ScenarioRunSlots,
+        };
+
+        let slots = ScenarioRunSlots::new(2);
+        let mut waits_for_run_slot = slots.run_slot_waiters();
+        assert!(
+            !*waits_for_run_slot.borrow_and_update(),
+            "an empty pool has no waiting scenario"
+        );
+        let mut running = Vec::new();
+        for _ in 0..2 {
+            nervix_primitives::task::consume_budget().await;
+            let admission = slots
+                .admit_with(
+                    FeatureLimit::Unlimited,
+                    ScenarioLength::Ordinary,
+                    ScenarioWeight::ONE,
+                    "running first attempt",
+                    ScenarioRun::FIRST,
+                    |_| {},
+                )
+                .await;
+            running.push(admission);
+        }
+        assert!(!*waits_for_run_slot.borrow_and_update());
+        let mut queued = Vec::new();
+        for _ in 0..3 {
+            nervix_primitives::task::consume_budget().await;
+            let mut waiting = Box::pin(slots.admit_with(
+                FeatureLimit::Unlimited,
+                ScenarioLength::Ordinary,
+                ScenarioWeight::ONE,
+                "first attempt waiting for a slot",
+                ScenarioRun::FIRST,
+                |_| {},
+            ));
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+            queued.push(waiting);
+        }
+        assert!(
+            *waits_for_run_slot.borrow_and_update(),
+            "three scenarios wait for a slot of the full pool"
+        );
+
+        slots.grow_to(NonZeroUsize::new(4).verified("four is not zero"));
+        let mut admitted = Vec::new();
+        for waiting in &mut queued[..2] {
+            nervix_primitives::task::consume_budget().await;
+            let std::task::Poll::Ready(admission) = futures_util::poll!(waiting.as_mut()) else {
+                panic!("the two added slots admit the first two waiters");
+            };
+            admitted.push(admission);
+        }
+        assert!(
+            futures_util::poll!(queued[2].as_mut()).is_pending(),
+            "the two added slots admit no third waiter"
+        );
+        assert!(
+            *waits_for_run_slot.borrow_and_update(),
+            "the third scenario still waits"
+        );
+        slots.grow_to(NonZeroUsize::new(3).verified("three is not zero"));
+        assert!(
+            futures_util::poll!(queued[2].as_mut()).is_pending(),
+            "a smaller size leaves the pool at four slots"
+        );
+
+        drop(admitted.pop());
+        assert!(
+            futures_util::poll!(queued[2].as_mut()).is_ready(),
+            "a slot of the grown pool freed by a scenario admits the next one"
+        );
+        assert!(!*waits_for_run_slot.borrow_and_update());
+    }
+
+    #[nervix_primitives::test]
+    async fn a_retry_waiting_in_a_growing_pool_takes_its_share_of_the_larger_pool() {
+        use std::num::NonZeroUsize;
+
+        use crate::scenario_schedule::{
+            FeatureLimit, ScenarioLength, ScenarioRun, ScenarioRunSlots,
+        };
+
+        let slots = ScenarioRunSlots::new(4);
+        let mut running = Vec::new();
+        for _ in 0..4 {
+            nervix_primitives::task::consume_budget().await;
+            let admission = slots
+                .admit_with(
+                    FeatureLimit::Unlimited,
+                    ScenarioLength::Ordinary,
+                    ScenarioWeight::ONE,
+                    "running first attempt",
+                    ScenarioRun::FIRST,
+                    |_| {},
+                )
+                .await;
+            running.push(admission);
+        }
+        // Run three holds an eighth of the pool: one slot of four, two of sixteen.
+        let second_retry =
+            ScenarioRun::new(std::num::NonZeroU32::new(3).verified("three is not zero"));
+        let mut retry = Box::pin(slots.admit_with(
+            FeatureLimit::Unlimited,
+            ScenarioLength::Ordinary,
+            ScenarioWeight::ONE,
+            "second retry",
+            second_retry,
+            |_| {},
+        ));
+        assert!(futures_util::poll!(retry.as_mut()).is_pending());
+
+        slots.grow_to(NonZeroUsize::new(16).verified("sixteen is not zero"));
+        let std::task::Poll::Ready(retried) = futures_util::poll!(retry.as_mut()) else {
+            panic!("twelve added slots must admit the waiting retry");
+        };
+        assert_eq!(
+            retried.slots(),
+            2,
+            "the retry admitted from the grown pool holds its share of sixteen slots"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_scenario_waiting_for_its_feature_does_not_wait_for_a_run_slot() {
+        use crate::scenario_schedule::{
+            FeatureLimit, ScenarioLength, ScenarioRun, ScenarioRunSlots,
+        };
+
+        let slots = ScenarioRunSlots::new(4);
+        let waits_for_run_slot = slots.run_slot_waiters();
+        let held = slots
+            .admit_with(
+                FeatureLimit::WasmStateReset,
+                ScenarioLength::Ordinary,
+                ScenarioWeight::ONE,
+                "running state reset",
+                ScenarioRun::FIRST,
+                |_| {},
+            )
+            .await;
+        let mut waiting = Box::pin(slots.admit_with(
+            FeatureLimit::WasmStateReset,
+            ScenarioLength::Ordinary,
+            ScenarioWeight::ONE,
+            "state reset waiting for its feature",
+            ScenarioRun::FIRST,
+            |_| {},
+        ));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+
+        assert!(
+            !*waits_for_run_slot.borrow(),
+            "free run slots would not start a scenario that waits for its feature"
+        );
+        drop(held);
+        assert!(futures_util::poll!(waiting.as_mut()).is_ready());
     }
 
     #[nervix_primitives::test]
@@ -5271,7 +5451,7 @@ mod tests {
     /// so the regressions that drive it run one at a time. Two of them running together would see
     /// each other's scenarios and stop each other's nodes. It is an async mutex because a
     /// regression holds it across the budget it waits out.
-    static WATCHDOG_REGRESSIONS: LazyLock<nervix_primitives::sync::Mutex<()>> =
+    pub(crate) static WATCHDOG_REGRESSIONS: LazyLock<nervix_primitives::sync::Mutex<()>> =
         LazyLock::new(|| nervix_primitives::sync::Mutex::new(()));
 
     /// A suite budget short enough that a regression reaches its expiry at once. Every regression
@@ -7136,7 +7316,7 @@ mod grpc_receiver_tests {
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_primitives::net::TcpStream;
     use nervix_recovery::Discarded as _;
-    use otel_tonic_types::StatusExt as _;
+    use tonic_types::StatusExt as _;
 
     use crate::{
         grpc_receiver::{GrpcAnswer, GrpcReceiver, MAX_REQUEST_MESSAGE_BYTES},
@@ -7351,9 +7531,9 @@ mod grpc_receiver_tests {
 
         let headers = answered_headers(&mut connection, message(0, b"slow down")).await;
 
-        let status = otel_tonic::Status::from_header_map(&headers)
+        let status = tonic::Status::from_header_map(&headers)
             .assured("a trailers-only answer carries its status in its headers");
-        assert_eq!(status.code(), otel_tonic::Code::Unavailable);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
         assert_eq!(
             status
                 .get_details_retry_info()

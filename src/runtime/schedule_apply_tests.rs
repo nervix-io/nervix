@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests of schedule application: placement-derived state, paused and stale
-//!   schedules, applied revisions, standalone processor nodes and entity swaps.
+//!   schedules, applied revisions, standalone processor nodes, entity swaps and the announcement
+//!   of a revision a dynamic update installs.
 //! - **Depends on.** The production schedule application path and the runtime's test fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
 
@@ -500,7 +501,7 @@ async fn branch_preserving_processors_build_standalone_schedule_nodes() {
                 from: ProcessorInputs::single(named("orders")),
                 output_routes: processor_routes("projected_orders"),
                 parametrized_by: NodeParametrization::unparametrized(),
-                deduplicate_on: vec![expression("input.order_id")],
+                deduplicate_on: test_key_declaration(order_schema.as_str(), "INHERIT ALL"),
                 max_time: "10m".to_string(),
                 mode: AckMode::Attached,
                 filter_where: None,
@@ -584,7 +585,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
                 name: named("unique_events"),
-                schema: event_schema,
+                schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
                 parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
@@ -599,7 +600,7 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
                         max_batch_size: "1MiB".to_string(),
                     }),
                 parametrized_by: NodeParametrization::unparametrized(),
-                deduplicate_on: vec![expression("input.event_id")],
+                deduplicate_on: test_key_declaration(event_schema.as_str(), "INHERIT ALL"),
                 max_time: "10m".to_string(),
                 mode: AckMode::Attached,
                 filter_where: None,
@@ -722,7 +723,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
             scheduled_model(nervix_models::Model::Relay(CreateRelay {
                 labels: Default::default(),
                 name: named("unique_events"),
-                schema: event_schema,
+                schema: event_schema.clone(),
                 buffer: nonzero!(2usize),
                 parametrization: RelayParametrization::unparametrized(),
                 materialized_state: None,
@@ -737,7 +738,7 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
                         max_batch_size: "1MiB".to_string(),
                     }),
                 parametrized_by: NodeParametrization::unparametrized(),
-                deduplicate_on: vec![expression("input.event_id")],
+                deduplicate_on: test_key_declaration(event_schema.as_str(), "INHERIT ALL"),
                 max_time: "10m".to_string(),
                 mode: AckMode::Attached,
                 filter_where: None,
@@ -811,5 +812,50 @@ async fn scheduled_entity_swap_reinstalls_state_schema_fingerprints() {
         Some(SchemaFingerprint::from_digest([7; 32])),
         "an entity swap must reinstall the schedule's state schema fingerprints so persisted \
          runtime state is not stranded under the pre-swap fingerprint"
+    );
+}
+
+/// A dynamic update installs its revision in place, and announces it to the waits on what the
+/// installed revision commits, exactly once, as every other installation does.
+#[nervix_primitives::test]
+async fn a_dynamic_update_announces_the_revision_it_installs() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    runtime.sync_domains(&BTreeMap::from([(
+        domain.clone(),
+        DomainState {
+            labels: nervix_models::EntityLabels::default(),
+            id: domain.clone(),
+            config: DomainConfig {
+                pace: DomainPace::Unpaced,
+            },
+            status: DomainStatus::Running,
+            start_version: 1,
+            last_start: nervix_models::DomainStartPoint::Resume,
+            clock: None,
+            stop: None,
+        },
+    )]));
+    let revision = test_topology_revision(&domain, nervix_models::PartitionTopology::default());
+    install_test_domain_revision(
+        &runtime,
+        &domain,
+        revision.clone(),
+        DomainRoutingSnapshot::default(),
+    );
+    let mut installed = runtime
+        .installed_revisions(&domain)
+        .assured("the synced domain keeps its announcements");
+    let announced = *installed.borrow_and_update();
+
+    runtime
+        .apply_dynamic_schedule_update(&domain, revision, &[])
+        .await
+        .assured("a dynamic update applies to the installed execution");
+
+    assert_eq!(
+        Some(*installed.borrow_and_update()),
+        announced.checked_add(1),
+        "the dynamic update announces the revision it installs once"
     );
 }

@@ -50,7 +50,7 @@ The data plane executes plans without reading Models or reparsing executable Ple
 | Vocabulary | Schemas, domain generations, endpoint contracts, typed attachment/delivery identities, limits and outcomes |
 | Language | `CLIENT PRODUCER INGESTOR` and `TO CLIENT` grammar, semantic Models, canonical rendering and composed completion |
 | Decisions | Validate the candidate graph and produce typed ingestor, route, emitter and message-error plans |
-| Data plane | One ingestor endpoint/admission owner; branch route tasks; relay ownership; emitter host and competing-consumer attempt owner |
+| Data plane | Producer attachments and their acknowledgement window; shared request intake; branch route tasks; relay ownership; emitter host and competing-consumer attempt owner |
 | Control plane | Commit configuration, install revisions, establish generations, coordinate scoped holds and ownership handoff |
 | Edges | Authenticate sessions, reserve attachment capacity, correlate requests, route control/data and forward to the scheduled owner |
 | Application client | Retain desired handles and pending results, process output concurrently, decide replay and maintain application identities |
@@ -83,6 +83,12 @@ independent of placement and leadership. Native payloads and their ACKs follow t
 administrative commands retain their leader routing. A healthy native attachment continues through
 a leader change that leaves its execution owner and session intact. A console leader change ends
 the WebSocket session and is a session gap.
+
+The client producer opens through the same connector composer as an HTTP or WebSocket endpoint.
+The producer endpoint keeps the attached applications and gives each batch its turn. The connector
+decodes the batch as Arrow, and the host request intake runs its rows through the ingestor's filter
+and routes. The batch gets its own acknowledgement root and outcome, which the serving session
+returns to the producer. The client consumer opens through the emitter composer.
 
 ### Branches And Forwarding
 
@@ -426,7 +432,11 @@ Rejection reasons are nonempty, at most 1024 UTF-8 bytes and non-sensitive. The
 application settles the entire batch. If it applied only some rows before failure, redelivery can
 repeat every row.
 
-Retry, ACK timeout and consumer loss revoke the current reference before reassignment. The
+Retry, ACK timeout and consumer loss revoke the current reference before reassignment. An ACK
+timeout ends the whole consumer: the emitter revokes every attempt it holds, nothing waits for it
+on any node, and the application's next read reports the interruption before a later read reopens
+the consumer. The timeout runs from the moment the emitter hands an attempt to the consumer, read
+or not, so a consumer asks for no larger window than it answers within it. The
 original IPC bytes, members, delivery identity and execution snapshot remain frozen while that
 emitter execution retains the batch; a replacement attempt has a fresh reference. Late ACKs
 cannot resolve a replacement. Repeated ACK is idempotent only while its bounded result remains;
@@ -455,7 +465,7 @@ Producer and consumer reservations are separate and cannot borrow from each othe
 | Requested outstanding batch count | 1 through 1,024 per handle |
 | Session window bytes | Committed producer and consumer caps, independently 32 MiB by default |
 | Node memory | No client budget of its own: each producer batch's credit is reserved in the `intake` pool of every node that holds it, before the client may send it, and credit waits while a pool is full |
-| Retained emitter IPC | Each prepared delivery is charged to the executing node's `bulk` pool until the application settles it, and a consumer attached through another node holds its whole window in that serving node's `bulk` pool from its open until it closes; the emitter waits while the pool is full |
+| Retained emitter IPC | Each prepared delivery is charged to the executing node's `bulk` pool until the application settles it, and the emitter waits while the pool is full; a consumer attached through another node holds at most one delivery its client has not read on that serving node, outside every pool, at most the emitter's batch maximum, and drops it once the consumer ends |
 | Native batch rows | The producer grant captures the committed client-row cap (65,536 by default); emitter `BATCH` has its own committed count cap |
 | Session frame | 4 MiB by default, including the complete FlatBuffers envelope |
 | Reassembled reply | 64 MiB by default, with each transfer part fitting the frame limit |

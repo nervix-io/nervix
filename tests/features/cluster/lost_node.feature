@@ -71,8 +71,9 @@ Feature: A node is lost only by the leader's recorded verdict
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -215,8 +216,9 @@ Feature: A node is lost only by the leader's recorded verdict
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -297,8 +299,9 @@ Feature: A node is lost only by the leader's recorded verdict
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
       CREATE DEDUPLICATOR dedup_txns FROM inbound
-        DEDUPLICATE ON input.transaction_id MAX TIME 10m
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO deduped INHERIT ALL FLUSH IMMEDIATE;
       START;
@@ -391,3 +394,46 @@ Feature: A node is lost only by the leader's recorded verdict
     And within "30s" node "node-1" reports node "node-3" not lost
     When application health probes from node "node-1" to node "node-3" are restored
     Then node "node-1" eventually reports interconnect to "node-3" as "connected"
+
+  # Node-1 still leads but cannot confirm its lease, so consensus refuses every write it proposes,
+  # while node-3 stops answering its probes. Each probe round changes what the judge judges by and
+  # none can let the write through: the judge proposes the verdict once, and again only once a
+  # majority confirms its lease.
+  Scenario: A leader that cannot write proposes a verdict once and again only once it can write
+    Given a 3 node nervix cluster is started
+    And node "node-1" eventually reports leader "node-1"
+    And on three nodes, node "node-1" stops receiving fresh majority confirmation
+    When application health probes from node "node-1" to node "node-3" fail
+    Then within "60s" node "node-1" counts 1 refused node loss proposal
+    And node "node-1" sends no node loss proposal over 5 rounds of its health probes
+    When on three nodes, majority replies to node "node-1" resume in the same term
+    Then within "30s" node "node-1" reports node "node-3" lost
+    And within "10s" node "node-1" counts 1 applied node loss proposal
+    And within "10s" node "node-1" counts 1 refused node loss proposal
+
+  @placement_input_waits
+  Scenario: A cordoned node gets its new transport claim and the new leader judges without another probe
+    Given node-1 starts with node-unavailability-timeout = 25s
+    And node-2 starts with control-plane-runtime-state-retry-interval = 1m
+    And node-2 starts with control-plane-health-probe-interval = 7s
+    And node-3 starts with interconnect-relay-batch-bytes = 4MiB
+    And a 3 node nervix cluster is started
+    And node "node-1" eventually reports leader "node-1"
+    When application health probes from node "node-1" to node "node-3" fail
+    Then within "60s" node "node-1" reports node "node-3" lost
+    And within "10s" node "node-2" reports the same loss of node "node-3"
+    And node "node-2" eventually reports interconnect to "node-3" as "connected"
+    Given the next health round of node "node-2" is held
+    Then the held health round of node "node-2" is reached
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-3;
+      """
+    Then node "node-2" withdraws the loss of node "node-3" within "3s" of taking leadership from node "node-1"
+    And within "3s" node "node-2" describes node "node-3" accepting relay bodies of "4MiB"
+    When the held health round of node "node-2" is released
+    And application health probes from node "node-1" to node "node-3" are restored
+    And node "node-3" is stopped
+    Given node-3 starts with interconnect-relay-batch-bytes = 6MiB
+    When node "node-3" is started
+    Then within "15s" node "node-2" describes node "node-3" accepting relay bodies of "6MiB"

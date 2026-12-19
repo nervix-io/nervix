@@ -40,6 +40,8 @@ use super::*;
 ))]
 mod fips_tls;
 
+mod backup_opening;
+
 /// Counts allocations per thread, so a test can prove that an operation allocates nothing.
 #[global_allocator]
 static ALLOCATIONS: alloc_count::AllocCounter = alloc_count::AllocCounter(std::alloc::System);
@@ -708,6 +710,7 @@ async fn rejected_tls_replacement_keeps_the_previous_identity_usable() {
 
 mod coordination;
 mod one_way_control;
+mod peer_retry;
 mod relay_body_queue;
 mod relay_grant_capacity;
 mod relay_owners;
@@ -1410,6 +1413,7 @@ async fn requests_without_a_reserved_kind_wait_for_their_peers_streams_instead_o
 
 mod duplex;
 
+mod local_credentials;
 mod progress;
 mod tls_policy;
 

@@ -288,65 +288,57 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
-  Scenario Outline: A RabbitMQ queue in NO ACK drops only its throttled payload
+  # RabbitMQ sends a NO ACK consumer every message the moment it is queued, but the driver stops
+  # reading the connection once it holds the client's no_ack_buffer_messages, so a held payload
+  # holds the broker back and NO ACK takes a RATE LIMIT like the acknowledged modes.
+  Scenario Outline: A RabbitMQ NO ACK ingestor admits its payloads no faster than its allowance and loses none
     Given RabbitMQ is running
     And a <cluster_size> node nervix cluster is started
-    And RabbitMQ queue "rate_rabbit_throttle_{{test_id}}" exists
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "rate_no_ack_{{test_id}}" exists
+    When RabbitMQ messages are published to queue "rate_no_ack_{{test_id}}"
+      """
+      [{"seq":1},{"seq":2},{"seq":3}]
+      """
+    And these Plexus commands are executed
+      """
       CREATE SCHEMA event (seq I64);
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' };
-      CREATE RABBITMQ QUEUE INGESTOR limited
-        FROM rabbit_main QUEUE 'rate_rabbit_throttle_{{test_id}}' MODE NO ACK
-        RATE LIMIT 1 PER 1h BURST 1
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
+        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE RABBITMQ QUEUE INGESTOR no_ack_limited
+        FROM rabbit_main QUEUE 'rate_no_ack_{{test_id}}' MODE NO ACK
+        RATE LIMIT 1 PER 5s BURST 1
         ON QUIESCE SUSPEND DECODE USING event_codec
-        ON THROTTLED ERROR DROP
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE SUBSCRIPTION admitted TO events;
+      CREATE SUBSCRIPTION observations TO events;
+      """
+    And the rate limit start is recorded
+    And these Plexus commands are executed
+      """
       START;
       """
-    Then RabbitMQ queue "rate_rabbit_throttle_{{test_id}}" eventually has 1 consumers
-    When RabbitMQ message is published to queue "rate_rabbit_throttle_{{test_id}}"
-      """
-      {"seq":1}
-      """
-    Then within "30s" the relay subscription receives payloads containing all fragments
+    # The first payload spends the burst, and each next one waits five seconds for it to refill.
+    Then within "90s" the relay subscription receives one payload for each fragment set and records their arrivals
       """
       "seq":1
-      """
-    When RabbitMQ message is published to queue "rate_rabbit_throttle_{{test_id}}"
-      """
-      {"seq":2}
-      """
-    Then within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
-      """
-      nervix_ingestor_rate_limit_throttled_total: 1
-      """
-    And the relay subscription does not receive a payload within "1s"
-    When these Plexus commands are executed
-      """
-      ALTER RABBITMQ QUEUE INGESTOR limited DROP RATE LIMIT;
-      """
-    And RabbitMQ message is published to queue "rate_rabbit_throttle_{{test_id}}"
-      """
-      {"seq":3}
-      """
-    Then within "30s" the relay subscription receives payloads containing all fragments
-      """
+      "seq":2
       "seq":3
       """
+    And arrival 2 came no sooner than "5s" after the recorded rate limit start
+    And arrival 3 came no sooner than "10s" after the recorded rate limit start
     When these Plexus commands are executed
       """
-      ALTER RABBITMQ QUEUE INGESTOR limited SET RATE LIMIT 1 PER 1h BURST 1;
-      SHOW CREATE INGESTOR limited;
+      DESCRIBE INGESTOR no_ack_limited;
       """
     Then the last command output contains
       """
-      RATE LIMIT 1 PER 1h BURST 1
+      rate limit: 1 PER 5s BURST 1 (holds source)
       """
 
     Examples:
@@ -767,7 +759,8 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA measured UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
+        INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR byte_limited
         FROM rabbit_main QUEUE 'rate_bytes_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 3s RETRY POLICY BACKOFF 200ms MAX 1s
@@ -1074,7 +1067,7 @@ Feature: Ingestor rate limits
         FROM kafka_main TOPIC 'rate_measure_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_measure_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
-        RATE LIMIT 1KiB OF payload.bytes - (10 AS U64) PER 1s BURST 1KiB
+        RATE LIMIT 1KiB OF payload.bytes - (CAST::< U64 >(10)) PER 1s BURST 1KiB
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -1270,7 +1263,8 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' };
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' }
+        INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR held_queue FROM rabbit_main QUEUE 'orders'
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
         RATE LIMIT 10 PER 1s BURST 10

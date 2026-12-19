@@ -10,8 +10,9 @@
 //! - **Depends on.** This test executable, which a launch runs again under the server's name, and
 //!   the read of it before each launch, the shared test port reservations, the test interconnect
 //!   certificate authority,
-//!   the session client, the readiness history, the observation of a running process, the report a
-//!   process writes when its startup fails, and the node-startup classification and launch limit.
+//!   the session client, the readiness history, the observation of a running process and the
+//!   debugger's reading of its thread stacks, the report a process writes when its startup fails,
+//!   and the node-startup classification and launch limit.
 //! - **Must not know.** Server internals. Everything it observes crosses the process boundary: the
 //!   gRPC API, HTTP/2 frames, the files the process writes, the log the process writes, and how
 //!   the process exits.
@@ -48,7 +49,10 @@ use nervix_primitives::{
 };
 use nervix_recovery::Discarded as _;
 use nix::{
-    sys::signal::{Signal, kill},
+    sys::{
+        signal::{Signal, kill},
+        stat::Mode,
+    },
     unistd::Pid,
 };
 use tempfile::TempDir;
@@ -71,6 +75,7 @@ use super::{
     status_request::{
         STATUS_REQUEST_TIMEOUT, STATUS_REQUESTS_PER_STARTUP, StatusEndpoint, StatusTransport,
     },
+    thread_stacks::ThreadStacks,
 };
 
 /// The identity the process runs as and its certificate names. Each process forms its own
@@ -182,7 +187,38 @@ pub(crate) enum ServerProcessOption {
     /// `--client-session-grpc-server-transport-mode https`, with the session listener on the port
     /// a plaintext one would use. The development certificate is trusted by the suite's clients.
     GrpcTls,
+    /// Nothing in the environment turns ONNX Runtime's telemetry off, so only the server itself
+    /// can: every variable with which the library turns it off on its own is removed. The library
+    /// keeps any telemetry state in the process's own cache directory,
+    /// [`ServerProcess::cache_directory_entries`], and never in the runner's.
+    OnnxRuntimeTelemetryLeftToServer,
 }
+
+/// Every variable with which ONNX Runtime 1.30.0 turns its telemetry off on its own, read once
+/// when the library starts (`core/platform/telemetry_environment.h`): its documented switch, the
+/// marker its own unit tests set, and the CI markers it recognises. GitHub Actions sets `CI` and
+/// `GITHUB_ACTIONS`, so a runner that kept them would hide what the server does.
+const ONNX_RUNTIME_TELEMETRY_SWITCHES: [&str; 15] = [
+    "ORT_DISABLE_TELEMETRY",
+    "ORT_RUNNING_UNIT_TESTS",
+    "CI",
+    "TF_BUILD",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "CIRCLECI",
+    "TRAVIS",
+    "JENKINS_URL",
+    "CODEBUILD_BUILD_ID",
+    "BUILDKITE",
+    "TEAMCITY_VERSION",
+    "APPVEYOR",
+    "BITBUCKET_BUILD_NUMBER",
+    "SYSTEM_TEAMFOUNDATIONCOLLECTIONURI",
+];
+
+/// The directory under a process's root that its `XDG_CACHE_HOME` names, when a scenario gives
+/// the process a cache directory of its own.
+const CACHE_DIRECTORY: &str = "cache";
 
 /// Where a process reads its trace collector endpoint from.
 #[derive(Clone, Debug)]
@@ -193,7 +229,16 @@ pub(crate) enum TraceCollectorEndpoint {
     EnvironmentTwin(String),
 }
 
+/// The option that provisions the default user's initial password, which the fixture writes
+/// unless a scenario writes it itself.
+const INITIAL_USER_PASSWORD_OPTION: &str = "--initial-user-password";
+
 impl ServerProcessOption {
+    /// Whether this option writes the default user's initial password in place of the fixture's.
+    fn writes_initial_password(&self) -> bool {
+        matches!(self, Self::Written { option, .. } if option == INITIAL_USER_PASSWORD_OPTION)
+    }
+
     fn is_parameter_seed(&self) -> bool {
         matches!(
             self,
@@ -205,7 +250,7 @@ impl ServerProcessOption {
         )
     }
 
-    fn apply_to(&self, command: &mut Command, node_id: &str, grpc_port: u16) {
+    fn apply_to(&self, command: &mut Command, node_id: &str, grpc_port: u16, root: &Path) {
         match self {
             Self::Dns(configuration) => {
                 command
@@ -283,6 +328,12 @@ impl ServerProcessOption {
                     .arg(tls_directory.join("node.pem"))
                     .arg("--client-session-grpc-server-tls-key")
                     .arg(tls_directory.join("node-key.pem"));
+            }
+            Self::OnnxRuntimeTelemetryLeftToServer => {
+                for variable in ONNX_RUNTIME_TELEMETRY_SWITCHES {
+                    command.env_remove(variable);
+                }
+                command.env("XDG_CACHE_HOME", root.join(CACHE_DIRECTORY));
             }
         }
     }
@@ -528,8 +579,6 @@ impl ServerProcessConfiguration {
             .arg(&self.private_key)
             .arg("--initial-user-name")
             .arg(TEST_AUTH_USERNAME)
-            .arg("--initial-user-password")
-            .arg(TEST_AUTH_PASSWORD)
             .arg("--node-data-directory")
             .arg(root.join("db"))
             .arg("--node-temp-directory")
@@ -538,6 +587,15 @@ impl ServerProcessConfiguration {
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(error_log))
             .kill_on_drop(true);
+        if !self
+            .options
+            .iter()
+            .any(ServerProcessOption::writes_initial_password)
+        {
+            command
+                .arg(INITIAL_USER_PASSWORD_OPTION)
+                .arg(TEST_AUTH_PASSWORD);
+        }
         if let Some(bootstrap_host) = &self.bootstrap_host {
             command.arg("--cluster-bootstrap-host").arg(bootstrap_host);
         } else {
@@ -554,9 +612,10 @@ impl ServerProcessConfiguration {
         // Options go last, so a variable a scenario sets survives the removal above.
         for option in &self.options {
             if self.bootstrap_seeds || !option.is_parameter_seed() {
-                option.apply_to(&mut command, &self.node_id, self.ports.grpc);
+                option.apply_to(&mut command, &self.node_id, self.ports.grpc, root);
             }
         }
+        ThreadStacks::permit_attach(&mut command);
         command.spawn()
     }
 
@@ -945,11 +1004,13 @@ impl ServerProcess {
                 }));
             }
             if deadline.has_passed() {
-                let observation = ProcessObservation::of(self.process_id()?).await;
+                let pid = self.process_id()?;
+                let observation = ProcessObservation::of(pid).await;
+                let stacks = ThreadStacks::of(pid).await;
                 return Err(io::Error::other(format!(
                     "nervix-server did not accept commands within {}; last readiness outcome: \
                      {}\nbefore the process was spawned, the launch {}\nreadiness probes since \
-                     the launch began: {readiness}\n{observation}\n{}{}",
+                     the launch began: {readiness}\n{observation}\n{stacks}\n{}{}",
                     humantime::format_duration(STARTUP_TIMEOUT),
                     readiness.last(),
                     self.startup.executable,
@@ -1182,6 +1243,37 @@ impl ServerProcess {
         })
     }
 
+    /// Replaces the node's interconnect private key with a FIFO that nothing ever opens for
+    /// writing, at the path the node reads it from. The node rereads its interconnect TLS files on
+    /// its reload interval, and that read then waits in `open` for as long as the process lives,
+    /// as a read from storage that stopped answering would.
+    pub(crate) fn replace_interconnect_private_key_with_fifo(&self) -> io::Result<()> {
+        let key = &self.configuration.private_key;
+        std::fs::remove_file(key)?;
+        nix::unistd::mkfifo(key, Mode::S_IRUSR | Mode::S_IWUSR).map_err(io::Error::from)
+    }
+
+    /// Waits until a thread of the process waits to open a FIFO that nothing writes to, in the
+    /// kernel's `wait_for_partner`, for at most the log budget.
+    pub(crate) async fn wait_for_a_thread_opening_a_fifo(&self) -> io::Result<()> {
+        let deadline = PhaseDeadline::after(LOG_TIMEOUT);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let observation = ProcessObservation::of(self.process_id()?).await;
+            if observation.threads_waiting_in("wait_for_partner") > 0 {
+                return Ok(());
+            }
+            if deadline.has_passed() {
+                return Err(io::Error::other(format!(
+                    "no thread of nervix-server waited to open a FIFO within {}\n{observation}\n{}",
+                    humantime::format_duration(LOG_TIMEOUT),
+                    self.log_tail()
+                )));
+            }
+            deadline.pause(POLL_INTERVAL).await;
+        }
+    }
+
     pub(crate) fn send_signal(&self, signal: Signal) -> io::Result<()> {
         let Some(pid) = self.child.id() else {
             return Err(io::Error::other(format!(
@@ -1200,8 +1292,13 @@ impl ServerProcess {
         let status = match waited {
             Ok(status) => status?,
             Err(_) => {
+                // Read before the fixture's drop kills the process: what each thread waits in,
+                // and the code it waits in.
+                let pid = self.process_id()?;
+                let observation = ProcessObservation::of(pid).await;
+                let stacks = ThreadStacks::of(pid).await;
                 return Err(io::Error::other(format!(
-                    "nervix-server did not exit within {}\n{}",
+                    "nervix-server did not exit within {}\n{observation}\n{stacks}\n{}",
                     humantime::format_duration(EXIT_TIMEOUT),
                     self.log_tail()
                 )));
@@ -1234,6 +1331,36 @@ impl ServerProcess {
     pub(crate) fn whole_log(&self) -> io::Result<String> {
         let bytes = std::fs::read(self.root.path().join("server.log"))?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// Every file and directory in the process's own cache directory, by its path relative to that
+    /// directory, in order. A directory that does not exist holds nothing. Only a process started
+    /// with [`ServerProcessOption::OnnxRuntimeTelemetryLeftToServer`] has a cache directory of its
+    /// own.
+    pub(crate) fn cache_directory_entries(&self) -> io::Result<Vec<PathBuf>> {
+        let cache_directory = self.root.path().join(CACHE_DIRECTORY);
+        let mut entries = Vec::new();
+        let mut unread = vec![cache_directory.clone()];
+        while let Some(directory) = unread.pop() {
+            let listing = match std::fs::read_dir(&directory) {
+                Ok(listing) => listing,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for entry in listing {
+                let entry = entry?;
+                let path = entry.path();
+                if entry.file_type()?.is_dir() {
+                    unread.push(path.clone());
+                }
+                let relative = path
+                    .strip_prefix(&cache_directory)
+                    .map_err(io::Error::other)?;
+                entries.push(relative.to_path_buf());
+            }
+        }
+        entries.sort();
+        Ok(entries)
     }
 
     /// Everything the current process launch has written to standard output and standard error.

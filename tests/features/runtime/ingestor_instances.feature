@@ -152,7 +152,7 @@ Feature: Ingestor instances are independent placement units
       CREATE RABBITMQ CLIENT broker
         CONFIG {
           'addr' = '{{rabbitmq_addr}}'
-        };
+        } INGESTOR { 'max_message_size' = 1048576 };
       CREATE RABBITMQ QUEUE INGESTOR spread_ingestor
         FROM broker QUEUE 'instance_input_{{test_id}}' INSTANCES 3
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
@@ -345,7 +345,8 @@ Feature: Ingestor instances are independent placement units
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE PULSAR CLIENT broker
         CONFIG {
-          'addr' = '{{pulsar_addr}}'
+          'addr' = '{{pulsar_addr}}',
+          'max_message_size' = 1048576
         };
       CREATE PULSAR TOPIC INGESTOR spread_ingestor
         FROM broker TOPIC 'instance_input_{{test_id}}' SUBSCRIPTION 'instance_group_{{test_id}}' PROVISIONED TYPE SHARED INSTANCES 3
@@ -634,7 +635,7 @@ Feature: Ingestor instances are independent placement units
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
-      CREATE PULSAR CLIENT broker CONFIG { 'addr' = 'pulsar://127.0.0.1:6650' };
+      CREATE PULSAR CLIENT broker CONFIG { 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576 };
       """
     When these Plexus statements fail with "reads through one consumer, so it refuses INSTANCES"
       """
@@ -765,7 +766,8 @@ Feature: Ingestor instances are independent placement units
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE PULSAR CLIENT broker
         CONFIG {
-          'addr' = '{{pulsar_addr}}'
+          'addr' = '{{pulsar_addr}}',
+          'max_message_size' = 1048576
         };
       CREATE PULSAR TOPIC INGESTOR spread_ingestor
         FROM broker TOPIC 'dealt_input_{{test_id}}' SUBSCRIPTION 'dealt_group_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST

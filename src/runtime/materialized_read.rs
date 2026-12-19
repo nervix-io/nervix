@@ -946,16 +946,27 @@ impl Runtime {
         };
         let relay = RelayName::from(&placement.identifier);
         // A scheduled unit's state is authoritative wherever its owner runs; only an unplaced
-        // graph's state answers through the presence its local owner publishes.
+        // graph's state answers through the parametrizer partition's table on this node, which
+        // alone decides whether the key's branch exists.
         if routing
             .materialized_stream_owner_of(&relay, placement.unit)
             .is_some()
         {
             return true;
         }
-        match routing.relay_services.get(&relay) {
-            Some(services) => services.holds_branch(key),
-            None => true,
+        if !routing.relay_services.contains_key(&relay) {
+            return true;
+        }
+        let parametrizer = routing
+            .relay_parametrizations
+            .get(&relay)
+            .and_then(|parametrization| parametrization.parametrizer());
+        match (parametrizer, key) {
+            (Some(parametrizer), Some(key)) => !matches!(
+                self.followed_branch_incarnation(&placement.domain, parametrizer, key),
+                Ok(None)
+            ),
+            _ => true,
         }
     }
 
@@ -1228,23 +1239,29 @@ impl Runtime {
                         ) {
                             continue;
                         }
+                        let refused = || MaterializedReadError::DefaultExpression {
+                            domain: domain.clone(),
+                            relay: dependency.relay.clone(),
+                            branch: branch_key.clone(),
+                            field: assignment.target.field.clone(),
+                        };
+                        let expression = super::lower_constant_expression_vm(
+                            &assignment.value,
+                            nervix_vm::DeclaredResult::Field {
+                                schema: spec.schema.as_ref(),
+                                field: &assignment.target.field,
+                            },
+                        )
+                        .change_context_lazy(refused)?;
                         let value = evaluate_constant_expression_vm(
                             self.executor(),
-                            &assignment.value,
+                            expression,
                             Some(&routing.udfs),
                             execution_now,
                             self.inner.vm_settings,
                         )
                         .await
-                        .map_err(|reason| {
-                            Report::new(MaterializedReadError::DefaultExpression {
-                                domain: domain.clone(),
-                                relay: dependency.relay.clone(),
-                                branch: branch_key.clone(),
-                                field: assignment.target.field.clone(),
-                            })
-                            .attach_printable(reason)
-                        })?;
+                        .change_context_lazy(refused)?;
                         resolved.insert(
                             format!(
                                 "relay_state.{}.{}",

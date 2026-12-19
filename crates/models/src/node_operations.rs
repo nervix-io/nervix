@@ -239,22 +239,16 @@ macro_rules! capability_group {
 
 capability_group! {
     ControlPlaneCapabilities, ControlPlaneCapabilityValues {
-        membership_interval: MembershipReconcileInterval => ("control-plane-membership-interval", Duration, Duration::from_secs(1)),
         scheduling_interval: SchedulingReconcileInterval => ("control-plane-scheduling-interval", Duration, Duration::from_secs(1)),
         resource_replication_retry_interval: ResourceReplicationRetryInterval => ("control-plane-resource-replication-retry-interval", Duration, Duration::from_secs(1)),
         health_probe_interval: HealthProbeInterval => ("control-plane-health-probe-interval", Duration, Duration::from_secs(1)),
         leadership_sync_retry: LeadershipSyncRetry => ("control-plane-leadership-sync-retry", Duration, Duration::from_millis(250)),
         runtime_state_retry_interval: RuntimeStateRetryInterval => ("control-plane-runtime-state-retry-interval", Duration, Duration::from_millis(500)),
-        transaction_sweep_interval: TransactionSweepInterval => ("control-plane-transaction-sweep-interval", Duration, Duration::from_millis(250)),
-        restore_staging_sweep_interval: RestoreStagingSweepInterval => ("control-plane-restore-staging-sweep-interval", Duration, Duration::from_secs(1)),
+        restore_staging_memory_retry_interval: RestoreStagingMemoryRetryInterval => ("control-plane-restore-staging-memory-retry-interval", Duration, Duration::from_secs(1)),
         transaction_recovery_concurrency: TransactionRecoveryConcurrency => ("control-plane-transaction-recovery-concurrency", Count, 8),
         resource_replication_concurrency: ResourceReplicationConcurrency => ("control-plane-resource-replication-concurrency", Count, 4),
         entity_gate_release_retry_interval: EntityGateReleaseRetryInterval => ("control-plane-entity-gate-release-retry-interval", Duration, Duration::from_millis(100)),
         entity_gate_engagement_retry_interval: EntityGateEngagementRetryInterval => ("control-plane-entity-gate-engagement-retry-interval", Duration, Duration::from_millis(100)),
-        transaction_application_retry_interval: TransactionApplicationRetryInterval => ("control-plane-transaction-application-retry-interval", Duration, Duration::from_millis(100)),
-        domain_clock_progress_retry_interval: DomainClockProgressRetryInterval => ("control-plane-domain-clock-progress-retry-interval", Duration, Duration::from_millis(200)),
-        domain_clock_authority_retry_interval: DomainClockAuthorityRetryInterval => ("control-plane-domain-clock-authority-retry-interval", Duration, Duration::from_millis(200)),
-        backup_retry_interval: BackupRetryInterval => ("control-plane-backup-retry-interval", Duration, Duration::from_millis(50)),
         restore_admission_wait: RestoreAdmissionWait => ("control-plane-restore-admission-wait", Duration, Duration::from_secs(30)),
         restore_admission_retry_interval: RestoreAdmissionRetryInterval => ("control-plane-restore-admission-retry-interval", Duration, Duration::from_millis(50)),
         model_inspection_timeout: ModelInspectionTimeout => ("control-plane-model-inspection-timeout", Duration, Duration::from_secs(30)),

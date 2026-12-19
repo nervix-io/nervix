@@ -1,0 +1,1922 @@
+//! The offline metadata provisioning a scenario drives through the real `nervix-cli`: the providers
+//! configuration, wrapping keys and metadata secret files it writes, the commands it runs, and what
+//! it checks of the documents, of the files left behind and of everything the CLI printed.
+//!
+//! Layer: test harness.
+//! - **Owns.** The scenario's provisioning directory, its keys and secrets, the AWS KMS emulator's
+//!   keys and the AWS identity the CLI runs with, the Azure Key Vault fixture and its callers, the
+//!   CLI runs and their output, and opening the documents through the provisioning library.
+//! - **Depends on.** The scenario world, its dependency environment, the CLI the build left beside
+//!   the scenario executable and the public contract of the provisioning library and the key set.
+//! - **Must not know.** How the CLI reads, wraps or publishes.
+//!
+//! An AWS KMS document is opened by the CLI itself, rewrapping it under a local key the fixture keeps
+//! outside the provisioning directory, because only the CLI runs with the scenario's AWS identity:
+//! the scenario process never takes AWS credentials from its own environment or files.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the offline metadata provisioning fixture")
+)]
+
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    os::{fd::OwnedFd, unix::fs::PermissionsExt as _},
+    path::PathBuf,
+    process::{ExitStatus, Output},
+    time::Duration,
+};
+
+use aws_sdk_kms::{
+    Client as KmsClient,
+    config::{BehaviorVersion, Credentials, Region},
+};
+use base64::Engine as _;
+use cucumber::{given, then, when};
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_recovery::Discarded as _;
+use nervix_storage_keys::{
+    DocumentLimits, Name, Selector, SelectorComponent, SelectorValue,
+    document::Document,
+    keyset::{KeySet, Resolved},
+    provisioning::{AuthorityKind, ProvidersConfig, WrappedMetadata},
+};
+use nervix_test_environment::{
+    DependencyEnvironment,
+    azure_key_vault::{self, AzureKeyVault, OPEN, PROVISION, TENANT},
+};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+
+use super::{ScenarioWorld, initialize_scenario_identity};
+use crate::common::dependencies::{AWS_KMS_ACCOUNT, AWS_KMS_ENDPOINT, AWS_KMS_TLS_ENDPOINT};
+
+/// How long one CLI run, one wait for the CLI to open its input and one wait for its exit may take.
+const CLI_WAIT: Duration = Duration::from_secs(60);
+
+/// The time a scenario gives Azure fixture shutdown before reporting a teardown failure.
+const AZURE_FIXTURE_SHUTDOWN: Duration = Duration::from_secs(60);
+
+/// The bounds the fixture reads a providers configuration with: the key document's defaults.
+const LIMITS: DocumentLimits = DocumentLimits {
+    max_document_bytes: 16 * 1024 * 1024,
+    max_entries: 100_000,
+};
+
+/// The region the fixture creates every AWS KMS key in and declares its providers in.
+const AWS_REGION: &str = "us-east-1";
+
+/// The access key of the fixture's own emulator client, which provisions keys and reads their
+/// metadata; a request signed with it is the fixture's, never the CLI's.
+const SETUP_ACCESS_KEY_ID: &str = "AKIANERVIXSCENARIOS0";
+
+/// The local provider and key an AWS KMS document is rewrapped under so that the scenario can read
+/// its secret, declared only in the configuration of that verifying run.
+const VERIFYING_PROVIDER: &str = "nervix-verifying";
+const VERIFYING_KEY: &str = "opened";
+
+/// A wrapping key, by the provider that declares it and its name there.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct KeyName {
+    provider: String,
+    key: String,
+}
+
+/// A CLI started in the background, with what it printed to standard error so far.
+struct RunningCli {
+    child: tokio::process::Child,
+    stderr: Vec<u8>,
+}
+
+/// Temporary AWS credentials, as STS issues them: an access key, its secret and a session token.
+#[derive(Debug, Clone)]
+struct TemporaryCredentials {
+    access_key_id: String,
+    secret_access_key: String,
+    session_token: String,
+}
+
+impl TemporaryCredentials {
+    /// Credentials of the emulator's default account that no other scenario uses.
+    fn fresh() -> Self {
+        let id: [u8; 8] = nervix_crypto::random::bytes();
+        let secret: [u8; 30] = nervix_crypto::random::bytes();
+        let token: [u8; 48] = nervix_crypto::random::bytes();
+        Self {
+            access_key_id: format!("ASIA{}", faster_hex::hex_string(&id).to_uppercase()),
+            secret_access_key: base64_text(&secret),
+            session_token: base64_text(&token),
+        }
+    }
+}
+
+/// Where the CLI's AWS SDK finds its credentials in this scenario.
+#[derive(Debug, Clone)]
+enum AwsIdentity {
+    /// Temporary credentials in the CLI's environment.
+    Environment(TemporaryCredentials),
+    /// Temporary credentials of a named profile in the scenario's own credentials file.
+    Profile {
+        name: String,
+        credentials: TemporaryCredentials,
+    },
+    /// A web identity token the SDK exchanges with AWS STS for the role's temporary credentials.
+    WebIdentity { role_arn: String, token: String },
+}
+
+/// The AWS side of one scenario: the emulator's keys it created and the identity the CLI uses.
+struct AwsKms {
+    /// The scenario's AWS configuration and credentials files and its web identity token.
+    directory: TempDir,
+    /// Plain HTTP to the emulator, for provisioning keys and reading its request recording.
+    setup: KmsClient,
+    setup_endpoint: String,
+    /// The emulator behind its TLS front, the endpoint every provider declares.
+    endpoint: String,
+    /// The dev CA, which every provider trusts for that endpoint.
+    ca_file: PathBuf,
+    /// What each declared key's `key_id` says: a key ARN or an alias.
+    key_ids: BTreeMap<KeyName, String>,
+    /// Each alias a scenario named, by the label the scenario gives it.
+    aliases: BTreeMap<String, String>,
+    identity: AwsIdentity,
+}
+
+impl AwsKms {
+    fn config_file(&self) -> PathBuf {
+        self.directory.path().join("config")
+    }
+
+    fn credentials_file(&self) -> PathBuf {
+        self.directory.path().join("credentials")
+    }
+
+    fn token_file(&self) -> PathBuf {
+        self.directory.path().join("web-identity-token")
+    }
+
+    /// A new customer-managed symmetric key of the emulator's default account, and its ARN.
+    async fn create_key(&self) -> String {
+        let created = self
+            .setup
+            .create_key()
+            .description("nervix storage keys scenario")
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("the emulator creates a key: {error:?}"));
+        created
+            .key_metadata()
+            .and_then(|metadata| metadata.arn())
+            .verified("CreateKey answers with the new key's ARN")
+            .to_owned()
+    }
+
+    /// The ARN of the key `key_id` names now: a key ARN names itself, an alias its target.
+    async fn arn_of(&self, key_id: &str) -> String {
+        let described = self
+            .setup
+            .describe_key()
+            .key_id(key_id)
+            .send()
+            .await
+            .unwrap_or_else(|error| panic!("the emulator describes {key_id}: {error:?}"));
+        described
+            .key_metadata()
+            .and_then(|metadata| metadata.arn())
+            .verified("DescribeKey answers with the key's ARN")
+            .to_owned()
+    }
+
+    fn key_id(&self, key: &KeyName) -> &str {
+        self.key_ids
+            .get(key)
+            .verified("a preceding step declared this AWS KMS key")
+    }
+
+    /// The emulator's recording of every request it received, in order.
+    async fn recorded_requests(&self) -> Vec<serde_json::Value> {
+        let url = format!(
+            "{}/moto-api/recorder/download-recording",
+            self.setup_endpoint
+        );
+        let recording = reqwest::get(&url)
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .unwrap_or_else(|error| panic!("the emulator serves its recording: {error}"))
+            .text()
+            .await
+            .unwrap_or_else(|error| panic!("the emulator's recording is text: {error}"));
+        recording
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).assured("each recorded request is JSON"))
+            .collect()
+    }
+}
+
+/// One recorded request's header `name`, matched without regard to case.
+fn recorded_header<'request>(
+    request: &'request serde_json::Value,
+    name: &str,
+) -> Option<&'request str> {
+    let headers = request.get("headers")?.as_object()?;
+    headers
+        .iter()
+        .find(|(header, _)| header.eq_ignore_ascii_case(name))
+        .and_then(|(_, value)| value.as_str())
+}
+
+/// One recorded request's body as text.
+fn recorded_body(request: &serde_json::Value) -> String {
+    let body = request
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let encoded = request
+        .get("body_encoded")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !encoded {
+        return body.to_owned();
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .assured("the recorder encodes a binary body as base64");
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The access key and region of a SigV4 `Authorization` header, whose credential scope must name
+/// the `service`.
+fn signature_scope(authorization: &str, service: &str) -> (String, String) {
+    let credential = authorization
+        .strip_prefix("AWS4-HMAC-SHA256 Credential=")
+        .unwrap_or_else(|| panic!("a SigV4 signature: {authorization}"));
+    let scope = credential
+        .split(',')
+        .next()
+        .verified("split always yields a first part");
+    let parts: Vec<&str> = scope.split('/').collect();
+    let [access_key_id, _date, region, signed_service, terminator] = parts.as_slice() else {
+        panic!("a five-part SigV4 credential scope: {scope}");
+    };
+    assert_eq!(*signed_service, service, "{authorization}");
+    assert_eq!(*terminator, "aws4_request", "{authorization}");
+    ((*access_key_id).to_owned(), (*region).to_owned())
+}
+
+/// The vault fixture, caller permissions and keys a single scenario owns.
+struct AzureFixture {
+    environment: DependencyEnvironment,
+    vault: AzureKeyVault,
+    keys: Vec<String>,
+    caller: &'static str,
+}
+
+impl AzureFixture {
+    async fn start() -> Self {
+        // Testcontainers can synchronously drop a network while another fixture is creating one.
+        // Start and stop each environment on its own task so this cannot block the Cucumber
+        // task that polls all scenarios.
+        nervix_primitives::task::spawn(async {
+            let scope = format!("az{}", uuid::Uuid::now_v7().simple());
+            let mut environment = DependencyEnvironment::from_environment(scope);
+            let vault = environment
+                .start_azure_key_vault()
+                .await
+                .assured("the Azure Key Vault fixture starts");
+            Self {
+                environment,
+                vault,
+                keys: Vec::new(),
+                caller: PROVISION,
+            }
+        })
+        .await
+        .assured("the Azure Key Vault fixture startup task finishes")
+    }
+}
+
+/// One scenario's provisioning directory and everything the scenario wrote and ran there.
+#[derive(Default)]
+pub(super) struct MetadataProvisioning {
+    directory: Option<TempDir>,
+    scope: String,
+    providers: serde_json::Map<String, serde_json::Value>,
+    /// The bytes each local wrapping key's file decodes to.
+    wrapping_keys: BTreeMap<KeyName, Vec<u8>>,
+    /// The text each metadata secret file holds.
+    secret_texts: BTreeMap<String, String>,
+    /// The secret each metadata secret file or opened document holds.
+    secrets: BTreeMap<String, [u8; 32]>,
+    /// Material of the wrong length a metadata secret file holds, which must not appear either.
+    withheld: Vec<Vec<u8>>,
+    /// Everything every CLI run a step judges printed.
+    outputs: Vec<Output>,
+    /// Everything every CLI run that only opened a document for the fixture printed.
+    verifications: Vec<Output>,
+    /// The directory of the local key AWS KMS documents are opened under, once one is opened.
+    verifying: Option<TempDir>,
+    running: Option<RunningCli>,
+    aws: Option<AwsKms>,
+    /// Listeners that never accept, so a connection to one completes and is never answered; each
+    /// stays bound until the scenario ends.
+    silent: Vec<nervix_primitives::net::TcpListener>,
+    azure: Option<AzureFixture>,
+}
+
+impl Drop for MetadataProvisioning {
+    /// Give the scenario's own files and directory back to their owner, so the directory is
+    /// removed whatever a step took away.
+    fn drop(&mut self) {
+        let Some(directory) = &self.directory else {
+            return;
+        };
+        let owner_only = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(directory.path(), owner_only.clone()).discarded(
+            "a directory that keeps a narrowed mode only stays behind in the system's temporary \
+             directory",
+        );
+        if let Ok(entries) = std::fs::read_dir(directory.path()) {
+            for entry in entries.flatten() {
+                std::fs::set_permissions(entry.path(), owner_only.clone()).discarded(
+                    "a file that keeps a narrowed mode only stays behind in the system's \
+                     temporary directory",
+                );
+            }
+        }
+    }
+}
+
+fn base64_text(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn random_bytes(length: usize) -> Vec<u8> {
+    let mut bytes = vec![0; length];
+    nervix_crypto::random::fill(&mut bytes);
+    bytes
+}
+
+fn provisioning(world: &mut ScenarioWorld) -> &mut MetadataProvisioning {
+    world
+        .metadata_provisioning
+        .as_mut()
+        .verified("the background creates the provisioning directory first")
+}
+
+/// The AWS side of the scenario, which the first AWS KMS step creates with the emulator running.
+async fn aws_kms(world: &mut ScenarioWorld) -> &mut AwsKms {
+    if provisioning(world).aws.is_none() {
+        initialize_scenario_identity(world);
+        world
+            .dependencies
+            .start_aws_kms(&world.test_id)
+            .await
+            .expect("the AWS KMS emulator should start");
+        let endpoints = world.dependencies.endpoints();
+        let setup_endpoint = endpoints
+            .get(AWS_KMS_ENDPOINT)
+            .assured("the emulator publishes its plain endpoint")
+            .to_owned();
+        let endpoint = endpoints
+            .get(AWS_KMS_TLS_ENDPOINT)
+            .assured("the emulator publishes its TLS endpoint")
+            .to_owned();
+        let ca_file = endpoints
+            .tls_ca_path()
+            .assured("the emulator's TLS front publishes the dev CA")
+            .to_path_buf();
+        let setup_config = aws_sdk_kms::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new(AWS_REGION))
+            .endpoint_url(&setup_endpoint)
+            .credentials_provider(Credentials::new(
+                SETUP_ACCESS_KEY_ID,
+                "nervix-scenario-setup",
+                None,
+                None,
+                "nervix-scenarios",
+            ))
+            .build();
+        let directory = tempfile::Builder::new()
+            .prefix("nervix-metadata-aws-")
+            .tempdir()
+            .assured("a temporary directory");
+        provisioning(world).aws = Some(AwsKms {
+            directory,
+            setup: KmsClient::from_conf(setup_config),
+            setup_endpoint,
+            endpoint,
+            ca_file,
+            key_ids: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            identity: AwsIdentity::Environment(TemporaryCredentials::fresh()),
+        });
+    }
+    provisioning(world)
+        .aws
+        .as_mut()
+        .verified("created just above")
+}
+
+impl MetadataProvisioning {
+    fn directory(&self) -> &TempDir {
+        self.directory
+            .as_ref()
+            .verified("the background creates the provisioning directory first")
+    }
+
+    fn path(&self, file: &str) -> PathBuf {
+        self.directory().path().join(file)
+    }
+
+    fn key_file(key: &KeyName) -> String {
+        format!("{}-{}.key", key.provider, key.key)
+    }
+
+    fn write_providers(&self) {
+        let configuration = serde_json::json!({"scope": self.scope, "providers": self.providers});
+        let text = serde_json::to_vec_pretty(&configuration).assured("a JSON value serializes");
+        std::fs::write(self.path("providers.json"), text)
+            .assured("the scenario's directory is writable");
+    }
+
+    fn write_key(&mut self, key: &KeyName, length: usize) {
+        let bytes = random_bytes(length);
+        let file = self.path(&Self::key_file(key));
+        std::fs::write(&file, format!("{}\n", base64_text(&bytes)))
+            .assured("the scenario's directory is writable");
+        self.wrapping_keys.insert(key.clone(), bytes);
+    }
+
+    fn declare_local_key(&mut self, key: KeyName, length: usize) {
+        self.write_key(&key, length);
+        let file = self.path(&Self::key_file(&key));
+        let provider = self
+            .providers
+            .entry(key.provider.clone())
+            .or_insert_with(|| serde_json::json!({"kind": "local", "keys": {}}));
+        provider["keys"][&key.key] = serde_json::json!({"secret": {"file": file}});
+        self.write_providers();
+    }
+
+    /// Declare `key` in its AWS KMS provider as `key_id`, a key ARN or an alias.
+    fn declare_aws_key(&mut self, key: KeyName, key_id: String) {
+        let aws = self
+            .aws
+            .as_mut()
+            .verified("an AWS KMS step created the AWS side");
+        let declaration = serde_json::json!({
+            "kind": "aws_kms",
+            "region": AWS_REGION,
+            "account": AWS_KMS_ACCOUNT,
+            "endpoint": aws.endpoint,
+            "trust": {"ca_file": aws.ca_file},
+            "keys": {},
+        });
+        aws.key_ids.insert(key.clone(), key_id.clone());
+        let provider = self
+            .providers
+            .entry(key.provider.clone())
+            .or_insert(declaration);
+        provider["keys"][&key.key] = serde_json::json!({"key_id": key_id});
+        self.write_providers();
+    }
+
+    async fn declare_azure_key(&mut self, key: KeyName) {
+        let fixture = self
+            .azure
+            .as_mut()
+            .verified("the scenario starts Azure Key Vault first");
+        let remote_key = fixture
+            .vault
+            .create_key()
+            .await
+            .assured("the emulator provisions a fresh RSA key");
+        let provider = self.providers.entry(key.provider).or_insert_with(|| {
+            serde_json::json!({
+                "kind": "azure_key_vault",
+                "vault": fixture.vault.endpoint,
+                "tenant": TENANT,
+                "ca_file": fixture.vault.ca_file,
+                "identity": {"kind": "managed_identity"},
+                "keys": {},
+            })
+        });
+        provider["keys"][key.key] = serde_json::json!(remote_key);
+        fixture.keys.push(remote_key);
+        self.write_providers();
+    }
+
+    pub(super) async fn cleanup_azure(&mut self) {
+        let Some(mut fixture) = self.azure.take() else {
+            return;
+        };
+        let cleanup = nervix_primitives::task::spawn(async move {
+            for key in fixture.keys {
+                if let Err(error) = fixture.vault.remove_key(&key).await {
+                    super::append_cucumber_log_line(&format!(
+                        "Azure fixture key cleanup failed: {error}"
+                    ));
+                }
+            }
+            if let Err(error) = fixture.environment.shutdown().await {
+                super::append_cucumber_log_line(&format!("Azure fixture teardown failed: {error}"));
+            }
+        });
+        nervix_primitives::time::timeout(AZURE_FIXTURE_SHUTDOWN, cleanup)
+            .await
+            .assured("Azure fixture teardown finishes within 60 seconds")
+            .assured("the Azure fixture teardown task finishes");
+    }
+
+    fn write_secret_text(&mut self, file: &str, text: String) {
+        std::fs::write(self.path(file), &text).assured("the scenario's directory is writable");
+        self.secret_texts.insert(file.to_owned(), text);
+    }
+
+    fn last_output(&self) -> &Output {
+        self.outputs.last().verified("a preceding step ran the CLI")
+    }
+
+    fn arguments(&self, command: &str, rest: &[(&str, OsString)], replace: bool) -> Vec<OsString> {
+        let mut arguments: Vec<OsString> = ["storage-keys", "metadata", command]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        arguments.push("--config".into());
+        arguments.push(self.path("providers.json").into_os_string());
+        for (option, value) in rest {
+            arguments.push(OsString::from(*option));
+            arguments.push(value.clone());
+        }
+        if replace {
+            arguments.push("--replace".into());
+        }
+        arguments
+    }
+
+    /// The CLI with `arguments`, in an environment that holds no AWS setting of the machine's and
+    /// exactly the AWS identity of the scenario, if it has one, and, when the scenario runs Azure
+    /// Key Vault, its identity endpoint answering as `caller`, or as the fixture's caller.
+    fn command(
+        &self,
+        arguments: &[OsString],
+        caller: Option<&'static str>,
+    ) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(super::scenario_cli_binary());
+        command.args(arguments).kill_on_drop(true);
+        if let Some(fixture) = &self.azure {
+            command
+                .env("IDENTITY_ENDPOINT", &fixture.vault.identity_endpoint)
+                .env("IDENTITY_HEADER", caller.unwrap_or(fixture.caller));
+        }
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("AWS_") {
+                command.env_remove(name);
+            }
+        }
+        command.env("AWS_EC2_METADATA_DISABLED", "true");
+        let Some(aws) = &self.aws else {
+            return command;
+        };
+        command
+            .env("AWS_CONFIG_FILE", aws.config_file())
+            .env("AWS_SHARED_CREDENTIALS_FILE", aws.credentials_file());
+        match &aws.identity {
+            AwsIdentity::Environment(credentials) => {
+                command
+                    .env("AWS_ACCESS_KEY_ID", &credentials.access_key_id)
+                    .env("AWS_SECRET_ACCESS_KEY", &credentials.secret_access_key)
+                    .env("AWS_SESSION_TOKEN", &credentials.session_token);
+            }
+            AwsIdentity::Profile { .. } => {}
+            AwsIdentity::WebIdentity { role_arn, .. } => {
+                command
+                    .env("AWS_ROLE_ARN", role_arn)
+                    .env("AWS_WEB_IDENTITY_TOKEN_FILE", aws.token_file())
+                    .env("AWS_ENDPOINT_URL_STS", &aws.endpoint);
+            }
+        }
+        command
+    }
+
+    async fn run_output(&self, arguments: &[OsString]) -> Output {
+        nervix_primitives::time::timeout(CLI_WAIT, self.command(arguments, None).output())
+            .await
+            .unwrap_or_else(|_| panic!("the CLI did not end within {CLI_WAIT:?}"))
+            .unwrap_or_else(|error| panic!("the CLI could not start: {error}"))
+    }
+
+    async fn run(&mut self, arguments: Vec<OsString>) {
+        let output = self.run_output(&arguments).await;
+        self.outputs.push(output);
+    }
+
+    /// The document `file` holds, opened through the key it records, which must be key `key` of
+    /// provider `provider` as the current providers configuration declares it.
+    async fn open(&mut self, file: &str, provider: &str, key: &str) -> [u8; 32] {
+        let bytes = std::fs::read(self.path(file)).assured("the CLI wrote the document");
+        let document = WrappedMetadata::parse(&bytes)
+            .unwrap_or_else(|report| panic!("{file} is a wrapped document: {report:?}"));
+        let record = document.association().authority();
+        assert_eq!(record.provider().as_str(), provider);
+        assert_eq!(record.key().as_str(), key);
+        let secret = match record.kind() {
+            AuthorityKind::Local => {
+                let configuration =
+                    std::fs::read(self.path("providers.json")).assured("the fixture wrote it");
+                let configuration = ProvidersConfig::parse(&configuration, &LIMITS)
+                    .unwrap_or_else(|report| panic!("the configuration is valid: {report:?}"));
+                let authority = configuration
+                    .source_authority(record)
+                    .await
+                    .unwrap_or_else(|report| panic!("the key is usable: {report:?}"));
+                let secret = document
+                    .open(&authority)
+                    .await
+                    .unwrap_or_else(|report| panic!("{file} opens: {report:?}"));
+                *secret.expose()
+            }
+            AuthorityKind::AwsKms => self.open_through_the_cli(file).await,
+            AuthorityKind::AzureKeyVault => self.open_azure(file).await,
+        };
+        self.secrets.insert(file.to_owned(), secret);
+        secret
+    }
+
+    /// Open the AWS KMS document `file` holds through the CLI, which rewraps it under the
+    /// fixture's local verifying key, then read that rewrapped document's secret locally.
+    async fn open_through_the_cli(&mut self, file: &str) -> [u8; 32] {
+        if self.verifying.is_none() {
+            let directory = tempfile::Builder::new()
+                .prefix("nervix-metadata-verifying-")
+                .tempdir()
+                .assured("a temporary directory");
+            let verifying_key = random_bytes(32);
+            std::fs::write(
+                directory.path().join("opened.key"),
+                format!("{}\n", base64_text(&verifying_key)),
+            )
+            .assured("the verifying directory is writable");
+            self.wrapping_keys.insert(
+                KeyName {
+                    provider: VERIFYING_PROVIDER.to_owned(),
+                    key: VERIFYING_KEY.to_owned(),
+                },
+                verifying_key,
+            );
+            self.verifying = Some(directory);
+        }
+        let verifying = self
+            .verifying
+            .as_ref()
+            .verified("created just above")
+            .path()
+            .to_path_buf();
+        let verifying_provider = serde_json::json!({
+            "kind": "local",
+            "keys": {VERIFYING_KEY: {"secret": {"file": verifying.join("opened.key")}}},
+        });
+        let mut providers = self.providers.clone();
+        providers.insert(VERIFYING_PROVIDER.to_owned(), verifying_provider.clone());
+        let configuration = serde_json::json!({"scope": self.scope, "providers": providers});
+        let configuration_file = verifying.join("providers.json");
+        std::fs::write(
+            &configuration_file,
+            serde_json::to_vec_pretty(&configuration).assured("a JSON value serializes"),
+        )
+        .assured("the verifying directory is writable");
+        let output_file = verifying.join(format!("{}.json", self.verifications.len()));
+        let arguments: Vec<OsString> = vec![
+            "storage-keys".into(),
+            "metadata".into(),
+            "rewrap".into(),
+            "--config".into(),
+            configuration_file.into_os_string(),
+            "--input".into(),
+            self.path(file).into_os_string(),
+            "--provider".into(),
+            VERIFYING_PROVIDER.into(),
+            "--key".into(),
+            VERIFYING_KEY.into(),
+            "--output".into(),
+            output_file.clone().into_os_string(),
+        ];
+        let output = self.run_output(&arguments).await;
+        assert!(
+            output.status.success(),
+            "{file} opens through the CLI: {}",
+            described(&output)
+        );
+        self.verifications.push(output);
+        let bytes = std::fs::read(&output_file).assured("the CLI wrote the rewrapped document");
+        let rewrapped = WrappedMetadata::parse(&bytes)
+            .unwrap_or_else(|report| panic!("the rewrapped document is valid: {report:?}"));
+        let local = serde_json::json!({
+            "scope": self.scope,
+            "providers": {VERIFYING_PROVIDER: verifying_provider},
+        });
+        let local = ProvidersConfig::parse(
+            &serde_json::to_vec(&local).assured("a JSON value serializes"),
+            &LIMITS,
+        )
+        .unwrap_or_else(|report| panic!("the verifying configuration is valid: {report:?}"));
+        let authority = local
+            .authority(&name(VERIFYING_PROVIDER), &name(VERIFYING_KEY))
+            .await
+            .unwrap_or_else(|report| panic!("the verifying key is usable: {report:?}"));
+        let secret = rewrapped
+            .open(&authority)
+            .await
+            .unwrap_or_else(|report| panic!("the rewrapped document opens: {report:?}"));
+        *secret.expose()
+    }
+
+    /// Open Azure through the real child CLI with an identity that has unwrap and has no GET
+    /// permission. The resulting fixture document is local and can be opened in this process.
+    async fn open_azure(&mut self, input: &str) -> [u8; 32] {
+        let scratch = tempfile::tempdir().assured("an observation directory");
+        let config_file = scratch.path().join("provider.json");
+        let output_file = scratch.path().join("result.json");
+        let mut providers = self.providers.clone();
+        providers.insert(
+            "observation".to_owned(),
+            serde_json::json!({
+                "kind": "local",
+                "keys": {"key": {"secret": {"base64": base64_text(&random_bytes(32))}}},
+            }),
+        );
+        let config = serde_json::json!({ "scope": self.scope, "providers": providers }).to_string();
+        std::fs::write(&config_file, &config).assured("the observation configuration is writable");
+        let arguments = [
+            "storage-keys".into(),
+            "metadata".into(),
+            "rewrap".into(),
+            "--config".into(),
+            config_file.into_os_string(),
+            "--input".into(),
+            self.path(input).into_os_string(),
+            "--provider".into(),
+            "observation".into(),
+            "--key".into(),
+            "key".into(),
+            "--output".into(),
+            output_file.clone().into_os_string(),
+        ];
+        let mut command = self.command(&arguments, Some(OPEN));
+        let output = nervix_primitives::time::timeout(CLI_WAIT, command.output())
+            .await
+            .assured("the historical lookup finishes")
+            .assured("the CLI starts");
+        assert!(
+            output.status.success(),
+            "historical open failed: {}",
+            described(&output)
+        );
+        self.outputs.push(output);
+        let config = ProvidersConfig::parse(config.as_bytes(), &LIMITS)
+            .assured("valid fixture configuration");
+        let document =
+            WrappedMetadata::parse(&std::fs::read(output_file).assured("an observed document"))
+                .assured("the observation document is valid");
+        let authority = config
+            .source_authority(document.association().authority())
+            .await
+            .assured("the observation wraps under a local key");
+        *document
+            .open(&authority)
+            .await
+            .assured("the observation opens")
+            .expose()
+    }
+
+    fn secret_of(&self, file: &str) -> [u8; 32] {
+        *self
+            .secrets
+            .get(file)
+            .verified("a preceding step wrote or opened this secret")
+    }
+
+    /// Every CLI run's output, the runs a step judges and those that only opened a document.
+    fn every_output(&self) -> impl Iterator<Item = &Output> {
+        self.outputs.iter().chain(self.verifications.iter())
+    }
+
+    /// Every wrapped document the scenario's directory holds, with its path.
+    fn documents(&self) -> Vec<(String, Vec<u8>)> {
+        let mut documents = Vec::new();
+        for entry in std::fs::read_dir(self.directory().path()).assured("readable") {
+            let path = entry.assured("a directory entry").path();
+            let is_document = path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+                && path
+                    .file_name()
+                    .is_some_and(|name| name != "providers.json");
+            if is_document {
+                documents.push((
+                    path.display().to_string(),
+                    std::fs::read(&path).assured("readable"),
+                ));
+            }
+        }
+        documents
+    }
+
+    /// Everything any CLI run printed and every document, each by where it was found.
+    fn places(&self) -> Vec<(String, Vec<u8>)> {
+        let mut places: Vec<(String, Vec<u8>)> = Vec::new();
+        for output in self.every_output() {
+            places.push(("the CLI's output".to_owned(), output.stdout.clone()));
+            places.push(("the CLI's errors".to_owned(), output.stderr.clone()));
+        }
+        places.extend(self.documents());
+        places
+    }
+
+    /// Assert that none of `forms` appears in anything any CLI run printed or in a document.
+    fn assert_absent(&self, forms: &[Vec<u8>], what: &str) {
+        for (place, bytes) in &self.places() {
+            for form in forms {
+                assert!(
+                    !bytes
+                        .windows(form.len())
+                        .any(|window| window == form.as_slice()),
+                    "{what} appears in {place}"
+                );
+            }
+        }
+    }
+}
+
+fn name(text: &str) -> Name {
+    Name::new(text).assured("the scenario's names follow the name rule")
+}
+
+fn described(output: &Output) -> String {
+    format!(
+        "status {}; stdout: {}; stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn document_json(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).assured("the CLI wrote the document"))
+        .assured("a wrapped document is JSON")
+}
+
+fn write_document_json(path: &std::path::Path, document: &serde_json::Value) {
+    std::fs::write(
+        path,
+        serde_json::to_vec_pretty(document).assured("serializes"),
+    )
+    .assured("the document is the scenario's own");
+}
+
+/// The lookup token a node derives for one customer from `secret` as its metadata secret.
+async fn lookup_token(scope: &str, secret: [u8; 32]) -> nervix_storage_keys::LookupToken {
+    let document = serde_json::json!({"scope": scope, "metadata": {"secret": {"base64": base64_text(&secret)}}});
+    let text = serde_json::to_vec(&document).assured("a JSON value serializes");
+    let document = Document::parse(&text, &LIMITS).assured("a valid key document");
+    let keys = KeySet::adopt(Resolved::resolve(document).await, None)
+        .assured("a document with only a metadata secret is adopted");
+    let selector = Selector::new(vec![SelectorComponent {
+        field: name("customer"),
+        value: SelectorValue::Signed(42),
+    }])
+    .assured("a one-component selector is valid");
+    keys.metadata()
+        .assured("the metadata authority is adopted")
+        .lookup_token(&selector)
+}
+
+#[given(expr = "a metadata provisioning directory for scope {string}")]
+fn given_provisioning_directory(world: &mut ScenarioWorld, scope: String) {
+    let directory = tempfile::Builder::new()
+        .prefix("nervix-metadata-provisioning-")
+        .tempdir()
+        .assured("a temporary directory");
+    let mut fixture = MetadataProvisioning::default();
+    fixture.directory = Some(directory);
+    fixture.scope = scope;
+    fixture.write_providers();
+    world.metadata_provisioning = Some(fixture);
+}
+
+/// Declare a `kind` wrapping key `key` in provider `provider`, of `length` bytes when it is local.
+async fn declare_key(world: &mut ScenarioWorld, kind: &str, key: KeyName, length: usize) {
+    match kind {
+        "local" => provisioning(world).declare_local_key(key, length),
+        "aws_kms" => {
+            let arn = aws_kms(world).await.create_key().await;
+            provisioning(world).declare_aws_key(key, arn);
+        }
+        "azure_key_vault" => {
+            let fixture = provisioning(world);
+            if fixture.azure.is_none() {
+                fixture.azure = Some(AzureFixture::start().await);
+            }
+            fixture.declare_azure_key(key).await;
+        }
+        _ => panic!(
+            "no scenario fixture provisions a {kind} wrapping key; the task that adds the {kind} \
+             kind adds its fixture"
+        ),
+    }
+}
+
+#[given(expr = "a(n) {word} wrapping key {string} in provider {string}")]
+async fn given_wrapping_key(
+    world: &mut ScenarioWorld,
+    kind: String,
+    key: String,
+    provider: String,
+) {
+    declare_key(world, &kind, KeyName { provider, key }, 32).await;
+}
+
+#[given(expr = "a(n) {word} wrapping key {string} in provider {string} holding {int} bytes")]
+async fn given_wrapping_key_of_length(
+    world: &mut ScenarioWorld,
+    kind: String,
+    key: String,
+    provider: String,
+    length: usize,
+) {
+    declare_key(world, &kind, KeyName { provider, key }, length).await;
+}
+
+#[given(expr = "an aws_kms wrapping key {string} in provider {string} that alias {string} names")]
+async fn given_aliased_key(
+    world: &mut ScenarioWorld,
+    key: String,
+    provider: String,
+    alias: String,
+) {
+    let test_id = {
+        initialize_scenario_identity(world);
+        world.test_id.clone()
+    };
+    let aws = aws_kms(world).await;
+    let arn = aws.create_key().await;
+    let alias_name = format!("alias/nervix-{test_id}-{alias}");
+    aws.setup
+        .create_alias()
+        .alias_name(&alias_name)
+        .target_key_id(&arn)
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("the emulator creates {alias_name}: {error:?}"));
+    aws.aliases.insert(alias, alias_name.clone());
+    provisioning(world).declare_aws_key(KeyName { provider, key }, alias_name);
+}
+
+#[when(expr = "alias {string} moves to another AWS KMS key")]
+async fn when_alias_moves(world: &mut ScenarioWorld, alias: String) {
+    let aws = aws_kms(world).await;
+    let alias_name = aws
+        .aliases
+        .get(&alias)
+        .verified("a preceding step created this alias")
+        .clone();
+    let arn = aws.create_key().await;
+    aws.setup
+        .update_alias()
+        .alias_name(&alias_name)
+        .target_key_id(&arn)
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("the emulator moves {alias_name}: {error:?}"));
+}
+
+#[when(expr = "{word} wrapping key {string} of provider {string} is replaced by a different key")]
+async fn when_wrapping_key_replaced(
+    world: &mut ScenarioWorld,
+    kind: String,
+    key: String,
+    provider: String,
+) {
+    let key = KeyName { provider, key };
+    match kind.as_str() {
+        "local" => provisioning(world).write_key(&key, 32),
+        "aws_kms" => {
+            let arn = aws_kms(world).await.create_key().await;
+            provisioning(world).declare_aws_key(key, arn);
+        }
+        "azure_key_vault" => provisioning(world).declare_azure_key(key).await,
+        _ => panic!("no scenario fixture replaces a {kind} wrapping key"),
+    }
+}
+
+#[when(expr = "Azure Key Vault rotates key {string} of provider {string}")]
+async fn when_azure_key_rotates(world: &mut ScenarioWorld, key: String, provider: String) {
+    let fixture = provisioning(world);
+    let azure = fixture
+        .azure
+        .as_ref()
+        .verified("the Azure fixture is running");
+    let remote = fixture.providers[&provider]["keys"][&key]
+        .as_str()
+        .verified("the key exists");
+    azure
+        .vault
+        .rotate(remote)
+        .await
+        .assured("the emulator installs another key version");
+}
+
+#[given(expr = "the Azure identity can only unwrap keys")]
+fn given_azure_open_only(world: &mut ScenarioWorld) {
+    provisioning(world)
+        .azure
+        .as_mut()
+        .verified("the Azure fixture is running")
+        .caller = OPEN;
+}
+
+#[then(expr = "Azure documents {string} and {string} use different key versions")]
+fn then_azure_versions_differ(world: &mut ScenarioWorld, earlier: String, later: String) {
+    use nervix_storage_keys::provisioning::AuthorityRecord;
+    let fixture = provisioning(world);
+    let read = |file| {
+        let bytes = std::fs::read(fixture.path(file)).assured("the CLI wrote the Azure document");
+        let wrapped = WrappedMetadata::parse(&bytes).assured("a valid Azure wrapped document");
+        let AuthorityRecord::AzureKeyVault { kid, .. } = wrapped.association().authority() else {
+            panic!("expected an Azure document");
+        };
+        kid.as_str().to_owned()
+    };
+    assert_ne!(read(&earlier), read(&later));
+}
+
+#[given(expr = "{word} wrapping key {string} of provider {string} may not be read")]
+fn given_wrapping_key_unreadable(
+    world: &mut ScenarioWorld,
+    kind: String,
+    key: String,
+    provider: String,
+) {
+    assert_eq!(
+        kind, "local",
+        "only a local key's file is withheld by the fixture"
+    );
+    let fixture = provisioning(world);
+    let file = fixture.path(&MetadataProvisioning::key_file(&KeyName { provider, key }));
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).assured("chmod");
+    assert!(
+        std::fs::read(&file).is_err(),
+        "this scenario needs a user that file permissions apply to, not root"
+    );
+}
+
+/// Disable the AWS KMS key `key` names now.
+async fn disable_aws_key(world: &mut ScenarioWorld, key: &KeyName) {
+    let aws = aws_kms(world).await;
+    let key_id = aws.key_id(key).to_owned();
+    let arn = aws.arn_of(&key_id).await;
+    aws.setup
+        .disable_key()
+        .key_id(&arn)
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("the emulator disables {arn}: {error:?}"));
+}
+
+#[given(expr = "{word} wrapping key {string} of provider {string} may not be used")]
+async fn given_wrapping_key_unusable(
+    world: &mut ScenarioWorld,
+    kind: String,
+    key: String,
+    provider: String,
+) {
+    match kind.as_str() {
+        "local" => given_wrapping_key_unreadable(world, kind, key, provider),
+        "aws_kms" => disable_aws_key(world, &KeyName { provider, key }).await,
+        _ => panic!("no scenario fixture withholds a {kind} wrapping key"),
+    }
+}
+
+#[when(expr = "aws_kms wrapping key {string} of provider {string} is disabled")]
+async fn when_aws_key_disabled(world: &mut ScenarioWorld, key: String, provider: String) {
+    disable_aws_key(world, &KeyName { provider, key }).await;
+}
+
+#[given(expr = "the key policy of aws_kms key {string} of provider {string} denies describing it")]
+async fn given_key_policy_denies(world: &mut ScenarioWorld, key: String, provider: String) {
+    let aws = aws_kms(world).await;
+    let key_id = aws.key_id(&KeyName { provider, key }).to_owned();
+    let arn = aws.arn_of(&key_id).await;
+    let policy = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Sid": "nervix-scenario-denies-describing",
+            "Effect": "Deny",
+            "Principal": {"AWS": "*"},
+            "Action": "kms:DescribeKey",
+            "Resource": "*",
+        }],
+    });
+    aws.setup
+        .put_key_policy()
+        .key_id(&arn)
+        .policy_name("default")
+        .policy(policy.to_string())
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("the emulator takes the key policy of {arn}: {error:?}"));
+}
+
+#[given(expr = "provider {string} declares {string} as {string}")]
+fn given_provider_member(
+    world: &mut ScenarioWorld,
+    provider: String,
+    member: String,
+    value: String,
+) {
+    let fixture = provisioning(world);
+    let declaration = fixture
+        .providers
+        .get_mut(&provider)
+        .verified("a preceding step declared this provider");
+    declaration[&member] = serde_json::json!(value);
+    fixture.write_providers();
+}
+
+#[given(expr = "provider {string} declares account {string}")]
+fn given_provider_account(world: &mut ScenarioWorld, provider: String, account: String) {
+    given_provider_member(world, provider, "account".to_owned(), account);
+}
+
+#[given(expr = "provider {string} declares region {string}")]
+fn given_provider_region(world: &mut ScenarioWorld, provider: String, region: String) {
+    given_provider_member(world, provider, "region".to_owned(), region);
+}
+
+/// A loopback listener on a port the system chose, and that port.
+async fn loopback_listener() -> (nervix_primitives::net::TcpListener, u16) {
+    let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .assured("an ephemeral loopback port binds");
+    let port = listener
+        .local_addr()
+        .assured("a bound listener has an address")
+        .port();
+    (listener, port)
+}
+
+#[given(expr = "provider {string} declares an endpoint nothing listens on")]
+async fn given_unreachable_endpoint(world: &mut ScenarioWorld, provider: String) {
+    let (listener, port) = loopback_listener().await;
+    drop(listener);
+    given_provider_member(
+        world,
+        provider,
+        "endpoint".to_owned(),
+        format!("https://127.0.0.1:{port}"),
+    );
+}
+
+/// The provider's endpoint takes every connection and never answers on it: the listener never
+/// accepts, so the system completes each connection and the TLS handshake waits for an answer that
+/// never comes, until the provider's timeout ends the request.
+#[given(
+    expr = "provider {string} declares an endpoint that never answers and a timeout of {int} \
+            milliseconds"
+)]
+async fn given_silent_endpoint(world: &mut ScenarioWorld, provider: String, timeout_ms: u64) {
+    let (listener, port) = loopback_listener().await;
+    let fixture = provisioning(world);
+    fixture.silent.push(listener);
+    let declaration = fixture
+        .providers
+        .get_mut(&provider)
+        .verified("a preceding step declared this provider");
+    declaration["endpoint"] = serde_json::json!(format!("https://127.0.0.1:{port}"));
+    declaration["timeout_ms"] = serde_json::json!(timeout_ms);
+    fixture.write_providers();
+}
+
+#[given(
+    expr = "the CLI's AWS credentials are temporary credentials of profile {string}, which \
+            provider {string} names"
+)]
+async fn given_profile_credentials(world: &mut ScenarioWorld, profile: String, provider: String) {
+    let aws = aws_kms(world).await;
+    let credentials = TemporaryCredentials::fresh();
+    std::fs::write(
+        aws.credentials_file(),
+        format!(
+            "[{profile}]\naws_access_key_id = {}\naws_secret_access_key = {}\naws_session_token = \
+             {}\n",
+            credentials.access_key_id, credentials.secret_access_key, credentials.session_token
+        ),
+    )
+    .assured("the scenario's AWS directory is writable");
+    aws.identity = AwsIdentity::Profile {
+        name: profile.clone(),
+        credentials,
+    };
+    given_provider_member(world, provider, "profile".to_owned(), profile);
+}
+
+#[given(expr = "the CLI's AWS credentials come from a web identity token for role {string}")]
+async fn given_web_identity(world: &mut ScenarioWorld, role_arn: String) {
+    let aws = aws_kms(world).await;
+    let token: [u8; 24] = nervix_crypto::random::bytes();
+    let token = format!("eyJ.nervix-scenario.{}", faster_hex::hex_string(&token));
+    std::fs::write(aws.token_file(), &token).assured("the scenario's AWS directory is writable");
+    aws.identity = AwsIdentity::WebIdentity { role_arn, token };
+}
+
+#[given(expr = "provider {string} is declared with the unsupported kind {string}")]
+fn given_unsupported_provider(world: &mut ScenarioWorld, provider: String, kind: String) {
+    let fixture = provisioning(world);
+    fixture.providers.insert(
+        provider,
+        serde_json::json!({"kind": kind, "address": "https://keys.example.test"}),
+    );
+    fixture.write_providers();
+}
+
+#[given(expr = "a metadata secret file {string}")]
+fn given_metadata_secret_file(world: &mut ScenarioWorld, file: String) {
+    let fixture = provisioning(world);
+    let secret: [u8; 32] = nervix_crypto::random::bytes();
+    fixture.write_secret_text(&file, format!("{}\n", base64_text(&secret)));
+    fixture.secrets.insert(file, secret);
+}
+
+#[given(expr = "a metadata secret file {string} holding {int} bytes")]
+fn given_metadata_secret_file_of_length(world: &mut ScenarioWorld, file: String, length: usize) {
+    let fixture = provisioning(world);
+    let material = random_bytes(length);
+    fixture.write_secret_text(&file, format!("{}\n", base64_text(&material)));
+    fixture.withheld.push(material);
+}
+
+#[given(expr = "a metadata secret file {string} that is not base64")]
+fn given_metadata_secret_file_not_base64(world: &mut ScenarioWorld, file: String) {
+    provisioning(world).write_secret_text(&file, "zq7!x9#k2@w4^v8&p1\n".to_owned());
+}
+
+#[given(expr = "a metadata secret file {string} that the CLI waits on")]
+fn given_metadata_secret_pipe(world: &mut ScenarioWorld, file: String) {
+    let path = provisioning(world).path(&file);
+    nix::unistd::mkfifo(
+        &path,
+        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
+    )
+    .unwrap_or_else(|error| panic!("failed to create {}: {error}", path.display()));
+}
+
+#[given(expr = "file {string} holds {string}")]
+fn given_file_holds(world: &mut ScenarioWorld, file: String, contents: String) {
+    let path = provisioning(world).path(&file);
+    std::fs::write(path, contents).assured("the scenario's directory is writable");
+}
+
+#[given("the provisioning directory may not be written")]
+fn given_directory_not_writable(world: &mut ScenarioWorld) {
+    let fixture = provisioning(world);
+    let directory = fixture.directory().path().to_path_buf();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).assured("chmod");
+    assert!(
+        std::fs::write(directory.join("probe"), b"x").is_err(),
+        "this scenario needs a user that file permissions apply to, not root"
+    );
+}
+
+#[when(expr = "the providers configuration changes to scope {string}")]
+fn when_scope_changes(world: &mut ScenarioWorld, scope: String) {
+    let fixture = provisioning(world);
+    fixture.scope = scope;
+    fixture.write_providers();
+}
+
+#[when(expr = "wrapped document {string} is changed to name scope {string}")]
+fn when_document_scope_changes(world: &mut ScenarioWorld, file: String, scope: String) {
+    let path = provisioning(world).path(&file);
+    let mut document = document_json(&path);
+    document["scope"] = serde_json::json!(scope);
+    write_document_json(&path, &document);
+}
+
+#[when(
+    expr = "wrapped document {string} is changed to record the key ARN of key {string} of \
+            provider {string}"
+)]
+async fn when_document_records_another_arn(
+    world: &mut ScenarioWorld,
+    file: String,
+    key: String,
+    provider: String,
+) {
+    let aws = aws_kms(world).await;
+    let key_id = aws.key_id(&KeyName { provider, key }).to_owned();
+    let arn = aws.arn_of(&key_id).await;
+    let path = provisioning(world).path(&file);
+    let mut document = document_json(&path);
+    document["authority"]["key_arn"] = serde_json::json!(arn);
+    write_document_json(&path, &document);
+}
+
+#[when(expr = "the wrapped secret of wrapped document {string} is altered")]
+fn when_wrapped_secret_altered(world: &mut ScenarioWorld, file: String) {
+    let path = provisioning(world).path(&file);
+    let mut document = document_json(&path);
+    let wrapped = document["wrapped"]
+        .as_str()
+        .verified("a wrapped document holds its wrapped secret as text");
+    let mut bytes = base64::engine::general_purpose::STANDARD
+        .decode(wrapped)
+        .assured("a wrapped secret is standard base64");
+    let middle = bytes.len() / 2;
+    let byte = bytes
+        .get_mut(middle)
+        .verified("a wrapped secret holds at least one byte");
+    *byte ^= 0x01;
+    document["wrapped"] = serde_json::json!(base64_text(&bytes));
+    write_document_json(&path, &document);
+}
+
+fn target(provider: &str, key: &str) -> [(&'static str, OsString); 2] {
+    [
+        ("--provider", OsString::from(provider)),
+        ("--key", OsString::from(key)),
+    ]
+}
+
+async fn generate(
+    world: &mut ScenarioWorld,
+    key: &str,
+    provider: &str,
+    output: &str,
+    replace: bool,
+) {
+    let fixture = provisioning(world);
+    let mut rest = target(provider, key).to_vec();
+    rest.push(("--output", fixture.path(output).into_os_string()));
+    let arguments = fixture.arguments("generate", &rest, replace);
+    fixture.run(arguments).await;
+}
+
+#[when(
+    expr = "the CLI generates a metadata secret under key {string} of provider {string} into \
+            {string}"
+)]
+async fn when_generates(world: &mut ScenarioWorld, key: String, provider: String, output: String) {
+    generate(world, &key, &provider, &output, false).await;
+}
+
+#[when(
+    expr = "the CLI generates a metadata secret under key {string} of provider {string} into \
+            {string}, replacing it"
+)]
+async fn when_generates_replacing(
+    world: &mut ScenarioWorld,
+    key: String,
+    provider: String,
+    output: String,
+) {
+    generate(world, &key, &provider, &output, true).await;
+}
+
+fn wrap_arguments(
+    fixture: &MetadataProvisioning,
+    file: &str,
+    key: &str,
+    provider: &str,
+    output: &str,
+    replace: bool,
+) -> Vec<OsString> {
+    let mut rest = target(provider, key).to_vec();
+    rest.push(("--input-file", fixture.path(file).into_os_string()));
+    rest.push(("--output", fixture.path(output).into_os_string()));
+    fixture.arguments("wrap", &rest, replace)
+}
+
+#[when(
+    expr = "the CLI wraps metadata secret file {string} under key {string} of provider {string} \
+            into {string}"
+)]
+async fn when_wraps(
+    world: &mut ScenarioWorld,
+    file: String,
+    key: String,
+    provider: String,
+    output: String,
+) {
+    let fixture = provisioning(world);
+    let arguments = wrap_arguments(fixture, &file, &key, &provider, &output, false);
+    fixture.run(arguments).await;
+}
+
+#[when(expr = "the CLI rewraps {string} under key {string} of provider {string} into {string}")]
+async fn when_rewraps(
+    world: &mut ScenarioWorld,
+    input: String,
+    key: String,
+    provider: String,
+    output: String,
+) {
+    let fixture = provisioning(world);
+    let mut rest = vec![("--input", fixture.path(&input).into_os_string())];
+    rest.extend(target(&provider, &key));
+    rest.push(("--output", fixture.path(&output).into_os_string()));
+    let arguments = fixture.arguments("rewrap", &rest, false);
+    fixture.run(arguments).await;
+}
+
+#[when(
+    expr = "the CLI starts wrapping metadata secret file {string} under key {string} of provider \
+            {string} into {string}, replacing it"
+)]
+fn when_starts_wrapping(
+    world: &mut ScenarioWorld,
+    file: String,
+    key: String,
+    provider: String,
+    output: String,
+) {
+    let fixture = provisioning(world);
+    let arguments = wrap_arguments(fixture, &file, &key, &provider, &output, true);
+    let mut command = fixture.command(&arguments, None);
+    command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = command
+        .spawn()
+        .unwrap_or_else(|error| panic!("the CLI could not start: {error}"));
+    fixture.running = Some(RunningCli {
+        child,
+        stderr: Vec::new(),
+    });
+}
+
+/// Open the pipe's writing end once the CLI holds its reading end: a pipe nobody reads refuses a
+/// writer that does not wait.
+async fn open_writer(path: &std::path::Path) -> OwnedFd {
+    let opened = nervix_primitives::time::timeout(CLI_WAIT, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let flags = nix::fcntl::OFlag::O_WRONLY | nix::fcntl::OFlag::O_NONBLOCK;
+            match nix::fcntl::open(path, flags, nix::sys::stat::Mode::empty()) {
+                Ok(writer) => return writer,
+                Err(nix::errno::Errno::ENXIO) => {
+                    nervix_primitives::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("the pipe's writing end could not open: {error}"),
+            }
+        }
+    })
+    .await;
+    opened.unwrap_or_else(|_| panic!("the CLI did not open its input within {CLI_WAIT:?}"))
+}
+
+#[when(expr = "the CLI is interrupted while it waits for metadata secret file {string}")]
+async fn when_interrupted(world: &mut ScenarioWorld, file: String) {
+    let fixture = provisioning(world);
+    let path = fixture.path(&file);
+    let mut running = fixture
+        .running
+        .take()
+        .verified("a preceding step started the CLI");
+    let writer = open_writer(&path).await;
+    let raw = running.child.id().verified("the CLI still runs");
+    let pid = nix::unistd::Pid::from_raw(
+        i32::try_from(raw).assured("a process id fits the operating system's pid type"),
+    );
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT)
+        .unwrap_or_else(|error| panic!("the CLI could not be interrupted: {error}"));
+    let mut stderr = tokio::io::BufReader::new(
+        running
+            .child
+            .stderr
+            .take()
+            .verified("the CLI was started with its standard error piped"),
+    );
+    let reported = nervix_primitives::time::timeout(CLI_WAIT, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut line = Vec::new();
+            let read = stderr
+                .read_until(b'\n', &mut line)
+                .await
+                .assured("the CLI's standard error is readable");
+            running.stderr.extend_from_slice(&line);
+            if read == 0 || String::from_utf8_lossy(&line).contains("cancelled") {
+                return;
+            }
+        }
+    })
+    .await;
+    reported
+        .unwrap_or_else(|_| panic!("the CLI did not report the interruption within {CLI_WAIT:?}"));
+    // The CLI no longer waits for the secret; closing the pipe ends the read the interrupted
+    // command left behind, as the writer's own Ctrl-C would.
+    drop(writer);
+    let status: ExitStatus = nervix_primitives::time::timeout(CLI_WAIT, running.child.wait())
+        .await
+        .unwrap_or_else(|_| panic!("the CLI did not end within {CLI_WAIT:?}"))
+        .unwrap_or_else(|error| panic!("the CLI could not be reaped: {error}"));
+    stderr
+        .read_to_end(&mut running.stderr)
+        .await
+        .assured("the CLI's standard error is readable");
+    let mut stdout = Vec::new();
+    if let Some(mut piped) = running.child.stdout.take() {
+        piped
+            .read_to_end(&mut stdout)
+            .await
+            .assured("the CLI's standard output is readable");
+    }
+    fixture.outputs.push(Output {
+        status,
+        stdout,
+        stderr: running.stderr,
+    });
+}
+
+#[then("the CLI metadata command succeeds")]
+fn then_succeeds(world: &mut ScenarioWorld) {
+    let output = provisioning(world).last_output();
+    assert!(output.status.success(), "{}", described(output));
+}
+
+#[then(expr = "the CLI metadata command fails with {string}")]
+fn then_fails_with(world: &mut ScenarioWorld, expected: String) {
+    let output = provisioning(world).last_output();
+    assert_eq!(output.status.code(), Some(1), "{}", described(output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(&expected),
+        "expected {expected:?} in {}",
+        described(output)
+    );
+}
+
+#[then("the CLI metadata command is cancelled")]
+fn then_cancelled(world: &mut ScenarioWorld) {
+    let output = provisioning(world).last_output();
+    assert_eq!(output.status.code(), Some(130), "{}", described(output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cancelled"),
+        "{}",
+        described(output)
+    );
+}
+
+#[then(
+    expr = "wrapped document {string} names scope {string} and key {string} of {word} provider \
+            {string}"
+)]
+fn then_document_names(
+    world: &mut ScenarioWorld,
+    file: String,
+    scope: String,
+    key: String,
+    kind: String,
+    provider: String,
+) {
+    let path = provisioning(world).path(&file);
+    let document = WrappedMetadata::parse(&std::fs::read(path).assured("the CLI wrote it"))
+        .unwrap_or_else(|report| panic!("{file} is a wrapped document: {report:?}"));
+    let association = document.association();
+    assert_eq!(association.scope().as_str(), scope);
+    assert_eq!(association.authority().kind().as_ref(), kind);
+    assert_eq!(association.authority().provider().as_str(), provider);
+    assert_eq!(association.authority().key().as_str(), key);
+}
+
+#[then(expr = "wrapped document {string} records the key ARN alias {string} names")]
+async fn then_document_records_alias_target(
+    world: &mut ScenarioWorld,
+    file: String,
+    alias: String,
+) {
+    let aws = aws_kms(world).await;
+    let alias_name = aws
+        .aliases
+        .get(&alias)
+        .verified("a preceding step created this alias")
+        .clone();
+    let arn = aws.arn_of(&alias_name).await;
+    let document = document_json(&provisioning(world).path(&file));
+    assert_eq!(document["authority"]["key_arn"], arn, "{file}");
+}
+
+#[then(expr = "wrapped documents {string} and {string} record different key ARNs")]
+fn then_different_arns(world: &mut ScenarioWorld, left: String, right: String) {
+    let fixture = provisioning(world);
+    let left_document = document_json(&fixture.path(&left));
+    let right_document = document_json(&fixture.path(&right));
+    assert!(left_document["authority"]["key_arn"].is_string());
+    assert_ne!(
+        left_document["authority"]["key_arn"],
+        right_document["authority"]["key_arn"]
+    );
+}
+
+#[then(expr = "wrapped document {string} is readable only by its owner")]
+fn then_owner_only(world: &mut ScenarioWorld, file: String) {
+    let path = provisioning(world).path(&file);
+    let mode = std::fs::metadata(path)
+        .assured("the CLI wrote the document")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
+}
+
+#[then(expr = "wrapped document {string} opens under key {string} of provider {string}")]
+async fn then_opens(world: &mut ScenarioWorld, file: String, key: String, provider: String) {
+    provisioning(world).open(&file, &provider, &key).await;
+}
+
+#[then(
+    expr = "wrapped document {string} opens under key {string} of provider {string} to the secret \
+            of {string}"
+)]
+async fn then_opens_to(
+    world: &mut ScenarioWorld,
+    file: String,
+    key: String,
+    provider: String,
+    source: String,
+) {
+    let fixture = provisioning(world);
+    let opened = fixture.open(&file, &provider, &key).await;
+    assert!(
+        opened == fixture.secret_of(&source),
+        "{file} holds the secret of {source}"
+    );
+}
+
+#[then(expr = "wrapped documents {string} and {string} hold different secrets")]
+fn then_different_secrets(world: &mut ScenarioWorld, left: String, right: String) {
+    let fixture = provisioning(world);
+    assert!(fixture.secret_of(&left) != fixture.secret_of(&right));
+}
+
+#[then(
+    expr = "wrapped document {string} derives the same lookup tokens as metadata secret file \
+            {string}"
+)]
+async fn then_same_lookup_tokens(world: &mut ScenarioWorld, file: String, source: String) {
+    let fixture = provisioning(world);
+    let scope = fixture.scope.clone();
+    let opened = fixture.secret_of(&file);
+    let original = fixture.secret_of(&source);
+    assert_eq!(
+        lookup_token(&scope, opened).await,
+        lookup_token(&scope, original).await
+    );
+}
+
+#[then(expr = "file {string} still holds {string}")]
+fn then_file_holds(world: &mut ScenarioWorld, file: String, contents: String) {
+    let path = provisioning(world).path(&file);
+    assert_eq!(
+        std::fs::read_to_string(path).assured("the file is the scenario's own"),
+        contents
+    );
+}
+
+#[then(expr = "file {string} does not exist")]
+fn then_file_absent(world: &mut ScenarioWorld, file: String) {
+    let path = provisioning(world).path(&file);
+    assert!(
+        std::fs::symlink_metadata(&path).is_err(),
+        "{} exists",
+        path.display()
+    );
+}
+
+#[then(expr = "the provisioning directory holds exactly {string}")]
+fn then_directory_holds(world: &mut ScenarioWorld, expected: String) {
+    let fixture = provisioning(world);
+    let mut entries: Vec<String> = std::fs::read_dir(fixture.directory().path())
+        .assured("the scenario's directory is readable")
+        .map(|entry| {
+            entry
+                .assured("a directory entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    entries.sort();
+    let mut expected: Vec<String> = expected.split(", ").map(str::to_owned).collect();
+    expected.sort();
+    assert_eq!(entries, expected);
+}
+
+#[then("no metadata secret appears in the CLI's output or in a wrapped document")]
+fn then_no_secret_appears(world: &mut ScenarioWorld) {
+    let fixture = provisioning(world);
+    let mut secrets: Vec<Vec<u8>> = fixture
+        .secrets
+        .values()
+        .map(|secret| secret.to_vec())
+        .collect();
+    secrets.extend(fixture.wrapping_keys.values().cloned());
+    secrets.extend(fixture.withheld.iter().cloned());
+    let mut forms = Vec::new();
+    for secret in &secrets {
+        forms.push(secret.clone());
+        forms.push(base64_text(secret).into_bytes());
+    }
+    fixture.assert_absent(&forms, "a secret");
+    if fixture.azure.is_some() {
+        for (place, bytes) in &fixture.places() {
+            assert!(
+                !azure_key_vault::contains_credential(bytes),
+                "an Azure identity credential appears in {place}",
+            );
+        }
+    }
+}
+
+#[then("no AWS credential appears in the CLI's output or in a wrapped document")]
+fn then_no_credential_appears(world: &mut ScenarioWorld) {
+    let fixture = provisioning(world);
+    let aws = fixture
+        .aws
+        .as_ref()
+        .verified("an AWS KMS step created the AWS side");
+    let credentials = match &aws.identity {
+        AwsIdentity::Environment(credentials) | AwsIdentity::Profile { credentials, .. } => {
+            credentials.clone()
+        }
+        AwsIdentity::WebIdentity { .. } => {
+            panic!("this step checks credentials the fixture issued itself")
+        }
+    };
+    let forms = vec![
+        credentials.secret_access_key.into_bytes(),
+        credentials.session_token.into_bytes(),
+    ];
+    fixture.assert_absent(&forms, "an AWS credential");
+}
+
+#[then(expr = "the CLI's output shows no text of metadata secret file {string}")]
+fn then_no_secret_text(world: &mut ScenarioWorld, file: String) {
+    let fixture = provisioning(world);
+    let text = fixture
+        .secret_texts
+        .get(&file)
+        .verified("a preceding step wrote this file")
+        .trim_end()
+        .to_owned();
+    let output = fixture.last_output();
+    for stream in [&output.stdout, &output.stderr] {
+        let printed = String::from_utf8_lossy(stream);
+        for window in text.as_bytes().windows(6) {
+            let fragment = String::from_utf8_lossy(window);
+            assert!(
+                !printed.contains(fragment.as_ref()),
+                "the CLI printed {fragment:?} of the secret file: {printed}"
+            );
+        }
+    }
+}
+
+/// The AWS KMS requests the emulator recorded for the key `key` declares: those whose body names
+/// the declared key ID or the key's current ARN.
+async fn kms_requests_for(world: &mut ScenarioWorld, key: &KeyName) -> Vec<serde_json::Value> {
+    let aws = aws_kms(world).await;
+    let key_id = aws.key_id(key).to_owned();
+    let arn = aws.arn_of(&key_id).await;
+    let requests: Vec<serde_json::Value> = aws
+        .recorded_requests()
+        .await
+        .into_iter()
+        .filter(|request| {
+            recorded_header(request, "X-Amz-Target")
+                .is_some_and(|target| target.starts_with("TrentService."))
+        })
+        .filter(|request| {
+            let body = recorded_body(request);
+            body.contains(&key_id) || body.contains(&arn)
+        })
+        .filter(|request| !signed_by_the_fixture(request))
+        .collect();
+    assert!(
+        !requests.is_empty(),
+        "the CLI made AWS KMS requests for key {key_id}"
+    );
+    requests
+}
+
+/// Whether the fixture's own emulator client signed `request`.
+fn signed_by_the_fixture(request: &serde_json::Value) -> bool {
+    let Some(authorization) = recorded_header(request, "Authorization") else {
+        return false;
+    };
+    let (access_key_id, _) = signature_scope(authorization, "kms");
+    access_key_id == SETUP_ACCESS_KEY_ID
+}
+
+/// Assert that every request was signed for `region` with temporary credentials, and return the
+/// access key and session token each was signed with.
+fn assert_signed(requests: &[serde_json::Value], region: &str) -> Vec<(String, String)> {
+    let mut signers = Vec::new();
+    for request in requests {
+        let authorization = recorded_header(request, "Authorization")
+            .unwrap_or_else(|| panic!("a signed request: {request}"));
+        let (access_key_id, signed_region) = signature_scope(authorization, "kms");
+        assert_eq!(signed_region, region, "{request}");
+        let token = recorded_header(request, "X-Amz-Security-Token")
+            .unwrap_or_else(|| panic!("a request signed with temporary credentials: {request}"));
+        signers.push((access_key_id, token.to_owned()));
+    }
+    signers
+}
+
+#[then(
+    expr = "every AWS KMS request the CLI made for key {string} of provider {string} was signed \
+            for region {string} with its environment's temporary credentials"
+)]
+async fn then_signed_with_environment(
+    world: &mut ScenarioWorld,
+    key: String,
+    provider: String,
+    region: String,
+) {
+    let requests = kms_requests_for(world, &KeyName { provider, key }).await;
+    let fixture = provisioning(world);
+    let aws = fixture.aws.as_ref().verified("created by the step above");
+    let AwsIdentity::Environment(credentials) = &aws.identity else {
+        panic!("the CLI's credentials are its environment's in this scenario");
+    };
+    for (access_key_id, token) in assert_signed(&requests, &region) {
+        assert_eq!(access_key_id, credentials.access_key_id);
+        assert_eq!(token, credentials.session_token);
+    }
+}
+
+#[then(
+    expr = "every AWS KMS request the CLI made for key {string} of provider {string} was signed \
+            for region {string} with profile {string}'s temporary credentials"
+)]
+async fn then_signed_with_profile(
+    world: &mut ScenarioWorld,
+    key: String,
+    provider: String,
+    region: String,
+    profile: String,
+) {
+    let requests = kms_requests_for(world, &KeyName { provider, key }).await;
+    let fixture = provisioning(world);
+    let aws = fixture.aws.as_ref().verified("created by the step above");
+    let AwsIdentity::Profile { name, credentials } = &aws.identity else {
+        panic!("the CLI's credentials are a profile's in this scenario");
+    };
+    assert_eq!(name, &profile);
+    for (access_key_id, token) in assert_signed(&requests, &region) {
+        assert_eq!(access_key_id, credentials.access_key_id);
+        assert_eq!(token, credentials.session_token);
+    }
+}
+
+#[then(
+    expr = "every AWS KMS request the CLI made for key {string} of provider {string} was signed \
+            for region {string} with the temporary credentials AWS STS issued"
+)]
+async fn then_signed_with_issued_credentials(
+    world: &mut ScenarioWorld,
+    key: String,
+    provider: String,
+    region: String,
+) {
+    let requests = kms_requests_for(world, &KeyName { provider, key }).await;
+    for (access_key_id, _token) in assert_signed(&requests, &region) {
+        assert!(
+            access_key_id.starts_with("ASIA"),
+            "AWS STS issues temporary access keys: {access_key_id}"
+        );
+    }
+}
+
+#[then(expr = "the CLI asked AWS STS for role {string} with its web identity token")]
+async fn then_asked_sts(world: &mut ScenarioWorld, role_arn: String) {
+    let aws = aws_kms(world).await;
+    let AwsIdentity::WebIdentity { token, .. } = aws.identity.clone() else {
+        panic!("the CLI's credentials come from a web identity in this scenario");
+    };
+    let asked = aws.recorded_requests().await.into_iter().any(|request| {
+        let body = recorded_body(&request);
+        let pairs: BTreeMap<String, String> = url::form_urlencoded::parse(body.as_bytes())
+            .into_owned()
+            .collect();
+        pairs.get("Action").map(String::as_str) == Some("AssumeRoleWithWebIdentity")
+            && pairs.get("RoleArn") == Some(&role_arn)
+            && pairs.get("WebIdentityToken") == Some(&token)
+    });
+    assert!(
+        asked,
+        "AWS STS was asked for {role_arn} with the scenario's token"
+    );
+}

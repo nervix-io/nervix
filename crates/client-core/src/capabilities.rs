@@ -19,7 +19,7 @@ use std::{
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{LONGEST_CLIENT_WAIT, NodeCapabilities, Setting, SettingDefinition};
+use nervix_models::{LONGEST_CLIENT_WAIT, NodeCapabilities, Permille, Setting, SettingDefinition};
 use nervix_primitives::sync::Semaphore;
 
 use crate::{ClientError, ConnectOptions, SubscriptionEvent, wire::SessionLimits};
@@ -133,8 +133,8 @@ pub const SHORTEST_CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(10
 )]
 pub const LONGEST_CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_secs(2);
 
-/// A positive 32-bit HTTP/2 limit: a byte bound or a stream count the client's HTTP/2
-/// implementation takes, every positive value of which it accepts.
+/// A positive 32-bit HTTP/2 limit: a byte bound, a stream or frame count, or a share in thousandths
+/// the client's HTTP/2 implementation takes, every positive value of which it accepts.
 macro_rules! http2_limit {
     ($definition:ident, $name:literal, $default:expr) => {
         pub struct $definition;
@@ -150,8 +150,9 @@ macro_rules! http2_limit {
             }
             fn validate(_: &NonZeroU32, _: &()) -> Result<(), Report<ClientError>> {
                 // The type already refuses zero, and h2 takes every positive 32-bit value of
-                // these limits: header lists and send buffers up to u32::MAX bytes, and stream
-                // counts as usize.
+                // these limits: header lists and send buffers up to u32::MAX bytes, stream and
+                // frame counts as usize, and shares of a window whose product the capabilities
+                // check fits usize.
                 Ok(())
             }
         }
@@ -337,6 +338,22 @@ deadline!(
     "reset_stream_duration",
     Duration::from_secs(1)
 );
+// The DATA framing overhead a connection may hold unread, in thousandths of its connection window.
+// HTTP/2 flow control counts DATA payload bytes, not the frames that carry them, so h2 charges
+// every buffered nonempty DATA frame shorter than 256 bytes its shortfall from 256, until the
+// frame is read, and ends a connection that exceeds the budget with ENHANCE_YOUR_CALM. The node
+// may therefore fill the window with frames that average 256 / (1 + permille / 1000) bytes, about
+// 171 at the default of 500, whatever the window is. The budget is half the window, h2's value
+// before it was declared.
+http2_limit!(
+    ClientDataFrameBudgetPermille,
+    "data-frame-budget-permille",
+    500
+);
+// Empty DATA frames without END_STREAM the node may send over the life of a connection beyond the
+// one each call may receive when it opens and again after each nonempty DATA frame; one more ends
+// the connection with ENHANCE_YOUR_CALM: 100, h2's value before it was declared.
+http2_limit!(ClientMaxEmptyDataFrames, "max-empty-data-frames", 100);
 
 /// How long a connection attempt to an address of one family runs before an address of the other
 /// family is tried too, when a host name has both: RFC 8305's Connection Attempt Delay. hyper-util's
@@ -416,6 +433,8 @@ capabilities! {
     max_error_reset_streams: ClientMaxErrorResetStreams => NonZeroU32,
     remembered_reset_streams: ClientRememberedResetStreams => NonZeroU32,
     reset_stream_duration: ClientResetStreamDuration => Duration,
+    data_frame_budget_permille: ClientDataFrameBudgetPermille => NonZeroU32,
+    max_empty_data_frames: ClientMaxEmptyDataFrames => NonZeroU32,
     connection_attempt_delay: ClientConnectionAttemptDelay => Duration,
 }
 
@@ -435,7 +454,26 @@ impl ClientCapabilities {
         }
         self.checked_subscription_record_limits()?;
         self.subscription_byte_limits(&SessionLimits::DEFAULT)?;
+        if self.checked_data_frame_budget_bytes().is_none() {
+            return Err(Report::new(ClientError::InvalidDataFrameBudget {
+                data_frame_budget_permille: self.data_frame_budget_permille().get(),
+                connection_window_bytes: self.connection_window_bytes().get(),
+            }));
+        }
         Ok(())
+    }
+
+    /// The DATA framing overhead one connection may hold unread: the data frame budget's share of
+    /// the connection window, rounded down, or none when that does not fit `usize`.
+    fn checked_data_frame_budget_bytes(self) -> Option<usize> {
+        let budget = Permille(self.data_frame_budget_permille().get())
+            .of(u64::from(self.connection_window_bytes().get()))?;
+        usize::try_from(budget).ok()
+    }
+
+    pub(crate) fn data_frame_budget_bytes(self) -> usize {
+        self.checked_data_frame_budget_bytes()
+            .assured("capabilities validate the data frame budget before construction")
     }
 
     fn checked_subscription_record_limits(
@@ -480,24 +518,20 @@ impl ClientCapabilities {
         }
     }
 
-    /// How many times a call other than a `BACKUP` command is sent while it is redirected or
-    /// waits for an election: the attempts the retry timeout holds, 1,200 by default. A restore
-    /// stream and a backup download, which bound each frame rather than the whole call, make at
-    /// most this many attempts too.
+    /// How many ordinary routing attempts fit in the retry timeout, 1,200 by default. A retry
+    /// triggered by an exchange announcement uses the deadline instead of this count.
     pub(crate) fn routing_attempts(self) -> NonZeroU32 {
         self.attempts_within(self.retry_timeout())
     }
 
-    /// How many times a `BACKUP` command, which its backup wait bounds instead of the retry
-    /// timeout, is sent while it is redirected or waits for an election: the attempts the backup
-    /// wait holds.
+    /// Ordinary routing attempts for a `BACKUP` command use its longer backup wait.
     pub(crate) fn backup_routing_attempts(self) -> NonZeroU32 {
         self.attempts_within(self.backup_wait_timeout())
     }
 
-    /// As many election waits of the first retry backoff as `deadline` holds, and at least one.
+    /// As many waits of the first retry backoff as `deadline` holds, and at least one.
     ///
-    /// Every election wait lasts at least that backoff, so the waits of these attempts alone fill
+    /// Every timed retry waits for at least that backoff, so these waits alone fill
     /// the deadline to within two backoffs: a call the deadline bounds ends at its deadline rather
     /// than on this count, whatever the doubling between the backoff and its ceiling. `deadline`
     /// is one of the validated deadlines, at most one day, and the backoff is at least one
@@ -842,7 +876,7 @@ mod tests {
 
     #[test]
     fn a_call_makes_as_many_routing_attempts_as_its_deadline_holds_waits_of_the_first_backoff() {
-        /// The routing attempts of a call under `retry_timeout` whose every election wait is
+        /// The routing attempts of a call under `retry_timeout` whose every timed delay is
         /// `retry_backoff`.
         fn attempts(retry_timeout: Duration, retry_backoff: Duration) -> u32 {
             let options = ConnectOptions {

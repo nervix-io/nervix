@@ -3,8 +3,9 @@
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
 //! - **Owns.** One loopback listener, the connections it forwards to the server, the NATS protocol
-//!   framing of what a client sends through it, whether it forwards, holds or refuses them, and how
-//!   many it refused.
+//!   framing of what a client sends through it, whether it forwards, holds or refuses them, how
+//!   many it forwarded and how many it refused, and the message or updated `INFO` it sends a
+//!   client on the scenario's request.
 //! - **Depends on.** Tokio's TCP sockets and I/O traits, and the boundary's tasks, timers,
 //!   cancellation and watch channel.
 //! - **Must not know.** Nervix, or what a client sends beyond its protocol operation and its size.
@@ -16,6 +17,12 @@
 //! publishes, as a server that stopped reading, while everything the server sends still reaches the
 //! client: the client keeps the answers to what was forwarded, and what it sends after them backs
 //! up in its own buffers.
+//!
+//! The endpoint can also send each client connected through it one message larger than the client
+//! takes, as a server whose message exceeds the client's receive limit, or an updated `INFO`: the
+//! greeting the client saw with another `max_payload`, as a server that announces a new limit on
+//! an open connection. It writes either between two of the server's reads, so it is used only
+//! while the server sends nothing, as when every publish the endpoint forwarded has its answer.
 
 use std::{future::Future, io, net::SocketAddr, time::Duration};
 
@@ -53,11 +60,36 @@ enum NatsEndpointMode {
     Down,
 }
 
+/// What the endpoint sends each connected client beside what the server sends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NatsInjection {
+    /// One `MSG` frame of this many payload bytes, on a subject no client subscribes to.
+    Message { bytes: usize },
+    /// An updated `INFO`: the greeting the client saw, announcing this `max_payload`.
+    Info { max_payload: u32 },
+}
+
 /// Observations of data publishes and the server replies this endpoint discards.
 #[derive(Clone)]
 struct NatsPublicationObservations {
     forwarded: watch::Sender<u64>,
     discarded: watch::Sender<u64>,
+}
+
+/// What each connection the endpoint forwards follows from the scenario and reports back to it.
+struct NatsConnectionChannels {
+    mode: watch::Receiver<NatsEndpointMode>,
+    held: watch::Sender<u64>,
+    publication: NatsPublicationObservations,
+    injections: watch::Sender<Option<NatsInjection>>,
+}
+
+/// What the endpoint counts of the connections clients open through it.
+struct NatsConnectionCounts {
+    /// Connections the endpoint forwarded to the server.
+    accepted: watch::Sender<u64>,
+    /// Connections the endpoint refused while it was down.
+    refused: watch::Sender<u64>,
 }
 
 /// A listener that forwards every client connection to one NATS server unless the scenario holds
@@ -66,6 +98,8 @@ struct NatsPublicationObservations {
 pub(crate) struct NatsEndpoint {
     local_addr: SocketAddr,
     mode: watch::Sender<NatsEndpointMode>,
+    /// How many connections the endpoint forwarded to the server.
+    accepted: watch::Sender<u64>,
     /// How many connections the endpoint refused while it was down.
     refused: watch::Sender<u64>,
     /// Publishes this endpoint has read but is holding instead of forwarding.
@@ -74,6 +108,9 @@ pub(crate) struct NatsEndpoint {
     forwarded: watch::Sender<u64>,
     /// Server response chunks discarded after a data publish.
     discarded: watch::Sender<u64>,
+    /// What the endpoint last asked each connected client's connection to send its client; every
+    /// request reaches the connections open at that moment.
+    injections: watch::Sender<Option<NatsInjection>>,
     /// Cancelled to end every connection the endpoint forwards, when the endpoint stops.
     connections: CancellationToken,
     listener: JoinHandle<()>,
@@ -96,30 +133,40 @@ impl NatsEndpoint {
         };
         let local_addr = listener.local_addr()?;
         let (mode, observed) = watch::channel(NatsEndpointMode::Forwarding);
+        let (accepted, _) = watch::channel(0_u64);
         let (refused, _) = watch::channel(0_u64);
         let (held, _) = watch::channel(0_u64);
         let (forwarded, _) = watch::channel(0_u64);
         let (discarded, _) = watch::channel(0_u64);
+        let (injections, _) = watch::channel(None);
         let connections = CancellationToken::new();
         let listener = nervix_primitives::task::spawn(Self::accept(
             listener,
             server,
-            observed,
-            refused.clone(),
-            held.clone(),
-            NatsPublicationObservations {
-                forwarded: forwarded.clone(),
-                discarded: discarded.clone(),
+            NatsConnectionChannels {
+                mode: observed,
+                held: held.clone(),
+                publication: NatsPublicationObservations {
+                    forwarded: forwarded.clone(),
+                    discarded: discarded.clone(),
+                },
+                injections: injections.clone(),
+            },
+            NatsConnectionCounts {
+                accepted: accepted.clone(),
+                refused: refused.clone(),
             },
             connections.clone(),
         ));
         Ok(Self {
             local_addr,
             mode,
+            accepted,
             refused,
             held,
             forwarded,
             discarded,
+            injections,
             connections,
             listener,
         })
@@ -168,6 +215,35 @@ impl NatsEndpoint {
             .wait_for(|discarded| *discarded > 0)
             .await
             .discarded("the endpoint retains its discarded-reply observation sender");
+    }
+
+    /// Sends each client connected now one message of `bytes` bytes on a subject it does not
+    /// subscribe to, beside what the server sends it, so a client that takes fewer bytes in one
+    /// message refuses it.
+    pub(crate) fn send_each_client_a_message(&self, bytes: usize) {
+        self.injections
+            .send_replace(Some(NatsInjection::Message { bytes }));
+    }
+
+    /// Sends each client connected now an updated `INFO`, the greeting it saw announcing a
+    /// `max_payload` of `bytes`, as a server that announces a new limit on an open connection.
+    pub(crate) fn send_each_client_an_info(&self, bytes: u32) {
+        self.injections
+            .send_replace(Some(NatsInjection::Info { max_payload: bytes }));
+    }
+
+    /// How many connections the endpoint has forwarded to the server so far.
+    pub(crate) fn accepted(&self) -> u64 {
+        *self.accepted.borrow()
+    }
+
+    /// Waits until the endpoint has forwarded `count` connections to the server.
+    pub(crate) async fn accepted_at_least(&self, count: u64) {
+        let mut accepted = self.accepted.subscribe();
+        accepted
+            .wait_for(|accepted| *accepted >= count)
+            .await
+            .discarded("the endpoint retains its accepted-connection observation sender");
     }
 
     /// Ends every connection the endpoint forwards and refuses new ones until it forwards again.
@@ -227,12 +303,17 @@ impl NatsEndpoint {
     async fn accept(
         listener: TcpListener,
         server: SocketAddr,
-        mode: watch::Receiver<NatsEndpointMode>,
-        refused: watch::Sender<u64>,
-        held: watch::Sender<u64>,
-        publication: NatsPublicationObservations,
+        channels: NatsConnectionChannels,
+        counts: NatsConnectionCounts,
         connections: CancellationToken,
     ) {
+        let NatsConnectionChannels {
+            mode,
+            held,
+            publication,
+            injections,
+        } = channels;
+        let NatsConnectionCounts { accepted, refused } = counts;
         loop {
             nervix_primitives::task::consume_budget().await;
             let Ok((client, _)) = listener.accept().await else {
@@ -249,13 +330,18 @@ impl NatsEndpoint {
                 });
                 continue;
             }
+            accepted.send_modify(|accepted| {
+                *accepted = accepted
+                    .checked_add(1)
+                    .assured("a scenario connects to one endpoint far fewer than 2^64 times");
+            });
             nervix_primitives::task::spawn(Self::forward(
                 client,
                 server,
                 mode.clone(),
                 held.clone(),
-                publication.forwarded.clone(),
-                publication.discarded.clone(),
+                publication.clone(),
+                injections.subscribe(),
                 connections.clone(),
             ));
         }
@@ -269,10 +355,14 @@ impl NatsEndpoint {
         server: SocketAddr,
         mode: watch::Receiver<NatsEndpointMode>,
         held: watch::Sender<u64>,
-        forwarded: watch::Sender<u64>,
-        discarded: watch::Sender<u64>,
+        publication: NatsPublicationObservations,
+        injections: watch::Receiver<Option<NatsInjection>>,
         stopped: CancellationToken,
     ) {
+        let NatsPublicationObservations {
+            forwarded,
+            discarded,
+        } = publication;
         let Ok(server) = TcpStream::connect(server).await else {
             return;
         };
@@ -285,7 +375,7 @@ impl NatsEndpoint {
             _ = stopped.cancelled() => {}
             _ = down.wait_for(|mode| *mode == NatsEndpointMode::Down) => {}
             _ = Self::forward_client_frames(&mut client_read, &mut server_write, mode.clone(), held, forwarded, drop_replies) => {}
-            _ = Self::forward_server_bytes(&mut server_read, &mut client_write, mode, dropping, discarded) => {}
+            _ = Self::forward_server_bytes(&mut server_read, &mut client_write, mode, dropping, discarded, injections) => {}
         }
     }
 
@@ -296,15 +386,33 @@ impl NatsEndpoint {
         mode: watch::Receiver<NatsEndpointMode>,
         dropping: watch::Receiver<bool>,
         discarded: watch::Sender<u64>,
+        mut injections: watch::Receiver<Option<NatsInjection>>,
     ) -> io::Result<()> {
         let mut server = BufReader::new(server);
         let greeting_mode = *mode.borrow();
-        if let NatsEndpointMode::ForwardingWithMaxPayload { bytes } = greeting_mode {
-            Self::forward_advertised_max_payload(&mut server, client, bytes).await?;
-        }
+        let greeting = Self::forward_greeting(&mut server, client, greeting_mode).await?;
         let mut bytes = [0_u8; 16 * 1024];
         loop {
-            let read = server.read(&mut bytes).await?;
+            nervix_primitives::task::consume_budget().await;
+            let read = nervix_primitives::select! {
+                read = server.read(&mut bytes) => read?,
+                sent = injections.changed() => {
+                    sent.map_err(io::Error::other)?;
+                    let injection = *injections.borrow_and_update();
+                    match injection {
+                        Some(NatsInjection::Message { bytes }) => {
+                            Self::send_message(client, bytes).await?;
+                        }
+                        Some(NatsInjection::Info { max_payload }) => {
+                            let mut info = greeting.clone();
+                            info.insert("max_payload".to_owned(), max_payload.into());
+                            Self::send_info(client, &info).await?;
+                        }
+                        None => {}
+                    }
+                    continue;
+                }
+            };
             if read == 0 {
                 return client.shutdown().await;
             }
@@ -322,12 +430,28 @@ impl NatsEndpoint {
         }
     }
 
-    /// Changes the broker's advertisement while letting it send ordinary messages at its real limit.
-    async fn forward_advertised_max_payload(
+    /// Writes one whole `MSG` frame of `size` payload bytes on a subject no client subscribes to.
+    async fn send_message(client: &mut (impl AsyncWrite + Unpin), size: usize) -> io::Result<()> {
+        let mut frame = format!("MSG _ENDPOINT.unsubscribed 1 {size}\r\n").into_bytes();
+        frame.resize(
+            frame.len().checked_add(size).ok_or_else(|| {
+                io::Error::other("a scenario's message is longer than memory can hold")
+            })?,
+            b'x',
+        );
+        frame.extend_from_slice(b"\r\n");
+        client.write_all(&frame).await
+    }
+
+    /// Forwards the server's `INFO` greeting and returns the greeting the client saw, which an
+    /// updated `INFO` repeats. Under [`NatsEndpointMode::ForwardingWithMaxPayload`] the greeting
+    /// advertises that limit, while the server still sends ordinary messages at its real one;
+    /// otherwise the client receives the server's own bytes.
+    async fn forward_greeting(
         server: &mut (impl AsyncBufRead + Unpin),
         client: &mut (impl AsyncWrite + Unpin),
-        bytes: u32,
-    ) -> io::Result<()> {
+        mode: NatsEndpointMode,
+    ) -> io::Result<serde_json::Map<String, serde_json::Value>> {
         let mut greeting = Vec::new();
         server
             .take(MAX_OPERATION_LINE)
@@ -339,8 +463,25 @@ impl NatsEndpoint {
             .ok_or_else(|| io::Error::other("NATS did not send a complete INFO greeting"))?;
         let mut info: serde_json::Map<String, serde_json::Value> =
             serde_json::from_slice(json).map_err(io::Error::other)?;
-        info.insert("max_payload".to_owned(), bytes.into());
-        let info = serde_json::to_string(&info).map_err(io::Error::other)?;
+        match mode {
+            NatsEndpointMode::ForwardingWithMaxPayload { bytes } => {
+                info.insert("max_payload".to_owned(), bytes.into());
+                Self::send_info(client, &info).await?;
+            }
+            NatsEndpointMode::Forwarding
+            | NatsEndpointMode::HoldingAfter { .. }
+            | NatsEndpointMode::DroppingRepliesAfterNextPublish
+            | NatsEndpointMode::Down => client.write_all(&greeting).await?,
+        }
+        Ok(info)
+    }
+
+    /// Writes one `INFO` operation carrying `info`.
+    async fn send_info(
+        client: &mut (impl AsyncWrite + Unpin),
+        info: &serde_json::Map<String, serde_json::Value>,
+    ) -> io::Result<()> {
+        let info = serde_json::to_string(info).map_err(io::Error::other)?;
         client
             .write_all(format!("INFO {info}\r\n").as_bytes())
             .await

@@ -11,6 +11,12 @@
           "run": ["stateful", "--nodes", "3", "--state-partitions", "4", "--fault", "owner-crash"]
         },
         {
+          "id": "repartition-holder-crash",
+          "shard": 4,
+          "budget_minutes": 20,
+          "run": ["repartition", "--fault", "holder-crash"]
+        },
+        {
           "id": "baseline-3",
           "shard": 1,
           "budget_minutes": 4,
@@ -177,6 +183,20 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of Graceful Lifecycle 18",
           "run": ["alteration-handover", "--nodes", "3"]
+        },
+        {
+          "id": "alteration-handover-error-arm",
+          "shard": 17,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Loop-Free Graph 01",
+          "run": ["alteration-handover", "--nodes", "3", "--replaces", "error-arm"]
+        },
+        {
+          "id": "repartition-holder-crash",
+          "shard": 15,
+          "budget_minutes": 20,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["repartition", "--fault", "holder-crash"]
         },
         {
           "id": "mixed-seed-42",
@@ -579,6 +599,13 @@
           "run": ["endpoints", "--nodes", "3", "--fault", "cluster-restart"]
         },
         {
+          "id": "repartition-group-claimant-crash",
+          "shard": 12,
+          "budget_minutes": 21,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["repartition", "--partitioning", "inherited-group", "--fault", "claimant-crash"]
+        },
+        {
           "id": "lifetimes-1",
           "shard": 13,
           "budget_minutes": 20,
@@ -597,6 +624,13 @@
           "run": ["lifetimes", "--nodes", "3"]
         },
         {
+          "id": "repartition-inherited-holder-crash",
+          "shard": 13,
+          "budget_minutes": 20,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["repartition", "--partitioning", "inherited", "--fault", "holder-crash"]
+        },
+        {
           "id": "lifetimes-3-owner-crash",
           "shard": 14,
           "budget_minutes": 25,
@@ -613,6 +647,12 @@
           "shard": 14,
           "budget_minutes": 25,
           "run": ["lifetimes", "--nodes", "3", "--fault", "cluster-restart"]
+        },
+        {
+          "id": "repartition-sequential-group-holder-crash",
+          "shard": 14,
+          "budget_minutes": 23,
+          "run": ["repartition", "--partitioning", "inherited-group", "--growth", "sequential", "--fault", "holder-crash"]
         },
         {
           "id": "binding-endpoints-1",
@@ -647,10 +687,23 @@
         },
         {
           "id": "relocate-leader-loss",
-          "shard": 16,
+          "shard": 2,
           "budget_minutes": 30,
           "note": "the chaos reproduction of Desired Placement 02; budget estimated before the first CI measurement",
           "run": ["relocate-leader-loss"]
+        },
+        {
+          "id": "repartition-claimant-crash",
+          "shard": 16,
+          "budget_minutes": 21,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["repartition", "--fault", "claimant-crash"]
+        },
+        {
+          "id": "repartition-sequential-leader-crash",
+          "shard": 16,
+          "budget_minutes": 20,
+          "run": ["repartition", "--partitioning", "inherited", "--growth", "sequential", "--fault", "leader-crash"]
         },
         {
           "id": "ingestor-metrics-owner-crash",
@@ -684,6 +737,12 @@
           "budget_minutes": 30,
           "note": "every state inspection family read before, during and after the state owner's crash",
           "run": ["stateful", "--nodes", "3", "--fault", "owner-crash", "--inspect-state"]
+        },
+        {
+          "id": "repartition-sequential-holder-crash",
+          "shard": 17,
+          "budget_minutes": 22,
+          "run": ["repartition", "--partitioning", "inherited", "--growth", "sequential", "--fault", "holder-crash"]
         },
         {
           "id": "capability-roll",
@@ -725,6 +784,13 @@
           "shard": 18,
           "budget_minutes": 8,
           "run": ["inferencer-errors", "--nodes", "3"]
+        },
+        {
+          "id": "repartition-holder-loss",
+          "shard": 18,
+          "budget_minutes": 24,
+          "note": "the holding units lose their state without a replica; budget estimated before the first CI measurement",
+          "run": ["repartition", "--fault", "holder-crash", "--state-replicas", "0"]
         }
       ]
     }

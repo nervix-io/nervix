@@ -270,9 +270,12 @@ impl CorrelatorOutputCompileContext<'_> {
             processor: self.processor.clone(),
             relay: self.output_relay.clone(),
         };
-        let parsed =
-            lower_route_construction(self.construction, SemanticScopePolicy::write_only("output"))
-                .change_context_lazy(invalid_output)?;
+        let parsed = nervix_vm::lower_declared_route_construction(
+            self.construction,
+            SemanticScopePolicy::write_only("output"),
+            &self.output_schema,
+        )
+        .change_context_lazy(invalid_output)?;
         if !parsed.inner.invoke.is_empty() || parsed.inner.set.is_empty() {
             return Err(Report::new(ProcessorCompileError::CorrelatorOutputShape {
                 processor: self.processor.clone(),
@@ -1416,29 +1419,31 @@ pub(super) async fn enqueue_correlator_output(
             return;
         }
     };
-    if branch
+    let dispatched = branch
         .dispatch_output(
             output,
             ModelKind::Correlator,
             &ModelName::from(&RelayName::from(processor)),
             &forwarded,
         )
-        .await
-        .is_ok()
-    {
-        for ack in &forwarded.acks {
-            ack.ack_success();
+        .await;
+    match dispatched {
+        Ok(()) => {
+            for ack in &forwarded.acks {
+                ack.ack_success();
+            }
         }
-    } else {
-        branch.runtime.handle_internal_processor_error_for_acks(
-            &branch.domain,
-            node_kind,
-            processor,
-            forwarded.acks.iter(),
-            &Report::new(RouteOutputError::Forward {
-                relay: output_relay.clone(),
-            }),
-        );
+        Err(rejected) => {
+            branch.runtime.handle_internal_processor_error_for_acks(
+                &branch.domain,
+                node_kind,
+                processor,
+                forwarded.acks.iter(),
+                &rejected.cause.change_context(RouteOutputError::Forward {
+                    relay: output_relay.clone(),
+                }),
+            );
+        }
     }
 }
 
@@ -1525,29 +1530,33 @@ pub(super) async fn handle_correlator_timeout_action(
                         return;
                     }
                 };
-            if branch
+            let dispatched = branch
                 .dispatch_output(
                     &output,
                     ModelKind::Correlator,
                     &ModelName::from(&RelayName::from(processor)),
                     &batch,
                 )
-                .await
-                .is_ok()
-            {
-                for ack in batch.acks.iter() {
-                    ack.ack_success();
+                .await;
+            match dispatched {
+                Ok(()) => {
+                    for ack in batch.acks.iter() {
+                        ack.ack_success();
+                    }
                 }
-            } else {
-                branch.runtime.handle_internal_processor_error_for_acks(
-                    &branch.domain,
-                    node_kind,
-                    processor,
-                    batch.acks.iter(),
-                    &Report::new(CorrelatorError::ForwardTimeout {
-                        relay: relay.clone(),
-                    }),
-                );
+                Err(rejected) => {
+                    branch.runtime.handle_internal_processor_error_for_acks(
+                        &branch.domain,
+                        node_kind,
+                        processor,
+                        batch.acks.iter(),
+                        &rejected
+                            .cause
+                            .change_context(CorrelatorError::ForwardTimeout {
+                                relay: relay.clone(),
+                            }),
+                    );
+                }
             }
         }
     }

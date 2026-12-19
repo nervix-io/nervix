@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
-from scripts import coverage_workspace_wrapper, deloxide_lane, native_coverage
+from scripts import build_parallelism, coverage_workspace_wrapper, deloxide_lane, native_coverage
 from scripts.native_coverage import (
     Captured,
     Classification,
@@ -1508,8 +1508,15 @@ class CollectTests(unittest.TestCase):
         self.assertTrue((collected.attempt / "profiles").is_dir())
 
         recipes = [streamed.arguments for streamed in commands.streamed]
+        # Each part compiles in a run of the sizing owner, which admits and sizes every Cargo
+        # invocation it makes right before it starts.
+        owner = [
+            sys.executable, str(native_coverage.SIZING_OWNER), "run",
+            "--target-dir", str(self.root / "target"), "--recipe-jobs", "", "--",
+        ]
         self.assertEqual(
-            recipes, [["just", "prepare"], ["just", "instrumented"], ["just", "finish"]]
+            recipes,
+            [[*owner, "just", "prepare"], [*owner, "just", "instrumented"], [*owner, "just", "finish"]],
         )
         prepare, instrumented, finish = (streamed.environment for streamed in commands.streamed)
         for ordinary in (prepare, finish):
@@ -1522,6 +1529,27 @@ class CollectTests(unittest.TestCase):
         )
         self.assertNotIn(deloxide_lane.REPORT_VARIABLE, instrumented)
         self.assertIn(RUNNER, instrumented)
+
+    def test_a_check_its_build_recipe_compiled_runs_outside_the_sizing_owner(self) -> None:
+        # Its run executes what the build compiled, and a test runner sizes its own run, so no
+        # check waits for an admission meant for compilers. Its other parts still compile sized.
+        built = Producer(
+            "check", "ordinary", ("prepare",), "instrumented", ("finish",), filterable=True,
+            build="compile",
+        )
+        commands = FakeCommands(self.root)
+        with mock.patch.object(native_coverage, "export", side_effect=[self.exported()]), \
+                mock.patch("scripts.model_evidence.read_complete", return_value={}):
+            collected = native_coverage.collect(commands, self.context, built, "walk")
+        self.assertEqual(collected.status, 0, self.record(collected).get("failure"))
+        self.assertEqual(
+            [streamed.arguments for streamed in commands.streamed],
+            [
+                self.workspace.sized(["prepare"]),
+                ["just", "instrumented", "walk"],
+                self.workspace.sized(["finish"]),
+            ],
+        )
 
     def test_a_diagnostic_lane_is_exported_only_from_its_complete_record(self) -> None:
         lane_producer = Producer(
@@ -1559,7 +1587,9 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(record["verdict"], "complete")
         self.assertEqual(record["lane"]["counts"]["completed"], 2)
         self.assertEqual(record["lane"]["findings"], {"observations": 4, "qualifying": 4})
-        self.assertEqual([streamed.arguments for streamed in commands.streamed][0], ["just", "tests-deps"])
+        self.assertEqual(
+            [streamed.arguments for streamed in commands.streamed][0], self.workspace.sized(["tests-deps"])
+        )
         prepared, lane = commands.streamed[0].environment, commands.streamed[1].environment
         self.assertNotIn("RUSTC_WORKSPACE_WRAPPER", prepared)
         self.assertEqual(lane["RUSTC_WORKSPACE_WRAPPER"], str(native_coverage.WORKSPACE_WRAPPER))
@@ -1803,7 +1833,8 @@ class BuildTests(unittest.TestCase):
         commands = FakeCommands(self.root)
         self.assertEqual(self.build(commands), 0)
         self.assertEqual(
-            [streamed.arguments for streamed in commands.streamed], [["just", "prepare"], ["just", "compile"]]
+            [streamed.arguments for streamed in commands.streamed],
+            [self.workspace.sized(["prepare"]), self.workspace.sized(["compile"])],
         )
         prepare, compile_ = (streamed.environment for streamed in commands.streamed)
         self.assertEqual(prepare, {"RUSTC_WRAPPER": "kache"})
@@ -1846,7 +1877,9 @@ class BuildTests(unittest.TestCase):
     def test_a_failing_part_ends_the_build_with_its_status(self) -> None:
         commands = FakeCommands(self.root, {"prepare": 3})
         self.assertEqual(self.build(commands), 3)
-        self.assertEqual([streamed.arguments for streamed in commands.streamed], [["just", "prepare"]])
+        self.assertEqual(
+            [streamed.arguments for streamed in commands.streamed], [self.workspace.sized(["prepare"])]
+        )
         self.assertEqual(self.build(FakeCommands(self.root, {"compile": 101})), 101)
 
     def test_the_build_holds_the_instrumented_build(self) -> None:
@@ -2124,11 +2157,12 @@ class FixtureTests(unittest.TestCase):
             subprocess.run(command, cwd=cls.fixture, check=True, capture_output=True)
 
     def collect(self, producer: str, **variables: str) -> Collection:
+        # A CI job's record of build parallelism decisions keeps the job's own, never a fixture's.
         environment = {
             name: value
             for name, value in os.environ.items()
             if not name.startswith("GITHUB_")
-            and name not in ("CARGO_TARGET_DIR", native_coverage.ATTEMPT_VARIABLE)
+            and name not in ("CARGO_TARGET_DIR", native_coverage.ATTEMPT_VARIABLE, build_parallelism.RECORD_ENV)
         }
         environment.update(variables)
         printed = io.StringIO()

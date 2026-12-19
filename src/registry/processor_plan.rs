@@ -20,9 +20,9 @@ use nervix_models::{
     AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
     CreateParametrizer, FlushPolicy, InferencerExecutionMode, InferencerTensorDeclaration,
     InferencerTensorMapping, Model, ModelKind, ModelName, NodeRef, ParametrizerName,
-    ProcessorInputWhere, ProcessorInputs, ProcessorOutput as ModelProcessorOutput,
+    ProcessorInputWhere, ProcessorInputs, ProcessorKey, ProcessorOutput as ModelProcessorOutput,
     ProcessorOutputs as ModelProcessorOutputs, RelayName, ResolvedParametrization, ResourceName,
-    ScheduledNodes, SchemaFingerprint, WindowBound,
+    ScheduledNodes, SchemaDefinition, SchemaFingerprint, WindowBound,
 };
 use nervix_primitives::sync::Arc;
 
@@ -66,6 +66,28 @@ impl ParametrizedNodeSpecs {
             .iter()
             .find(|node| node.spec.kind == kind && &node.spec.processor == identifier)
     }
+
+    pub(crate) fn changed_deduplicator_keys<'a>(
+        &'a self,
+        candidate: &'a Self,
+    ) -> impl Iterator<Item = &'a ModelName> {
+        self.processors.iter().filter_map(move |node| {
+            let ParametrizedProcessorOperationSpec::Deduplicator { deduplicate_on, .. } =
+                &node.spec.operation
+            else {
+                return None;
+            };
+            let after = candidate.processor(ModelKind::Deduplicator, &node.spec.processor)?;
+            let ParametrizedProcessorOperationSpec::Deduplicator {
+                deduplicate_on: changed,
+                ..
+            } = &after.spec.operation
+            else {
+                return None;
+            };
+            (deduplicate_on != changed).then_some(&node.spec.processor)
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,7 +107,7 @@ pub(crate) struct ParametrizedProcessorSpec {
 pub(crate) enum ParametrizedProcessorOperationSpec {
     Deduplicator {
         output_routes: ParametrizedProcessorOutputsSpec,
-        deduplicate_on: Vec<nervix_models::Expression>,
+        deduplicate_on: ProcessorKeyPlan,
         max_time: String,
     },
     WindowProcessor {
@@ -136,7 +158,15 @@ pub(crate) enum ParametrizedProcessorOperationSpec {
     },
 }
 
+/// A processor's key construction with its resolved schema definition and no entity labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessorKeyPlan {
+    pub(crate) declaration: ProcessorKey,
+    pub(crate) schema: Arc<SchemaDefinition>,
+}
+
 /// A validated fixed state port pair. Initial expressions are materialized during node binding.
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct InferencerStatePortPlan {
     pub(crate) input: String,
@@ -263,12 +293,6 @@ impl ParametrizedProcessorSpec {
                 }
             }
         }
-        relays
-    }
-
-    pub(crate) fn relay_ids(&self) -> HashSet<RelayName> {
-        let mut relays = self.output_relays();
-        relays.extend(self.input_relays.iter().cloned());
         relays
     }
 }
@@ -401,6 +425,16 @@ pub(crate) fn parametrized_node_specs_from_models(
 ) -> ParametrizedNodeSpecs {
     let nodes = nodes.collect::<Vec<_>>();
     let parametrizers = parametrizer_declarations(nodes.iter().map(|planned| &planned.model));
+    let schemas = nodes
+        .iter()
+        .filter_map(|node| match &node.model {
+            Model::Schema(schema) => Some((
+                schema.name.clone(),
+                Arc::new(schema.definition().to_owned()),
+            )),
+            _ => None,
+        })
+        .collect::<HashMap<_, _>>();
     let mut processors = Vec::new();
 
     for PlannedModel {
@@ -425,7 +459,15 @@ pub(crate) fn parametrized_node_specs_from_models(
                     materialized_state: deduplicator.materialized_state.clone(),
                     operation: ParametrizedProcessorOperationSpec::Deduplicator {
                         output_routes: parametrized_outputs(&deduplicator.output_routes),
-                        deduplicate_on: deduplicator.deduplicate_on.clone(),
+                        deduplicate_on: ProcessorKeyPlan {
+                            declaration: deduplicator.deduplicate_on.clone(),
+                            schema: schemas
+                                .get(&deduplicator.deduplicate_on.schema)
+                                .verified(
+                                    "deduplicator key schemas were resolved during validation",
+                                )
+                                .clone(),
+                        },
                         max_time: deduplicator.max_time.clone(),
                     },
                 };

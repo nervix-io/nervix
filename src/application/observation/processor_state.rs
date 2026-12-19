@@ -35,7 +35,7 @@ use nervix_models::{
     ResolvedParametrization, ResolvedStateBranchSelection, ScheduledDomain, ScheduledNode,
     SchemaField, ShowProcessorState, StateInspectedProcessor, StateInspectionBranchSelection,
     StateInspectionCounts, StateInspectionOrigin, StateInspectionPosition,
-    StateInspectionRejection, StateInspectionStage, Unit,
+    StateInspectionRejection, StateInspectionStage, Unit, processor_key_metadata_field,
 };
 use nervix_primitives::time::timeout;
 
@@ -58,7 +58,7 @@ use crate::{
             stream_processor_page,
         },
     },
-    state_inspection_cursor::StateInspectionCursor,
+    state_inspection_cursor::{ContinuationScope, InspectedState, StateInspectionCursor},
 };
 
 mod inferencer;
@@ -124,18 +124,22 @@ fn section_fields(
             ));
         }
         ProcessorStateSection::Keys => {
-            if key_types.len() != layout.sensitive_keys.len() {
+            if key_types.len() != fields.len()
+                || key_types
+                    .iter()
+                    .zip(&fields)
+                    .any(|((ty, optional), field)| ty != &field.ty || *optional != field.optional)
+            {
                 return Err(StateInspectionRejection::NotReady);
             }
-            for (index, ((ty, _optional), sensitive)) in
-                key_types.iter().zip(&layout.sensitive_keys).enumerate()
-            {
-                let position = index
-                    .checked_add(1)
-                    .assured("the compiled key list fits usize");
-                appended.push((format!("key_{position}"), ty.clone(), true, *sensitive));
-            }
-            appended.push(("seen_at".to_string(), ParseAsType::Datetime, false, false));
+            cancellation
+                .check()
+                .map_err(|error| inspection_refusal(error, StateInspectionRejection::Deadline))?;
+            fields.push(processor_key_metadata_field(
+                &fields,
+                nervix_backup::DEDUPLICATOR_SEEN_AT_COLUMN,
+                ParseAsType::Datetime,
+            ));
         }
         ProcessorStateSection::Rows => {
             if key_types.len() != layout.sensitive_keys.len() {
@@ -288,22 +292,17 @@ fn processor_layout(
             let deduplicator = scheduled
                 .scheduled::<CreateDeduplicator>(processor.identifier.clone())
                 .ok_or(StateInspectionRejection::UnknownEntity)?;
-            let payload = relay_schema_fields(schedule, deduplicator.config.from.relays())?;
-            let branch = branch_fields(deduplicator.placed.node);
-            let sensitive_keys = deduplicator
-                .config
-                .deduplicate_on
-                .iter()
-                .map(|expression| reads_sensitive_field(expression, &payload, &branch))
-                .collect();
+            let key_schema = schedule
+                .configured::<CreateSchema>(&deduplicator.config.deduplicate_on.schema)
+                .ok_or(StateInspectionRejection::NotReady)?;
             Ok(ProcessorLayout {
                 scheduled: deduplicator.placed.cloned(),
                 moving_partitions: None,
                 _metadata: None,
                 sections: vec![SectionLayout {
                     section: ProcessorStateSection::Keys,
-                    payload: Vec::new(),
-                    sensitive_keys,
+                    payload: key_schema.fields.clone(),
+                    sensitive_keys: Vec::new(),
                 }],
             })
         }
@@ -352,8 +351,11 @@ fn window_layout(
     };
     let mut sensitive_keys = Vec::new();
     for output in window.config.output_routes.outputs() {
-        let program = nervix_vm::window::lower_window_assignments(&output.construction)
-            .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
+        let fields = relay_schema_fields(schedule, std::slice::from_ref(&output.relay))?;
+        let output_schema = SchemaField::arrow_schema(&fields);
+        let program =
+            nervix_vm::window::lower_window_assignments(&output.construction, &output_schema)
+                .map_err(|error| inspection_refusal(error, StateInspectionRejection::NotReady))?;
         let inferred = nervix_vm::window::CompiledWindowRoute::argument_inspection_fields(
             &program.inner,
             &input,
@@ -419,6 +421,11 @@ struct ProcessorInspectionPlan {
     rows: usize,
     sections: usize,
     cursor: Option<StateInspectionCursor>,
+    /// The continuation secret this node applied when the read was planned, which seals the
+    /// continuation the read issues.
+    secret: Option<nervix_consensus::ContinuationSecret>,
+    /// The read a continuation of this plan belongs to.
+    continuation_scope: ContinuationScope,
     limits: SessionLimits,
     /// The read's deadline: when it began plus the serving node's `state-inspection-read-timeout`. Each
     /// page's exchange and the owner's page end at it, never at a limit of their own.
@@ -557,23 +564,18 @@ fn digest_unit_identity(
     fingerprint.update(&identity);
 }
 
-/// Whether a continuation was issued for this exact read: the same domain, processor, schema,
-/// control revision and selector, at a unit the processor still has.
+/// Whether a continuation that opened for this read was issued under the state it reads now: the
+/// same schema and control revision, at a unit the processor still has. The seal already bound it
+/// to the domain, the processor and the selector.
 fn cursor_reads_this_state(
     cursor: &StateInspectionCursor,
-    domain: &DomainName,
-    processor: &NodeRef,
     scheduled: &NodeSchedule,
     revision: u64,
-    selection: StateInspectionBranchSelection,
 ) -> bool {
     let (StateInspectionPosition::AfterUnit(unit) | StateInspectionPosition::Rows { unit, .. }) =
         &cursor.position;
-    cursor.domain == *domain
-        && cursor.entity == *processor
-        && cursor.schema == scheduled.node.schema_fingerprint
+    cursor.schema == scheduled.node.schema_fingerprint
         && cursor.control_revision == revision
-        && cursor.selection == selection
         && scheduled.placement.unit(*unit).is_some()
 }
 
@@ -766,23 +768,24 @@ impl SessionServiceImpl {
             Some(page) => page.after.as_deref(),
             None => None,
         };
+        let secret = self.inner.consensus.continuation_secret();
+        let scope = ContinuationScope::new(
+            InspectedState::Processor,
+            domain.clone(),
+            processor.clone(),
+            selection,
+        );
         let cursor = match token {
-            Some(token) => Some(
-                StateInspectionCursor::decode(token, limits.string_bytes()).map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::StaleContinuation)
-                })?,
-            ),
+            Some(token) => Some(self.open_continuation::<StateInspectionCursor>(
+                secret.as_ref(),
+                &scope,
+                token,
+                limits.string_bytes(),
+            )?),
             None => None,
         };
         if let Some(cursor) = &cursor
-            && !cursor_reads_this_state(
-                cursor,
-                domain,
-                &processor,
-                &layout.scheduled,
-                state.revision,
-                selection,
-            )
+            && !cursor_reads_this_state(cursor, &layout.scheduled, state.revision)
         {
             return Err(StateInspectionRejection::StaleContinuation);
         }
@@ -801,6 +804,8 @@ impl SessionServiceImpl {
             rows,
             sections,
             cursor,
+            secret,
+            continuation_scope: scope,
             limits,
             deadline,
         })
@@ -968,20 +973,20 @@ impl SessionServiceImpl {
             return Err(StateInspectionRejection::StaleContinuation);
         }
         let continuation = if more {
+            let cursor = StateInspectionCursor {
+                schema: plan.layout.scheduled.node.schema_fingerprint,
+                control_revision: plan.control_revision,
+                generations,
+                position: position.ok_or(StateInspectionRejection::ReplyTooLarge)?,
+            };
             Some(
-                StateInspectionCursor {
-                    domain: plan.domain,
-                    entity: plan.processor,
-                    schema: plan.layout.scheduled.node.schema_fingerprint,
-                    control_revision: plan.control_revision,
-                    generations,
-                    selection: plan.selection,
-                    position: position.ok_or(StateInspectionRejection::ReplyTooLarge)?,
-                }
-                .encode(plan.limits.string_bytes())
-                .map_err(|error| {
-                    inspection_refusal(error, StateInspectionRejection::ReplyTooLarge)
-                })?,
+                self.seal_continuation(
+                    plan.secret.as_ref(),
+                    &plan.continuation_scope,
+                    &cursor,
+                    plan.limits.string_bytes(),
+                )
+                .await?,
             )
         } else {
             None

@@ -70,6 +70,7 @@ mod operation_wait;
 mod restore;
 mod statement;
 mod status;
+mod storage_keys;
 
 use self::{
     backup::{BackupRequest, CliBackupScope, CliReportFormat},
@@ -134,7 +135,7 @@ struct Args {
     /// PEM certificate authority used to verify the server certificate
     #[arg(long)]
     tls_ca_cert: Option<PathBuf>,
-    /// Resolv.conf-format file used by native session hostname resolution
+    /// Resolv.conf-format file used for hostname resolution
     #[arg(long, env = "NERVIX_DNS_RESOLVER_CONFIG", default_value = nervix_dns::SYSTEM_RESOLVER_CONFIGURATION)]
     dns_resolver_config: PathBuf,
     /// Hosts-format file consulted before DNS
@@ -144,6 +145,7 @@ struct Args {
     #[arg(
         long = "dns-name-server",
         env = "NERVIX_DNS_NAME_SERVER",
+        value_name = "DNS_NAME_SERVER",
         value_delimiter = ','
     )]
     dns_name_servers: Vec<SocketAddr>,
@@ -258,6 +260,11 @@ enum Command {
         /// How the backup's report is printed
         #[arg(long, value_enum, default_value_t = CliReportFormat::Text)]
         format: CliReportFormat,
+    },
+    /// Prepare storage keys offline, without a node, a session or a license
+    StorageKeys {
+        #[command(subcommand)]
+        command: storage_keys::StorageKeysCommand,
     },
     /// Restore configuration, users and resources from an archive file
     Restore {
@@ -515,6 +522,9 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
             return Ok(RunEnd::Completed);
         }
         Some(Command::CryptoModule) => return crypto_module::report(),
+        Some(Command::StorageKeys { command }) => {
+            return Ok(storage_keys::run(command, dns_configuration(&args)).await);
+        }
         Some(Command::Subscribe {
             name,
             relay,
@@ -1361,15 +1371,7 @@ fn connect_options_from_args(args: &Args) -> Result<ConnectOptions, StackReport<
             .map_err(|cause| StackReport::new(cause).change_context(ClientError::ReadPassword))?,
     };
     options = ConnectOptions {
-        dns: ConnectDns::Configuration(DnsConfiguration {
-            resolver_configuration: args.dns_resolver_config.clone(),
-            hosts_file: args.dns_hosts_file.clone(),
-            name_servers: if args.dns_name_servers.is_empty() {
-                NameServers::ResolverConfiguration
-            } else {
-                NameServers::Explicit(args.dns_name_servers.clone())
-            },
-        }),
+        dns: ConnectDns::Configuration(dns_configuration(args)),
         tls_requirement: Some(match args.tls {
             CliTlsRequirement::Preferred => TlsRequirement::Preferred,
             CliTlsRequirement::Required => TlsRequirement::Required,
@@ -1380,6 +1382,18 @@ fn connect_options_from_args(args: &Args) -> Result<ConnectOptions, StackReport<
         ..options
     };
     Ok(options)
+}
+
+fn dns_configuration(args: &Args) -> DnsConfiguration {
+    DnsConfiguration {
+        resolver_configuration: args.dns_resolver_config.clone(),
+        hosts_file: args.dns_hosts_file.clone(),
+        name_servers: if args.dns_name_servers.is_empty() {
+            NameServers::ResolverConfiguration
+        } else {
+            NameServers::Explicit(args.dns_name_servers.clone())
+        },
+    }
 }
 
 #[derive(Clone)]
@@ -1706,8 +1720,8 @@ fn format_subscription_event(event: &SubscriptionEvent) -> Vec<String> {
         )],
         SubscriptionEvent::RestorationFailed(failure) => vec![format!(
             "[events] subscription [{subscription}] notice: opening the subscription again failed \
-             because {}: {}; the next attempt follows in {:?}",
-            failure.cause, failure.message, failure.retry_after
+             because {}: {}; the next attempt follows {}",
+            failure.cause, failure.message, failure.wait
         )],
         SubscriptionEvent::ConsumerOverflow(_) => vec![format!(
             "[events] subscription [{subscription}] notice: the client event buffer filled; \
@@ -1744,8 +1758,8 @@ fn format_domain_clock_event(event: &DomainClockEvent) -> String {
         ),
         DomainClockEvent::RestorationFailed(failure) => format!(
             "[events] domain clock [{}] notice: attaching the clock again failed because {}: {}; \
-             the next attempt follows in {:?}",
-            failure.domain, failure.cause, failure.message, failure.retry_after
+             the next attempt follows {}",
+            failure.domain, failure.cause, failure.message, failure.wait
         ),
     }
 }
@@ -2826,7 +2840,9 @@ mod tests {
                 subscription: live_subscription(),
                 cause: nervix_client_core::SubscriptionRestorationCause::Unavailable,
                 message: "the serving node is catching up with committed domain state".to_string(),
-                retry_after: std::time::Duration::from_secs(2),
+                wait: nervix_client_core::RestorationWait::Retry {
+                    after: std::time::Duration::from_secs(2),
+                },
             },
         );
         assert_eq!(
@@ -2928,14 +2944,14 @@ mod tests {
                 domain: domain.clone(),
                 cause: nervix_client_core::DomainClockRestorationCause::InTransaction,
                 message: "client-local statements cannot be queued in a transaction".to_string(),
-                retry_after: std::time::Duration::from_secs(4),
+                wait: nervix_client_core::RestorationWait::TransactionEnd,
             },
         );
         assert_eq!(
             format_domain_clock_event(&refused),
             "[events] domain clock [sim] notice: attaching the clock again failed because the \
              session holds a transaction: client-local statements cannot be queued in a \
-             transaction; the next attempt follows in 4s"
+             transaction; the next attempt follows once the session's transaction ends"
         );
         let interrupted =
             DomainClockEvent::Interrupted(nervix_client_core::DomainClockInterruption { domain });

@@ -5,7 +5,8 @@
 //! - **Owns.** The subscriber the process installs and the filter that decides what it records,
 //!   including the dependency events no filter may select, the provisioned trace collector, the
 //!   OTLP span exporter the node adds for it, configured only by that collector and the trace
-//!   export capabilities, and the guard that flushes them on shutdown.
+//!   export capabilities, and the guard that flushes them on shutdown within a bound it is given,
+//!   or within one export's timeout when nothing gave it one.
 //! - **Depends on.** The node's provisioned collector and trace export capabilities, the node
 //!   resolver, the telemetry SDK and the OpenTelemetry protocol crate's generated client.
 //! - **Must not know.** What any other module records, or any `OTEL_*` environment variable.
@@ -262,6 +263,8 @@ pub struct TracingGuard {
 struct TraceExportGuard {
     tracer_provider: SdkTracerProvider,
     dns: watch::Sender<Option<DnsResolver>>,
+    /// The bound of a flush nothing else bounds: one export request's timeout.
+    export_timeout: Duration,
 }
 
 impl TracingGuard {
@@ -270,18 +273,36 @@ impl TracingGuard {
             traces.dns.send_replace(Some(dns.clone()));
         }
     }
+
+    /// Flushes the node's trace export, waiting at most `bound` for its collector to take the spans
+    /// still queued. Spans it has not taken by then are lost.
+    pub fn flush_within(mut self, bound: Duration) {
+        if let Some(traces) = self.traces.take() {
+            traces
+                .shut_down_within(bound)
+                .reported("flushing the tracer provider on shutdown");
+        }
+    }
 }
 
 impl Drop for TracingGuard {
+    /// A guard nothing flushed, as when the process unwinds, flushes within one export request's
+    /// timeout.
     fn drop(&mut self) {
         if let Some(traces) = self.traces.take() {
-            // Startup may fail before publishing DNS. Release that wait before flushing the SDK.
-            drop(traces.dns);
+            let bound = traces.export_timeout;
             traces
-                .tracer_provider
-                .shutdown()
+                .shut_down_within(bound)
                 .reported("flushing the tracer provider on shutdown");
         }
+    }
+}
+
+impl TraceExportGuard {
+    fn shut_down_within(self, bound: Duration) -> OTelSdkResult {
+        // Startup may fail before publishing DNS. Release that wait before flushing the SDK.
+        drop(self.dns);
+        self.tracer_provider.shutdown_with_timeout(bound)
     }
 }
 
@@ -371,12 +392,12 @@ impl Service<http::Uri> for NodeTraceConnector {
 /// it sends no request metadata, compresses nothing and reads no environment variable, which
 /// the OTLP exporter library's builder always does.
 struct NodeSpanExporter {
-    client: Option<TraceServiceClient<otel_tonic::transport::Channel>>,
+    client: Option<TraceServiceClient<tonic::transport::Channel>>,
     resource: ResourceAttributesWithSchema,
 }
 
 impl NodeSpanExporter {
-    fn new(channel: otel_tonic::transport::Channel) -> Self {
+    fn new(channel: tonic::transport::Channel) -> Self {
         Self {
             client: Some(TraceServiceClient::new(channel)),
             resource: ResourceAttributesWithSchema::default(),
@@ -428,7 +449,7 @@ impl TraceExporter {
     /// A lazy channel to the collector: creating it performs no lookup or dial. The export
     /// timeout bounds reaching the collector and each export request.
     fn new(endpoint: http::Uri, timeout: Duration) -> Self {
-        let endpoint = otel_tonic::transport::Endpoint::from(endpoint).timeout(timeout);
+        let endpoint = tonic::transport::Endpoint::from(endpoint).timeout(timeout);
         let (dns, receiver) = watch::channel(None);
         let channel =
             endpoint.connect_with_connector_lazy(NodeTraceConnector { receiver, timeout });
@@ -498,6 +519,7 @@ pub fn init_tracing(export: Option<NodeTraceExport<'_>>) -> Result<TracingGuard,
         traces: Some(TraceExportGuard {
             tracer_provider,
             dns: trace.dns,
+            export_timeout: capabilities.export_timeout(),
         }),
     })
 }

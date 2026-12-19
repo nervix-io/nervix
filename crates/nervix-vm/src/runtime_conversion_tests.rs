@@ -27,10 +27,10 @@ use super::{
     FunctionInjector, InjectedResult, RowSelection, cast_typed_array, execute_program_sync,
 };
 use crate::{
-    CastTarget, CompileBinding, CompileError, CompileOptions, CompiledProgram, ErrorCode,
-    InstructionKind, RegisterType, RowErrorMask, RowErrors, RuntimeError, SchemaSensitivity,
-    SideError, SideErrorReason, TypedArray, TypedBatch, UdfParameter, UdfSignature, UdfSignatures,
-    compile_program_with_options_for_bindings,
+    CastTarget, CompileBinding, CompileError, CompileOptions, CompiledProgram, ConversionKind,
+    ErrorCode, InstructionKind, RegisterType, RowErrorMask, RowErrors, RuntimeError,
+    SchemaSensitivity, SideError, SideErrorReason, TypedArray, TypedBatch, UdfParameter,
+    UdfSignature, UdfSignatures, compile_program_with_options_for_bindings,
     compile_program_with_options_for_bindings_with_sensitivity,
     program::{BinaryOp, CastFailure, FunctionName, Span},
     test_support::parse_program,
@@ -48,7 +48,7 @@ struct Converted {
 fn convert(input: &TypedArray, target: RegisterType, on_failure: CastFailure) -> Converted {
     let mut errors = RowErrors::new(input.len());
     let values = cast_typed_array(input.clone(), target, on_failure, &mut errors, SPAN)
-        .expect("every pair of scalar register types has a conversion kernel");
+        .expect("the validated scalar pair has a conversion kernel");
     Converted { values, errors }
 }
 
@@ -82,12 +82,24 @@ struct Conversion {
 
 impl Conversion {
     fn check(&self) {
-        let label = format!("{:?} to {}", self.input.data_type(), self.target);
+        let source = self.input.data_type();
+        let target = self.target.data_type();
+        let kind = if source == DataType::Utf8 && target != DataType::Utf8 {
+            ConversionKind::Parse
+        } else {
+            ConversionKind::Cast
+        };
+        let label = format!("{kind:?} from {source:?} to {}", self.target);
+        assert_eq!(
+            CastTarget::between(&source, &target, kind),
+            Ok(CastTarget::Scalar(self.target)),
+            "{label}"
+        );
         let strict = convert(&self.input, self.target, CastFailure::Error);
         let tolerant = convert(&self.input, self.target, CastFailure::Null);
 
-        assert_eq!(strict.values, self.converted, "{label} under AS");
-        assert_eq!(tolerant.values, self.converted, "{label} under TRY_CAST");
+        assert_eq!(strict.values, self.converted, "{label} with errors");
+        assert_eq!(tolerant.values, self.converted, "{label} with nulls");
         assert_eq!(
             failed_rows(&strict.errors),
             self.failed_rows,
@@ -105,7 +117,7 @@ impl Conversion {
         }
         assert!(
             tolerant.errors.is_error_free(),
-            "{label} under TRY_CAST reports nothing"
+            "{label} with nulls reports nothing"
         );
     }
 }
@@ -273,18 +285,6 @@ fn both_policies_convert_the_same_values_and_differ_only_on_the_values_that_fail
             failed_rows: vec![1],
         },
         Conversion {
-            input: TypedArray::Boolean(BooleanArray::from(vec![Some(true), Some(false), None])),
-            target: RegisterType::Datetime,
-            converted: datetimes(vec![None, None, None]),
-            failed_rows: vec![0, 1],
-        },
-        Conversion {
-            input: datetimes(vec![Some(0), None]),
-            target: RegisterType::Boolean,
-            converted: TypedArray::Boolean(BooleanArray::from(vec![None, None])),
-            failed_rows: vec![0],
-        },
-        Conversion {
             input: TypedArray::Float64(Float64Array::from(vec![
                 Some(1e300),
                 Some(-1e300),
@@ -425,7 +425,7 @@ fn is_cast(kind: &InstructionKind, target: RegisterType, on_failure: CastFailure
 fn a_tolerant_cast_yields_typed_nulls_where_a_strict_cast_reports_errors() {
     let input_schema = schema(vec![Field::new("text", DataType::Utf8, true)]);
     let compiled = compile(
-        "SET tolerant = TRY_CAST(input.text AS I64), strict = input.text AS I64",
+        "SET tolerant = TRY_PARSE::<I64>(input.text), strict = PARSE::<I64>(input.text)",
         &input_schema,
         vec![
             Field::new("tolerant", DataType::Int64, true),
@@ -469,8 +469,9 @@ fn a_tolerant_cast_reports_every_failure_of_its_operand() {
         Field::new("text", DataType::Utf8, true),
     ]);
     let compiled = compile(
-        "SET quotient = TRY_CAST(100 / input.divisor AS STRING), reparsed = TRY_CAST(input.text \
-         AS I64 AS STRING), narrowed = TRY_CAST(input.text AS I64) AS U8",
+        "SET quotient = TRY_CAST::<STRING>(100 / input.divisor), reparsed = \
+         TRY_CAST::<STRING>(PARSE::<I64>(input.text)), narrowed = \
+         CAST::<U8>(TRY_PARSE::<I64>(input.text))",
         &input_schema,
         vec![
             Field::new("quotient", DataType::Utf8, true),
@@ -521,7 +522,7 @@ fn a_tolerant_cast_reports_every_failure_of_its_operand() {
                 target: RegisterType::UInt8
             }],
         ],
-        "the division, the inner AS and the outer AS each report their own failure, and the \
+        "the division, the inner PARSE and the outer CAST each report their own failure, and the \
          tolerant conversion of text that is not an integer reports none"
     );
     let spans = output
@@ -560,7 +561,7 @@ fn a_tolerant_cast_reports_every_failure_of_its_operand() {
 fn a_tolerant_cast_of_literals_converts_once_for_every_row() {
     let input_schema = schema(vec![Field::new("id", DataType::Int64, true)]);
     let compiled = compile(
-        "SET parsed = TRY_CAST('12' AS I64), unparsed = TRY_CAST('x' AS I64)",
+        "SET parsed = TRY_PARSE::<I64>('12'), unparsed = TRY_PARSE::<I64>('x')",
         &input_schema,
         vec![
             Field::new("parsed", DataType::Int64, true),
@@ -674,7 +675,7 @@ fn checked_options() -> CompileOptions {
 fn a_tolerant_cast_reports_the_failures_of_an_injected_function_in_its_operand() {
     let input_schema = schema(vec![Field::new("value", DataType::Int64, true)]);
     let compiled = compile_with(
-        "SET text = TRY_CAST(udf::checked(input.value) AS STRING)",
+        "SET text = TRY_CAST::<STRING>(udf::checked(input.value))",
         &input_schema,
         vec![Field::new("text", DataType::Utf8, true)],
         checked_options(),
@@ -721,9 +722,9 @@ fn a_tolerant_cast_is_optional_and_initializes_a_required_field_only_through_a_n
         Field::new("number", DataType::Int64, false),
     ]);
     for source in [
-        "SET amount = TRY_CAST(input.text AS I64)",
+        "SET amount = TRY_PARSE::<I64>(input.text)",
         // A conversion that can never fail is still optional.
-        "SET amount = TRY_CAST(input.number AS I64)",
+        "SET amount = TRY_CAST::<I64>(input.number)",
     ] {
         let error = compile_with(
             source,
@@ -740,7 +741,7 @@ fn a_tolerant_cast_is_optional_and_initializes_a_required_field_only_through_a_n
     }
 
     let compiled = compile(
-        "SET amount = coalesce(TRY_CAST(input.text AS I64), -1)",
+        "SET amount = coalesce(TRY_PARSE::<I64>(input.text), -1)",
         &input_schema,
         vec![Field::new("amount", DataType::Int64, false)],
     );
@@ -781,20 +782,20 @@ fn a_tolerant_cast_keeps_its_exact_target_type_and_the_sensitivity_of_its_operan
     };
 
     let leak = compile_sensitive(
-        "SET amount = TRY_CAST(input.secret AS I64)",
+        "SET amount = TRY_PARSE::<I64>(input.secret)",
         DataType::Int64,
     )
     .expect_err("a converted sensitive value stays sensitive");
     assert_eq!(leak.current_context().code(), "sensitive_leak");
 
     compile_sensitive(
-        "SET amount = leak_sensitive(TRY_CAST(input.secret AS I64))",
+        "SET amount = leak_sensitive(TRY_PARSE::<I64>(input.secret))",
         DataType::Int64,
     )
     .expect("an explicit leak removes the sensitivity");
 
     let mismatch = compile_sensitive(
-        "SET amount = leak_sensitive(TRY_CAST(input.secret AS I64))",
+        "SET amount = leak_sensitive(TRY_PARSE::<I64>(input.secret))",
         DataType::Utf8,
     )
     .expect_err("the result has exactly the target type");
@@ -802,12 +803,12 @@ fn a_tolerant_cast_keeps_its_exact_target_type_and_the_sensitivity_of_its_operan
 }
 
 #[test]
-fn a_tolerant_set_element_is_its_converted_value_or_a_null_the_set_rejects() {
+fn a_tolerant_set_element_is_its_converted_value_or_a_null_member() {
     let input_schema = schema(vec![Field::new("number", DataType::Int64, true)]);
     let compiled = compile(
-        "SET known = input.number IN (TRY_CAST('7' AS I64), 9)",
+        "SET known = input.number IN (TRY_PARSE::<I64>('7'), 9, TRY_PARSE::<I64>('x'))",
         &input_schema,
-        vec![Field::new("known", DataType::Boolean, true)],
+        vec![Field::new("known", DataType::Boolean, false)],
     );
     let batch = TypedBatch::try_new(
         input_schema.clone(),
@@ -815,25 +816,13 @@ fn a_tolerant_set_element_is_its_converted_value_or_a_null_the_set_rejects() {
             Some(7),
             Some(8),
             Some(9),
+            None,
         ]))],
     )
     .expect("the batch must build");
     let output = execute_program_sync(&compiled, &batch).expect("execution must succeed");
     assert_eq!(
         output_column(&output, "known"),
-        &TypedArray::Boolean(BooleanArray::from(vec![
-            Some(true),
-            Some(false),
-            Some(true)
-        ]))
+        &TypedArray::Boolean(BooleanArray::from(vec![true, false, true, true]))
     );
-
-    let error = compile_with(
-        "SET known = input.number IN (TRY_CAST('x' AS I64))",
-        &input_schema,
-        vec![Field::new("known", DataType::Boolean, true)],
-        CompileOptions::default(),
-    )
-    .expect_err("an element that does not convert is a typed null");
-    assert_eq!(error.current_context().code(), "null_set_element");
 }

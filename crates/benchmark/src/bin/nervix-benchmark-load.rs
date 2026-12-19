@@ -87,6 +87,7 @@ const KEY_CYCLE_DIGITS: usize = 14;
 const KEY_INDEX_DIGITS: usize = 6;
 const KEY_DIGITS: usize = KEY_CYCLE_DIGITS + KEY_INDEX_DIGITS;
 const UNIFORM_ID_DIGITS: usize = 16;
+const PARTITION_FIELD_WIDTH: usize = 11;
 const RETAIN_MARKER: u8 = b'x';
 const PADDING: u8 = b'y';
 
@@ -161,6 +162,8 @@ struct CommonArgs {
 enum ShapeArgs {
     /// Distinct record IDs and one unchanged output per input.
     UniformPassthrough,
+    /// One unchanged output per input, with the native Kafka partition in the payload.
+    PartitionedPassthrough,
     /// Distinct record IDs and one uppercase output per input.
     UniformUppercase,
     /// One retained and one filtered input per cycle, yielding one uppercase output.
@@ -188,6 +191,7 @@ impl ShapeArgs {
     fn into_shape(self) -> LoadShape {
         match self {
             Self::UniformPassthrough => LoadShape::UniformPassthrough,
+            Self::PartitionedPassthrough => LoadShape::PartitionedPassthrough,
             Self::UniformUppercase => LoadShape::UniformUppercase,
             Self::UniformFilterMap => LoadShape::UniformFilterMap,
             Self::UniformFanout { outputs_per_input } => {
@@ -272,6 +276,7 @@ enum PayloadWriter {
         retained: Vec<u8>,
         dropped: Option<Vec<u8>>,
         id_offset: usize,
+        partition_offset: Option<usize>,
     },
     Keyed {
         retained: Vec<u8>,
@@ -286,27 +291,40 @@ impl PayloadWriter {
     fn new(shape: &LoadShape, value_bytes: usize) -> Result<Self> {
         match shape {
             LoadShape::UniformPassthrough
+            | LoadShape::PartitionedPassthrough
             | LoadShape::UniformUppercase
             | LoadShape::UniformFilterMap
             | LoadShape::UniformFanout { .. } => {
                 let prefix = br#"{"id":""#;
                 let infix = br#"","value":""#;
-                let suffix = br#""}"#;
+                let partition_field = br#","source_partition":"#;
+                let closed_value_len =
+                    prefix.len() + UNIFORM_ID_DIGITS + infix.len() + value_bytes + 1;
+                let partition_offset = matches!(shape, LoadShape::PartitionedPassthrough)
+                    .then_some(closed_value_len + partition_field.len());
+                let wire_bytes = match partition_offset {
+                    Some(offset) => offset + PARTITION_FIELD_WIDTH + 1,
+                    None => closed_value_len + 1,
+                };
                 let build = |value_byte| {
-                    let mut payload = Vec::with_capacity(
-                        prefix.len() + UNIFORM_ID_DIGITS + infix.len() + value_bytes + suffix.len(),
-                    );
+                    let mut payload = Vec::with_capacity(wire_bytes);
                     payload.extend_from_slice(prefix);
                     payload.extend(std::iter::repeat_n(b'0', UNIFORM_ID_DIGITS));
                     payload.extend_from_slice(infix);
                     payload.extend(std::iter::repeat_n(value_byte, value_bytes));
-                    payload.extend_from_slice(suffix);
+                    payload.push(b'"');
+                    if partition_offset.is_some() {
+                        payload.extend_from_slice(partition_field);
+                        payload.extend(std::iter::repeat_n(b' ', PARTITION_FIELD_WIDTH));
+                    }
+                    payload.push(b'}');
                     payload
                 };
                 Ok(Self::Uniform {
                     retained: build(b'x'),
                     dropped: matches!(shape, LoadShape::UniformFilterMap).then(|| build(b'y')),
                     id_offset: prefix.len(),
+                    partition_offset,
                 })
             }
             LoadShape::KeyedWindowed {
@@ -364,12 +382,13 @@ impl PayloadWriter {
     /// `keys_per_cycle` messages apart on one partition, far enough to exercise a live keyspace.
     /// `RecordBatching::WholeCycles` sends each cycle as one Kafka record batch, so the duplicates
     /// reach the deduplicator together and its expiry can never split them.
-    fn payload(&mut self, cycle: u64, index: u64) -> &[u8] {
+    fn payload(&mut self, cycle: u64, index: u64, partition: i32) -> &[u8] {
         match self {
             Self::Uniform {
                 retained,
                 dropped,
                 id_offset,
+                partition_offset,
             } => {
                 let payload = if index == 1 {
                     dropped
@@ -381,6 +400,11 @@ impl PayloadWriter {
                 let mut slot = &mut payload[*id_offset..*id_offset + UNIFORM_ID_DIGITS];
                 write!(slot, "{cycle:016x}")
                     .assured("fmt::Write over an in-memory buffer has no failure mode");
+                if let Some(offset) = *partition_offset {
+                    let mut slot = &mut payload[offset..offset + PARTITION_FIELD_WIDTH];
+                    write!(slot, "{partition:>PARTITION_FIELD_WIDTH$}")
+                        .assured("the slot holds the longest decimal i32, including its sign");
+                }
                 payload
             }
             Self::Keyed {
@@ -449,18 +473,32 @@ struct UniformOutput<'a> {
     value: &'a str,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartitionedOutput<'a> {
+    id: &'a str,
+    value: &'a str,
+    source_partition: i32,
+}
+
 /// Checks each output identity and value after the timed measurement has finished.
-struct UniformRecordAudit {
+struct UniformRecordAudit<'a> {
     seen: Vec<u64>,
     copies_per_cycle: u64,
     value_byte: u8,
     value_bytes: usize,
+    source_partitions: Option<&'a [i32]>,
 }
 
-impl UniformRecordAudit {
-    fn new(shape: &LoadShape, cycles: u64, value_bytes: usize) -> Result<Self> {
+impl<'a> UniformRecordAudit<'a> {
+    fn new(
+        shape: &LoadShape,
+        cycles: u64,
+        value_bytes: usize,
+        partitions: &'a [i32],
+    ) -> Result<Self> {
         let (copies_per_cycle, value_byte) = match shape {
-            LoadShape::UniformPassthrough => (1, b'x'),
+            LoadShape::UniformPassthrough | LoadShape::PartitionedPassthrough => (1, b'x'),
             LoadShape::UniformUppercase | LoadShape::UniformFilterMap => (1, b'X'),
             LoadShape::UniformFanout { outputs_per_input } => (*outputs_per_input, b'x'),
             LoadShape::KeyedWindowed { .. } => {
@@ -474,11 +512,21 @@ impl UniformRecordAudit {
         seen.try_reserve_exact(cycles)
             .context("failed to reserve uniform output identity counts")?;
         seen.resize(cycles, 0);
+        let source_partitions = if matches!(shape, LoadShape::PartitionedPassthrough) {
+            ensure!(
+                !partitions.is_empty(),
+                "partitioned output requires source partitions"
+            );
+            Some(partitions)
+        } else {
+            None
+        };
         Ok(Self {
             seen,
             copies_per_cycle,
             value_byte,
             value_bytes,
+            source_partitions,
         })
     }
 
@@ -490,39 +538,47 @@ impl UniformRecordAudit {
     }
 
     fn observe(&mut self, payload: &[u8]) -> Result<()> {
-        let output: UniformOutput<'_> =
-            serde_json::from_slice(payload).context("uniform output is not an id/value record")?;
+        let (id, value, source_partition) = if self.source_partitions.is_some() {
+            let output: PartitionedOutput<'_> = serde_json::from_slice(payload)
+                .context("partitioned output is not an id/value/source_partition record")?;
+            (output.id, output.value, Some(output.source_partition))
+        } else {
+            let output: UniformOutput<'_> = serde_json::from_slice(payload)
+                .context("uniform output is not an id/value record")?;
+            (output.id, output.value, None)
+        };
         ensure!(
-            output.id.len() == UNIFORM_ID_DIGITS,
+            id.len() == UNIFORM_ID_DIGITS,
             "uniform output id has {} digits, expected {UNIFORM_ID_DIGITS}",
-            output.id.len()
+            id.len()
         );
-        let cycle =
-            u64::from_str_radix(output.id, 16).context("uniform output id is not hexadecimal")?;
+        let cycle = u64::from_str_radix(id, 16).context("uniform output id is not hexadecimal")?;
+        if let Some(partitions) = self.source_partitions {
+            let partition_count: u64 = partitions.len().arch_into();
+            let source_index: usize = (cycle % partition_count).arch_into();
+            let expected = partitions[source_index];
+            ensure!(
+                source_partition == Some(expected),
+                "uniform output id {id} has source partition {source_partition:?}, expected \
+                 {expected}"
+            );
+        }
         let index: usize = cycle
             .try_into()
             .context("uniform output id does not fit in memory")?;
-        let count = self.seen.get_mut(index).with_context(|| {
-            format!(
-                "uniform output id {output_id} was never produced",
-                output_id = output.id
-            )
-        })?;
+        let count = self
+            .seen
+            .get_mut(index)
+            .with_context(|| format!("uniform output id {id} was never produced"))?;
         ensure!(
             *count < self.copies_per_cycle,
-            "uniform output id {} appeared more than {} times",
-            output.id,
+            "uniform output id {id} appeared more than {} times",
             self.copies_per_cycle
         );
         ensure!(
-            output.value.len() == self.value_bytes
-                && output
-                    .value
-                    .as_bytes()
-                    .iter()
-                    .all(|byte| *byte == self.value_byte),
-            "uniform output id {} has an unexpected value",
-            output.id
+            value.len() == self.value_bytes
+                && value.as_bytes().iter().all(|byte| *byte == self.value_byte),
+            "uniform output id {id} has an unexpected value"
         );
         *count += 1;
         Ok(())
@@ -737,6 +793,7 @@ impl RecordBatching {
     fn for_shape(shape: &LoadShape, wire_bytes: usize) -> Result<Self> {
         let messages_per_cycle = match shape {
             LoadShape::UniformPassthrough
+            | LoadShape::PartitionedPassthrough
             | LoadShape::UniformUppercase
             | LoadShape::UniformFilterMap
             | LoadShape::UniformFanout { .. } => return Ok(Self::Throughput),
@@ -1221,6 +1278,7 @@ impl BenchmarkRunner {
     fn start_output_meter(&self, partitions: &[i32]) -> Result<OutputMeter> {
         match &self.shape {
             LoadShape::UniformPassthrough
+            | LoadShape::PartitionedPassthrough
             | LoadShape::UniformUppercase
             | LoadShape::UniformFilterMap
             | LoadShape::UniformFanout { .. } => Ok(OutputMeter::Watermarks),
@@ -1240,7 +1298,8 @@ impl BenchmarkRunner {
         cycles: u64,
         observed: OutputCounts,
     ) -> Result<()> {
-        let mut audit = UniformRecordAudit::new(&self.shape, cycles, self.args.value_bytes)?;
+        let mut audit =
+            UniformRecordAudit::new(&self.shape, cycles, self.args.value_bytes, partitions)?;
         let expected = audit.expected_messages()?;
         ensure!(
             observed.messages == expected,
@@ -1499,7 +1558,11 @@ impl BenchmarkRunner {
     ) -> Result<()> {
         let started = Instant::now();
         for index in 0..messages_per_cycle {
-            self.send_before(deadline, partition, payload.payload(cycle, index))?;
+            self.send_before(
+                deadline,
+                partition,
+                payload.payload(cycle, index, partition),
+            )?;
         }
         self.batching.check_cycle_queued(cycle, started.elapsed())
     }
@@ -1940,20 +2003,42 @@ mod tests {
     }
 
     #[test]
+    fn partitioned_passthrough_audits_the_partition_that_carried_each_input() {
+        let shape = LoadShape::PartitionedPassthrough;
+        let mut writer = PayloadWriter::new(&shape, 4).assured("test shape and width are valid");
+        let partitions = [0, 4, 11];
+        let mut audit = UniformRecordAudit::new(&shape, 4, 4, &partitions)
+            .assured("four test cycles fit in the verifier");
+
+        let wrong_partition = writer.payload(2, 0, 4);
+        let Err(failure) = audit.observe(wrong_partition) else {
+            panic!("the verifier accepted an output with the wrong source partition");
+        };
+        assert!(failure.to_string().contains("expected 11"));
+
+        for (cycle, partition) in [(0, 0), (1, 4), (2, 11), (3, 0)] {
+            audit
+                .observe(writer.payload(cycle, 0, partition))
+                .assured("the partition in the output matches the producer assignment");
+        }
+        audit.finish().assured("each input returned exactly once");
+    }
+
+    #[test]
     fn filter_map_generates_both_input_cases_and_audits_every_output_id() {
         let shape = LoadShape::UniformFilterMap;
         let mut writer = PayloadWriter::new(&shape, 4).assured("test shape and width are valid");
         assert_eq!(
-            writer.payload(0, 0),
+            writer.payload(0, 0, 0),
             br#"{"id":"0000000000000000","value":"xxxx"}"#
         );
         assert_eq!(
-            writer.payload(0, 1),
+            writer.payload(0, 1, 0),
             br#"{"id":"0000000000000000","value":"yyyy"}"#
         );
 
-        let mut audit =
-            UniformRecordAudit::new(&shape, 2, 4).assured("two test cycles fit in the verifier");
+        let mut audit = UniformRecordAudit::new(&shape, 2, 4, &[])
+            .assured("two test cycles fit in the verifier");
         assert_eq!(audit.expected_messages().assured("two outputs fit"), 2);
         audit
             .observe(br#"{"id":"0000000000000001","value":"XXXX"}"#)
@@ -1969,8 +2054,8 @@ mod tests {
                 .is_err(),
             "a duplicate cannot replace a missing record"
         );
-        let mut wrong_value =
-            UniformRecordAudit::new(&shape, 1, 4).assured("one test cycle fits in the verifier");
+        let mut wrong_value = UniformRecordAudit::new(&shape, 1, 4, &[])
+            .assured("one test cycle fits in the verifier");
         assert!(
             wrong_value
                 .observe(br#"{"id":"0000000000000000","value":"xxxx"}"#)
@@ -1984,8 +2069,8 @@ mod tests {
         let shape = LoadShape::UniformFanout {
             outputs_per_input: 4,
         };
-        let mut audit =
-            UniformRecordAudit::new(&shape, 1, 1).assured("one test cycle fits in the verifier");
+        let mut audit = UniformRecordAudit::new(&shape, 1, 1, &[])
+            .assured("one test cycle fits in the verifier");
         for _ in 0..4 {
             audit
                 .observe(br#"{"id":"0000000000000000","value":"x"}"#)
@@ -2141,7 +2226,7 @@ mod tests {
                 }
                 let record = BaseRecord::<'_, (), [u8], ()>::to(topic)
                     .partition(0)
-                    .payload(self.payload.payload(cycle, index));
+                    .payload(self.payload.payload(cycle, index, 0));
                 self.producer
                     .send(record)
                     .map_err(|(error, _)| error)

@@ -45,6 +45,7 @@ pub(super) mod generation;
 mod key_segments;
 mod maintenance;
 mod preparation_records;
+pub(super) mod staging_signals;
 
 #[cfg(test)]
 #[cfg_attr(
@@ -948,6 +949,8 @@ pub(in crate::runtime) struct RuntimeStateStore {
     copy_holds: Arc<copies::CopyHolds>,
     /// The bytes of replaced chunk sets a header switch removed since the last completed sweep.
     replaced_chunk_bytes: Arc<copies::ReplacedChunkBytes>,
+    /// What this store announces to its restore staging maintenance.
+    staging_signals: Arc<staging_signals::RestoreStagingSignals>,
     /// Makes applied writes durable, one synchronization for every writer waiting at once. The
     /// storage job that synchronizes holds its own handle.
     durability: Arc<DurabilityBarrier>,
@@ -977,6 +980,7 @@ struct LatestSnapshotWriter {
     replica_installs: Arc<nervix_primitives::sync::blocking::Mutex<()>>,
     copy_holds: Arc<copies::CopyHolds>,
     replaced_chunk_bytes: Arc<copies::ReplacedChunkBytes>,
+    staging_signals: Arc<staging_signals::RestoreStagingSignals>,
 }
 
 /// The placement a prepared copy was written under, and the one it is published under.
@@ -1223,6 +1227,9 @@ impl LatestSnapshotWriter {
             &mut || Ok(()),
         )?;
         self.replaced_chunk_bytes.add(removed);
+        if removed > 0 {
+            self.staging_signals.chunks_replaced();
+        }
         Ok(())
     }
 
@@ -1534,7 +1541,8 @@ impl RuntimeStateStore {
             .change_context(RuntimePersistenceError::OpenKeyspace)?;
         // A stored preparation holds the copies it references for as long as its record exists,
         // across restarts too.
-        let copy_holds = copies::CopyHolds::default();
+        let staging_signals = Arc::new(staging_signals::RestoreStagingSignals::default());
+        let copy_holds = copies::CopyHolds::new(staging_signals.clone());
         for item in handoff_preparations.iter() {
             let raw = item
                 .value()
@@ -1567,6 +1575,7 @@ impl RuntimeStateStore {
             replica_installs: Arc::new(nervix_primitives::sync::blocking::Mutex::new(())),
             copy_holds: Arc::new(copy_holds),
             replaced_chunk_bytes: Arc::new(copies::ReplacedChunkBytes::default()),
+            staging_signals,
             durability: Arc::new(DurabilityBarrier::new()),
             executor,
         })
@@ -1583,7 +1592,18 @@ impl RuntimeStateStore {
             replica_installs: self.replica_installs.clone(),
             copy_holds: self.copy_holds.clone(),
             replaced_chunk_bytes: self.replaced_chunk_bytes.clone(),
+            staging_signals: self.staging_signals.clone(),
         }
+    }
+
+    /// What this store announces to its restore staging maintenance.
+    pub(in crate::runtime) fn staging_signals(&self) -> &staging_signals::RestoreStagingSignals {
+        &self.staging_signals
+    }
+
+    /// The bytes of the chunk sets header switches replaced since they were last taken.
+    pub(in crate::runtime) fn take_replaced_chunk_bytes(&self) -> u64 {
+        self.replaced_chunk_bytes.take()
     }
 
     pub(in crate::runtime) fn persist_handoff_preparation(

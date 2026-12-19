@@ -133,27 +133,20 @@ A node-wide materialized-state dependency and a relay the error arms send to mus
 exact-branch compatible with every source. Consequently, an emitter whose inputs use different
 parametrizers cannot configure one branch-bound dependency or error relay across those inputs.
 
-Nervix applies each source's declared branch TTL and `MAX BRANCHES ... EVICT LRU` to the work
-this emitter still holds for that source, each source partition within its share of the branch
-limit.
-Equal keys from different source relays remain separate. An unparametrized source has no branches
-to expire. An upstream relay and another emitter keep their own branch lifetimes. See
+An emitter is not a part of any branch. A row that reaches an emitter has left its branch: the
+branch's path ends at the exit from the parametrization subgraph, before the emitter. So the
+emitter keeps no branch lifetime of its own. It keeps no list of its sources' branches, applies no
+branch TTL or `MAX BRANCHES`, and follows no decision of the parametrizer partition. See
 [TTL](relay.md#ttl).
 
-A branch's TTL never retires work this emitter still holds. When the TTL of a source branch
-passes while the emitter holds unresolved host-buffered rows for it, or is processing a batch of it,
-such as one waiting for materialized state, the branch stays and its TTL counts again from that
-maintenance scan. A destination that is slow or unavailable therefore costs those rows latency,
-however long it holds them back, and never a negative acknowledgement. A branch whose held rows
-have all been delivered expires at its next TTL.
-
-LRU eviction discards the evicted source branch's unresolved host-buffered rows, prepared output
-and pending materialized-state wait, and leaves the discarded members unacknowledged. Rows already
-transferred to a staging connector keep its commit and acknowledgement lifecycle. State becoming
-ready later cannot revive the discarded input, and a later input with the same key starts fresh
-work. Surviving branches keep their prepared bytes, member mappings and accepted execution
-snapshots. These retention rules apply with and without `BATCH`, and retain no history of completed
-work.
+A branch's removal, by its TTL or by the limit, never discards work this emitter holds. Its
+unresolved host-buffered rows, its prepared output and a batch it is processing, such as one
+waiting for materialized state, stay with the emitter and are delivered on the emitter's own flush.
+None of them is left unacknowledged because its branch was removed. A destination that is slow or
+unavailable therefore costs those rows latency, however long it holds them back, and never a
+negative acknowledgement. Rows already transferred to a staging connector keep its commit and
+acknowledgement lifecycle. These rules apply with and without `BATCH`, and the emitter retains no
+history of completed work.
 
 All emitters declare `FLUSH EACH <duration> MAX BATCH SIZE <bytes>` or `FLUSH IMMEDIATE`, and
 `DESCRIBE EMITTER` reports the declared policy on its `flush:` line. `FLUSH`
@@ -255,15 +248,22 @@ CREATE KAFKA TOPIC EMITTER orders_out
     MODE ACK SEQUENTIAL ACK TIMEOUT 30s
       RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING order_codec
+    PARTITION FROM BRANCH
   INHERIT ALL
   FLUSH IMMEDIATE;
 ```
 
 `INSTANCES <count>` runs that many instances, and `INSTANCES PER PARTITION` one instance for each
-partition of the parametrizer its input relays share. Instance `i` of `n` serves the input
+partition of the parametrizer its input relays share. [Partitioned
+Branches](partitioned-branches.md#instances) places emitter instances in the partition model,
+beside ingestor instances and destination partitions. Instance `i` of `n` serves the input
 partitions `p` with `p mod n = i`; with `PER PARTITION`, instance `p` serves partition `p`. One key
 lives in one partition, so one instance publishes all of a key's records, in the order its relay
-delivered them. The order of each key then holds end to end, with two exceptions: under `ACK
+delivered them. A destination with partitions of its own keeps that order only when it keeps a
+key's records in one of them: a Kafka or Pulsar topic does when the emitter writes
+`PARTITION FROM BRANCH`, as above, or a `KEY` that is the same for all of a branch's records, and
+otherwise spreads the records across its partitions (see [Envelope clauses](#envelope-clauses)).
+The order of each key then holds end to end, with two exceptions: under `ACK
 PARALLEL` a record retried after a failure follows the records the destination already confirmed, as
 [Publishing modes](#publishing-modes) describes, and a driver that sends a request again by itself
 can reorder records where its entity's driver limits say so, as a [Kafka](#kafka) producer does
@@ -411,7 +411,9 @@ MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s GIVE UP A
   passed first.
 - A `CLIENT CONSUMER` emitter retries each delivery by itself, so it measures the limit per delivery:
   a failed attempt is a consumer answering that it wants the delivery again, an attempt its
-  consumer leaves unanswered for `ACK TIMEOUT`, or a consumer detaching while it holds one. A
+  consumer leaves unanswered for `ACK TIMEOUT`, or an attempt its consumer still holds when the
+  consumer ends, because it detached or because the emitter ended it for leaving another attempt
+  unanswered. A
   delivery that waits for a consumer to attach has not been attempted. Once the limit has passed,
   the delivery is offered no more and its rows fail as above, the message naming how its latest
   attempt ended.
@@ -599,10 +601,18 @@ the batch bound. A delivery carries an opaque branch fingerprint, not the branch
 
 Consumers of one emitter compete for its output. `ACK SEQUENTIAL` permits one outstanding batch
 per source relay and branch; `ACK PARALLEL MAX <n>` permits at most `n` across all
-workers of that source and branch. The application may `ack`, `retry`, or `reject` a live attempt.
+workers of that source and branch. The emitter hands a consumer attempts up to its window as soon
+as they are ready, and an attempt's `ACK TIMEOUT` runs from that hand-out, including the time it
+waits on the server for the application's read, so an application asks for a window it answers
+within `ACK TIMEOUT`. The application may `ack`, `retry`, or `reject` a live attempt.
 Only `ack` confirms the batch. A retry keeps the original IPC bytes, member positions, identity,
-and execution snapshot and waits on physical backoff before a fresh attempt. A timeout or lost
-consumer revokes its ACK reference before reassignment. A later ACK for that reference is stale;
+and execution snapshot and waits on physical backoff before a fresh attempt. The first attempt a
+consumer leaves unanswered for `ACK TIMEOUT` ends that consumer, however the application was
+written: the emitter takes back every attempt the consumer holds, drops what waits for it on every
+node, and offers those batches again after the retry backoff. The application's next read reports
+the end; its session, other consumers and producers keep working; and the client libraries reopen
+the consumer on a later read. A consumer that closes or loses its session gives back its attempts
+the same way. A later ACK for a taken-back reference is stale, or answers that its consumer ended;
 repeating a confirmed ACK is idempotent while its bounded result is retained. `reject` applies the
 emitter's error arms to every batch member with a bounded, non-sensitive reason. With [`GIVE UP
 AFTER`](#giving-up), a batch whose attempts keep ending in a retry, a timeout or a lost consumer
@@ -614,11 +624,11 @@ emitter keeps its existing earlier source boundary. There is no durable consumer
 delivery history: an owner loss can require upstream replay, and a lost ACK can duplicate an
 application effect.
 
-`DESCRIBE EMITTER` reports active consumers, forwarded consumers and their granted credit,
-retained batches and IPC bytes, the forwarded subset of that retained work, assigned batches still
-awaiting application processing, retries, application ACKs, and application rejections. Retained
-work and forwarding counts describe the executing node's current owner generation; outcome
-counters remain on that node across emitter restarts.
+`DESCRIBE EMITTER` reports active consumers, forwarded consumers, retained batches and IPC bytes,
+the forwarded subset of that retained work, assigned batches still awaiting application processing,
+retries, application ACKs, and application rejections. Retained work and forwarding counts describe
+the executing node's current owner generation; outcome counters remain on that node across emitter
+restarts.
 
 ### HTTP request configuration
 
@@ -1582,8 +1592,9 @@ Emitter expressions use the same typed surface as other runtime nodes:
 
 - arithmetic: `+`, `-`, `*`, `/`, `%`
 - comparisons and boolean logic: `=`, `!=`, `>`, `<`, `>=`, `<=`, `AND`, `OR`, `NOT`
-- explicit conversions: `expr AS TYPE`, and `TRY_CAST(expr AS TYPE)`, which yields a typed null
-  instead of failing the message
+- `CAST` converts a typed value and `PARSE` reads a value from text. Their `TRY_` forms yield
+  a typed null on conversion failure. Write the result type in a `::<TYPE>` argument in
+  `VALUES` and envelope expressions.
 - JSON extraction: `JSON_VALUE(doc, '$.path' AS TYPE)`, `TRY_JSON_VALUE(doc, '$.path' AS TYPE)`,
   and `JSON_EXISTS(doc, '$.path')`
 - built-ins: string, null-handling, numeric, regex, and contextual functions such as `lower`, `coalesce`, `abs`, `regexp_substr`, `now`, and `uuid_v4`
@@ -1771,10 +1782,12 @@ CREATE IF NOT EXISTS KAFKA CLIENT kafka_tls
 
 ## Client Deadlines
 
-A client's `timeout_ms` and `connect_timeout_ms` mean the same thing for every connector that reads
-them. `timeout_ms` bounds the whole of one request or operation: name resolution, connection setup,
-TLS and the answer. `connect_timeout_ms` bounds establishing a connection: name resolution, the
-address attempts, TLS and the protocol's own handshake. Each value is a positive whole number of
+A client's `timeout_ms`, `connect_timeout_ms` and `handshake_timeout_ms` mean the same thing for
+every connector that reads them. `timeout_ms` bounds the whole of one request or operation: name
+resolution, connection setup, TLS and the answer. `connect_timeout_ms` bounds establishing a
+connection the emitter opens itself: name resolution, the address attempts, TLS and the protocol's
+own handshake. `handshake_timeout_ms` bounds the handshake of a connection a listening emitter
+accepted, after which that connection is closed. Each value is a positive whole number of
 milliseconds.
 
 `HTTP`, `SENTRY`, `OTEL`, `SQS`, `CLICKHOUSE`, `NATS`, `ZEROMQ`, `SYSLOG` and the Iceberg
@@ -1787,7 +1800,9 @@ when it is left out; a `REDIS` command pool also waits no longer than that to ch
 connection. A `RABBITMQ` client's `connect_timeout_ms` covers resolving the broker, the address
 attempts, TLS, the AMQP handshake, opening the emitter's channel, selecting publisher confirms under
 `ACK` and checking its queue. A `ZEROMQ` client's `connect_timeout_ms` covers a connect-mode
-socket's connection and its ZMTP handshake, and its `timeout_ms` bounds each send. A request, send,
+socket's connection and its ZMTP handshake, a listening `ZEROMQ` client requires
+`handshake_timeout_ms` for the ZMTP handshake of each peer that connects to it, and its
+`timeout_ms` bounds each send. A request, send,
 write, connection or round trip that runs out of its deadline becomes the emitter's transient
 status, and the emitter retries on its policy; a deadline that runs out is reported naming the key
 and its bound. [Connector Capabilities](connector-capabilities.md) lists each entity's network waits
@@ -2037,9 +2052,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Pulsar protocol ServerError: the name of the ServerError value the broker answered with; for example `NotAllowedError` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `AuthenticationError`: misconfigured<br>`AuthorizationError`: misconfigured<br>`TopicNotFound`: misconfigured<br>`NotAllowedError with text containing Exceed maximum message size`: record rejection<br>`NotAllowedError with text containing Exceeds max allowed delivery delay`: record rejection<br>`maxMessageSize exceeded`: record rejection |
-| Buffers | receipts held under NO ACK: at most 100 receipts; when full, holds back what fills it<br>messages the driver queues for its broker connection, shared by the producers on that connection: at most 100 messages per broker connection; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
+| Buffers | the frame the broker is sending, held whole once its length is read: a message of up to max_message_size and 10 KiB of room for the frame's command and metadata: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>receipts held under NO ACK: at most 100 receipts; when full, holds back what fills it<br>messages the driver queues for its broker connection, shared by the producers on that connection: at most 100 messages per broker connection; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 10 s per address<br>topic lookup, producer creation and receipts: driver default, the operation timeout: ACK TIMEOUT under ACK, 30 s under NO ACK |
-| Driver limits | Messages above the broker's announced maximum are rejected. |
+| Driver limits | Messages above the broker's announced maximum are rejected.<br>A broker that announces a larger maximum message size than the client's max_message_size, 5 MiB when it announces none, is refused whenever a connection opens, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [PULSAR TOPIC capability and mirror reference](connector-capabilities.md#pulsar-topic-emit).
@@ -2072,6 +2087,15 @@ properties before the producer writes. Sending an oversized message would cause 
 close the connection and fail the messages already in flight. The `maxMessageSize exceeded`
 outcome in the capability table describes this local refusal. `error.external_code` is null
 because the broker never received the message.
+
+The emitter's client keeps its own required `max_message_size`, the largest message its
+connections take from a broker; see the [Pulsar client reference](ingestors.md#pulsar). A broker
+that announces a larger `maxMessageSize` when a connection opens, as after a restart with a larger
+limit, is refused as soon as it answers, and the emitter using the client stops at once, wherever
+it is, waiting for a receipt included: it reports a client error naming both sizes, opens no
+further connection and publishes nothing more. A record it was waiting on gets no outcome from the
+refusal, which is the client's error, never a record's; to resume, bring the client's
+`max_message_size` and the broker's limit into line, then restart the emitter.
 
 In `ACK`, a broker's `NotAllowedError` rejects the record only when the reason begins with
 `Exceed maximum message size` or `Exceeds max allowed delivery delay`. These reasons identify the
@@ -2221,7 +2245,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return, or of the channel or connection close; for example `312` |
 | ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the messages of one write whose channel was lost or whose round-trip answer missed its deadline, including a partly written message; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | External outcomes | `311`: record rejection<br>`312`: record rejection<br>`403`: misconfigured<br>`404`: misconfigured<br>`text containing PRECONDITION_FAILED - message size`: record rejection |
-| Buffers | Lapin's receive and send buffers, each 32 times the negotiated frame_max and allocated whole when the connection opens; frame_max is the URI's frame_max query or the broker's (RabbitMQ's default is 131,072 bytes): set by 32 times frame_max each way; when full, holds back what fills it<br>the frames of each publish Lapin queues for the connection, its whole payload: set by the publishes awaiting confirmation; when full, holds back what fills it<br>publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
+| Buffers | Lapin's receive and send buffers, each starting at 64 KiB and grown to hold one frame, up to the negotiated frame_max; frame_max is the smaller of the URI's frame_max query and the broker's (RabbitMQ's default is 131,072 bytes), and at most 16 MiB where the URI leaves it out: set by one frame_max each way, at least 64 KiB; when full, holds back what fills it<br>the frames of each publish Lapin queues for the connection, its whole payload: set by the publishes awaiting confirmation; when full, holds back what fills it<br>publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the queue check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |
 | Driver limits | A frame above the negotiated frame_max ends the connection. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
@@ -2267,7 +2291,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return, or of the channel or connection close; for example `312` |
 | ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the messages of one write whose channel was lost or whose round-trip answer missed its deadline, including a partly written message; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | External outcomes | `311`: record rejection<br>`312`: record rejection<br>`403`: misconfigured<br>`404`: misconfigured<br>`text containing PRECONDITION_FAILED - message size`: record rejection |
-| Buffers | Lapin's receive and send buffers, each 32 times the negotiated frame_max and allocated whole when the connection opens; frame_max is the URI's frame_max query or the broker's (RabbitMQ's default is 131,072 bytes): set by 32 times frame_max each way; when full, holds back what fills it<br>the frames of each publish Lapin queues for the connection, its whole payload: set by the publishes awaiting confirmation; when full, holds back what fills it<br>publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
+| Buffers | Lapin's receive and send buffers, each starting at 64 KiB and grown to hold one frame, up to the negotiated frame_max; frame_max is the smaller of the URI's frame_max query and the broker's (RabbitMQ's default is 131,072 bytes), and at most 16 MiB where the URI leaves it out: set by one frame_max each way, at least 64 KiB; when full, holds back what fills it<br>the frames of each publish Lapin queues for the connection, its whole payload: set by the publishes awaiting confirmation; when full, holds back what fills it<br>publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the exchange check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |
 | Driver limits | A frame above the negotiated frame_max ends the connection.<br>A routing key longer than the 255 bytes an AMQP short string carries is not sent; its record is rejected. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
@@ -2348,7 +2372,7 @@ CREATE RABBITMQ QUEUE EMITTER notifications FROM events
   MANDATORY
   TIMESTAMP input.occurred_at
   PROPERTIES { 'content_type' = 'application/json', 'message_id' = input.id,
-               'priority' = 5 AS U8 }
+               'priority' = CAST::<U8>(5) }
   INHERIT ALL
   FLUSH IMMEDIATE;
 ```
@@ -2809,10 +2833,13 @@ either [NATS ingestor](ingestors.md#nats) reads what either emitter publishes to
 reads.
 
 Both emitters use the client's required [`max_message_size` receive limit](ingestors.md#nats).
-It covers handshake frames, server notices and JetStream replies. If a server sends an incoming
-frame above that limit, the client closes its connection and the emitter stops with a client
-error that reports the two sizes. The JetStream stream's separate rules still govern a publish
-the broker refuses as a record.
+It covers handshake frames, server notices and JetStream replies. A server that announces a
+`max_payload` larger than that limit is refused when a connection opens or reopens, before the
+client logs in, or when it announces the larger size on an open connection. If a server sends an
+incoming frame above that limit, the client closes its connection. Either way the emitter stops at
+once with a client error that reports the two sizes, opens no further connection and publishes
+nothing more. A server announcing exactly the client's limit is accepted. The JetStream stream's
+separate rules still govern a publish the broker refuses as a record.
 
 Both emitters use `ordered_repeats` with exact names. If `write_header` writes `Trace=one`,
 `Route=blue`, then `Trace=two`, those three headers travel in that order. A name such as `trace`
@@ -2852,9 +2879,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Not offered: Core NATS answers no publish with a code: the server's notice that it refused a publish carries text only, and a record the client refuses itself carries no code. |
 | ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the records one Core NATS write handed to its client before its connection changed or its timeout_ms expired, with no completed flush; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`max_payload exceeded`: record rejection |
-| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, closes only that peer's session<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
+| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>a core publish and its flush to the client's socket, not a server round trip: `timeout_ms`; unbounded when omitted |
-| Driver limits | Messages above the server's max_payload are rejected. |
+| Driver limits | Messages above the server's max_payload are rejected.<br>A server that announces a larger max_payload than the client's max_message_size, when a connection opens or later on an open connection, is refused, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 
 See the [NATS SUBJECT capability and mirror reference](connector-capabilities.md#nats-subject-emit).
@@ -2944,9 +2971,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | JetStream API error code: a decimal number, the err_code of the server's JetStream error; for example `10060` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`no responders`: misconfigured<br>`10060`: misconfigured<br>`10054`: record rejection<br>`max_payload exceeded`: record rejection |
-| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, closes only that peer's session<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it<br>PubAck answers awaiting settlement: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
+| Buffers | one incoming NATS protocol frame, including its line, headers and terminators: set by max_message_size; when exceeded, stops the instance using the client with a client error<br>commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it<br>PubAck answers awaiting settlement: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the stream lookup: `ACK TIMEOUT`<br>a JetStream acknowledgement: `ACK TIMEOUT` |
-| Driver limits | Messages above the server's max_payload are rejected. |
+| Driver limits | Messages above the server's max_payload are rejected.<br>A server that announces a larger max_payload than the client's max_message_size, when a connection opens or later on an open connection, is refused, and the instance using the client stops with a client error naming both sizes. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-emit).
@@ -3031,10 +3058,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Not offered: A PUSH socket hands frames to its peer without any answer, so nothing refuses a record with a code. |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | bytes queued for a peer: about one message and the codec's 128 KiB write mark, since each send waits for its flush; no option bounds it: unbounded<br>the READY command a peer sends in its handshake, per connection: set by max_message_size; when exceeded, closes only that peer's session<br>one READY command from each peer connecting to a bound socket, across unlimited connections: unbounded |
-| Network waits | connecting and the ZMTP handshake: `connect_timeout_ms`; 30s when omitted<br>a send: `timeout_ms`; unbounded when omitted |
-| Driver limits | The driver has no high-water mark or heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
-| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
+| Buffers | the message being sent to a peer: the record's own payload, which the driver writes without copying, and its frame headers; each send waits until the driver has written it: at most 1 message; when full, holds back what fills it<br>connections a listening socket holds from the peers that connect to it, each counted from its accept, handshake included, until it closes; one beyond the ceiling is accepted and closed at once, and one that has not completed its handshake within handshake_timeout_ms is closed then: set by max_connections; when full, immediately refuses the request for its sender to retry<br>the READY command a peer sends in its handshake, per connection, across at most max_connections connections of a listening socket or the one connection of a connecting socket: set by max_message_size; when exceeded, closes only that peer's session<br>a PING command a peer sends for its heartbeats once its handshake is done, per connection, which the driver skips without answering; a frame that cannot be a PING closes that peer's connection from its first bytes: at most 32 bytes; when exceeded, closes only that peer's session |
+| Network waits | connecting and the ZMTP handshake of a connecting socket: `connect_timeout_ms`; 30s when omitted<br>the ZMTP handshake of a peer a listening socket accepted: `handshake_timeout_ms`; required<br>accepting again after an accept failed for a reason of the listening socket's own, such as running out of file descriptors: node setting `--listener-accept-retry-delay`; at the bound, accepts again<br>a send: `timeout_ms`; unbounded when omitted |
+| Driver limits | The driver sends no heartbeat and answers none: it skips the PING commands a peer sends, so a peer with heartbeats on closes its connection when no record reaches it within its heartbeat timeout after a PING.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms`<br>`STALLED PEER handshake_timeout_ms` |
 
 See the [ZEROMQ PUSH capability and mirror reference](connector-capabilities.md#zeromq-push-emit).
 <!-- connector-matrix:emit-zeromq-push:end -->
@@ -3066,17 +3093,49 @@ Each publish sends one payload frame, including when `BATCH` packs several recor
 encoded message. The PUSH socket offers no transport headers, multipart envelope or delivery
 receipt from a PULL peer.
 
-A PUSH socket reads nothing from its peers but their ZMTP handshake. Every `ZEROMQ` client sets
-`max_message_size`, which has no default, and the emitter holds each handshake frame a peer sends,
-its `READY` command included, to that many bytes, counting 32 bytes for the frame's handle as
-[Ingestors](ingestors.md#zeromq) describes. A frame begins with its length, and the socket checks
-that length before it reserves any room for the frame. A peer whose handshake announces more loses
-its connection: a bound socket keeps serving its other peers, and in connect mode the connect fails
-with the driver's refusal, which `DESCRIBE EMITTER` shows as the transient error `failed to connect
-the ZEROMQ PUSH socket to '<addr>': Codec Error: a message of at least <size> bytes exceeds the
-maximum message size of <limit> bytes` until a peer with an ordinary handshake listens there. A
-`READY` command is normally well under a kilobyte, so any `max_message_size` an ingestor of the
-same client needs also admits every ordinary peer.
+A listening client, one with `'bind' = 'true'`, also sets `max_connections`, the most connections
+its socket holds from the peers that connect to it. The key has no default: `CREATE CLIENT` refuses
+a listening client without it or with a value that is not a positive whole number, and refuses the
+key on a connecting client, which opens its one connection itself. A connection counts from the
+moment the socket accepts it, its handshake included, until it closes. One more is accepted and
+closed at once, before the socket sends it anything, and the driver logs the peer's address and the
+limit at debug level; the peers already connected keep receiving. A ZeroMQ peer connects again by
+itself, libzmq every 100 ms by default, so a refused peer gets in once a place frees. The socket
+watches each connection for its end, so a peer that closes its connection gives its place back at
+once and is no longer sent to.
+
+A listening client also sets `handshake_timeout_ms`, the time each peer has, from the moment the
+socket accepts its connection, to complete its ZMTP handshake: its greeting and its `READY`
+command. The key has no default: `CREATE CLIENT` refuses a listening client without it or with a
+value that is not a positive whole number of milliseconds, and refuses the key on a connecting
+client, which accepts no peer. A peer that has not completed its handshake by then, such as a port
+scanner, a health check that only opens the port or a hung process, has its connection closed,
+which gives its place back, and the driver logs the peer's address and the timeout at debug level.
+The emitter keeps sending to its other peers meanwhile; a peer is sent to only once its handshake
+is done. When an accept fails for a reason of the listening socket's own, such as the process
+running out of file descriptors, the socket waits the node's `--listener-accept-retry-delay` before
+it accepts again, and it retries at once an accept that failed because of the arriving connection
+alone.
+
+After a peer's ZMTP handshake, a PUSH socket reads from it only the PING commands of ZMTP 3.1
+heartbeats, which a libzmq peer sends at every `ZMQ_HEARTBEAT_IVL` once that option is set. The
+socket skips each PING without answering it and holds at most one, 32 bytes, per connection, so a
+peer with heartbeats on keeps its connection while records flow. Since no PING is answered, such a
+peer closes its connection when no record reaches it within its `ZMQ_HEARTBEAT_TIMEOUT` after a
+PING, as with any closed connection below. A peer that sends anything else after its handshake,
+such as a message or another command, loses its connection: the socket tells from a frame's first
+bytes that it is not a PING, without waiting for the rest of it.
+
+Every `ZEROMQ` client sets `max_message_size`, which has no default, and the emitter holds each
+handshake frame a peer sends, its `READY` command included, to that many bytes, counting 32 bytes
+for the frame's handle as [Ingestors](ingestors.md#zeromq) describes. A frame begins with its
+length, and the socket checks that length before it reserves any room for the frame. A peer whose
+handshake announces more loses its connection: a bound socket keeps serving its other peers, and in
+connect mode the connect fails with the driver's refusal, which `DESCRIBE EMITTER` shows as the
+transient error `failed to connect the ZEROMQ PUSH socket to '<addr>': Codec Error: a message of at
+least <size> bytes exceeds the maximum message size of <limit> bytes` until a peer with an ordinary
+handshake listens there. A `READY` command is normally well under a kilobyte, so any
+`max_message_size` an ingestor of the same client needs also admits every ordinary peer.
 
 A peer whose handshake carries something other than a well-formed `READY` command loses its
 connection the same way. Examples are a command the socket cannot parse, such as an empty one or one
@@ -3091,23 +3150,25 @@ refused connection on its own, about 1.4 s after the first refusal and then at m
 apart, as its driver limits declare, and waits for the peer's ZMTP handshake, so the client's
 `connect_timeout_ms`, 30 seconds when it is left out, is what ends the attempt of a peer that never
 accepts: the start fails naming the key and its bound, and the emitter opens the socket again on its
-retry policy. The driver has no high-water mark, so a send to a peer that stops reading waits until
-the connection's buffers drain. The client's `timeout_ms` bounds that wait for each send; a send that
+retry policy. Each send hands the record's own bytes to the driver, which writes them without
+copying them, together with the frame's header, and waits until the connection has taken them, so
+the socket holds one message at a time and a send to a peer that stops reading waits until the
+connection's buffers drain. The client's `timeout_ms` bounds that wait for each send; a send that
 runs out of it fails the publish, and the emitter opens a new socket and sends the message again,
 since the one it left partly written on the old connection is never completed. Without `timeout_ms`
 a send waits for as long as the peer reads nothing.
 
-The driver has no heartbeat and never reconnects on its own; the emitter's retry is what replaces a
-socket. A send that finds its connection broken fails the publish, and the emitter opens a new
-socket on its retry policy, which connects again in connect mode. A record whose send completed is
-not sent again, even when its connection broke before the peer read it. A bound socket sends only
-to peers that have connected to it and finished their handshake, and with none a send fails at
-once, which `DESCRIBE EMITTER` shows as `no peer is connected to the ZEROMQ PUSH socket`. The
-emitter then retries through a new socket, which must bind the address again. That bind
-fails while the failed socket still holds the address; once a bind succeeds, the retried publish
-goes out at once, usually before any peer has reconnected, and fails the same way. A bound emitter
-can therefore keep failing after a single failed publish, such as one for a record that arrived
-before its first peer connected. Where you can, let the emitter connect to a bound peer instead.
+The driver sends no heartbeat, answers none and never reconnects on its own; the emitter's retry is
+what replaces a socket. A send that finds its connection broken fails the publish, and the emitter
+opens a new socket on its retry policy, which connects again in connect mode. A record whose send
+completed is not sent again, even when its connection broke before the peer read it. A bound socket
+sends only to peers that have connected to it and finished their handshake, and with none a send
+fails at once, which `DESCRIBE EMITTER` shows as `no peer is connected to the ZEROMQ PUSH socket`.
+The emitter then retries through a new socket, which must bind the address again. That bind fails
+while the failed socket still holds the address; once a bind succeeds, the retried publish goes out
+at once, usually before any peer has reconnected, and fails the same way. A bound emitter can
+therefore keep failing after a single failed publish, such as one for a record that arrived before
+its first peer connected. Where you can, let the emitter connect to a bound peer instead.
 
 A bind or a connect the driver refuses, and a send it fails, shows the step, the address where the
 step has one, and then the driver's cause, such as a bind of `tcp://127.0.0.1:5555` that the
@@ -3768,7 +3829,7 @@ same resource and scope. Normal sensitivity rules apply to every expression, inc
 `CREATE` and `ALTER` check the mappings against the signal's table above: every key must be
 declared and have its exact type, and every required key must be mapped. Literal severities,
 identifiers and enum names are also checked against the declared value domains before the
-statement is accepted. For example, `(25 AS I32)` is outside the severity range even though it has
+statement is accepted. For example, `CAST::<I32>(25)` is outside the severity range even though it has
 the required type. Ranges that depend on a record's values, and a histogram's bucket cardinality,
 are checked while that record is encoded.
 
@@ -4024,7 +4085,7 @@ column, and a timestamp with nanosecond digits must fit the destination's declar
 The row follows the emitter's validation error arms, with the affected field identified.
 
 To write text such as `"41"` into a `UInt32` column, convert the value in the Plexus mapping with
-an expression such as `input.code AS U32`. Sending the text directly raises a validation error
+an expression such as `PARSE::<U32>(input.code)`. Sending the text directly raises a validation error
 such as `CLICKHOUSE TABLE VALUES column 'code': requires an explicit conversion from Utf8 to
 UInt32`, whose affected field is `clickhouse.code`; the message never quotes the value.
 The emitter refuses inferred Arrow types outside the supported domain before it starts. Those
@@ -4078,7 +4139,7 @@ CREATE POSTGRES TABLE EMITTER to_pg
   TO postgres_client TABLE 'my_table'
   MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
     "postgres_user_id" = input.user_id,
-    "postgres_now" = NOW() AS STRING,
+    "postgres_now" = CAST::<STRING>(NOW()),
     "postgres_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
   FLUSH EACH 10s MAX BATCH SIZE 1MiB;
@@ -4309,7 +4370,7 @@ CREATE MYSQL TABLE EMITTER to_mysql
   TO mysql_client TABLE 'my_table'
   MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
     "mysql_user_id" = input.user_id,
-    "mysql_now" = NOW() AS STRING,
+    "mysql_now" = CAST::<STRING>(NOW()),
     "mysql_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
   FLUSH EACH 10s MAX BATCH SIZE 1MiB;
@@ -4519,7 +4580,7 @@ CREATE MONGODB COLLECTION EMITTER to_mongodb
   TO mongodb_client COLLECTION 'my_collection'
   MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
     "mongodb_user_id" = input.user_id,
-    "mongodb_now" = NOW() AS STRING,
+    "mongodb_now" = CAST::<STRING>(NOW()),
     "mongodb_action" = LOWER(input.action)
   } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
   FLUSH EACH 10s MAX BATCH SIZE 1MiB;
@@ -5001,7 +5062,7 @@ name, so `VALUES` may list them in any order:
   same element type.
 - A table column `VALUES` leaves out must be optional, and every row writes a null into it.
 - A required table column must be mapped from an expression that never produces a null. A field
-  declared `OPTIONAL`, `nullif(...)` and `TRY_CAST(...)` can produce one, so they are refused for a
+  declared `OPTIONAL`, `nullif(...)`, `TRY_CAST(...)`, and `TRY_PARSE(...)` can produce one, so they are refused for a
   required column even when no row carries a null; `coalesce(...)` with an argument that is never
   null maps a nullable value into a required column.
 - A table column whose nested values are required, such as a list whose elements are required, must

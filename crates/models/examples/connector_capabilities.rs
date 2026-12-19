@@ -384,6 +384,9 @@ fn buffer_bound(bound: BufferBound) -> String {
             "when exceeded, fails the read and reconnects on the retry policy"
         }
         BufferOverflow::CloseSession => "when exceeded, closes only that peer's session",
+        BufferOverflow::StopClient => {
+            "when exceeded, stops the instance using the client with a client error"
+        }
     };
     format!("{capacity}; {overflow}")
 }
@@ -408,6 +411,7 @@ fn wait_bound(bound: WaitBound) -> String {
             format!("node setting `--{setting}`; at the bound, {expiry}")
         }
         WaitBound::Driver(default) => format!("driver default, {default}"),
+        WaitBound::HostCancellation => "the host's cancellation of the read".to_owned(),
         WaitBound::Unbounded => "unbounded".to_owned(),
     }
 }

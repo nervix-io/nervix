@@ -204,8 +204,15 @@ impl CommandAttempts {
             Err(report) if report.current_context().can_hide_admitted_work() => {
                 self.admission_possible = true;
             }
-            Ok(outcome) if matches!(outcome.disposition, CommandDisposition::OutcomeUnknown(_)) => {
-                self.admission_possible = true;
+            Ok(outcome) => {
+                self.admission_possible |=
+                    matches!(outcome.disposition, CommandDisposition::OutcomeUnknown(_));
+                if !matches!(outcome.routing(), Routing::Complete) {
+                    self.last_unresolved_answer = Some(ClientError::LastUnresolvedAnswer {
+                        disposition: outcome.disposition.clone(),
+                        message: outcome.message.clone(),
+                    });
+                }
             }
             _ => {}
         }
@@ -232,7 +239,7 @@ pub(crate) enum RecoveryDeadline {
 
 impl RecoveryDeadline {
     /// The instant a recovery that starts to reconnect now gives up at.
-    fn gives_up_at(self, connector: &GrpcConnector) -> Instant {
+    pub(crate) fn gives_up_at(self, connector: &GrpcConnector) -> Instant {
         match self {
             Self::RetryBudget => Instant::now() + connector.retry_timeout(),
             Self::Call(deadline) => deadline,
@@ -289,9 +296,8 @@ impl StatementRoute {
         }
     }
 
-    /// How many times this route's call is sent while it is redirected or waits for an election:
-    /// as many waits of the first retry backoff as the deadline
-    /// [`wait_timeout`](Self::wait_timeout) gives the call holds.
+    /// How many routing attempts the retry budget allows at the initial backoff.
+    /// Session announcements are bounded by the deadline instead.
     fn routing_attempts(&self, connector: &GrpcConnector) -> NonZeroU32 {
         let capabilities = connector.capabilities();
         match self {
@@ -383,7 +389,6 @@ pub(crate) struct ClientInner {
     pub(crate) exchange: Mutex<Exchange>,
     pub(crate) reconnect_lock: Mutex<()>,
     pub(crate) command_lock: Mutex<()>,
-    pub(crate) transaction: Mutex<Option<TransactionStatus>>,
     /// Identified previews keyed by target transaction and accepted-operation position. A newer
     /// position replaces an older one; a stale refusal never updates this cache.
     pub(crate) previews: Mutex<BTreeMap<(String, TransactionPosition), TransactionPreviewIdentity>>,
@@ -496,7 +501,6 @@ impl Client {
                 exchange: Mutex::new(exchange),
                 reconnect_lock: Mutex::new(()),
                 command_lock: Mutex::new(()),
-                transaction: Mutex::new(None),
                 previews: Mutex::new(BTreeMap::new()),
                 events,
             }),
@@ -512,7 +516,7 @@ impl Client {
     }
 
     pub async fn transaction_status(&self) -> Option<TransactionStatus> {
-        self.inner.transaction.lock().await.clone()
+        self.inner.events.emitters.transaction.borrow().clone()
     }
 
     /// The leadership the serving node last observed, when it has reported any.
@@ -526,14 +530,15 @@ impl Client {
     /// while a transaction is active and every queued statement must select that domain.
     pub(crate) async fn adopt_transaction_status(&self, status: TransactionStatus) {
         self.set_domain(Some(status.domain().clone())).await;
-        *self.inner.transaction.lock().await = Some(status);
+        self.inner.events.emitters.publish_transaction(Some(status));
     }
 
     pub(crate) async fn active_transaction_status(&self) -> Option<TransactionStatus> {
         self.inner
+            .events
+            .emitters
             .transaction
-            .lock()
-            .await
+            .borrow()
             .clone()
             .filter(|status| status.lifecycle().is_active())
     }
@@ -918,8 +923,10 @@ impl Client {
             nervix_primitives::time::timeout(self.inner.connector.retry_timeout(), async {
                 let _command_guard = self.inner.command_lock.lock().await;
                 let routing_attempts = self.inner.connector.capabilities().routing_attempts();
-                for attempt in 0..routing_attempts.get() {
+                let mut attempts = 0..routing_attempts.get();
+                while let Some(attempt) = attempts.next() {
                     nervix_primitives::task::consume_budget().await;
+                    let mut leadership = self.observe_leader_retry().await;
                     let request = ClientRequest::InspectTransaction(InspectTransactionRequest {
                         target: target.clone(),
                         operation,
@@ -956,8 +963,18 @@ impl Client {
                             self.follow_leader(leader, RecoveryDeadline::RetryBudget)
                                 .await?;
                         }
-                        Routing::AwaitElection
-                            if self.await_retry(attempt, routing_attempts).await => {}
+                        Routing::AwaitLeader(cause)
+                            if leadership
+                                .resume(
+                                    self,
+                                    RecoveryDeadline::RetryBudget,
+                                    RecoveryMode::IfClosed,
+                                    cause,
+                                )
+                                .await? =>
+                        {
+                            attempts.start = attempt;
+                        }
                         _ => {
                             if let InspectionOutcome::Inspected(inspection) = &outcome {
                                 let preview = TransactionPreviewIdentity {
@@ -995,16 +1012,20 @@ impl Client {
         attempts: &mut CommandAttempts,
     ) -> error_stack::Result<CommandOutcome, ClientError> {
         let routing_attempts = execution.route.routing_attempts(&self.inner.connector);
-        for attempt in 0..routing_attempts.get() {
+        let mut routing = 0..routing_attempts.get();
+        let mut sent = false;
+        while let Some(attempt) = routing.next() {
             nervix_primitives::task::consume_budget().await;
             // A call cancelled after an attempt sends nothing more. Its first attempt still goes
             // out, so the server's answer to the cancellation decides what became of it.
-            if attempt > 0 && cancellation.is_requested() {
+            if sent && cancellation.is_requested() {
                 return Err(Report::new(ClientError::CallCancelled));
             }
+            sent = true;
             // A progress report restarts the call's deadline, so a recovery reads where it ends
             // only when it begins.
             let recovery = execution.route.recovery_deadline(deadline);
+            let mut leadership = self.observe_leader_retry().await;
             let result = self.execute_once(execution, deadline, cancellation).await;
             attempts.observe(&result);
             if execution.observers.delivered_records() {
@@ -1022,12 +1043,6 @@ impl Client {
                 }
                 Err(report) => return Err(report),
             };
-            if !matches!(outcome.routing(), Routing::Complete) {
-                attempts.last_unresolved_answer = Some(ClientError::LastUnresolvedAnswer {
-                    disposition: outcome.disposition.clone(),
-                    message: outcome.message.clone(),
-                });
-            }
             match outcome.routing() {
                 Routing::Complete => return Ok(outcome),
                 Routing::Detached if self.active_transaction_status().await.is_some() => {
@@ -1039,7 +1054,24 @@ impl Client {
                     let following = std::pin::pin!(self.follow_leader(leader, recovery));
                     cancellation.unless_requested(following).await??;
                 }
-                Routing::AwaitElection | Routing::AwaitOutcome => {
+                Routing::AwaitLeader(cause) => {
+                    let announcement_deadline = match deadline.current() {
+                        Some(until) => RecoveryDeadline::Call(until),
+                        None => recovery,
+                    };
+                    let retrying = std::pin::pin!(leadership.resume(
+                        self,
+                        announcement_deadline,
+                        RecoveryMode::IfClosed,
+                        cause,
+                    ));
+                    if !cancellation.unless_requested(retrying).await?? {
+                        return Ok(outcome);
+                    }
+                    // A session announcement does not spend a backoff step.
+                    routing.start = attempt;
+                }
+                Routing::AwaitOutcome => {
                     let retrying = std::pin::pin!(self.await_retry(attempt, routing_attempts));
                     let waited = cancellation.unless_requested(retrying).await?;
                     if !waited {
@@ -1311,7 +1343,7 @@ impl Client {
         };
         let opened = match &outcome.disposition {
             nervix_client_wire::SubscribeDisposition::Opened(opened) => Some(&**opened),
-            nervix_client_wire::SubscribeDisposition::Refused(_) => None,
+            nervix_client_wire::SubscribeDisposition::Refused { .. } => None,
         };
         self.inner.events.emitters.desired.created(&attempt, opened);
         let mut outcome = CommandOutcome::from(outcome);
@@ -1384,8 +1416,13 @@ impl Client {
         transaction_id: &str,
     ) -> error_stack::Result<nervix_client_wire::AttachOutcome, ClientError> {
         let routing_attempts = self.inner.connector.capabilities().routing_attempts();
-        for attempt in 0..routing_attempts.get() {
+        let announcement_deadline = RecoveryDeadline::Call(
+            RecoveryDeadline::RetryBudget.gives_up_at(&self.inner.connector),
+        );
+        let mut attempts = 0..routing_attempts.get();
+        while let Some(attempt) = attempts.next() {
             nervix_primitives::task::consume_budget().await;
+            let mut leadership = self.observe_leader_retry().await;
             let request = ClientRequest::AttachTransaction(AttachTransactionRequest {
                 transaction_id: transaction_id.to_string(),
             });
@@ -1415,14 +1452,20 @@ impl Client {
             };
             match Routing::for_attach(&outcome) {
                 Routing::Redirect(leader) if Self::retries_remain(attempt, routing_attempts) => {
-                    self.inner
-                        .connector
-                        .validate_server(leader)
-                        .map_err(EndpointValidationError::into_client)?;
-                    self.inner.servers.lock().await.remember(leader);
-                    self.reconnect(leader).await?;
+                    self.redirect_transport(leader).await?;
                 }
-                Routing::AwaitElection if self.await_retry(attempt, routing_attempts).await => {}
+                Routing::AwaitLeader(cause)
+                    if leadership
+                        .resume(
+                            self,
+                            announcement_deadline,
+                            RecoveryMode::TransportOnlyIfClosed,
+                            cause,
+                        )
+                        .await? =>
+                {
+                    attempts.start = attempt;
+                }
                 _ => return Ok(outcome),
             }
         }
@@ -1444,7 +1487,7 @@ impl Client {
                 Ok(())
             }
             AttachDisposition::Failed | AttachDisposition::NotLeader(_) => {
-                *self.inner.transaction.lock().await = None;
+                self.inner.events.emitters.publish_transaction(None);
                 Err(Report::new(ClientError::AttachTransaction(outcome.message)))
             }
         }
@@ -1520,8 +1563,7 @@ impl Client {
             None => wait,
         };
         let progress = ProgressInterval::within(reported_wait);
-        let routing_attempts = self.inner.connector.capabilities().routing_attempts();
-        for attempt in 0..routing_attempts.get() {
+        loop {
             nervix_primitives::task::consume_budget().await;
             let exchange = match &captured {
                 Some(exchange) => exchange.clone(),
@@ -1618,18 +1660,10 @@ impl Client {
                     if let SessionRecovery::Unavailable = recovered {
                         return Err(report);
                     }
-                    let allowed = read_only_call
-                        .bound(self.await_retry(attempt, routing_attempts))
-                        .await
-                        .map_err(|_| Report::new(ClientError::RetryDeadline))?;
-                    if !allowed {
-                        return Err(report);
-                    }
                 }
                 Err(report) => return Err(report),
             }
         }
-        Err(Report::new(ClientError::RetryDeadline))
     }
 
     pub async fn subscribe(
@@ -2017,8 +2051,26 @@ impl Client {
         if !Self::retries_remain(attempt, routing_attempts) {
             return false;
         }
-        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Pause before a routed request is sent again. no leader known, outcome unknown, or a transfer call failed. https://app.clickup.com/t/86bd9gnkj", sleep(self.inner.connector.capabilities().retry_delay(attempt))).await;
+        nervix_primitives::declare_timer!(
+            retry,
+            "A failed transfer or an unresolved outcome whose recovery has no session announcement",
+            setting = "retry-backoff, retry-max-backoff" => sleep(self.inner.connector.capabilities().retry_delay(attempt))
+        )
+        .await;
         true
+    }
+
+    /// Moves only the transport for an attachment that is already restoring its transaction.
+    pub(crate) async fn redirect_transport(
+        &self,
+        leader: &Url,
+    ) -> error_stack::Result<(), ClientError> {
+        self.inner
+            .connector
+            .validate_server(leader)
+            .map_err(EndpointValidationError::into_client)?;
+        self.inner.servers.lock().await.remember(leader);
+        self.reconnect(leader).await
     }
 
     /// Moves the session to the leader at `leader`, so the request that needs it can be sent

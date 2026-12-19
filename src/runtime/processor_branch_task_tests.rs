@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use ahash::HashMap;
+use nervix_interconnect::BranchTableEntryWire;
 use nervix_models::{
     CommandExecutionReference, CreateSchema, ModelKind, ModelName, NodeRef, ParseAsType, RelayName,
     SchemaField,
@@ -22,6 +23,7 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
+        parametrizer_partition::BranchTableView,
         processor_wasm_state_reset::processor_reset_target_keys,
         scheduled_node::ScheduledNodeHandoffError,
     },
@@ -62,6 +64,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
         &instances,
         WasmStateResetScope::Unparametrized,
         None,
+        None,
     )
     .expect_err("a non-WASM processor cannot accept a WASM state reset");
     assert!(matches!(
@@ -76,23 +79,69 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
         &instances,
         WasmStateResetScope::Unparametrized,
         None,
+        None,
     )
     .expect("an unparametrized reset must select the singleton instance");
     assert_eq!(targets, vec![None]);
 
     let parametrized = reset_target_template(ModelKind::WasmProcessor, true);
-    let targets =
-        processor_reset_target_keys(&processor, &parametrized, &instances, alpha_scope, None)
-            .expect("a published branch scope may recover without its original branch key fields");
+    let targets = processor_reset_target_keys(
+        &processor,
+        &parametrized,
+        &instances,
+        alpha_scope,
+        None,
+        None,
+    )
+    .expect("an unpublished reset selects only the processor's active branches");
     assert!(targets.is_empty());
 
     let beta = string_branch_key("tenant", "beta").expect("the fixture branch key must be present");
+    let owner_view = BranchTableView::replace_from_wire(
+        named("node-1"),
+        1,
+        vec![
+            BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some(alpha.clone())),
+                incarnation: 1,
+                draining: false,
+            },
+            BranchTableEntryWire {
+                key: BranchKey::to_remote_key(&Some(beta.clone())),
+                incarnation: 2,
+                draining: true,
+            },
+        ],
+    )
+    .expect("the owner view must decode its two branch keys");
+    let targets = processor_reset_target_keys(
+        &processor,
+        &parametrized,
+        &instances,
+        alpha_scope,
+        None,
+        Some(&owner_view),
+    )
+    .expect("a published reset recovers its key from the owner when the local branch is absent");
+    assert_eq!(targets, vec![Some(alpha.clone())]);
+    let targets = processor_reset_target_keys(
+        &processor,
+        &parametrized,
+        &instances,
+        WasmStateResetScope::AllBranches,
+        None,
+        Some(&owner_view),
+    )
+    .expect("a published all-branches reset follows the owner's live branches");
+    assert_eq!(targets, vec![Some(alpha.clone())]);
+
     let error = processor_reset_target_keys(
         &processor,
         &parametrized,
         &instances,
         alpha_scope,
         Some(beta),
+        Some(&owner_view),
     )
     .expect_err("branch key fields must match the selected branch fingerprint");
     assert!(matches!(
@@ -397,17 +446,9 @@ mod accepted_work_shuttle {
     }
 }
 
-#[nervix_primitives::test]
-async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    publish_state_identity(
-        &runtime,
-        &domain,
-        ModelKind::Deduplicator,
-        named::<ModelName>("dedup_users"),
-    );
+/// The schema of the records the unparametrized deduplicator `dedup_users` reads from `orders`,
+/// and the template of that deduplicator, which writes what it forwards to `projected_orders`.
+fn dedup_users_fixture() -> (Arc<CompiledSchema>, Arc<BranchTemplate>) {
     let schema = Arc::new(compile_schema(&CreateSchema {
         labels: Default::default(),
         name: named("notification"),
@@ -463,7 +504,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
                             compiled_program: None,
                         }],
                     },
-                    deduplicate_on: vec![expression("input.user_id")],
+                    deduplicate_on: test_inherited_key_plan("user_id", ParseAsType::I64),
                     max_time: Duration::from_secs(600),
                     compiled_key_program: None,
                 },
@@ -474,6 +515,21 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
         wasm_state_reset: None,
         partition_transition: None,
     });
+    (schema, template)
+}
+
+#[nervix_primitives::test]
+async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    publish_state_identity(
+        &runtime,
+        &domain,
+        ModelKind::Deduplicator,
+        named::<ModelName>("dedup_users"),
+    );
+    let (schema, template) = dedup_users_fixture();
     let mut instances = ProcessorBranches::new();
     let domain_clock = runtime
         .bind_domain_clock(&domain)
@@ -557,6 +613,99 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
     )
     .await;
     assert!(instances.states().is_empty());
+}
+
+/// An unparametrized processor's one branch is all of its work, and its replicas copy that
+/// branch's state before they hold any lifecycle. A forced recovery continues only the branches a
+/// surviving lifecycle names, so the processor offers its lifecycle, naming the branch under the
+/// lifetime it began, as the branch appears rather than on its next lifecycle snapshot.
+#[nervix_primitives::test]
+async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    publish_state_identity(
+        &runtime,
+        &domain,
+        ModelKind::Deduplicator,
+        named::<ModelName>("dedup_users"),
+    );
+    let (schema, template) = dedup_users_fixture();
+    let lifecycle = branch_lru_placement(&runtime, &domain, &template)
+        .expect("the published identity places the processor's branch lifecycle");
+    let offered_lifecycle = || {
+        runtime
+            .restorable_branch_lru_snapshot(&lifecycle)
+            .expect("a runtime without a state store reads no storage")
+    };
+    assert!(
+        offered_lifecycle().is_none(),
+        "the processor holds no lifecycle before its work begins"
+    );
+    let mut instances = ProcessorBranches::new();
+    let domain_clock = runtime
+        .bind_domain_clock(&domain)
+        .expect("the fixture installs a running unpaced clock");
+    let first_record = RelayRecordBatch::from_messages(
+        schema,
+        vec![RelayMessage {
+            key: None,
+            record: test_runtime_row([("user_id".to_string(), RuntimeValue::I64(42))]),
+            acks: AckSet::empty(),
+        }],
+    )
+    .expect("the unparametrized batch should build");
+
+    dispatch_processor_node_input(
+        ProcessorNodeDispatchContext {
+            runtime_handle: &runtime,
+            domain: &domain,
+            template: &template,
+            domain_clock: &domain_clock,
+        },
+        &mut instances,
+        named("orders"),
+        first_record,
+        NodeQuiesceWorkGuard::begin(runtime.node_quiesce_counters(
+            &domain,
+            NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("dedup_users")),
+        )),
+    )
+    .await;
+
+    let incarnation = instances
+        .incarnation_of(&None)
+        .expect("the first record began the unparametrized branch");
+    let offered =
+        offered_lifecycle().expect("the processor offered its lifecycle as its branch appeared");
+    assert_eq!(
+        offered.lsm(),
+        instances.version(),
+        "the offered lifecycle is the revision that began the branch"
+    );
+    let lifetimes = offered.branches().expect("the offered lifecycle decodes");
+    assert_eq!(
+        lifetimes.len(),
+        1,
+        "the lifecycle names the processor's one branch"
+    );
+    let lifetime = lifetimes
+        .first()
+        .expect("the lifecycle names exactly one branch, as asserted above");
+    assert!(lifetime.key.is_none(), "the branch is unparametrized work");
+    assert_eq!(
+        lifetime.incarnation, incarnation,
+        "a recovery resumes the branch under the lifetime it began"
+    );
+
+    shutdown_all_processor_branches(
+        &runtime,
+        &domain,
+        &named::<ModelName>("dedup_users"),
+        None,
+        &mut instances,
+    )
+    .await;
 }
 
 #[nervix_primitives::test]
@@ -729,17 +878,11 @@ async fn detached_branch_publishes_buffered_route_output_before_it_stops() {
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let owner = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &output,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &output, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let mut template = junction_branch_template(processor.as_str(), "orders");
     template
@@ -861,17 +1004,11 @@ async fn junction_branch_holding(
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let owner = runtime
-        .spawn_relay_owner_task(
-            domain,
-            &output,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(domain, &output, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let mut template = junction_branch_template(processor.as_str(), "orders");
     template

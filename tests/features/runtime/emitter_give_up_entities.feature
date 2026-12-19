@@ -33,7 +33,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
       CREATE KAFKA CLIENT kafka_down CONFIG {
         'bootstrap.servers' = '127.0.0.1:1', 'socket.timeout.ms' = '1000'
       };
-      CREATE PULSAR CLIENT pulsar_down CONFIG { 'addr' = 'pulsar://127.0.0.1:1' };
+      CREATE PULSAR CLIENT pulsar_down CONFIG { 'addr' = 'pulsar://127.0.0.1:1', 'max_message_size' = 1048576 };
       CREATE RABBITMQ CLIENT rabbitmq_down CONFIG {
         'addr' = 'amqp://127.0.0.1:1', 'connect_timeout_ms' = '1000'
       };
@@ -234,7 +234,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         TO syslog_down
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s ON LOST IN FLIGHT RESEND
           ENCODE USING syslog_codec
-        SET facility = 1 AS U8, severity = 3 AS U8, message = input.id
+        SET facility = CAST::< U8 >(1), severity = CAST::< U8 >(3), message = input.id
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation;

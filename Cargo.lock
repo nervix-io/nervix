@@ -678,7 +678,7 @@ dependencies = [
 [[package]]
 name = "async-nats"
 version = "0.49.1"
-source = "git+https://github.com/nervix-io/nats.rs.git?rev=f5d1603b99b63832eddfbbfeeaaeeb2c363c5807#f5d1603b99b63832eddfbbfeeaaeeb2c363c5807"
+source = "git+https://github.com/nervix-io/nats.rs.git?rev=58f6def6b1c7c313934ff2195a12a04fe029e0cb#58f6def6b1c7c313934ff2195a12a04fe029e0cb"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -994,6 +994,29 @@ dependencies = [
  "pin-project-lite",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "aws-sdk-kms"
+version = "1.132.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "96819b38404e0d0ebcd87a5b64b1e0be02aa0bfe5e9a0ed45558e45380b1a915"
+dependencies = [
+ "arc-swap",
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-schema",
+ "aws-smithy-types",
+ "aws-types",
+ "fastrand",
+ "regex-lite",
+ "tracing",
 ]
 
 [[package]]
@@ -1366,6 +1389,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "azure_core"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e41cbd819986ba41904c207d8ffc4106f8f8352a548d773e9554906379bb2fb"
+dependencies = [
+ "async-lock",
+ "async-trait",
+ "azure_core_macros",
+ "bytes",
+ "futures",
+ "pin-project",
+ "rustc_version",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "typespec",
+ "typespec_client_core",
+]
+
+[[package]]
+name = "azure_core_macros"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9b52dba6a345f3ad2d42ff8d0d63df9d0994cfa29657bf18ffdbf149f78a4f5"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "tracing",
+]
+
+[[package]]
+name = "azure_identity"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32edf96b356ca7c51d7590c4925cc36efc3947a5da4468e8e0b25c56ecbb3de5"
+dependencies = [
+ "async-lock",
+ "async-trait",
+ "azure_core",
+ "futures",
+ "pin-project",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "backoff-series"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1734,7 +1809,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
- "tonic 0.14.9",
+ "tonic",
  "tower-service",
  "url",
  "winapi",
@@ -1748,7 +1823,7 @@ checksum = "85a885520bf6249ab931a764ffdb87b0ceef48e6e7d807cfdb21b751e086e1ad"
 dependencies = [
  "prost 0.14.6",
  "prost-types 0.14.6",
- "tonic 0.14.9",
+ "tonic",
  "tonic-prost",
  "ureq",
 ]
@@ -4474,8 +4549,8 @@ checksum = "17e2ac29387b1aa07a1e448f7bb4f35b500787971e965b02842b900afa5c8f6f"
 
 [[package]]
 name = "h2"
-version = "0.4.20"
-source = "git+https://github.com/nervix-io/h2.git?rev=f81b35a091efff45439e4785b3c53c85949a7b7f#f81b35a091efff45439e4785b3c53c85949a7b7f"
+version = "0.4.21"
+source = "git+https://github.com/nervix-io/h2.git?rev=36781ab409b9e7f097b24db8d468c1111a78dcea#36781ab409b9e7f097b24db8d468c1111a78dcea"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -4753,7 +4828,7 @@ dependencies = [
  "rand 0.10.3",
  "resolv-conf",
  "smallvec",
- "system-configuration",
+ "system-configuration 0.7.0",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4884,9 +4959,8 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
+version = "1.13.1"
+source = "git+https://github.com/nervix-io/hyper.git?rev=961ed5ac5157371b00cc9925791b0a5cf4f833c3#961ed5ac5157371b00cc9925791b0a5cf4f833c3"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -4951,9 +5025,8 @@ dependencies = [
 
 [[package]]
 name = "hyper-util"
-version = "0.1.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+version = "0.1.22"
+source = "git+https://github.com/nervix-io/hyper-util.git?rev=f9360849ca6519acd2592caabf7711d46eab210c#f9360849ca6519acd2592caabf7711d46eab210c"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4968,7 +5041,8 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2 0.6.5",
- "system-configuration",
+ "sync_wrapper",
+ "system-configuration 0.8.0",
  "tokio",
  "tower-service",
  "tracing",
@@ -5767,9 +5841,8 @@ dependencies = [
 
 [[package]]
 name = "lapin"
-version = "4.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3212643cc0031d982f81a62360998106268587237d81d6e8501a0a323e13b656"
+version = "4.13.0"
+source = "git+https://github.com/nervix-io/lapin.git?rev=f2dbeb4bb4759c86a4a6d782739852a7417febc0#f2dbeb4bb4759c86a4a6d782739852a7417febc0"
 dependencies = [
  "amq-protocol",
  "async-rs",
@@ -6867,10 +6940,6 @@ name = "nervix-branches"
 version = "0.1.0-dev"
 dependencies = [
  "ahash",
- "alloc_count",
- "bolero",
- "criterion 0.5.1",
- "imbl",
  "indexmap 2.14.2",
  "meticulous",
  "nervix-models",
@@ -6910,6 +6979,7 @@ dependencies = [
  "nervix-plexus",
  "nervix-primitives",
  "nervix-recovery",
+ "nervix-storage-keys",
  "reedline",
  "rpassword",
  "serde_json",
@@ -6950,6 +7020,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "nervix-test-environment",
+ "pin-project-lite",
  "serde",
  "serde_json",
  "shuttle",
@@ -6960,7 +7031,7 @@ dependencies = [
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
- "tonic 0.13.1",
+ "tonic",
  "tower-service",
  "tracing",
  "url",
@@ -6985,7 +7056,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tonic 0.13.1",
+ "tonic",
  "url",
  "uuid",
 ]
@@ -7045,7 +7116,7 @@ dependencies = [
  "nervix-primitives",
  "pyo3",
  "pyo3-build-config",
- "tonic 0.13.1",
+ "tonic",
  "url",
  "uuid",
 ]
@@ -7069,7 +7140,7 @@ dependencies = [
  "rb-sys-env",
  "tempfile",
  "tokio",
- "tonic 0.13.1",
+ "tonic",
  "url",
 ]
 
@@ -7093,7 +7164,7 @@ dependencies = [
  "strum 0.26.3",
  "thiserror 2.0.21",
  "tokio-tungstenite 0.24.0",
- "tonic 0.13.1",
+ "tonic",
  "url",
  "uuid",
 ]
@@ -7402,6 +7473,7 @@ dependencies = [
 name = "nervix-connector-nats"
 version = "0.1.0-dev"
 dependencies = [
+ "arch-into",
  "async-nats",
  "async-trait",
  "bolero",
@@ -7456,7 +7528,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
- "tonic 0.14.9",
+ "tonic",
  "tonic-types",
  "tracing",
  "url",
@@ -8296,6 +8368,7 @@ dependencies = [
  "async-nats",
  "aws-config",
  "aws-credential-types",
+ "aws-sdk-kms",
  "aws-sdk-sqs",
  "aws-smithy-http-client",
  "base64 0.22.1",
@@ -8324,6 +8397,7 @@ dependencies = [
  "iceberg-catalog-rest",
  "iceberg-storage-opendal",
  "lapin",
+ "libc",
  "meticulous",
  "mongodb",
  "mysql_async",
@@ -8380,8 +8454,7 @@ dependencies = [
  "tokio-tungstenite 0.24.0",
  "tokio-util",
  "toml 0.8.2",
- "tonic 0.13.1",
- "tonic 0.14.9",
+ "tonic",
  "tonic-types",
  "tower-service",
  "tracing",
@@ -8543,8 +8616,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.24.0",
- "tonic 0.13.1",
- "tonic 0.14.9",
+ "tonic",
  "tower",
  "tower-service",
  "tracing",
@@ -8581,19 +8653,37 @@ dependencies = [
 name = "nervix-storage-keys"
 version = "0.1.0-dev"
 dependencies = [
+ "async-trait",
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-kms",
+ "aws-smithy-http-client",
+ "azure_core",
+ "azure_identity",
  "base64 0.22.1",
  "bolero",
+ "bytes",
  "error-stack",
  "meticulous",
  "nervix-crypto",
+ "nervix-dns",
  "nervix-model-harness",
  "nervix-primitives",
+ "nervix-recovery",
+ "nervix-test-environment",
+ "nervix-tls",
+ "reqwest 0.13.5",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "strum 0.26.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 
@@ -8602,8 +8692,8 @@ name = "nervix-test-environment"
 version = "0.1.0-dev"
 dependencies = [
  "arch-into",
+ "base64 0.22.1",
  "blake3",
- "clap",
  "combine",
  "error-stack",
  "hickory-proto 0.26.3",
@@ -9464,7 +9554,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "prost 0.14.6",
- "tonic 0.14.9",
+ "tonic",
  "tonic-prost",
 ]
 
@@ -10385,7 +10475,7 @@ dependencies = [
 [[package]]
 name = "pulsar"
 version = "6.9.0"
-source = "git+https://github.com/nervix-io/pulsar-rs.git?branch=nervix-end-stalled-connection#51ecabe6d0dbf74c0dacb3caa673a48fb4ca174c"
+source = "git+https://github.com/nervix-io/pulsar-rs.git?rev=8e600fb8f26f7ea67d81107c3030a2871ddc1090#8e600fb8f26f7ea67d81107c3030a2871ddc1090"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -13231,6 +13321,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-configuration"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.10.1",
+ "system-configuration-sys",
+]
+
+[[package]]
 name = "system-configuration-sys"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -13809,39 +13910,8 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tonic"
-version = "0.13.1"
-source = "git+https://github.com/nervix-io/grpc-rust.git?rev=dba49c9fc39bfbecf6ed42e9a42e797527150b68#dba49c9fc39bfbecf6ed42e9a42e797527150b68"
-dependencies = [
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "h2",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-timeout",
- "hyper-util",
- "percent-encoding",
- "pin-project",
- "prost 0.13.5",
- "socket2 0.5.10",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tower",
- "tower-layer",
- "tower-service",
- "tracing",
- "webpki-roots 0.26.11",
-]
-
-[[package]]
-name = "tonic"
-version = "0.14.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
+version = "0.14.10"
+source = "git+https://github.com/nervix-io/grpc-rust.git?rev=c5174edbeaba1fc5c26815ab847b8a07ca6ceb33#c5174edbeaba1fc5c26815ab847b8a07ca6ceb33"
 dependencies = [
  "async-trait",
  "axum",
@@ -13872,13 +13942,13 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost"
-version = "0.14.9"
+version = "0.14.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
+checksum = "661635665bad9a3fe07d971e82b445144a7821a2e30658a8ba42ac16a7018179"
 dependencies = [
  "bytes",
  "prost 0.14.6",
- "tonic 0.14.9",
+ "tonic",
 ]
 
 [[package]]
@@ -13889,7 +13959,7 @@ checksum = "ccbb6c31deb8e99dcdf87df19c5289b7838a600da74a8224baa671e52fe7c5ad"
 dependencies = [
  "prost 0.14.6",
  "prost-types 0.14.6",
- "tonic 0.14.9",
+ "tonic",
 ]
 
 [[package]]
@@ -14213,6 +14283,57 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "typespec"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "753a2fe021e407d4fc9ee6f4f0a33403cc306d5c54c4e4ebe1b8cbde0ca052b9"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
+name = "typespec_client_core"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0373af0f9d4f580b3a1a9d9639cedaabe015ed262b35bfbe13941bfb14fe1ea6"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "dyn-clone",
+ "futures",
+ "pin-project",
+ "rand 0.10.3",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+ "typespec",
+ "typespec_macros",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "typespec_macros"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c608f4427943f8adb211abc95c87672b1b98847152783507d54e3246e502f60"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "rustc_version",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "typetag"
@@ -15635,7 +15756,7 @@ dependencies = [
 [[package]]
 name = "zeromq"
 version = "0.4.1"
-source = "git+https://github.com/nervix-io/zmq.rs.git?rev=ba134a1df44410f6feebffe346aabfec570baf94#ba134a1df44410f6feebffe346aabfec570baf94"
+source = "git+https://github.com/nervix-io/zmq.rs.git?rev=311e6119b0d277d40960673044c3ea257bbc8871#311e6119b0d277d40960673044c3ea257bbc8871"
 dependencies = [
  "async-trait",
  "asynchronous-codec",

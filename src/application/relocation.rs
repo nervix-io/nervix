@@ -474,6 +474,11 @@ impl SessionServiceImpl {
                 domain: domain.clone(),
             }));
         };
+        // An inherited parametrizer's entities have the units its published topology gives them.
+        // The captured schedule holds that topology; the registry's graph still awaits it.
+        let graph = graph
+            .with_scheduled_partition_topology(current)
+            .change_context(RelocationError::Graph)?;
 
         let unit = graph
             .relocation_unit(

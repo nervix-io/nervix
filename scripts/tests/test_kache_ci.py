@@ -65,16 +65,8 @@ BUILD_PHASE_JOBS = {
 }
 BUILD_PUBLISH_COMMAND = 'python3 scripts/kache_remote.py publish --job-status "${JOB_STATUS}" "${RUNNER_TEMP}/kache-build-report"'
 BUILD_REPORT_COMMAND = 'python3 scripts/publish_kache_report.py --phase build "${RUNNER_TEMP}/kache-build-report"'
-# A kache-backed job reads the bucket in its runner's region: Boat's machines run in Europe, and
-# GitHub's hosted runners and Blacksmith's runners in the US.
-EU_REMOTE = {
-    "KACHE_S3_BUCKET": "${{ secrets.KACHE_EU_BUCKET }}",
-    "KACHE_S3_REGION": "${{ vars.KACHE_BUCKET_REGION }}",
-    "KACHE_S3_ENDPOINT": "${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}",
-    "KACHE_S3_ACCESS_KEY": "${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}",
-    "KACHE_S3_SECRET_KEY": "${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}",
-}
-US_REMOTE = {
+# GitHub-hosted and Blacksmith runners use the same cache bucket.
+CI_REMOTE = {
     "KACHE_S3_BUCKET": "${{ vars.KACHE_BUCKET }}",
     "KACHE_S3_REGION": "${{ vars.KACHE_BUCKET_REGION }}",
     "KACHE_S3_ENDPOINT": "${{ vars.KACHE_BUCKET_ENDPOINT }}",
@@ -151,17 +143,15 @@ def workflow_env(workflow: str) -> str:
     return workflow.split("\njobs:\n", maxsplit=1)[0]
 
 
-def regional_remote(job: str) -> dict[str, str]:
-    """The settings of the cache bucket in the region of the job's runner."""
+def runner_remote(job: str) -> dict[str, str]:
+    """The cache settings for a supported CI runner."""
     runner = re.search(r"^    runs-on: (\S+)$", job, re.MULTILINE)
     if runner is None:
         raise AssertionError("a kache-backed job names its runner")
     label = runner.group(1)
-    if label.startswith("boat-"):
-        return EU_REMOTE
     if label.startswith(("ubuntu-", "blacksmith-")):
-        return US_REMOTE
-    raise AssertionError(f"no cache bucket serves the region of runner {label}")
+        return CI_REMOTE
+    raise AssertionError(f"no cache bucket serves runner {label}")
 
 
 class KacheWorkflowTests(unittest.TestCase):
@@ -205,7 +195,7 @@ class KacheWorkflowTests(unittest.TestCase):
                     manifest_key = environment.pop("KACHE_MANIFEST_KEY")
                     self.assertTrue(manifest_key.endswith("-${{ runner.os }}-${{ runner.arch }}"), manifest_key)
                     manifest_keys.append(manifest_key.replace("${{ github.job }}", name))
-                    self.assertEqual(environment, regional_remote(jobs[name]))
+                    self.assertEqual(environment, runner_remote(jobs[name]))
                     for earlier in steps[:setup]:
                         self.assertNotIn("KACHE_", earlier.text, earlier.name)
 
@@ -248,14 +238,14 @@ class KacheWorkflowTests(unittest.TestCase):
                     self.assertIn("            ${{ runner.temp }}/kache-build-report\n", steps[publish_index + 2].text)
         self.assertEqual(len(manifest_keys), len(set(manifest_keys)), manifest_keys)
 
-    def test_a_job_takes_the_bucket_of_its_runners_region(self) -> None:
-        self.assertEqual(regional_remote("  tests:\n    runs-on: boat-xlarge\n"), EU_REMOTE)
-        self.assertEqual(regional_remote("  book:\n    runs-on: ubuntu-24.04\n"), US_REMOTE)
-        self.assertEqual(regional_remote("  tests:\n    runs-on: blacksmith-16vcpu-ubuntu-2404\n"), US_REMOTE)
-        with self.assertRaisesRegex(AssertionError, "no cache bucket serves the region of runner self-hosted"):
-            regional_remote("  tests:\n    runs-on: self-hosted\n")
+    def test_supported_runners_use_the_ci_bucket(self) -> None:
+        self.assertEqual(runner_remote("  book:\n    runs-on: ubuntu-24.04\n"), CI_REMOTE)
+        self.assertEqual(runner_remote("  tests:\n    runs-on: blacksmith-8vcpu-ubuntu-2404\n"), CI_REMOTE)
+        self.assertEqual(runner_remote("  tests:\n    runs-on: blacksmith-16vcpu-ubuntu-2404\n"), CI_REMOTE)
+        with self.assertRaisesRegex(AssertionError, "no cache bucket serves runner self-hosted"):
+            runner_remote("  tests:\n    runs-on: self-hosted\n")
         with self.assertRaisesRegex(AssertionError, "names its runner"):
-            regional_remote("  tests:\n    runs-on: ${{ matrix.runner }}\n")
+            runner_remote("  tests:\n    runs-on: ${{ matrix.runner }}\n")
 
     def test_the_publication_step_records_a_failed_job_and_tolerates_a_missing_checkout(self) -> None:
         scenarios = job_steps(workflow_jobs(Path(".github/workflows/check.yaml").read_text())["scenarios-build"])
@@ -434,10 +424,10 @@ class KacheWorkflowTests(unittest.TestCase):
         self.assertIn("uses: docker/setup-buildx-action@v3", workflow)
         jobs = workflow_jobs(workflow)
         for build in ("build-arch", "build-diagnostic"):
-            for name, value in regional_remote(jobs[build]).items():
+            for name, value in runner_remote(jobs[build]).items():
                 with self.subTest(job=build, setting=name):
                     self.assertIn(f"{name}: {value}", jobs[build])
-        for name in EU_REMOTE:
+        for name in CI_REMOTE:
             # A local image build may give no remote: the settings pass through empty.
             self.assertIn(f'--build-arg "{name}=${{{name}:-}}"', justfile)
             self.assertNotIn(f"{name} is required", justfile)
@@ -511,14 +501,16 @@ class KacheWorkflowTests(unittest.TestCase):
         # stop it compiling: kache 1.2.1 did once kache-shims 1.2.2 was published.
         image_build = ImageBuild.read()
         instructions = image_build.builder_stage.replace("\\\n", " ").splitlines()
-        installs = [instruction for instruction in instructions if instruction.startswith("RUN cargo install")]
+        # The sizing owner starts the install with the compiler jobs it decides.
+        owner = "RUN build-parallelism cargo release-tools -- "
+        installs = [instruction for instruction in instructions if instruction.startswith(f"{owner}install")]
         self.assertEqual(len(installs), 1, installs)
-        install_command = installs[0].removeprefix("RUN ").split("&&")[0]
+        install_command = installs[0].removeprefix(owner).split("&&")[0]
         arguments = shlex.split(install_command)
-        self.assertEqual(arguments[:3], ["cargo", "install", "--locked"])
+        self.assertEqual(arguments[:2], ["install", "--locked"])
 
         pins = {}
-        for package in arguments[3:]:
+        for package in arguments[2:]:
             name, _, version = package.partition("@")
             pin = re.fullmatch(r"\$\{(?P<argument>[A-Z_]+_VERSION)\}", version)
             self.assertIsNotNone(pin, package)
@@ -570,21 +562,45 @@ def run_step(script: str, working_directory: Path, environment: dict[str, str]) 
     )
 
 
-def run_cli(arguments: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+# The size the tests give the volume below kache's store, and the quarter of it the store may hold.
+# No test compares with the size of the disk it runs on: on a shared host, other builds can change
+# what that disk reports between the setup's reading and the test's own.
+VOLUME_BYTES = 520 * 1024**3
+VOLUME_BUDGET = "130GiB"
+# Runs the script its second argument names as its own program, on volumes of the size its first
+# argument gives. As in `known_volume`, the live measurement still refuses a missing directory.
+ON_A_KNOWN_VOLUME = r'''
+import runpy
+import shutil
+import sys
+
+measure = shutil.disk_usage
+volume_bytes = int(sys.argv[1])
+shutil.disk_usage = lambda path: measure(path)._replace(total=volume_bytes)
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+
+
+def known_volume() -> contextlib.AbstractContextManager[object]:
+    """Gives every volume this process measures the size VOLUME_BYTES. The live measurement still
+    runs, so a directory that does not exist is still refused."""
+    measure = shutil.disk_usage
+    return mock.patch("shutil.disk_usage", lambda path: measure(path)._replace(total=VOLUME_BYTES))
+
+
+def run_cli(
+    arguments: list[str], environment: dict[str, str], volume_bytes: int | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run the script as its own program, on volumes of `volume_bytes` when a size is given."""
+    launcher = [] if volume_bytes is None else ["-c", ON_A_KNOWN_VOLUME, str(volume_bytes)]
     return subprocess.run(
-        [sys.executable, "scripts/kache_remote.py", *arguments],
+        [sys.executable, *launcher, "scripts/kache_remote.py", *arguments],
         capture_output=True,
         env=isolated(environment),
         text=True,
         check=False,
     )
-
-
-def quarter_of_volume_gib(path: Path) -> int:
-    """A quarter of the volume holding `path`, in whole GiB rounded half up, and at least 5."""
-    volume = shutil.disk_usage(path).total
-    quarter_mib = volume // 4 // 1024**2
-    return max((quarter_mib + 512) // 1024, 5)
 
 
 class RemoteConfigurationTests(unittest.TestCase):
@@ -593,17 +609,17 @@ class RemoteConfigurationTests(unittest.TestCase):
             config = Path(directory) / "nested" / "kache.toml"
             # The cache directory does not exist yet: its budget comes from the volume it will be on.
             cache = Path(directory) / "home" / ".cache" / "kache"
-            result = run_cli(["configure", str(config)], REMOTE_ENVIRONMENT | {"KACHE_CACHE_DIR": str(cache)})
+            environment = REMOTE_ENVIRONMENT | {"KACHE_CACHE_DIR": str(cache)}
+            result = run_cli(["configure", str(config)], environment, volume_bytes=VOLUME_BYTES)
             self.assertEqual(result.returncode, 0, result.stderr)
             parsed = tomllib.loads(config.read_text())
             mode = stat.S_IMODE(config.stat().st_mode)
-            budget = quarter_of_volume_gib(Path(directory))
 
         self.assertEqual(
             parsed,
             {
                 "cache": {
-                    "local_max_size": f"{budget}GiB",
+                    "local_max_size": VOLUME_BUDGET,
                     "index_mode": "off",
                     "remote": {
                         "type": "s3",
@@ -649,12 +665,11 @@ class RemoteConfigurationTests(unittest.TestCase):
     def test_configure_without_any_remote_setting_writes_only_the_store(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "kache.toml"
-            result = run_cli(["configure", str(config)], {"KACHE_CACHE_DIR": directory})
+            result = run_cli(["configure", str(config)], {"KACHE_CACHE_DIR": directory}, volume_bytes=VOLUME_BYTES)
             self.assertEqual(result.returncode, 0, result.stderr)
             parsed = tomllib.loads(config.read_text())
-            budget = quarter_of_volume_gib(Path(directory))
 
-        self.assertEqual(parsed, {"cache": {"local_max_size": f"{budget}GiB", "index_mode": "off"}})
+        self.assertEqual(parsed, {"cache": {"local_max_size": VOLUME_BUDGET, "index_mode": "off"}})
 
     def test_a_remote_needs_every_setting_once_any_is_given(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1455,6 +1470,7 @@ class StorePreparationTests(unittest.TestCase):
 
 class StartTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(known_volume())
         self.directory = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.directory)], check=True))
         self.runner_temp = self.directory / "runner-temp"
@@ -1503,7 +1519,7 @@ class StartTests(unittest.TestCase):
         )
         written = tomllib.loads(configuration.read_text())["cache"]
         self.assertEqual(written["remote"]["bucket"], "kache-ci")
-        self.assertEqual(written["local_max_size"], f"{quarter_of_volume_gib(self.directory)}GiB")
+        self.assertEqual(written["local_max_size"], VOLUME_BUDGET)
         started = kache.calls()[0]
         self.assertEqual(started["argv"], ["daemon", "start"])
         self.assertEqual(
@@ -1629,7 +1645,7 @@ class StartTests(unittest.TestCase):
                 self.assertIn(message, errors.getvalue())
         written = tomllib.loads(configuration.read_text())["cache"]
         self.assertEqual(written["remote"]["prefix"], "artifacts")
-        self.assertEqual(written["local_max_size"], f"{quarter_of_volume_gib(self.directory)}GiB")
+        self.assertEqual(written["local_max_size"], VOLUME_BUDGET)
 
     def test_the_command_line_reports_configuration_and_start_failures(self) -> None:
         kache = FakeKache(self.directory, {"daemon_start_status": 1})

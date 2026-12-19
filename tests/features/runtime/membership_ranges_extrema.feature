@@ -25,10 +25,9 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         id STRING,
         open BOOL,
         settled BOOL,
-        known_region BOOL OPTIONAL,
-        foreign_region BOOL OPTIONAL,
-        membership_unknown BOOL,
-        exclusion_unknown BOOL,
+        known_region BOOL,
+        foreign_region BOOL,
+        known_or_unassigned BOOL,
         in_nothing BOOL,
         outside_nothing BOOL,
         urgent BOOL,
@@ -63,25 +62,24 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
               settled = input.status NOT IN ('open', 'held'),
               known_region = input.region IN ('eu', 'us'),
               foreign_region = input.region NOT IN ('eu', 'us'),
-              membership_unknown = is_null(input.region IN ('eu', 'us')),
-              exclusion_unknown = is_null(input.region NOT IN ('eu', 'us')),
+              known_or_unassigned = input.region IN ('eu', 'us', NULL),
               in_nothing = input.region IN (),
               outside_nothing = input.region NOT IN (),
-              urgent = input.priority IN (1 AS I32, -1 AS I32, 2 AS I32),
+              urgent = input.priority IN (CAST::< I32 >(1), -CAST::< I32 >(1), CAST::< I32 >(2)),
               within_limits = input.weight BETWEEN input.low AND input.high,
               outside_band = input.weight NOT BETWEEN 10.0 AND 20.0,
               same_region = input.region IS NOT DISTINCT FROM input.home_region,
               moved = input.region IS DISTINCT FROM input.home_region,
-              zero_or_half = input.reading AS F64 IN (0.0, 1.5),
+              zero_or_half = PARSE::< F64 >(input.reading) IN (0.0, 1.5),
               catalogued = input.code IN (
                 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009,
                 1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019,
                 1020, 1021, 1022, 1023, 1024, 1025, 1026, 1027, 1028, 1029,
                 1030, 1031, 1032, 1033, 1034, 1035, 1036, 1037, 1038, 1039
               ),
-              launch_day = input.shipped AS DATETIME IN (
-                '2026-01-01T00:00:00Z' AS DATETIME,
-                '2026-01-02T00:00:00Z' AS DATETIME
+              launch_day = PARSE::< DATETIME >(input.shipped) IN (
+                PARSE::< DATETIME >('2026-01-01T00:00:00Z'),
+                PARSE::< DATETIME >('2026-01-02T00:00:00Z')
               )
           FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION shipment_facts_subscription TO shipment_facts;
@@ -93,10 +91,10 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
       """
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      "id":"open-eu" | "open":true | "settled":false | "known_region":true | "foreign_region":false | "membership_unknown":false | "exclusion_unknown":false | "in_nothing":false | "outside_nothing":true | "urgent":true | "within_limits":true | "outside_band":false | "same_region":true | "moved":false | "zero_or_half":true | "catalogued":true | "launch_day":true
-      "id":"held-unknown" | "open":true | "settled":false | "membership_unknown":true | "exclusion_unknown":true | "in_nothing":false | "outside_nothing":true | "urgent":false | "within_limits":false | "outside_band":true | "same_region":true | "moved":false | "zero_or_half":false | "catalogued":false | "launch_day":false
-      "id":"closed-moved" | "open":false | "settled":true | "known_region":true | "foreign_region":false | "membership_unknown":false | "exclusion_unknown":false | "in_nothing":false | "outside_nothing":true | "urgent":true | "within_limits":true | "outside_band":false | "same_region":false | "moved":true | "zero_or_half":true | "catalogued":true | "launch_day":true
-      "id":"foreign" | "open":false | "settled":true | "known_region":false | "foreign_region":true | "membership_unknown":false | "exclusion_unknown":false | "in_nothing":false | "outside_nothing":true | "urgent":true | "within_limits":false | "outside_band":true | "same_region":false | "moved":true | "zero_or_half":false | "catalogued":false | "launch_day":false
+      "id":"open-eu" | "open":true | "settled":false | "known_region":true | "foreign_region":false | "known_or_unassigned":true | "in_nothing":false | "outside_nothing":true | "urgent":true | "within_limits":true | "outside_band":false | "same_region":true | "moved":false | "zero_or_half":true | "catalogued":true | "launch_day":true
+      "id":"held-unknown" | "open":true | "settled":false | "known_region":false | "foreign_region":true | "known_or_unassigned":true | "in_nothing":false | "outside_nothing":true | "urgent":false | "within_limits":false | "outside_band":true | "same_region":true | "moved":false | "zero_or_half":false | "catalogued":false | "launch_day":false
+      "id":"closed-moved" | "open":false | "settled":true | "known_region":true | "foreign_region":false | "known_or_unassigned":true | "in_nothing":false | "outside_nothing":true | "urgent":true | "within_limits":true | "outside_band":false | "same_region":false | "moved":true | "zero_or_half":true | "catalogued":true | "launch_day":true
+      "id":"foreign" | "open":false | "settled":true | "known_region":false | "foreign_region":true | "known_or_unassigned":false | "in_nothing":false | "outside_nothing":true | "urgent":true | "within_limits":false | "outside_band":true | "same_region":false | "moved":true | "zero_or_half":false | "catalogued":false | "launch_day":false
       """
 
     Examples:
@@ -236,12 +234,12 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
               bottom = least(input.first, input.second, input.third),
               top_known = greatest(input.first, input.second),
               top_unknown = is_null(greatest(input.first, input.second)),
-              nan_top = is_nan(greatest(input.third, input.reading AS F64)),
-              nan_bottom = is_nan(least(input.third, input.reading AS F64)),
+              nan_top = is_nan(greatest(input.third, PARSE::< F64 >(input.reading))),
+              nan_bottom = is_nan(least(input.third, PARSE::< F64 >(input.reading))),
               zero_tie = greatest(-0.0, 0.0),
-              clamped = clamp(input.third, input.low AS F64, input.high AS F64),
+              clamped = clamp(input.third, PARSE::< F64 >(input.low), PARSE::< F64 >(input.high)),
               first_label = least(input.label_a, input.label_b),
-              latest = greatest(input.seen_a AS DATETIME, input.seen_b AS DATETIME),
+              latest = greatest(PARSE::< DATETIME >(input.seen_a), PARSE::< DATETIME >(input.seen_b)),
               any_active = greatest(input.active, FALSE),
               capped = clamp(input.salary, 0.0, 100000.0)
           FLUSH IMMEDIATE
@@ -419,7 +417,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         INPUTS {
           "value" <tensor_type>[] = CASE
             WHEN input.band IN ('low', 'mid')
-              AND input.value BETWEEN (0.0 AS F32) AND (10.0 AS F32) THEN input.value
+              AND input.value BETWEEN (CAST::< F32 >(0.0)) AND (CAST::< F32 >(10.0)) THEN input.value
             ELSE input.fallback
           END
         }
@@ -486,14 +484,14 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
               amount = input.weight
           FLUSH IMMEDIATE;
       """
-    And these Plexus commands fail with "IN set element 2 is NULL"
+    And these Plexus commands fail with "binary operator Eq requires matching operand types, found Utf8 and Int32"
       """
-      CREATE JUNCTION null_member
+      CREATE JUNCTION incompatible_equality
         FROM samples
         UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
-              flag = input.status IN ('open', NULL),
+              flag = input.status = input.priority,
               amount = input.weight
           FLUSH IMMEDIATE;
       """
@@ -515,7 +513,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
-              flag = input.small IN (255 AS U8, 300 AS U8),
+              flag = input.small IN (CAST::< U8 >(255), CAST::< U8 >(300)),
               amount = input.weight
           FLUSH IMMEDIATE;
       """
@@ -619,8 +617,8 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         UNPARAMETRIZED
         USING MATERIALIZED STATE latest_verdicts DEFAULT {
           id = 'none',
-          flag = ('2026-01-01T00:00:00Z' AS DATETIME)
-            BETWEEN ('2025-01-01T00:00:00Z' AS DATETIME) AND now(),
+          flag = (PARSE::< DATETIME >('2026-01-01T00:00:00Z'))
+            BETWEEN (PARSE::< DATETIME >('2025-01-01T00:00:00Z')) AND now(),
           amount = 0.0
         }
         TO verdicts

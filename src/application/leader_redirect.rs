@@ -32,6 +32,29 @@ use super::{
     model_mutation::command_error,
     session_service::SessionServiceImpl,
 };
+use crate::cluster::ClusterHandle;
+
+impl NodeLocation {
+    /// A node's location, with the endpoints discovery has established for it.
+    pub(in crate::application) async fn discovered(
+        cluster: &ClusterHandle,
+        node: ClusterNodeName,
+    ) -> Self {
+        let advertised = cluster.live_node(&node).await;
+        let Some(advertised) = advertised else {
+            return Self {
+                node,
+                grpc_url: None,
+                web_console_url: None,
+            };
+        };
+        Self {
+            node,
+            grpc_url: advertised.client_url,
+            web_console_url: advertised.console_url,
+        }
+    }
+}
 
 impl SessionServiceImpl {
     /// A node's location, with the endpoints discovery has established for it.
@@ -39,19 +62,7 @@ impl SessionServiceImpl {
         &self,
         node: ClusterNodeName,
     ) -> NodeLocation {
-        let advertised = self.inner.cluster.live_node(&node).await;
-        let Some(advertised) = advertised else {
-            return NodeLocation {
-                node,
-                grpc_url: None,
-                web_console_url: None,
-            };
-        };
-        NodeLocation {
-            node,
-            grpc_url: advertised.client_url,
-            web_console_url: advertised.console_url,
-        }
+        NodeLocation::discovered(&self.inner.cluster, node).await
     }
 
     /// Where a request that needs the leader goes instead, given what this node observes about
@@ -66,6 +77,7 @@ impl SessionServiceImpl {
             }
             LeadershipObservation::NoLeader => LeaderRedirect::NoLeader,
             LeadershipObservation::UnconfirmedLease { term } => {
+                self.inner.leadership.write_refused(term);
                 LeaderRedirect::UnconfirmedLease { term }
             }
         }

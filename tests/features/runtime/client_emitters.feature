@@ -322,7 +322,6 @@ Feature: Client emitters
       """
       consumers: 1
       forwarded consumers: 1
-      forwarded credit: 8388608 bytes
       """
     When client "app" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64"
     And producer "input" submits batch "before relocation" with rows
@@ -546,7 +545,7 @@ Feature: Client emitters
       | 3            |
 
   @client_emitter
-  Scenario Outline: An ACK timeout revokes a reference and redelivers unchanged output
+  Scenario Outline: An ACK timeout ends the consumer, and its reopened consumer receives the unchanged output again
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -573,13 +572,15 @@ Feature: Client emitters
       | id  | amount |
       | o-5 | 5      |
     And consumer "output" reads output batch "first attempt"
-    And consumer "output" reads output batch "second attempt"
-    Then output batches "first attempt" and "second attempt" retain one identity with distinct attempts
-    And output batch "first attempt" has a stale acknowledgement reference
-    And within "30s" the leader node describes emitter "app_output" with
+    # The application holds the batch past ACK TIMEOUT, so the emitter takes it back and
+    # disconnects the consumer rather than offering the batch to it again.
+    Then within "30s" the leader node describes emitter "app_output" with
       """
       retries: 1
       """
+    And consumer "output" reports an attachment interruption
+    When consumer "output" reads output batch "second attempt"
+    Then output batches "first attempt" and "second attempt" retain one identity with distinct attempts
     When output batch "second attempt" is acknowledged
     Then batch "timed input" completes
 
@@ -587,6 +588,99 @@ Feature: Client emitters
       | cluster_size |
       | 1            |
       | 3            |
+
+  @client_emitter
+  Scenario: On the emitter's node, an ACK timeout drops the batch waiting in the consumer's line with the consumer
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a 1 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA incoming (id STRING, amount I64);
+      CREATE SCHEMA outgoing (id STRING, cents I64);
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE CLIENT CONSUMER EMITTER app_output FROM orders
+        TO SCHEMA outgoing
+          MODE ACK PARALLEL MAX 2 ACK TIMEOUT 2s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT id SET cents = input.amount * 100
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      START;
+      """
+    And client "app" is connected to the leader node
+    When client "app" opens consumer "output" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "app" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64"
+    And producer "input" submits batch "timed input" with rows
+      | id  | amount |
+      | o-5 | 5      |
+      | o-6 | 6      |
+    # Each row is its own batch. The application holds the first past ACK TIMEOUT and never reads
+    # the second, which waits in its consumer's line.
+    And consumer "output" reads output batch "held attempt"
+    Then within "30s" the leader node describes emitter "app_output" with
+      """
+      retries: 2
+      """
+    # The emitter disconnected the consumer and took both batches back, so the next read reports
+    # the interruption rather than the batch that waited, and a later read reopens the consumer.
+    And consumer "output" reports an attachment interruption
+    When consumer "output" reads output batch "first again"
+    And consumer "output" reads output batch "second again"
+    And output batch "first again" is acknowledged
+    And output batch "second again" is acknowledged
+    Then batch "timed input" completes
+
+  @client_emitter
+  Scenario: Through another node, an ACK timeout ends the consumer, and its reopened consumer receives the unchanged output again
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA incoming (id STRING, amount I64);
+      CREATE SCHEMA outgoing (id STRING, cents I64);
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE CLIENT CONSUMER EMITTER app_output FROM orders
+        TO SCHEMA outgoing
+          MODE ACK SEQUENTIAL ACK TIMEOUT 2s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT id SET cents = input.amount * 100
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      START;
+      """
+    Then the current leader node is saved as placeholder "entry"
+    And a node other than placeholder "entry" is saved as placeholder "owner"
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE EMITTER app_output ONTO NODE {{owner}} IGNORE PREFERENCES;
+      """
+    Then within "30s" node "{{entry}}" eventually reports scheduled "emitter" "app_output" owner equals placeholder "owner"
+    Given client "app" is connected to node "{{entry}}"
+    When client "app" opens consumer "output" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "app" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64"
+    And producer "input" submits batch "timed input" with rows
+      | id  | amount |
+      | o-5 | 5      |
+    And consumer "output" reads output batch "first attempt"
+    # The node serving the consumer has asked for the next delivery, which the emitter never assigns
+    # to this consumer: the ACK timeout ends it on the emitter's node, and the end reaches the
+    # serving node as the stream's end.
+    Then within "30s" the leader node describes emitter "app_output" with
+      """
+      retries: 1
+      """
+    And consumer "output" reports an attachment interruption
+    When consumer "output" reads output batch "second attempt"
+    Then output batches "first attempt" and "second attempt" retain one identity with distinct attempts
+    When output batch "second attempt" is acknowledged
+    Then batch "timed input" completes
 
   @client_emitter
   Scenario Outline: Application rejection finishes the batch through the error arms
@@ -902,13 +996,14 @@ Feature: Client emitters
       | 1            | client "first"            | client "second"            |
       | 3            | WebSocket session "first" | WebSocket session "second" |
 
-  # A consumer served through another node holds its whole window in that node's bulk pool while it
-  # is open, so that relaying a delivery never waits for memory. The pool is set to the 32 MiB of a
-  # 1 GiB node, four default 8 MiB windows: the next such consumer's open waits for one of them to
-  # close, instead of being refused. The scenario sets the pool rather than the node's memory, whose
+  # A consumer served through another node sets nothing aside on that node, its serving node: the
+  # serving node asks the emitter's node for one delivery at a time and holds at most one its
+  # client has not read. The bulk pool is set to the 32 MiB of a 1 GiB node, which four default
+  # 8 MiB windows of such consumers once filled, so that a fifth consumer waited for one of them to
+  # close; it now opens at once. The scenario sets the pool rather than the node's memory, whose
   # memory-pressure watermark in-process nodes would compare with the whole test process.
   @client_emitter
-  Scenario: A consumer served through another node waits at open while that node's bulk pool holds four windows, and opens and receives once one closes
+  Scenario: Five consumers served through another node open at once where four once filled its bulk pool, and the last one receives
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And node-1 starts with execution-bulk-memory-bytes = 32MiB
@@ -947,21 +1042,14 @@ Feature: Client emitters
     And client "first" opens consumer "two" on emitter "app_output" expecting fields "id STRING, cents I64"
     And client "first" opens consumer "three" on emitter "app_output" expecting fields "id STRING, cents I64"
     And client "first" opens consumer "four" on emitter "app_output" expecting fields "id STRING, cents I64"
-    Then within "30s" the leader node describes emitter "app_output" with
-      """
-      forwarded consumers: 4
-      forwarded credit: 33554432 bytes
-      """
-    When client "second" starts opening consumer "fifth" on emitter "app_output" expecting fields "id STRING, cents I64"
-    Then the open of consumer "fifth" is still waiting
-    When consumer "one" closes
+    And client "second" starts opening consumer "fifth" on emitter "app_output" expecting fields "id STRING, cents I64"
     And consumer "fifth" finishes opening
     Then within "30s" the leader node describes emitter "app_output" with
       """
-      forwarded consumers: 4
-      forwarded credit: 33554432 bytes
+      forwarded consumers: 5
       """
-    When consumer "two" closes
+    When consumer "one" closes
+    And consumer "two" closes
     And consumer "three" closes
     And consumer "four" closes
     And client "second" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64"
@@ -973,12 +1061,12 @@ Feature: Client emitters
     When output batch "received by the fifth" is acknowledged
     Then batch "for the fifth" completes
 
-  # A consumer open runs on its session's ordered lane, and the session's end waits for that lane.
-  # An open that waits for room in its serving node's bulk pool is withdrawn when its session's
-  # connection ends, so the session ends at once and the open takes no window. The pool is set to
-  # the 32 MiB of a 1 GiB node, which four default windows fill.
+  # A consumer open runs on its session's ordered lane, so a request the client sends after it is
+  # served once the open is. An open through another node sets nothing aside there and never waits
+  # for memory, so a command sent right after it is answered at once, while four consumers of the
+  # same node hold what was once all its 32 MiB bulk pool could give them.
   @client_emitter
-  Scenario: A session whose connection ends while its consumer's open waits for the serving node's bulk pool ends there at once
+  Scenario: A command sent after a consumer open through another node is answered while four consumers hold that node
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And node-1 starts with execution-bulk-memory-bytes = 32MiB
@@ -1006,33 +1094,202 @@ Feature: Client emitters
       """
     Then within "30s" node "{{entry}}" eventually reports scheduled "emitter" "app_output" owner equals placeholder "owner"
     Given client "first" is connected to node "{{entry}}"
-    And WebSocket session "second" is connected to node "{{entry}}"
+    And client "second" is connected to node "{{entry}}"
     When client "first" opens consumer "one" on emitter "app_output" expecting fields "id STRING, cents I64"
     And client "first" opens consumer "two" on emitter "app_output" expecting fields "id STRING, cents I64"
     And client "first" opens consumer "three" on emitter "app_output" expecting fields "id STRING, cents I64"
     And client "first" opens consumer "four" on emitter "app_output" expecting fields "id STRING, cents I64"
-    Then node "{{entry}}" observability metric "nervix_sessions" with labels eventually equals 1
+    And client "second" starts opening consumer "fifth" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "second" begins executing these Plexus commands in the background
       """
-      transport="console"
+      DESCRIBE EMITTER app_output;
       """
-    When WebSocket session "second" starts opening consumer "fifth" on emitter "app_output" expecting fields "id STRING, cents I64"
-    Then node "{{entry}}" observability metric "nervix_session_requests_total" with labels eventually equals 1
+    Then within "10s" the background Plexus execution reaches a successful outcome
+    When consumer "fifth" finishes opening
+
+  # The Rust client finishes a consumer open on a task of its own, which keeps its session until the
+  # open is answered. An open through another node is answered without waiting for memory, so an
+  # application that drops its client right after such an open ends its session at once, while four
+  # consumers of the same node hold what was once all its 32 MiB bulk pool could give them. The
+  # serving node is a follower, so the only native sessions it counts are the two clients'.
+  @client_emitter
+  Scenario: An application that drops its client right after a consumer open through another node ends its session at once
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And node-1 starts with execution-bulk-memory-bytes = 32MiB
+    And node-2 starts with execution-bulk-memory-bytes = 32MiB
+    And node-3 starts with execution-bulk-memory-bytes = 32MiB
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
       """
-      request="open_emitter"
-      transport="console"
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA incoming (id STRING, amount I64);
+      CREATE SCHEMA outgoing (id STRING, cents I64);
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
+      CREATE CLIENT CONSUMER EMITTER app_output FROM orders
+        TO SCHEMA outgoing
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT id SET cents = input.amount * 100
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      START;
       """
-    When WebSocket session "second" goes away while consumer "fifth" is still opening
-    Then node "{{entry}}" observability metric "nervix_sessions" with labels eventually equals 0
+    Then the current leader node is saved as placeholder "leader"
+    And a node other than placeholder "leader" is saved as placeholder "entry"
+    And a node other than placeholder "entry" is saved as placeholder "owner"
+    When these Plexus commands are executed on the leader node
       """
-      transport="console"
+      RELOCATE EMITTER app_output ONTO NODE {{owner}} IGNORE PREFERENCES;
       """
-    When consumer "one" closes
-    And client "first" opens consumer "five" on emitter "app_output" expecting fields "id STRING, cents I64"
-    Then within "30s" the leader node describes emitter "app_output" with
+    Then within "30s" node "{{entry}}" eventually reports scheduled "emitter" "app_output" owner equals placeholder "owner"
+    Given client "first" is connected to node "{{entry}}"
+    And client "second" is connected to node "{{entry}}"
+    When client "first" opens consumer "one" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "first" opens consumer "two" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "first" opens consumer "three" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "first" opens consumer "four" on emitter "app_output" expecting fields "id STRING, cents I64"
+    Then within "30s" node "{{entry}}" observability metric "nervix_sessions" with labels eventually equals 2
       """
-      forwarded consumers: 4
-      forwarded credit: 33554432 bytes
+      transport="grpc"
       """
+    When client "second" starts opening consumer "fifth" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "second" goes away without waiting for consumer "fifth" to open
+    Then within "10s" node "{{entry}}" observability metric "nervix_sessions" with labels eventually equals 1
+      """
+      transport="grpc"
+      """
+
+  # Idle consumers served through another node set nothing aside on that node, so its backups,
+  # restores, state copies and uploads never wait for them. Four default windows once filled the
+  # 32 MiB bulk pool of a 1 GiB node, here the leader, where a backup requested through that node
+  # stages its archive in pieces it charges to the pool.
+  @client_emitter
+  Scenario: A backup through a node that serves four idle consumers of an emitter on another node stages its archive at once
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And node-1 starts with execution-bulk-memory-bytes = 32MiB
+    And node-2 starts with execution-bulk-memory-bytes = 32MiB
+    And node-3 starts with execution-bulk-memory-bytes = 32MiB
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA incoming (id STRING, amount I64);
+      CREATE SCHEMA outgoing (id STRING, cents I64);
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
+      CREATE CLIENT CONSUMER EMITTER app_output FROM orders
+        TO SCHEMA outgoing
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT id SET cents = input.amount * 100
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      START;
+      """
+    Then the current leader node is saved as placeholder "entry"
+    And a node other than placeholder "entry" is saved as placeholder "owner"
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE EMITTER app_output ONTO NODE {{owner}} IGNORE PREFERENCES;
+      """
+    Then within "30s" node "{{entry}}" eventually reports scheduled "emitter" "app_output" owner equals placeholder "owner"
+    Given client "first" is connected to node "{{entry}}"
+    When client "first" opens consumer "one" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "first" opens consumer "two" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "first" opens consumer "three" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "first" opens consumer "four" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And the CLI begins backing up "domain {{domain}} --without-state" from node "{{entry}}" into "beside-consumers.nvxb" in the background
+    Then within "30s" the background CLI backup finishes
+    And the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+
+  # A consumer whose client does not read holds back only its own stream. Its serving node holds at
+  # most one delivery the client has not read and asks the emitter's node for no other, while it
+  # keeps reading every consumer stream, so the deliveries of another consumer between the same two
+  # nodes keep moving. Each of five consumers that do not read, on two sessions whose consumer
+  # windows each stay within a session's 32 MiB, is handed a delivery larger than a stream's whole
+  # HTTP/2 receive window; together they are more than a connection's window holds.
+  # Their emitter sends one message per delivery, keeps several attempts outstanding and waits long
+  # for an answer, so each is handed one delivery and none is revoked meanwhile. The five messages
+  # come in one batch: an emitter that waits for its application's ACK takes the next batch of its
+  # relay only once every message of the one before is confirmed.
+  @client_emitter
+  Scenario: Consumers served through another node that do not read hold back no other consumer between the same nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And node-1 starts with execution-bulk-memory-bytes = 32MiB
+    And node-2 starts with execution-bulk-memory-bytes = 32MiB
+    And node-3 starts with execution-bulk-memory-bytes = 32MiB
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA incoming (id STRING, amount I64);
+      CREATE SCHEMA tenant_incoming (id STRING, amount I64, tenant STRING);
+      CREATE SCHEMA outgoing (id STRING, cents I64);
+      CREATE RELAY idle_orders SCHEMA tenant_incoming UNPARAMETRIZED;
+      CREATE RELAY read_orders SCHEMA incoming UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR idle_in
+        FROM SCHEMA tenant_incoming
+          MODE ACK PARALLEL MAX 8 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND
+        TIMESTAMP NOW
+        TO idle_orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE CLIENT PRODUCER INGESTOR read_in
+        FROM SCHEMA incoming
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND
+        TIMESTAMP NOW
+        TO read_orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE CLIENT CONSUMER EMITTER idle_output FROM idle_orders
+        TO SCHEMA outgoing
+          MODE ACK PARALLEL MAX 8 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT id SET cents = input.amount * 100
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      CREATE CLIENT CONSUMER EMITTER read_output FROM read_orders
+        TO SCHEMA outgoing
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT id SET cents = input.amount * 100
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
+      START;
+      """
+    Then the current leader node is saved as placeholder "entry"
+    And a node other than placeholder "entry" is saved as placeholder "owner"
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE EMITTER idle_output ONTO NODE {{owner}} IGNORE PREFERENCES;
+      RELOCATE EMITTER read_output ONTO NODE {{owner}} IGNORE PREFERENCES;
+      """
+    Then within "30s" node "{{entry}}" eventually reports scheduled "emitter" "idle_output" owner equals placeholder "owner"
+    And within "30s" node "{{entry}}" eventually reports scheduled "emitter" "read_output" owner equals placeholder "owner"
+    Given client "idle" is connected to node "{{entry}}"
+    And client "also idle" is connected to node "{{entry}}"
+    And client "reading" is connected to node "{{entry}}"
+    When client "idle" opens consumer "idle-1" on emitter "idle_output" expecting fields "id STRING, cents I64"
+    And client "idle" opens consumer "idle-2" on emitter "idle_output" expecting fields "id STRING, cents I64"
+    And client "idle" opens consumer "idle-3" on emitter "idle_output" expecting fields "id STRING, cents I64"
+    And client "idle" opens consumer "idle-4" on emitter "idle_output" expecting fields "id STRING, cents I64"
+    And client "also idle" starts opening consumer "idle-5" on emitter "idle_output" expecting fields "id STRING, cents I64"
+    And consumer "idle-5" finishes opening
+    And client "reading" opens consumer "reader" on emitter "read_output" expecting fields "id STRING, cents I64"
+    And client "idle" opens producer "idle input" on ingestor "idle_in" expecting fields "id STRING, amount I64, tenant STRING"
+    And producer "idle input" submits 5 interleaved rows with 100000-byte ids as batch "large"
+    Then within "30s" the leader node describes emitter "idle_output" with
+      """
+      forwarded retained batches: 5
+      """
+    When client "reading" opens producer "read input" on ingestor "read_in" expecting fields "id STRING, amount I64"
+    And producer "read input" submits batch "read 1" with rows
+      | id  | amount |
+      | r-1 | 1      |
+    And consumer "reader" reads output batch "first read"
+    Then output batch "first read" contains id "r-1" and cents 100
+    When output batch "first read" is acknowledged
+    Then batch "read 1" completes
+    When producer "read input" submits batch "read 2" with rows
+      | id  | amount |
+      | r-2 | 2      |
+    And consumer "reader" reads output batch "second read"
+    Then output batch "second read" contains id "r-2" and cents 200
+    When output batch "second read" is acknowledged
+    Then batch "read 2" completes
 
   @client_emitter
   Scenario: A killed client emitter owner restarts with a fresh consumer endpoint

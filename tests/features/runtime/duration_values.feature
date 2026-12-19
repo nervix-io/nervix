@@ -25,6 +25,8 @@ Feature: Duration values
         second_step DURATION OPTIONAL,
         longest_step DURATION OPTIONAL,
         later_steps <duration_list>,
+        third_step <duration_list>,
+        upper_bound <duration_list>,
         all_steps <duration_list>,
         quick BOOL,
         bounded BOOL,
@@ -61,7 +63,9 @@ Feature: Duration values
               first_step = first(output.steps),
               second_step = nth(output.steps, 1),
               longest_step = max(output.steps),
-              later_steps = slice(output.steps, 1, 2),
+              later_steps = list_range(output.steps, 1, 2),
+              third_step = list_range(output.steps, 2, 1),
+              upper_bound = list_range(output.bounds, 1, 9223372036854775807),
               all_steps = concat(output.steps, vec(1500ms)),
               quick = output.wait < 1m,
               bounded = coalesce(output.retry, 5s) BETWEEN 1s AND 10s,
@@ -88,7 +92,7 @@ Feature: Duration values
       """
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      key={"tenant":"acme"} | "id":"a1" | "wait":"30s" | "steps":["1s","1s 500ms","2m"] | "bounds":["1d","1d 12h"] | "step_count":3 | "first_step":"1s" | "second_step":"1s 500ms" | "longest_step":"2m" | "later_steps":["1s 500ms","2m"] | "all_steps":["1s","1s 500ms","2m","1s 500ms"] | "quick":true | "bounded":true | "listed":true | "has_step":true | "changed":false | "floor":"1m" | "clamped":"1m"
+      key={"tenant":"acme"} | "id":"a1" | "wait":"30s" | "steps":["1s","1s 500ms","2m"] | "bounds":["1d","1d 12h"] | "step_count":3 | "first_step":"1s" | "second_step":"1s 500ms" | "longest_step":"2m" | "later_steps":["1s 500ms","2m"] | "third_step":["2m"] | "upper_bound":["1d 12h"] | "all_steps":["1s","1s 500ms","2m","1s 500ms"] | "quick":true | "bounded":true | "listed":true | "has_step":true | "changed":false | "floor":"1m" | "clamped":"1m"
       key={"tenant":"beta"} | "id":"b1" | "wait":"1h 30m" | "quick":false | "bounded":true | "listed":false | "changed":true | "floor":"1h 30m" | "clamped":"1h" | "unless_default":"1h 30m"
       key={"tenant":"acme"} | "id":"a2" | "wait":"30s" | "retry":"250ms" | "bounded":false | "listed":true
       key={"tenant":"beta"} | "id":"b2" | "wait":"30s" | "quick":true | "bounded":true
@@ -193,8 +197,9 @@ Feature: Duration values
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
           FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE IF NOT EXISTS SCHEMA first_per_wait_key (wait DURATION);
       CREATE DEDUPLICATOR first_per_wait FROM timed_requests
-        DEDUPLICATE ON input.wait
+        DEDUPLICATE ON SCHEMA first_per_wait_key INHERIT wait
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO first_waits INHERIT ALL FLUSH IMMEDIATE;
@@ -419,10 +424,10 @@ Feature: Duration values
       """
 
     Examples:
-      | cluster_size | target       | assignment                | diagnostic                                                   |
-      | 1            | timed_events | wait = 1y                 | duration unit 'y' has no fixed length                        |
-      | 3            | timed_events | wait = 2M                 | duration unit 'M' has no fixed length                        |
-      | 1            | timed_events | wait = 1w                 | a DURATION literal takes the units ns, us, ms, s, m, h and d |
-      | 3            | timed_events | wait = 106752d            | does not fit a DURATION                                      |
-      | 1            | timed_events | wait = 30 AS DURATION     | converts to no other type                                    |
-      | 3            | plain_events | count = input.wait AS I64 | converts to no other type                                    |
+      | cluster_size | target       | assignment                        | diagnostic                                                   |
+      | 1            | timed_events | wait = 1y                         | duration unit 'y' has no fixed length                        |
+      | 3            | timed_events | wait = 2M                         | duration unit 'M' has no fixed length                        |
+      | 1            | timed_events | wait = 1w                         | a DURATION literal takes the units ns, us, ms, s, m, h and d |
+      | 3            | timed_events | wait = 106752d                    | does not fit a DURATION                                      |
+      | 1            | timed_events | wait = CAST(30)                   | converts to no other type                                    |
+      | 3            | plain_events | count = CAST::< I64 >(input.wait) | converts to no other type                                    |

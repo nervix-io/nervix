@@ -13,9 +13,10 @@
     )
 )]
 
+use meticulous::OptionExt as _;
 use nervix_models::Timestamp;
 
-use crate::{CommandExecution, DomainMutationOwner, StateMachineData, TransactionState};
+use crate::{CommandExecution, DomainMutationOwner, StateMachineData};
 
 impl StateMachineData {
     /// Aged tombstones that no applying execution can resume through. Both the leader's cleanup
@@ -23,13 +24,16 @@ impl StateMachineData {
     pub(crate) fn finished_transaction_removals(&self, finished_before: Timestamp) -> Vec<String> {
         let targets = self.command_executions.applying_transaction_targets();
         let mut removals = Vec::new();
-        for (id, transaction) in self.transactions.iter() {
-            let TransactionState::Finished(finished) = &transaction.state else {
-                continue;
-            };
-            if finished.finished_at > finished_before || targets.contains(id.as_str()) {
+        // The finished index holds exactly the finished transactions, by the instant each
+        // finished, so the walk stops at the first one that has not aged out.
+        for id in self.transactions.finished_through(finished_before) {
+            if targets.contains(id) {
                 continue;
             }
+            let transaction = self
+                .transactions
+                .get(id)
+                .verified("the finished index lists only retained transactions");
             // Internal planning refresh attempts share the command's durable mutation owner;
             // their generated transaction names do not select their retention lifetime.
             if let DomainMutationOwner::Command(reference) = transaction.mutation_owner()
@@ -40,7 +44,7 @@ impl StateMachineData {
             {
                 continue;
             }
-            removals.push(id.clone());
+            removals.push(id.to_string());
         }
         removals
     }

@@ -41,8 +41,8 @@ use nervix_interconnect::{
 use nervix_models::{
     ChangeDependencies, ClusterNodeIncarnation, ClusterNodeName, DomainName, DomainWrites,
     ModelsWrite, MoveId, MoveKind, MovePhase, MoveStep, MoveWrite, NodePlacement, NodeRef, NodeRun,
-    NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
-    OwnershipTransition, PlacedNode, ScheduledDomain, ScheduledNode, Unit, UnitMove,
+    NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateResetCause, OwnershipTransition,
+    PlacedNode, ScheduledDomain, ScheduledNode, Unit, UnitMove,
 };
 use nervix_primitives::{
     sync::StdArc,
@@ -62,8 +62,7 @@ use super::{
 };
 use crate::{
     registry::{
-        EntityGatePlan, OwnershipFingerprints, OwnershipHoldWave, OwnershipHoldWaves,
-        ownership_handoff_gate_participants,
+        EntityGatePlan, EntityHoldPhase, OwnershipFingerprints, ownership_handoff_gate_participants,
     },
     runtime::{
         OwnershipHandoffActivationFailure, OwnershipHandoffError, OwnershipHandoffResult, Runtime,
@@ -129,14 +128,14 @@ impl HandoffFingerprints {
     }
 }
 
-/// The waves of a planned move's hold after its first, with what engaging and draining them
+/// The scopes a planned move's hold grows to after its first, with what engaging and draining them
 /// needs: the schedules the move goes between, the former owners that must stay live, and the
 /// deadline of the move's preparation.
-struct LaterHoldWaves<'a> {
+struct LaterHoldScopes<'a> {
     domain: &'a DomainName,
     current: &'a ScheduledDomain,
     planned: &'a ScheduledDomain,
-    waves: &'a [OwnershipHoldWave],
+    scopes: &'a [EntityHoldPhase],
     former_owners: &'a [ClusterNodeName],
     preparation_deadline: nervix_primitives::time::Instant,
     handoff: &'a mut PlannedOwnershipHandoff,
@@ -475,12 +474,13 @@ impl AssignmentRelocation {
             Self::Failure if promoted_replica => OwnershipStateRecoveryOutcome::Unverified,
             Self::Failure => OwnershipStateRecoveryOutcome::Reset,
         };
+        // A promoted replica's preparation reports what its destination could not continue, the
+        // state no replica keeps included, before the recovery is published.
         let resets = if state_recovery == OwnershipStateRecoveryOutcome::Reset {
             node.ownership_state_components()
                 .into_iter()
-                .map(|component| OwnershipStateReset {
-                    component,
-                    cause: OwnershipStateResetCause::MissingCheckpoint,
+                .map(|component| {
+                    component.failover_reset(OwnershipStateResetCause::MissingCheckpoint)
                 })
                 .collect()
         } else {
@@ -863,7 +863,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
             .verified("the forced recovery move was derived from this target schedule")
             .ownership_state_components()
             .into_iter()
-            .map(|component| OwnershipStateReset { component, cause })
+            .map(|component| component.failover_reset(cause))
             .collect();
         Self::record_transition(
             target,
@@ -1634,29 +1634,29 @@ impl SessionServiceImpl {
         Ok(move_id)
     }
 
-    /// Engages and drains the waves of a planned move's hold after its first, in order, each once
-    /// the moved units of the waves before it drained, so the relays a unit that stays writes are
-    /// held only once nothing the move waits for depends on that unit any more.
-    async fn drain_later_hold_waves(
+    /// Grows a planned move's hold to each of its later scopes in turn, each once the moved units
+    /// the scopes before it hold drained, so a relay a unit the move leaves alone writes into closes
+    /// only once nothing the move waits for depends on that unit any more.
+    async fn drain_later_hold_scopes(
         &self,
-        later: LaterHoldWaves<'_>,
+        later: LaterHoldScopes<'_>,
     ) -> Result<(), Report<DomainAlterError>> {
-        let LaterHoldWaves {
+        let LaterHoldScopes {
             domain,
             current,
             planned,
-            waves,
+            scopes,
             former_owners,
             preparation_deadline,
             handoff,
         } = later;
-        for wave in waves {
+        for scope in scopes {
             nervix_primitives::task::consume_budget().await;
-            let wave_participants = ownership_handoff_gate_participants(
+            let scope_participants = ownership_handoff_gate_participants(
                 current,
                 planned,
-                &wave.affected_entities(),
-                wave.relays(),
+                &scope.targets().entities(),
+                scope.relays(),
             );
             let extended = nervix_primitives::declare_timer!(
                 deadline,
@@ -1667,12 +1667,12 @@ impl SessionServiceImpl {
                         &mut handoff.gate,
                         ClusterEntityGateScope {
                             domain,
-                            relays: wave.relays(),
-                            targets: wave.targets(),
+                            relays: scope.relays(),
+                            targets: scope.targets(),
                             purpose: EntityGatePurpose::OwnershipHandoff,
                             holder: GateHolder::Move(&handoff.step),
                             participants: EntityGateParticipants::AvailableAmong(
-                                &wave_participants,
+                                &scope_participants,
                             ),
                         },
                         preparation_deadline,
@@ -1687,15 +1687,15 @@ impl SessionServiceImpl {
                     return Err(Report::new(DomainAlterError::EntityGate {
                         domain: domain.clone(),
                         operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
-                        reason: "timed out extending the ownership-handoff gate by its next wave"
+                        reason: "timed out growing the ownership-handoff gate to its next scope"
                             .to_string(),
                     }));
                 }
             }
             self.wait_for_cluster_entity_drain(
                 &handoff.gate,
-                wave.relays(),
-                wave.targets(),
+                scope.relays(),
+                scope.targets(),
                 EntityGatePurpose::OwnershipHandoff,
                 former_owners,
                 preparation_deadline,
@@ -1806,18 +1806,21 @@ impl SessionServiceImpl {
             &affected_entities,
             gate_plan.relays(),
         );
-        // The hold engages wave by wave, each wave after the moved units of the waves before it
-        // drained, so a unit that stays between moved units still delivers what they sent it.
-        let waves = OwnershipHoldWaves::plan(&current.schedule, gate_plan);
-        let (first_wave, later_waves) = waves
-            .waves()
+        // A moved node that delivers into a relay the hold fences, because a node the move leaves
+        // alone writes into it too, drains before that relay closes. The move keeps one hold, which
+        // its record ends, so the hold grows phase by phase rather than taking a hold per phase,
+        // and a unit the move leaves alone between moved units still delivers what they sent it.
+        let scopes = gate_plan
+            .hold_order(Some(&current.schedule))
+            .growing_scopes(gate_plan.relays(), gate_plan.targets());
+        let (first_scope, later_scopes) = scopes
             .split_first()
-            .assured("a move's hold has at least its first wave");
+            .assured("a move's growing hold ends with its whole scope");
         let first_participants = ownership_handoff_gate_participants(
             current,
             planned,
-            &first_wave.affected_entities(),
-            first_wave.relays(),
+            &first_scope.targets().entities(),
+            first_scope.relays(),
         );
         let former_owners = moves
             .iter()
@@ -1862,11 +1865,11 @@ impl SessionServiceImpl {
                 self.engage_cluster_entity_gates(
                     ClusterEntityGateScope {
                         domain,
-                        relays: first_wave.relays(),
-                        targets: first_wave.targets(),
+                        relays: first_scope.relays(),
+                        targets: first_scope.targets(),
                         purpose: EntityGatePurpose::OwnershipHandoff,
                         holder: GateHolder::Move(&step),
-                        participants: EntityGateParticipants::AvailableAmong(&first_participants,),
+                        participants: EntityGateParticipants::AvailableAmong(&first_participants),
                     },
                     preparation_deadline,
                     impact.clone(),
@@ -1914,8 +1917,8 @@ impl SessionServiceImpl {
         if let Err(error) = self
             .wait_for_cluster_entity_drain(
                 &handoff.gate,
-                first_wave.relays(),
-                first_wave.targets(),
+                first_scope.relays(),
+                first_scope.targets(),
                 EntityGatePurpose::OwnershipHandoff,
                 &former_owners,
                 preparation_deadline,
@@ -1931,11 +1934,11 @@ impl SessionServiceImpl {
             return Err(error);
         }
         if let Err(error) = self
-            .drain_later_hold_waves(LaterHoldWaves {
+            .drain_later_hold_scopes(LaterHoldScopes {
                 domain,
                 current,
                 planned,
-                waves: later_waves,
+                scopes: later_scopes,
                 former_owners: &former_owners,
                 preparation_deadline,
                 handoff: &mut handoff,

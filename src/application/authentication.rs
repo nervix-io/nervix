@@ -27,8 +27,11 @@ use hyper::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::UserRecord;
+use nervix_crypto::password::{Iterations, Password, Salt};
 use nervix_execution::{AdmissionError, CpuSemaphore, ExecutionError, Executor, MemoryClass};
-use nervix_models::{CreateStatement, CreateUser, PasswordCost, PasswordCredential, UserName};
+use nervix_models::{
+    CreateStatement, CreateUser, PasswordCost, PasswordCredential, UserName, UserPassword,
+};
 use thiserror::Error;
 use tonic::{Status, metadata::MetadataMap};
 use tracing::{debug, warn};
@@ -187,6 +190,27 @@ pub(in crate::application) enum PasswordHashError {
     Cancelled,
     #[error("password hash task failed")]
     Task,
+    #[error("the FIPS module did not approve the password calculation")]
+    NotApproved,
+}
+
+/// The boundary's iteration count for a validated cost: both share the module's 1,000-iteration
+/// floor, which a unit test holds equal.
+fn iterations(cost: PasswordCost) -> Iterations {
+    Iterations::new(cost.get().get())
+        .assured("a password cost is never below the module's iteration floor")
+}
+
+// The password profile sits inside the module's password bounds. A code point takes at least one
+// byte, so the profile's minimum count of characters is at least as many bytes.
+const _: () = assert!(UserPassword::MINIMUM_CHARACTERS >= Password::MINIMUM_BYTES);
+const _: () = assert!(UserPassword::MAXIMUM_BYTES <= Password::MAXIMUM_BYTES);
+
+/// The boundary's password for one inside the password profile, whose bounds sit inside the
+/// module's, as the assertions above hold at compile time.
+fn module_password(password: &UserPassword) -> Password<'_> {
+    Password::new(password.as_bytes())
+        .assured("the password profile sits inside the module's password bounds")
 }
 
 impl PasswordHashError {
@@ -229,7 +253,7 @@ impl GrpcAuthenticationError {
 /// Derive a credential behind the password semaphore, under the fixed workspace charge.
 async fn hash_password(
     executor: &Executor,
-    password: String,
+    password: UserPassword,
     cost: PasswordCost,
 ) -> error_stack::Result<PasswordCredential, PasswordHashError> {
     let reservation = executor
@@ -248,8 +272,12 @@ async fn hash_password(
                     .check()
                     .change_context(PasswordHashError::Cancelled)?;
                 let salt = nervix_crypto::random::bytes::<16>();
-                let digest =
-                    nervix_crypto::password::derive(cost.get(), &salt, password.as_bytes());
+                let digest = nervix_crypto::password::derive(
+                    iterations(cost),
+                    Salt::from(&salt),
+                    module_password(&password),
+                )
+                .change_context(PasswordHashError::NotApproved)?;
                 Ok(PasswordCredential::Pbkdf2HmacSha512 { cost, salt, digest })
             },
         )
@@ -285,51 +313,57 @@ enum PasswordVerification {
     },
 }
 
-/// Every authentication spends one padding iteration plus the work that verification saved.
-fn authentication_padding(work: PasswordCost, verification: PasswordCost) -> NonZeroU32 {
+/// Every authentication spends the module's minimum count of padding iterations plus the work
+/// that verification saved, so the padding calculation is one the module approves.
+fn authentication_padding(work: PasswordCost, verification: PasswordCost) -> Iterations {
     let padding = work
         .get()
         .get()
         .checked_sub(verification.get().get())
         .assured("the captured work count covers every credential in its publication")
-        .checked_add(1)
-        .assured("subtracting a positive cost leaves room for one iteration");
-    NonZeroU32::new(padding).assured("one padding iteration is always included")
+        .checked_add(Iterations::MINIMUM)
+        .assured("the work count's declared bound leaves room for the module's minimum");
+    Iterations::new(padding).verified("the module's minimum was added to the padding above")
 }
 
 impl PasswordVerification {
     fn verify(
         self,
-        password: &[u8],
+        password: Password<'_>,
         cancellation: &nervix_execution::Cancellation,
     ) -> error_stack::Result<bool, PasswordHashError> {
         match self {
-            Self::Admitted(credential) => Ok(nervix_crypto::password::verify(
-                credential.cost().get(),
-                credential.salt(),
+            Self::Admitted(credential) => nervix_crypto::password::verify(
+                iterations(credential.cost()),
+                Salt::from(credential.salt()),
                 password,
                 credential.digest(),
-            )),
+            )
+            .change_context(PasswordHashError::NotApproved),
             Self::Authentication { input, salts } => {
                 let work = input.work();
                 let (matched, cost) = match input.into_credential() {
                     Some(credential) => {
                         let matched = nervix_crypto::password::verify(
-                            credential.cost().get(),
-                            credential.salt(),
+                            iterations(credential.cost()),
+                            Salt::from(credential.salt()),
                             password,
                             credential.digest(),
-                        );
+                        )
+                        .change_context(PasswordHashError::NotApproved)?;
                         (matched, credential.cost())
                     }
                     None => {
                         // No user is fabricated: this is only the same cryptographic workload.
-                        std::hint::black_box(nervix_crypto::password::verify(
-                            work.get(),
-                            &salts.missing_user,
-                            password,
-                            &[0; 64],
-                        ));
+                        std::hint::black_box(
+                            nervix_crypto::password::verify(
+                                iterations(work),
+                                Salt::from(&salts.missing_user),
+                                password,
+                                &[0; 64],
+                            )
+                            .change_context(PasswordHashError::NotApproved)?,
+                        );
                         (false, work)
                     }
                 };
@@ -337,11 +371,10 @@ impl PasswordVerification {
                     .check()
                     .change_context(PasswordHashError::Cancelled)?;
                 let padding = authentication_padding(work, cost);
-                std::hint::black_box(nervix_crypto::password::derive(
-                    padding,
-                    &salts.padding,
-                    password,
-                ));
+                std::hint::black_box(
+                    nervix_crypto::password::derive(padding, Salt::from(&salts.padding), password)
+                        .change_context(PasswordHashError::NotApproved)?,
+                );
                 Ok(matched)
             }
         }
@@ -351,7 +384,7 @@ impl PasswordVerification {
 async fn verify_password(
     executor: &Executor,
     verification: PasswordVerification,
-    password: String,
+    password: UserPassword,
 ) -> error_stack::Result<bool, PasswordHashError> {
     let reservation = executor
         .reserve(
@@ -368,7 +401,7 @@ async fn verify_password(
                 cancellation
                     .check()
                     .change_context(PasswordHashError::Cancelled)?;
-                verification.verify(password.as_bytes(), cancellation)
+                verification.verify(module_password(&password), cancellation)
             },
         )
         .await;
@@ -381,7 +414,7 @@ async fn verify_password(
 pub(in crate::application) async fn verify_password_credential(
     executor: &Executor,
     credential: PasswordCredential,
-    password: String,
+    password: UserPassword,
 ) -> error_stack::Result<bool, PasswordHashError> {
     verify_password(
         executor,
@@ -394,7 +427,7 @@ pub(in crate::application) async fn verify_password_credential(
 pub(in crate::application) async fn prepare_user_record(
     executor: &Executor,
     name: UserName,
-    password: String,
+    password: UserPassword,
     labels: nervix_models::EntityLabels,
     cost: PasswordCost,
 ) -> error_stack::Result<UserRecord, PasswordHashError> {
@@ -471,6 +504,15 @@ impl SessionServiceImpl {
         credentials: &BasicAuthCredentials,
         user_name: Option<UserName>,
     ) -> Result<UserName, AuthenticationRefusal> {
+        // No account holds a password outside the profile, so such a password is wrong for every
+        // name. It is refused before any password work: the module approves no calculation over it.
+        let password = match UserPassword::try_from(credentials.password.clone()) {
+            Ok(password) => password,
+            Err(error) => {
+                debug!(error = %format_args!("{error:#}"), "the presented password is outside the password profile");
+                return Err(AuthenticationRefusal::Rejected);
+            }
+        };
         let Some(input) = self
             .inner
             .consensus
@@ -484,7 +526,7 @@ impl SessionServiceImpl {
                 input,
                 salts: self.inner.authentication_salts,
             },
-            credentials.password.clone(),
+            password,
         )
         .await;
         let matched = match verified {
@@ -512,6 +554,15 @@ impl SessionServiceImpl {
     ) -> CommandResult {
         let if_not_exists = create.if_not_exists;
         let create = create.body;
+        let password = match UserPassword::try_from(create.password) {
+            Ok(password) => password,
+            Err(error) => {
+                return command_error(format!(
+                    "failed to create user '{}': {error:#}",
+                    create.name.as_str()
+                ));
+            }
+        };
         if self
             .inner
             .consensus
@@ -536,7 +587,7 @@ impl SessionServiceImpl {
         let user = match prepare_user_record(
             self.inner.runtime.executor(),
             create.name.clone(),
-            create.password,
+            password,
             create.labels,
             self.password_creation_cost(),
         )
@@ -630,6 +681,11 @@ mod tests {
     use ubyte::ByteUnit;
 
     use super::*;
+
+    fn user_password(password: &str) -> UserPassword {
+        UserPassword::try_from(password.to_string())
+            .assured("the test passwords are inside the password profile")
+    }
     #[cfg(feature = "testing")]
     use crate::application::test_fixtures::build_test_service_with_probe;
     use crate::{
@@ -688,7 +744,7 @@ mod tests {
                 CreateUser {
                     labels: nervix_models::EntityLabels::default(),
                     name: direct_name.clone(),
-                    password: "direct-secret".to_string(),
+                    password: "direct-user-secret".to_string(),
                 },
                 false,
             ))
@@ -702,7 +758,7 @@ mod tests {
                 CreateUser {
                     labels: nervix_models::EntityLabels::default(),
                     name: direct_name,
-                    password: "ignored-secret".to_string(),
+                    password: "ignored-user-secret".to_string(),
                 },
                 true,
             ))
@@ -718,7 +774,7 @@ mod tests {
         let retained = prepare_user_record(
             service.inner.runtime.executor(),
             retained_name.clone(),
-            "retained-secret".to_string(),
+            user_password("retained-user-secret"),
             nervix_models::EntityLabels::default(),
             service.password_creation_cost(),
         )
@@ -740,7 +796,7 @@ mod tests {
         let conflicting = prepare_user_record(
             service.inner.runtime.executor(),
             retained_name,
-            "different-secret".to_string(),
+            user_password("different-user-secret"),
             nervix_models::EntityLabels::default(),
             service.password_creation_cost(),
         )
@@ -797,15 +853,18 @@ mod tests {
         .assured("one profile digest is enough working memory for password operations");
         let password_credential = hash_password(
             &executor,
-            "secret".to_string(),
+            user_password("hashed-test-secret"),
             PasswordCost::try_from(210000).assured("the test cost is within its definition"),
         )
         .await
         .expect("the password semaphore admits the hash");
-        let matched =
-            verify_password_credential(&executor, password_credential, "secret".to_string())
-                .await
-                .expect("the password semaphore admits the verification");
+        let matched = verify_password_credential(
+            &executor,
+            password_credential,
+            user_password("hashed-test-secret"),
+        )
+        .await
+        .expect("the password semaphore admits the verification");
 
         assert!(matched);
         let snapshot = executor.snapshot();
@@ -833,7 +892,7 @@ mod tests {
                     labels: nervix_models::EntityLabels::default(),
                     name: UserName::parse("busy_user")
                         .assured("the test user name is an identifier-shaped literal"),
-                    password: "busy-secret".to_string(),
+                    password: "busy-user-secret".to_string(),
                 },
                 false,
             ))
@@ -844,7 +903,7 @@ mod tests {
         );
         let credentials = BasicAuthCredentials {
             username: "busy_user".to_string(),
-            password: "busy-secret".to_string(),
+            password: "busy-user-secret".to_string(),
         };
 
         let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::Password).await;
@@ -863,7 +922,7 @@ mod tests {
 
         let unknown = BasicAuthCredentials {
             username: "unknown_user".to_string(),
-            password: "busy-secret".to_string(),
+            password: "busy-user-secret".to_string(),
         };
         {
             let abandoned = service.authenticate_basic_credentials(&unknown);
@@ -930,14 +989,109 @@ mod tests {
 
     #[test]
     fn password_padding_preserves_total_work_at_the_cost_boundaries() {
-        for captured in [1_u64, 210_000, 1_000_000] {
+        let floor = nervix_models::PasswordIterations::MINIMUM;
+        for captured in [floor, 210_000, 1_000_000] {
             let work = PasswordCost::try_from(captured).expect("valid published cost");
-            for cost in [1, captured] {
+            for cost in [floor, captured] {
                 let verification = PasswordCost::try_from(cost).expect("valid admitted cost");
                 let padding = authentication_padding(work, verification);
-                assert_eq!(cost + u64::from(padding.get()), captured + 1);
+                assert_eq!(cost + u64::from(padding.get().get()), captured + floor);
             }
         }
+    }
+
+    /// Every cost the cluster accepts is a count the boundary accepts, and the padding's minimum is
+    /// the cluster's floor, so no calculation falls outside the module's approval.
+    #[test]
+    fn the_cluster_cost_floor_is_the_module_iteration_floor() {
+        assert_eq!(
+            nervix_models::PasswordIterations::MINIMUM,
+            u64::from(Iterations::MINIMUM)
+        );
+    }
+
+    /// No account holds a password outside the profile, so one is refused for every name, the way a
+    /// wrong password is, before any password work.
+    #[nervix_primitives::test]
+    async fn a_password_outside_the_profile_is_refused_without_password_work() {
+        let TestService {
+            service,
+            registry: _registry,
+            path,
+        } = build_test_service(false).await;
+        let created = service
+            .create_user(CreateStatement::new(
+                CreateUser {
+                    labels: nervix_models::EntityLabels::default(),
+                    name: UserName::parse("profile_user")
+                        .assured("the test user name is an identifier-shaped literal"),
+                    password: "profile-user-secret".to_string(),
+                },
+                false,
+            ))
+            .await;
+        assert!(
+            created.succeeded(),
+            "user creation must succeed: {created:?}"
+        );
+        let executor = service.inner.runtime.executor().clone();
+
+        for (username, password) in [
+            ("profile_user", "fourteen-chars".to_string()),
+            ("profile_user", "p".repeat(129)),
+            ("unknown_user", "fourteen-chars".to_string()),
+            ("not a user name", "fourteen-chars".to_string()),
+        ] {
+            let presented = BasicAuthCredentials {
+                username: username.to_string(),
+                password,
+            };
+            let before = CredentialsWork::of(&executor);
+            assert_eq!(
+                service.authenticate(Some(&presented)).await,
+                Err(AuthenticationRefusal::Rejected),
+                "{username:?} does not authenticate"
+            );
+            assert_eq!(
+                CredentialsWork::of(&executor),
+                before,
+                "{username:?} costs the node no password work"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[nervix_primitives::test]
+    async fn user_creation_refuses_a_password_outside_the_profile_before_any_work() {
+        let TestService {
+            service,
+            registry: _registry,
+            path,
+        } = build_test_service(false).await;
+        let name = UserName::parse("short_user")
+            .assured("the test user name is an identifier-shaped literal");
+        let executor = service.inner.runtime.executor().clone();
+        let before = CredentialsWork::of(&executor);
+        let refused = service
+            .create_user(CreateStatement::new(
+                CreateUser {
+                    labels: nervix_models::EntityLabels::default(),
+                    name: name.clone(),
+                    password: "fourteen-chars".to_string(),
+                },
+                false,
+            ))
+            .await;
+        assert!(!refused.succeeded(), "{refused:?}");
+        assert!(
+            refused
+                .message
+                .contains("a password needs at least 15 characters"),
+            "{refused:?}"
+        );
+        assert_eq!(CredentialsWork::of(&executor), before);
+        assert!(service.inner.consensus.current_user(&name).await.is_none());
+        let _ = std::fs::remove_dir_all(&path);
     }
 
     #[nervix_primitives::test]
@@ -953,7 +1107,7 @@ mod tests {
                     labels: nervix_models::EntityLabels::default(),
                     name: UserName::parse("known_user")
                         .assured("the test user name is an identifier-shaped literal"),
-                    password: "known-secret".to_string(),
+                    password: "known-user-secret".to_string(),
                 },
                 false,
             ))
@@ -967,15 +1121,15 @@ mod tests {
         for presented in [
             BasicAuthCredentials {
                 username: "known_user".to_string(),
-                password: "wrong-secret".to_string(),
+                password: "wrong-user-secret".to_string(),
             },
             BasicAuthCredentials {
                 username: "unknown_user".to_string(),
-                password: "any-secret".to_string(),
+                password: "any-user-secret".to_string(),
             },
             BasicAuthCredentials {
                 username: "not a user name".to_string(),
-                password: "any-secret".to_string(),
+                password: "any-user-secret".to_string(),
             },
         ] {
             let before = CredentialsWork::of(&executor);
@@ -1015,7 +1169,7 @@ mod tests {
         for username in ["unknown_user", "not a user name"] {
             let credentials = BasicAuthCredentials {
                 username: username.to_string(),
-                password: "any-secret".to_string(),
+                password: "any-user-secret".to_string(),
             };
             assert_eq!(
                 service.authenticate(Some(&credentials)).await,

@@ -7,6 +7,7 @@ processes, because what it must prove is how real processes end and what they le
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -206,6 +207,40 @@ FEATURE = textwrap.dedent(
     """
 )
 
+SECOND_FEATURE = textwrap.dedent(
+    """
+    @lane
+    Feature: Second
+      Scenario: One node again
+        Given a step
+    """
+)
+
+# One scenario invocation over two feature files of one directory, as `pool-wait`,
+# `stress-pool-wait` and `stress-endpoint-acknowledgement` register theirs.
+TWO_FEATURES = replaced(
+    INVENTORY,
+    ('inputs = ["features/**/*.feature"]', 'inputs = ["features/lane.feature", "features/second.feature"]'),
+    (
+        "[[owner]]\n",
+        textwrap.dedent(
+            """\
+            [[workload]]
+            coverage = "The second feature's node lock."
+            examples = 1
+            feature = "features/second.feature"
+            id = "scenario.second"
+            invariant = "The second feature's node records no finding."
+            invocation = "scenarios"
+            scenario = "One node again"
+            selections = ["deloxide", "deloxide-order"]
+
+            [[owner]]
+            """
+        ),
+    ),
+)
+
 CLEAN_SUMMARY = (
     "evidence summary: scope=whole-process findings=0 active=0 potential=0 unreviewed=0 "
     "nonqualifying=0 repeated-deliveries=0 lost-handoff=0 lost-order-history=0 lost-retention=0\n"
@@ -248,9 +283,73 @@ def artifact(kind: str, name: str, executable: Path, manifest: Path, test: bool 
     })
 
 
+def alternatives(pattern: str) -> list[str]:
+    """`pattern` with every brace group expanded into its alternatives."""
+
+    opening = pattern.find("{")
+    if opening < 0:
+        return [pattern]
+    closing = pattern.index("}", opening)
+    return [
+        expanded
+        for option in pattern[opening + 1:closing].split(",")
+        for expanded in alternatives(pattern[:opening] + option + pattern[closing + 1:])
+    ]
+
+
+def glob_matches(parts: Sequence[str], pattern: str) -> bool:
+    """Whether a relative path matches a glob as globwalk's gitignore rules read it: a pattern
+    without `/` matches a name at any depth, `*` stays within one name and `**` spans names."""
+
+    def matches(rest: Sequence[str], segments: Sequence[str]) -> bool:
+        if not segments:
+            return not rest
+        if segments[0] == "**":
+            return any(matches(rest[index:], segments[1:]) for index in range(len(rest) + 1))
+        return bool(rest) and fnmatch.fnmatchcase(rest[0], segments[0]) and matches(rest[1:], segments[1:])
+
+    if "/" not in pattern:
+        return fnmatch.fnmatchcase(parts[-1], pattern)
+    return matches(parts, pattern.split("/"))
+
+
+class ScenarioRunner:
+    """The scenario runner's contract for `--input` (`tests/common/scenario_input.rs`), which
+    `tests/common/scenario_input_tests.rs` holds the runner itself to: Clap refuses a second
+    `--input` with status 2 before any scenario starts, and the one input selects a file, or what a
+    glob matches below the deepest directory before its first glob component."""
+
+    REFUSAL = "error: the argument '--input <PATH_OR_GLOB>' cannot be used multiple times\n"
+    # A path component holding one of these starts the glob.
+    GLOB = frozenset("*?[{")
+
+    @staticmethod
+    def inputs(argv: Sequence[str]) -> list[str]:
+        return [argv[index + 1] for index, argument in enumerate(argv[:-1]) if argument == "--input"]
+
+    @classmethod
+    def select(cls, value: str) -> tuple[Path, list[Path]]:
+        """The directory the runner walks for one input, and the feature files it selects there."""
+
+        path = Path(value)
+        if path.is_file():
+            return path.parent, [path]
+        parts = path.parts
+        first = next(index for index, part in enumerate(parts) if not cls.GLOB.isdisjoint(part))
+        walked = Path(*parts[:first])
+        patterns = alternatives("/".join(parts[first:]))
+        selected = [
+            candidate for candidate in sorted(walked.rglob("*"))
+            if candidate.is_file()
+            and any(glob_matches(candidate.relative_to(walked).parts, pattern) for pattern in patterns)
+        ]
+        return walked, selected
+
+
 class ScriptedProcesses(Processes):
     """The lane's processes, scripted: builds print their artifacts, test runs print libtest's
-    report and record evidence, and the report tool answers from the evidence file's name."""
+    report and record evidence, the scenario binary holds its arguments to the runner's contract,
+    and the report tool answers from the evidence file's name."""
 
     def __init__(self, root: Path, selection: str = "deloxide") -> None:
         super().__init__({}, 1.0)
@@ -274,6 +373,8 @@ class ScriptedProcesses(Processes):
         }
         self.scenario_summary = "2 scenarios (2 passed)"
         self.scenario_summaries: dict[str, str] = {}
+        # What each scenario launch's one input made the runner walk and select.
+        self.selections: dict[str, tuple[Path, list[Path]]] = {}
 
     def executable(self, name: str) -> Path:
         return self.root / "bin" / name
@@ -310,6 +411,12 @@ class ScriptedProcesses(Processes):
         elif launch.name.startswith("conformance-"):
             launch.log.write_text(libtest({"tests::tracked_locks::debug_never_waits": "ok"}, filtered=1))
         elif launch.name == "scenarios" or launch.name.startswith("scenarios-"):
+            inputs = ScenarioRunner.inputs(launch.argv)
+            if len(inputs) > 1:
+                launch.log.write_text(ScenarioRunner.REFUSAL)
+                return Ended(4242, Ending.EXITED, 2, None, 0.4)
+            if inputs:
+                self.selections[launch.name] = ScenarioRunner.select(inputs[0])
             summary = self.scenario_summaries.get(launch.name, self.scenario_summary)
             launch.log.write_text(f"[Summary]\n1 feature\n{summary}\n4 steps (4 passed)\n")
         directory = launch.environment.get(deloxide_lane.EVIDENCE_VARIABLE)
@@ -438,7 +545,7 @@ class InventoryTests(unittest.TestCase):
         for index, group in enumerate(identities):
             for other in identities[index + 1:]:
                 self.assertTrue(group.isdisjoint(other))
-        self.assertEqual([sum(scenario.runs for scenario in group) for group in groups], [412, 12, 6])
+        self.assertEqual([sum(scenario.runs for scenario in group) for group in groups], [414, 14, 6])
         for invocation, group in zip(phases, groups, strict=True):
             registered = inventory.workloads_of(invocation.id, "deloxide-stress")
             self.assertEqual(deloxide_lane.scenario_problems(invocation, registered, group), [])
@@ -630,11 +737,11 @@ class InventoryTests(unittest.TestCase):
                     self.assertEqual(counterpart.invariant, workload.invariant)
                     self.assertTrue(counterpart.coverage.startswith("Under scheduling stress: "))
         self.assertEqual(set(stressed), expected)
-        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-scenarios", "deloxide-stress")), 412)
+        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-scenarios", "deloxide-stress")), 414)
         self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-transaction-retention", "deloxide-stress")), 6)
-        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-endpoint-acknowledgement", "deloxide-stress")), 12)
+        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-endpoint-acknowledgement", "deloxide-stress")), 14)
         self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-paced-simulation", "deloxide-stress")), 36)
-        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-restore-scenarios", "deloxide-stress-restore")), 145)
+        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-restore-scenarios", "deloxide-stress-restore")), 153)
         stress_ids = {workload.id for workload in inventory.workloads.values() if workload.id.startswith("stress.")}
         for path, owner in inventory.owners.items():
             with self.subTest(owner=path):
@@ -660,6 +767,29 @@ class InventoryTests(unittest.TestCase):
                 registered = inventory.workloads_of(invocation.id, selection)
                 self.assertEqual(deloxide_lane.scenario_problems(invocation, registered, discovered), [])
                 self.assertGreater(sum(scenario.runs for scenario in discovered), 0)
+
+    def test_every_scenario_run_passes_one_input_that_selects_exactly_its_feature_files(self) -> None:
+        inventory = deloxide_lane.load_inventory(REPOSITORY)
+        features = REPOSITORY / "tests/features"
+        for invocation in inventory.invocations.values():
+            if invocation.kind is not Kind.CUCUMBER:
+                continue
+            for selection in sorted(invocation.selections):
+                registered = inventory.workloads_of(invocation.id, selection)
+                build = inventory.selections[selection].feature
+                for chunk in deloxide_lane.scenario_chunks(REPOSITORY, invocation, registered, build):
+                    with self.subTest(invocation=invocation.id, selection=selection, run=chunk.name):
+                        arguments = deloxide_lane.scenario_arguments(REPOSITORY, chunk, invocation.concurrency)
+                        inputs = ScenarioRunner.inputs(arguments)
+                        self.assertEqual(len(inputs), 1, arguments)
+                        walked, selected = ScenarioRunner.select(inputs[0])
+                        named = sorted({
+                            path for pattern in chunk.inputs for path in REPOSITORY.glob(pattern)
+                            if path.is_file()
+                        })
+                        self.assertEqual(selected, named)
+                        # The runner walks below the features alone, never the generated trees.
+                        self.assertTrue(walked.is_relative_to(features), walked)
 
     def test_order_scenarios_have_fresh_feature_and_large_example_processes(self) -> None:
         inventory = deloxide_lane.load_inventory(REPOSITORY)
@@ -821,6 +951,10 @@ class InventoryTests(unittest.TestCase):
             "scenarios without a concurrency": (edited("concurrency = 4\n", ""), "needs a positive integer `concurrency`"),
             "a libtest concurrency": (edited('id = "probes"', 'id = "probes"\nconcurrency = 2'), "has no `inputs`, `tags`, `driver` or `concurrency`"),
             "a tag without its sign": (edited('tags = ["@lane"]', 'tags = ["lane"]'), "does not start with `@`"),
+            "inputs no runner input can name": (
+                edited('inputs = ["features/**/*.feature"]', 'inputs = ["features/lane.feature", "other/lane.feature"]'),
+                "invocation scenarios: the scenario runner takes one `--input`",
+            ),
             "probes that keep nothing": (edited("artifacts = true\n", ""), "needs the `probes` libtest invocation"),
             "a suite bound inside its reserve": (edited("bound_seconds = 120", "bound_seconds = 10"), "leaves the suite no budget"),
             "a malformed identity": (edited('id = "probe.cycle"', 'id = "Probe Cycle"'), "an identity is a kind and dotted lowercase words"),
@@ -892,6 +1026,34 @@ class InventoryTests(unittest.TestCase):
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_a_run_names_every_feature_file_in_one_runner_input(self) -> None:
+        self.assertEqual(
+            deloxide_lane.runner_input(["features/lane.feature"]), "features/{lane.feature,lane.feature}"
+        )
+        self.assertEqual(deloxide_lane.runner_input(["features/**/*.feature"]), "features/**/*.feature")
+        self.assertEqual(
+            deloxide_lane.runner_input([
+                "tests/features/runtime/client_pool_bounds.feature",
+                "tests/features/runtime/client_pool_sharing.feature",
+            ]),
+            "tests/features/runtime/{client_pool_bounds.feature,client_pool_sharing.feature}",
+        )
+        refused = {
+            "two directories": (
+                ["tests/features/runtime/a.feature", "tests/features/cluster/b.feature"],
+                "these lie in tests/features/cluster, tests/features/runtime",
+            ),
+            "the checkout itself": (["a.feature", "b.feature"], "not `.`"),
+            "a directory written as a glob": (["tests/*/a.feature", "tests/*/b.feature"], r"not `tests/\*`"),
+            "a name holding a comma": (
+                ["tests/features/a,b.feature", "tests/features/c.feature"],
+                "`a,b.feature` cannot join",
+            ),
+        }
+        for case, (inputs, message) in refused.items():
+            with self.subTest(case=case), self.assertRaisesRegex(LaneError, message):
+                deloxide_lane.runner_input(inputs)
+
     def test_listed_tests_are_read_from_libtests_terse_list(self) -> None:
         output = "cycle_reports: test\nmodule::bench_x: benchmark\n\n2 tests, 0 benchmarks\nworkload: test\n"
         self.assertEqual(deloxide_lane.listed_tests(output), ["cycle_reports", "workload"])
@@ -1247,6 +1409,49 @@ class LaneTests(unittest.TestCase):
         stages = record(lane)["stages"]
         self.assertEqual([(stage["name"], stage["duration_seconds"]) for stage in stages], [("build", 630.0), ("workloads", 0.0)])
         self.assertTrue(all(stage["verdict"] == "complete" for stage in stages))
+
+    def test_a_run_of_two_feature_files_passes_the_runner_one_input_that_selects_both(self) -> None:
+        fixture = Fixture(self, TWO_FEATURES)
+        (fixture.root / "features/second.feature").write_text(SECOND_FEATURE)
+        # A tagged feature beside them that the invocation names nowhere, so no run may select it.
+        (fixture.root / "features/third.feature").write_text(SECOND_FEATURE.replace("Second", "Third"))
+        lane_feature = fixture.root / "features/lane.feature"
+        second_feature = fixture.root / "features/second.feature"
+
+        # Active detection runs both files in one process: the runner takes `--input` once, so the
+        # lane passes one glob that names both, and the runner walks their directory alone.
+        processes = ScriptedProcesses(fixture.root)
+        processes.scenario_summary = "3 scenarios (3 passed)"
+        lane = fixture.lane(processes)
+        self.assertEqual(quietly(lane.execute), 0)
+        scenarios = next(launch for launch in processes.launches if launch.name == "scenarios")
+        self.assertEqual(
+            ScenarioRunner.inputs(scenarios.argv),
+            [str(fixture.root / "features/{lane.feature,second.feature}")],
+        )
+        self.assertEqual(
+            processes.selections["scenarios"],
+            (fixture.root / "features", [lane_feature, second_feature]),
+        )
+        content = record(lane)
+        self.assertEqual(content["verdict"], "complete")
+        self.assertEqual(
+            [workload["id"] for workload in content["workloads"] if workload["invocation"] == "scenarios"],
+            ["scenario.nodes", "scenario.second"],
+        )
+
+        # Order analysis starts a process per feature file, each with its own one input.
+        processes = ScriptedProcesses(fixture.root, "deloxide-order")
+        processes.scenario_summaries = {
+            "scenarios-0": "2 scenarios (2 passed)",
+            "scenarios-1": "1 scenario (1 passed)",
+        }
+        lane = fixture.lane(processes, "deloxide-order")
+        self.assertEqual(quietly(lane.execute), 0)
+        self.assertEqual(
+            {name: selected for name, (_, selected) in processes.selections.items()},
+            {"scenarios-0": [lane_feature], "scenarios-1": [second_feature]},
+        )
 
     def test_the_paced_driver_build_uses_the_build_stage_and_keeps_its_python_interpreter(self) -> None:
         fixture = Fixture(self, INVENTORY.replace('tags = ["@lane"]', 'tags = ["@lane"]\ndriver = "nervix-paced-simulation"'))

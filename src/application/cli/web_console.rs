@@ -30,6 +30,7 @@ use crate::application::cli_values::HumanDuration;
 #[command(next_help_heading = "Web console pacing")]
 pub struct WebConsoleArgs {
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = WebConsoleRequestTimeout::NAME,
         env = "NERVIX_WEB_CONSOLE_REQUEST_TIMEOUT",
         help = capability_help::<WebConsoleRequestTimeout>(
@@ -40,6 +41,7 @@ pub struct WebConsoleArgs {
     )]
     pub web_console_request_timeout: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = WebConsoleConnectTimeout::NAME,
         env = "NERVIX_WEB_CONSOLE_CONNECT_TIMEOUT",
         help = capability_help::<WebConsoleConnectTimeout>(
@@ -49,16 +51,18 @@ pub struct WebConsoleArgs {
     )]
     pub web_console_connect_timeout: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = WebConsoleRetryBackoff::NAME,
         env = "NERVIX_WEB_CONSOLE_RETRY_BACKOFF",
         help = capability_help::<WebConsoleRetryBackoff>(
-            "First wait before the console connects again or repeats a command whose outcome \
-             is unknown; it doubles",
+            "First wait before the console connects again to a node that did not answer, or \
+             repeats a command or upload nothing announces the end of; it doubles",
             HumanDuration(WebConsoleRetryBackoff::DEFAULT),
         )
     )]
     pub web_console_retry_backoff: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = WebConsoleRetryMaxBackoff::NAME,
         env = "NERVIX_WEB_CONSOLE_RETRY_MAX_BACKOFF",
         help = capability_help::<WebConsoleRetryMaxBackoff>(
@@ -68,16 +72,19 @@ pub struct WebConsoleArgs {
     )]
     pub web_console_retry_max_backoff: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::DURATION,
         long = WebConsoleRestorationBackoff::NAME,
         env = "NERVIX_WEB_CONSOLE_RESTORATION_BACKOFF",
         help = capability_help::<WebConsoleRestorationBackoff>(
-            "First wait before an interrupted subscription tab is restored again, the session's \
-             retry timer, and the pause before a download or restore streams again",
+            "First wait before a refused subscription tab is restored again when nothing \
+             announces that it can be, which doubles, and the pause before a download or restore \
+             streams again",
             HumanDuration(WebConsoleRestorationBackoff::DEFAULT),
         )
     )]
     pub web_console_restoration_backoff: Option<HumanDuration>,
     #[arg(
+        value_name = super::value_kind::COUNT,
         long = WebConsoleRestoreFrameCapacity::NAME,
         env = "NERVIX_WEB_CONSOLE_RESTORE_FRAME_CAPACITY",
         help = capability_help::<WebConsoleRestoreFrameCapacity>(

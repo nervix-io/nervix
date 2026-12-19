@@ -56,8 +56,9 @@ it does not randomize placement or disable the scheduler's normal heuristics.
 
 A runtime node has one or more execution units. Unparametrized work and a parametrizer with one
 partition have one unit. A parametrizer with several partitions has one unit per partition index. An
-instanced ingestor has one unit per instance index. Each unit has its own primary owner, replicas
-and ownership transition. Branch keys within one partition share that partition's owner.
+instanced ingestor or emitter has one unit per instance index. Each unit has its own primary owner,
+replicas and ownership transition. Branch keys within one partition share that partition's owner.
+[Execution Units](partitioned-branches.md#execution-units) lists the units of every graph node.
 
 Nervix classifies each directed hop before applying its effective policy:
 
@@ -66,7 +67,7 @@ Nervix classifies each directed hop before applying its effective policy:
 | `identity` | Both sides are single, or their partition structures correspond index for index. An intake declared `INSTANCES PER TRANSPORT PARTITION` maps instance `p` to relay partition `p`, and so does an emitter declared `INSTANCES PER PARTITION` from each input relay. | All four policies. |
 | `fiber` | A declared mapping determines the destination unit without inspecting a record. A partitioned relay feeding a single emitter maps every partition to that emitter, and an input relay feeding an emitter declared `INSTANCES n` maps partition `p` to instance `p mod n`. | All four policies, applied to each fiber. |
 | `single↔many` | One side has one unit and the other has several, without an identity or fiber contract. | `NEUTRAL` and `SUGGEST SEPARATION`. |
-| `data-dependent` | The unit reached depends on record data or competing consumption. Examples are a competing-consumer ingestor feeding partitions and a re-sharding reingestor's output. | `NEUTRAL` only. |
+| `data-dependent` | The unit reached depends on record data or competing consumption. Examples are a competing-consumer ingestor feeding partitions and a reingestor's output into another parametrizer's partitions. | `NEUTRAL` only. |
 
 An identity requirement joins partition `p` only to its corresponding units; it does not join
 partition `p` to another partition. A fiber requirement joins all units that map to the same
@@ -288,6 +289,12 @@ ownership. The scheduler balances primary counts across eligible cluster nodes b
 ordinary assignment load, then uses round-robin ordering to break ties. Replicas do not count as
 additional active consumers. Existing live assignments remain sticky.
 
+Each parametrizer also has one scheduled ownership unit per partition. The scheduler places it
+after the existing relay and processor units and prefers the relay owners of the same partition;
+this does not move those existing units. Its registry has the configured state replicas and moves
+with a unit handoff or failover. The parametrizer unit is internal and is omitted from
+`SHOW CLUSTER STATUS` and ordinary `DESCRIBE` placement output.
+
 A hard identity group is placed independently for each partition index, so corresponding relay and
 processor partitions stay together while different groups can spread. Soft policies also score
 corresponding units. Upstream locality favors matching partition owners. Failover and drain move
@@ -354,7 +361,9 @@ RELOCATE JUNCTION risk_scorer PARTITION 0
 ```
 
 The selector must name an existing unit of the requested kind; an invalid index is refused before
-execution. A corridor whose every endpoint pair is disconnected is rejected; a partially connected
+execution. An entity an inherited parametrizer divides has the units of the topology the
+parametrizer published last, as `SHOW CLUSTER STATUS` lists them, and none before its first
+publication. A corridor whose every endpoint pair is disconnected is rejected; a partially connected
 corridor is valid and the plan reports each pair's connectivity. The destination must be a Raft
 voter that is live and not cordoned.
 
@@ -510,15 +519,16 @@ ALTER PLACEMENT scoring_local
   RENAME TO scoring_preferred;
 ```
 
-A corridor placement pins the entities named in its `FROM` and `TO` lists even when its current coverage is
-empty, and a node rule pins its `FOR` members the same way. Dropping a referenced runtime node is blocked until every pinning placement is altered or
-dropped. A change that would make a member ineligible, such as changing an ingestor to an endpoint
-or Syslog ingestor, is blocked in the same way. Adding or dropping a relay's materialized state does
-not change its placement identity.
+A corridor placement pins the entities named in its `FROM` and `TO` lists even when its current
+coverage is empty, and a node rule pins its `FOR` members the same way. Dropping a referenced runtime
+node is refused while a placement still pins it. One transaction can drop the node and alter or drop
+the placements that pin it, in any order. A change that would make a member ineligible, such as
+changing an ingestor to an endpoint or Syslog ingestor, is blocked in the same way. Adding or
+dropping a relay's materialized state does not change its placement identity.
 
 When a topology edit and its placement update depend on one another, put the complete set of model
-changes in one explicit transaction and order creation before reference. Nervix validates the
-resulting candidate graph before publishing it. See [Control Plane](control-plane.md) for
+changes in one explicit transaction. Nervix validates only the graph the whole transaction leaves,
+so its statements may come in any order. See [Control Plane](control-plane.md) for
 transaction and quiesce behavior.
 
 ## Inspecting Placement

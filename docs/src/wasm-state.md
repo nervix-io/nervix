@@ -133,7 +133,8 @@ A branch evicted for its `TTL` or the branch limit stops without a quiesce flush
 and its live instance and the work it buffered are dropped with it, as for every evicted processor
 branch. Its guest-state checkpoint stays. Guest state is addressed by branch key and generation, not
 by the incarnation of the branch, so the same key appearing again restores the last checkpoint that
-branch committed. Window state differs: an evicted window branch publishes an empty final window.
+branch committed. The other kinds of branch state differ: an evicted window, deduplicator or
+inferencer branch publishes an empty final copy.
 
 ## What Is Durable
 
@@ -495,11 +496,11 @@ publishes the staged checkpoints in the new generation. `SHOW CLUSTER STATUS` re
 with `state_recovery=reset` and `resets=wasm_processor:<cause>` when it reset branches.
 
 Before selecting checkpoints, the destination waits for its local execution schedule to finish
-installing within the same budget. Domain lifecycle publication alone
-does not release that wait: the schedule application must also finish. The installed schedule must
-match the requested fingerprint and still assign the processor to the former owner. A promoted
-replica whose graph is still starting therefore retains its checkpoints rather than treating that
-temporary absence as missing state.
+installing within the same budget. The installed schedule must match the requested fingerprint and
+still assign the processor to the former owner. The replica task can load its saved branch
+lifecycle after that installation finishes. If the task's lifecycle is still empty when recovery
+looks for it, recovery reads the exact placement's selected checkpoint from the local store. The
+saved lifecycle identifies which branch checkpoints recovery can restore.
 
 A preparation that fails, through a guest that refuses or fails to restore a staged checkpoint or a
 module the destination cannot compile, makes the leader publish the recovery with recreated state:

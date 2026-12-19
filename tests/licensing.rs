@@ -16,7 +16,7 @@ use cucumber::{gherkin::Step, given, then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::Client;
 use nervix_consensus::LicensingWrite;
-use nervix_primitives::time::{sleep, timeout};
+use nervix_primitives::time::{Instant, sleep, timeout};
 
 use super::{
     ScenarioWorld, common::status_request::STATUS_WAIT_BUDGET, docstring, expand_placeholders,
@@ -67,6 +67,8 @@ async fn activate_production_smoke_license(world: &mut ScenarioWorld) {
 /// The licensing proposal a scenario names.
 fn licensing_write(name: &str) -> LicensingWrite {
     match name {
+        "licensing time" => LicensingWrite::TimeAdvance,
+        "licensing stop" => LicensingWrite::StopRequest,
         "license activation" => LicensingWrite::Activation,
         "refreshed license decision" => LicensingWrite::RefreshedDecision,
         "trust installation" => LicensingWrite::Trust,
@@ -156,6 +158,78 @@ async fn observe_three_node_licensing_lease_refusal(
 ) {
     if world.cluster().node_ids().len() == 3 {
         observe_licensing_lease_refusal(world, node, proposal).await;
+    }
+}
+
+#[given(expr = "on three nodes, node {string} stops receiving fresh majority confirmation")]
+async fn delay_licensing_leader_confirmation(world: &mut ScenarioWorld, node: String) {
+    if world.cluster().node_ids().len() != 3 {
+        return;
+    }
+    let node = expand_placeholders(world, &node);
+    let (leader, term) = world
+        .cluster()
+        .current_leadership(&node)
+        .await
+        .assured("the scenario can observe the leader before disrupting replies");
+    assert_eq!(node, leader);
+    world
+        .placeholders
+        .insert("licensing_leader_term".to_owned(), term.to_string());
+    let timings =
+        nervix_consensus::RaftTimings::resolve(Some(world.cluster_config.raft_heartbeat_interval))
+            .assured("the fixture's heartbeat interval is supported");
+    let lease = timings.election_timeout_max();
+    for follower in world.cluster().node_ids() {
+        if follower != node {
+            world
+                .fault_injection
+                .set_consensus_heartbeat_response_delay(
+                    &super::common::cluster::node_name(&follower),
+                    lease * 4,
+                );
+        }
+    }
+    // Requests reach the followers before their replies wait, so they keep hearing this term.
+    sleep(lease + timings.heartbeat_interval()).await;
+}
+
+#[given(expr = "on three nodes, node {string} refuses the next {string} proposal")]
+async fn arm_three_node_licensing_lease_refusal(
+    world: &mut ScenarioWorld,
+    node: String,
+    proposal: String,
+) {
+    if world.cluster().node_ids().len() == 3 {
+        arm_licensing_lease_refusal(world, node, proposal).await;
+    }
+}
+
+#[when(expr = "on three nodes, majority replies to node {string} resume in the same term")]
+async fn restore_licensing_leader_confirmation(world: &mut ScenarioWorld, node: String) {
+    if world.cluster().node_ids().len() != 3 {
+        return;
+    }
+    let node = expand_placeholders(world, &node);
+    let (leader, term) = world
+        .cluster()
+        .current_leadership(&node)
+        .await
+        .assured("the scenario can observe the leader while replies are delayed");
+    assert_eq!(node, leader);
+    assert_eq!(
+        world.placeholders["licensing_leader_term"],
+        term.to_string()
+    );
+    for follower in world.cluster().node_ids() {
+        if follower != node {
+            world
+                .fault_injection
+                .set_consensus_heartbeat_response_delay(
+                    &super::common::cluster::node_name(&follower),
+                    Duration::ZERO,
+                );
+        }
     }
 }
 
@@ -271,21 +345,47 @@ fn last_command_request_failed_with(world: &mut ScenarioWorld, expected: String)
 
 #[then(expr = "node {string} eventually describes this license without a selected domain")]
 async fn observe_license(world: &mut ScenarioWorld, node: String, #[step] step: &Step) {
+    observe_license_within(world, node, docstring(step), STATUS_WAIT_BUDGET).await;
+}
+
+#[then(expr = "within {string} node {string} describes this license without a selected domain")]
+async fn observe_license_with_budget(
+    world: &mut ScenarioWorld,
+    budget: String,
+    node: String,
+    #[step] step: &Step,
+) {
+    let budget =
+        super::parse_duration_text(&budget).assured("the licensing observation has a valid bound");
+    let started = Instant::now();
+    observe_license_within(world, node, docstring(step), budget).await;
+    eprintln!(
+        "The licensing deadline was visible after {:?}.",
+        started.elapsed()
+    );
+}
+
+async fn observe_license_within(
+    world: &mut ScenarioWorld,
+    node: String,
+    expected: &str,
+    budget: Duration,
+) {
     let node = expand_placeholders(world, &node);
-    let expected = expand_placeholders(world, docstring(step));
+    let expected = expand_placeholders(world, expected);
     let uri = world
         .cluster()
         .grpc_uri(&node)
         .assured("the scenario started this node");
-    let client = Client::connect_with_options(
-        &uri,
-        None,
-        super::client_connect_options(&uri).assured("the fixture provides native TLS"),
-    )
-    .await
-    .assured("the public native client connects without selecting a domain");
     let mut last = None;
-    let observed = timeout(STATUS_WAIT_BUDGET, async {
+    let observed = timeout(budget, async {
+        let client = Client::connect_with_options(
+            &uri,
+            None,
+            super::client_connect_options(&uri).assured("the fixture provides native TLS"),
+        )
+        .await
+        .assured("the public native client connects without selecting a domain");
         loop {
             nervix_primitives::task::consume_budget().await;
             let outcome = client
@@ -305,7 +405,8 @@ async fn observe_license(world: &mut ScenarioWorld, node: String, #[step] step: 
         }
     })
     .await;
-    let outcome = last.verified("at least one bounded description completed");
+    let outcome = last
+        .unwrap_or_else(|| panic!("no description of node '{node}' completed within {budget:?}"));
     assert!(
         observed.is_ok(),
         "license description did not contain {expected:?}: {}",
@@ -341,8 +442,9 @@ fn typed_scope(world: &mut ScenarioWorld) {
         panic!("the completed licensing observation is a page");
     };
     assert_eq!(page.unit_count, 1);
-    // One summary row and one per catalog capability, no transition.
-    assert_eq!(page.counts.rows, 3);
+    // One summary row and one per catalog capability (licensing.dummy, storage.encryption and its
+    // four external key providers), no transition.
+    assert_eq!(page.counts.rows, 7);
     assert_eq!(page.counts.branches, 0);
     let section_names: Vec<&str> = page.units[0]
         .sections
@@ -1246,6 +1348,7 @@ async fn both_clocks_pass_deadline(world: &mut ScenarioWorld, name: String) {
     let field = match name.as_str() {
         "ephemeral" => "ephemeral expires at",
         "refresh_after" => "refresh after",
+        "grants_until" => "grants until",
         _ => panic!("undeclared licensing deadline"),
     };
     let license = current_license(world).await;
@@ -1324,6 +1427,33 @@ async fn pass_deadline(world: &mut ScenarioWorld, name: String) {
     };
     let deadline =
         public_license_timestamp(license.get(field).verified("signed deadline is present"));
+    set_licensing_clock_after(world, deadline);
+}
+
+/// Moves the cluster's licensing clock `seconds` further ahead of physical time than it is now.
+#[when(expr = "the cluster licensing clock moves {int} seconds ahead")]
+fn advance_licensing_clock(world: &mut ScenarioWorld, seconds: u64) {
+    world.licensing_clock_offset = world
+        .licensing_clock_offset
+        .checked_add(Duration::from_secs(seconds))
+        .verified("a scenario moves the licensing clock by a bounded amount");
+    world
+        .fault_injection
+        .set_licensing_clock_offset(world.licensing_clock_offset);
+}
+
+#[when(expr = "the cluster licensing clock passes the expiry of saved license {string}")]
+fn pass_saved_deadline(world: &mut ScenarioWorld, name: String) {
+    let license = saved_license(world, &name);
+    let deadline = public_license_timestamp(
+        license
+            .get("ephemeral expires at")
+            .verified("the scenario saved an ephemeral activation with its expiry"),
+    );
+    set_licensing_clock_after(world, deadline);
+}
+
+fn set_licensing_clock_after(world: &mut ScenarioWorld, deadline: chrono::DateTime<chrono::Utc>) {
     let after = deadline
         .checked_add_signed(chrono::TimeDelta::seconds(1))
         .verified("fixture deadline fits UTC");

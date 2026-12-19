@@ -47,6 +47,7 @@ use super::{
     *,
 };
 use crate::{
+    registry::EntrypointPlans,
     runtime_ack::AckSet,
     runtime_schema::{
         RuntimeRecordBatch, RuntimeRow, RuntimeValue, compile_schema, test_runtime_row,
@@ -226,7 +227,7 @@ pub(super) fn with_inherit_all(mut outputs: ProcessorOutputs) -> ProcessorOutput
 }
 
 pub(super) fn window_aggregate(set: &str) -> nervix_vm::window::WindowAggregateProgram {
-    lower_window_assignments(&construction(set))
+    lower_window_assignments(&construction(set), &arrow_schema::Schema::empty())
         .expect("window route construction should lower")
         .inner
 }
@@ -381,9 +382,7 @@ pub(super) fn test_relay_boundary_services() -> Arc<super::RelayBoundaryServices
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(nervix_primitives::sync::Arc::new(
-            super::BranchPresence::new(),
-        )),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ))
 }
@@ -581,6 +580,52 @@ pub(super) fn test_domain_clock(domain: &DomainName) -> super::DomainClock {
     lifecycle
         .bind()
         .expect("the fixture installs an unpaced domain clock")
+}
+
+pub(super) fn test_key_declaration(schema: &str, body: &str) -> nervix_models::ProcessorKey {
+    let construction = construction(body);
+    nervix_models::ProcessorKey {
+        schema: named(schema),
+        inherit: construction.inherit,
+        assignments: construction.assignments,
+    }
+}
+
+pub(super) fn test_key_plan(
+    body: &str,
+    fields: &[OptionalTestField],
+) -> crate::registry::ProcessorKeyPlan {
+    let declaration = test_key_declaration("test_key", body);
+    let schema = nervix_models::SchemaDefinition {
+        name: declaration.schema.clone(),
+        fields: fields
+            .iter()
+            .map(|field| SchemaField {
+                name: named(field.name),
+                ty: field.ty.clone(),
+                optional: field.optional,
+                sensitive: false,
+            })
+            .collect(),
+    };
+    crate::registry::ProcessorKeyPlan {
+        declaration,
+        schema: Arc::new(schema),
+    }
+}
+
+pub(super) fn test_inherited_key_plan(
+    field: &'static str,
+    ty: ParseAsType,
+) -> crate::registry::ProcessorKeyPlan {
+    test_key_plan(
+        &format!("INHERIT {field}"),
+        &[OptionalTestField {
+            name: field,
+            ty,
+            optional: false,
+        }],
+    )
 }
 
 pub(super) fn test_schema(fields: &[(&str, ParseAsType)]) -> Arc<super::CompiledSchema> {
@@ -1334,8 +1379,35 @@ pub(super) fn install_test_domain_execution(
     nodes: Vec<NodeSchedule>,
     routing: DomainRoutingSnapshot,
 ) {
+    install_test_domain_revision(
+        runtime,
+        domain,
+        test_execution_revision(domain, nodes),
+        routing,
+    );
+}
+
+/// The revision of `domain` that schedules no node and commits `topology`, as the cluster commits
+/// the partitions it observed for the domain's ingestors.
+pub(super) fn test_topology_revision(
+    domain: &DomainName,
+    topology: nervix_models::PartitionTopology,
+) -> Arc<ExecutionRevision> {
+    let mut scheduled = ScheduledDomain::new(domain.clone(), Vec::new(), Vec::new());
+    scheduled.schedule.partition_topology = topology;
+    ExecutionRevision::from_scheduled(&scheduled)
+        .assured("the test fixture schedules a complete domain revision")
+}
+
+/// Installs `revision` as the execution of `domain` through the path that installs every rebuilt
+/// execution, which announces it to the waits on what it commits.
+pub(super) fn install_test_domain_revision(
+    runtime: &Runtime,
+    domain: &DomainName,
+    revision: Arc<ExecutionRevision>,
+    routing: DomainRoutingSnapshot,
+) {
     let (shutdown, _) = watch::channel(false);
-    let revision = test_execution_revision(domain, nodes);
     runtime.install_domain_execution(
         domain,
         DomainExecution {

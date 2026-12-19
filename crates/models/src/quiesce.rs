@@ -1544,7 +1544,11 @@ mod tests {
                 },
             )]),
             parametrized_by: NodeParametrization::unparametrized(),
-            deduplicate_on: vec![crate::Expression::Literal(Literal::I64(1))],
+            deduplicate_on: crate::ProcessorKey {
+                schema: named("key"),
+                inherit: Some(crate::Inheritance::All),
+                assignments: Vec::new(),
+            },
             max_time: "10m".to_string(),
             mode: AckMode::Attached,
             filter_where: None,
@@ -1942,7 +1946,7 @@ mod tests {
         );
 
         let mut keyspace = base;
-        keyspace.deduplicate_on = vec![crate::Expression::Literal(Literal::I64(2))];
+        keyspace.deduplicate_on.schema = named("another_key");
         assert_single_aspect(
             Model::Deduplicator(deduplicator()),
             Model::Deduplicator(keyspace),

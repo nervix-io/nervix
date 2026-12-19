@@ -34,12 +34,16 @@ use thiserror::Error;
 use tracing::{Instrument as _, info};
 use ubyte::ByteUnit;
 
+#[cfg(not(feature = "turmoil"))]
+use super::process_exit::{ProcessExit as _, ServerProcess};
 use super::{
     NodeDetection, NodeSettings, client_link_bounds::ClientLinkBounds,
     startup::STORAGE_JOB_RESERVATION_BYTES,
 };
 use crate::{
-    capacity::{DetectedMemory, NodeMemory, VolumeCapacityError, volume_capacity},
+    capacity::{
+        DetectedMemory, NodeDetectionTimeout, NodeMemory, VolumeCapacityError, volume_capacity,
+    },
     memory_pressure::MemoryHighWatermark,
     runtime::RestoreStagingMaxBytes,
 };
@@ -130,6 +134,12 @@ pub enum PreflightError {
     },
     #[error("failed to load the name resolver configuration")]
     Resolver,
+    #[error(
+        "node property detection did not finish within {setting} ({timeout})",
+        setting = NodeDetectionTimeout::NAME,
+        timeout = humantime::format_duration(*timeout)
+    )]
+    DetectionUnfinished { timeout: Duration },
     #[cfg(feature = "fips")]
     #[error("the AWS-LC module of this FIPS server failed its start-up verification")]
     CryptoModule,
@@ -294,22 +304,7 @@ impl Preflight<'_> {
             .memory_pressure
             .for_memory_limit(memory.limit())
             .change_context(PreflightError::MemoryPressure)?;
-        if let Some(limit) = memory.limit() {
-            if limit < budgets {
-                return Err(Report::new(PreflightError::MemoryBelowBudgets {
-                    memory,
-                    budgets,
-                }));
-            }
-            if let Some(watermark) = *memory_pressure.high_watermark.value()
-                && watermark > limit
-            {
-                return Err(Report::new(PreflightError::WatermarkAboveMemory {
-                    watermark,
-                    memory,
-                }));
-            }
-        }
+        check_memory_limit(memory, budgets, *memory_pressure.high_watermark.value())?;
 
         let database =
             prepare_directory(&executor, StagingDirectory::Database, self.db_path).await?;
@@ -365,17 +360,32 @@ impl Preflight<'_> {
             .await
             .change_context(PreflightError::Resolver)?;
 
-        let properties = self
+        let detection_timeout = self.settings.capacity.detection_timeout();
+        let detected = self
             .detection
-            .detect(&executor, self.settings.capacity.detection_timeout())
+            .detect(&executor, detection_timeout)
             .instrument(tracing::info_span!("detect_node_properties"))
             .await;
+        let properties = match detected {
+            Ok(properties) => properties,
+            Err(unfinished) => {
+                let refusal = unfinished.change_context(PreflightError::DetectionUnfinished {
+                    timeout: detection_timeout,
+                });
+                // A simulated node shares its process with the simulation, which supplies its
+                // properties, so its refusal returns as every other refusal does.
+                #[cfg(feature = "turmoil")]
+                return Err(refusal);
+                #[cfg(not(feature = "turmoil"))]
+                stop_the_process(&refusal);
+            }
+        };
 
         info!(
             crypto_module = ?crypto_module,
             capabilities = ?capabilities,
             properties = ?properties,
-            memory = %memory,
+            node_memory_limit = %memory,
             memory_budgets = %budgets,
             database_volume = %database.capacity,
             temporary_volume = %temporary.capacity,
@@ -395,6 +405,51 @@ impl Preflight<'_> {
             restore_staging_max_bytes,
         })
     }
+}
+
+/// Ends the process at once with status `1`, after writing `refusal` straight to its error output.
+///
+/// A probe that has not answered may be stuck inside the dynamic loader, which holds one
+/// process-wide lock while it opens a library. The ordinary exit runs library destructors under that
+/// lock, the runtime's shutdown waits for the probe's blocking thread, and starting the exit bound's
+/// watchdog or logging from a thread that has not logged yet can wait for the same lock. So this
+/// refusal leaves through
+/// [`ProcessExit::exit_after_writing`](super::process_exit::ProcessExit::exit_after_writing) rather
+/// than returning to the run that would take those steps. Nothing is lost: the preflight runs
+/// before the node opens a store or binds a listener.
+#[cfg(not(feature = "turmoil"))]
+fn stop_the_process(refusal: &Report<PreflightError>) -> ! {
+    ServerProcess.exit_after_writing(
+        libc::EXIT_FAILURE,
+        &format!("the startup preflight refused this node: {refusal:#}\n"),
+    )
+}
+
+/// Refuses a node whose memory limit is known but cannot hold its memory `budgets`, or lies below
+/// its `high_watermark`. A node whose memory is unknown has no limit to judge.
+fn check_memory_limit(
+    memory: NodeMemory,
+    budgets: ByteUnit,
+    high_watermark: Option<ByteUnit>,
+) -> Result<(), Report<PreflightError>> {
+    let Some(limit) = memory.limit() else {
+        return Ok(());
+    };
+    if limit < budgets {
+        return Err(Report::new(PreflightError::MemoryBelowBudgets {
+            memory,
+            budgets,
+        }));
+    }
+    if let Some(watermark) = high_watermark
+        && watermark > limit
+    {
+        return Err(Report::new(PreflightError::WatermarkAboveMemory {
+            watermark,
+            memory,
+        }));
+    }
+    Ok(())
 }
 
 fn start_node_executor(

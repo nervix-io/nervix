@@ -24,6 +24,7 @@ use error_stack::ResultExt as _;
 use nervix_connector::physical_time::PhysicalDeadline;
 
 use super::*;
+use crate::runtime_drain_count::DrainCount;
 
 pub(super) type EmitterReconfigureResult<T> = Result<T, Report<EmitterReconfigureError>>;
 
@@ -73,12 +74,14 @@ pub(super) struct EmitterRetryStatus {
 }
 
 pub(super) struct EmitterConfirmationWaitGuard {
-    pub(super) active_waits: Arc<AtomicUsize>,
+    /// The emitter's publishes awaiting confirmation, which wakes a drain registered with it when
+    /// one ends.
+    pub(super) active_waits: Arc<DrainCount>,
 }
 
 impl EmitterConfirmationWaitGuard {
-    pub(super) fn begin(active_waits: &Arc<AtomicUsize>) -> Self {
-        active_waits.fetch_add(1, Ordering::AcqRel);
+    pub(super) fn begin(active_waits: &Arc<DrainCount>) -> Self {
+        active_waits.add(1);
         Self {
             active_waits: active_waits.clone(),
         }
@@ -87,7 +90,7 @@ impl EmitterConfirmationWaitGuard {
 
 impl Drop for EmitterConfirmationWaitGuard {
     fn drop(&mut self) {
-        self.active_waits.fetch_sub(1, Ordering::AcqRel);
+        self.active_waits.subtract(1);
     }
 }
 
@@ -574,11 +577,11 @@ impl Runtime {
         );
     }
 
-    pub(super) fn emitter_confirmation_counter(&self, key: &DomainNodeUnitRef) -> Arc<AtomicUsize> {
+    pub(super) fn emitter_confirmation_counter(&self, key: &DomainNodeUnitRef) -> Arc<DrainCount> {
         self.inner
             .emitter_confirmation_waits
             .entry(key.clone())
-            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+            .or_default()
             .clone()
     }
 
@@ -657,12 +660,15 @@ pub(super) struct EmitterTaskRegistration {
     runtime: Runtime,
     key: DomainNodeUnitRef,
     status: Arc<task_status::TaskStatus<EmitterRetryStatus>>,
-    confirmations: Arc<AtomicUsize>,
+    confirmations: Arc<DrainCount>,
     readiness: Arc<AtomicBool>,
 }
 
 impl EmitterTaskRegistration {
     pub(super) fn new(context: &EmitterConnectorContext) -> Self {
+        // The task registered its status and confirmation counts before this registration; a
+        // drain registered with the domain's emitters registers with them now.
+        context.runtime.inner.emitter_registrations.notify_waiters();
         Self {
             runtime: context.runtime.clone(),
             key: context.registry_key(),
@@ -691,6 +697,7 @@ impl Drop for EmitterTaskRegistration {
             .remove_if(&self.key, |_, current| {
                 Arc::ptr_eq(current, &self.confirmations)
             });
+        self.runtime.inner.emitter_registrations.notify_waiters();
     }
 }
 
@@ -1173,7 +1180,7 @@ mod tests {
         drop(command_rx);
         let (stop_signal, _) = watch::channel(None);
         let client_stop = nervix_connector::ClientReceiveStop::default();
-        client_stop.stop(nervix_connector::ClientReceiveLimitExceeded {
+        client_stop.stop(nervix_connector::ClientReceiveLimitExceeded::Frame {
             required: 2048,
             maximum: 1024,
         });

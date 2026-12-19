@@ -1,8 +1,8 @@
 //! `RATE LIMIT` admission through the production registry validators.
 //!
 //! Layer: test harness.
-//! - **Owns.** Admission of a throttling clause, refusals of a clause that declares no allowance,
-//!   and refusals of a measure the host cannot run before decoding.
+//! - **Owns.** Admission of a clause a held source honors, refusals of a clause that declares no
+//!   allowance, and refusals of a measure the host cannot run before decoding.
 //! - **Depends on.** Typed Models and pure registry validation inputs.
 //! - **Must not know.** Connector drivers, runtime execution, storage or scheduling.
 
@@ -95,9 +95,10 @@ fn a_measure_over_payload_facts_is_admitted() {
     let measure = Expression::Binary {
         operator: BinaryOperator::Subtract,
         left: Box::new(payload("bytes")),
-        right: Box::new(Expression::Cast {
+        right: Box::new(Expression::Conversion {
             expression: Box::new(Expression::Literal(Literal::I64(10))),
-            target: ParseAsType::U64,
+            function: nervix_models::ConversionFunction::Cast,
+            target: Some(ParseAsType::U64),
         }),
     };
     let ingestor = kafka(vec![
@@ -125,9 +126,10 @@ fn a_measure_calling_a_function_the_payload_does_not_determine_is_refused() {
         function: BuiltinFunctionName::parse("now").assured("now is a builtin name"),
         arguments: Vec::new(),
     };
-    let measure = Expression::Cast {
+    let measure = Expression::Conversion {
         expression: Box::new(now),
-        target: ParseAsType::U64,
+        function: nervix_models::ConversionFunction::Cast,
+        target: Some(ParseAsType::U64),
     };
     let issue = measure_issue(measures(&kafka(vec![clause("10", Some(measure), "1s")])), 1);
     assert_eq!(issue, RateLimitMeasureIssue::Nondeterministic);
@@ -182,7 +184,7 @@ fn a_clause_that_declares_no_allowance_is_refused_by_its_position() {
 }
 
 #[test]
-fn a_rabbitmq_no_ack_ingestor_admits_a_throttling_clause() {
+fn a_rabbitmq_no_ack_ingestor_admits_a_clause_its_held_source_honors() {
     let bytes = vec![3; 1024];
     let kind = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
     let mut ingestor = Arbitrary::new(&bytes, Domain::Plexus).create_ingestor_from(kind);

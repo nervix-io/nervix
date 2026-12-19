@@ -226,19 +226,11 @@ impl Runtime {
     )]
     pub(super) fn observe_branch_created(
         &self,
-        domain: &DomainName,
-        parametrizer: Option<&ParametrizerName>,
-        key: &Option<BranchKey>,
+        _domain: &DomainName,
+        _parametrizer: Option<&ParametrizerName>,
+        _key: &Option<BranchKey>,
     ) {
-        if let Some(parametrizer) = parametrizer {
-            let dispatcher = self.inner.remote_dispatcher.load();
-            self.inner.metrics.observe_branch_created(
-                domain,
-                parametrizer,
-                dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
-                key.as_ref().map(BranchKey::fingerprint),
-            );
-        }
+        // Branch parts keep their handles, but the parametrizer partition alone owns the count.
     }
 
     #[cfg_attr(
@@ -250,31 +242,65 @@ impl Runtime {
     )]
     pub(super) fn observe_branch_removed(
         &self,
+        _domain: &DomainName,
+        _parametrizer: Option<&ParametrizerName>,
+        _key: &Option<BranchKey>,
+        _reason: Option<BranchEvictionReason>,
+    ) {
+        // The partition's decision records the one removal, never a follower's local teardown.
+    }
+
+    pub(super) fn observe_owned_branch_created(
+        &self,
         domain: &DomainName,
-        parametrizer: Option<&ParametrizerName>,
-        key: &Option<BranchKey>,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "the partition owner records one creation when a new branch enters its table",
+            self.inner.metrics.observe_branch_created(
+                domain,
+                parametrizer,
+                dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+                Some(key.fingerprint()),
+            ),
+        );
+    }
+
+    pub(super) fn observe_owned_branch_removed(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
         reason: Option<BranchEvictionReason>,
     ) {
-        let Some(parametrizer) = parametrizer else {
-            return;
-        };
         let dispatcher = self.inner.remote_dispatcher.load();
         let physical_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
-        let fingerprint = key.as_ref().map(BranchKey::fingerprint);
+        let fingerprint = Some(key.fingerprint());
         if let Some(reason) = reason {
-            self.inner.metrics.observe_branch_removed(
-                domain,
-                parametrizer,
-                physical_node_id,
-                fingerprint,
-                reason,
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the partition owner records one eviction when a branch leaves its table",
+                self.inner.metrics.observe_branch_removed(
+                    domain,
+                    parametrizer,
+                    physical_node_id,
+                    fingerprint,
+                    reason,
+                ),
             );
         } else {
-            self.inner.metrics.observe_branch_detached(
-                domain,
-                parametrizer,
-                physical_node_id,
-                fingerprint,
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a stopped partition owner detaches one branch metric during service teardown",
+                self.inner.metrics.observe_branch_detached(
+                    domain,
+                    parametrizer,
+                    physical_node_id,
+                    fingerprint,
+                ),
             );
         }
     }
@@ -441,12 +467,17 @@ impl Runtime {
                 domain, relay,
             )));
         };
-        let Some(services) = execution.relay_services.get(relay) else {
+        if !execution.relay_services.contains_key(relay) {
             return Err(Report::new(RuntimeError::relay_not_instantiated(
                 domain, relay,
             )));
-        };
-        Ok(services.holds_branch(key))
+        }
+        let parametrizer = execution
+            .relay_parametrizations
+            .get(relay)
+            .and_then(|parametrization| parametrization.parametrizer().cloned());
+        drop(execution);
+        Ok(self.relay_holds_branch(domain, parametrizer.as_ref(), key))
     }
 
     pub(crate) fn describe_metrics_for(
@@ -666,27 +697,55 @@ impl Runtime {
             .dataflow_edge_branch_statistics(domain, metric)
     }
 
+    /// The branches of `relay` whose units this node owns, as the parametrizer partition's
+    /// table on this node holds them, in fingerprint order. A branch is named by the fingerprint of
+    /// its key: these statistics reach sessions, and a branch's key fields may be `SENSITIVE`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            observer,
+            reason = "the console's graph lists the branches of the published branch tables"
+        )
+    )]
     pub(crate) fn dataflow_relay_branch_statistics(
         &self,
         domain: &DomainName,
         relay: &RelayName,
     ) -> Vec<nervix_dataflow_graph::DataflowBranchStatistics> {
-        let Some(execution) = self.inner.executions.get(domain) else {
+        let (services, parametrizer) = {
+            let Some(execution) = self.inner.executions.get(domain) else {
+                return Vec::new();
+            };
+            let Some(services) = execution.relay_services.get(relay).cloned() else {
+                return Vec::new();
+            };
+            let parametrizer = execution
+                .relay_parametrizations
+                .get(relay)
+                .and_then(|parametrization| parametrization.parametrizer().cloned());
+            (services, parametrizer)
+        };
+        let Some(parametrizer) = parametrizer else {
             return Vec::new();
         };
-        let Some(services) = execution.relay_services.get(relay) else {
-            return Vec::new();
-        };
-        // A branch is named by the fingerprint of its key: these statistics reach sessions, and a
-        // branch's key fields may be `SENSITIVE`.
-        let branches = services.held_branch_fingerprints();
+        let mut branches = Vec::new();
+        for unit in services.partitioning.units() {
+            if !self.owns_relay_unit(&services, unit) {
+                continue;
+            }
+            let Ok(view) = self.branch_partition_view_for_unit(domain, &parametrizer, unit) else {
+                continue;
+            };
+            branches.extend(view.branches.keys().map(|key| {
+                nervix_dataflow_graph::DataflowBranchStatistics {
+                    branch: key.fingerprint().to_string(),
+                    statistics: Default::default(),
+                }
+            }));
+        }
+        // A fingerprint's text is fixed-width hexadecimal, so its order is the fingerprint's.
+        branches.sort_by(|left, right| left.branch.cmp(&right.branch));
         branches
-            .into_iter()
-            .map(|branch| nervix_dataflow_graph::DataflowBranchStatistics {
-                branch: branch.to_string(),
-                statistics: Default::default(),
-            })
-            .collect()
     }
 
     pub(crate) fn dataflow_node_status(

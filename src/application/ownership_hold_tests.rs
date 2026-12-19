@@ -43,6 +43,9 @@ use crate::{registry::Registry, runtime::EntityGateLease};
 /// How long a test waits for a step the service takes on its own, on a loaded machine.
 const SERVICE_STEP: Duration = Duration::from_secs(60);
 
+/// How long a test watches a wait that nothing ends stay unfinished.
+const STILL_WAITING: Duration = Duration::from_millis(200);
+
 /// A service whose domain runs one junction, the unit a test holds and moves.
 struct HeldJunction {
     service: SessionServiceImpl,
@@ -191,7 +194,7 @@ impl HeldJunction {
                 &[],
                 &self.targets,
                 EntityGatePurpose::OwnershipHandoff,
-                1,
+                nervix_interconnect::EntityDrainStep::Freeze,
             )
             .map(|_| ())
     }
@@ -590,4 +593,38 @@ async fn a_dropped_gate_of_a_recorded_move_leaves_its_holds_to_the_moves_record(
     fixture.end_move(&step).await;
     fixture.wait_until_ended(&held_for).await;
     fixture.remove();
+}
+
+/// A question only the leader may ask waits for this node to observe its asker leading instead of
+/// being refused: the leader itself is answered at once, and another node's question keeps waiting
+/// while this node observes no such leadership.
+#[nervix_primitives::test]
+async fn a_leader_only_question_waits_until_its_asker_is_seen_leading() {
+    let TestService {
+        service,
+        registry,
+        path,
+    } = build_test_service(false).await;
+    let domain: DomainName = named("accounts");
+    let local = service.inner.consensus.local_node_id().clone();
+    timeout(
+        SERVICE_STEP,
+        service.wait_for_leading_coordinator(&local, &domain),
+    )
+    .await
+    .assured("the single-node fixture's node comes to lead")
+    .assured("this node keeps observing the cluster leadership");
+    let other: ClusterNodeName = named("former_leader");
+    assert!(
+        timeout(
+            STILL_WAITING,
+            service.wait_for_leading_coordinator(&other, &domain),
+        )
+        .await
+        .is_err(),
+        "a question from a node this node does not see leading waits"
+    );
+    drop(service);
+    drop(registry);
+    std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
 }

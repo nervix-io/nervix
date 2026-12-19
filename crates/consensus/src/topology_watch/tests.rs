@@ -96,6 +96,10 @@ impl TopologyObservations for Script {
     fn complete_shows_server(&self) -> bool {
         self.complete == self.server
     }
+
+    fn see_complete_show_server(&mut self) -> bool {
+        self.complete_shows_server()
+    }
 }
 
 #[nervix_primitives::test]
@@ -193,4 +197,49 @@ async fn a_wait_for_a_change_that_raft_stopped_before_completing_ends_with_it() 
         vec![server(Some(tenure("node-2", 4)))],
     );
     assert!(!topology_changed(&mut unreported, &mut script).await);
+}
+
+/// Raft can publish a whole change, in both metrics, while nothing waits for one. The next wait
+/// reports it at once instead of waiting for a change after it.
+#[nervix_primitives::test]
+async fn a_change_published_whole_between_two_waits_reaches_the_next_wait() {
+    use futures_util::FutureExt as _;
+    use openraft::{
+        metrics::{RaftMetrics, RaftServerMetrics},
+        type_config::{TypeConfigExt as _, async_runtime::watch::WatchSender as _},
+    };
+
+    use super::RaftTopologyWatcher;
+    use crate::{TypeConfig, Vote};
+
+    let elected = node("node-1");
+    let initial = RaftMetrics::<TypeConfig>::new_initial(elected.clone());
+    let server = RaftServerMetrics {
+        id: elected.clone(),
+        vote: initial.vote.clone(),
+        state: initial.state,
+        current_leader: None,
+        membership_config: initial.membership_config.clone(),
+        committed_membership_config: initial.committed_membership_config.clone(),
+    };
+    let (server_publisher, server) = TypeConfig::watch_channel(server);
+    let (complete_publisher, complete) = TypeConfig::watch_channel(initial);
+    let mut topology = RaftTopologyWatcher::observing(server, complete);
+
+    server_publisher.send_if_modified(|metrics| {
+        metrics.vote = Vote::new_committed(1, elected.clone());
+        metrics.current_leader = Some(elected.clone());
+        true
+    });
+    complete_publisher.send_if_modified(|metrics| {
+        metrics.vote = Vote::new_committed(1, elected.clone());
+        metrics.current_leader = Some(elected.clone());
+        true
+    });
+
+    assert_eq!(topology.changed().now_or_never(), Some(true));
+    assert!(
+        topology.changed().now_or_never().is_none(),
+        "a reported change is not reported again"
+    );
 }

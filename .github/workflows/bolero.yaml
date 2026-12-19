@@ -31,8 +31,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Boat machines set en_US.UTF-8, whose collation orders `sort` output differently. Keep the
-  # C.UTF-8 locale of GitHub's runner image, which the scripts and their tests expect.
+  # Keep the C.UTF-8 locale that the scripts and their tests expect.
   LC_ALL: C.UTF-8
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   # scripts/kache_remote.py lets each job's local store hold a quarter of its cache volume, so a
@@ -53,10 +52,13 @@ jobs:
   # ordinary randomized and corpus job only when its task requires that label. Manual runs execute
   # the ordinary properties too. Sanitizer execution stays disabled under the temporary CI policy.
   # Every selected ordinary property remains required, including on reruns.
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   bolero-random:
     name: bolero-random
     if: (inputs.event-name || github.event_name) != 'pull_request' || contains(fromJSON(inputs.labels-json || '[]'), 'bolero-random')
-    runs-on: boat-xlarge
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     # Run 39649567371 took 47m10s; 90 minutes covers 1.5 times that duration plus publication.
     timeout-minutes: 90
     steps:
@@ -92,8 +94,7 @@ jobs:
         with:
           version: "25.12.19"
 
-      # Boat's base image has Ubuntu's git 2.43, and the test selection passes `--no-lazy-fetch`,
-      # which git 2.44 added. GitHub's runner image takes the current git from this PPA too.
+      # The test selection needs Git 2.44's `--no-lazy-fetch`.
       - name: Install the current git
         run: |
           sudo add-apt-repository --yes --no-update ppa:git-core/ppa
@@ -117,7 +118,7 @@ jobs:
 
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -136,12 +137,17 @@ jobs:
       - name: Start kache remote
         env:
           KACHE_MANIFEST_KEY: bolero-random-${{ runner.os }}-${{ runner.arch }}
-          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_BUCKET: ${{ vars.KACHE_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
-          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
-          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
-          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+          KACHE_S3_ENDPOINT: ${{ vars.KACHE_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
+
+      - name: Start recording runner load
+        uses: ./.github/actions/runner-load
+        with:
+          phase: start
 
       - name: Runner diagnostics before Run runner tests and every ordinary Bolero property
         uses: ./.github/actions/runner-diagnostics
@@ -169,6 +175,13 @@ jobs:
         run: |
           just test-bolero-runner
           just test-bolero
+
+      - name: Publish runner load
+        if: always()
+        uses: ./.github/actions/runner-load
+        with:
+          phase: finish
+          artifact-name: runner-load-bolero-random
 
       - name: Publish kache cache
         if: always()
@@ -202,6 +215,9 @@ jobs:
             ${{ runner.temp }}/kache-build-report
           if-no-files-found: warn
 
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   bolero-fuzz:
     name: bolero-fuzz (${{ matrix.shard }} of ${{ strategy.job-total }})
     # Temporary CI policy: re-enabling execution requires an explicit user decision.
@@ -211,8 +227,8 @@ jobs:
       matrix:
         # Each shard runs whole harnesses of the inventory; `just fuzz-plan 3` shows the division.
         shard: [1, 2, 3]
-    # The address-sanitized server build needs more than the 32 GB of Boat's largest machine, even
-    # with eight compilers, so the shards run on Blacksmith's 64 GB machine in the US.
+    # The address-sanitized server build needs more than 32 GB, even with eight compilers.
+    # The shards run on Blacksmith's 64 GB machine.
     runs-on: blacksmith-16vcpu-ubuntu-2404
     # The 205-target plan estimates up to 114 minutes per shard before discovery, qualification
     # and uploads. Fund 1.5 times that estimate plus their overhead on a slow runner.
@@ -280,7 +296,7 @@ jobs:
 
       - name: Configure cargo
         run: |
-          # A machine whose rustup is installed system-wide, as on Boat, has no Cargo home yet.
+          # A machine with system-wide rustup may have no Cargo home yet.
           mkdir -p ~/.cargo
           tee <<EOF > ~/.cargo/config.toml
           [target.x86_64-unknown-linux-gnu]
@@ -310,6 +326,9 @@ jobs:
         run: |
           python3 scripts/record_runner_load.py "${RUNNER_TEMP}/runner-load.csv" "${RUNNER_TEMP}/runner-load.md" > "${RUNNER_TEMP}/runner-load.log" 2>&1 &
           echo "$!" > "${RUNNER_TEMP}/runner-load.pid"
+          # Every later step appends each decision of scripts/build_parallelism.py here.
+          : > "${RUNNER_TEMP}/build-parallelism.log"
+          echo "NERVIX_PARALLELISM_RECORD=${RUNNER_TEMP}/build-parallelism.log" >> "${GITHUB_ENV}"
 
       - name: Runner diagnostics before Install pinned cargo-bolero
         uses: ./.github/actions/runner-diagnostics
@@ -335,9 +354,6 @@ jobs:
           label: prepare-this-shard-s-declared-server-harnesses
 
       - name: Prepare this shard's declared server harnesses
-        env:
-          # One Cargo build job bounds the instrumented server build's compiler memory.
-          CARGO_BUILD_JOBS: "1"
         run: just prepare-bolero-shard ${{ matrix.shard }}/${{ strategy.job-total }}
 
       # The cache the build filled is published before the run starts: the run's outcome cannot lose
@@ -373,6 +389,7 @@ jobs:
           if [[ -f "${RUNNER_TEMP}/runner-load.md" ]]; then
             cat "${RUNNER_TEMP}/runner-load.md" >> "${GITHUB_STEP_SUMMARY}"
           fi
+          python3 scripts/build_parallelism.py summary "${RUNNER_TEMP}/build-parallelism.log" >> "${GITHUB_STEP_SUMMARY}"
 
       # The combining job needs only the records and each shard's aggregate report; raw and merged
       # profiles and per-target reports stay in the shard's full coverage artifact.
@@ -415,6 +432,7 @@ jobs:
             ${{ runner.temp }}/runner-load.csv
             ${{ runner.temp }}/runner-load.md
             ${{ runner.temp }}/runner-load.log
+            ${{ runner.temp }}/build-parallelism.log
           if-no-files-found: warn
 
       - name: Publish kache cache

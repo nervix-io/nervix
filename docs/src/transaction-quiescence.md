@@ -29,7 +29,7 @@ The planner and executor partition that ordered sequence the same way:
 
 | Content | Execution boundary |
 | --- | --- |
-| Consecutive model `CREATE`, supported `ALTER`, `DROP`, `SET LABELS`, and `REBIND RESOURCE` operations | One atomic model run, evaluated in written order against one candidate graph. |
+| Consecutive model `CREATE`, supported `ALTER`, `DROP`, `SET LABELS`, and `REBIND RESOURCE` operations | One atomic model run. Its statements are applied in written order to the candidate Models, and its one graph is built from what the whole run leaves. |
 | `CREATE RESOURCE`, a resource's label edit, or `RESET WASM PROCESSOR ... STATE` | One step each; each ends a preceding model run. |
 
 `START` and `STOP` are never transaction content. They switch the domain's processing on and off
@@ -41,9 +41,24 @@ running, paused or stopped as the domain record says when the step is planned.
 A model run's configuration and schedule are published in one authoritative step. Its *base-to-final*
 diff determines the effective impact: an intermediate change can be cancelled, a drop followed by
 recreation can change the schema or wiring, and several individually valid operations can jointly
-require a wider pause. The run is revalidated as a complete graph before publication. A failure
-before that publication writes none of its candidate models. Other steps retain their own atomic
-effect boundaries; the transaction as a whole is **not** atomic. Commit stops at the first
+require a wider pause.
+
+No in-between state of a run ever runs, so none is judged. Nervix applies every statement of the run
+to the candidate Models first. Only the checks that concern the Models a statement addresses follow
+the written order: a `CREATE` of a name already taken, an `ALTER` or `DROP` of a missing one, an
+alteration its entity cannot take, and a `DROP` followed by a `CREATE` of the same name. The run's
+graph is then built once, from the result, and every other check reads that graph or the Models it
+is built from. The order of the statements therefore never decides the verdict:
+
+- Creating `b → a` and dropping `a → b` reverses a link, whichever statement comes first. A run that
+  leaves a loop is refused in either order, and the refusal names the loop.
+- An entity may be dropped before the statement that releases it, such as an ingestor before the
+  `ALTER PLACEMENT` that stops naming it, or a relay before the graph node that reads it. A run
+  whose result still uses an entity it drops is refused in either order, and the refusal names every
+  remaining user, the ones the run itself creates included.
+
+A failure before publication writes none of the run's candidate Models. Other steps retain their own
+atomic effect boundaries; the transaction as a whole is **not** atomic. Commit stops at the first
 definitive failure and retains its applied prefix. A step can have an authoritative effect while
 runtime activation is still `APPLYING`; completion is recorded separately.
 
@@ -144,12 +159,19 @@ execution and every producer still attached.
 When a model alteration pauses an ingestor and gates a shared downstream relay, the coordinator
 first engages an ingestor-only admission hold on every node. It force-flushes the current graph
 and waits for those ingestors' route work and admitted ACK roots while the relay gates remain
-open. A partial branch batch can therefore reach its relay and acknowledging emitter. The full
-subgraph hold is engaged before the intake hold is released, so admission never reopens between
-the two phases. Both phases share the alteration's physical deadline and retain separate exact
+open. A partial branch batch can therefore reach its relay and acknowledging emitter.
+
+A paused node that delivers into a gated relay drains before that gate closes as well. This is the
+case when a node outside the pause writes into the same relay. A phase gates the relays the paused
+node reads and waits until it has drained, and a later phase gates the relay it delivers into. A
+chain of such nodes takes one phase for each of them, in the order [Execution
+Plans](execution-plans.md#incremental-changes-and-rebuilds) describes.
+
+Every phase stays engaged until the full subgraph hold is, so neither admission nor a gate reopens
+between the phases. They share the alteration's physical deadline and retain separate exact
 coordination identities. Failure releases the attempted holds and keeps the committed contract;
 dropping the coordinator leaves their existing owned release and lease cleanup responsible.
-For a planned subgraph pause, transaction inspection records the intake-only scope separately
+For a planned subgraph pause, transaction inspection records the scope of each phase separately
 from the full subgraph scope, with each scope's actual engagement, drain failure, and release
 outcomes. An already engaged domain pause covers its ingestors throughout these phases.
 
@@ -214,7 +236,8 @@ change, as a changed `TTL` is, and pauses the domain while its execution is rebu
 shares. `ALTER PARAMETRIZER ... SET PARTITIONS` is a `ParametrizerPartitions` change,
 which pauses only the entities its parametrizer reaches: the schedule's next partition epoch
 replaces the parametrizer's relays, the processors and generators it divides into partitions and
-every producer into and consumer of those relays in an `ENTITY_PAUSE` swap, and a stopped domain
+every node that reads, writes in whichever way or reads the materialized state of one of those
+relays in an `ENTITY_PAUSE` swap, and a stopped domain
 plans it as `DYNAMIC`; see [Relay Partitions](./relay.md#changing-the-partition-count). The leader's
 retirement of a transition is an automatic `DYNAMIC` schedule change: every unit that keeps running
 ends its claims in place, and the holding units, which hold nothing by then, end without pausing
@@ -362,10 +385,14 @@ engagement reply timeout, or a request whose interconnect stream broke, waits on
 receiver-owned identity, adds no pause attempt and extends no lease. Preparation retains its original deadline, and cleanup releases every attempted
 participant.
 
-Entity-gate and domain-drain polling use the operation's captured committed cluster parameters.
-Changing a polling interval does not alter its scope, begin another attempt, release a held gate
-or renew a lease. Participant RPC attempts use their remaining operation budget and the derived
-transport deadline; local retry cadence and recovery concurrency remain node capabilities.
+Entity-gate and paused-domain drain replies follow work leaving the nodes they wait for: the
+coordinator asks every node at once, over the [drain exchange](./interconnect.md#drain-exchange).
+A node answers an entity gate once its part drained, and announces its part of a paused domain each
+time it changes, releasing what it holds, until every node's part drained. It announces nothing
+before it applied the revision that paused the domain on the coordinator, and answering never
+installs runtime state. Participant exchanges use their remaining operation budget and the applicable
+transport deadline. Local retry cadence and recovery
+concurrency remain node capabilities.
 [Node Settings](node-settings.md#control-plane-and-session-capabilities) owns these values and
 their change procedures.
 
@@ -379,7 +406,14 @@ the command reports failure. [Command Completion](./command-completion.md#transa
 durable completion boundary; [Errors And Diagnostics](./errors-and-diagnostics.md) owns typed
 failure propagation and public diagnostic rendering.
 
-A new leader resumes a `COMMITTING` transaction from its recorded applying step and frozen plan.
+A new leader resumes a `COMMITTING` transaction from its recorded applying step and frozen plan as
+soon as it is elected. Each recovery waits for any commit attempt still running the transaction,
+including the attempt that admitted the commit, which holds the transaction's executor from before
+the transaction is committing; then, while the transaction is still committing, for one of its
+node's transaction recovery permits
+in the order recoveries asked for them, and a recovery whose domain drain spent
+`DOMAIN_DRAIN_TIMEOUT` starts again at once; [The Leader's Maintenance](./control-plane.md#the-leaders-maintenance)
+describes what else wakes it.
 
 For a WASM reset step, typed loss of publication leadership leaves that same step applying in both
 its initial attempt and recovery. Its reset coordinator releases the attempt's entity gates, and

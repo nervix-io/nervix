@@ -29,7 +29,7 @@ use openraft::{
     type_config::{alias::WatchReceiverOf, async_runtime::watch::WatchReceiver as _},
 };
 
-use crate::{NervixRaft, TypeConfig};
+use crate::{ClusterNodeName, LeaderTenure, NervixRaft, TypeConfig};
 
 /// What a topology wait observes of its node.
 trait TopologyObservations {
@@ -42,8 +42,14 @@ trait TopologyObservations {
     async fn complete_changed(&mut self) -> bool;
 
     /// Whether the complete metrics show the server state, leader, vote and membership that the
-    /// server metrics show now.
+    /// server metrics show now. Neither counts as seen, so a change no wait reported yet still ends
+    /// the next wait for one.
     fn complete_shows_server(&self) -> bool;
+
+    /// What [`Self::complete_shows_server`] answers, with both metrics counted as seen. It reads the
+    /// complete metrics first: they are published last, so a change that lands between the two
+    /// reads leaves its complete metrics unseen, and the wait for them ends.
+    fn see_complete_show_server(&mut self) -> bool;
 }
 
 /// Waits until the server metrics change and the complete metrics show the change. Answers `false`
@@ -51,20 +57,22 @@ trait TopologyObservations {
 ///
 /// `unreported` holds whether the server metrics changed since the last change a wait reported. A
 /// wait dropped after it saw them change, and before the complete metrics showed the change, leaves
-/// it set, so the next wait reports that change instead of waiting for another.
+/// it set, so the next wait reports that change instead of waiting for another. A wait that finds
+/// the two metrics apart, as a subscription that lands between the two publications of one change
+/// does, reports that change once the complete metrics show it.
 async fn topology_changed(
     unreported: &mut bool,
     observations: &mut impl TopologyObservations,
 ) -> bool {
     if !*unreported {
-        if !observations.server_changed().await {
+        if observations.complete_shows_server() && !observations.server_changed().await {
             return false;
         }
         *unreported = true;
     }
     loop {
         nervix_primitives::task::consume_budget().await;
-        if observations.complete_shows_server() {
+        if observations.see_complete_show_server() {
             *unreported = false;
             return true;
         }
@@ -85,13 +93,51 @@ pub struct RaftTopologyWatcher {
 
 impl RaftTopologyWatcher {
     pub(crate) fn of(raft: &NervixRaft) -> Self {
+        Self::observing(raft.server_metrics(), raft.metrics())
+    }
+
+    /// A watcher of the server metrics `server` and the complete metrics `complete` one Raft
+    /// publishes.
+    pub(crate) fn observing(
+        server: WatchReceiverOf<TypeConfig, RaftServerMetrics<TypeConfig>>,
+        complete: WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>,
+    ) -> Self {
         Self {
-            metrics: RaftTopologyMetrics {
-                server: raft.server_metrics(),
-                complete: raft.metrics(),
-            },
+            metrics: RaftTopologyMetrics { server, complete },
             unreported: false,
         }
+    }
+
+    /// The current leader and term once Raft's complete metrics report its committed election.
+    pub fn leader_tenure(&self) -> Option<LeaderTenure> {
+        let observed = self.metrics.complete.borrow_watched();
+        let elected = observed.vote.leader_id();
+        if !observed.vote.is_committed()
+            || observed.current_leader.as_ref() != Some(&elected.node_id)
+        {
+            return None;
+        }
+        Some(LeaderTenure {
+            leader_id: elected.node_id.clone(),
+            term: elected.term,
+        })
+    }
+
+    /// Coalesce topology changes before a pass reads the current state. A publication still
+    /// crossing from the server metrics into the complete metrics remains unreported.
+    pub fn mark_seen(&mut self) {
+        self.unreported = !self.metrics.see_complete_show_server();
+    }
+
+    /// Wait for a different leadership observation or for consensus to stop.
+    pub async fn changed_tenure(&mut self, preceding: Option<&LeaderTenure>) -> bool {
+        while self.leader_tenure().as_ref() == preceding {
+            nervix_primitives::task::consume_budget().await;
+            if !self.changed().await {
+                return false;
+            }
+        }
+        true
     }
 
     /// Waits for a change of this node's server state, leader, vote or membership, which every
@@ -99,6 +145,18 @@ impl RaftTopologyWatcher {
     /// core has stopped. A wait dropped before it answered loses no change: the next one reports it.
     pub async fn changed(&mut self) -> bool {
         topology_changed(&mut self.unreported, &mut self.metrics).await
+    }
+
+    /// The leader the newest server state names, marked seen so that [`Self::changed`] next waits
+    /// for a newer state. A waiter reads the leader here, from the state it waits on: the Raft core
+    /// announces a server state before it updates the metrics [`crate::Observer::current_leader`]
+    /// reads, so that read can still name the previous leader just after this watch woke.
+    pub fn current_leader(&mut self) -> Option<ClusterNodeName> {
+        self.metrics
+            .server
+            .borrow_and_update()
+            .current_leader
+            .clone()
     }
 }
 
@@ -118,9 +176,24 @@ impl TopologyObservations for RaftTopologyMetrics {
     }
 
     fn complete_shows_server(&self) -> bool {
-        // Copied out first, so the two receivers are never read under one another's lock.
-        let server = self.server.borrow_watched().clone();
-        let complete = self.complete.borrow_watched();
+        Self::shows(
+            &self.complete.borrow_watched(),
+            &self.server.borrow_watched(),
+        )
+    }
+
+    fn see_complete_show_server(&mut self) -> bool {
+        // Arguments are read in order, so the complete metrics are read and marked seen first.
+        Self::shows(
+            &self.complete.borrow_and_update(),
+            &self.server.borrow_and_update(),
+        )
+    }
+}
+
+impl RaftTopologyMetrics {
+    /// Whether `complete` shows what `server` shows of the node's topology.
+    fn shows(complete: &RaftMetrics<TypeConfig>, server: &RaftServerMetrics<TypeConfig>) -> bool {
         complete.state == server.state
             && complete.current_leader == server.current_leader
             && complete.vote == server.vote

@@ -37,23 +37,23 @@ Feature: Domain execution time
         FROM source_event_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_event_codec
         TIMESTAMP NOW
-        FILTER WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME)
+        FILTER WHERE now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z'))
         TO ingested_events
           SET sequence = input.sequence,
               ingested_at = now()
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE JUNCTION process_events
-        FROM ingested_events WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME)
-        FILTER WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME)
+        FROM ingested_events WHERE now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z'))
+        FILTER WHERE now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z'))
         UNPARAMETRIZED
         TO processed_events
           INHERIT ALL
           SET processed_at = now()
-          WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME)
+          WHERE now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z'))
           FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION processed_events_subscription TO processed_events
-        WHERE now() < ('2001-01-01T00:00:00Z' AS DATETIME);
+        WHERE now() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z'));
       """
     And these Plexus commands are executed on the leader node
       """

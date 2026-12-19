@@ -71,6 +71,9 @@ The `<avro_type>` in a declared AVRO wire schema is one of `boolean`, `int`, `lo
 or CBOR `array` is bare; the codec's `ENCODE <field> AS ...` rule on a list field governs its
 innermost elements.
 
+A `CREATE USER` password needs at least 15 characters, each Unicode code point counted once, and at
+most 128 bytes ([The Password Profile](cryptography.md#the-password-profile)).
+
 The `<cbor_type>` in a declared CBOR wire schema is one of `integer`, `float`, `boolean`, `text`,
 `bytes`, or `array`. `DATETIME` uses `text` with an `RFC3339` codec rule, and `BYTES` uses native
 CBOR byte strings. A `DURATION` uses `text` with an `ISO8601` rule, or `integer` or `float` with a
@@ -180,7 +183,7 @@ ALTER JUNCTION <name>
   [, ...];
 
 ALTER DEDUPLICATOR <name>
-  SET DEDUPLICATE ON <expr> [, <expr> ...] |
+  SET DEDUPLICATE ON SCHEMA <schema> [INHERIT ...] [SET ...] |
   SET MAX TIME <duration> |
   ADD|DROP|ALTER FROM ... |
   SET|DROP COLLECT ... |
@@ -658,13 +661,13 @@ of Plexus.
 
 Supported expression surface:
 
-- [literals](filter-map-functions.md#literals): `I64` integers, `F64` floats, `BOOL`, and
-  `STRING`
+- [literals](filter-map-functions.md#literals): `I64` integers, `F64` floats, `BOOL`, `STRING`,
+  `DURATION`, and `NULL`
 - identifiers: field references from the current row
 - arithmetic: `+`, `-`, `*`, `/`, `%`
-- comparisons: `=`, `!=`, `>`, `<`, `>=`, `<=`
-- [null-safe equality](filter-map-functions.md#comparison-and-equality): `IS DISTINCT FROM`,
+- [equality](filter-map-functions.md#comparison-and-equality): `=`, `!=`, `IS DISTINCT FROM`,
   `IS NOT DISTINCT FROM`
+- ordering comparisons: `>`, `<`, `>=`, `<=`
 - [membership and ranges](filter-map-functions.md#membership-and-ranges): `value [NOT] IN
   (constant, ...)` and `value [NOT] BETWEEN low AND high`
 - [boolean logic](filter-map-functions.md#logical-operators): `AND`, `OR`, `NOT`
@@ -672,9 +675,8 @@ Supported expression surface:
   `CASE WHEN condition THEN value ... [ELSE value] END`, and simple
   `CASE operand WHEN match THEN value ... [ELSE value] END`
 - parentheses for nesting and [precedence](filter-map-functions.md#operator-precedence) control
-- [explicit conversions](filter-map-functions.md#conversions) only: `expr AS TYPE`, which fails a
-  message whose value does not convert, and `TRY_CAST(expr AS TYPE)`, which yields a typed null
-  for it instead
+- `CAST` converts a value and `PARSE` reads a value from text. Their `TRY_` forms yield a typed
+  null on conversion failure. See [Conversions](filter-map-functions.md#conversions).
 - [JSON extraction](filter-map-functions.md#json-documents) from `STRING` values holding JSON:
   `JSON_VALUE(doc, '$.path' AS TYPE)`, which fails a message whose document or value does not read
   as `TYPE`, `TRY_JSON_VALUE(doc, '$.path' AS TYPE)`, which yields a typed null for it instead, and
@@ -691,10 +693,11 @@ Expression types match the full Nervix internal schema type set:
 - other scalars: `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`
 - lists: `ARRAY<...>` and `VEC<...>`
 
-`AS` and `TRY_CAST(expr AS TYPE)` convert between scalar types and accept long and short spellings,
-such as `AS UINT8` or `AS U8`; see [Conversions](filter-map-functions.md#conversions) for every
-spelling and the values each conversion rejects. A `DURATION` converts to and from no other type
-that way; the functions below count its units.
+A conversion that is the whole value assigned to a declared field can use the field's type. For
+example, `SET code = PARSE(input.code_text)` reads a value of the type declared for `code`.
+Elsewhere, write a type in the function's type argument, as in `PARSE::<U8>(input.code_text)`.
+[Conversions](filter-map-functions.md#conversions) lists the accepted spellings and pairs.
+The duration functions below convert a duration to or from counts of its units.
 
 Supported built-ins include string, null-handling, numeric, regex, and contextual functions such as:
 
@@ -722,8 +725,7 @@ General expression rules:
 
 - builtin calls may be nested or chained, for example `lower(trim(raw))`
 - arithmetic and predicate expressions may also be nested with parentheses
-- there is no implicit cast insertion; type mismatches must be resolved with an explicit `AS ...` or
-  `TRY_CAST(... AS ...)`
+- use an explicit conversion to resolve a type mismatch
 - relay names are graph references, never expression qualifiers
 - language scopes are `message`, `input`, `output`, `branch`, `left`, `right`,
   `relay_state.<relay>`, `metadata`, `partial_output`, and `error`; availability depends on context
@@ -1093,6 +1095,7 @@ SHOW CLUSTER STATUS;
 SHOW NODES [WHERE <expression>] [FORMAT TEXT | JSON];
 DESCRIBE CLUSTER;
 DESCRIBE LICENSE;
+ROTATE CONTINUATION SECRET;
 DROP NODE <node_id>;
 CORDON NODE <node_id>;
 UNCORDON NODE <node_id>;
@@ -1106,7 +1109,12 @@ RELOCATE <selection> ONTO NODE <node_id>
 `FOR BRANCH KEY { <field> = <literal>, ... }`, an optional `LIMIT <n> [AFTER '<continuation>']` and
 an optional `FORMAT TEXT | JSON`. Every state read returns one typed envelope; see
 [Inspect Materialized State](relay.md#inspect-materialized-state) for the clauses and
-[State Inspection](state-inspection.md) for how a read is answered.
+[State Inspection](state-inspection.md) for how a read is answered. The continuation a read returns
+is sealed with a secret only the cluster keeps, so a client passes it back without reading or
+changing it. `ROTATE CONTINUATION SECRET;` replaces that secret on every node without a selected
+domain, outside domain transactions; continuations issued before it are refused as
+`stale_continuation`, and new reads page normally (see
+[Continuations](state-inspection.md#continuations)).
 
 A relocation `<selection>` is a kind-qualified list, `<kind> <name>[, ...]`, or a directed corridor,
 `FROM <kind> <name>[, ...] TO <kind> <name>[, ...]`.
@@ -1129,7 +1137,9 @@ DROP HASH MAP zip_codes;
 `WASM PROCESSOR`, `RELAY`, `HASH MAP`, `JUNCTION`, `DEDUPLICATOR`, `CORRELATOR`,
 `WINDOW PROCESSOR`, `EMITTER`, `PLACEMENT` or `UDF`. A drop that would leave a reference behind is
 refused: a relay a processor still reads, a parametrizer a relay or route still names, a signaling
-protocol an endpoint still binds or a hash map an expression still reads.
+protocol an endpoint still binds or a hash map an expression still reads. The refusal names every
+remaining user. Inside a transaction the reference counts only if the whole model run leaves it
+behind, so an entity may be dropped before or after the statements that release it.
 
 A drop is a hard operation: it waits for nothing and takes no clause. Every node that runs the
 entity first disconnects it from the relays it reads, so no further message reaches it and the
@@ -1219,14 +1229,14 @@ cluster created: 2026-11-08T12:00:00Z
 timing drift: node-2
 node: node-1 (leader)
   incarnation: 3
-  capabilities: committed node-1#3 node-cpu-count=8 memory-bytes=17179869184 database-volume-bytes=536870912000 relay-batch-bytes=33554432 relay-decoded-bytes=33554432 bulk-chunk-bytes=65536 bulk-window-bytes=1048576 vm-inline-row-limit=1024 vm-regex-search-cache-bytes=2097152 vm-dynamic-pattern-cache-capacity=64 vm-pattern-sets-per-batch=64 wasm-stack-bytes=524288 wasm-memory-reservation-bytes=4294967296 wasm-memory-guard-bytes=33554432 wasm-memory-growth-reservation-bytes=2147483648 wasm-parallel-compilation=false udf-watchdog=5s connector-retry-multiplier=2 connector-retry-jitter-percent=0 kafka-domain-assignment-retry=100ms syslog-intake-queue-capacity=64 syslog-read-chunk-bytes=8192 listeners=ListenerBounds { max_connections: 1024, buffer_bytes: 417792, header_bytes: 16384, header_timeout: 30s, tls_timeout: 10s, idle_timeout: 60s, accept_retry_delay: 100ms, http_keepalive: true, http_body_bytes: 33554432, http_body_copy_bytes: 65536, http_body_timeout: 30s, http_refusal_drain_timeout: 5s, websocket_message_bytes: 67108864, websocket_frame_bytes: 16777216, grpc_header_bytes: 16384, grpc_concurrency: 128, grpc_request_timeout: 120s, grpc_max_streams: 256, grpc_keepalive_interval: 30s, grpc_keepalive_timeout: 20s, tcp_keepalive_time: 60s, tcp_keepalive_interval: 10s, tcp_keepalive_retries: 3 } <control-plane, session and client-link capabilities as name=value pairs>
+  capabilities: committed node-1#3 node-cpu-count=8 memory-bytes=17179869184 database-volume-bytes=536870912000 relay-batch-bytes=33554432 relay-decoded-bytes=33554432 bulk-chunk-bytes=65536 bulk-window-bytes=1048576 vm-inline-row-limit=1024 vm-regex-search-cache-bytes=2097152 vm-dynamic-pattern-cache-capacity=64 vm-pattern-sets-per-batch=64 wasm-stack-bytes=524288 wasm-memory-reservation-bytes=4294967296 wasm-memory-guard-bytes=33554432 wasm-memory-growth-reservation-bytes=2147483648 wasm-parallel-compilation=false udf-watchdog=5s connector-retry-multiplier=2 connector-retry-jitter-percent=0 syslog-intake-queue-capacity=64 syslog-read-chunk-bytes=8192 listeners=ListenerBounds { max_connections: 1024, buffer_bytes: 417792, header_bytes: 16384, header_timeout: 30s, tls_timeout: 10s, idle_timeout: 60s, accept_retry_delay: 100ms, http_keepalive: true, http_body_bytes: 33554432, http_body_copy_bytes: 65536, http_body_timeout: 30s, http_refusal_drain_timeout: 5s, websocket_message_bytes: 67108864, websocket_frame_bytes: 16777216, grpc_header_bytes: 16384, grpc_concurrency: 128, grpc_request_timeout: 120s, grpc_max_streams: 256, grpc_keepalive_interval: 30s, grpc_keepalive_timeout: 20s, tcp_keepalive_time: 60s, tcp_keepalive_interval: 10s, tcp_keepalive_retries: 3 } <control-plane, session and client-link capabilities as name=value pairs>
   interconnect: handshakes=32 queue=1024 stream-window=65536 connection-window=262144 setup=5s request=10s progress=5s backoff=200ms max-backoff=5s jitter-permille=0
   membership: gossip-receive-queue-capacity=1024 gossip-tombstone-grace-period=1m
   dns: cache-entries=4096 positive-max-ttl=1h negative-max-ttl=30s hook-budget=30s families=dual-stack trust-negative=true concurrent-lookups=64
   node database: cache-bytes=33554432 journal-bytes=536870912 workers=4 max-open-files=900
   raft database: cache-bytes=33554432 journal-bytes=536870912 workers=4 max-open-files=900
   consensus events: capacity=256
-  consensus: append-batch-entries=256 outstanding-append-batches=16 outstanding-append-bytes=16777216 append-idle-bound=5s snapshot-transfer-timeout=30s membership-mutation-timeout=10s retention-interval=5s retention-admission-timeout=30s retention-admission-poll=50ms purge-batch-entries=1 api-channel-capacity=65536 notification-channel-capacity=65536 state-machine-channel-capacity=1024 api-batch-capacity=4096 snapshot-chunk-bytes=65536 replication-backoff=200ms replication-backoff-maximum=1s membership-step-down-delay=150ms replication-lag-threshold=20000
+  consensus: append-batch-entries=256 outstanding-append-batches=16 outstanding-append-bytes=16777216 append-idle-bound=5s snapshot-transfer-timeout=30s membership-mutation-timeout=10s retention-admission-timeout=30s purge-batch-entries=1 api-channel-capacity=65536 notification-channel-capacity=65536 state-machine-channel-capacity=1024 api-batch-capacity=4096 snapshot-chunk-bytes=65536 replication-backoff=200ms replication-backoff-maximum=1s membership-step-down-delay=150ms replication-lag-threshold=20000
   interconnect liveness: ping-interval=5s ping-timeout=2s 500ms probe-timeout=1s
   cluster identity: production
   trust root: <64 hexadecimal digits>
@@ -1291,7 +1301,7 @@ General notes:
   independent of branch count
 - materialized state adds scheduler-selected state replicas to the relay rather than a separate
   runtime-node kind; ordinary relays report no replicas
-- ingestors and reingestors construct branch keys, and a relay owner applies branch TTL and
-  `MAX BRANCHES` across all producers for that relay, each partition owner on its own keys within
-  its partition's share
+- ingestors and reingestors construct branch keys, and the parametrizer partition applies branch
+  TTL and `MAX BRANCHES` once for every relay of its branches, each partition on its own keys within
+  its share; relay owners and materialized relays follow its decisions
 - `DESCRIBE INGESTOR` exposes runtime-facing ingestor state, including memory-backpressure state and committed Kafka `OFFSET BY DOMAIN` partition assignment

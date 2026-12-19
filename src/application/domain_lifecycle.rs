@@ -16,52 +16,64 @@
     )
 )]
 
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
+    pin::Pin,
+    time::Duration,
+};
 
 use error_stack::{Report, ResultExt as _};
+use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use nervix_consensus::{
     ConsensusConflict, ConsensusError, DomainMutationLease, OrphanedPauseRecovery,
 };
 use nervix_interconnect::{
-    DomainDrainStatusEnvelope, RemoteOperationFailure,
-    backup::{BackupDrainAction, BackupDrainStatus, BackupDrainStatusRequest},
+    DomainDrainStatusEnvelope, PausedDomainDrainRequest, RemoteOperationFailure,
+    backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
 };
 use nervix_models::{
-    ClusterNodeName, CoordinationIdentity, CreateDomain, CreateStatement, DomainClockState,
-    DomainName, DomainStartPoint, DomainState, DomainStatus, QuiesceLevel, TimestampError,
+    ClusterNodeName, CreateDomain, CreateStatement, DomainClockState, DomainName, DomainStartPoint,
+    DomainState, DomainStatus, QuiesceLevel, TimestampError,
 };
-use nervix_primitives::time::{Instant, interval};
+use nervix_primitives::{
+    sync::watch,
+    time::{Instant, sleep_until},
+};
+use nervix_recovery::Discarded as _;
 use thiserror::Error;
 
 use super::{
     backup::cut_reach::CutReach,
     command_result::{CommandDisposition, CommandResult, OutcomeUnknownCause},
     domain_clock::current_timestamp,
-    entity_gate::DrainOutstanding,
+    entity_gate::{
+        AskAgain, DrainAskError, DrainOutstanding, PendingPart, PendingReading, UnansweredDrain,
+        domain_drain_status_envelope,
+    },
+    maintenance::ApplyingRefusal,
     model_mutation::{command_error, command_ok, command_ok_already_existed},
     session_service::{ApplicationBound, SessionServiceImpl},
     transaction::{QuiescenceAttempt, TransactionStepImpactRecorder},
 };
-use crate::runtime::RuntimeError;
+use crate::runtime::{LocalDomainDrainStatus, RuntimeError};
 #[derive(Debug, Error)]
 pub(in crate::application) enum DomainAlterError {
     #[error("domain '{domain}' already has a model alteration in progress")]
     ConcurrentAlter { domain: DomainName },
     #[error("{outstanding}")]
     QuiesceTimeout { outstanding: DrainOutstanding },
-    #[error("timed out draining domain '{domain}' for backup: {details}")]
-    BackupQuiesceTimeout { domain: DomainName, details: String },
-    #[error("failed to read backup drain status of domain '{domain}' on node '{node}'")]
-    BackupDrainRequest {
+    /// The drain question's report is beneath when the pending node's question ended without an
+    /// answer.
+    #[error("timed out draining domain '{domain}' for backup: {outstanding}")]
+    BackupQuiesceTimeout {
         domain: DomainName,
-        node: ClusterNodeName,
+        outstanding: CutOutstanding,
     },
-    #[error("backup drain status of domain '{domain}' on node '{node}' failed: {failure}")]
-    BackupDrainRemote {
-        domain: DomainName,
-        node: ClusterNodeName,
-        failure: RemoteOperationFailure,
-    },
+    /// The node that coordinates the drain of a paused domain applied no runtime state yet, so it
+    /// cannot name the state that paused the domain.
+    #[error("cannot drain domain '{domain}': this node applied no cluster state that paused it")]
+    PauseUnapplied { domain: DomainName },
     #[error(
         "timed out draining domain '{domain}' for {operation}: pending_node={pending_node}, \
          relay_buffers={buffered_relay_batches}, node_work_items={node_work_items}, \
@@ -132,6 +144,235 @@ impl DomainDrainMode {
             Self::Alteration { .. } => ApplicationBound::ClusterBudget,
             Self::Backup { deadline } => ApplicationBound::Deadline(deadline),
         }
+    }
+}
+
+/// What a backup cut's drain still waited for when the cut's deadline passed.
+#[derive(Debug, Clone)]
+pub(in crate::application) struct CutOutstanding {
+    /// The step of the cut's drain the deadline ended.
+    pub(in crate::application) step: BackupCutDrainStep,
+    /// The first node, in name order, that had not reached the step.
+    pub(in crate::application) pending: Option<PendingPart<BackupDrainStatus>>,
+}
+
+impl std::fmt::Display for CutOutstanding {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let step = match self.step {
+            BackupCutDrainStep::Quiet => "while every node released its admitted work",
+            BackupCutDrainStep::Confirm => "while every node flushed to confirm that nothing moved",
+            BackupCutDrainStep::StillQuiet => {
+                "while every node was looked at after the confirming flush"
+            }
+        };
+        let Some(PendingPart { node, reading }) = &self.pending else {
+            return formatter.write_str(step);
+        };
+        match reading {
+            PendingReading::Holds(status) => write!(
+                formatter,
+                "node '{node}' still held work {step} (admitting_ingestors={}, \
+                 active_generators={}, admitted_acks={}, admitting_relays={}, \
+                 buffered_relay_batches={}, node_work_items={}, buffered_emitter_messages={}, \
+                 publishing_emitters={}, parked_required_waits={}, force_flush_obligations={})",
+                status.admitting_ingestors,
+                status.active_generators,
+                status.admitted_acks,
+                status.admitting_relays,
+                status.buffered_relay_batches,
+                status.node_work_items,
+                status.buffered_emitter_messages,
+                status.publishing_emitters,
+                status.parked_required_waits,
+                status.force_flush_obligations,
+            ),
+            PendingReading::Unannounced => {
+                write!(formatter, "node '{node}' had not answered {step}")
+            }
+            PendingReading::Unanswered => write!(
+                formatter,
+                "the drain question to node '{node}' ended without an answer {step}"
+            ),
+        }
+    }
+}
+
+/// What a paused domain's drain knows about one node's part.
+#[derive(Debug, Clone)]
+enum PausedPart {
+    /// The node announced nothing since it was asked, as it does until it applies the pause.
+    Awaited,
+    /// The node's newest reading.
+    Read(DomainDrainStatusEnvelope),
+    /// The node's question ended without an answer, and is asked again once the node can answer.
+    Unanswered,
+}
+
+impl PausedPart {
+    fn is_drained(&self) -> bool {
+        matches!(self, Self::Read(status) if status.is_drained())
+    }
+
+    fn pending(&self) -> PendingReading<DomainDrainStatusEnvelope> {
+        match self {
+            Self::Awaited => PendingReading::Unannounced,
+            Self::Read(status) => PendingReading::Holds(status.clone()),
+            Self::Unanswered => PendingReading::Unanswered,
+        }
+    }
+}
+
+/// Every node's part of a paused domain's drain, which each node's question updates.
+type PausedParts = BTreeMap<ClusterNodeName, PausedPart>;
+
+/// What a backup cut's drain knows about one node's part in the step it waits for.
+#[derive(Debug, Clone)]
+enum CutPart {
+    /// The node announced nothing since it was asked.
+    Awaited,
+    /// The node's newest reading.
+    Read(BackupDrainStatus),
+    /// The node answered the step without admitted work.
+    Answered,
+    /// The node's question ended without an answer.
+    Unanswered,
+}
+
+impl CutPart {
+    /// Whether the node's newest reading shows no admitted work, which ends the quiet step once
+    /// every node's does.
+    fn is_quiet(&self) -> bool {
+        matches!(self, Self::Read(status) if !status.holds_admitted_work())
+    }
+
+    /// What the coordinator knew of a node that had not reached `step` when the deadline passed,
+    /// or nothing when the node had.
+    fn pending(&self, step: BackupCutDrainStep) -> Option<PendingReading<BackupDrainStatus>> {
+        match self {
+            Self::Read(_) if step == BackupCutDrainStep::Quiet && self.is_quiet() => None,
+            Self::Answered => None,
+            Self::Awaited => Some(PendingReading::Unannounced),
+            Self::Read(status) => Some(PendingReading::Holds(status.clone())),
+            Self::Unanswered => Some(PendingReading::Unanswered),
+        }
+    }
+}
+
+/// Every node's part of a backup cut's drain step, which each node's question updates.
+type CutParts = BTreeMap<ClusterNodeName, CutPart>;
+
+/// How a step of a backup cut's drain that every node answered ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutStepOutcome {
+    /// Every node answered without admitted work.
+    Quiet,
+    /// A node answered with admitted work, or its question ended without an answer: the round
+    /// starts again.
+    Moved,
+}
+
+/// A node's question that ended without an answer.
+struct EndedQuestion<'a> {
+    node: &'a ClusterNodeName,
+    unanswered: UnansweredDrain,
+}
+
+/// A node's answer to one step of a backup cut's drain, with the run of the node it reached.
+struct CutStepAnswer<'a> {
+    node: &'a ClusterNodeName,
+    run: Option<u64>,
+    answer: Result<BackupDrainStatus, UnansweredDrain>,
+}
+
+/// The drain's report of what a paused domain still waited for when its ceiling passed, beneath
+/// which the pending node's question report lies when that question ended without an answer.
+fn paused_drain_timeout(
+    domain: &DomainName,
+    parts: &PausedParts,
+    mut unanswered: BTreeMap<&ClusterNodeName, Report<DrainAskError>>,
+) -> Report<DomainAlterError> {
+    let pending = parts.iter().find(|(_, part)| !part.is_drained());
+    let Some((node, part)) = pending else {
+        return Report::new(DomainAlterError::QuiesceTimeout {
+            outstanding: DrainOutstanding {
+                domain: domain.clone(),
+                pending: None,
+            },
+        });
+    };
+    let timeout = DomainAlterError::QuiesceTimeout {
+        outstanding: DrainOutstanding {
+            domain: domain.clone(),
+            pending: Some(PendingPart {
+                node: node.clone(),
+                reading: part.pending(),
+            }),
+        },
+    };
+    match (part, unanswered.remove(node)) {
+        (PausedPart::Unanswered, Some(report)) => report.change_context(timeout),
+        _ => Report::new(timeout),
+    }
+}
+
+/// The drain's report of the step of a backup cut that the cut's deadline ended, beneath which the
+/// pending node's question report lies when that question ended without an answer.
+fn cut_drain_timeout(
+    domain: &DomainName,
+    step: BackupCutDrainStep,
+    parts: &CutParts,
+    mut unanswered: BTreeMap<&ClusterNodeName, Report<DrainAskError>>,
+) -> Report<DomainAlterError> {
+    let mut pending = None;
+    for (node, part) in parts {
+        if let Some(reading) = part.pending(step) {
+            pending = Some((node, reading));
+            break;
+        }
+    }
+    let Some((node, reading)) = pending else {
+        return Report::new(DomainAlterError::BackupQuiesceTimeout {
+            domain: domain.clone(),
+            outstanding: CutOutstanding {
+                step,
+                pending: None,
+            },
+        });
+    };
+    let failed = matches!(reading, PendingReading::Unanswered);
+    let timeout = DomainAlterError::BackupQuiesceTimeout {
+        domain: domain.clone(),
+        outstanding: CutOutstanding {
+            step,
+            pending: Some(PendingPart {
+                node: node.clone(),
+                reading,
+            }),
+        },
+    };
+    match unanswered.remove(node) {
+        Some(report) if failed => report.change_context(timeout),
+        _ => Report::new(timeout),
+    }
+}
+
+/// What a node announces about its part of a backup cut's drain.
+pub(in crate::application) fn backup_drain_status(
+    status: &LocalDomainDrainStatus,
+) -> BackupDrainStatus {
+    use arch_into::ArchInto as _;
+
+    BackupDrainStatus {
+        admitting_ingestors: status.admitting_ingestors.arch_into(),
+        active_generators: status.active_generators.arch_into(),
+        admitted_acks: status.outstanding_acks.arch_into(),
+        admitting_relays: status.admitting_relays.arch_into(),
+        buffered_relay_batches: status.buffered_relay_batches.arch_into(),
+        node_work_items: status.node_work_items.arch_into(),
+        buffered_emitter_messages: status.buffered_emitter_messages.arch_into(),
+        publishing_emitters: status.publishing_emitters.arch_into(),
+        parked_required_waits: status.required_waits.arch_into(),
+        force_flush_obligations: status.force_flush_obligations.arch_into(),
     }
 }
 
@@ -402,42 +643,179 @@ impl SessionServiceImpl {
         .await
     }
 
-    async fn backup_drain_status_on_node(
+    /// Drains the paused domain on every live node. Each node is asked once, all at once, and
+    /// announces its part as it changes, once it applied the state that paused the domain; the
+    /// drain ends when every node's newest reading shows its part drained. A node whose question
+    /// ends without an answer is asked again once it can answer: when it returns, or when the run
+    /// that failed ended. Only the drain's `timeout` ends the wait otherwise.
+    pub(in crate::application) async fn wait_for_paused_domain_drain_with_timeout(
         &self,
-        node: &ClusterNodeName,
         domain: &DomainName,
-        coordination: &CoordinationIdentity,
-        action: BackupDrainAction,
-    ) -> error_stack::Result<BackupDrainStatus, DomainAlterError> {
-        let request = BackupDrainStatusRequest {
-            coordination: coordination.clone(),
-            domain: domain.clone(),
-            action,
-        };
-        let result = if node == self.inner.consensus.local_node_id() {
-            self.handle_backup_drain_status_request(node, request).await
-        } else {
-            self.inner
-                .interconnect
-                .request(node, request)
-                .await
-                .change_context(DomainAlterError::BackupDrainRequest {
+        timeout: Duration,
+    ) -> Result<(), Report<DomainAlterError>> {
+        let mut nodes = self
+            .inner
+            .cluster
+            .live_node_ids()
+            .await
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        nodes.insert(self.inner.consensus.local_node_id().clone());
+
+        #[cfg(feature = "testing")]
+        if self.inner.runtime.take_forced_domain_drain_timeout(domain) {
+            return Err(Report::new(DomainAlterError::QuiesceTimeout {
+                outstanding: DrainOutstanding {
                     domain: domain.clone(),
-                    node: node.clone(),
-                })?
-        };
-        result.map_err(|failure| {
-            Report::new(DomainAlterError::BackupDrainRemote {
+                    pending: None,
+                },
+            }));
+        }
+
+        // Every caller applied the cluster state that paused the domain before it drains, so the
+        // newest revision this node applied includes the pause. A node announces its part only
+        // once it applied that revision too, never from a state older than the pause.
+        let Some(revision) = self.inner.runtime.latest_applied_runtime_revision() else {
+            return Err(Report::new(DomainAlterError::PauseUnapplied {
                 domain: domain.clone(),
-                node: node.clone(),
-                failure,
-            })
+            }));
+        };
+        let deadline = Instant::now() + timeout;
+        let (parts, mut observed) = watch::channel(
+            nodes
+                .iter()
+                .map(|node| (node.clone(), PausedPart::Awaited))
+                .collect::<PausedParts>(),
+        );
+        let parts = &parts;
+        let mut questions = nodes
+            .iter()
+            .map(|node| self.ask_paused_domain_drain(node, domain, revision, parts, AskAgain::Now))
+            .collect::<FuturesUnordered<_>>();
+        let mut unanswered = BTreeMap::new();
+        let ceiling = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the drain of a paused domain by its whole operation ceiling",
+            sleep_until(deadline)
+        );
+        tokio::pin!(ceiling);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if observed
+                .borrow_and_update()
+                .values()
+                .all(PausedPart::is_drained)
+            {
+                return Ok(());
+            }
+            nervix_primitives::select! {
+                biased;
+                () = &mut ceiling => {
+                    return Err(paused_drain_timeout(domain, &observed.borrow(), unanswered));
+                }
+                Some(EndedQuestion { node, unanswered: ended }) = questions.next(),
+                    if !questions.is_empty() =>
+                {
+                    tracing::debug!(
+                        domain = domain.as_str(), %node,
+                        error = %format_args!("{:#}", ended.report),
+                        "a paused domain's drain question ended without an answer"
+                    );
+                    parts.send_modify(|parts| {
+                        parts.insert(node.clone(), PausedPart::Unanswered);
+                    });
+                    questions.push(self.ask_paused_domain_drain(
+                        node,
+                        domain,
+                        revision,
+                        parts,
+                        ended.ask_again,
+                    ));
+                    unanswered.insert(node, ended.report).discarded(
+                        "the node's newer unanswered question supersedes its earlier report",
+                    );
+                }
+                _ = observed.changed() => {}
+            }
+        }
+    }
+
+    /// Asks `node`, once `ask_again` allows, to drain its part of the paused domain under
+    /// `revision`, and records each reading it announces in `parts`. A standing question ends
+    /// only without an answer.
+    fn ask_paused_domain_drain<'a>(
+        &'a self,
+        node: &'a ClusterNodeName,
+        domain: &'a DomainName,
+        revision: u64,
+        parts: &'a watch::Sender<PausedParts>,
+        ask_again: AskAgain,
+    ) -> BoxFuture<'a, EndedQuestion<'a>> {
+        Box::pin(async move {
+            ask_again.wait(&self.inner.interconnect, node).await;
+            parts.send_modify(|parts| {
+                parts.insert(node.clone(), PausedPart::Awaited);
+            });
+            let announce = |status: DomainDrainStatusEnvelope| {
+                #[cfg(feature = "testing")]
+                if !status.is_drained() {
+                    self.inner
+                        .runtime
+                        .fault_injection()
+                        .record_pending_domain_drain(domain);
+                }
+                parts.send_modify(|parts| {
+                    parts.insert(node.clone(), PausedPart::Read(status));
+                });
+            };
+            if node == self.inner.consensus.local_node_id() {
+                match self
+                    .answer_paused_domain_drain(domain, revision, announce)
+                    .await {}
+            }
+            let asked = self
+                .ask_peer_drain(
+                    node,
+                    |coordination| PausedDomainDrainRequest {
+                        coordination,
+                        domain: domain.clone(),
+                        revision,
+                    },
+                    announce,
+                )
+                .await;
+            let unanswered = match asked.answer {
+                Ok(_) => UnansweredDrain::answered_standing(node, asked.run),
+                Err(unanswered) => unanswered,
+            };
+            EndedQuestion { node, unanswered }
         })
     }
 
-    /// Uses the shutdown drain's admitted-work view. After every node is quiet, a separate
-    /// cluster-wide confirming flush catches work moving between status reads. Polls until the
-    /// cut's `deadline`, however much of its budget the pause's application spent.
+    /// Drains this node's part of a paused domain once it applied `revision`, announcing each new
+    /// reading to `progress` until the coordinator withdraws the question.
+    pub(in crate::application) async fn answer_paused_domain_drain(
+        &self,
+        domain: &DomainName,
+        revision: u64,
+        mut progress: impl FnMut(DomainDrainStatusEnvelope),
+    ) -> Infallible {
+        self.inner
+            .runtime
+            .drain_paused_domain(domain, revision, |status| {
+                progress(domain_drain_status_envelope(status));
+            })
+            .await
+    }
+
+    /// Drains the paused domain for a quiesced backup cut through the shutdown drain's
+    /// admitted-work view, in rounds of three steps on every node the cut reaches, each step asked
+    /// of every node at once. First every node announces its admitted work while it releases what
+    /// it holds, until every node announces none. Then every node flushes to confirm that nothing
+    /// still moves, and answers once its flush finished. Last, every node is looked at once more.
+    /// Work a confirmation finds, or a node whose confirmation ends without an answer, starts a
+    /// new round. Only the cut's `deadline` ends the wait, however much of its budget the pause's
+    /// application spent.
     async fn wait_for_backup_domain_drain(
         &self,
         domain: &DomainName,
@@ -448,16 +826,6 @@ impl SessionServiceImpl {
             .runtime
             .pause_backup_cut_if_armed(domain, crate::fault_injection::BackupCutBoundary::Drain)
             .await;
-        let coordination = self
-            .inner
-            .interconnect
-            .next_coordination_identity()
-            .map_err(|error| {
-                Report::new(DomainAlterError::BackupQuiesceTimeout {
-                    domain: domain.clone(),
-                    details: error.to_string(),
-                })
-            })?;
         // Beside the live nodes, the drain observes every node the schedule assigns the domain's
         // work to, so a scheduled node that stops answering holds the round open instead of
         // leaving its admitted work unobserved.
@@ -465,179 +833,247 @@ impl SessionServiceImpl {
         let reach = CutReach::of(schedule.domain(domain));
         let mut nodes = self.cut_live_nodes().await;
         nodes.extend(reach.executors().cloned());
-        let mut polling = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Backup cut drain. asks every node for admitted work until quiet and confirmed. https://app.clickup.com/t/86bd9gnh3", interval(self.cluster_parameters().domain_drain_poll_interval()));
-        polling.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
-        let mut confirming = false;
+        let ceiling = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds a backup cut's drain by the cut's deadline",
+            sleep_until(deadline)
+        );
+        tokio::pin!(ceiling);
+        let mut ask_again = BTreeMap::new();
         loop {
             nervix_primitives::task::consume_budget().await;
-            polling.tick().await;
-            let action = if confirming {
-                BackupDrainAction::Observe
-            } else {
-                BackupDrainAction::FlushHeldWork
-            };
-            let mut quiet = true;
-            let mut flushes_complete = true;
-            let mut details = Vec::new();
-            for node in &nodes {
-                match self
-                    .backup_drain_status_on_node(node, domain, &coordination, action)
-                    .await
-                {
-                    Ok(status) => {
-                        if status.holds_admitted_work() {
-                            quiet = false;
-                        }
-                        if status.force_flush_obligations != 0 {
-                            flushes_complete = false;
-                        }
-                        if status.holds_admitted_work() || status.force_flush_obligations != 0 {
-                            details.push(format!("node={node} {status:?}"));
-                        }
-                    }
-                    Err(error) => {
-                        quiet = false;
-                        details.push(format!("node={node} status_error={error}"));
-                    }
-                }
+            self.wait_for_quiet_cut(domain, &nodes, &mut ask_again, ceiling.as_mut())
+                .await?;
+            let confirmed = self
+                .cut_step(
+                    domain,
+                    &nodes,
+                    BackupCutDrainStep::Confirm,
+                    &mut ask_again,
+                    ceiling.as_mut(),
+                )
+                .await?;
+            if confirmed == CutStepOutcome::Moved {
+                continue;
             }
-            if quiet {
-                if confirming && flushes_complete {
-                    return Ok(());
-                }
-                if !confirming {
-                    let mut confirmed = true;
-                    for node in &nodes {
-                        if let Err(error) = self
-                            .backup_drain_status_on_node(
-                                node,
-                                domain,
-                                &coordination,
-                                BackupDrainAction::Confirm,
-                            )
-                            .await
-                        {
-                            confirmed = false;
-                            details.push(format!("node={node} confirm_error={error}"));
-                        }
-                    }
-                    confirming = confirmed;
-                }
-            } else {
-                confirming = false;
-            }
-            if nervix_primitives::time::Instant::now() >= deadline {
-                return Err(Report::new(DomainAlterError::BackupQuiesceTimeout {
-                    domain: domain.clone(),
-                    details: if details.is_empty() {
-                        "confirming flush did not finish".to_string()
-                    } else {
-                        details.join("; ")
-                    },
-                }));
+            let still_quiet = self
+                .cut_step(
+                    domain,
+                    &nodes,
+                    BackupCutDrainStep::StillQuiet,
+                    &mut ask_again,
+                    ceiling.as_mut(),
+                )
+                .await?;
+            if still_quiet == CutStepOutcome::Quiet {
+                return Ok(());
             }
         }
     }
 
-    pub(in crate::application) async fn wait_for_paused_domain_drain_with_timeout(
+    /// The quiet step of a backup cut's drain: every node announces its admitted work while it
+    /// releases what it holds, until every node's newest reading shows none. A node whose
+    /// question ends without an answer is asked again once it can answer, as a node that failed
+    /// the previous round's confirmation is, after `ask_again`.
+    async fn wait_for_quiet_cut(
         &self,
         domain: &DomainName,
-        timeout: Duration,
+        nodes: &BTreeSet<ClusterNodeName>,
+        ask_again: &mut BTreeMap<ClusterNodeName, AskAgain>,
+        mut ceiling: Pin<&mut impl Future<Output = ()>>,
     ) -> Result<(), Report<DomainAlterError>> {
-        let mut nodes = self.inner.cluster.live_node_ids().await;
-        if !nodes
-            .iter()
-            .any(|node| node == self.inner.consensus.local_node_id())
-        {
-            nodes.push(self.inner.consensus.local_node_id().clone());
+        let step = BackupCutDrainStep::Quiet;
+        let (parts, mut observed) = watch::channel(
+            nodes
+                .iter()
+                .map(|node| (node.clone(), CutPart::Awaited))
+                .collect::<CutParts>(),
+        );
+        let parts = &parts;
+        let mut questions = FuturesUnordered::new();
+        for node in nodes {
+            let after = ask_again.remove(node).unwrap_or(AskAgain::Now);
+            questions.push(self.ask_cut_step(node, domain, step, parts, after));
         }
-        nodes.sort();
-        nodes.dedup();
-
-        #[cfg(feature = "testing")]
-        if self.inner.runtime.take_forced_domain_drain_timeout(domain) {
-            return Err(Report::new(DomainAlterError::QuiesceTimeout {
-                outstanding: DrainOutstanding {
-                    domain: domain.clone(),
-                    node: None,
-                    active_ingestors: 0,
-                    active_generators: 0,
-                    outstanding_acks: 0,
-                    buffered_emitter_messages: 0,
-                    emitter_publishing: Vec::new(),
-                    status_error: Some("injected domain drain timeout".to_string()),
-                },
-            }));
-        }
-
-        let deadline = nervix_primitives::time::Instant::now() + timeout;
-        let mut polling = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Paused-domain drain. asks every node for its drain counts. https://app.clickup.com/t/86bd9gnh3", interval(self.cluster_parameters().domain_drain_poll_interval()));
-        polling.set_missed_tick_behavior(nervix_primitives::time::MissedTickBehavior::Skip);
-        let mut last_pending = None::<(ClusterNodeName, DomainDrainStatusEnvelope)>;
-        let mut last_status_error = None;
-
+        let mut unanswered = BTreeMap::new();
         loop {
             nervix_primitives::task::consume_budget().await;
-            polling.tick().await;
-            let mut all_drained = true;
-            for node in &nodes {
-                nervix_primitives::task::consume_budget().await;
-                match self
-                    .domain_drain_status_on_node(node, domain, deadline)
-                    .await
-                {
-                    Ok(status)
-                        if status.active_ingestors == 0
-                            && status.active_generators == 0
-                            && status.outstanding_acks == 0
-                            && status.buffered_emitter_messages == 0 => {}
-                    Ok(status) => {
-                        all_drained = false;
-                        last_pending = Some((node.clone(), status));
-                    }
-                    Err(error) => {
-                        all_drained = false;
-                        last_status_error = Some(format!("{error:#}"));
-                        if nervix_primitives::time::Instant::now() >= deadline {
-                            break;
-                        }
-                    }
-                }
-            }
-            if all_drained {
+            if observed.borrow_and_update().values().all(CutPart::is_quiet) {
                 return Ok(());
             }
-            if nervix_primitives::time::Instant::now() < deadline {
-                continue;
+            nervix_primitives::select! {
+                biased;
+                () = ceiling.as_mut() => {
+                    return Err(cut_drain_timeout(domain, step, &observed.borrow(), unanswered));
+                }
+                Some(CutStepAnswer { node, run, answer }) = questions.next(),
+                    if !questions.is_empty() =>
+                {
+                    let ended = match answer {
+                        // A node never answers the standing step.
+                        Ok(_) => UnansweredDrain::answered_standing(node, run),
+                        Err(ended) => ended,
+                    };
+                    tracing::debug!(
+                        domain = domain.as_str(), %node,
+                        error = %format_args!("{:#}", ended.report),
+                        "a backup cut's drain question ended without an answer"
+                    );
+                    parts.send_modify(|parts| {
+                        parts.insert(node.clone(), CutPart::Unanswered);
+                    });
+                    questions.push(self.ask_cut_step(node, domain, step, parts, ended.ask_again));
+                    unanswered.insert(node, ended.report).discarded(
+                        "the node's newer unanswered question supersedes its earlier report",
+                    );
+                }
+                _ = observed.changed() => {}
             }
-
-            let outstanding = if let Some((node, status)) = last_pending {
-                DrainOutstanding {
-                    domain: domain.clone(),
-                    node: Some(node),
-                    active_ingestors: status.active_ingestors,
-                    active_generators: status.active_generators,
-                    outstanding_acks: status.outstanding_acks,
-                    buffered_emitter_messages: status.buffered_emitter_messages,
-                    emitter_publishing: status.emitter_publishing,
-                    status_error: last_status_error,
-                }
-            } else {
-                DrainOutstanding {
-                    domain: domain.clone(),
-                    node: None,
-                    active_ingestors: 0,
-                    active_generators: 0,
-                    outstanding_acks: 0,
-                    buffered_emitter_messages: 0,
-                    emitter_publishing: Vec::new(),
-                    status_error: last_status_error,
-                }
-            };
-            return Err(Report::new(DomainAlterError::QuiesceTimeout {
-                outstanding,
-            }));
         }
+    }
+
+    /// Asks every node one answered `step` of a backup cut's drain at once, and tells whether
+    /// every node answered without admitted work. The first answer with admitted work, or the
+    /// first question that ends without an answer, ends the step: the round starts again, and a
+    /// node that failed is asked again after its own wait.
+    async fn cut_step(
+        &self,
+        domain: &DomainName,
+        nodes: &BTreeSet<ClusterNodeName>,
+        step: BackupCutDrainStep,
+        ask_again: &mut BTreeMap<ClusterNodeName, AskAgain>,
+        mut ceiling: Pin<&mut impl Future<Output = ()>>,
+    ) -> Result<CutStepOutcome, Report<DomainAlterError>> {
+        let (parts, observed) = watch::channel(
+            nodes
+                .iter()
+                .map(|node| (node.clone(), CutPart::Awaited))
+                .collect::<CutParts>(),
+        );
+        let parts = &parts;
+        let mut questions = nodes
+            .iter()
+            .map(|node| self.ask_cut_step(node, domain, step, parts, AskAgain::Now))
+            .collect::<FuturesUnordered<_>>();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::select! {
+                biased;
+                () = ceiling.as_mut() => {
+                    return Err(cut_drain_timeout(domain, step, &observed.borrow(), BTreeMap::new()));
+                }
+                answered = questions.next() => match answered {
+                    None => return Ok(CutStepOutcome::Quiet),
+                    Some(CutStepAnswer { answer: Ok(status), .. })
+                        if status.holds_admitted_work() =>
+                    {
+                        return Ok(CutStepOutcome::Moved);
+                    }
+                    Some(CutStepAnswer { node, answer: Ok(_), .. }) => {
+                        parts.send_modify(|parts| {
+                            parts.insert(node.clone(), CutPart::Answered);
+                        });
+                    }
+                    Some(CutStepAnswer { node, answer: Err(ended), .. }) => {
+                        tracing::debug!(
+                            domain = domain.as_str(), %node,
+                            error = %format_args!("{:#}", ended.report),
+                            "a backup cut's confirmation ended without an answer"
+                        );
+                        ask_again.insert(node.clone(), ended.ask_again);
+                        return Ok(CutStepOutcome::Moved);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Asks `node`, once `ask_again` allows, the `step` of a backup cut's drain, and records each
+    /// reading it announces in `parts`.
+    fn ask_cut_step<'a>(
+        &'a self,
+        node: &'a ClusterNodeName,
+        domain: &'a DomainName,
+        step: BackupCutDrainStep,
+        parts: &'a watch::Sender<CutParts>,
+        ask_again: AskAgain,
+    ) -> BoxFuture<'a, CutStepAnswer<'a>> {
+        Box::pin(async move {
+            ask_again.wait(&self.inner.interconnect, node).await;
+            parts.send_modify(|parts| {
+                parts.insert(node.clone(), CutPart::Awaited);
+            });
+            let announce = |status: BackupDrainStatus| {
+                #[cfg(feature = "testing")]
+                if status.holds_admitted_work() {
+                    self.inner
+                        .runtime
+                        .fault_injection()
+                        .record_pending_domain_drain(domain);
+                }
+                parts.send_modify(|parts| {
+                    parts.insert(node.clone(), CutPart::Read(status));
+                });
+            };
+            if node == self.inner.consensus.local_node_id() {
+                let answer = self
+                    .answer_backup_cut_drain(node, domain, step, announce)
+                    .await
+                    .map_err(|failure| UnansweredDrain {
+                        report: Report::new(DrainAskError::Refused {
+                            node: node.clone(),
+                            failure,
+                        }),
+                        ask_again: AskAgain::AfterRunEnds(None),
+                    });
+                return CutStepAnswer {
+                    node,
+                    run: None,
+                    answer,
+                };
+            }
+            let asked = self
+                .ask_peer_drain(
+                    node,
+                    |coordination| BackupCutDrainRequest {
+                        coordination,
+                        domain: domain.clone(),
+                        step,
+                    },
+                    announce,
+                )
+                .await;
+            CutStepAnswer {
+                node,
+                run: asked.run,
+                answer: asked.answer,
+            }
+        })
+    }
+
+    /// Answers one step of a backup cut's drain on this node for `coordinator`, once this node
+    /// observes it leading, announcing each new reading to `progress` meanwhile.
+    pub(in crate::application) async fn answer_backup_cut_drain(
+        &self,
+        coordinator: &ClusterNodeName,
+        domain: &DomainName,
+        step: BackupCutDrainStep,
+        mut progress: impl FnMut(BackupDrainStatus),
+    ) -> Result<BackupDrainStatus, RemoteOperationFailure> {
+        self.wait_for_leading_coordinator(coordinator, domain)
+            .await?;
+        let runtime = &self.inner.runtime;
+        let announce = |status: LocalDomainDrainStatus| progress(backup_drain_status(&status));
+        let status = match step {
+            BackupCutDrainStep::Quiet => {
+                match runtime.drain_domain_for_cut(domain, announce).await {}
+            }
+            BackupCutDrainStep::Confirm => runtime.confirm_domain_cut_flush(domain, announce).await,
+            BackupCutDrainStep::StillQuiet => {
+                runtime.settle_domain_cut_flushes(domain, announce).await
+            }
+        };
+        Ok(backup_drain_status(&status))
     }
 
     async fn abort_domain_alter_pause(
@@ -932,8 +1368,13 @@ impl SessionServiceImpl {
                     .consensus_error_response(error.current_context(), format!("{error:#}"))
                     .await;
                 if let CommandDisposition::Failed = response.disposition {
-                    response.disposition =
-                        CommandDisposition::OutcomeUnknown(OutcomeUnknownCause::StillApplying);
+                    // What clears the refusal decides when the leader resumes the command; a
+                    // session sees it still applying either way.
+                    let cause = match ApplyingRefusal::of_report(&error) {
+                        Some(refusal) => OutcomeUnknownCause::WriteRefused(refusal),
+                        None => OutcomeUnknownCause::StillApplying,
+                    };
+                    response.disposition = CommandDisposition::OutcomeUnknown(cause);
                     response.message.push_str(
                         "; orphaned pause recovery was not confirmed; retry with the same \
                          execution reference",
@@ -987,23 +1428,231 @@ impl SessionServiceImpl {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "testing")]
-    use meticulous::OptionExt as _;
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
     #[cfg(feature = "testing")]
     use nervix_consensus::{ConsensusError, ConsensusTestProbe, StorageBoundary};
     use nervix_models::{DomainConfig, DomainPace};
-    #[cfg(feature = "testing")]
-    use nervix_recovery::Discarded as _;
 
     #[cfg(feature = "testing")]
     use super::super::test_fixtures::{
         build_test_service_with_fault_injection, build_test_service_with_probe,
     };
     use super::{
-        super::test_fixtures::{TestService, build_test_service},
+        super::test_fixtures::{TestService, build_test_service, named},
         *,
     };
+
+    fn drain_domain() -> DomainName {
+        named("draining")
+    }
+
+    fn paused_reading(outstanding_acks: u64) -> DomainDrainStatusEnvelope {
+        DomainDrainStatusEnvelope {
+            active_ingestors: 0,
+            active_generators: 0,
+            outstanding_acks,
+            buffered_emitter_messages: 0,
+            emitter_publishing: Vec::new(),
+        }
+    }
+
+    fn cut_reading(node_work_items: u64, force_flush_obligations: u64) -> BackupDrainStatus {
+        BackupDrainStatus {
+            admitting_ingestors: 0,
+            active_generators: 0,
+            admitted_acks: 0,
+            admitting_relays: 0,
+            buffered_relay_batches: 0,
+            node_work_items,
+            buffered_emitter_messages: 0,
+            publishing_emitters: 0,
+            parked_required_waits: 0,
+            force_flush_obligations,
+        }
+    }
+
+    /// A paused domain's drain that reaches its ceiling names the first node, in name order, whose
+    /// newest reading has not drained, with what it last held.
+    #[test]
+    fn a_paused_drain_timeout_names_the_first_pending_node_with_what_it_held() {
+        let parts = PausedParts::from([
+            (
+                named::<ClusterNodeName>("node-1"),
+                PausedPart::Read(paused_reading(0)),
+            ),
+            (
+                named::<ClusterNodeName>("node-2"),
+                PausedPart::Read(paused_reading(2)),
+            ),
+            (named::<ClusterNodeName>("node-3"), PausedPart::Awaited),
+        ]);
+        let report = paused_drain_timeout(&drain_domain(), &parts, BTreeMap::new());
+        let DomainAlterError::QuiesceTimeout { outstanding } = report.current_context() else {
+            panic!("the drain's ceiling is a quiesce timeout");
+        };
+        let pending = outstanding
+            .pending
+            .as_ref()
+            .assured("a node had not drained");
+        assert_eq!(pending.node, named::<ClusterNodeName>("node-2"));
+        assert!(matches!(
+            &pending.reading,
+            PendingReading::Holds(status) if status.outstanding_acks == 2
+        ));
+        assert_eq!(
+            report.current_context().to_string(),
+            "timed out draining domain 'draining' on node 'node-2': 2 outstanding work item(s) \
+             (ingestors=0, generators=0, acknowledgements=2, emitter_buffers=0)"
+        );
+    }
+
+    /// A node that announced nothing, as it does until it applied the pause, and a node whose
+    /// question ended keep their own wording, and an ended question's report stays beneath.
+    #[test]
+    fn a_paused_drain_timeout_says_why_a_pending_node_announced_no_reading() {
+        let unannounced =
+            PausedParts::from([(named::<ClusterNodeName>("node-1"), PausedPart::Awaited)]);
+        let report = paused_drain_timeout(&drain_domain(), &unannounced, BTreeMap::new());
+        assert_eq!(
+            report.current_context().to_string(),
+            "timed out draining domain 'draining': node 'node-1' announced nothing since it was \
+             asked, as it does until it applies the pause"
+        );
+
+        let ended = named::<ClusterNodeName>("node-1");
+        let unanswered = PausedParts::from([(ended.clone(), PausedPart::Unanswered)]);
+        let failure = Report::new(DrainAskError::Unanswered {
+            node: ended.clone(),
+        });
+        let report = paused_drain_timeout(
+            &drain_domain(),
+            &unanswered,
+            BTreeMap::from([(&ended, failure)]),
+        );
+        assert_eq!(
+            report.current_context().to_string(),
+            "timed out draining domain 'draining': the drain question to node 'node-1' ended \
+             without an answer"
+        );
+        assert!(report.contains::<DrainAskError>());
+
+        let drained = PausedParts::from([(ended, PausedPart::Read(paused_reading(0)))]);
+        let report = paused_drain_timeout(&drain_domain(), &drained, BTreeMap::new());
+        assert_eq!(
+            report.current_context().to_string(),
+            "timed out draining domain 'draining'"
+        );
+    }
+
+    /// A cut's drain that reaches its deadline names the step it was in and the first node that had
+    /// not reached it: at the quiet step a node whose reading still holds work, and at an answered
+    /// step a node that had not answered yet.
+    #[test]
+    fn a_cut_drain_timeout_names_its_step_and_the_first_node_short_of_it() {
+        let quiet = CutParts::from([
+            (
+                named::<ClusterNodeName>("node-1"),
+                CutPart::Read(cut_reading(0, 1)),
+            ),
+            (
+                named::<ClusterNodeName>("node-2"),
+                CutPart::Read(cut_reading(3, 0)),
+            ),
+        ]);
+        let report = cut_drain_timeout(
+            &drain_domain(),
+            BackupCutDrainStep::Quiet,
+            &quiet,
+            BTreeMap::new(),
+        );
+        let rendered = report.current_context().to_string();
+        assert!(
+            rendered.starts_with(
+                "timed out draining domain 'draining' for backup: node 'node-2' still held work \
+                 while every node released its admitted work"
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("node_work_items=3"), "{rendered}");
+
+        let confirming = CutParts::from([
+            (named::<ClusterNodeName>("node-1"), CutPart::Answered),
+            (named::<ClusterNodeName>("node-2"), CutPart::Awaited),
+        ]);
+        let report = cut_drain_timeout(
+            &drain_domain(),
+            BackupCutDrainStep::Confirm,
+            &confirming,
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            report.current_context().to_string(),
+            "timed out draining domain 'draining' for backup: node 'node-2' had not answered \
+             while every node flushed to confirm that nothing moved"
+        );
+
+        let ended = named::<ClusterNodeName>("node-1");
+        let looked_at = CutParts::from([(ended.clone(), CutPart::Unanswered)]);
+        let failure = Report::new(DrainAskError::Unanswered {
+            node: ended.clone(),
+        });
+        let report = cut_drain_timeout(
+            &drain_domain(),
+            BackupCutDrainStep::StillQuiet,
+            &looked_at,
+            BTreeMap::from([(&ended, failure)]),
+        );
+        assert_eq!(
+            report.current_context().to_string(),
+            "timed out draining domain 'draining' for backup: the drain question to node 'node-1' \
+             ended without an answer while every node was looked at after the confirming flush"
+        );
+        assert!(report.contains::<DrainAskError>());
+
+        let answered = CutParts::from([(named::<ClusterNodeName>("node-1"), CutPart::Answered)]);
+        let report = cut_drain_timeout(
+            &drain_domain(),
+            BackupCutDrainStep::StillQuiet,
+            &answered,
+            BTreeMap::new(),
+        );
+        assert_eq!(
+            report.current_context().to_string(),
+            "timed out draining domain 'draining' for backup: while every node was looked at \
+             after the confirming flush"
+        );
+    }
+
+    /// The node's view of a backup cut reports every count the shutdown drain's view reads.
+    #[test]
+    fn a_cut_reading_carries_every_count_of_the_node_view() {
+        let mut status = LocalDomainDrainStatus::new(drain_domain());
+        status.admitting_ingestors = 1;
+        status.active_generators = 2;
+        status.outstanding_acks = 3;
+        status.admitting_relays = 4;
+        status.buffered_relay_batches = 5;
+        status.node_work_items = 6;
+        status.buffered_emitter_messages = 7;
+        status.publishing_emitters = 8;
+        status.required_waits = 9;
+        status.force_flush_obligations = 10;
+        assert_eq!(
+            backup_drain_status(&status),
+            BackupDrainStatus {
+                admitting_ingestors: 1,
+                active_generators: 2,
+                admitted_acks: 3,
+                admitting_relays: 4,
+                buffered_relay_batches: 5,
+                node_work_items: 6,
+                buffered_emitter_messages: 7,
+                publishing_emitters: 8,
+                parked_required_waits: 9,
+                force_flush_obligations: 10,
+            }
+        );
+    }
 
     /// A test build refuses a write for a saturated log as this node's consensus would: one byte
     /// past the retained log cap the node resolved, once its retention admission wait has passed.

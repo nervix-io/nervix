@@ -67,6 +67,7 @@ mod node_loss;
 mod node_operations;
 mod node_record;
 mod node_selector;
+mod node_state;
 mod parametrizer_partitions;
 pub use node_selector::{NODE_SCOPE, NODE_TAG_FUNCTION, NodeSelectorField};
 mod node_ref;
@@ -77,11 +78,15 @@ mod password_credential;
 mod placement;
 mod prerequisites;
 pub use node_operations::*;
-pub use password_credential::{PasswordCost, PasswordCredential};
+pub use node_state::{OwnershipStateComponent, StateReplication};
+pub use password_credential::{
+    PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
+};
 mod mqtt_session_retirement;
 mod processor;
 mod quiesce;
 mod rebind_resource;
+mod relay_access;
 mod remote;
 mod remote_branch_key;
 mod reset_wasm_state;
@@ -94,7 +99,7 @@ pub use mqtt_session_retirement::OwedSessionRetirements;
 mod schema;
 mod schema_definition;
 mod schema_fingerprint;
-pub use schema_definition::{SchemaDefinition, SchemaRef};
+pub use schema_definition::{SchemaDefinition, SchemaRef, processor_key_metadata_field};
 mod settings;
 mod shutdown_settings;
 pub use shutdown_settings::*;
@@ -145,6 +150,8 @@ pub use completion::{
     BuiltinFunctionScope, CodecDirection, RelayQuestion, RelayRule, SemanticReference,
     WindowRouteValue,
 };
+/// The required receive limit of a Pulsar client.
+pub use connector::PULSAR_MAX_MESSAGE_SIZE_KEY;
 pub use connector::{
     AcknowledgementConfirmation, AlterClient, AlterClientError, AlterClientOperation,
     AzureBlobConfigEntry, BufferBound, BufferCapacity, BufferOverflow, CLICKHOUSE_EXCEPTION_NAMES,
@@ -262,7 +269,8 @@ pub use connector::{
     PulsarIngestorEntity, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
     PulsarSubscriptionType, PulsarTopicEmitter, PulsarTopicEmitterChange, PulsarTopicEmitterMode,
     PulsarTopicIngestor, PulsarTopicIngestorAlteration, PulsarTopicIngestorChange, PulsarTopicName,
-    PulsarTopicPublishingMode, QuiescedIntake, RABBITMQ_MESSAGE_SIZE_REFUSAL, RABBITMQ_REPLY_CODES,
+    PulsarTopicPublishingMode, QuiescedIntake, RABBITMQ_MAX_MESSAGE_SIZE,
+    RABBITMQ_MESSAGE_SIZE_REFUSAL, RABBITMQ_NO_ACK_BUFFER_MESSAGES, RABBITMQ_REPLY_CODES,
     REDIS_PUBSUB_EXTERNAL_CODES, RabbitMqConfigEntry, RabbitMqEmitter, RabbitMqEmitterChange,
     RabbitMqEmitterEntity, RabbitMqEmitterMode, RabbitMqExchangeEmitter,
     RabbitMqExchangeEmitterChange, RabbitMqExchangeName, RabbitMqExchangePublishingMode,
@@ -346,10 +354,11 @@ pub use error_arm::{
 };
 pub use execution_unit::{Unit, UnitIndexError, UnitKind};
 pub use expression::{
-    Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator, CaseBranch, Expression,
-    ExternalValue, FieldReference, FieldScope, Float64Literal, Inheritance, InheritedField,
-    Invocation, Literal, MaterializedStateDependency, MaterializedStatePolicy, MembershipOperator,
-    RangeOperator, RouteConstruction, RouteParametrization, UnaryOperator,
+    Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator, CaseBranch,
+    ConversionFunction, Expression, ExternalValue, FieldReference, FieldScope, Float64Literal,
+    Inheritance, InheritedField, Invocation, Literal, MaterializedStateDependency,
+    MaterializedStatePolicy, MembershipOperator, RangeOperator, RouteConstruction,
+    RouteParametrization, UnaryOperator,
 };
 pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory};
 pub use http_request::{
@@ -398,7 +407,8 @@ pub use operation::{
     OperationResolution, ResolveOperation, ShowOperations, WaitingOperation, WaitingOperationKind,
 };
 pub use parametrizer_partitions::{
-    BranchShareGroup, BranchShares, ParametrizerPartitions, ResolvedParametrizerPartitions,
+    BranchShareGroup, BranchShares, ParametrizerPartitions, ParametrizerPartitionsKind,
+    ResolvedParametrizerPartitions,
 };
 pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
 pub use partition_topology::{
@@ -429,8 +439,8 @@ pub use processor::{
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerTensorSchemaError,
     InferencerWorkingMemory, InputCollectPolicy, ProcessorInputWhere, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound,
-    WindowStateLimit,
+    ProcessorKey, ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy,
+    WindowBound, WindowStateLimit,
 };
 pub use quiesce::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
@@ -453,6 +463,7 @@ pub use quiesce::{
     WaitLimit,
 };
 pub use rebind_resource::{RebindResource, RebindResourceMembers, RebindResourceSelection};
+pub use relay_access::{RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay};
 pub use remote::{
     RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeElementValue,
     RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
@@ -492,7 +503,7 @@ pub use schema::{
 };
 pub use schema_fingerprint::SchemaFingerprint;
 pub use settings::{
-    ClusterParameters, Prerequisites, SHORTEST_POSITIVE_DURATION, Setting, SettingClass,
+    ClusterParameters, Permille, Prerequisites, SHORTEST_POSITIVE_DURATION, Setting, SettingClass,
     SettingDefinition,
 };
 pub use show_wasm_state::{ShowWasmProcessorState, WasmStateInspectionFormat};
@@ -501,9 +512,9 @@ pub use state_branch_selection::{
 };
 pub use state_inspection::{
     PartitionTransitionTotals, ProcessorStateSection, ResidentStateMemory,
-    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionEntity,
-    StateInspectionOrigin, StateInspectionPosition, StateInspectionRejection, StateInspectionStage,
-    UnitPartitionCounts,
+    RotateContinuationSecret, StateInspectionBranchSelection, StateInspectionCounts,
+    StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
+    StateInspectionRejection, StateInspectionStage, UnitPartitionCounts,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{
@@ -544,9 +555,8 @@ pub use unit_move::{
     MoveRecord, MoveStep, MoveWrite, NodeRun, RecordedMove, RecordedMoves, UnitMove,
 };
 pub use unit_placement::{
-    DomainPlacement, NodePlacement, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
-    OwnershipStateReset, OwnershipStateResetCause, OwnershipTransition, RecordGeneration,
-    ScheduledUnit, UnitRecord,
+    DomainPlacement, NodePlacement, OwnershipStateRecoveryOutcome, OwnershipStateReset,
+    OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
 };
 pub use wasm_state_generation::{
     InvalidWasmStateGeneration, WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations,

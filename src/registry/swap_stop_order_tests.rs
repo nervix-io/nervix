@@ -191,3 +191,62 @@ fn a_read_of_materialized_state_carries_no_rows_toward_a_held_relay() {
          waits for the held relay the generator writes"
     );
 }
+
+#[test]
+fn a_nodes_own_error_arm_carries_rows_toward_a_held_relay() {
+    let shape = format!(
+        "{} CREATE JUNCTION checked FROM a FILTER WHERE 10 / input.v > 0 UNPARAMETRIZED ON \
+         EVALUATION ERROR SEND TO failed SET k = input.k, v = input.v TO b INHERIT ALL FLUSH \
+         IMMEDIATE; CREATE JUNCTION replaced FROM failed UNPARAMETRIZED TO c INHERIT ALL FLUSH \
+         IMMEDIATE;",
+        ingestor_into("upstream", "ingress", "a"),
+    );
+    let existing = schedule("own_error_arm", &shape);
+    let gated = [node(ModelKind::Junction, "replaced")];
+
+    let order = SwapStopOrder::plan(&existing, &gated, &[relay("failed")]);
+
+    assert!(
+        order.stops_before_holds(&ingestor("upstream")),
+        "a row that fails before the junction's routes reaches the held relay through its own arm"
+    );
+}
+
+#[test]
+fn an_ingestors_own_error_arm_into_a_held_relay_stops_it_before_the_holds() {
+    let shape = "CREATE HTTP ENDPOINT INGESTOR upstream FROM ingress MODE NO ACK ON QUIESCE \
+                 BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec FILTER WHERE 10 / \
+                 input.v > 0 ON EVALUATION ERROR SEND TO failed SET k = input.k, v = input.v TO a \
+                 INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE; CREATE JUNCTION replaced FROM failed \
+                 UNPARAMETRIZED TO c INHERIT ALL FLUSH IMMEDIATE;";
+    let existing = schedule("ingestor_own_error_arm", shape);
+    let gated = [node(ModelKind::Junction, "replaced")];
+
+    let order = SwapStopOrder::plan(&existing, &gated, &[relay("failed")]);
+
+    assert!(order.stops_before_holds(&ingestor("upstream")));
+}
+
+#[test]
+fn reingestors_linked_by_a_nodes_own_error_arm_stop_upstream_first_whatever_their_names() {
+    let shape = "CREATE REINGESTOR z_upstream FROM a FILTER WHERE 10 / input.v > 0 ON EVALUATION \
+                 ERROR SEND TO failed SET k = input.k, v = input.v TO b INHERIT ALL \
+                 UNPARAMETRIZED FLUSH IMMEDIATE; CREATE REINGESTOR a_downstream FROM failed TO m \
+                 INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;";
+    let existing = schedule("own_error_arm_order", shape);
+    let gated = [
+        node(ModelKind::Reingestor, "a_downstream"),
+        node(ModelKind::Reingestor, "z_upstream"),
+    ];
+
+    let order = SwapStopOrder::plan(&existing, &gated, &[relay("a"), relay("failed")]);
+
+    assert_eq!(
+        order.reingestors(),
+        &[
+            node(ModelKind::Reingestor, "z_upstream"),
+            node(ModelKind::Reingestor, "a_downstream"),
+        ],
+        "the failed rows z_upstream holds reach a_downstream's input as z_upstream stops"
+    );
+}

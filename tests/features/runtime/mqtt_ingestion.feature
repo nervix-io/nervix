@@ -381,7 +381,7 @@ Feature: MQTT ingestion
         CREATE MQTT TOPIC INGESTOR mqtt_notifications
         FROM mqtt_main TOPIC 'notifications_client_template_{{test_id}}' INSTANCES 2 SESSION PERSISTENT QOS 1 MODE ACK PARALLEL MAX 2 BATCH TIMEOUT 100ms ACK TIMEOUT 2s RETRY POLICY BACKOFF 100ms MAX 200ms
         ON QUIESCE DROP DECODE USING notification_codec
-        FILTER WHERE payload.bytes > (0 AS U64)
+        FILTER WHERE payload.bytes > (CAST::< U64 >(0))
         TO notifications
         INHERIT ALL
         PARAMETRIZED BY by_mqtt_notifications
@@ -690,7 +690,11 @@ Feature: MQTT ingestion
     And physical time passes for "20s"
     Then within "5s" the MQTT broker reports client "nervix-cucumber-ingestor-waiting-in-{{test_id}}" connected with a keep-alive of 10 seconds
     When emitter "mqtt_forward" leaves stall mode
-    Then within "30s" the observed broker receives exactly 130 messages
+    # ACK SEQUENTIAL lets one message at a time await its acknowledgement, and the ingestor's route
+    # and the emitter each hold it for their FLUSH EACH 100ms. The 130 messages therefore leave at
+    # least 200 ms apart, about 26 seconds on an idle host, and the window leaves room for a
+    # loaded one.
+    Then within "120s" the observed broker receives exactly 130 messages
     And the last observed broker payload contains
       """
       "user_id":63

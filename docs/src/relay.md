@@ -2,7 +2,7 @@
 
 `RELAY` declares a named, schedulable runtime node between producers and consumers. A relay has
 one primary owner for each partition its parametrizer declares. A relay with one partition or
-no parametrizer has one primary owner. Only an owner instantiates the relay buffer, branch presence, relay metrics,
+no parametrizer has one primary owner. Only an owner instantiates the relay buffer, relay metrics,
 subscription fan-out, and optional materialized state, each for the keys it owns.
 
 ```plexus
@@ -20,11 +20,18 @@ holds the part of each branch on that relay. The owner can buffer batches for se
 and each batch carries its branch key. See [Parametrization](parametrization.md) for the
 declaration, the key and how a branch spans the graph.
 
+The scheduled parametrizer partition decides when a branch exists. Entry points, processors,
+generators, relay owners and materialized relays follow its published branch table and decide no
+branch's lifetime themselves. An emitter is not a part of any branch: the rows it receives have
+left their branch, so a branch's removal never discards them (see [Emitters](emitters.md)).
+
 The web console's **Create** menu also has a parametrizer form. Its schema picker searches internal
 schemas in the captured domain, including schemas staged earlier in the attached transaction; the
-form requires a TTL and a positive branch maximum for the whole parametrizer, at least its
-partition count, and starts its partition count at 1. Registry validation checks whether the
-selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the canonical
+form requires a TTL and a positive branch maximum for the whole parametrizer, at least any
+partition count the declaration writes. It offers every partition declaration, a count, inherited
+partitions and inherited partitions grouped into a count (see [Declaring
+Partitions](partitioned-branches.md#declaring-partitions)), and starts with a count of 1. Registry
+validation checks whether the selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the canonical
 declaration and `DESCRIBE PARAMETRIZER <name>` reports its configured maximum and each partition's
 share of it. The [branch lifecycle metrics](metrics-and-observability.md#branch-lifecycle-signals)
 report how many branches are live.
@@ -46,7 +53,10 @@ CREATE RELAY global_notifications SCHEMA notification UNPARAMETRIZED;
 
 ## Relay Partitions
 
-A parametrizer declares how its keys are divided into partitions.
+A parametrizer declares how its keys are divided into partitions. [Partitioned
+Branches](partitioned-branches.md) owns the partition model: the declarations, the execution units,
+instances, placement across units and repartitioning. This section covers what a partition means
+for a relay.
 
 ```plexus
 CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
@@ -63,21 +73,32 @@ That index stays fixed while the partition count stays the same.
 A parametrizer with inherited partitions takes its external coordinate from a Kafka or Pulsar record's native position.
 It follows the observed count or folds coordinates into a declared number of groups. Discovery,
 co-producing topics, idle groups and reader placement are described in
-[Inherited Partitions](partitioning.md).
+[Inherited Partitions](partitioned-branches.md#inherited-partitions).
 
 Every relay whose parametrizer declares several partitions is scheduled as one unit per partition,
 partition `0` through `n - 1`. Each partition has its own owner, its own state replicas and its own
 failover. The scheduler spreads a relay's partitions over the eligible nodes, least loaded first and
-then round-robin, so four partitions on three nodes span at least two of them. Placement rules move a
-partitioned relay as a whole only through `REQUIRE COLOCATION`, which keeps every partition with its
-placement group; preferences and soft separation leave its partitions where the scheduler spread
-them. See [Placement](placement.md).
+then round-robin, so four partitions on three nodes span at least two of them. Of the placement
+policies, only `REQUIRE COLOCATION` moves a partition the scheduler placed, and on the hops it
+covers it keeps each partition with the units that hop corresponds to: partition `p` with partition
+`p` of the parametrizer's other graph nodes, and every partition with a single emitter it feeds.
+Preferences and soft separation leave the partitions where the scheduler spread them. See
+[Placement Across Units](partitioned-branches.md#placement-across-units).
+
+The parametrizer has a separate scheduled unit for each partition. It keeps that partition's
+branch identities, activity order, TTL and limit in one registry and publishes the branch table
+that entry points, processors, generators, relay owners and materialized relays follow. A new
+key's first record waits at the ingestor or reingestor entry point until this owner answers; the
+owner holds no message. A generator's own output does not refresh the branch's TTL. The partition's
+share of `MAX BRANCHES` bounds its live branches, as [The Branch Maximum](#the-branch-maximum)
+describes.
 
 Each partition owner holds:
 
 - its own buffer of `CAPACITY` batches and its own dispatch gate
-- the presence of the keys of its partition, their TTL and its partition's share of
-  `MAX BRANCHES ... EVICT LRU`
+- the part of each branch of its partition on this relay: the branch's metric series and its
+  delivery channels on the owner's node, from the branch's first batch until the parametrizer
+  partition removes the branch
 - the materialized rows of its keys, when the relay is materialized
 - its own relay metrics, labelled with the partition
 
@@ -111,11 +132,14 @@ remainder of `n / P`, so the shares add up to exactly `n`:
 | `PARTITIONS 2 MAX BRANCHES 100` | 50, 50 | 100 |
 | `PARTITIONS 4 MAX BRANCHES 10` | 3, 3, 2, 2 | 10 |
 
+The share calculation and the groups reported by `DESCRIBE PARAMETRIZER` are checked across the
+full range of supported totals and partition counts. [Kani Proofs](./kani-proofs.md#the-registered-families)
+
 A full partition evicts its own least recently used branch, and nothing evicts a branch of another
-partition to make room. The ingestor or reingestor route that computes the keys, the relay's
-partition owners, an emitter's sources and the partitions of every processor that uses the
-parametrizer apply the same shares: a new key of partition 0 never pushes out a branch of partition
-1, or the batches queued for it, at any of them.
+partition to make room. The scheduled parametrizer partition owner applies its share and publishes
+the removal. The ingestor or reingestor entry point, processors, generators, relay owners and
+materialized relays follow that one decision; an emitter keeps no branch state of its own. A new
+key of partition 0 never pushes out a branch of partition 1 to make room.
 
 Every partition needs room for at least one branch. A declaration whose `MAX BRANCHES` is smaller
 than its partition count is refused before it is stored, by `CREATE PARAMETRIZER`,
@@ -125,7 +149,7 @@ applies to it. `PARTITIONS INHERITED` takes its count from the transport after t
 transport has more partitions than `MAX BRANCHES`, every partition still holds one branch, so the
 parametrizer can hold one branch per partition, more than its `MAX BRANCHES`. `DESCRIBE PARAMETRIZER`
 then reports that effective maximum (see
-[Inherited Partitions](partitioning.md#the-branch-maximum-of-an-observed-count)).
+[Inherited Partitions](partitioned-branches.md#the-branch-maximum-of-an-observed-count)).
 
 `DESCRIBE PARAMETRIZER` shows the maximum and each partition's share, grouping the partitions that
 hold the same share:
@@ -167,12 +191,14 @@ domain:
 ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
 ```
 
-The change begins the parametrizer's next partition epoch. On a running domain it activates entity by
-entity, without pausing the domain: Nervix gates, drains and force-flushes the relays of the parametrizer,
-the processors and generators it divides into partitions, and every producer into and consumer of
-those relays, and from then on producers place each key by the new count. Every other entity of
-the domain keeps running, and session subscriptions of the relays keep receiving rows. On a stopped
-domain the epoch begins at the commit, and the next `START` builds the new set of partitions.
+The change begins the parametrizer's next partition epoch. On a running domain it activates entity
+by entity, without pausing the domain: Nervix gates, drains and force-flushes the relays of the
+parametrizer, the processors and generators it divides into partitions, and every entity that reads
+rows or materialized state from those relays or writes rows into them, through a route, an error arm
+or a correlation timeout alike, and from then on producers place each key by the new count. Every
+other entity of the domain keeps running, and session subscriptions of the relays keep receiving
+rows. On a stopped domain the epoch begins at the commit, and the next `START` builds the new set of
+partitions.
 
 A key whose partition changes keeps its state. The partition the new count places a key in claims
 it the first time it receives one of the key's records: that record and the key's later records
@@ -404,39 +430,46 @@ across every branch. If omitted, Nervix uses the default relay buffer.
 
 The parametrizer declares the branch TTL. An unparametrized relay has no branch keys to expire.
 
-TTL controls:
+When a branch's TTL passes, its parametrizer partition removes the branch, and with it:
 
-- the presence of the branch's key on the relay owner
-- materialized-state cleanup when the relay is materialized
-- downstream processor state cleanup for the same branch
-- cleanup of an emitter's held work for each source branch
+- the branch's part on each relay owner: its metric series and its delivery channels on that node
+- the branch's materialized row when the relay is materialized
+- downstream processor state for the same branch
+
+An emitter is not a part of any branch: the rows it already received stay with it and are
+delivered on its own flush, whatever happens to their branch.
 
 Expiration semantics:
 
 - paced domains use domain logical time
 - unpaced domains use wall clock time
-- a branch's idle time is measured from the time at which its last input was accepted. A relay
-  owner or processor that spends a long time waiting for input does not spend that wait out of the
-  branch's TTL, so every branch receives its complete declared lifetime from its own last record
+- a branch's idle time is measured from the time at which its last input was accepted. An
+  entry point or processor that spends a long time waiting for input does not spend that wait out
+  of the branch's TTL. A generator's repeated output is not new input
 - idle time counts every reason a branch receives no input. When a stalled ingestor or a stalled
-  upstream delivery holds a branch's input back for longer than the TTL, every relay owner and
-  processor that holds the branch releases it at its next scan, and a window processor drops the
-  rows it retained for that branch
-- every relay owner, processor, ingestor, reingestor and emitter using the branch applies its TTL
-  to its own branch-local runtime state. Releasing the branch ends only that entity's branch-local
-  state and the relay delivery channels it owns or publishes through for the branch. The parts
-  of the branch on other nodes and an emitter's other sources keep their deliveries in flight,
-  even when their keys and schemas are equal
-- an emitter never retires a source branch while it holds rows of that branch no attempt has
-  resolved, or a batch of it in processing: the branch stays, and its TTL counts again from that
-  scan, so a slow or unavailable destination costs latency rather than rows (see
-  [Emitters](emitters.md))
-- relay TTL and `MAX BRANCHES ... EVICT LRU` are enforced once by the relay owner across all
-  producers in the cluster. A partitioned relay enforces them in each partition owner on the keys
-  of that partition, each owner within its partition's share of `MAX BRANCHES`
+  upstream delivery holds a branch's input back for longer than the TTL, the parametrizer
+  partition removes the branch at its next scan, every relay owner and processor that holds a part
+  of the branch releases it, and a window processor drops the rows it retained for that branch
+- the parametrizer partition makes one expiry and capacity decision for every part of its branch.
+  Entry points, processors, generators, relay owners and materialized relays follow its table and
+  release their parts when it removes the branch. A relay owner that releases a branch's part
+  retires only that relay's channels for the key, so another relay's deliveries of an equal key
+  continue
+- relay owners and materialized relays report no activity: what refreshes a branch is an entry
+  point's accepted record and a processor's input
+- a batch that reaches a relay owner after its branch was removed is still delivered, as a removed
+  branch's buffered batches always are, and the channels its delivery bound end with it. A
+  materialized relay writes no row for such a batch, since the branch's value went with the branch
+- an emitter keeps no branch lifetime, so a slow or unavailable destination costs latency rather
+  than rows (see [Emitters](emitters.md))
+- a parametrizer partition counts and evicts only its own keys. No other parametrizer
+  partition's keys use its share of `MAX BRANCHES` or enter its least-recently-used order
+- relay TTL and `MAX BRANCHES ... EVICT LRU` are enforced once, by the parametrizer partition, for
+  every producer and consumer in the cluster. The owners of a partitioned relay follow the
+  partition of their own keys, each partition within its share of `MAX BRANCHES`
 
-TTL is the expiration boundary; releasing the expired branch is a separate maintenance scan that
-runs on the physical clock. A branch is never released before its TTL has elapsed in the domain's
+TTL is the expiration boundary; releasing the expired branch is a separate maintenance scan of the
+parametrizer partition that runs on the physical clock. A branch is never released before its TTL has elapsed in the domain's
 clock, and it is released at the first scan after that boundary. The scan interval is therefore
 release latency added on top of the TTL, never early expiry, and accelerating `TIME RATE` shortens
 the TTL in real time without changing the scan interval.
@@ -459,7 +492,8 @@ Current semantics:
 - each entry holds the latest full record according to record metadata watermarks
 - materialized state is persisted to Fjall
 - persisted snapshots are replicated to scheduler-selected state replicas
-- when a branch-local relay expires, Nervix deletes the matching materialized entry and replicates that deletion
+- when the parametrizer partition removes a branch, by its TTL or by the limit, Nervix deletes the
+  branch's materialized entry and replicates that deletion
 
 Because watermark and timestamp metadata travel alongside rows inside relay batches, batching does not change `LAST BY TIMESTAMP` semantics. Materialized state still compares records using the preserved runtime metadata for each row.
 
@@ -474,19 +508,18 @@ Operational notes:
   `RESTORE ... RESUME` installs them on owners and replicas before generators start, retaining
   the archived domain start generation. A default stopped restore followed by `START` clears them.
   See [Backup And Restore](backup-and-restore.md#what-a-restore-recreates).
-- Materialized branch activity times are not persisted. Restoring a materialized relay starts
-  each restored branch's idle lifetime at that relay's activation time in the domain clock.
-  Preserved row event watermarks still select `LAST BY TIMESTAMP`; they do not supply branch
-  activity or an expiry deadline. The first maintenance scan therefore retains restored rows
-  until their full TTL has elapsed from activation, even when their event timestamps are in the
-  distant past or future.
+- a materialized relay keeps no branch lifetime of its own: a restored row stays until the
+  parametrizer partition removes its branch. Preserved row event watermarks still select
+  `LAST BY TIMESTAMP`; they supply no branch activity or expiry deadline. A restored row of a branch
+  the partition's restored table does not hold is deleted at the next removal the partition
+  publishes, unless a record has placed that branch again by then.
 
 Materialized state is also the readable snapshot surface for `GENERATOR` nodes. A generator declares exactly one materialized relay with `USING MATERIALIZED STATE <relay>` and reads it through `relay_state.<relay>.<field>`.
 
 A partitioned materialized relay keeps each key's row with the owner of the key's partition and
 replicates each partition to its own state replicas. A materialized dependency reads one key's row
-from the owner of that key's partition, and a generator reads every partition's rows from their
-owners.
+from the owner of that key's partition, and each generator unit reads the rows of its own partition
+from that partition's owner.
 
 ### Inspect Materialized State
 
@@ -536,6 +569,14 @@ control revision, schema, all captured source lifetimes/origins and the last bra
 cut is refused as `stale_continuation`; obtain a fresh first page. Inspection retains no historical
 cursor cache and does not provide a snapshot spanning independent requests.
 
+A token is sealed with a secret only the cluster keeps: a client passes it back verbatim and can
+neither read the position inside it nor change it. It continues the read through any node and after
+restarts, and only the read it was issued for, with the same statement, relay and selector. A token
+changed in any character, shortened or used with another read is refused as `stale_continuation`.
+`ROTATE CONTINUATION SECRET;` replaces the secret, so every token issued before it is refused as
+`stale_continuation` and a new read starts from its first page; see
+[Continuations](state-inspection.md#continuations).
+
 A non-owner requests a bounded native Arrow page from each unit owner through the interconnect's
 snapshot subquota. Selection and row/byte bounds apply before transport. Session reply encoding
 checks the complete envelope and rendering against the actual reply bound; a page that cannot fit
@@ -568,12 +609,11 @@ metrics as unavailable.
 `DESCRIBE RELAY <relay> WHERE (...)` is answered only by the current owner of the key's partition
 and reports owner-authoritative branch existence and buffer metrics. A partitioned relay
 also reports the key's partition and the node that owns it, as `partition: <p>` and `owner: <node>`
-after the existence line. A branch exists from the moment
-the owner accepts a batch for it until the owner evicts or expires it. Relay presence and metrics
-are not replicated. A planned owner move drains admitted work before cutover; an owner failure loses
-buffered batches, presence, and relay metrics. A new owner, whether on another node or after the
-relay's execution is rebuilt on the same one, reports a branch only after it accepts a batch for
-that branch itself. Materialized records survive when a current state replica can become owner.
+after the existence line. A branch exists from the moment its parametrizer partition creates it
+until the partition removes it, as the partition's table on the owner's node holds it, draining or
+not. Relay metrics are not replicated. A planned owner move drains admitted work before cutover; an
+owner failure loses buffered batches and relay metrics, while the branch itself lives on in its
+parametrizer partition. Materialized records survive when a current state replica can become owner.
 Prometheus exports aggregate relay metrics without branch-key labels, with a `partition` label
 that names a partitioned relay's partition and is `-` for every other series;
 see [Metrics And Observability](metrics-and-observability.md).

@@ -448,7 +448,7 @@ impl Runtime {
 
     /// Write what a branch that has stopped published last, and offer the checkpoint to its
     /// replicas.
-    async fn persist_stopped_branch_state<R: SnapshotFailureReporter>(
+    pub(super) async fn persist_stopped_branch_state<R: SnapshotFailureReporter>(
         &self,
         state: &PublishedBranchState,
         store: &RuntimeStateStore,
@@ -718,21 +718,12 @@ impl Runtime {
         node: &ExecutionNode,
         unit: Unit,
     ) -> error_stack::Result<Option<JoinHandle<()>>, StateIdentityError> {
-        let branch_states = match node.kind() {
-            ModelKind::Deduplicator => Some(RuntimeStateKind::Deduplicator),
-            ModelKind::WasmProcessor => Some(RuntimeStateKind::WasmProcessor),
-            ModelKind::WindowProcessor => Some(RuntimeStateKind::WindowProcessor),
-            ModelKind::Inferencer if node.inferencer_model.is_some() => {
-                Some(RuntimeStateKind::Inferencer)
-            }
-            ModelKind::Ingestor
-            | ModelKind::Reingestor
-            | ModelKind::Inferencer
-            | ModelKind::Junction
-            | ModelKind::Correlator
-            | ModelKind::Reorderer => None,
-            _ => return Ok(None),
-        };
+        // A replica follows the branch lifecycle of a node that keeps one, and the state that node
+        // keeps per branch, if a replica keeps it.
+        if !node.keeps(OwnershipStateComponent::BranchLifecycle) {
+            return Ok(None);
+        }
+        let branch_states = Self::replicated_branch_state(node).map(|(_, state)| state);
         let Some(primary_node) = node.unit_execution_node(unit).cloned() else {
             return Ok(None);
         };
@@ -1018,6 +1009,26 @@ impl Runtime {
                 start_version,
                 scheduled,
                 *unit,
+                execution,
+            );
+        }
+    }
+
+    /// Installs the identity of one unit without changing the other units of its node.
+    pub(in crate::runtime) fn install_state_identity_for_unit(
+        &self,
+        revision: &ExecutionRevision,
+        owner: &NodeRef,
+        unit: Unit,
+    ) {
+        if let Some(node) = revision.nodes.get(owner)
+            && let Some(execution) = node.units.get(&unit)
+        {
+            self.publish_scheduled_unit_identity(
+                &revision.domain,
+                self.identity_start_version(&revision.domain),
+                node,
+                unit,
                 execution,
             );
         }
@@ -1469,27 +1480,6 @@ impl Runtime {
                 .replicated_branch_aggregated_states
                 .remove(&placement);
         }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_presences = self
-            .inner
-            .relay_branch_presences
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_presences {
-            self.inner.relay_branch_presences.remove(&placement);
-        }
-
         if let Some(store) = self.inner.state_store.as_ref() {
             let current = self
                 .inner

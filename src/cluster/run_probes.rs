@@ -4,8 +4,9 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** Publishing the run probes to whoever judges by them, gathering what this node knows
 //!   first-hand of each member's run (what its probes say, and whether it advertised that it is
-//!   terminating), listing the runs that answer but gossip does not, and waiting for another set of
-//!   runs to answer.
+//!   terminating), listing the runs that answer but gossip does not, waiting for another set of
+//!   runs to answer, and the watch of the probes a relay sender keeps to learn when this node can no
+//!   longer reach a run.
 //! - **Depends on.** The probe owner, the local run's identity, the gossip view availability is
 //!   composed from and each run's own advertisement.
 //! - **Must not know.** Raft, recorded verdicts or schedules.
@@ -34,7 +35,11 @@ use meticulous::ResultExt as _;
 use nervix_consensus::{GossipNode, GossipState};
 use nervix_interconnect::{HealthProbeAnswer, LossRuling, RunProbes, RunStanding};
 use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName};
-use nervix_primitives::{publication::ArcSwap, sync::watch, time::Instant};
+use nervix_primitives::{
+    publication::ArcSwap,
+    sync::{StdArc, watch},
+    time::Instant,
+};
 
 use super::{ClusterHandle, KEY_TERMINATING, cluster_node_identity};
 
@@ -157,6 +162,51 @@ impl<'a> PresentRunsWatcher<'a> {
     }
 }
 
+/// Resolves once `probes` cannot reach the run that `node`'s record names: the latest probe of
+/// that run failed, however long probes have failed since. A run that no probe has decided about,
+/// and a node the probes do not follow, never resolve it. Its caller keeps a sender of `probes`
+/// for as long as it waits.
+///
+/// Only a probe's result makes a run unreachable, and each result, like each change of the
+/// interval, changes `probes`, so the wait needs no timer. It subscribes before it reads, so a
+/// result recorded while it starts is not missed.
+async fn until_followed_run_unreachable(
+    mut probes: watch::Receiver<RunProbes>,
+    interval: &ArcSwap<Duration>,
+    node: &ClusterNodeName,
+) {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let unreachable = probes
+            .borrow_and_update()
+            .followed_standing(node, Instant::now(), **interval.load())
+            .is_unreachable();
+        if unreachable {
+            return;
+        }
+        probes
+            .changed()
+            .await
+            .assured("the caller keeps a sender of the run probes for as long as it waits");
+    }
+}
+
+/// What a relay sender keeps of this node's run probes from the moment its node attaches to its
+/// cluster: their channel, which it keeps open, and the interval they are judged by.
+#[derive(Clone)]
+pub(crate) struct RunProbesWatch {
+    probes: watch::Sender<RunProbes>,
+    interval: StdArc<ArcSwap<Duration>>,
+}
+
+impl RunProbesWatch {
+    /// Resolves once this node's own probes cannot reach the run that `node`'s record names, as
+    /// [`until_followed_run_unreachable`] decides.
+    pub(crate) async fn until_unreachable(&self, node: &ClusterNodeName) {
+        until_followed_run_unreachable(self.probes.subscribe(), &self.interval, node).await;
+    }
+}
+
 /// Lists in `availability` each of `present`, the recorded runs that answer this node's probes,
 /// unless it lists that run or a later one of the same node already. A run that `known_nodes`
 /// describes keeps what it advertised.
@@ -250,6 +300,16 @@ impl ClusterHandle {
     /// A receiver that reports every change of what the run probes found.
     pub(crate) fn subscribe_run_probes(&self) -> watch::Receiver<RunProbes> {
         self.run_probes.subscribe()
+    }
+
+    /// The run probes as a relay sender keeps them, taken once as its node attaches to its
+    /// cluster, so a delivery still asking an owner that failover replaced can end once this
+    /// node's probes cannot reach that owner.
+    pub(crate) fn run_probes_watch(&self) -> RunProbesWatch {
+        RunProbesWatch {
+            probes: self.run_probes.clone(),
+            interval: StdArc::clone(&self.node_unavailability_timeout),
+        }
     }
 
     /// When the standing of a run next changes without another probe.

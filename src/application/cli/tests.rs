@@ -9,8 +9,11 @@
 //! - **Must not know.** Production ownership beyond the module under test.
 
 use std::{
+    any::TypeId,
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -51,7 +54,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 249] = [
+const SETTING_NAMES: &[&str] = &[
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -77,7 +80,6 @@ const SETTING_NAMES: [&str; 249] = [
     "runtime-wasm-optimize",
     "connector-retry-multiplier",
     "connector-retry-jitter-percent",
-    "kafka-domain-assignment-retry",
     "connector-partition-topology-poll-interval",
     "syslog-intake-queue-capacity",
     "syslog-read-chunk-bytes",
@@ -105,7 +107,6 @@ const SETTING_NAMES: [&str; 249] = [
     "raft-append-idle-bound",
     "raft-snapshot-transfer-timeout",
     "raft-membership-mutation-timeout",
-    "raft-retention-interval",
     "raft-retention-admission-timeout",
     "raft-purge-batch-entries",
     "raft-api-channel-capacity",
@@ -216,6 +217,10 @@ const SETTING_NAMES: [&str; 249] = [
     "client-session-grpc-server-stream-send-buffer-bytes",
     "client-session-grpc-server-max-pending-reset-streams",
     "client-session-grpc-server-max-error-reset-streams",
+    "client-session-grpc-server-remembered-reset-streams",
+    "client-session-grpc-server-reset-stream-duration",
+    "client-session-grpc-server-data-frame-budget-permille",
+    "client-session-grpc-server-max-empty-data-frames",
     "client-session-grpc-server-keepalive-ping-interval",
     "client-session-grpc-server-keepalive-ping-timeout",
     "public-listener-tcp-keepalive-idle-time",
@@ -223,7 +228,6 @@ const SETTING_NAMES: [&str; 249] = [
     "public-listener-tcp-keepalive-probe-count",
     "ownership-forced-recovery-budget",
     "ownership-handoff-poll-interval",
-    "entity-gate-poll-interval",
     "domain-drain-poll-interval",
     "runtime-readiness-propagation-bound",
     "outward-tls-cipher-suites",
@@ -249,22 +253,16 @@ const SETTING_NAMES: [&str; 249] = [
     "connector-http-request-max-header-bytes",
     "connector-http-request-max-header-fields",
     "client-batch-rows",
-    "control-plane-membership-interval",
     "control-plane-scheduling-interval",
     "control-plane-resource-replication-retry-interval",
     "control-plane-health-probe-interval",
     "control-plane-leadership-sync-retry",
     "control-plane-runtime-state-retry-interval",
-    "control-plane-transaction-sweep-interval",
-    "control-plane-restore-staging-sweep-interval",
+    "control-plane-restore-staging-memory-retry-interval",
     "control-plane-transaction-recovery-concurrency",
     "control-plane-resource-replication-concurrency",
     "control-plane-entity-gate-release-retry-interval",
     "control-plane-entity-gate-engagement-retry-interval",
-    "control-plane-transaction-application-retry-interval",
-    "control-plane-domain-clock-progress-retry-interval",
-    "control-plane-domain-clock-authority-retry-interval",
-    "control-plane-backup-retry-interval",
     "control-plane-restore-admission-wait",
     "control-plane-restore-admission-retry-interval",
     "control-plane-model-inspection-timeout",
@@ -282,7 +280,6 @@ const SETTING_NAMES: [&str; 249] = [
     "session-queue-memory-bytes",
     "session-subscription-rows-per-frame",
     "session-notice-capacity",
-    "session-leadership-check-interval",
     "session-snapshot-interval",
     "client-link-heartbeat-interval",
     "client-link-producer-open-timeout",
@@ -558,7 +555,10 @@ fn every_settings_option_is_named_by_its_definition_and_read_from_its_environmen
         names.insert(name);
     }
 
-    assert_eq!(names, SETTING_NAMES.into_iter().collect::<BTreeSet<_>>());
+    assert_eq!(
+        names,
+        SETTING_NAMES.iter().copied().collect::<BTreeSet<_>>()
+    );
 }
 
 #[test]
@@ -598,6 +598,10 @@ fn native_session_server_options_have_named_environment_twins_and_help() {
         "client-session-grpc-server-stream-send-buffer-bytes",
         "client-session-grpc-server-max-pending-reset-streams",
         "client-session-grpc-server-max-error-reset-streams",
+        "client-session-grpc-server-remembered-reset-streams",
+        "client-session-grpc-server-reset-stream-duration",
+        "client-session-grpc-server-data-frame-budget-permille",
+        "client-session-grpc-server-max-empty-data-frames",
         "client-session-grpc-server-keepalive-ping-interval",
         "client-session-grpc-server-keepalive-ping-timeout",
     ] {
@@ -627,6 +631,68 @@ fn every_server_option_reads_the_environment_variable_its_name_gives() {
             Some(expected.as_str()),
             "{name}"
         );
+        checked = checked
+            .checked_add(1)
+            .assured("the server command has far fewer options than usize counts");
+    }
+    assert!(
+        checked > SETTING_NAMES.len(),
+        "the provisioning options are checked beside the settings"
+    );
+}
+
+/// Help, parse errors and the generated reference show every option that takes a value with the
+/// kind of value it takes, from one vocabulary, and the kind agrees with what the option parses.
+#[test]
+fn every_option_that_takes_a_value_shows_the_kind_of_value_it_takes() {
+    use super::value_kind::{
+        ALL, BOOL, BYTES, COUNT, DURATION, FACTOR, PATH, PERCENT, PERMILLE, RATIO,
+    };
+
+    let whole_numbers: &[&str] = &[COUNT, PERCENT, PERMILLE, FACTOR];
+    let kinds_of_parsed_values: &[(TypeId, &[&str])] = &[
+        (TypeId::of::<HumanDuration>(), &[DURATION]),
+        (TypeId::of::<HumanBytes>(), &[BYTES]),
+        (TypeId::of::<bool>(), &[BOOL]),
+        (TypeId::of::<PathBuf>(), &[PATH]),
+        (TypeId::of::<nervix_models::SampleRatio>(), &[RATIO]),
+        (TypeId::of::<u8>(), whole_numbers),
+        (TypeId::of::<u16>(), whole_numbers),
+        (TypeId::of::<u32>(), whole_numbers),
+        (TypeId::of::<u64>(), whole_numbers),
+        (TypeId::of::<usize>(), whole_numbers),
+        (TypeId::of::<NonZeroU32>(), whole_numbers),
+        (TypeId::of::<NonZeroU64>(), whole_numbers),
+        (TypeId::of::<NonZeroUsize>(), whole_numbers),
+    ];
+    let command = Args::command();
+    let mut checked = 0_usize;
+    for argument in command.get_arguments() {
+        let Some(name) = argument.get_long() else {
+            continue;
+        };
+        if !argument.get_action().takes_values() {
+            continue;
+        }
+        let shown = argument.get_value_names().unwrap_or_default();
+        let [kind] = shown else {
+            panic!("--{name} shows {shown:?} instead of one kind of value");
+        };
+        let kind = kind.as_str();
+        assert!(
+            ALL.contains(&kind),
+            "--{name} shows <{kind}>, which is not a kind of value"
+        );
+        let parsed = argument.get_value_parser().type_id();
+        if let Some((_, kinds)) = kinds_of_parsed_values
+            .iter()
+            .find(|(type_id, _)| parsed == *type_id)
+        {
+            assert!(
+                kinds.contains(&kind),
+                "--{name} shows <{kind}> for a value it parses as one of {kinds:?}"
+            );
+        }
         checked = checked
             .checked_add(1)
             .assured("the server command has far fewer options than usize counts");
@@ -682,7 +748,10 @@ fn shared_listener_help_identifies_the_services_each_setting_reaches() {
         ),
         (
             "listener-accept-retry-delay",
-            &["public and interconnect listeners"],
+            &[
+                "public and interconnect listeners",
+                "ZeroMQ listening sockets",
+            ],
         ),
     ] {
         let argument = command
@@ -764,7 +833,7 @@ fn every_node_setting_a_connector_declaration_names_is_a_settings_option() {
         "connector declarations name node settings, so this check is not vacuous"
     );
 
-    let options: BTreeSet<&str> = SETTING_NAMES.into_iter().collect();
+    let options: BTreeSet<&str> = SETTING_NAMES.iter().copied().collect();
     let undeclared: Vec<&str> = named.difference(&options).copied().collect();
     assert!(
         undeclared.is_empty(),
@@ -827,7 +896,7 @@ fn infrastructure_overrides_preserve_derived_inputs_and_refuse_invalid_bounds() 
         ("dns-cache-entries", "0"),
         ("dns-hook-lookup-budget", "0s"),
         ("raft-outstanding-append-batches", "0"),
-        ("raft-retention-interval", "0s"),
+        ("raft-retention-admission-timeout", "0s"),
         ("raft-replication-backoff-maximum", "100ms"),
     ] {
         assert!(

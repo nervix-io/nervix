@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Self-test of the backup fault and fresh-restore scenarios: their option checks, and every outcome
 # the backup fault verdict assigns to the fault backup's report and destination, from synthetic CLI
-# reports. Archive verification and restore need a cluster and are not exercised here.
+# reports. Checks the placement gate with sample Kafka transport metrics. Archive verification and
+# restore need a cluster and are not exercised here.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -39,7 +40,7 @@ expect_setup_rejection 'backup-fault needs three nodes' 'backup-fault requires -
     "${chaos_dir}/run-baseline.sh" --scenario backup-fault --image fixture --fault owner-crash --nodes 1
 expect_setup_rejection 'restore-fresh-cluster needs three nodes' 'restore-fresh-cluster requires --nodes 3' \
     "${chaos_dir}/run-baseline.sh" --scenario restore-fresh-cluster --image fixture --nodes 1
-expect_setup_rejection 'backup-cycles takes no fault' '--fault applies only to stateful, endpoints, binding-endpoints, lifetimes, domain-time, backup-fault and restore-fault' \
+expect_setup_rejection 'backup-cycles takes no fault' '--fault applies only to stateful, repartition, endpoints, binding-endpoints, lifetimes, domain-time, backup-fault and restore-fault' \
     "${chaos_dir}/run-baseline.sh" --scenario backup-cycles --image fixture --fault owner-crash
 
 # The verdict reads the run's globals; this fixture run has its own directory.
@@ -127,5 +128,32 @@ judge owner-cut-spanning-crash owner-crash 0 \
 judge cut-released-behind-gate owner-partition 0 \
     "$(completed_report '2026-10-16 12:59:59.000000000 UTC' '2026-10-16 13:00:02.000000000 UTC')" \
     completed 'the cut released while the acknowledgement gate withheld an admitted publish' fault.nvxb
+
+(
+    # Eight successful source acknowledgements reproduced the failed run's prefix.
+    case_dir="${tmp_dir}/placement-baseline"
+    mkdir -p "${case_dir}"
+
+    wait_for() { shift 2; "$@"; }
+    cluster_settled() { printf 'node-1\n' >"$1/leader.txt"; }
+    domain_cli_command() { :; }
+    describe_owner_ready() { :; }
+    node_metrics() {
+        [[ "$1" == nervix-3 ]] || fail "the baseline read metrics from $1 instead of the ingestor owner"
+        cat >"$2" <<METRICS
+nervix_ingestor_transport_acknowledgements_total{domain="chaos_baseline",ingestor="chaos_ingestor",operation="reject",outcome="succeeded"} 30
+nervix_ingestor_transport_acknowledgements_total{domain="chaos_baseline",ingestor="chaos_ingestor",operation="acknowledge",outcome="failed"} 30
+nervix_ingestor_transport_acknowledgements_total{domain="chaos_baseline",ingestor="chaos_ingestor",operation="acknowledge",outcome="succeeded"} ${commits}
+METRICS
+    }
+
+    commits=8
+    if backup_fault_place "${case_dir}" 2>"${tmp_dir}/baseline-verdict.txt"; then
+        fail 'placement admitted a fault before the source had enough acknowledged offsets'
+    fi
+    commits=9
+    backup_fault_place "${case_dir}" || fail 'placement rejected the established offset baseline'
+    [[ -s "${case_dir}/baseline-ingestor-metrics.txt" ]] || fail 'the baseline did not retain the ingestor metrics'
+)
 
 printf 'backup fault self-test passed\n'

@@ -990,11 +990,13 @@ impl Runtime {
                             unit: *unit,
                             partitioning: services.partitioning,
                             state,
-                            retention: activation_plan
+                            parametrizer: activation_plan
                                 .relays
                                 .get(&relay)
                                 .verified("the domain plan covers every scheduled relay")
-                                .retention,
+                                .parametrization
+                                .parametrizer()
+                                .cloned(),
                             receiver,
                             transition: UnitPartitionTransition::of(desired_node, *unit),
                             parked_capacity: services.owner_capacity(),
@@ -1031,13 +1033,15 @@ impl Runtime {
                     if !services.declares_unit(*unit) {
                         continue;
                     }
-                    let retention = activation_plan
+                    let parametrizer = activation_plan
                         .relays
                         .get(&relay)
                         .verified("the domain plan covers every scheduled relay")
-                        .retention;
+                        .parametrization
+                        .parametrizer()
+                        .cloned();
                     let task = self
-                        .spawn_relay_owner_task(domain, &relay, *unit, services, retention)
+                        .spawn_relay_owner_task(domain, &relay, *unit, services, parametrizer)
                         .change_context_lazy(build)?;
                     if let Some(mut execution) = self.inner.executions.get_mut(domain) {
                         execution
@@ -1251,6 +1255,9 @@ impl Runtime {
             execution.routing.publish();
             routing_published = true;
         }
+        if routing_published {
+            self.announce_installed_revision(domain);
+        }
         if routing_published && materialized_routing_changed {
             // Readers must refresh only after the owner map is published. Waking them while the
             // replacement is staged lets a waiter consume the signal against the previous owner.
@@ -1283,6 +1290,45 @@ impl Runtime {
         error.change_context(RuntimeError::IncompleteSwapRestore {
             domain: domain.clone(),
         })
+    }
+
+    async fn install_parametrizer_partitions_for_swap(
+        &self,
+        domain: &DomainName,
+        revision: &ExecutionRevision,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let Some(local_node_id) = local_node_id else {
+            return Ok(());
+        };
+        let build = || RuntimeError::build_domain_execution(domain);
+        // A partition owner must read the state transferred by a committed handoff before
+        // publishing its branch table. Otherwise its initial empty table can make followers
+        // discard live branches while the transferred registry is still being activated.
+        for node in revision
+            .nodes
+            .values()
+            .filter(|node| node.kind() == ModelKind::Parametrizer)
+        {
+            self.activate_prepared_forced_ownership_recovery_state(
+                revision,
+                node,
+                local_node_id,
+                true,
+            )
+            .change_context_lazy(|| ExecutionBuildError::ActivateForcedRecoveryState {
+                node: node.identity(),
+            })
+            .change_context_lazy(build)?;
+            self.activate_prepared_ownership_handoff_state(revision, node, local_node_id, true)
+                .change_context_lazy(|| ExecutionBuildError::ActivateHandoffState {
+                    node: node.identity(),
+                })
+                .change_context_lazy(build)?;
+        }
+        self.install_parametrizer_partitions(domain, revision, local_node_id)
+            .await
+            .change_context_lazy(build)
     }
 
     /// Replaces this node's runtime of everything `targets` swap, recording each step in
@@ -1322,8 +1368,13 @@ impl Runtime {
         // Materialized relay state uses a start-version-qualified schema fingerprint. Install the
         // desired fingerprints before constructing state so the post-swap stale-state purge does
         // not discard the newly attached state instance.
+        journal.record_step(EntitySwapStep::ParametrizerPartitions(
+            self.snapshot_parametrizer_partition_services(domain),
+        ));
         journal.record_step(EntitySwapStep::StateIdentities);
         self.install_state_identities(revision);
+        self.install_parametrizer_partitions_for_swap(domain, revision, local_node_id)
+            .await?;
         let repartitioned =
             Box::pin(self.repartition_relays(domain, revision, local_node_id, journal)).await?;
         let registrations = InstalledRegistrations::new(installed, &repartitioned);
@@ -1386,6 +1437,10 @@ impl Runtime {
                         journal,
                     ))
                     .await?;
+                }
+                ModelKind::Parametrizer => {
+                    // Its scheduled partition service was installed above. It has no
+                    // processor task or operator-facing node runtime to replace.
                 }
                 _ => {
                     Box::pin(self.swap_processor_entity(
@@ -1572,6 +1627,7 @@ impl Runtime {
             })
             .change_context(build()));
         }
+        self.announce_installed_revision(domain);
         // A reset fences only its selected inputs, and a retired transition changes no route, so
         // neither flushes what the domain's routes buffer.
         if updates.iter().any(|update| {
@@ -1895,7 +1951,7 @@ impl Runtime {
                 .unit_execution_node(*unit)
                 .cloned()
                 .or_else(|| executes_locally.then(|| local_node_id.clone()));
-            if node.kind() != ModelKind::Relay
+            if node.keeps(OwnershipStateComponent::BranchAggregated)
                 && let Some(primary) = aggregate_primary
             {
                 let aggregate = self
@@ -1948,7 +2004,7 @@ impl Runtime {
                         .replication
                         .push(task);
                 }
-            } else if node.kind() != ModelKind::Relay {
+            } else if node.keeps(OwnershipStateComponent::BranchAggregated) {
                 self.inner.metrics.register_global_node_unit(
                     domain,
                     node.kind(),
@@ -1956,7 +2012,7 @@ impl Runtime {
                     *unit,
                     Some(local_node_id),
                 );
-            } else if *unit == Unit::SINGLE {
+            } else if node.kind() == ModelKind::Relay && *unit == Unit::SINGLE {
                 self.inner.metrics.register_global_node(
                     domain,
                     node.kind(),

@@ -7,13 +7,14 @@
 //! - **Must not know.** How the server installs a resource.
 
 use std::{
+    io::Read as _,
     num::{NonZeroU32, NonZeroU64},
     path::{Path, PathBuf},
 };
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_client_wire::{
     RequestId, SessionLimits, UploadChunk, UploadDisposition, UploadFrame, UploadReply,
     UploadReplyFrame, UploadStart, VerifiedFrame, WireEncodeError, grpc::UPLOAD_RESOURCE_PATH,
@@ -24,7 +25,7 @@ use nervix_recovery::Reported as _;
 use tempfile::TempPath;
 use tokio::{
     fs::File,
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
+    io::{AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
 };
 use tokio_tar::{Builder as AsyncTarBuilder, EntryType, Header, HeaderMode};
 use tonic::{Request, Response, Status, codegen::http::uri::PathAndQuery, transport::Channel};
@@ -117,11 +118,17 @@ impl Client {
             nervix_primitives::time::timeout(self.inner.connector.retry_timeout(), async {
                 // How many calls the upload opened, the one under way included.
                 let mut calls = NonZeroU32::MIN;
+                let mut next_call = Some(calls);
                 let mut next_limits = None;
                 let routing_attempts = self.inner.connector.capabilities().routing_attempts();
-                for attempt in 0..routing_attempts.get() {
+                let mut attempts = 0..routing_attempts.get();
+                while let Some(attempt) = attempts.next() {
                     nervix_primitives::task::consume_budget().await;
-                    calls = Self::upload_calls_opened(attempt);
+                    let Some(opening) = next_call else {
+                        return Err(Report::new(ClientError::RetryDeadline));
+                    };
+                    calls = opening;
+                    next_call = calls.checked_add(1);
                     let start = UploadStart {
                         request_id: UPLOAD_REQUEST_ID,
                         domain: domain.clone(),
@@ -129,12 +136,17 @@ impl Client {
                         upload_identity: upload_identity.clone(),
                         total_bytes: archive.total_bytes,
                     };
-                    let reader = File::open(&archive.path)
+                    let reader = ArchiveReader::open(archive.path.to_path_buf())
                         .await
                         .change_context(ClientError::BuildUploadArchive)?;
-                    let (channel, session_limits) = {
+                    let (channel, session_limits, mut leadership) = {
                         let exchange = self.inner.exchange.lock().await;
-                        (exchange.channel.clone(), exchange.requests.limits)
+                        let leadership = exchange.observe_leader_retry();
+                        (
+                            exchange.channel.clone(),
+                            exchange.requests.limits,
+                            leadership,
+                        )
                     };
                     let stream = UploadAttempt {
                         channel,
@@ -212,9 +224,17 @@ impl Client {
                             self.follow_leader(leader, RecoveryDeadline::RetryBudget)
                                 .await?;
                         }
-                        Routing::AwaitElection
-                            if self.await_retry(attempt, routing_attempts).await =>
+                        Routing::AwaitLeader(cause)
+                            if leadership
+                                .resume(
+                                    self,
+                                    RecoveryDeadline::RetryBudget,
+                                    RecoveryMode::IfClosed,
+                                    cause,
+                                )
+                                .await? =>
                         {
+                            attempts.start = attempt;
                             debug!(
                                 upload_identity = %upload_identity,
                                 calls = calls.get(),
@@ -297,14 +317,6 @@ impl Client {
             upload_identity.clone(),
             calls,
         ))
-    }
-
-    /// How many calls an upload has opened once it opened the call of its zero-based `attempt`.
-    fn upload_calls_opened(attempt: u32) -> NonZeroU32 {
-        NonZeroU32::MIN.checked_add(attempt).assured(
-            "an upload numbers its attempts below its routing attempts, a `NonZeroU32`, so \
-             counting this one as well stays within u32",
-        )
     }
 }
 
@@ -444,7 +456,57 @@ struct UploadAttempt {
     channel: Channel,
     limits: SessionLimits,
     start: UploadStart,
-    archive: File,
+    archive: ArchiveReader,
+}
+
+/// One attempt's archive, read from its start to its end.
+///
+/// The client is not a node and has no executor, so it reads on its own process's blocking pool,
+/// one job per chunk, never on an async worker. Each job goes through the primitive boundary rather
+/// than Tokio's file API. Under Turmoil the boundary runs the job on the simulated host, so the read
+/// finishes inside the scheduler step that awaits it. A read that finished on a real thread would
+/// land between the connection's writes at a moment no seed chooses, and so decide how many
+/// simulated TCP segments carry the archive; each segment draws its latency from the seed, so one
+/// more or one fewer moves every later delay of the run.
+struct ArchiveReader {
+    file: std::fs::File,
+}
+
+/// What one read of an archive returns: the reader and buffer it took, and how many bytes of the
+/// buffer it filled, zero at the end of the archive.
+struct ArchiveRead {
+    reader: ArchiveReader,
+    buffer: Vec<u8>,
+    filled: usize,
+}
+
+impl ArchiveReader {
+    async fn open(path: PathBuf) -> std::io::Result<Self> {
+        let opening = nervix_primitives::task::spawn_blocking(move || std::fs::File::open(path));
+        match opening.await {
+            Ok(Ok(file)) => Ok(Self { file }),
+            Ok(Err(error)) => Err(error),
+            Err(error) => Err(std::io::Error::other(error)),
+        }
+    }
+
+    /// Reads the archive's next bytes into `buffer`.
+    async fn read(self, mut buffer: Vec<u8>) -> std::io::Result<ArchiveRead> {
+        let reading =
+            nervix_primitives::task::spawn_blocking(move || -> std::io::Result<ArchiveRead> {
+                let Self { mut file } = self;
+                let filled = file.read(&mut buffer)?;
+                Ok(ArchiveRead {
+                    reader: Self { file },
+                    buffer,
+                    filled,
+                })
+            });
+        match reading.await {
+            Ok(read) => read,
+            Err(error) => Err(std::io::Error::other(error)),
+        }
+    }
 }
 
 enum UploadSendFailure {
@@ -485,7 +547,7 @@ impl UploadAttempt {
             let mut buffer = vec![0_u8; UPLOAD_CHUNK_BYTES.min(limits.frame_bytes() / 2)];
             loop {
                 nervix_primitives::task::consume_budget().await;
-                let read = match archive.read(&mut buffer).await {
+                let read = match archive.read(buffer).await {
                     Ok(read) => read,
                     // Ending the stream early leaves the archive short of its declared size,
                     // which the server answers as a failed upload.
@@ -494,11 +556,13 @@ impl UploadAttempt {
                         return;
                     }
                 };
-                if read == 0 {
+                archive = read.reader;
+                buffer = read.buffer;
+                if read.filled == 0 {
                     break;
                 }
-                on_progress(read.arch_into());
-                let chunk = UploadChunk::encode(&buffer[..read], &limits).assured(
+                on_progress(read.filled.arch_into());
+                let chunk = UploadChunk::encode(&buffer[..read.filled], &limits).assured(
                     "a non-empty chunk of at most half the announced frame limit always encodes",
                 );
                 if frames.send(chunk).await.is_err() {

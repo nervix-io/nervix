@@ -44,7 +44,7 @@ impl Runtime {
         let mut checkpoints = Vec::new();
         let mut resets = BTreeMap::new();
 
-        let branch_entries = if Self::node_has_branch_lifecycle(scheduled.kind()) {
+        let branch_entries = if scheduled.keeps(OwnershipStateComponent::BranchLifecycle) {
             let placement = self
                 .state_placement_for_unit(
                     domain,
@@ -125,7 +125,7 @@ impl Runtime {
         }
 
         if let Some(entries) = branch_entries
-            && let Some((component, state)) = Self::branch_recovery_state_component(&scheduled)
+            && let Some((component, state)) = Self::replicated_branch_state(&scheduled)
         {
             for entry in entries {
                 nervix_primitives::task::consume_budget().await;
@@ -157,6 +157,12 @@ impl Runtime {
                     }
                 }
             }
+        }
+
+        // No replica keeps these states, so only the lost owner held them and the recovery cannot
+        // continue them, whatever it recovered of the others.
+        for component in scheduled.unreplicated_states() {
+            resets.insert(component, OwnershipStateResetCause::NoReplica);
         }
 
         self.stage_forced_recovery_copies(&request, &scheduled, checkpoints, resets)
@@ -264,60 +270,24 @@ impl Runtime {
         })
     }
 
+    /// The states `scheduled` keeps of a whole unit that a replica keeps a copy of, each with the
+    /// runtime state kind it is stored as. The branch lifecycle is recovered before them and each
+    /// branch's state after them, because the lifecycle names the branches.
     pub(super) fn global_recovery_state_components(
         scheduled: &ExecutionNode,
     ) -> Vec<(OwnershipStateComponent, RuntimeStateKind)> {
         let mut components = Vec::new();
-        for component in scheduled.ownership_state_components() {
-            let state = match component {
-                OwnershipStateComponent::BranchAggregated => RuntimeStateKind::BranchAggregated,
-                OwnershipStateComponent::KafkaOffsets => RuntimeStateKind::KafkaOffset,
-                OwnershipStateComponent::MaterializedRelay => RuntimeStateKind::MaterializedRelay,
-                OwnershipStateComponent::BranchLifecycle
-                | OwnershipStateComponent::Deduplicator
-                | OwnershipStateComponent::WasmProcessor
-                | OwnershipStateComponent::WindowProcessor
-                | OwnershipStateComponent::Inferencer => continue,
-            };
+        for (component, state) in Self::replicated_states(scheduled) {
+            if state == RuntimeStateKind::BranchLru || state.is_branch_local() {
+                continue;
+            }
             components.push((component, state));
         }
         components
     }
 
     fn branch_state_component(scheduled: &ExecutionNode) -> Option<OwnershipStateComponent> {
-        Self::branch_recovery_state_component(scheduled).map(|(component, _)| component)
-    }
-
-    fn branch_recovery_state_component(
-        scheduled: &ExecutionNode,
-    ) -> Option<(OwnershipStateComponent, RuntimeStateKind)> {
-        if scheduled.inferencer_model.is_some() {
-            return Some((
-                OwnershipStateComponent::Inferencer,
-                RuntimeStateKind::Inferencer,
-            ));
-        }
-        Self::branch_recovery_state_component_kind(scheduled.kind())
-    }
-
-    fn branch_recovery_state_component_kind(
-        kind: ModelKind,
-    ) -> Option<(OwnershipStateComponent, RuntimeStateKind)> {
-        match kind {
-            ModelKind::Deduplicator => Some((
-                OwnershipStateComponent::Deduplicator,
-                RuntimeStateKind::Deduplicator,
-            )),
-            ModelKind::WasmProcessor => Some((
-                OwnershipStateComponent::WasmProcessor,
-                RuntimeStateKind::WasmProcessor,
-            )),
-            ModelKind::WindowProcessor => Some((
-                OwnershipStateComponent::WindowProcessor,
-                RuntimeStateKind::WindowProcessor,
-            )),
-            _ => None,
-        }
+        Self::replicated_branch_state(scheduled).map(|(component, _)| component)
     }
 
     pub(super) async fn empty_forced_branch_state_snapshot(
@@ -390,7 +360,7 @@ impl Runtime {
         // received, into this node's store, one chunk at a time.
         let mut candidates = Vec::new();
         let mut reset_cause = OwnershipStateResetCause::MissingCheckpoint;
-        match self.capture_state_checkpoint(placement, None).await {
+        match self.capture_local_recovery_checkpoint(placement).await {
             Ok(Some(source)) => candidates.push(RecoveryCandidate {
                 source: None,
                 descriptor: self.describe_checkpoint_source(&source).await,
@@ -492,6 +462,28 @@ impl Runtime {
             copy: None,
             reset_cause,
         })
+    }
+
+    /// A restarted replica publishes its lifecycle handle before its task loads the durable
+    /// lifecycle. Forced recovery has validated the installed schedule and may use the store's
+    /// selected copy of this exact placement while that handle is still empty.
+    async fn capture_local_recovery_checkpoint(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
+        let published = self.capture_state_checkpoint(placement, None).await?;
+        if published.is_some() || placement.state.kind() != RuntimeStateKind::BranchLru {
+            return Ok(published);
+        }
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(None);
+        };
+        store
+            .selected_copy(placement)
+            .map(|copy| copy.map(CheckpointSource::stored))
+            .change_context_lazy(|| StateReplicationError::Capture {
+                placement: placement.clone(),
+            })
     }
 
     /// Hold `candidate` for a forced recovery of `placement`: this node's own copy where its store

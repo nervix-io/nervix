@@ -72,6 +72,7 @@ pub mod resource;
 pub(crate) mod resource_interconnect;
 pub mod runtime;
 pub mod runtime_ack;
+mod runtime_drain_count;
 pub mod runtime_schema;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_selection_tests;
@@ -85,10 +86,11 @@ mod test_allocator;
 
 #[cfg(feature = "testing")]
 pub use fault_injection::{
-    BackupCutBoundary, DomainResumeBoundary, FaultInjection, ForeignExecutionObservation,
-    ModelPublicationRefusalKind, ObservedRecordedMoveApplications, OwnershipHandoffReleaseEvent,
-    RelayCapabilityRefusal, RestoreStagingKind, StandaloneTransactionBoundary,
-    StartPlacementBoundary, WasmCheckpointWindow, WasmStatePageFault, WasmStateResetRequestError,
+    BackupCutBoundary, ClockAuthorityProposalProbe, DomainResumeBoundary, FaultInjection,
+    ForeignExecutionObservation, HeldDomainQuestion, LinkBreakRequest, ModelPublicationRefusalKind,
+    ObservedRecordedMoveApplications, OwnershipHandoffReleaseEvent, RelayCapabilityRefusal,
+    RestoreStagingKind, StandaloneTransactionBoundary, StartPlacementBoundary,
+    WasmCheckpointWindow, WasmStatePageFault, WasmStateResetRequestError,
 };
 #[cfg(feature = "testing")]
 pub use registry::SchedulerMode;
@@ -120,6 +122,14 @@ impl ConfiguredFaultInjection {
         std::time::Duration::ZERO
     }
 
+    /// Use ordinary key import when the test harness is absent.
+    pub(crate) const fn take_first_cluster_key_import_failure(
+        &self,
+        _node: &nervix_models::ClusterNodeName,
+    ) -> bool {
+        false
+    }
+
     pub(crate) const fn gossip_send_delay(
         &self,
         _destination: &nervix_models::ClusterNodeName,
@@ -132,12 +142,11 @@ impl ConfiguredFaultInjection {
         true
     }
 
-    /// A node built without the test harness never holds back the announcement of its record.
-    pub(crate) const fn holds_node_record_announcement(
+    /// A node built without the test harness announces its record immediately.
+    pub(crate) async fn wait_for_node_record_announcement_release(
         &self,
         _node: &nervix_models::ClusterNodeName,
-    ) -> bool {
-        false
+    ) {
     }
 
     /// A node built without the test harness always has the product's largest membership.

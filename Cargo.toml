@@ -251,7 +251,6 @@ ort = { workspace = true, features = [
   "tracing",
   "webgpu",
 ] }
-otel-tonic = { workspace = true }
 petgraph = { workspace = true }
 prometheus = { workspace = true }
 prost = { workspace = true }
@@ -308,6 +307,8 @@ nervix-arbitrary = { workspace = true }
 nervix-client-core = { workspace = true, features = ["arrow"] }
 nervix-connector-fake = { workspace = true }
 nervix-consensus = { workspace = true, features = ["testing"] }
+# The continuation seal's tests start a key at its invocation limit.
+nervix-crypto = { workspace = true, features = ["testing"] }
 nervix-licensing-protocol = { workspace = true, features = ["testing"] }
 nervix-model-harness = { workspace = true }
 # The runtime's timer tests advance a paused clock.
@@ -334,11 +335,6 @@ required-features = ["benchmarks"]
 [[bench]]
 harness = false
 name = "relay_interaction"
-required-features = ["benchmarks"]
-
-[[bench]]
-harness = false
-name = "route_branch_limit"
 required-features = ["benchmarks"]
 
 [[bench]]
@@ -521,6 +517,8 @@ axum = { version = "0.8.9", default-features = false, features = [
   "json",
   "tokio",
 ] }
+azure_core = { version = "1.1", default-features = false }
+azure_identity = { version = "1.0", default-features = false }
 # RFC 9964 support and key-import fixes live in the maintained Nervix integration branch.
 jsonwebtoken = { git = "https://github.com/nervix-io/jsonwebtoken.git", rev = "2529d56b4769837a11e29e9375827db1cb60f6f3", default-features = false, features = [
   "aws_lc_rs",
@@ -556,6 +554,12 @@ aws-lc-sys = { version = "0.47.0", default-features = false }
 aws-lc-fips-sys = { version = "0.14.4", default-features = false }
 # Disable the AWS SDK TLS defaults so the root's Smithy client owns AWS-LC selection.
 aws-sdk-sqs = { version = "1.76", default-features = false, features = [
+  "default-https-client",
+  "rt-tokio",
+] }
+# The KMS client of the storage keys' `aws_kms` wrapping authority. Like SQS, it disables the SDK's TLS
+# defaults so the Smithy client the authority builds owns AWS-LC selection.
+aws-sdk-kms = { version = "1.120", default-features = false, features = [
   "default-https-client",
   "rt-tokio",
 ] }
@@ -606,7 +610,7 @@ futures-util = "0.3"
 globwalk = "0.9.1"
 gloo-net = "0.7"
 governor = "0.10.4"
-h2 = "0.4"
+h2 = "0.4.21"
 hdrhistogram = "7.5.4"
 headers = "0.4.1"
 # Hickory's Tokio runtime only. DNS over TLS, HTTPS and QUIC stay disabled, so name resolution adds
@@ -626,9 +630,9 @@ http-body-util = "0.1"
 httparse = "1"
 httpdate = "1"
 humantime = "2"
-hyper = "1"
+hyper = "1.13.1"
 hyper-rustls = "0.27"
-hyper-util = "0.1"
+hyper-util = "0.1.22"
 iceberg = "0.11"
 iceberg-catalog-rest = "0.11"
 iceberg-storage-opendal = { version = "0.11", features = [
@@ -656,7 +660,7 @@ js-sys = "0.3"
 # resolves through a process-wide resolver read from the host's `/etc/resolv.conf`, which ignores
 # the node's DNS configuration and bounds and keeps name-server connections of the first Tokio
 # runtime that used it.
-lapin = "4.12.0"
+lapin = "4.13.0"
 leptos = { version = "0.8.19", features = ["csr"] }
 # The model checker for memory-ordering claims. Only `nervix-primitives` selects its atomics and
 # threads, and only `nervix-model-harness` runs its models; both take it as an optional dependency,
@@ -776,14 +780,9 @@ opentelemetry_sdk = "0.31"
 ordered-float = "4"
 ort = { version = "2.0.0-rc.15", default-features = false }
 otel-prost = { package = "prost", version = "0.14" }
-otel-tonic = { package = "tonic", version = "0.14", features = [
-  "gzip",
-  "tls-aws-lc",
-  "tls-webpki-roots",
-] }
-otel-tonic-types = { package = "tonic-types", version = "0.14" }
 parking_lot = "0.12"
 percent-encoding = "2"
+pin-project-lite = "0.2"
 # Match Iceberg's Arrow 58 major so RecordBatch and writer types are identical.
 parquet = { version = "58", features = ["async"] }
 petgraph = "0.8"
@@ -808,8 +807,13 @@ pyo3-build-config = "0.30"
 # that sends only under a registration its broker took, registers again when its caller asks and
 # ends with its broker's close, and a connection attempt that outlives the caller that started it;
 # a registration lost on a connection the driver stopped using ends that connection instead of
-# waiting for the producer's close there.
-pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", branch = "nervix-end-stalled-connection", default-features = false, features = [
+# waiting for the producer's close there; a client's own receive limit, which refuses a broker
+# announcing a larger maxMessageSize and reads no frame above that limit and 10 KiB of room for its
+# command and metadata, reporting each refusal to its observer, a refused frame that stays the
+# connection's failure and the failure of every request after it, a consumer that ends with a
+# refusal instead of connecting again, and a request that consumer's ended engine never took
+# answered as closed.
+pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "8e600fb8f26f7ea67d81107c3030a2871ddc1090", default-features = false, features = [
   "compression",
   "tokio-rustls-runtime",
 ] }
@@ -938,7 +942,12 @@ cc = "1"
 nkeys-codec = { package = "nkeys", git = "https://github.com/nervix-io/nkeys.git", rev = "248dc49a1a8d4ebc47504358cc011f5c26583dfe", default-features = false }
 rb-sys = { version = "0.9.124", default-features = false }
 rb-sys-env = "0.2.3"
-tonic = { version = "0.13", features = ["tls-aws-lc", "tls-webpki-roots"] }
+tonic = { version = "0.14.10", features = [
+  "gzip",
+  "tls-aws-lc",
+  "tls-webpki-roots",
+] }
+tonic-types = "0.14"
 tracing = "0.1"
 tracing-opentelemetry = "0.32"
 tracing-subscriber = "0.3"
@@ -988,8 +997,23 @@ opendal-service-s3 = { git = "https://github.com/nervix-io/opendal.git", rev = "
 rumqttc-core-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "18e14b6c80ce3550dbb244febff438f77ae04e60" }
 rumqttc-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "18e14b6c80ce3550dbb244febff438f77ae04e60" }
 rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "18e14b6c80ce3550dbb244febff438f77ae04e60" }
-# Keep native gRPC accept/channel machinery while supplying explicit TLS configuration.
-tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "dba49c9fc39bfbecf6ed42e9a42e797527150b68" }
+# Keep native gRPC accept/channel machinery while supplying explicit TLS configuration, and set
+# every HTTP/2 limit hyper leaves to h2 on the endpoint and the server: the header table, reset
+# stream memory, the small DATA frame budget and the empty DATA frame limit. A status's Display
+# leaves its source to the error chain, so a report prints each cause once.
+tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "c5174edbeaba1fc5c26815ab847b8a07ca6ceb33" }
+# h2 0.4.21 fixes its limit on empty DATA frames without END_STREAM at 100 per connection; take it
+# as a builder setting. The `tokio-time` feature lets Turmoil expire locally reset streams on the
+# host's paused clock. Take hyperium/h2#1016, not yet released, so that small DATA frames h2
+# discards, on a stream it reset or whose body was dropped, cost nothing of the small DATA frame
+# budget, and a cancelled call never ends a connection.
+h2 = { git = "https://github.com/nervix-io/h2.git", rev = "36781ab409b9e7f097b24db8d468c1111a78dcea" }
+# hyper 1.13.1 exposes neither h2's small DATA frame budget nor its empty DATA frame limit, nor the
+# server's reset stream memory; take them as client and server builder settings.
+hyper = { git = "https://github.com/nervix-io/hyper.git", rev = "961ed5ac5157371b00cc9925791b0a5cf4f833c3" }
+# The auto server builder tonic serves through forwards hyper's new HTTP/2 settings and the header
+# table size.
+hyper-util = { git = "https://github.com/nervix-io/hyper-util.git", rev = "f9360849ca6519acd2592caabf7711d46eab210c" }
 # Capture a live immutable algorithm policy once per connection, including SDK reconnects.
 rustls = { git = "https://github.com/nervix-io/rustls.git", rev = "3a454c70e431a25b88cd117e8f7458fb74f7e0b3" }
 # curl-sys 0.4.91 defines the obsolete HAVE_POLL_FINE for bundled libcurl 8.22.
@@ -1003,24 +1027,43 @@ openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac534
 # generation lets a Core NATS write reject a replacement connection's flush after buffer loss.
 # Header pairs retain their wire order, including interleaved names; JetStream metadata can be
 # parsed from an acknowledgement subject without constructing another client context.
-# The same maintained driver also exposes borrowed credentials for external nonce signers.
-async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "f5d1603b99b63832eddfbbfeeaaeeb2c363c5807" }
+# The same maintained driver also exposes borrowed credentials for external nonce signers. A
+# client's own receive limit stops it on a frame above the limit and on a server announcing a
+# larger max_payload, at connect, on reconnect or in an updated INFO.
+async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "58f6def6b1c7c313934ff2195a12a04fe029e0cb" }
 # Chitchat 0.10.1 lists every run it knows in a digest and fits nothing but the delta after it into
 # one 65,507-byte message: a digest close to that size panics the gossip server task, and a larger
 # one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead
 # runs rather than outgrow the message, until a release bounds them.
 chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "668d8becb065309585e2430536b688ba1557beb5" }
-# Keep h2 0.4.20 and let Turmoil expire locally reset streams on the host's paused clock.
-h2 = { git = "https://github.com/nervix-io/h2.git", rev = "f81b35a091efff45439e4785b3c53c85949a7b7f" }
 # zeromq 0.4.1 reserves whatever frame length a peer announces, before any of the frame arrives:
 # one connection announcing a terabyte aborts the node. Its decoder also calls itself once per
 # frame, so a burst of empty frames overflows the stack of the task that reads them, and a command
-# after a peer's handshake, or one whose lengths overrun its frame, panics that task. Pin the 0.4.1
-# fork whose SocketOptions::max_message_size refuses a frame that would take its message past the
-# limit before reserving it, whose decoder steps through frames in a loop and checks a command's
-# lengths, and whose PULL socket drops a peer that sends a command after its handshake: each drops
-# only that peer, until a release does the same.
-zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "ba134a1df44410f6feebffe346aabfec570baf94" }
+# after a peer's handshake, or one whose lengths overrun its frame, panics that task. A bound socket
+# accepts any number of connections, keeps a disconnected peer's connection open, and copies every
+# message it sends into a write buffer that keeps the size of the largest one. Pin the 0.4.1 fork
+# whose SocketOptions::max_message_size refuses a frame that would take its message past the limit
+# before reserving it, whose decoder steps through frames in a loop and checks a command's lengths,
+# whose PULL socket drops a peer that sends a command after its handshake, whose
+# SocketOptions::max_connections closes a connection beyond the limit at once, whose sockets close
+# the connection of a peer that went away, whose PUSH socket skips the PING commands of a peer's
+# ZMTP 3.1 heartbeats rather than drop that peer, whose writer sends a message from its own bytes
+# under SocketOptions::send_high_water_mark, whose SocketOptions::handshake_timeout closes an
+# accepted peer that has not completed its handshake in time (upstream #313), and whose
+# SocketOptions::accept_retry_delay sets the pause after an accept fails for a reason of the
+# listener's own while a failure of the arriving connection is retried at once, until a release
+# does the same.
+zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "311e6119b0d277d40960673044c3ea257bbc8871" }
+# lapin 4.13.0 queues every delivery a consumer receives without a bound, and a consumer with
+# automatic acknowledgements has no prefetch window to bound it, so a RabbitMQ ingestor in MODE NO
+# ACK held whatever its broker sent. RabbitMQ lets no client pause a channel. lapin also assembles
+# each delivery's body whole, which only the broker's unannounced max_message_size bounds. Pin the
+# 4.13.0 fork whose ConnectionProperties::with_max_buffered_deliveries stops reading the connection
+# once a consumer holds that many deliveries, so TCP holds the broker back, and reads on once half
+# of them are taken, and whose ConnectionProperties::with_max_delivery_size drops the body of a
+# larger delivery frame by frame and yields its refusal in its place, until a release does the
+# same.
+lapin = { git = "https://github.com/nervix-io/lapin.git", rev = "f2dbeb4bb4759c86a4a6d782739852a7417febc0" }
 # redis 1.8.4 reads a reply whole, however long it is. A Redis Pub/Sub subscription reads through
 # the fork's BoundedReplyReader, which reads past a reply longer than the client's
 # max_message_size without holding it and reports it, so the next reply still arrives.
@@ -1052,9 +1095,22 @@ jaq-std = { git = "https://github.com/nervix-io/jaq.git", rev = "6459f05f7d47458
 [profile.release]
 panic = "unwind"
 
+# Line tables keep file and line in panics and backtraces, while full type and variable information
+# for every generic instantiation made the test binaries several gigabytes and their codegen and
+# linking the largest backend cost of an incremental rebuild. A debugger session that needs
+# variables sets CARGO_PROFILE_DEV_DEBUG=full for its build.
+[profile.dev]
+debug = "line-tables-only"
+
 # Loom's coordinator has a fixed coroutine stack before it can start our larger model stacks.
-# Reduce instrumented allocation frames while retaining the dev profile's diagnostics and checks.
+# Reduce instrumented allocation frames while retaining the dev profile's checks. No debug
+# information: with it, the instrumented server build's parallel code generation needs more than the
+# loom CI job's 32 GB runner holds at the compilers the sizing owner gives it (line tables alone
+# left 2 GiB spare, none leaves 6.5 GiB; the human's decision of 2026-12-15). Panic locations,
+# Loom's location trace and replay checkpoints do not depend on it. A replay that needs backtrace
+# lines or a debugger sets CARGO_PROFILE_LOOM_DEBUG to line-tables-only or full.
 [profile.loom]
+debug = 0
 debug-assertions = true
 inherits = "dev"
 opt-level = 1

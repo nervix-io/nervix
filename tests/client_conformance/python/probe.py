@@ -377,8 +377,13 @@ class FollowedClock:
             raise RuntimeError("the server ended the attachment")
         elif kind == nx.ClockEventKind.RESTORATION_FAILED:
             failure = event.restoration_failure
-            if failure is None or failure.retry_after_nanos <= 0:
-                raise RuntimeError("a refused restoration carries no message and wait")
+            if failure is None or not failure.message:
+                raise RuntimeError("a refused restoration carries no message")
+            if failure.wait == nx.RestorationWait.RETRY:
+                if failure.retry_after_nanos is None or failure.retry_after_nanos <= 0:
+                    raise RuntimeError("a declared retry carries no positive wait")
+            elif failure.retry_after_nanos is not None:
+                raise RuntimeError("a wait for an event carries a retry length")
         return event
 
     def observe(self, event):
@@ -1156,12 +1161,12 @@ def run_inspection(session, report):
     license_outcome = execute(session, "DESCRIBE LICENSE;")
     license = license_outcome.state_inspection
     assert license is not None and license.domain is None and license.entity_name is None
-    assert license.entity_kind == "LICENSE" and license.counts.rows == 3 and license.counts.branches == 0
+    assert license.entity_kind == "LICENSE" and license.counts.rows == 7 and license.counts.branches == 0
     assert len(license.units) == 1
     assert [part.name for part in license.units[0].sections] == ["summary", "capabilities", "transitions"]
     transitions = license.units[0].sections[2]
     assert transitions.frames == [] and transitions.omitted_rows == 0
-    report("INSPECTION license rows=3")
+    report("INSPECTION license rows=7")
     for section in license.units[0].sections:
         for field in described(section.schema.fields):
             report(field_line(f"INSPECTION license {section.name}", field))

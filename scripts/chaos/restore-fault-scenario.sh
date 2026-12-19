@@ -372,7 +372,10 @@ restore_fault_reclamation_owner_crash() {
     restore_fault_source_continues "${case_dir}"
 }
 
-# True when HOST completed a sweep that measured no staging after the epoch millisecond SINCE_MS.
+# True when HOST reads no staging in two consecutive samples of one process after the epoch
+# millisecond SINCE_MS. A node sweeps when restore state changes, so staging a restore retained reads
+# above zero until the sweep that follows the restore's end; a sweep count that fell marks a restart
+# between the two samples.
 restore_fault_host_reclaimed() {
     local host="$1"
     local since_ms="$2"
@@ -383,9 +386,10 @@ restore_fault_host_reclaimed() {
         | [range(1; $after | length) as $index
            | $after[$index - 1] as $before
            | $after[$index] as $now
-           | $now.series.nervix_restore_staging_bytes == 0 and $now.series.nervix_restore_staging_keys == 0
+           | $before.series.nervix_restore_staging_bytes == 0 and $before.series.nervix_restore_staging_keys == 0
+             and $now.series.nervix_restore_staging_bytes == 0 and $now.series.nervix_restore_staging_keys == 0
              and $now.series.nervix_restore_staging_sweeps_total
-                 > $before.series.nervix_restore_staging_sweeps_total]
+                 >= $before.series.nervix_restore_staging_sweeps_total]
         | any
     ' "${restore_sampler_dir}/current.ndjson" >/dev/null 2>&1
 }
@@ -477,6 +481,8 @@ restore_fault_isolate() {
     ((installed == 0)) || restore_fail injection 'the isolation rules did not match the plan within 60 seconds'
     rules_installed_ms="$(epoch_ms)"
     probe_links "${partition_dir}/links-isolated.json"
+    [[ "$(restore_fault_client_address)" == "${client_address}" ]] \
+        || restore_fail injection 'the restoring client lost its reserved address during isolation'
     "${script_dir}/verify-partition-evidence.sh" links "${partition_dir}/plan.json" \
         "${partition_dir}/links-isolated.json" "${partition_dir}/links-isolated-verdict.json" \
         || restore_fail injection 'the installed rules did not block exactly the leader links'
@@ -513,7 +519,8 @@ restore_fault_leader_partition() {
     server_host="$(restore_host "${restore_fault_followers[0]}")"
     phase "restore fault: RESUME restore through ${server_host}"
     restore_start "${case_dir}" first "${archive_dir}" "${archive_dir}/domain.nvxb" chaos_restored \
-        "${server_host}" --resume
+        "${server_host}" --retain-client --resume \
+        || restore_fail setup 'the restore client could not be started with a retained address'
     restore_fault_await_staging "${case_dir}" first "${restore_fault_followers[@]}"
     local leader_host
     leader_host="$(restore_host "${restore_fault_leader}")"
@@ -530,6 +537,8 @@ restore_fault_leader_partition() {
     heal_partition "${case_dir}/partition" 1
     restore_fault_healed_ms="${heal_completed_ms}"
     restore_fault_await_outcome "${case_dir}" first chaos_restored
+    run_bounded 30 docker stop "${restore_container}" >"${case_dir}/first.client-stop.txt" 2>&1 \
+        || restore_fail controller 'the restoring client container could not be stopped after the heal'
     restore_fault_first_outcome="${restore_outcome}"
     restore_fault_reference="${restore_reference}"
     cli_command "UNCORDON NODE ${restore_fault_leader};" >"${case_dir}/uncordon.txt" 2>&1 \

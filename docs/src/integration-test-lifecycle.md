@@ -190,8 +190,8 @@ and `--retry`. Broad `just test-scenarios` and CI keep their complete tool prere
 ## Focused Acknowledgement Clause Scenarios
 
 `just test-acknowledgement-clauses` runs the one- and three-node examples in
-`tests/features/runtime/acknowledgement_clause.feature` through the ordinary harness, with four
-run slots and no retries. It verifies each processor/emitter family's `SHOW CREATE` body mode,
+`tests/features/runtime/acknowledgement_clause.feature` through the ordinary harness, with no
+retries. It verifies each processor/emitter family's `SHOW CREATE` body mode,
 the junction's `DESCRIBE` and `ALTER SET ATTACHED` contract, and real resource bindings for
 inferencers and WASM processors. The recipe prepares the ONNX fixtures/runtime, WASM guests,
 console assets and test CLI used for resource uploads. Additional arguments reach the ordinary
@@ -200,7 +200,7 @@ runner unchanged; broad scenario and CI runs retain their full prerequisites.
 ## Focused Kinded Head Qualification
 
 `just test-kinded-heads` runs the endpoint-head, codec-head and acknowledgement-clause features
-together through the ordinary in-process harness, with four run slots and no retries. The cases
+together through the ordinary in-process harness, with no retries. The cases
 cover kind-specific bodies and references, canonical `SHOW CREATE` output, session completion,
 and processor/emitter acknowledgement modes after their complete input declarations on one and
 three nodes. Preparation includes the console, ONNX fixtures/runtime, WASM guests and native tools
@@ -396,14 +396,14 @@ prepared executable against its recorded source without rebuilding it.
 
 `just test-resource-upload-identity-scenarios` prepares the in-process server's console assets,
 WASM guests and ONNX runtime, then runs the four `@resource_upload_idempotency` examples in
-`resource_describe.feature`, on one and three nodes with two concurrent scenarios and no retries.
+`resource_describe.feature`, on one and three nodes with no retries.
 They check the installed and recovered origins, the typed conflict and its assigned version, and
 that a conflicting archive creates no additional version. This focused recipe builds no unrelated
 client tools; broad qualification stays with the ordinary scenario suite.
 
 `just test-client-upload-conflict-conformance` builds the binding probes and runs the twelve
-`@client_upload_failure` examples in `client_conformance.feature`, on one and three nodes with two
-concurrent scenarios and no retries. The C ABI in process, C, C++, Python, Java and Ruby each reuse
+`@client_upload_failure` examples in `client_conformance.feature`, on one and three nodes with no
+retries. The C ABI in process, C, C++, Python, Java and Ruby each reuse
 one prepared upload handle, repeat its completed archive and read the typed conflict after changing
 that archive. The full client conformance lane qualifies the remaining client behavior in CI.
 
@@ -437,7 +437,7 @@ diagnostic-report helper and scenario binary without executing scenarios. These 
 commands allow compilation to be bounded separately from test execution.
 `just test-codec-heads` uses the latter preparation and selects
 `tests/features/runtime/kinded_codec_heads.feature` through the ordinary scenario binary, with
-two concurrent cases, no retries and `ORT_DYLIB_PATH` set. The ordinary asset builder continues
+no retries and `ORT_DYLIB_PATH` set. The ordinary asset builder continues
 to produce release assets by default. The one- and three-node outlines exercise codec creation,
 canonical inspection and native-session completion under the ordinary harness lifecycle budgets.
 `just test-codec-scenarios <input> [args...]` selects related codec round trips or browser cases
@@ -630,8 +630,10 @@ its package's directory, so `main` moves to the workspace root first, and every 
 `--input` accepts a feature file, directory or quoted glob, either relative to the workspace root
 or absolute. A literal file is parsed directly; a directory discovers its feature files; a glob
 walks only below its literal directory prefix. Relative focused inputs therefore do not traverse
-generated build trees. Directory discovery keeps case-insensitive feature extensions, while
-explicit globs keep their case-sensitive matching.
+generated build trees. The option is given once: several files are one glob, such as
+`tests/features/runtime/{first.feature,second.feature}`, and a second `--input` is refused.
+Directory discovery keeps case-insensitive feature extensions, while explicit globs keep their
+case-sensitive matching.
 Matching, Gherkin parsing and outline expansion remain owned by globwalk,
 Gherkin and Cucumber, and discovery keeps deterministic path order before sharding and feature
 prioritization.
@@ -708,7 +710,7 @@ the transport request that sent it.
 `just test-command-probes` prepares the server assets and runs the focused command-probe
 regressions through the ordinary harness. `just test-harness-liveness` retains the full harness
 preparation and selection. `just test-command-recovery-scenarios` prepares those server assets and
-runs the two committed-batch finalization cases below with one scenario at a time and no retries.
+runs the two committed-batch finalization cases below with no retries.
 
 The committed-batch finalization scenarios hold the initial leader's reconciliation of their exact
 execution reference before the reconciler takes the execution guard. Caller retries remain free
@@ -828,7 +830,7 @@ receiving isolated output for every tenant. A failover that drops replicas or re
 cannot make this oracle pass by moving all execution onto one node.
 
 `just test-native-metadata-restore-repeat` runs that scenario's three-node example ten consecutive
-times at concurrency four with zero retries, preserving its normal harness deadlines. It stops
+times with zero retries, preserving its normal harness deadlines. It stops
 at the first failure or a summary that does not contain exactly one passing scenario. Every attempt
 keeps its source revision and patch, each process output and the available node log under
 `target/native-metadata-restore`; its completion record is written only after all ten pass.
@@ -1100,10 +1102,49 @@ The CI `scenarios-build` job uses the shared native
 [CI linker](./developing-nervix.md#validation-and-tests) for the server, CLI, unit tests and scenario harness,
 including their instrumented builds. Coverage flags do not replace Wild linker selection.
 
-The suite has one pool of **run slots**. Its size is the number of CPUs times the concurrency
-factor, set by `NERVIX_TEST_CONCURRENCY_FACTOR` or `--concurrency-factor` and `1` by default;
-`--concurrency` sets an absolute slot count. Each CI `scenarios` shard uses factor `3`, so its
-8-CPU runner has 24 slots. Cucumber may take up all parsed scenarios without charging a slot.
+The suite has one pool of **run slots**. Right before a run starts, it asks the sizing owner,
+`scripts/build_parallelism.py`, how many CPUs it may use: the idle ones in the default `measured`
+mode, but no more than the memory its scenarios take fits in, every usable one in `full`, and a
+quarter of them in `cautious`, as
+[How Much Runs At Once](./developing-nervix.md#how-much-runs-at-once) describes. The run takes its
+suite's declared scenarios for every granted CPU, three for the scenario suite and two for the
+client conformance suite (`--suite client-conformance`), and never more than 48, the most the one
+runner thread drives well. `--concurrency` sets an absolute slot count instead, and is the only
+override. `tests/common/scenario_parallelism.rs` declares those values with the evidence below. An
+idle CI `scenarios` shard's 8-CPU runner therefore has 24 slots. Cucumber may take up all parsed
+scenarios without charging a slot.
+
+Each suite also declares the memory one of its scenarios takes: 1 GiB for the scenario suite, from
+the 95th percentile of memory in use in nine CI shards at 24 slots, at most 1.05 GiB per slot, and
+256 MiB for client conformance, whose CI runs peaked at 4.3 GiB with 32 slots. The run passes it to
+the owner as memory per CPU (`--memory-per-cpu`), and in `measured` mode the owner grants no more
+CPUs than that memory fits in above its 1 GiB floor and what the memory shares of other steps may
+still take, and never fewer than one. The 8-CPU shard runners read 30 GiB available at the start,
+room for their 24 GiB, so CI keeps its counts. With the readings of a run beside `just validate` on
+a 32-CPU development host, 11.33 idle CPUs and 16.3 GiB available, the owner grants the five CPUs
+whose memory fits, 15 scenarios, where the CPUs alone gave 33.
+
+A `measured` run that started beside other work grows its pool as the machine frees up. Once a
+scenario has waited a minute for a run slot (`RUN_SLOT_GROWTH_PERIOD`), rather than for its
+feature's limit, the run asks the owner `scripts/build_parallelism.py grow <suite> --memory-per-cpu
+<bytes>` how many more CPUs it may add. The owner answers with at most one: a CPU idle beside the
+run, while the checks that admit another measured step pass (memory above its floor and no
+memory-pressure warning) and the memory that CPU's scenarios take fits. One CPU at a time lets the
+load the new scenarios bring show in the next reading; one answer that added nine CPUs at once
+overloaded a development host beside `just validate`. The run adds its suite's scenarios for that
+CPU, admits the queued scenarios the new slots cover, and asks again after another minute of
+waiting; a slot that frees up within the minute spares the question. A growth question reads the
+CPUs idle over a whole second, where a start reads 25 ms: beside `just validate`, questions every
+ten seconds on a 25 ms reading kept finding an idle CPU while the scenarios they had added were
+still starting their clusters, took a run from 12 to 33 slots in 92 s, and deadline failures
+followed. A pool never shrinks, never grows past the slots its suite takes with every usable CPU,
+and stops asking once it has them, so an idle CI runner, which starts with them, never grows. A
+`full` or `cautious` grant does not follow the load and an explicit `--concurrency` keeps its count,
+so neither grows. Growth runs on a runtime worker, not the runner thread, and ends with the run. An
+owner that fails while the run grows is logged and ends the growth; the run keeps the slots it
+holds. `tests/logs/cucumber.log` names each growth on a `scenario parallelism grew` line, and the
+suite summary names the slots a grown run started with and measures its utilization against the slot
+time the run actually had.
 
 The slots are the suite's capacity, and the measurement of 26 October 2026 set their number. Over
 the retained artifacts of 20 Check runs, an ordinary run of one inventory of about 3,620 attempts
@@ -1121,16 +1162,17 @@ together have ended, the runner's CPUs averaged 51 to 55 percent busy while ever
 slots held a scenario, and an ordinary scenario started during the 82 to 86 percent peak of the
 first fifteen minutes ran no slower, against its own median, than one started later. What every
 scenario waits for is the one thread that polls all of their steps, described under
-[Runner Stalls](#runner-stalls). Factor `4` was measured in Check run 40358096404: with 64 slots
-that thread ran on a CPU for 86 percent of the run, every scenario took about 1.45 times its
-median across the factor `3` runs, and the run needed 279,439 slot-seconds where 48 slots had
-needed at most 215,000. More slots added no throughput, so the job keeps factor `3`. Memory was no
+[Runner Stalls](#runner-stalls). Four slots per CPU were measured in Check run 40358096404: with 64
+slots that thread ran on a CPU for 86 percent of the run, every scenario took about 1.45 times its
+median across the runs with three per CPU, and the run needed 279,439 slot-seconds where 48 slots
+had needed at most 215,000. More slots added no throughput, so the suite declares three slots per
+CPU and no run takes more than 48. Memory was no
 limit on those runs' runner, which used at most 28 GiB of its 62. The archive build runs on
 `blacksmith-16vcpu-ubuntu-2404`, the unit tests on `blacksmith-4vcpu-ubuntu-2404`, and the scenario shards on
 `blacksmith-8vcpu-ubuntu-2404`, whose 32 GB give each of its 24 slots the memory that runner gave
 each of 48. Each of the three shards keeps every product and harness deadline on 8 CPUs and 24
-slots, half the slots a 16-CPU shard held, so a shard takes about twice as long. The shards left Boat because a Boat
-runner can lose a fifth of its CPU to its host: in Check 41157008321 two of three shards averaged
+slots, half the slots a 16-CPU shard held, so a shard takes about twice as long. Earlier runners
+lost substantial CPU to their hosts: in Check 41157008321 two of three shards averaged
 18% and 20% CPU steal with 54 and 64 retries, and the third averaged 0.9% with one. The runner load
 record shows how close a run comes on memory and how much CPU it lost.
 
@@ -1142,7 +1184,8 @@ inherited declaration applies, independently of tag order, and a scenario withou
 one. An invalid numeric declaration fails with the tag and scenario identity.
 
 An attempt holds the larger of its declared weight and its retry share, capped at a quarter of the
-pool, rounded down, and at least one slot. A weight above the pool's capacity therefore still
+pool, rounded down, and at least one slot. The pool's size when the attempt is admitted decides
+its share, so an attempt admitted after the pool grew holds its share of the larger pool. A weight above the pool's capacity therefore still
 admits in a small local run. In a 48-slot pool, weight four holds four slots on the first attempt
 and first retry, and six on the second retry; a weight above twelve holds twelve on every attempt.
 In a CI shard's 24-slot pool, weight four holds four slots on every attempt, and a weight above six
@@ -1228,7 +1271,7 @@ The CI jobs divide the work at the scenario boundary:
 | --- | --- |
 | `tests` | Every test except the scenario target, [run from the restored archive](#unit-test-archive) without compiling |
 | `scenarios-build` | The instrumented unit tests, scenario executable, CLI and paced simulation drivers, built once in one target directory and packed with the generated inputs a run reads into the archives the `tests` job and every shard restore, and the failed backup cut cleanup check |
-| `scenarios (I of N)` | One [shard](#scenario-shards) of the scenario suite at factor 3, run from the restored archive without compiling, with its coverage report and scenario logs |
+| `scenarios (I of N)` | One [shard](#scenario-shards) of the scenario suite, with the run slots the sizing owner grants it (24 on its idle 8-CPU runner), run from the restored archive without compiling, with its coverage report and scenario logs |
 | `coverage` | After tests, scenarios and extra tests, publishes the [ordinary workspace report](./coverage-reports.md#the-ordinary-workspace-report). Merge and analysis integrity are mandatory; patch percentages and CRAP scores are advisory |
 | `coverage-full` | After every producer job, including a skipped or failed one: `just coverage-full` combines the ordinary report, the modeled and diagnostic native collections and the requested live fuzz campaigns into the [full workspace union](./coverage-reports.md#the-full-workspace-union), validated against the run's event and label snapshot and every producer job's result. It downloads artifacts only, fails on a missing, stale or incomplete input, and publishes its contributor breakdown as the job summary and the `coverage-full` artifact |
 | `extra-tests` | Only for a pull request with an [`extra-*` label](./developing-nervix.md#ci-labels), each selecting its own steps: native coverage collectors plus capability doctests, Miri, mutation, compiler, and primitive conformance checks |
@@ -1331,18 +1374,12 @@ builder publishes to `artifacts`. Fork PRs still need credentials to access R2. 
 displays the generic read-only CI policy even when the PR prefix is enabled; the job's daemon
 reports its actual write mode, which the start step prints and publication records.
 
-CI keeps two R2 buckets and gives each kache-backed job the one in its runner's region. Jobs on
-Boat's machines, which run in Europe, use the European bucket: its name and S3 service URL come from
-the required repository secrets `KACHE_EU_BUCKET` and `KACHE_EU_BUCKET_ENDPOINT`, and its
-credentials from the repository secrets `KACHE_EU_BUCKET_ACCESS_KEY_ID` and
-`KACHE_EU_BUCKET_SECRET_ACCESS_KEY`, which hold an R2 API token with object read and write access to
-that bucket. Jobs on GitHub's hosted runners, a sample of which reported Azure's `centralus` region,
-and any job on Blacksmith's US runners use the US bucket: its name and service URL come from the
-required repository variables `KACHE_BUCKET` and `KACHE_BUCKET_ENDPOINT`, and its credentials from
-the repository secrets `KACHE_BUCKET_ACCESS_KEY_ID` and `KACHE_BUCKET_SECRET_ACCESS_KEY`. Both read
-their S3 region from the repository variable `KACHE_BUCKET_REGION`. `scripts/tests/test_kache_ci.py`
-holds every kache-backed job and Docker image build to the bucket of its `runs-on` label. Each
-kache-backed job passes its bucket's settings, as kache's `KACHE_S3_*` environment variables, to
+CI uses one R2 bucket for kache-backed jobs on GitHub-hosted and Blacksmith runners. Its name and
+service URL come from the required repository variables `KACHE_BUCKET` and
+`KACHE_BUCKET_ENDPOINT`, its region from `KACHE_BUCKET_REGION`, and its credentials from the
+repository secrets `KACHE_BUCKET_ACCESS_KEY_ID` and `KACHE_BUCKET_SECRET_ACCESS_KEY`.
+`scripts/tests/test_kache_ci.py` holds every kache-backed job and Docker image build to those
+settings. Each job passes the settings as kache's `KACHE_S3_*` environment variables to
 `python3 scripts/kache_remote.py start` right after the setup action. Docker image builds pass the
 same settings to their builder, whose build command runs `scripts/kache_remote.py configure` before
 it starts the daemon. Before the build, the job's `Lighten the build volume` step remounts the ext4 volume holding
@@ -1350,11 +1387,9 @@ Docker's root directory, where BuildKit keeps that cache mount, with `noatime` a
 the start step does for the store of every other kache-backed job. Either way the service URL is
 written into the daemon's TOML configuration before startup.
 
-For Cloudflare R2, set `KACHE_BUCKET_REGION` to `auto` and each bucket's endpoint to the account's
-service URL, without the bucket name in the URL. That is
-`https://<account-id>.eu.r2.cloudflarestorage.com` for a bucket created in the EU jurisdiction,
-which R2 serves only through that endpoint, and `https://<account-id>.r2.cloudflarestorage.com` for
-any other bucket. The bucket name belongs in `KACHE_EU_BUCKET` or `KACHE_BUCKET`.
+For Cloudflare R2, set `KACHE_BUCKET_REGION` to `auto` and `KACHE_BUCKET_ENDPOINT` to the account's
+S3 service URL, `https://<account-id>.r2.cloudflarestorage.com`, without the bucket name in the URL.
+The bucket name belongs in `KACHE_BUCKET`.
 `scripts/kache_remote.py` rejects URLs with a bucket path; supplying the full bucket URL can make the
 remote cache appear empty.
 
@@ -1371,7 +1406,7 @@ its `KACHE_S3_*` settings, names none when it is given none of them, as a local 
 and is refused for some without the rest. It lets the local store hold a quarter of the
 volume that holds the store, rounded to the nearest GiB and at least kache's own floor of 5 GiB, so
 the budget still follows the cache volume when the runner changes. Kache's own default, 5% of the
-volume and at most 100 GiB, gave a Boat runner 15 GiB, while the `checks` job's store reached 33
+volume and at most 100 GiB, gave an earlier runner 15 GiB, while the `checks` job's store reached 33
 GiB: the store stayed over its budget, where kache's sweeps evict from it while the job still
 builds. Within the budget the daemon applies its normal eviction while the compiler wrapper and
 shared remote stay enabled. The `Start kache remote` step that follows the action:
@@ -1379,7 +1414,7 @@ shared remote stay enabled. The `Start kache remote` step that follows the actio
 1. writes the daemon's configuration, `$RUNNER_TEMP/kache-remote.toml`, with the local store's
    budget, its index mode and the bucket, region, service URL, base prefix and pull-request prefix.
    The credentials stay in the environment. Nothing on a single-use runner needs to survive a
-   crash, and on Boat kache's downloads spent most of their time waiting for the lock of its SQLite
+   crash. Earlier kache downloads spent most of their time waiting for the lock of its SQLite
    index, whose holders wait on the disk, so the configuration sets `index_mode = "off"`: SQLite
    never synchronizes the index with the disk. Kache selects that mode only when a configuration
    names it, in CI as well. A killed process loses nothing in either mode; after a kernel crash or
@@ -2254,7 +2289,8 @@ deadline does, so a budget of any length cannot overflow the clock.
 
 A harness budget is derived from named policy inputs rather than written as an independent literal.
 Each input is a measured duration, the slowest healthy value observed while the whole suite ran at
-the CI concurrency factor, or a headroom factor that multiplies one. Every derived budget is checked
+three run slots per CPU, as on an idle CI shard, or a headroom factor that multiplies one. Every
+derived budget is checked
 against the budgets around it by assertions evaluated at compile time, so a change that breaks an
 ordering fails to build rather than producing a harness that outwaits itself.
 
@@ -2925,7 +2961,15 @@ visible while it waits. Its entry holds:
   example rows of an outline that share one name;
 - its attempt, counted from one, which is exact because Cucumber takes up a retry only after the run
   before it has ended;
-- its phase, when it entered that phase, and when it started.
+- its phase, when it entered that phase, and when it started;
+- the step its body is running, the line of the feature file the step is written on, and when the
+  step started.
+
+The writers that print the run hold a scenario's events back until the scenario has ended, so that
+scenarios print whole and in order. They never print a step that does not return. Every Cucumber
+event therefore passes one harness writer first, `tests/common/scenario_steps.rs`, which publishes a
+step to the registry when it starts, withdraws it when it ends, and hands the event on unchanged. A
+scenario between two steps, in a hook or past its body publishes no step.
 
 The entry is keyed by a registration the scenario's world owns rather than by anything the feature
 file supplies, and it leaves the registry when that world is dropped, whether the scenario passed,
@@ -3065,7 +3109,7 @@ if the deadline passes. The explicit scenario cancellation step still kills and 
 `just test-backup-cut-cleanup` qualifies that failed-step path through the real Cucumber after
 hook. Its fixture, outside the ordinary feature tree at `tests/fixtures/backup_cut_cleanup.feature`,
 starts a public backup, observes the armed boundary and deliberately fails the body. Both lease
-and capture cases run on one and three nodes, with four run slots and no retries. The supervisor
+and capture cases run on one and three nodes, with no retries. The supervisor
 requires Cucumber's six failures and failure exit, six completed after hooks, completed retained
 background work, and all twelve nodes stopped within the unchanged cleanup budget. The cases reach
 the Plexus, raw-command and CLI task owners. A passed body, missing case, retry, unfinished
@@ -3308,7 +3352,13 @@ the server. The options and environment variables a scenario gives the process a
 that removal, written exactly as the scenario states them, so a scenario can hand the node a value
 it must refuse; such a scenario starts the process without waiting for readiness and asserts how it
 exits. A scenario about what the node's log records hands it an operator's trace filter as
-`RUST_LOG` and waits for readiness as usual. A claim about a
+`RUST_LOG` and waits for readiness as usual. The suite keeps ONNX Runtime's telemetry off for
+itself before it starts any thread, as a server does ([ONNX Runtime
+Telemetry](node-settings.md#onnx-runtime-telemetry)), so neither its in-process nodes nor the
+server children that inherit its environment start the library's uploader. The scenario about the
+server's own switch removes every variable with which the library turns its telemetry off on its
+own, the CI markers included, and names a cache directory of the process's own in `XDG_CACHE_HOME`,
+where the library would keep its telemetry state. A claim about a
 node process dying while its peers keep running, such as what a client producer is told when the
 node that executes its ingestor or serves its session is killed or frozen, runs the three-process
 cluster and faults one member, because only a real process death closes, or stops answering on,
@@ -3337,6 +3387,21 @@ HTTP admission by 60 seconds. Those failures quote the last 80 lines of the proc
 the fixture kills the process, so cleanup never waits for a graceful stop and a failed scenario
 never leaves a server running. What the process does between a signal and its exit is product
 behavior; see [Shutdown And Recovery](./shutdown.md#exit-status).
+
+**A process that does not exit.** A process still running when its exit wait ends describes itself
+before the fixture's drop kills it. The failure quotes the observation of the process and its host
+that a failed startup quotes, described below, and the stack of every thread, which `gdb` reads from
+outside the process. The observation says what each thread waits in; the stacks say which code
+waits, which the observation cannot: a server's runtime threads share one name, and a blocking call
+that never returns sleeps in the same futex as an idle worker. Every launch names the harness as the
+process's tracer before it executes (`prctl(PR_SET_PTRACER)`), so the debugger, a child of the
+harness and therefore the process's sibling, may attach under the Yama `ptrace_scope` of one that
+most hosts run with. The debugger loads the executable with its debug information, which it needs
+both to name the executable's frames and to unwind through them; for the debug test build that
+takes about a minute. Threads whose stacks are the same are listed once with their count and names,
+so a server's idle runtime workers take one entry. The read has 180 seconds and its description at
+most 64 KiB. A host without `gdb` gets the observation alone, and the failure says why the stacks
+are missing. A startup that fails is described with the same stacks.
 
 A whole-cluster restart polls every persisted voter's executable read, launch and readiness
 concurrently, then checks convergence through public status endpoints. Each voter retains its own
@@ -3377,8 +3442,10 @@ lets any other socket bind a drawn port: an outbound connection's ephemeral port
 container, or a node of a sibling worktree. The retained case is a launch of the instrumented server
 on 19 October 2026 that spent 8.4 seconds reading its executable and then found its web console port
 taken. A process that cannot bind a listener exits with status 1 after writing its report on
-standard error, such as `Error: failed to bind web console listen address`. When the readiness wait
-sees the process exit, it reads the outermost context of that report, without the escape sequences
+standard error, such as
+`Error: failed to bind the web console listen address --web-console-listen-addr`. When the
+readiness wait sees the process exit, it reads the outermost context of that report, without the
+escape sequences
 that emphasise it, and classifies it with the same table as a [node startup](#node-startup): a gRPC,
 HTTP, HTTPS, observability or web console listener, or the interconnect transport's listener, that
 another process bound first is transient and selects that listener alone. Every other ending, and an
@@ -3957,14 +4024,15 @@ opening as unavailable, since a restored session can reach any seed.
 `refuse-next-clock-attachment` similarly refuses each node's next clock attachment with the typed
 `InTransaction` attach refusal. The client ordinarily defers restoration while it holds a
 transaction, so this testing-build fault makes the refusal observable on demand without changing
-that client policy. `clear-subscription-opening-refusals` and `clear-clock-attachment-refusals`
+that client policy; the refused attach waits for the session's transaction to end, and the session
+holds none, so the client attaches it again at once. `clear-subscription-opening-refusals` and `clear-clock-attachment-refusals`
 clear the respective unused refusals on every node. Each fault fixture requests its clearing
 action in teardown even when the test failed, so a refusal cannot reach a later test. The clock
 test reads the initial unpaced clock from the attach reply's cached snapshot, cuts its relay,
 arms the refusal before restoring the relay, and asserts `INTERRUPTED`, `RESTORATION_FAILED`
-with cause/message/positive wait, then the
-restored `STATE` of the same domain and generation. Extra refused attempts may precede that state
-when reconnection visits another armed node.
+with cause, message and its transaction-end wait, then the restored `STATE` of the same domain and
+generation. Extra refused attempts may precede that state when reconnection visits another armed
+node.
 An unknown action, malformed or repeated sequence, failed action or undelivered confirmation fails
 the scenario. The host
 adapter waits at most 120 seconds for its exact confirmation; the scenario's whole-run deadline
@@ -4054,10 +4122,16 @@ When the budget expires:
 
 ```text
 suite timeout: the <budget> suite budget expired with <n> scenario(s) active
-  suite timeout active: <identity> attempt=<n> phase=<phase> phase_age=<age> age=<age> nodes=[<nodes>]
+  suite timeout active: <identity> attempt=<n> phase=<phase> phase_age=<age> age=<age> step="<step>" step_line=<line> step_age=<age> nodes=[<nodes>]
   suite timeout unclaimed cluster: <identity> nodes=[<nodes>]; its scenario had already left the registry
 suite timeout cleanup: asked <n> node(s) to stop and waited <elapsed> of a 60s window; every node ended itself
 ```
+
+The step fields name the step a scenario's body is sitting on. They are absent while no step runs. A
+step that executes commands has no deadline of its own, so a command a node never answers holds its
+scenario until this budget ends the run, and these fields are what names that command: its text is
+the doc string at `step_line` of the feature file. A runner stall and an unfinished cleanup list the
+scenarios running beside them in the same form.
 
 The active lines name every scenario still queued for its permits or running. An attempt that has
 finished is not active, even while its registration remains: Cucumber keeps the world of a failed
@@ -4131,7 +4205,7 @@ it kept.
 
 The build job also runs the failed backup cut cleanup check from its own build, which took under a
 minute in the unsharded job, so the shards start once it ends. Its 90-minute limit funds a setup that
-took up to 13 minutes on Boat, a build that took 10 to 26 minutes warm or a cold one, cache
+took up to 13 minutes on a prior runner, a build that took 10 to 26 minutes warm or a cold one, cache
 publication, packing and the upload.
 
 ### Unit Test Archive
@@ -4224,7 +4298,7 @@ Deloxide selections reach its Rust and Python drivers on one-node and three-node
 
 | Part of the job | Budget | Basis |
 | --- | --- | --- |
-| Work before the scenario binary starts | 15 minutes | A shard's setup, and the download and restore of an archive of about 1.4 GiB; the unsharded job's setup steps took up to five minutes on Boat in Check 41010408001, and fifteen minutes funds twice that with the archive's transfer and restore beside it |
+| Work before the scenario binary starts | 15 minutes | A shard's setup, and the download and restore of an archive of about 1.4 GiB; the unsharded job's setup steps took up to five minutes in Check 41010408001, and fifteen minutes funds twice that with the archive's transfer and restore beside it |
 | The scenario run | 85 minutes | What the limit leaves; twice the 40-minute healthy shard ceiling plus five minutes |
 | After the budget expires | 15-minute reserve | At most 60 seconds of cleanup, 2 minutes of dependency stop and 60 seconds of runtime shutdown; eleven further minutes fund slow coverage export and uploads after a successful run, which took 0.7 to 1.9 minutes in the unsharded scenarios jobs of 22 Check runs of 21-27 October 2026 |
 
@@ -4244,7 +4318,7 @@ before it on one inventory of about 3,620 attempts took 2,688.7 to 4,501.9 secon
 budget: every scenario of a run took the same multiple of its median, from 0.74 to
 1.25, so the slowest runners ran the suite 1.7 times as long as the fastest, and the slowest run
 exhausted the budget. Those distributed slowdowns justify proportional headroom, and twice the
-measured ceiling covers that spread. On Boat, Check 41010408001 ran the unsharded suite's 4,406
+measured ceiling covers that spread. Check 41010408001 ran the unsharded suite's 4,406
 attempts in 85.5 minutes, and the 40-minute healthy shard ceiling rests on its longest attempt, as
 [Scenario Shards](#scenario-shards) explains.
 
@@ -4266,7 +4340,7 @@ execution guards; a missing completion is reported as incomplete evidence.
 
 | Guard | Evidence | Current allowance and decision |
 | --- | --- | --- |
-| Scenario suite and jobs | Unsharded on Boat, 85.5 minutes in 41010408001 with a 37.5-minute longest attempt; 49m31s in 40419254390, and 17 earlier runs of one inventory took 44m49s to 75m02s with a 1.7-times spread between runners | 85-minute suite in each 115-minute shard job, including 15 minutes before and 15 after the suite; 90-minute build job |
+| Scenario suite and jobs | Unsharded, 85.5 minutes in 41010408001 with a 37.5-minute longest attempt; 49m31s in 40419254390, and 17 earlier runs of one inventory took 44m49s to 75m02s with a 1.7-times spread between runners | 85-minute suite in each 115-minute shard job, including 15 minutes before and 15 after the suite; 90-minute build job |
 | Ordinary Bolero job | 47m10s in run 39649567371 | 90 minutes; 1.5 times the measurement is 70m45s |
 | Sanitizer shards | The current 205-target, three-shard plan estimates at most 114 minutes before discovery, qualification and uploads | 240 minutes; 1.5 times the estimate is 171 minutes, leaving 69 for surrounding work and cold-build variation |
 | Ordinary image builds | 65m01s for amd64 in Docker Build 39534273321; 56m43s in 39654966533 | 120 minutes; 1.5 times the slower complete build is about 98 minutes |
@@ -4448,10 +4522,10 @@ whatever the verdict.
 | --- | --- | --- |
 | Setup before the lane | No bound of its own | Toolchain, LLVM, Go, TinyGo and kache installation, as in the other native jobs: 46 seconds for `deloxide` and 40 for `deloxide-order` in the measured run |
 | Diagnostic builds | 80 minutes, `build_budget_seconds` in the inventory | A separate bound for all selected test and driver builds. A measured cold stressed scenario build on a loaded local host took 33m08s; CI builds measured 5.5–11 minutes. The bound leaves time for the other builds and variation without reducing workload time |
-| Workloads | 240 minutes, `budget_seconds` in the inventory | Starts after every diagnostic build succeeds. On CI's Boat runner the order selection's workloads take about three times as long as on the previous runner, about 180 minutes by the progress of Check run 40926015015. Per-invocation bounds and the six-minute scenario teardown reserve still apply; workload time reduces the time left for later invocations |
+| Workloads | 240 minutes, `budget_seconds` in the inventory | Starts after every diagnostic build succeeds. On a prior CI runner the order selection's workloads took about three times as long as on its predecessor, about 180 minutes by the progress of Check run 40926015015. Per-invocation bounds and the six-minute scenario teardown reserve still apply; workload time reduces the time left for later invocations |
 | Prerequisites, both stages and the coverage export | 335 minutes, one deadline the build step sets: its own `timeout`, then what remains for the lane's step after the build and the cache publication | The 80-minute build and 240-minute workload bounds plus 15 minutes for prerequisites and export. The historical combined-stage run took 25m02s for `deloxide` and 23m24s for `deloxide-order`; prerequisites took 3m05s and 2m46s, and export 2 seconds each |
 | Supervision qualification | 10 minutes, `timeout` in the step | A small probe build and up to seven bounded cases; only the untracked wait runs to its bound, 15 seconds, and the others end in milliseconds. It took 40 and 41 seconds in the measured run |
-| Uploads and the kache report | The rest of the 360-minute job limit, the six hours a Boat CI job may run | Attempt directories, completion records and LCOV reports, uploaded after either step's verdict, then [cache publication](#cache-publication), which waits at most 120 seconds. In the measured run the uploads took 4 and 3 seconds |
+| Uploads and the kache report | The rest of the 360-minute job limit | Attempt directories, completion records and LCOV reports, uploaded after either step's verdict, then [cache publication](#cache-publication), which waits at most 120 seconds. In the measured run the uploads took 4 and 3 seconds |
 
 The table's historical CI measurements come from the run of 2026-10-07 in which both selections passed with
 every owner of tracked locks reached: 110 workloads in `deloxide` and 118 in `deloxide-order`,
@@ -4478,8 +4552,8 @@ owner tests with the disturbance, the probe that proves it, the `stress-scenario
 the inventory's lifecycle scenario runs tagged `@deloxide_stress`, bounded at 66 minutes, and the
 `stress-paced-simulation` invocation of the 36 paced-driver runs with the stressed Rust driver,
 bounded at 40. The six transaction-retention and ten endpoint ACK examples run in separate serial
-invocations, each bounded at 15 minutes, within the same selection workload budget. On CI's Boat
-runner the 154 `stress-scenarios` runs take about 39 minutes one at a time: Check run
+invocations, each bounded at 15 minutes, within the same selection workload budget. On a prior CI
+runner the 154 `stress-scenarios` runs took about 39 minutes one at a time: Check run
 40909456410 completed 153 of them in 2,342 seconds, about 22 percent longer than the same 153
 took on the previous runner. The 66-minute bound leaves 60 minutes of suite time after the
 teardown reserve, about 1.5 times that measurement.
@@ -4831,7 +4905,8 @@ contract.
    phase starts a deadline of its own, and never inside a loop that retries within a phase: a retry
    that restarts its budget turns a bounded wait into an unbounded one.
 2. **Derive its budget.** Name its policy inputs, usually the slowest healthy duration measured with
-   the whole suite at the CI concurrency factor and the headroom that multiplies it. Derive the
+   the whole suite at three run slots per CPU, as on an idle CI shard, and the headroom that
+   multiplies it. Derive the
    budget from them with constant arithmetic, and assert its order against the budgets around it:
    shorter than the phase that repeats it, and inside the cleanup budget or the reserve when it runs
    during cleanup. Record the measurement beside the input.
@@ -4865,8 +4940,8 @@ contract.
 8. **Test it.** Add a focused regression to `tests/harness_liveness.rs` that drives a stand-in
    endpoint or task, on a paused clock where the budget is long, so the bound is proven without
    production-scale waits, and run `just test-harness-liveness`. Run the affected features with
-   `just test-scenarios --input <feature>` at the CI concurrency factor,
-   `NERVIX_TEST_CONCURRENCY_FACTOR=3`.
+   `NERVIX_PARALLELISM=full just test-scenarios --input <feature>`, which gives the suite three run
+   slots for every CPU, as an idle CI shard has.
 9. **Keep this chapter current** in the same change.
 
 ## Guarantees And Limits
@@ -4966,6 +5041,7 @@ tasks, most of them on a paused clock, stand-in executable images and stand-in c
 | Each retry holds twice the share of the run before it, from a sixteenth of the pool and never more than a quarter; a retry keeps the slots that free up until its share fits, gives its whole share back when it ends or is cancelled, and the suite summary counts the slot time it holds beyond one slot | `each_retry_holds_twice_the_share_of_the_run_before_it`, `a_retry_holds_its_share_of_the_run_slots_until_it_ends`, `a_retry_waiting_for_its_share_keeps_the_slots_that_free_up`, `a_cancelled_retry_returns_its_whole_share`, `the_suite_summary_counts_the_slot_time_a_retry_holds_beyond_one_slot` |
 | Positive numeric weights inherit from features, rules, scenarios and expanded examples; the largest declaration combines with the retry share and stays within the quarter cap, including in small pools | `scenario_weight_reads_feature_rule_scenario_and_expanded_example_tags`, `scenario_weight_uses_the_largest_declaration_without_changing_length`, `scenario_weight_refuses_invalid_numeric_declarations_with_their_tag`, `scenario_weight_combines_with_retries_by_maximum_and_caps_every_attempt` |
 | Weighted first attempts retain and release their whole reservation, gather free slots ahead of smaller successors, retain retry priority and feature limits, and contribute their reservation cost to the summary | `scenario_weight_holds_its_slots_through_the_admissions_lifetime`, `scenario_weight_gathers_free_slots_before_smaller_first_attempts`, `scenario_weight_still_gives_retries_priority_and_respects_feature_limits`, `scenario_weight_summary_counts_a_first_attempts_extra_reservation` |
+| A `measured` run starts with no more CPUs than its suite's declared memory per scenario fits in, and its pool grows by its suite's slots for one CPU at a time, when the owner finds one idle and its memory fits, once a scenario has waited a whole period for a run slot, never for a feature's limit; it admits the waiters the added slots cover with their shares of the larger pool, never shrinks, asks nothing while no scenario waits or when a slot frees up within the period, stops at the slots of every usable CPU or with the owner's failure, and the summary measures utilization against the slot time the run had | `a_grown_pool_admits_the_scenarios_its_added_slots_cover_and_never_shrinks`, `a_retry_waiting_in_a_growing_pool_takes_its_share_of_the_larger_pool`, `a_scenario_waiting_for_its_feature_does_not_wait_for_a_run_slot`, `a_run_grows_by_its_suite_slots_for_each_added_cpu_up_to_every_usable_cpu`, `a_run_that_holds_the_slots_of_every_usable_cpu_does_not_grow`, `a_run_asks_the_owner_only_after_its_scenarios_waited_a_whole_period_and_grows`, `a_slot_that_frees_up_within_the_period_spares_the_question`, `a_run_the_owner_finds_no_room_for_asks_again_after_another_period`, `a_run_stops_growing_once_it_holds_the_slots_of_every_usable_cpu`, `an_owner_that_fails_ends_growth_with_its_report`, `a_run_that_never_grows_had_its_slots_for_its_whole_length`, `a_grown_run_had_the_slot_time_of_each_size_for_as_long_as_it_held_it`, `each_suite_declares_the_memory_its_scenarios_take_for_each_granted_cpu`; in `nervix-test-environment` `a_running_run_reads_the_owner_growth_answer_and_refuses_any_other_outcome`; and the owner's `test_a_runner_starts_with_no_more_cpus_than_the_memory_it_declares_fits` and `test_a_running_runner_adds_a_cpu_only_when_the_memory_it_declares_for_one_fits` |
 | Feature waits do not occupy run slots, and limited chains start before and progress beside bulk work | `a_queued_web_console_scenario_does_not_hold_a_run_slot`, `limited_features_are_taken_up_before_the_bulk`, `the_next_limited_scenario_gets_a_slot_beside_bulk_work`, `releasing_a_limited_scenario_hands_its_slot_to_the_next_in_its_chain`, `each_web_console_feature_starts_before_one_feature_consumes_the_group` |
 | A declared long-running scenario is admitted ahead of ordinary first attempts and behind retries, runs beside the bulk instead of after it, and the suite summary names every undeclared attempt of two minutes, finished or still running | `a_declared_long_scenario_is_admitted_before_queued_ordinary_first_attempts`, `a_retry_runs_before_a_declared_long_first_attempt`, `a_declared_long_scenario_queued_last_runs_beside_the_bulk_instead_of_after_it`, `long_running_is_declared_by_a_tag_of_the_scenario_its_rule_or_its_feature`, `an_undeclared_attempt_of_two_minutes_names_its_scenario_long_running`, `the_suite_summary_names_every_undeclared_attempt_of_two_minutes_finished_or_running` |
 | The port pool is bounded and gives ports back | `a_draw_that_keeps_landing_on_reserved_ports_ends_at_the_draw_limit`, `an_exhausted_draw_gives_back_the_ports_it_had_reserved`, `a_draw_the_operating_system_refuses_is_reported_as_its_own_failure`, `ports_drawn_from_the_operating_system_are_distinct_and_reserved`, `a_released_port_can_be_drawn_again` |

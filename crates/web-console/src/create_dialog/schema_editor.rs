@@ -3,8 +3,10 @@
 //! Layer: edges.
 //!
 //! - **Owns.** Ordered field controls, nested type layers, wire type and mode selection, the
-//!   AVRO array layers around an item type, and the branch's typed schema reference control.
-//! - **Depends on.** Browser draft signals, model-owned type variants, and the shared choice UI.
+//!   AVRO array layers around an item type, the branch's typed schema reference control, and the
+//!   parametrizer's choice of partition declaration with the count it writes.
+//! - **Depends on.** Browser draft signals, model-owned type variants and partition declaration
+//!   kinds, and the shared choice UI.
 //! - **Must not know.** Registry internals, statement parsing, or how a command is dispatched.
 
 #![cfg_attr(
@@ -13,7 +15,9 @@
 )]
 
 use leptos::prelude::*;
-use nervix_models::{AvroType, CborType, JsonType, ParseAsType, WireSchemaStrictness};
+use nervix_models::{
+    AvroType, CborType, JsonType, ParametrizerPartitionsKind, ParseAsType, WireSchemaStrictness,
+};
 use strum::IntoEnumIterator as _;
 
 use super::{
@@ -452,17 +456,36 @@ pub(super) fn ParametrizerEditor(
                     signals.edit();
                 } />
         </label>
-        <label class="create-field">
-            <span>"Partitions"</span>
-            <input class="create-partitions" type="number" min="1" max="65535"
-                prop:value=move || signals.structured.get().parametrizer.partitions
-                disabled=move || signals.progress.get().is_pending()
-                on:input=move |event| {
-                    let partitions = event_target_value(&event);
-                    signals.structured.update(|drafts| drafts.parametrizer.partitions = partitions);
-                    signals.edit();
-                } />
-        </label>
+        <fieldset class="create-choice-group create-partitions-options">
+            <legend>"Partitions"</legend>
+            <div class="create-choice-buttons">
+                // The kinds, and how each is written, come from the declaration's vocabulary.
+                <For each=move || { ParametrizerPartitionsKind::iter().collect::<Vec<_>>() }
+                    key=|kind| kind.choice()
+                    children=move |kind| view! {
+                        <button type="button" data-value=kind.choice()
+                            class:active=move || signals.structured.get().parametrizer.partitions_kind == kind
+                            disabled=move || signals.progress.get().is_pending()
+                            on:click=move |_| {
+                                signals.structured.update(|drafts| drafts.parametrizer.partitions_kind = kind);
+                                signals.edit();
+                            }>{kind.choice().replace("<count>", "COUNT")}</button>
+                    } />
+            </div>
+        </fieldset>
+        <Show when=move || signals.structured.get().parametrizer.partitions_kind.writes_count() fallback=|| ()>
+            <label class="create-field">
+                <span>"Partition count"</span>
+                <input class="create-partitions" type="number" min="1" max="65535"
+                    prop:value=move || signals.structured.get().parametrizer.partitions
+                    disabled=move || signals.progress.get().is_pending()
+                    on:input=move |event| {
+                        let partitions = event_target_value(&event);
+                        signals.structured.update(|drafts| drafts.parametrizer.partitions = partitions);
+                        signals.edit();
+                    } />
+            </label>
+        </Show>
         <label class="create-field">
             <span>"Maximum branches"</span>
             <input class="create-max-branches" type="text" inputmode="numeric" autocomplete="off"

@@ -1237,7 +1237,7 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
               outcome.disposition(new wire.SubscriptionRefused()) as wire.SubscriptionRefused | null,
             );
             const lines = [
-              `REPLY ${id} SUBSCRIBE_REFUSED refusal=${wire.SubscriptionRefusal[member(refused.refusal())]} message=${text(bytesOf((encoding) => outcome.message(encoding)))}`,
+              `REPLY ${id} SUBSCRIBE_REFUSED refusal=${wire.SubscriptionRefusal[member(refused.refusal())]} recovery=${wire.RefusalRecovery[member(refused.recovery())]} message=${text(bytesOf((encoding) => outcome.message(encoding)))}`,
             ];
             for (let index = 0; index < outcome.diagnosticsLength(); index += 1) {
               lines.push(diagnosticLine(member(outcome.diagnostics(index))));
@@ -1351,7 +1351,7 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
             case wire.OpenIngestorDisposition.ProducerRefused: {
               const refused = member(outcome.disposition(new wire.ProducerRefused()) as wire.ProducerRefused | null);
               return [
-                `REPLY ${id} INGESTOR_REFUSED refusal=${wire.ProducerRefusal[member(refused.refusal())]} message=${message}`,
+                `REPLY ${id} INGESTOR_REFUSED refusal=${wire.ProducerRefusal[member(refused.refusal())]} recovery=${wire.RefusalRecovery[member(refused.recovery())]} message=${message}`,
               ];
             }
             default:
@@ -1413,7 +1413,7 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
             }
             case wire.OpenEmitterDisposition.EmitterRefused: {
               const refused = member(outcome.disposition(new wire.EmitterRefused()) as wire.EmitterRefused | null);
-              return [`REPLY ${id} EMITTER_REFUSED refusal=${wire.EmitterOpenRefusal[member(refused.refusal())]} message=${message}`];
+              return [`REPLY ${id} EMITTER_REFUSED refusal=${wire.EmitterOpenRefusal[member(refused.refusal())]} recovery=${wire.RefusalRecovery[member(refused.recovery())]} message=${message}`];
             }
             default:
               throw new Error(`undeclared emitter open disposition ${outcome.dispositionType()}`);
@@ -1499,6 +1499,21 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
       return [
         `EVENT PRODUCER_ENDED producer=${ended.producer()} reason=${wire.ProducerEndReason[member(ended.reason())]} message=${text(bytesOf((encoding) => ended.message(encoding)))}`,
       ];
+    }
+    case wire.ServerBody.RefusedOpenAvailable: {
+      const available = member(
+        message.body(new wire.RefusedOpenAvailable()) as wire.RefusedOpenAvailable | null,
+      );
+      if (available.requestId() === 0n) {
+        throw new Error('an available refused open names request zero');
+      }
+      return [
+        `EVENT REFUSED_OPEN_AVAILABLE kind=${wire.RefusedOpenKind[member(available.kind())]} request=${available.requestId()}`,
+      ];
+    }
+    case wire.ServerBody.LeaderWriteReady: {
+      member(message.body(new wire.LeaderWriteReady()) as wire.LeaderWriteReady | null);
+      return ['EVENT LEADER_WRITE_READY'];
     }
     case wire.ServerBody.ServerNotice: {
       const notice = member(message.body(new wire.ServerNotice()) as wire.ServerNotice | null);

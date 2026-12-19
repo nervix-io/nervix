@@ -24,30 +24,59 @@ use super::*;
 
 const JOINS: &str = "Shuttle fails an execution when a model thread panics";
 
+/// Whether `slot` has learned that failover replaced the owner it delivers to.
+fn route_withdrawn(slot: &RelayOutboundSlot) -> bool {
+    use futures_util::FutureExt as _;
+    slot.route_withdrawn().now_or_never().is_some()
+}
+
 #[test]
 fn shuttle_forced_routing_fence_cancels_racing_bindings_until_successor_publication() {
     check_interleavings(|| {
         let channels = Arc::new(RelayChannels::default());
         let branch = channels.bind_relay(&None, Unit::SINGLE);
         let retained = branch.ingress();
+        let removed = RelayOutboundChannel {
+            node_id: ClusterNodeName::parse("node-2").assured("valid peer"),
+            relay: RelayName::parse("events").assured("valid relay"),
+            kind: RelayPayloadKind::Routed,
+        };
+        let raced_route = removed.clone();
         let producer = thread::spawn(move || {
-            branch.outbound(RelayOutboundChannel {
+            let staying = branch.outbound(RelayOutboundChannel {
                 node_id: ClusterNodeName::parse("node-3").assured("valid peer"),
                 relay: RelayName::parse("events").assured("valid relay"),
                 kind: RelayPayloadKind::Routed,
-            })
+            });
+            (branch.outbound(raced_route), staying)
         });
         let fencing = channels.clone();
-        let fence = thread::spawn(move || fencing.fence_routing_of(&[Unit::SINGLE]));
-        let racing = producer.join().assured(JOINS);
+        let removed_route = removed.clone();
+        let fence = thread::spawn(move || {
+            fencing.fence_routing_of(
+                &[Unit::SINGLE],
+                &[Unit::SINGLE],
+                &[(Unit::SINGLE, removed_route)],
+            );
+        });
+        let (racing, staying) = producer.join().assured(JOINS);
         fence.join().assured(JOINS);
         assert!(retained.cancellation().is_cancelled());
         assert!(racing.cancellation().is_cancelled());
+        assert!(staying.cancellation().is_cancelled());
+        // The fence withdraws the ingress and the moved consumer's route, even if the route was
+        // first selected while the fence engaged. A sibling still on the schedule only retires.
+        assert!(route_withdrawn(&retained));
+        assert!(route_withdrawn(&racing));
+        assert!(!route_withdrawn(&staying));
         let during = channels.bind_relay(&None, Unit::SINGLE).ingress();
         assert!(during.cancellation().is_cancelled());
         channels.replace_destinations();
-        let successor = channels.bind_relay(&None, Unit::SINGLE).ingress();
+        let branch = channels.bind_relay(&None, Unit::SINGLE);
+        let successor = branch.ingress();
         assert!(!successor.cancellation().is_cancelled());
+        assert!(!route_withdrawn(&successor));
+        assert!(!route_withdrawn(&branch.outbound(removed)));
         assert!(retained.cancellation().is_cancelled());
         assert!(racing.cancellation().is_cancelled());
         assert!(during.cancellation().is_cancelled());
@@ -234,7 +263,9 @@ fn shuttle_fencing_one_partition_holds_only_its_bindings_until_successor_publica
                 .ingress()
         });
         let fencing = channels.clone();
-        let fence = thread::spawn(move || fencing.fence_routing_of(&[Unit::partition(0)]));
+        let fence = thread::spawn(move || {
+            fencing.fence_routing_of(&[Unit::partition(0)], &[Unit::partition(0)], &[]);
+        });
         let staying_slot = producer.join().assured(JOINS);
         fence.join().assured(JOINS);
 

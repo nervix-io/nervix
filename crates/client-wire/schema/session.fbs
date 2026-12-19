@@ -1880,7 +1880,7 @@ union DescribeRecordBody {
 /// description, units in unit order.
 table DescribeRecord { body: DescribeRecordBody (required); }
 
-enum NodeUndetectedReason : ubyte { NotReported, LibraryUnavailable, DriverUnavailable, QueryFailed, DeadlineExpired, DetectionFailed, ExceedsRecordBound }
+enum NodeUndetectedReason : ubyte { NotReported, LibraryUnavailable, DriverUnavailable, QueryFailed, DetectionFailed, ExceedsRecordBound }
 enum NodeCudaRegistration : ubyte { Registered, NotInLibrary, RegistrationFailed }
 table NodeUndetected { reason: NodeUndetectedReason = null; }
 table NodeDetectedText { value: string (required); }
@@ -2340,6 +2340,19 @@ table SubscriptionOpened {
   schema: RowSchema (required);
 }
 
+/// What a client waits for before it sends a refused producer, consumer or subscription open
+/// again. Every refusal carries one. A refusal that opening again cannot cure, such as
+/// `DomainNotFound`, carries `Retry`, and the client treats it as its refusal says: a terminal
+/// refusal is never retried.
+enum RefusalRecovery : ubyte {
+  /// The session registered this refused open and sends RefusedOpenAvailable naming its request
+  /// once the cause of the refusal has passed. The client sends the open again when it arrives.
+  Announced,
+  /// Nothing announces that the cause of this refusal has passed. A client that retries the open
+  /// does so at its own declared pace.
+  Retry
+}
+
 /// Why a subscribe request opened nothing. The session holds nothing for the request after any
 /// of them.
 enum SubscriptionRefusal : ubyte {
@@ -2365,6 +2378,8 @@ enum SubscriptionRefusal : ubyte {
 table SubscriptionRefused {
   /// Required.
   refusal: SubscriptionRefusal = null;
+  /// Required.
+  recovery: RefusalRecovery = null;
 }
 
 union SubscribeDisposition {
@@ -2592,6 +2607,8 @@ enum ProducerRefusal : ubyte {
 table ProducerRefused {
   /// Required.
   refusal: ProducerRefusal = null;
+  /// Required.
+  recovery: RefusalRecovery = null;
 }
 
 union OpenIngestorDisposition {
@@ -2769,7 +2786,12 @@ enum EmitterOpenRefusal : ubyte {
   InTransaction
 }
 
-table EmitterRefused { refusal: EmitterOpenRefusal = null; }
+table EmitterRefused {
+  /// Required.
+  refusal: EmitterOpenRefusal = null;
+  /// Required.
+  recovery: RefusalRecovery = null;
+}
 union OpenEmitterDisposition { EmitterOpened, EmitterRefused }
 table OpenEmitterOutcome {
   disposition: OpenEmitterDisposition (required);
@@ -3115,6 +3137,27 @@ table ProducerEnded {
   message: string (required);
 }
 
+/// Which open a RefusedOpenAvailable names.
+enum RefusedOpenKind : ubyte {
+  /// An OpenIngestorRequest.
+  Producer,
+  /// An OpenEmitterRequest.
+  Consumer,
+  /// A SubscribeRequest.
+  Subscription
+}
+
+/// An open this session was refused with recovery `Announced` can be sent again: the cause of the
+/// refusal has passed. It means ask again, nothing more; the open may be refused again. It
+/// travels on the session's ordered control lane, after the refusal it names.
+table RefusedOpenAvailable {
+  /// Required.
+  kind: RefusedOpenKind = null;
+  /// The request_id of the refused OpenIngestorRequest, OpenEmitterRequest or SubscribeRequest.
+  /// Non-zero.
+  request_id: ulong;
+}
+
 table ServerShuttingDown {}
 
 table ProtocolViolated {
@@ -3131,6 +3174,9 @@ union SessionEndReason {
 table SessionEnding {
   reason: SessionEndReason (required);
 }
+
+/// The serving leader can accept writes again after a refusal caused by its unconfirmed lease.
+table LeaderWriteReady {}
 
 union ServerBody {
   Reply,
@@ -3149,7 +3195,9 @@ union ServerBody {
   DomainClockTicked,
   ProducerAdmissionChanged,
   ProducerEnded,
-  SessionOpened
+  SessionOpened,
+  RefusedOpenAvailable,
+  LeaderWriteReady
 }
 
 // ---------------------------------------------------------------------------------------------

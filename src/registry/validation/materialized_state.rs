@@ -12,6 +12,8 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
+use std::collections::BTreeSet;
+
 use ahash::{HashMap, HashSet};
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::Report;
@@ -24,11 +26,11 @@ use nervix_vm::{
     CompileBinding, CompileOptions, OutputMode, SchemaSensitivity,
     compile_program_with_options_for_bindings_with_sensitivity, lower_set_only_route,
 };
-use petgraph::{graph::DiGraph, prelude::NodeIndex};
+use petgraph::prelude::NodeIndex;
 
 use crate::registry::{
     error::RegistryError,
-    graph::{ActiveNode, EdgeKind, expect_kind},
+    graph::expect_kind,
     validation::{
         expression::{collect_program_field_refs, visit_model_expressions},
         schema::{
@@ -57,13 +59,13 @@ pub(in crate::registry) fn model_materialized_state_dependencies(
     }
 }
 
-pub(in crate::registry) fn add_materialized_state_dependency_edges(
+/// Refuses a dependency declared twice, on a relay that is missing or not materialized, on a
+/// field state cannot carry, or with a default that does not fit the relay's schema.
+pub(in crate::registry) fn ensure_materialized_state_dependencies(
     domain: &DomainName,
     identifier: &ModelName,
     models: &ModelIndex,
     indices: &HashMap<NodeRef, NodeIndex>,
-    graph: &mut DiGraph<ActiveNode, EdgeKind>,
-    source: NodeIndex,
     dependencies: &[MaterializedStateDependency],
 ) -> Result<(), Report<RegistryError>> {
     let mut declared = HashSet::default();
@@ -78,7 +80,7 @@ pub(in crate::registry) fn add_materialized_state_dependency_edges(
                 ),
             }));
         }
-        let relay = expect_kind(
+        expect_kind(
             domain,
             identifier,
             models,
@@ -99,7 +101,6 @@ pub(in crate::registry) fn add_materialized_state_dependency_edges(
             }
         }
         validate_materialized_state_default(domain, identifier, models, dependency)?;
-        graph.add_edge(relay, source, EdgeKind::MaterializedState);
     }
     Ok(())
 }
@@ -208,8 +209,7 @@ pub(super) fn expression_contains_nondeterministic_or_side_effect_call(
     match expression {
         Expression::Literal(_) | Expression::Field(_) => false,
         Expression::Unary { expression, .. }
-        | Expression::Cast { expression, .. }
-        | Expression::TryCast { expression, .. }
+        | Expression::Conversion { expression, .. }
         | Expression::JsonValue {
             document: expression,
             ..
@@ -307,7 +307,7 @@ pub(in crate::registry) fn validate_declared_materialized_state_references(
             .map(|dependency| dependency.relay.clone())
             .collect()
     };
-    let mut referenced = HashSet::default();
+    let mut referenced = BTreeSet::new();
     visit_model_expressions(model, &mut |expression| {
         expression.visit_fields(&mut |field| {
             if let nervix_models::FieldScope::RelayState { relay } = &field.scope {
@@ -453,9 +453,10 @@ mod tests {
     #[test]
     fn negations_and_conversions_are_as_deterministic_as_their_operand() {
         let models = ModelIndex::new();
-        let converted = |expression: Expression| Expression::TryCast {
+        let converted = |expression: Expression| Expression::Conversion {
             expression: Box::new(expression),
-            target: ParseAsType::I64,
+            function: nervix_models::ConversionFunction::TryCast,
+            target: Some(ParseAsType::I64),
         };
 
         let constant = converted(Expression::Literal(Literal::String("42".to_string())));
@@ -468,9 +469,10 @@ mod tests {
         ));
         let negated_cast = Expression::Unary {
             operator: UnaryOperator::Negate,
-            expression: Box::new(Expression::Cast {
+            expression: Box::new(Expression::Conversion {
                 expression: Box::new(generated_uuid()),
-                target: ParseAsType::I64,
+                function: nervix_models::ConversionFunction::Parse,
+                target: Some(ParseAsType::I64),
             }),
         };
         assert!(expression_contains_nondeterministic_or_side_effect_call(

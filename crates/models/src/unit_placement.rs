@@ -30,56 +30,11 @@ use strum::AsRefStr;
 
 use crate::{
     BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, EntityGateTargets, Model,
-    NodeRef, NodeUnitRef, PlacementGroup, ResolvedParametrization, Unit, WasmSavedStateRejection,
-    WasmStateGeneration, WasmStateGenerations, WasmStateRecoveries, WasmStateRecoveryAdmission,
-    WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetPhase, WasmStateResetReason,
-    WasmStateResetScope, unit_move::RecordedMove,
+    NodeRef, NodeUnitRef, OwnershipStateComponent, PlacementGroup, ResolvedParametrization, Unit,
+    WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations, WasmStateRecoveries,
+    WasmStateRecoveryAdmission, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetPhase,
+    WasmStateResetReason, WasmStateResetScope, unit_move::RecordedMove,
 };
-
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
-    Serialize,
-    Deserialize,
-    AsRefStr,
-)]
-#[strum(serialize_all = "snake_case")]
-pub enum OwnershipStateComponent {
-    BranchAggregated,
-    BranchLifecycle,
-    Deduplicator,
-    KafkaOffsets,
-    MaterializedRelay,
-    WasmProcessor,
-    WindowProcessor,
-    Inferencer,
-}
-
-impl OwnershipStateComponent {
-    /// Whether a backup archive carries this component's state. Branch-aggregated metrics are
-    /// never archived: a restored entity starts its metrics afresh.
-    pub fn is_archived(self) -> bool {
-        match self {
-            Self::BranchAggregated => false,
-            Self::BranchLifecycle
-            | Self::Deduplicator
-            | Self::KafkaOffsets
-            | Self::MaterializedRelay
-            | Self::WasmProcessor
-            | Self::WindowProcessor
-            | Self::Inferencer => true,
-        }
-    }
-}
 
 #[derive(
     Debug,
@@ -120,6 +75,8 @@ pub enum OwnershipStateResetCause {
     InvalidCheckpoint,
     ConflictingCheckpoint,
     ExpiredBranchMetadata,
+    /// No replica keeps the state, so only the lost owner held it.
+    NoReplica,
 }
 
 #[derive(

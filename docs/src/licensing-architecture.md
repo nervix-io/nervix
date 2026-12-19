@@ -62,6 +62,10 @@ record. Policy describes what the cluster can do at that record's time.
   the state machine, independently of requests to the service. Apply, load and snapshot install
   use the recorded values. Outages and leadership changes preserve the signed deadlines.
 
+When a deadline passes while the leader cannot write, the next confirmation from a majority of
+nodes wakes its proposal. A new leader reads the latest committed licensing record and handles any
+deadline that is still due. Reclaiming log space wakes a proposal held back by a full log.
+
 The leader catches up with its predecessors' committed work before a licensing operation decides
 from the record. A pending operation may then resume from its committed state. Requests use
 stable operation identities so the cluster can recover a reply after the service acted and the
@@ -80,8 +84,31 @@ from the committed cluster policy.
 The embedded free policy disables every optional capability. It carries no quota or gate for
 base features such as joining a node, creating a domain, taking a backup or restoring data.
 `licensing.dummy` is an observation that exercises verified licensing. The catalog also defines
-`storage.encryption` and its capability removal behavior. The capability owner is responsible
-for enforcing the policy verdict wherever it adds a licensed use.
+`storage.encryption`, its four independent external key provider add-ons
+(`storage.encryption.vault`, `storage.encryption.aws_kms`, `storage.encryption.google_kms` and
+`storage.encryption.azure_key_vault`) and their capability removal behavior. The capability owner
+is responsible for enforcing the policy verdict wherever it adds a licensed use.
+
+A use of storage encryption reads one combined verdict, `LicensingPolicy::storage_encryption`,
+from one published cut rather than combining separate capability reads that could come from two
+cuts. The use names the kind of key provider each of its keys needs: a read the provider that
+protected the state it opens, which may be a historical one no longer selected, a write the
+provider selected now, an update both, and every use the provider of the metadata secret. The
+verdict needs `storage.encryption` and the add-on of each distinct external provider named, once
+however often it is named; the node's local keys need no add-on. It is disabled when one of them
+is disabled, permitted until the earliest grace deadline among them when one is permitted under a
+removal grace, and enabled otherwise, so it applies the storage encryption removal rules at the
+earliest applicable effective deadline: committed grace, a regrant that ends a grace and the firm
+expiry of an ephemeral activation all reach it through the capability verdicts it combines. The
+verdict makes no licensing network call and supplies no key. No storage owner reads it yet. One
+that adds a use checks it before admitting the work, before publishing a result and before each
+disclosure, in-flight results, previously opened keys, materialized copies and continuations
+included. Once the verdict is disabled, the owner refuses encrypted reads in the affected scope;
+whether that scope's new work fails or continues only with explicitly tagged plaintext is the
+scope's own declared choice, never a fallback. An update still needs access to any previous value
+it reads. A provider outage, throttle, denial, invalid material, expired credential or failed
+integrity check never selects plaintext, unrelated scopes keep operating, and no renewal rewrites
+stored data.
 
 ### Refresh, Disconnection And Release
 
@@ -91,6 +118,10 @@ refreshes on the decision's schedule and holds an authenticated event stream. It
 from missed hints or a quiet stream. Every permission change still follows the signed decision
 and consensus path. Connectivity is observed separately from the activation and license
 validity.
+
+The notification stream waits for the leader to catch up before it asks the service for events.
+The committed activation and leadership determine which stream can run. A failed service
+connection keeps its reconnect backoff.
 
 A late refresh becomes overdue at the committed deadline. A persistent activation that exhausts
 its offline allowance freezes under the last verified decision, allowing existing uses and
@@ -108,7 +139,10 @@ start and deadline travel with the record. An acknowledged transition keeps its 
 later refreshes or leadership changes. A signed service acknowledgement or administrator
 extension is the authority for moving a deadline later. The signed offline deadline bounds an
 unacknowledged grant. A decision that enables the capability again ends its grace. The current
-catalog has capability removal grace for `storage.encryption` and no capability usage quota to reduce.
+catalog has capability removal grace for `storage.encryption` and each of its four external key
+providers, and no capability usage quota to reduce. Capabilities one decision removes share one
+transition and deadline; another decision's removal starts a transition of its own, so each
+capability keeps the deadline its own removal set.
 
 An ephemeral activation has a firm expiry from its activation binding. At that committed
 instant, the stop gate closes and all capabilities end, including grants under grace. The
@@ -119,6 +153,12 @@ leaves restored domains stopped. If the gate closes during a resuming restore, i
 the domains left stopped by licensing. A new activation opens the gate. Each stopped domain
 still needs an explicit `START`. [Control Plane](control-plane.md#stopping-a-domain) owns the stop
 operation, and [Backup And Restore](backup-and-restore.md#restoring) owns the restore clause.
+
+An incomplete stop is retried when the cluster can take its next step. The leader waits for
+consensus after a refused write, a committed update when another operation holds the domain,
+or a node's return or application progress after the stop request commits. A failed local
+installation uses the node's [runtime recovery interval](node-settings.md#control-plane-and-session-capabilities)
+until it can publish progress. Time spent waiting counts toward the same 60-second window.
 
 ## Operator Surfaces
 

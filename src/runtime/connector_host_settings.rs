@@ -21,8 +21,6 @@ use nervix_models::{ConnectorKind, NodeCapabilities, Setting, SettingDefinition}
 pub enum ConnectorHostSettingsError {
     #[error("invalid connector retry capability")]
     Retry,
-    #[error("invalid {connector} assignment capability", connector = ConnectorKind::Kafka)]
-    Kafka,
     #[error("invalid {connector} intake capability", connector = ConnectorKind::Syslog)]
     Syslog,
     #[error(
@@ -55,7 +53,6 @@ impl SettingDefinition for PartitionTopologyPollInterval {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectorHostSettings {
     pub retry: nervix_connector::RetryBackoffSettings,
-    pub kafka: nervix_connector_kafka::KafkaTopicIngestorSettings,
     pub syslog: nervix_connector_syslog::SyslogListenerSettings,
     topology_poll: Setting<PartitionTopologyPollInterval>,
 }
@@ -64,7 +61,6 @@ pub struct ConnectorHostSettings {
 pub struct ConnectorHostSettingOverrides {
     pub retry_multiplier: Option<std::num::NonZeroU32>,
     pub retry_jitter_percent: Option<u8>,
-    pub kafka_assignment_retry: Option<Duration>,
     pub partition_topology_poll_interval: Option<Duration>,
     pub syslog_queue_capacity: Option<std::num::NonZeroUsize>,
     pub syslog_read_chunk_bytes: Option<u64>,
@@ -80,10 +76,6 @@ impl ConnectorHostSettings {
                 values.retry_jitter_percent,
             )
             .change_context(ConnectorHostSettingsError::Retry)?,
-            kafka: nervix_connector_kafka::KafkaTopicIngestorSettings::resolve(
-                values.kafka_assignment_retry,
-            )
-            .change_context(ConnectorHostSettingsError::Kafka)?,
             syslog: nervix_connector_syslog::SyslogListenerSettings::resolve(
                 values.syslog_queue_capacity,
                 values.syslog_read_chunk_bytes,
@@ -100,7 +92,6 @@ impl ConnectorHostSettings {
         nervix_models::ConnectorHostCapabilities {
             retry_multiplier: self.retry.multiplier(),
             retry_jitter_percent: self.retry.jitter_percent(),
-            kafka_domain_assignment_retry: self.kafka.assignment_retry(),
             partition_topology_poll_interval: self.partition_topology_poll_interval(),
             syslog_intake_queue_capacity: positive(self.syslog.queue_capacity()),
             syslog_read_chunk_bytes: positive(self.syslog.read_chunk_bytes()),
@@ -122,6 +113,12 @@ impl super::Runtime {
     pub(crate) fn partition_topology_poll_interval(&self) -> Duration {
         self.inner.connector_host.partition_topology_poll_interval()
     }
+
+    /// How long a connector's listening socket waits after an accept failed for a reason of its
+    /// own: the node's `listener-accept-retry-delay`, which every listener of the node takes.
+    pub(in crate::runtime) fn listener_accept_retry_delay(&self) -> Duration {
+        *self.inner.listener_accept_retry_delay.value()
+    }
 }
 
 #[cfg(test)]
@@ -134,18 +131,10 @@ mod tests {
 
     #[test]
     fn connector_diagnostics_name_the_invalid_host_settings() {
-        for (error, expected) in [
-            (
-                ConnectorHostSettingsError::Kafka,
-                "invalid KAFKA assignment capability",
-            ),
-            (
-                ConnectorHostSettingsError::Syslog,
-                "invalid SYSLOG intake capability",
-            ),
-        ] {
-            assert_eq!(error.to_string(), expected);
-        }
+        assert_eq!(
+            ConnectorHostSettingsError::Syslog.to_string(),
+            "invalid SYSLOG intake capability"
+        );
     }
 
     #[test]

@@ -134,7 +134,10 @@ impl OpenWindowFixture {
                 Unit::SINGLE,
             ),
             root_relay: input_relay.clone(),
-            parametrizer: Some(named::<ParametrizerName>("by_tenant")),
+            // These isolated processor tests feed keyed batches directly, without the
+            // ingestor entry point that would place them with a scheduled parametrizer.
+            // Owner-following is covered by the cluster branch-owner scenarios.
+            parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
             relays: [(
@@ -211,7 +214,7 @@ impl OpenWindowFixture {
                 &self.output_relay,
                 Unit::SINGLE,
                 output.services.clone(),
-                RelayRetention::default(),
+                None,
             )
             .expect("the fixture's relay has one owner unit")
     }
@@ -1272,6 +1275,99 @@ async fn a_restarted_window_processor_resumes_every_open_window_before_its_domai
     processor.stop().await;
 }
 
+/// A key's claimant had acme's branch released, and the branch's partition then removed it. The
+/// branch's task ended at its release, so this unit empties the window it kept for the claimant:
+/// acme's row leaves the node's memory and its state store, and beta keeps its own.
+#[nervix_primitives::test]
+async fn a_released_window_branch_its_partition_removes_leaves_no_rows() {
+    let fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    let acme = string_branch_key("tenant", "acme");
+    let beta = string_branch_key("tenant", "beta");
+    fixture
+        .store_checkpoints(
+            &runtime,
+            &domain,
+            5,
+            &[
+                OpenBranch {
+                    key: acme.clone(),
+                    incarnation: 3,
+                    latency: 10,
+                },
+                OpenBranch {
+                    key: beta.clone(),
+                    incarnation: 4,
+                    latency: 100,
+                },
+            ],
+        )
+        .await;
+    // Reading a window opens the state this node retains for its branch.
+    assert_eq!(
+        fixture
+            .published_latencies(&runtime, &domain, &acme, 3)
+            .await,
+        Some(vec![10])
+    );
+    assert_eq!(
+        fixture
+            .published_latencies(&runtime, &domain, &beta, 4)
+            .await,
+        Some(vec![100])
+    );
+    let released = fixture.window_placement(&runtime, &domain, &acme);
+    let store = runtime
+        .inner
+        .state_store
+        .clone()
+        .expect("the runtime has a state store");
+    let saved = store
+        .latest_snapshot(&released)
+        .expect("the store reads its own copy")
+        .expect("acme's open window was saved");
+
+    runtime.withdraw_released_branch_state(&released);
+
+    assert!(
+        !runtime
+            .inner
+            .replicated_window_processor_states
+            .contains_key(&released),
+        "the node keeps a removed branch's window in memory"
+    );
+    timeout(WAIT, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let left = store
+                .latest_snapshot(&released)
+                .expect("the store reads its own copy")
+                .expect("a removed branch leaves an empty copy");
+            if left.lsm > saved.lsm {
+                return;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the empty copy follows the removal");
+    assert_eq!(
+        fixture
+            .published_latencies(&runtime, &domain, &acme, 3)
+            .await,
+        None,
+        "the state store keeps a removed branch's rows"
+    );
+    assert_eq!(
+        fixture
+            .published_latencies(&runtime, &domain, &beta, 4)
+            .await,
+        Some(vec![100]),
+        "a branch that lives on keeps its window"
+    );
+}
+
 /// A processor whose restore is waiting refuses to checkpoint or reset its unrestored branches
 /// while its input stays queued. It resumes the open windows before processing the waiting input.
 #[nervix_primitives::test]
@@ -1629,6 +1725,57 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
             .await,
         Some(vec![10]),
         "the successor keeps the window branch alpha had open"
+    );
+    successor.stop().await;
+}
+
+#[nervix_primitives::test]
+async fn a_schema_change_carries_the_lifecycle_when_the_outgoing_restore_is_still_pending() {
+    let fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let executor = single_worker_executor();
+    let (runtime, domain) = fixture.runtime(executor.clone(), &directory);
+    let key = string_branch_key("tenant", "alpha");
+    fixture
+        .store_checkpoints(
+            &runtime,
+            &domain,
+            5,
+            &[OpenBranch {
+                key: key.clone(),
+                incarnation: 3,
+                latency: 10,
+            }],
+        )
+        .await;
+    let filled = HeldBulkMemory::hold(&executor);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let outgoing = fixture.start(&runtime, &domain, &input, Vec::new());
+    let refused = outgoing
+        .checkpoint()
+        .await
+        .expect_err("the outgoing task still waits to restore");
+    assert!(matches!(
+        refused.current_context(),
+        OwnershipHandoffError::BranchesUnrestored { .. }
+    ));
+
+    let unit = branch_lru_placement(&runtime, &domain, &fixture.template)
+        .expect("the outgoing lifecycle is placed")
+        .unit_ref();
+    let slot = runtime.state_assignment_for_unit(&unit);
+    let mut replacement = (*slot.load_full().expect("the unit is assigned")).clone();
+    replacement.identity.schema_fingerprint =
+        nervix_models::SchemaFingerprint::from_digest([42; 32]);
+    runtime.publish_unit_state_assignment(unit, replacement);
+    assert!(outgoing.handoff().await.is_empty());
+
+    filled.release();
+    let successor = fixture.start(&runtime, &domain, &input, Vec::new());
+    let restored = successor.restored_lifecycle().await;
+    assert_eq!(
+        (restored.lsm, branch_lifetimes(&restored)),
+        (5, vec![(key, 3)])
     );
     successor.stop().await;
 }

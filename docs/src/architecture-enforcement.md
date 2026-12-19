@@ -401,6 +401,13 @@ resolved operation and reason across configurations. `just ratchet --show timer_
 lists the remaining sites. Removing a poll also removes its expectation and updates the
 baseline.
 
+When an existing expected wait moves with its owner, or its expectation passes to another repair
+task, record its old and new identities in `timer_expectation_renames` in `debt-baseline.json`.
+The gate requires a one-for-one replacement with the same resolved operation and the same reason,
+apart from the ClickUp task the reason names; neither adds a wait or raises the count. An
+expectation passes to another task only with the approval of the human directing the session,
+recorded on both tasks.
+
 The check runs for each declared compiler configuration, including the browser and `testing`.
 Test targets, `cfg(test)` modules and harness packages are outside the rule. A fault delay
 compiled with `testing` in a product owner declares what it simulates.
@@ -411,14 +418,16 @@ An analysis compilation needs about the memory of rustc's own check of its targe
 library's dwarfs every other. Its analysis peaks at 3.9 GiB in CI in every configuration, the
 diagnostic ones included, while other crates stay below the 4 GiB threshold. Its 5 GiB reservation,
 the smallest whole reservation above the threshold, accounts for that peak when the host admits
-compilations. Every configuration builds in a directory of its own, and up to four
-configurations analyze at once, a
-bound `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` sets otherwise; the evidence keeps the declared order
-whatever order they end in, and once one analysis fails no configuration starts another.
+compilations. Every configuration builds in a directory of its own. The ratchet's recipes ask the
+sizing owner, `scripts/build_parallelism.py`, how many CPUs the run may use right before the
+analysis starts, and one configuration analyzes at once for every four CPUs it grants, rounded up,
+which keeps four on the idle 16-CPU validation runner. `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` sets
+the count explicitly instead. The evidence keeps the declared order whatever order they end in,
+and once one analysis fails no configuration starts another.
 Configurations at once, and validations in several worktrees of one host, would hold several server
 analyses at a time, and nothing else admits them against the host's memory: kache, the compiler
 wrapper the host configures, runs a chain with a workspace wrapper directly, outside its own
-memory-weighted scheduler. Each worktree analyzes up to four configurations at once, so the
+memory-weighted scheduler. Each worktree analyzes several configurations at once, so the
 validations of several worktrees together can fill a host's memory, and the kernel's out-of-memory
 killer then ends one of them.
 
@@ -601,8 +610,9 @@ The [concurrency](data-plane-concurrency.md), [error](errors-and-diagnostics.md)
 [state](typed-states.md) chapters retain those operational owners.
 
 CI runs the complete gate for every pull request: the `checks` job's two shards run
-`just validate-ci 4 1/2` and `just validate-ci 4 2/2` on runners of their own, four recipes at a
-time through kache. The second lints the Shuttle and Loom modes and the compiler tooling and runs
+`just validate-ci 1/2` and `just validate-ci 2/2` on runners of their own, through kache, each step
+sized by the [build sizing owner](developing-nervix.md#how-much-runs-at-once) from its runner.
+The second lints the Shuttle and Loom modes and the compiler tooling and runs
 `just ratchet` after its lints, and the first runs every other source and lint check.
 `ValidationEntrypointTests` in `scripts/tests/test_validation_entrypoint.py`, part of `just test-ratchet-units`,
 hold the job to that split. Through just's own evaluation of the job's shard matrix, exactly one

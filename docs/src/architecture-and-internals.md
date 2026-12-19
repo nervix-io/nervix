@@ -59,6 +59,9 @@ Use it for:
   fault injection, scenarios and verdicts, seeded replay, artifacts, suites and their CI](./cluster-chaos.md)
 - [property testing and fuzzing: registered Bolero targets, current-domain corpora, ordinary
   regressions, sanitizer libFuzzer runs and exact failure replay](./property-testing-and-fuzzing.md)
+- [Kani proofs: when a decision needs one, proof domains and assumptions, full-width and
+  bounded-sequence claims, required witnesses, negative qualification, the pinned verifier and
+  its upgrade, CI selection, release records and proof evidence beside coverage](./kani-proofs.md)
 - [the expression VM: compilation, columnar execution, kernels and SIMD, function families, window
   aggregates and sketches, and adding a function](./vm-functions.md)
 - [SIMD kernels: typed buffer ownership, dispatch and build targets, exact results, caller

@@ -56,7 +56,7 @@ Graph metric series use these labels:
 - `peer_kind` and `peer`: relay peer labels for node-to-relay observations, or `-` when no peer applies
 - `partition`: the partition of a partitioned relay or processor recording the series, or `-`
   for a unit without partitions
-- `instance`: the global index of an ingestor instance, or `-` for a non-instance unit
+- `instance`: the global index of an ingestor or emitter instance, or `-` for a non-instance unit
 - `parametrizer`: the parametrizer on branch lifecycle metrics
 - `reason`: branch eviction reason, either `lru` or `ttl`
 - `le`: Prometheus histogram bucket boundary
@@ -358,17 +358,17 @@ and `DESCRIBE INGESTOR`.
 
 Client emitter metrics use `domain` and `emitter` labels on the executing node. The gauges
 `nervix_client_emitter_consumers`, `nervix_client_emitter_forwarded_consumers`,
-`nervix_client_emitter_forwarded_credit_bytes`, `nervix_client_emitter_retained_batches`, and
-`nervix_client_emitter_retained_bytes` describe current in-memory attachments and prepared Arrow
-IPC awaiting an application decision. `nervix_client_emitter_forwarded_retained_batches` and
+`nervix_client_emitter_retained_batches`, and `nervix_client_emitter_retained_bytes` describe
+current in-memory attachments and prepared Arrow IPC awaiting an application decision.
+`nervix_client_emitter_forwarded_retained_batches` and
 `nervix_client_emitter_forwarded_retained_bytes` count the subset assigned to consumers served on
 another node. `nervix_client_emitter_incomplete_batches` counts assigned batches whose application
 decision is still pending. These gauges return to zero when that endpoint ends. The counters
 `nervix_client_emitter_retries_total`, `nervix_client_emitter_acks_total`, and
 `nervix_client_emitter_rejections_total` retain results across endpoint restarts on the same node.
-Retries include explicit application retry, ACK timeout, and consumer loss; a repeated confirmed
-ACK does not increment the ACK counter. `DESCRIBE EMITTER` reports the same values for the
-scheduled owner.
+Retries include explicit application retry, ACK timeout, and consumer loss; a repeated confirmed ACK
+does not increment the ACK counter. `DESCRIBE EMITTER` reports the same values for the scheduled
+owner.
 
 Restoring a client producer or consumer creates a new server attachment. The attachment gauges
 fall when the prior session detaches and rise only after the replacement open succeeds; retained
@@ -418,7 +418,7 @@ or `bulk` — and the execution class on admission series — `management`, `com
 `semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
-`discovery`, `liveness`, `progress`, `admission`, `cancellation`, or `terminal`.
+`discovery`, `liveness`, `progress`, `admission`, `cancellation`, `terminal`, or `branch_table`.
 
 Transport pools:
 
@@ -435,9 +435,15 @@ Transport pools:
 - `nervix_interconnect_stream_resets_total`: streams that ended without a result, by `class` and
   `reason`, where `reason` is `deadline`, `capacity`, `peer`, `shutdown`, or `malformed`
 - `nervix_interconnect_requests_total` and `nervix_interconnect_request_seconds_total`: typed
-  requests completed and the round trip they took, by `operation`. Divide the seconds by the count
-  for average latency; `operation="liveness"` is the peer health probe, so that ratio is health
-  RTT, and `operation="progress"` is replaceable fenced domain-clock progress
+  requests answered at once that completed and the round trip they took, by `operation`. Divide
+  the seconds by the count for average latency; `operation="liveness"` is the peer health probe, so
+  that ratio is health RTT, and `operation="progress"` is replaceable fenced domain-clock progress
+  and the progress reports and queries answered at once
+- `nervix_interconnect_held_requests_total` and `nervix_interconnect_held_request_seconds_total`:
+  typed requests whose answer the answering node holds until it would change, by `operation` and,
+  for the count, `outcome`: the [completion exchanges](./interconnect.md#application-progress) a
+  node keeps open for its waiting barriers. Their round trip includes the hold, so they never enter
+  the latency series above; the seconds are how long the exchanges were open
 - `nervix_interconnect_bulk_bytes_total`: bytes carried by streamed bodies, by `class` and
   `direction`. This rises while a transfer is running, so it reads as bulk progress
 
@@ -481,19 +487,23 @@ lifetimes when a broker stops answering.
 - `nervix_held_memory_bytes`: the bytes this node's graphs hold, in motion and at rest, with
   every Arrow buffer that batches share counted once: the batches in relays, route and collect
   buffers, ingest groups and their payloads before decoding (for an answer read as it arrives,
-  the bytes it has not decoded yet), batches waiting for room in a relay
-  and a forwarder's pending batch, deliveries between nodes (the sender's encoded body, and on the
-  receiver the body, the room to decode it and the decoded batch), emitters' buffered records and
-  what they prepared from them, and generators' output. A buffer counts from the moment its batch
-  is made or reaches its first counted holder until the buffer is freed, so memory that work
-  outside these holders still keeps alive, such as a processor working on a batch, stays in it.
+  the bytes it has not decoded yet), the credit of each batch a client producer sends, on the node
+  serving the producer and on the node running its ingestor, until the batch's outcome, batches
+  waiting for room in a relay and a forwarder's pending batch, deliveries between nodes (the
+  sender's encoded body, and on the receiver the body, the room to decode it and the decoded
+  batch), emitters' buffered records and what they prepared from them, a client consumer's
+  deliveries included until its application settles them, and generators' output. A buffer counts
+  from the moment its batch is made or reaches its first counted holder until the buffer is freed,
+  so memory that work outside these holders still keeps alive, such as a processor working on a
+  batch, stays in it.
   The total also covers resident state and the temporary reservation for a lookup's long line.
 - `nervix_held_memory_by_holder_bytes`: what the holders of one kind hold now, by `holder`
   (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`,
   `state`). A line counts the bytes a batch's columns carry, the visible part of each column and its
-  watermark columns; a delivery counts the memory charge it holds. A batch that two kinds hold
-  counts in both lines, and memory only other work keeps alive counts in none, so the lines need
-  not add up to `nervix_held_memory_bytes`. No label names a branch.
+  watermark columns; a delivery counts the memory charge it holds, and a client producer's batch
+  the credit it holds. A batch that two kinds hold counts in both lines, and memory only other work
+  keeps alive counts in none, so the lines need not add up to `nervix_held_memory_bytes`. No label
+  names a branch.
   The `state` holder covers stateful processors, materialized relay records, retained
   publications and loaded lookup tables. It includes distinct Arrow backing allocations held by
   state on this server and a lookup reader's long-line reservation while the reader holds it.
@@ -543,14 +553,30 @@ Control-plane configuration:
 
 - `nervix_control_plane_cadence_seconds{operation="..."}` is a gauge of the scraped node's
   configured reconcile cadence or failure retry delay. Its fixed `operation` values are
-  `membership`, `scheduling`, `health`, `leadership_sync_retry`,
-  `runtime_state_retry`, `transaction_sweep` and `restore_staging`. The default values are
-  respectively 1, 1, 1, 0.25, 0.5, 0.25 and 1 seconds. Resource replication follows committed
-  changes rather than a cadence; its separate failure retry setting does not schedule idle passes.
+  `scheduling`, `health`, `leadership_sync_retry`, `runtime_state_retry` and
+  `restore_staging_memory_retry`. The default values are respectively 1, 1, 0.25, 0.5 and 1
+  seconds. Membership reconciliation, resource replication, leader maintenance, archive retention
+  and restore staging maintenance follow changes and due instants. When an operation has a failure
+  retry delay, it arms that delay only while a retry is owed. Resource replication has a separate
+  setting for its retry delay.
   These immutable local capabilities
   change on restart; they do not describe the duration of a pass or its observed frequency. A post-work delay starts after the
   pass completes. [Node Settings](node-settings.md#control-plane-and-session-capabilities)
   lists the options and the matching incarnation claim in `DESCRIBE CLUSTER`.
+- `nervix_control_plane_maintenance_passes_total{loop="..."}` counts the passes each of the scraped
+  node's control-plane maintenance loops ran since it started. Its fixed `loop` values are `leader`
+  (leadership, registry synchronization, resumption, recovery and expiry), `membership`,
+  `archive_retention` and `restore_staging`. A loop runs a pass only when an event changed what
+  it would do or something it keeps became due. Once an idle node has settled, the counts stay
+  steady.
+- `nervix_control_plane_node_loss_proposals_total{ruling="...",outcome="..."}` counts the changes
+  to the recorded node loss verdicts that the scraped node's loss judge proposed while it led, since
+  it started. `ruling` is `record` (a member's recorded run is lost) or `withdraw` (that verdict),
+  and `outcome` is `applied`, or `refused` when consensus took nothing of the proposal. After a
+  refusal for a lease the leader could not confirm or a full retained log, the judge proposes
+  nothing more until that clears or leadership or membership changes, so a leader cut off from the
+  majority counts one `refused` proposal however long the cut lasts.
+  [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes the judge.
 
 Consensus retention:
 
@@ -581,15 +607,19 @@ arriving late while bulk work runs shows up as reactor delay and as request seco
 
 ## Restore Staging Metrics
 
-Every node publishes its restore checkpoint maintenance after each sweep that completes:
+Every node publishes its restore checkpoint maintenance as it runs. After each sweep that completes,
 `nervix_restore_staging_bytes`, `nervix_restore_staging_keys` and
-`nervix_restore_staging_limit_bytes` are gauges of the unpublished restored checkpoint key and
-value bytes, their key count and the allowance the node configured or derived from its database
-volume; `nervix_restore_staging_reclaimed_bytes_total` and `nervix_restore_staging_sweeps_total`
-count the bytes completed sweeps removed, together with the chunk sets a newer checkpoint replaced since the previous sweep, and the sweeps themselves; and `nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared
-checkpoint keyspaces. They read zero until the node's first sweep completes. Backups have no metric
-family of their own: their transfers appear in the interconnection series and their conversions in
-the `bulk` and `restore_metadata` memory classes. [Backup And
+`nervix_restore_staging_limit_bytes` are gauges of the unpublished restored checkpoint key and value
+bytes, their key count and the allowance the node configured or derived from its database volume,
+`nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared checkpoint keyspaces, and
+`nervix_restore_staging_sweeps_total` counts those sweeps; these read zero until the node's first
+sweep completes. `nervix_restore_staging_reclaimed_bytes_total` counts every byte the maintenance
+reclaimed: what completed sweeps removed, the released chunk sets it reclaimed outside a sweep, and
+the chunk sets a newer checkpoint replaced, which its header switch removed. Archive retention
+publishes `nervix_restore_archive_bytes`, the staged bytes of the restore archives this node retains
+for a restore to read or resume, at its last pass. Backups have no metric family of their own: their
+transfers appear in the interconnection series and their conversions in the `bulk` and
+`restore_metadata` memory classes. [Backup And
 Restore](backup-and-restore.md#restore-checkpoint-storage-quota-and-metrics) defines each series.
 
 <a id="connector-interactions"></a>
@@ -1091,12 +1121,12 @@ planned ending or a quiesced backup cut leaves, counts nothing.
 Prometheus exposes branch lifecycle state without a branch-key label:
 
 - `nervix_branches{domain,parametrizer,physical_node_id}` is a gauge of live branch
-  keys on that physical node. A key is counted once even when multiple local graph nodes hold
-  runtime state for it.
+  keys owned by parametrizer partitions on that physical node. Entry points, processors and
+  generators do not add another count for the same key.
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
-  once when branch eviction begins on that physical node, even if multiple local graph nodes hold
-  the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction, of a branch whose
-  partition held more than its share of `MAX BRANCHES`; `reason="ttl"` is idle expiration.
+  once when its parametrizer partition decides to evict it, even if multiple local graph nodes
+  hold the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction of a branch
+  whose partition held more than its share of `MAX BRANCHES`; `reason="ttl"` is idle expiration.
 - `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch
   the parametrizer executes in on that physical node: `1` until its first partition count change,
   then one more for each committed change.
@@ -1112,8 +1142,8 @@ Prometheus exposes branch lifecycle state without a branch-key label:
   the summed value across the cluster is what `DESCRIBE PARAMETRIZER` reports as `keys claimed`.
 
 Normal shutdown, schedule replacement, and runtime detachment reduce the live gauge but do not
-increment the eviction counter. Relay branch presence and its TTL or LRU decisions exist only on
-the relay owner, so a relay-owner failure loses those live values. A schedule replacement reduces
+increment the eviction counter. A parametrizer partition's lifecycle checkpoint restores its
+branch identities and activity order on failover. A schedule replacement reduces
 state only for runtime nodes whose assignment changed; a drain, failover, or colocation
 consolidation leaves unaffected owners continuous. Lifecycle metrics are live process-local
 Prometheus state and are not persisted or replicated.
@@ -1141,8 +1171,9 @@ snapshotted and replicated without retaining the observations themselves.
 
 Nervix maintains internal metric state for `DESCRIBE`, edge statistics, and runtime recovery.
 Stateful processor summaries may use their node-owned snapshot path. Relay metrics are different:
-the relay owner is their sole authority, and buffer, traffic, concrete-presence, and branch-local
-relay summaries are neither persisted nor replicated.
+the relay owner is their sole authority, and buffer, traffic and branch-local relay summaries are
+neither persisted nor replicated. Whether a branch exists is the parametrizer partition's table,
+which the partition persists and replicates itself.
 
 `DESCRIBE RELAY` and `DESCRIBE RELAY ... WHERE (...)` are routed to that authority. A planned move
 fences the moved subgraph, drains admitted work, and activates the committed revision before the
@@ -1169,11 +1200,16 @@ The schedule line `SHOW CLUSTER STATUS` prints for a unit whose owner changed na
 transition as `transition_from=<former owner> state_recovery=<outcome>`. A planned handoff reports
 `complete`. A forced recovery reports `unverified` when it staged the checkpoints that survived, and
 `reset` when it recreated state, followed by `resets=` and each reset as `<component>:<cause>`. The
-components are `branch_aggregated`, `branch_lifecycle`, `deduplicator`, `kafka_offsets`,
-`materialized_relay`, `wasm_processor`, `window_processor` and `inferencer`. The causes are
-`missing_checkpoint`, `invalid_checkpoint`, `conflicting_checkpoint` and `expired_branch_metadata`,
-the last naming branch-local state whose branch lifecycle no surviving node held. See
-[When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone).
+components a replica keeps are `branch_aggregated`, `branch_lifecycle`, `deduplicator`,
+`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor` and `inferencer`. The
+components only an owner holds are `reorderer_rows`, `correlator_records`,
+`required_wait_messages`, `emitter_uncommitted_records`, `iceberg_staged_rows` and
+`rate_limit_allowances`; [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps)
+lists them by kind. The causes are `missing_checkpoint`, `invalid_checkpoint`,
+`conflicting_checkpoint`, `expired_branch_metadata`, naming branch-local state whose branch
+lifecycle no surviving node held, and `no_replica`, naming state no replica keeps, which every
+forced recovery of a graph node that keeps it reports. See [When The Former Owner Is
+Gone](shutdown.md#when-the-former-owner-is-gone).
 
 Prometheus export is a separate, live process-local registry. Traffic metrics ignore branch
 identity, while lifecycle metrics retain only the bounded parametrizer name. Prometheus

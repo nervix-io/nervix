@@ -19,6 +19,7 @@
 )]
 
 use std::{
+    collections::BTreeMap,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -36,7 +37,7 @@ use nervix_models::{
 use nervix_primitives::{
     collections::DashMap,
     sync::{
-        Arc,
+        Arc, Notify,
         atomic::{AtomicBool, Ordering},
         blocking::RwLock,
         broadcast, mpsc, oneshot, watch,
@@ -57,8 +58,10 @@ mod cluster_identity;
 mod command_pause_point;
 mod command_reconciliation;
 mod command_reply;
+mod completion_round;
 mod consensus;
 mod domain_clock;
+mod domain_drain;
 mod domain_resume;
 mod emitter_lifecycle;
 mod emitter_mode;
@@ -71,15 +74,19 @@ mod entity_swap_tests;
 mod execution;
 mod explicit_commit;
 mod forced_recovery;
+mod gossip_state_turns;
 mod handoff_gate_link;
 mod health_links;
 mod health_rounds;
+mod https_listener_confirmation;
 mod ingestor_fault;
 pub(crate) use ingestor_fault::IngestorResumeFault;
 mod ingestor_quiesce_hold;
 pub(crate) use ingestor_quiesce_hold::IngestorHoldTurn;
 mod interest_visibility;
 mod licensing;
+mod link_breaks;
+pub use link_breaks::LinkBreakRequest;
 mod listener_accept;
 mod live_targets;
 mod live_view_gap;
@@ -97,6 +104,7 @@ mod orphaned_domain_pause;
 mod ownership_handoff_commit;
 mod ownership_handoff_reads;
 mod ownership_handoff_release;
+mod partition_observation;
 mod pause;
 mod payload_decoding_hold;
 mod processor_branch_restore;
@@ -149,10 +157,13 @@ use cluster_identity::BootstrapProposals;
 use command_pause_point::CommandPausePoint;
 use command_reply::CommandReplyScript;
 pub use command_reply::ForeignExecutionObservation;
+pub use domain_clock::ClockAuthorityProposalProbe;
 use domain_clock::DomainClockProgressPausePoint;
+use domain_drain::DomainDrainFaults;
+pub use domain_drain::HeldDomainQuestion;
 pub use domain_resume::DomainResumeBoundary;
 use emitter_mode::EmitterFaultMode;
-use entity_drain::ForcedEntityDrainTimeout;
+use entity_drain::EntityDrainFaults;
 pub(crate) use entity_drain::ObservedEntityDrain;
 use entity_swap::{EntitySwapFaultKey, EntitySwapPauses};
 use execution::NodeExecution;
@@ -282,6 +293,7 @@ struct FaultInjectionState {
     /// One-shot, node-local refusals of the next subscription interest visibility check a node
     /// answers, each keeping whether it was delivered so a scenario proves the refusal happened.
     refused_interest_visibility: DashMap<ClusterNodeName, InterestVisibilityRefusal, RandomState>,
+    link_breaks: link_breaks::LinkBreaks,
     /// One-shot, node-local refusals of the next subscription a node is asked to open, each removed
     /// when its node delivers it.
     refused_subscription_openings: DashMap<ClusterNodeName, (), RandomState>,
@@ -309,13 +321,10 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
     refused_model_publications: DashMap<DomainName, ModelPublicationRefusal, RandomState>,
-    /// Domain-scoped failures met at the entity drain observation boundary, each refusing the drain
-    /// that met it first whenever the execution owning it observes that drain again.
-    forced_entity_drain_timeouts: DashMap<DomainName, ForcedEntityDrainTimeout, RandomState>,
+    entity_drain: EntityDrainFaults,
+    domain_drain: DomainDrainFaults,
     /// A stale drain observation on one node omits already buffered relay-owner batches.
     stale_owner_buffer_drain_reports: DashMap<(DomainName, ClusterNodeName), (), RandomState>,
-    /// One-shot, domain-scoped timeouts consumed after the durable domain pause engages.
-    forced_domain_drain_timeouts: DashMap<DomainName, (), RandomState>,
     /// Entity-swap failures armed for one node and domain, met while a swap replaces the named
     /// processor, until the scenario clears them.
     entity_swap_replacement_failures: DashMap<EntitySwapFaultKey, NodeRef, RandomState>,
@@ -406,6 +415,9 @@ struct FaultInjectionState {
     /// Published whenever a gossip link may have become open, which an exchange held by a blocked
     /// one waits for.
     gossip_links: watch::Sender<()>,
+    /// The nodes whose gossip state another task holds in turns, as a slow gossip round does.
+    gossip_state_turns:
+        watch::Sender<BTreeMap<ClusterNodeName, gossip_state_turns::GossipStateTurns>>,
     /// Restart regressions retain one relayed heartbeat until the first scheduling pass finishes.
     relayed_voter_gossip: DashMap<ClusterNodeName, RelayedVoterGossip, RandomState>,
     /// Whether a restart fixture waits for a leader of the restarted cluster to judge every voter,
@@ -502,9 +514,13 @@ struct FaultInjectionState {
     /// Runtime and harness waiters clone a pause so it remains alive after its map guard drops.
     domain_clock_progress_pauses:
         DashMap<DomainClockProgressPausePoint, Arc<TestPause>, RandomState>,
+    /// Holds of a clock authority's installation and withdrawals of the clock an emitter reads.
+    domain_clock_hooks: domain_clock::DomainClockHooks,
     /// One-shot, node-scoped refusals of the next domain-clock authority reconciliation the node
     /// proposes as leader, consumed before the proposal reaches Raft.
     domain_clock_authority_proposal_rejections: DashMap<ClusterNodeName, (), RandomState>,
+    clock_authority_proposal_probes:
+        DashMap<ClusterNodeName, Arc<ClockAuthorityProposalProbe>, RandomState>,
     /// A WASM processor branch holds its next guest-state checkpoint at one window, so a scenario
     /// can end the node while the checkpoint is exactly that far.
     wasm_checkpoint_pauses: DashMap<WasmCheckpointPausePoint, Arc<TestPause>, RandomState>,
@@ -569,6 +585,7 @@ pub enum WasmStateResetRequestError {
 
 struct ConsensusProbe {
     observer: nervix_consensus::Observer,
+    proposer: nervix_consensus::Proposer,
 }
 
 #[derive(Debug, Default)]
@@ -577,6 +594,8 @@ struct ConsensusProbeState {
     probe: Option<ConsensusProbe>,
     test_probe: nervix_consensus::ConsensusTestProbe,
     cluster_identity_proposals: Option<BootstrapProposals>,
+    fail_first_key_import: bool,
+    admission_gossip: Option<crate::cluster::AdmissionGossipObservation>,
 }
 
 impl std::fmt::Debug for ConsensusProbe {
@@ -683,6 +702,7 @@ impl Default for FaultInjection {
                 refused_runtime_installations: DashMap::default(),
                 background_reconciliation_holds: DashMap::default(),
                 refused_interest_visibility: DashMap::default(),
+                link_breaks: link_breaks::LinkBreaks::default(),
                 refused_subscription_openings: DashMap::default(),
                 withheld_request_progress: DashMap::default(),
                 refused_clock_attachments: DashMap::default(),
@@ -693,9 +713,9 @@ impl Default for FaultInjection {
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
                 refused_model_publications: DashMap::default(),
-                forced_entity_drain_timeouts: DashMap::default(),
+                entity_drain: EntityDrainFaults::default(),
+                domain_drain: DomainDrainFaults::default(),
                 stale_owner_buffer_drain_reports: DashMap::default(),
-                forced_domain_drain_timeouts: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
                 window_swaps_on_relay_capacity: DashMap::default(),
                 entity_swap_replacement_pauses: EntitySwapPauses::default(),
@@ -730,6 +750,7 @@ impl Default for FaultInjection {
                 failed_health_links: DashMap::default(),
                 blocked_gossip_nodes: DashMap::default(),
                 gossip_links: watch::channel(()).0,
+                gossip_state_turns: watch::channel(BTreeMap::new()).0,
                 relayed_voter_gossip: DashMap::default(),
                 restarted_voter_judgement,
                 health_response_pauses: DashMap::default(),
@@ -767,7 +788,9 @@ impl Default for FaultInjection {
                 lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),
+                domain_clock_hooks: Default::default(),
                 domain_clock_authority_proposal_rejections: DashMap::default(),
+                clock_authority_proposal_probes: DashMap::default(),
                 wasm_checkpoint_pauses: DashMap::default(),
                 domain_clock_initial_elapsed: DashMap::default(),
                 state_replica_polling_paused: AtomicBool::new(false),
@@ -1073,15 +1096,6 @@ impl FaultInjection {
         })?
     }
 
-    /// Gives back the observer `node` registered when it opened its consensus. A node gives its own
-    /// back once its consensus has stopped. The scenario harness gives back the one a node left
-    /// when its task panicked or was cancelled before that point.
-    pub fn unregister_consensus(&self, node: &ClusterNodeName) {
-        if let Some(mut state) = self.inner.consensus_probes.get_mut(node) {
-            state.probe = None;
-        }
-    }
-
     pub(crate) fn register_consensus(
         &self,
         node: ClusterNodeName,
@@ -1090,6 +1104,7 @@ impl FaultInjection {
         let mut state = self.inner.consensus_probes.entry(node).or_default();
         state.probe = Some(ConsensusProbe {
             observer: consensus.observer(),
+            proposer: consensus.proposer(),
         });
     }
 
@@ -1127,6 +1142,20 @@ impl FaultInjection {
     pub fn restore_consensus_connectivity(&self, node: &ClusterNodeName) {
         let state = self.inner.consensus_probes.entry(node.clone()).or_default();
         state.test_probe.restore_connectivity();
+    }
+
+    /// The simulated network may cut the exchange after the leader proved the admission read.
+    #[cfg(feature = "turmoil")]
+    pub fn consensus_probe_for_simulation(
+        &self,
+        node: &ClusterNodeName,
+    ) -> nervix_consensus::ConsensusTestProbe {
+        self.inner
+            .consensus_probes
+            .entry(node.clone())
+            .or_default()
+            .test_probe
+            .clone()
     }
 
     /// Makes whichever node proposes `reference`'s next `write` refuse it the way a leader whose
@@ -1170,6 +1199,21 @@ impl FaultInjection {
             .iter()
             .map(|state| state.test_probe.clone())
             .collect()
+    }
+
+    /// What `node`'s log retention has done since the node started: its wakes after the first pass,
+    /// and its measurements of the covered log.
+    pub fn consensus_retention_counts(
+        &self,
+        node: &ClusterNodeName,
+    ) -> nervix_consensus::RetentionCounts {
+        use meticulous::OptionExt as _;
+        let state = self
+            .inner
+            .consensus_probes
+            .get(node)
+            .verified("the harness registered this node before observing its retention");
+        state.test_probe.retention_counts()
     }
 
     pub fn consensus_observer(&self, node: &ClusterNodeName) -> nervix_consensus::Observer {
@@ -1390,11 +1434,6 @@ impl FaultInjection {
         self.inner
             .stale_owner_buffer_drain_reports
             .insert((domain, node), ());
-    }
-
-    /// Forces the next domain drain to time out after the durable pause has engaged.
-    pub fn force_next_domain_drain_timeout(&self, domain: DomainName) {
-        self.inner.forced_domain_drain_timeouts.insert(domain, ());
     }
 
     pub fn drop_transaction_bindings_on(&self, node_id: ClusterNodeName) {
@@ -2253,13 +2292,6 @@ impl FaultInjection {
         self.inner
             .stale_owner_buffer_drain_reports
             .contains_key(&(domain.clone(), node.clone()))
-    }
-
-    pub(crate) fn take_forced_domain_drain_timeout(&self, domain: &DomainName) -> bool {
-        self.inner
-            .forced_domain_drain_timeouts
-            .remove(domain)
-            .is_some()
     }
 
     /// Consumes an armed listener failure for `node_id` at its next HTTPS listener installation.

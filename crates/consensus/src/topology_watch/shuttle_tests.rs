@@ -159,8 +159,13 @@ impl TopologyObservations for Observations {
     }
 
     fn complete_shows_server(&self) -> bool {
-        let server = self.server.borrow().clone();
-        *self.complete.borrow() == server
+        let complete = self.complete.borrow().clone();
+        complete == *self.server.borrow()
+    }
+
+    fn see_complete_show_server(&mut self) -> bool {
+        let complete = self.complete.borrow_and_update().clone();
+        complete == *self.server.borrow_and_update()
     }
 }
 

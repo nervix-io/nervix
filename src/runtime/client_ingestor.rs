@@ -14,7 +14,7 @@
 //! Each client ingestor this node executes has one endpoint task. It owns every attachment, the
 //! batches each queued, the round-robin order among them, and how many admitted batches still
 //! await their acknowledgement, which it awaits itself. Nothing else mutates that state, so nothing
-//! locks it: producers, the admission worker, the quiesce watch and lifecycle changes all reach it
+//! locks it: producers, request intake, the quiesce watch and lifecycle changes all reach it
 //! through its command channel, in the order they sent their commands.
 //!
 //! The endpoint task outlives one execution of its ingestor. An alteration that restarts the
@@ -22,14 +22,14 @@
 //! execution is installed; one that changes the contract, a new domain generation, and the end of
 //! the ingestor on this node all end the attachments with the reason that applies.
 //!
-//! One execution admits one batch at a time through its admission worker, which validates the
+//! One execution admits one batch at a time through the connector's request intake, which validates the
 //! batch, gives it one tracked ACK root, and dispatches it through the ingestor's filter and
 //! routes. The window bounds how many admitted batches may await their acknowledgement across
 //! every producer, so attaching another producer never widens it.
 //!
 //! An ingestor that writes `RATE LIMIT` gives its execution one allowance, which the admission
-//! worker owns and charges for every batch before decoding it, whichever producer sent it. A batch
-//! the allowance has no room for waits in the worker, the batches behind it wait in the endpoint's
+//! intake owns and charges for every batch before decoding it, whichever producer sent it. A batch
+//! the allowance has no room for waits in intake, the batches behind it wait in the endpoint's
 //! queue, and producers are told admission is open throughout, since sending again would not help.
 //! A batch no allowance can ever admit is answered `processing_failed` with cause `rejected`.
 
@@ -50,16 +50,22 @@ use std::num::NonZeroU32;
 use bytes::Bytes;
 use futures_util::{future::BoxFuture, stream::FuturesUnordered};
 use indexmap::IndexMap;
-use nervix_connector::{IngestMetadataRow, physical_time::actual_utc_now};
+use nervix_connector::{
+    IngestMetadataRow, IngestorConnector, IngestorHost, IngestorResult,
+    physical_time::actual_utc_now,
+};
 use nervix_models::{
     ClientAttachmentId, ClientEndpointContract, ClientOutcomeUncertainty, ClientProcessingFailure,
     ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
     ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy, ClientProducerRefusal,
-    ClientSubmissionOutcome, ClientSubmissionRefusal, SchemaField, UserName,
+    ClientSubmissionOutcome, ClientSubmissionRefusal, IngestorEntityKind, SchemaField, UserName,
 };
 use nervix_primitives::{sync::atomic::AtomicU64, time::uuid_v7};
 
-use super::*;
+use super::{
+    ingestors::connector::{IngestorInstance, RuntimeIngestorHostSpec, StartedIngestor},
+    *,
+};
 use crate::runtime_schema::{ClientBatchLimits, IpcMessages};
 
 #[cfg_attr(
@@ -273,25 +279,41 @@ pub(in crate::runtime) struct ClientExecution {
     fields: Vec<SchemaField>,
     window: NonZeroUsize,
     policy: ClientProducerPolicy,
-    /// The admission worker of this execution. It takes one batch at a time.
+    /// The request intake of this execution. It takes one batch at a time.
     jobs: mpsc::Sender<AdmissionJob>,
 }
 
-/// Everything the admission worker of one execution dispatches through.
-pub(in crate::runtime) struct ClientIntake {
-    pub(in crate::runtime) handles: IngestTaskHandles,
-    pub(in crate::runtime) runtime: Runtime,
-    pub(in crate::runtime) domain: DomainName,
-    pub(in crate::runtime) ingestor: IngestorName,
-    pub(in crate::runtime) schema: Arc<CompiledSchema>,
-    pub(in crate::runtime) timestamp_source: Option<IngestTimestampSource>,
-    pub(in crate::runtime) output_routes: Arc<BoundIngestorRoutes>,
-    pub(in crate::runtime) filter_where: Option<CompiledProgramWithMaterializedInterest>,
-    pub(in crate::runtime) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
-    pub(in crate::runtime) metrics: MessageMetricsHandle,
-    pub(in crate::runtime) quiesce: Arc<IngestorQuiesceControl>,
-    pub(in crate::runtime) trackers: IngestorAckRootTrackers,
-    pub(in crate::runtime) ack_timeout: Duration,
+/// The in-server connector's declared input and the execution its producers will attach to.
+pub(super) struct ClientProducerConnectorPlan {
+    pub(super) plan: ClientIngestorStartPlan,
+    pub(super) generation: u64,
+}
+
+/// A client producer ingestor opened by the request connector composer.
+pub(super) struct ClientProducerConnector(ClientProducerConnectorPlan);
+
+impl IngestorConnector for ClientProducerConnector {
+    const KIND: IngestorEntityKind =
+        IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer);
+    type Plan = ClientProducerConnectorPlan;
+
+    async fn open(
+        plan: Self::Plan,
+        _host: &IngestorHost,
+        _instance_index: u64,
+    ) -> IngestorResult<Self> {
+        Ok(Self(plan))
+    }
+}
+
+/// Validates a client request's Arrow data and submits it to the host's request intake.
+struct ClientIntake {
+    runtime: Runtime,
+    request: RequestIntake,
+    schema: Arc<CompiledSchema>,
+    ack_timeout: Duration,
+    /// This execution's allowance admits each batch before decoding it.
+    allowance: Option<UnitAllowance>,
 }
 
 /// Whether an execution may admit a batch right now, as its quiesce publication decides.
@@ -565,7 +587,7 @@ struct EndedAttachment {
 
 /// The batch an endpoint handed its admission worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct WorkerBatch {
+struct HandedOffBatch {
     attachment: ClientAttachmentId,
     submission: ClientSubmissionId,
 }
@@ -586,7 +608,7 @@ struct Endpoint {
     /// Admitted batches still awaiting their acknowledgement, and the batch the worker holds.
     window_used: usize,
     /// The batch handed to the worker and not reported yet.
-    in_worker: Option<WorkerBatch>,
+    in_intake: Option<HandedOffBatch>,
     series: ClientIngestorSeries,
     gauges: Arc<PublishedClientGauges>,
     /// The counts last published, so a command that changes none of them publishes nothing.
@@ -594,6 +616,29 @@ struct Endpoint {
 }
 
 impl Runtime {
+    /// Subscribes to this node's client endpoints starting to execute. Subscribe before reading
+    /// [`Self::executes_client_ingestor`] or [`Self::executes_client_emitter`], so a start between
+    /// the read and the wait wakes it.
+    pub(crate) fn subscribe_client_endpoint_starts(&self) -> watch::Receiver<()> {
+        self.inner.client_endpoint_starts.subscribe()
+    }
+
+    /// Whether this node executes `ingestor` of `domain` as a client ingestor now, so that a
+    /// producer opened on it from now on finds its execution installed.
+    pub(crate) fn executes_client_ingestor(
+        &self,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+    ) -> bool {
+        let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone());
+        if !self.inner.client_ingestors.contains_key(&key) {
+            return false;
+        }
+        self.inner
+            .ingestors
+            .contains_key(&DomainNodeUnitRef::single(key))
+    }
+
     /// Attaches one producer to a client ingestor this node executes. Attaching reserves no memory:
     /// each batch is charged under the credit granted for it before its client may send it.
     ///
@@ -670,126 +715,6 @@ impl Runtime {
         })
     }
 
-    /// Starts a client ingestor's execution on this node: its admission worker and the watch that
-    /// tells its endpoint when admission opens or stops. The endpoint task is created the first
-    /// time its ingestor starts here and kept across restarts.
-    pub(in crate::runtime) fn host_client_ingestor(
-        &self,
-        ingestor: &IngestorSpec,
-        plan: &ClientIngestorStartPlan,
-        generation: u64,
-        quiesce: Arc<IngestorQuiesceControl>,
-        dependencies: IngestorDependencies,
-    ) {
-        let IngestorDependencies {
-            routing,
-            handles,
-            output_routes,
-            filter_where,
-            rate_limit,
-            parametrized_templates,
-            metrics,
-        } = dependencies;
-        let domain = &ingestor.domain;
-        // The execution's allowance starts full when the execution starts, and its counters exist
-        // at zero from then on.
-        let allowance = match rate_limit {
-            Some(bound) => {
-                let dispatcher = self.inner.remote_dispatcher.load();
-                let counters = self.inner.metrics.ingestor_rate_limit_counters(
-                    domain,
-                    &ingestor.name,
-                    Unit::SINGLE,
-                    dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
-                    ingestor.declared_input.entity_kind(),
-                );
-                Some(UnitAllowance::start(
-                    bound,
-                    RateLimitReporting {
-                        runtime: self.clone(),
-                        domain: domain.clone(),
-                        ingestor: ingestor.name.clone(),
-                        routing,
-                        metadata: output_routes.metadata.clone(),
-                        counters,
-                    },
-                ))
-            }
-            None => None,
-        };
-        let parametrized_runtime = self.start_parametrized_entrypoint_runtimes(
-            domain,
-            &ModelName::from(&ingestor.name),
-            parametrized_templates,
-        );
-        let readiness = self.prepare_ingestor_readiness(domain, &ingestor.name, Unit::SINGLE);
-        let (shutdown_tx, _) = watch::channel(false);
-        let (jobs, job_receiver) = mpsc::channel(CLIENT_INTAKE_JOB_CAPACITY);
-        let execution = Arc::new(ClientExecution {
-            contract: plan.contract,
-            generation,
-            fields: plan.fields.clone(),
-            window: plan.window_size(),
-            policy: plan.policy,
-            jobs,
-        });
-        let commands = self.client_ingestor_endpoint(domain, &ingestor.name);
-        let intake = ClientIntake {
-            handles,
-            runtime: self.clone(),
-            domain: domain.clone(),
-            ingestor: ingestor.name.clone(),
-            schema: plan.schema.clone(),
-            timestamp_source: ingestor.timestamp_source.clone(),
-            output_routes,
-            filter_where,
-            parametrized_senders: parametrized_runtime.senders.clone(),
-            metrics,
-            quiesce: quiesce.clone(),
-            trackers: self.ingestor_ack_root_trackers(domain, &ingestor.name, Unit::SINGLE),
-            ack_timeout: plan.policy.ack_timeout,
-        };
-        if commands.send(EndpointCommand::Install(execution)).is_err() {
-            debug!(
-                domain = domain.as_str(),
-                ingestor = ingestor.name.as_str(),
-                "a client ingestor's endpoint ended while its execution was installed"
-            );
-        }
-        // Both start after the installation was sent, so the endpoint applies it before the
-        // intake watch's first report and before any admission report of the new worker.
-        let worker = AdmissionWorker {
-            intake,
-            allowance,
-            mailbox: WorkerMailbox {
-                jobs: job_receiver,
-                reports: commands.clone(),
-                shutdown: shutdown_tx.subscribe(),
-            },
-        };
-        let worker = nervix_primitives::task::spawn(worker.run());
-        let watcher = nervix_primitives::task::spawn(watch_client_intake(
-            quiesce,
-            commands.clone(),
-            shutdown_tx.subscribe(),
-        ));
-        readiness.mark_ready();
-        info!(
-            domain = domain.as_str(),
-            ingestor = ingestor.name.as_str(),
-            "started client ingestor"
-        );
-        self.inner.ingestors.insert(
-            ingestor.runtime_key(),
-            IngestorRuntime {
-                shutdown: StdArc::new(shutdown_tx),
-                parametrized: parametrized_runtime.runtimes,
-                tasks: vec![worker, watcher],
-                domain_offsets: None,
-            },
-        );
-    }
-
     /// The commands of the endpoint task of a client ingestor, starting the task if this node has
     /// none for it yet.
     fn client_ingestor_endpoint(
@@ -815,7 +740,7 @@ impl Runtime {
             attachments: IndexMap::with_hasher(RandomState::default()),
             cursor: 0,
             window_used: 0,
-            in_worker: None,
+            in_intake: None,
             series: self.inner.metrics.client_ingestor_series(domain, ingestor),
             gauges: gauges.clone(),
             published: ClientIngestorGauges::default(),
@@ -963,6 +888,89 @@ impl Runtime {
             return None;
         }
         Some(ClientProducerEndReason::Relocated)
+    }
+}
+
+impl IngestorInstance<RuntimeIngestorHostSpec> for ClientProducerConnector {
+    fn start(
+        self: Box<Self>,
+        mut host: RuntimeIngestorHostSpec,
+        shutdown: watch::Receiver<bool>,
+    ) -> StartedIngestor {
+        let allowance = host.start_allowance();
+        let RuntimeIngestorHostSpec {
+            handles,
+            runtime,
+            domain,
+            ingestor,
+            timestamp_source,
+            output_routes,
+            filter_where,
+            metrics,
+            parametrized_senders,
+            quiesce,
+            readiness,
+            connector_host,
+            ..
+        } = host;
+        let Self(ClientProducerConnectorPlan { plan, generation }) = *self;
+        let window = plan.window_size();
+        let (jobs, receiver) = mpsc::channel(CLIENT_INTAKE_JOB_CAPACITY);
+        let execution = Arc::new(ClientExecution {
+            contract: plan.contract,
+            generation,
+            fields: plan.fields,
+            window,
+            policy: plan.policy,
+            jobs,
+        });
+        let commands = runtime.client_ingestor_endpoint(&domain, &ingestor);
+        if commands.send(EndpointCommand::Install(execution)).is_err() {
+            debug!(
+                domain = domain.as_str(),
+                ingestor = ingestor.as_str(),
+                "a client ingestor's endpoint ended while its execution was installed"
+            );
+        }
+        let intake = ClientIntake {
+            runtime,
+            request: RequestIntake {
+                context: IngestGroupContext {
+                    handles,
+                    domain,
+                    ingestor,
+                    timestamp_source,
+                    output_routes,
+                    filter_where,
+                },
+                parametrized_senders,
+                metrics,
+                quiesce: quiesce.clone(),
+            },
+            schema: plan.schema,
+            ack_timeout: plan.policy.ack_timeout,
+            allowance,
+        };
+        let submissions = ClientSubmissions {
+            jobs: receiver,
+            reports: commands.clone(),
+            shutdown: shutdown.clone(),
+        };
+        readiness.mark_ready();
+        let run = Box::pin(async move {
+            let _connector_host = connector_host;
+            let mut requests = std::pin::pin!(intake.run(submissions));
+            let publication = watch_client_intake(quiesce, commands, shutdown);
+            nervix_primitives::select! {
+                () = &mut requests => {}
+                () = publication => requests.await,
+            }
+            readiness.mark_unready();
+        });
+        StartedIngestor {
+            run,
+            endpoint_intake: None,
+        }
     }
 }
 
@@ -1290,10 +1298,10 @@ impl Endpoint {
     /// was therefore taken by a worker whose task ended without finishing its stop, as a panic ends
     /// it, possibly while dispatching it, so whether any of it entered the graph is unknown.
     fn abandon_interrupted_job(&mut self) {
-        let Some(WorkerBatch {
+        let Some(HandedOffBatch {
             attachment,
             submission,
-        }) = self.in_worker.take()
+        }) = self.in_intake.take()
         else {
             return;
         };
@@ -1336,13 +1344,13 @@ impl Endpoint {
             submission,
             result,
         } = report;
-        if self.in_worker
-            == Some(WorkerBatch {
+        if self.in_intake
+            == Some(HandedOffBatch {
                 attachment,
                 submission,
             })
         {
-            self.in_worker = None;
+            self.in_intake = None;
         }
         match result {
             AdmissionResult::Admitted {
@@ -1459,7 +1467,7 @@ impl Endpoint {
 
     /// Hands out one batch, or returns `false` when nothing can be handed out now.
     fn hand_out_one(&mut self, execution: &ClientExecution) -> bool {
-        if self.in_worker.is_none() && self.hand_ready_batch(execution) {
+        if self.in_intake.is_none() && self.hand_ready_batch(execution) {
             return true;
         }
         if self.window_used >= execution.window.get() {
@@ -1543,13 +1551,13 @@ impl Endpoint {
     /// stopped before its execution was uninstalled takes nothing: the batch is refused like any
     /// batch arriving while admission is held, and its slot is returned.
     fn dispatch(&mut self, execution: &ClientExecution, job: AdmissionJob) {
-        let handed = WorkerBatch {
+        let handed = HandedOffBatch {
             attachment: job.attachment,
             submission: job.submission,
         };
         let refused = match execution.jobs.try_send(job) {
             Ok(()) => {
-                self.in_worker = Some(handed);
+                self.in_intake = Some(handed);
                 return;
             }
             Err(mpsc::error::TrySendError::Full(job) | mpsc::error::TrySendError::Closed(job)) => {
@@ -1579,7 +1587,7 @@ impl Endpoint {
             reason = reason.as_ref(),
             "a client ingestor ended a producer"
         );
-        if let Some(held) = self.in_worker
+        if let Some(held) = self.in_intake
             && held.attachment == attachment
         {
             // The worker still reports the batch; its report finds the attachment gone.
@@ -1607,7 +1615,7 @@ impl Endpoint {
             entry.end(&self.series, reason);
         }
         self.window_used = 0;
-        self.in_worker = None;
+        self.in_intake = None;
         self.publish_gauges();
     }
 
@@ -1764,15 +1772,6 @@ async fn watch_client_intake(
     }
 }
 
-/// The task that admits the batches one execution's endpoint hands over, one at a time.
-struct AdmissionWorker {
-    intake: ClientIntake,
-    /// The execution's `RATE LIMIT` allowance, which every batch pays before it is decoded. Absent
-    /// for an ingestor that writes no `RATE LIMIT`.
-    allowance: Option<UnitAllowance>,
-    mailbox: WorkerMailbox,
-}
-
 /// What the allowance decided on one batch.
 enum BatchAllowance {
     /// The allowance admitted the batch, which the worker validates and dispatches.
@@ -1785,21 +1784,23 @@ enum BatchAllowance {
     Stopped,
 }
 
-impl AdmissionWorker {
+impl ClientIntake {
     /// Admits batches until the execution stops, reporting every batch it takes, admitted or
     /// refused.
-    async fn run(mut self) {
+    async fn run(mut self, mut submissions: ClientSubmissions) {
         loop {
             nervix_primitives::task::consume_budget().await;
-            let Some(job) = self.mailbox.next_job().await else {
+            let Some(job) = submissions.next_job().await else {
                 return;
             };
             let attachment = job.attachment;
             let submission = job.submission;
-            let allowance = self.wait_for_allowance(&job).await;
+            let allowance = self
+                .wait_for_allowance(&job, &mut submissions.shutdown)
+                .await;
             let stopped = matches!(allowance, BatchAllowance::Stopped);
             let result = match allowance {
-                BatchAllowance::Admitted => self.intake.admit(job).await,
+                BatchAllowance::Admitted => self.admit(job).await,
                 BatchAllowance::Rejected(rejection) => self.consume_rejected(&rejection).await,
                 BatchAllowance::Refused(refusal) => AdmissionResult::Refused {
                     refusal,
@@ -1812,7 +1813,7 @@ impl AdmissionWorker {
                     detail: None,
                 },
             };
-            let reported = self.mailbox.report(AdmissionReport {
+            let reported = submissions.report(AdmissionReport {
                 attachment,
                 submission,
                 result,
@@ -1821,7 +1822,7 @@ impl AdmissionWorker {
                 return;
             }
             if stopped {
-                self.mailbox.refuse_untaken_jobs();
+                submissions.refuse_untaken_jobs();
                 return;
             }
         }
@@ -1834,7 +1835,11 @@ impl AdmissionWorker {
     /// dispatched. The wait is on the boundary's timer, and the allowance is asked again when it
     /// ends. A stop ends the wait; a quiesce does not, and the fence the worker checks once the
     /// batch is admitted refuses it if a quiesce engaged meanwhile.
-    async fn wait_for_allowance(&mut self, job: &AdmissionJob) -> BatchAllowance {
+    async fn wait_for_allowance(
+        &mut self,
+        job: &AdmissionJob,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> BatchAllowance {
         let Some(allowance) = self.allowance.as_mut() else {
             return BatchAllowance::Admitted;
         };
@@ -1852,9 +1857,9 @@ impl AdmissionWorker {
         };
         let metadata = IngestMetadataRow::headers(&nervix_connector::NoIngestHeaders, &fields);
         let run = ProgramRun {
-            executor: self.intake.runtime.executor(),
+            executor: self.runtime.executor(),
             now: actual_utc_now(),
-            ack_timing: self.intake.handles.remote_ack_timing(),
+            ack_timing: self.request.context.handles.remote_ack_timing(),
         };
         let costs = allowance.costs(run, &[metadata], Some(rows)).await;
         let cost = match costs {
@@ -1863,8 +1868,8 @@ impl AdmissionWorker {
                 .verified("the allowance costs every payload it is given"),
             Err(error) => {
                 debug!(
-                    domain = self.intake.domain.as_str(),
-                    ingestor = self.intake.ingestor.as_str(),
+                    domain = self.request.context.domain.as_str(),
+                    ingestor = self.request.context.ingestor.as_str(),
                     error = %format_args!("{error:#}"),
                     "a client batch could not be costed for its RATE LIMIT allowance"
                 );
@@ -1889,8 +1894,8 @@ impl AdmissionWorker {
                 Ok(decision) => decision,
                 Err(error) => {
                     debug!(
-                        domain = self.intake.domain.as_str(),
-                        ingestor = self.intake.ingestor.as_str(),
+                        domain = self.request.context.domain.as_str(),
+                        ingestor = self.request.context.ingestor.as_str(),
                         error = %format_args!("{error:#}"),
                         "a client batch could not be admitted through its RATE LIMIT allowance"
                     );
@@ -1918,18 +1923,18 @@ impl AdmissionWorker {
                 allowance.record_hold_started();
             }
             // A stop an earlier wait already saw on this receiver changes it no more.
-            if *self.mailbox.shutdown.borrow() {
+            if *shutdown.borrow() {
                 break BatchAllowance::Stopped;
             }
             // The deadline is the boundary's timer; once it passes, the allowance is asked again.
             let changed = nervix_primitives::declare_timer!(
                 pacing,
                 "Hold a client batch until its allowance returns",
-                timeout_at(until, self.mailbox.shutdown.changed())
+                timeout_at(until, shutdown.changed())
             )
             .await;
             if let Ok(changed) = changed
-                && (changed.is_err() || *self.mailbox.shutdown.borrow())
+                && (changed.is_err() || *shutdown.borrow())
             {
                 break BatchAllowance::Stopped;
             }
@@ -1945,11 +1950,8 @@ impl AdmissionWorker {
     /// that fails at once. Under a quiesce the batch is refused instead and charged nothing, since
     /// its producer sends it again once admission reopens.
     async fn consume_rejected(&self, rejection: &RateLimitRejection) -> AdmissionResult {
-        let (root, completion) = match self
-            .intake
-            .quiesce
-            .track_client_batch(&self.intake.trackers)
-        {
+        let trackers = self.request.context.handles.ack_root_trackers();
+        let (root, completion) = match self.request.quiesce.track_client_batch(trackers) {
             Ok(tracked) => tracked,
             Err(refusal) => {
                 return AdmissionResult::Refused {
@@ -1977,20 +1979,20 @@ impl AdmissionWorker {
         root.no_ack(format!("rate limit rejection {rejection}"));
         AdmissionResult::Admitted {
             completion,
-            ack_timeout: self.intake.ack_timeout,
+            ack_timeout: self.ack_timeout,
         }
     }
 }
 
 /// The admission worker's side of its endpoint: the batch handed over, one at a time, the reports
 /// sent back, and the signal that stops the execution.
-struct WorkerMailbox {
+struct ClientSubmissions {
     jobs: mpsc::Receiver<AdmissionJob>,
     reports: mpsc::UnboundedSender<EndpointCommand>,
     shutdown: watch::Receiver<bool>,
 }
 
-impl WorkerMailbox {
+impl ClientSubmissions {
     /// The next batch handed over, or `None` once the execution stops. A stopping worker first
     /// refuses the batch it was handed and never took.
     async fn next_job(&mut self) -> Option<AdmissionJob> {
@@ -2067,7 +2069,8 @@ impl ClientIntake {
                 };
             }
         };
-        let (root, completion) = match self.quiesce.track_client_batch(&self.trackers) {
+        let trackers = self.request.context.handles.ack_root_trackers();
+        let (root, completion) = match self.request.quiesce.track_client_batch(trackers) {
             Ok(tracked) => tracked,
             Err(refusal) => {
                 return AdmissionResult::Refused {
@@ -2076,30 +2079,23 @@ impl ClientIntake {
                 };
             }
         };
+        let batch = ClientBatchDispatch {
+            user: &job.user,
+            batch,
+            payload_bytes,
+            acks: root.attached(),
+            ingested_at: actual_utc_now(),
+        };
         let dispatched = self
-            .runtime
-            .dispatch_client_batch(ClientBatchDispatch {
-                user: &job.user,
-                handles: &self.handles,
-                domain: &self.domain,
-                ingestor: &self.ingestor,
-                timestamp_source: self.timestamp_source.as_ref(),
-                output_routes: &self.output_routes,
-                filter_where: self.filter_where.as_ref(),
-                parametrized_senders: &self.parametrized_senders,
-                metrics: &self.metrics,
-                batch,
-                payload_bytes,
-                acks: root.attached(),
-                ingested_at: actual_utc_now(),
-            })
+            .request
+            .dispatch_client_batch(&self.runtime, batch)
             .await;
         match dispatched {
             Ok(()) => root.ack_success(),
             Err(error) => {
                 debug!(
-                    domain = self.domain.as_str(),
-                    ingestor = self.ingestor.as_str(),
+                    domain = self.request.context.domain.as_str(),
+                    ingestor = self.request.context.ingestor.as_str(),
                     error = %format_args!("{error:#}"),
                     "a client batch failed after it was admitted"
                 );

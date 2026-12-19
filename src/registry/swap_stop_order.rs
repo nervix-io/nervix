@@ -3,9 +3,10 @@
 //! Layer: decisions.
 //!
 //! - **Owns.** Which ingestors a swap stops before it holds any relay, and the order in which it
-//!   stops the reingestors it replaces or moves, decided from the schedule whose parts it stops.
-//! - **Depends on.** The vocabulary's schedules, the record inputs and outputs of their Models,
-//!   and the relays the swap holds.
+//!   stops the reingestors it replaces or moves, decided from the schedule whose parts it stops. How
+//!   rows travel through one schedule, which every order that follows them reads.
+//! - **Depends on.** The vocabulary's schedules, its one answer to which relays a Model reads and
+//!   writes, and the relays the swap holds.
 //! - **Must not know.** How a part stops, how a relay is held, or which cluster node runs what.
 //!
 //! A swap holds the input relays of every part it replaces until it ends, and a part that stops
@@ -20,11 +21,10 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use nervix_models::{DomainSchedule, IngestorName, ModelKind, NodeRef, RelayName};
-
-use crate::registry::record_flow::RecordFlow;
+use meticulous::OptionExt as _;
+use nervix_models::{DomainSchedule, IngestorName, ModelKind, NodeRef, RelayAccess, RelayName};
 
 /// The order in which one entity swap stops the parts it replaces, so that no stopping part
 /// delivers into a relay the same swap already holds.
@@ -71,6 +71,154 @@ impl SwapStopOrder {
     /// The reingestors the swap replaces or moves, upstream first.
     pub(crate) fn reingestors(&self) -> &[NodeRef] {
         &self.reingestors
+    }
+}
+
+/// How rows travel through one schedule: the relays each node reads rows from, and every way it
+/// writes rows into one, each with the relays whose rows it carries there. A read of a relay's
+/// materialized state carries no rows, so it is not a record input: the node that reads state never
+/// holds back the relay it reads.
+pub(super) struct RecordFlow<'schedule> {
+    nodes: BTreeMap<NodeRef, RelayAccess<'schedule>>,
+}
+
+impl<'schedule> RecordFlow<'schedule> {
+    pub(super) fn of(schedule: &'schedule DomainSchedule) -> Self {
+        let mut nodes = BTreeMap::new();
+        for node in schedule.nodes.values() {
+            nodes.insert(node.identity(), node.config.relay_access());
+        }
+        Self { nodes }
+    }
+
+    /// What `node`, one of this schedule's, reads and writes.
+    pub(super) fn access(&self, node: &NodeRef) -> &RelayAccess<'schedule> {
+        self.nodes
+            .get(node)
+            .verified("every node an order of this flow names is a node of its schedule")
+    }
+
+    /// Every relay rows travel on from into one of `held`, through any number of nodes, and `held`
+    /// itself. A node that waits to deliver takes nothing more in, so every relay it takes its work
+    /// from counts, whichever rows it waits to deliver.
+    pub(super) fn relays_leading_into<'a>(
+        &'a self,
+        held: &'a [RelayName],
+    ) -> BTreeSet<&'a RelayName> {
+        let mut leading = held.iter().collect::<BTreeSet<_>>();
+        for node in self.upstream_first().iter().rev() {
+            let access = self.access(node);
+            let delivers = access
+                .writes
+                .iter()
+                .any(|write| leading.contains(write.relay));
+            if delivers {
+                leading.extend(access.intake());
+            }
+        }
+        leading
+    }
+
+    /// Every node whose rows reach one of `held`: a node that delivers into one of them, and every
+    /// node that delivers rows to such a node, through any number of relays and nodes.
+    fn nodes_reaching(&self, held: &[RelayName]) -> BTreeSet<NodeRef> {
+        /// A node that delivers into one relay, with the inputs whose rows it carries there.
+        struct Writer<'a> {
+            node: &'a NodeRef,
+            carries: &'a [&'a RelayName],
+        }
+
+        let mut writers = BTreeMap::<&RelayName, Vec<Writer<'_>>>::new();
+        for (node, access) in &self.nodes {
+            for write in &access.writes {
+                writers.entry(write.relay).or_default().push(Writer {
+                    node,
+                    carries: &write.carries,
+                });
+            }
+        }
+        let mut reached_relays = held.iter().collect::<BTreeSet<_>>();
+        let mut pending = held.iter().collect::<Vec<_>>();
+        let mut reaching = BTreeSet::new();
+        while let Some(relay) = pending.pop() {
+            let Some(relay_writers) = writers.get(relay) else {
+                continue;
+            };
+            for writer in relay_writers {
+                reaching.insert(writer.node.clone());
+                for input in writer.carries {
+                    if reached_relays.insert(*input) {
+                        pending.push(*input);
+                    }
+                }
+            }
+        }
+        reaching
+    }
+
+    /// Every node of the schedule, each after every node whose rows reach it or, for a generator,
+    /// the relay it samples, and in node order where rows decide nothing.
+    pub(super) fn upstream_first(&self) -> Vec<NodeRef> {
+        let mut readers = BTreeMap::<&RelayName, Vec<&NodeRef>>::new();
+        for (node, access) in &self.nodes {
+            for relay in access.intake() {
+                readers.entry(relay).or_default().push(node);
+            }
+        }
+        let mut downstream = BTreeMap::<&NodeRef, Vec<&NodeRef>>::new();
+        let mut waiting_on = self
+            .nodes
+            .keys()
+            .map(|node| (node, 0_usize))
+            .collect::<BTreeMap<_, _>>();
+        // The order follows every relay a node writes into, in whichever way and whichever of its
+        // inputs the rows came from: a domain's graph has no loop between nodes, so the order
+        // always exists.
+        for (node, access) in &self.nodes {
+            for write in &access.writes {
+                let Some(relay_readers) = readers.get(write.relay) else {
+                    continue;
+                };
+                for reader in relay_readers {
+                    downstream.entry(node).or_default().push(*reader);
+                    let count = waiting_on
+                        .get_mut(*reader)
+                        .verified("every node that reads rows is a node of the same schedule");
+                    *count = count
+                        .checked_add(1)
+                        .assured("a node waits on fewer edges than a usize counts");
+                }
+            }
+        }
+        let mut ready = BTreeSet::new();
+        for (node, count) in &waiting_on {
+            if *count == 0 {
+                ready.insert(*node);
+            }
+        }
+        let mut order = Vec::with_capacity(waiting_on.len());
+        while order.len() < waiting_on.len() {
+            let node = ready.pop_first().verified(
+                "the registry refuses every loop in a domain's graph before a schedule holds it, \
+                 so a node whose upstream nodes all have their place is always left",
+            );
+            order.push(node.clone());
+            let Some(next) = downstream.get(node) else {
+                continue;
+            };
+            for reader in next {
+                let count = waiting_on
+                    .get_mut(*reader)
+                    .verified("every node that reads rows is a node of the same schedule");
+                *count = count
+                    .checked_sub(1)
+                    .verified("each edge into a reader was counted once above");
+                if *count == 0 {
+                    ready.insert(*reader);
+                }
+            }
+        }
+        order
     }
 }
 

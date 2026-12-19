@@ -24,8 +24,8 @@ Feature: ClickHouse emission
       CREATE CLICKHOUSE TABLE EMITTER readings_out FROM readings TO db TABLE 'binary_values_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES {
-          "sample" = input.sample AS U64, "chunks" = input.chunks,
-          "ratio" = input.ratio AS F64, "sampled_at" = input.sampled_at
+          "sample" = PARSE::< U64 >(input.sample), "chunks" = input.chunks,
+          "ratio" = PARSE::< F64 >(input.ratio), "sampled_at" = input.sampled_at
         }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
@@ -157,7 +157,7 @@ Feature: ClickHouse emission
           'password' = 'nervix',
           'timeout_ms' = '5000'
         };
-        CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications TO clickhouse_client TABLE 'notifications_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "clickhouse_user_id" = input.user_id, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = CASE WHEN NOW() < ('2001-01-01T00:00:00Z' AS DATETIME) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 500 MAX SIZE 1MiB
+        CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications TO clickhouse_client TABLE 'notifications_out_{{test_id}}' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "clickhouse_user_id" = input.user_id, "clickhouse_now" = CAST::< STRING >(NOW()), "clickhouse_action" = CASE WHEN NOW() < (PARSE::< DATETIME >('2001-01-01T00:00:00Z')) THEN LOWER(input.action) ELSE 'physical-time' END } BATCH MAX MESSAGES 500 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """

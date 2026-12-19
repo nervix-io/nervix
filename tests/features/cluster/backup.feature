@@ -124,6 +124,86 @@ Feature: Configuration backup into a public archive
       | 1            |
       | 3            |
 
+  # Each node answers each step of the cut's drain as soon as it reaches it: quiet, its confirming
+  # flush finished, still quiet. The drain poll interval is far longer than the bound, and the bound
+  # stays when the poll interval is gone.
+  @backup_drain_answer
+  Scenario Outline: A quiesced cut of an idle domain is taken as soon as every node confirms it is quiet
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET DOMAIN_DRAIN_POLL_INTERVAL = 1m;
+      CREATE UNPACED DOMAIN {{domain}};
+      START;
+      """
+    Then the current leader node is saved as placeholder "leader"
+    Given the backup cut for domain "{{domain}}" will pause before its capture
+    When the CLI begins backing up "domain {{domain}} --timeout 3m" from node "{{leader}}" into "idle.nvxb" in the background
+    Then within "15s" the backup cut for domain "{{domain}}" reaches its pause
+    When the backup cut pause for domain "{{domain}}" is released
+    Then the background CLI backup finishes
+    And the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @backup_drain_answer
+  Scenario Outline: A quiesced cut is taken as soon as the publish its drain waited for completes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      hold response until released
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET DOMAIN_DRAIN_POLL_INTERVAL = 1m;
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (event_id STRING);
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge backup-held-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT api_client CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM outgoing
+        ATTACHED
+        TO api_client METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And http payload is posted to host "backup-held-{{test_id}}.example.com" path "/events"
+      """
+      [{"event_id":"1"}]
+      """
+    Then HTTP receiver "api" eventually receives at least 1 requests
+    Then the current leader node is saved as placeholder "leader"
+    Given the next domain drain waiting for work in domain "{{domain}}" is observed
+    And the backup cut for domain "{{domain}}" will pause before its capture
+    When the CLI begins backing up "domain {{domain}} --timeout 3m" from node "{{leader}}" into "held.nvxb" in the background
+    Then the domain drain waiting for work in domain "{{domain}}" is observed
+    When HTTP receiver "api" releases its held responses with "respond 204"
+    Then within "10s" of the release the backup cut for domain "{{domain}}" reaches its pause
+    When the backup cut pause for domain "{{domain}}" is released
+    Then the background CLI backup finishes
+    And the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: A quiesced cut leaves another domain and its sessions active
     Given a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
@@ -831,23 +911,16 @@ Feature: Configuration backup into a public archive
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}} --timeout 30s" from node "{{leader}}" into "stateful.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
-    When these Plexus commands are executed on the leader node
-      """
-      SHOW CLUSTER STATUS;
-      """
-    Then the last cluster status owner for scheduled "wasm_processor" "filter_even_rows" is saved as placeholder "wasm_owner"
-    And node "{{wasm_owner}}" observability metric "nervix_branch_evictions_total" with labels eventually reaches at least 2
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="{{wasm_owner}}"
       reason="ttl"
       """
-    And node "{{wasm_owner}}" observability metric "nervix_branches" with labels eventually equals 0
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="{{wasm_owner}}"
       """
     When the CLI backs up "domain {{domain}} --timeout 30s" from node "{{leader}}" into "expired.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"

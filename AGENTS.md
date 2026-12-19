@@ -564,6 +564,13 @@ own contract.
   frequency or disposal.
 - Parametrizer partition ownership, branch membership publication, branch-owned parts and the
   partition invariant. [Branch-Owned Runtime](docs/src/branch-owned-runtime.md)
+- Partition declarations and the partition seed, execution units and the schedule of each unit,
+  inherited Kafka and Pulsar partitions and their grouping, ingestor and emitter instances, record
+  keys and destination partitions, hop correspondence classes, partition epochs, key catalogs and
+  claims, and their failures, guarantees, limits and observability.
+  [Partitioned Branches](docs/src/partitioned-branches.md) How claims publish, wait and recover
+  belongs in [Data-Plane Concurrency](docs/src/data-plane-concurrency.md#partition-transitions-and-key-claims),
+  and placement statements in [Placement Policies](docs/src/placement.md).
 - Expression lowering, semantic catalog and registration, type and sensitivity checking, constant
   folding and expression sharing, compiled programs and prepared artifacts, runtime bridge and
   context, scalar operands, selected-row conditionals, row and batch errors, kernel selection
@@ -631,6 +638,9 @@ own contract.
   complexity count. [Coverage Reports And The Complexity Gate](docs/src/coverage-reports.md)
 - Bolero target registry and documentation-only CI selection.
   [Property Testing And Fuzzing](docs/src/property-testing-and-fuzzing.md)
+- When a decision needs a Kani proof, proof domains and assumptions, full-width and bounded-sequence
+  claims, witnesses, negative qualification, the inventory, runner and evidence reader, the pinned
+  verifier and its upgrade, CI selection and release records. [Kani Proofs](docs/src/kani-proofs.md)
 - Starting, observing, diagnosing and stopping in-process nodes, server processes, scenarios or
   entire runs, harness budgets and their measurements, and suite CI.
   [Integration Test Lifecycle](docs/src/integration-test-lifecycle.md)
@@ -718,8 +728,9 @@ own contract.
   `ARRAY` and `VEC` elements uses named list functions, with distinct names for list/list and
   list/scalar arithmetic. New list functions start with `list_` and have names distinct from
   window aggregates.
-- List element types and containers change through `AS` or `TRY_CAST` with the full target list
-  type. These casts preserve nesting depth. Use `list_reshape` to give a fixed array a new shape
+- List element types and containers change through `CAST`, `TRY_CAST`, `PARSE` or `TRY_PARSE`
+  with the full target list type, written or taken from a declared assignment. Conversions
+  preserve nesting depth. Use `list_reshape` to give a fixed array a new shape
   and `list_flatten` to remove one list level. Expressions share one declared-type grammar.
 - Nullability is part of the type contract: required uninitialized fields are errors, and optional
   uninitialized fields finalize as typed nulls.
@@ -805,9 +816,11 @@ own contract.
 
 ### A branch owns its runtime
 
-A branch owns everything for its key, including its relay parts, processor tasks, route and
-collect buffers, timers, state and metrics. Create and remove them with it. Relays, processors,
-ingestors, emitters and generators are templates that branches instantiate.
+A branch owns its parts: for its key, one part of each relay (with its materialized state),
+processor and generator in its subgraph. Each part owns its own state, buffers, timers and
+metrics. Create and remove them with the branch. Relays, processors and generators are templates
+that branches instantiate; ingestors, reingestors and emitters are the edges of the subgraph and
+are never instantiated per branch.
 
 - Each parametrizer partition is one scheduled unit with one owner node. It alone holds its
   registry, counts its limit and decides creation, draining, eviction and expiry for its own
@@ -839,6 +852,36 @@ examples and ports or migrations never justify an inversion. If a task appears t
 stop before writing it and report to the human directing the session. Record existing inversions
 as ClickUp defects against their repair tasks. Never extend, copy, re-create or cite them as
 precedent.
+
+### Partitioned branches
+
+[Partitioned Branches](docs/src/partitioned-branches.md) owns the partition model.
+
+- The partition count belongs to the parametrizer, so every graph node it divides has the same
+  partitions and partition `p` lines up end to end. Every parametrizer has a count, and one
+  partition is the shape `PARTITIONS 1` writes: it runs as the `Single` unit unparametrized work
+  uses, with no second Model, plan or path.
+- A direct parametrizer places a key by its fingerprint's partition seed. The key-to-partition
+  function of an inherited parametrizer belongs to its external producer: only a transport whose
+  partitions Nervix observes, Kafka and Pulsar, constructs its keys, never a reingestor or a
+  transport without partitions. No route expression chooses a partition.
+- Schedulable state is keyed by execution unit. Every state placement, schedule entry, replication
+  route, handoff, backup section and restore destination names its unit, and branch-local state is
+  never placed, replicated or captured once for a whole graph node.
+- A placement policy applies to a hop only through that hop's unit correspondence class, validated
+  on the winning policy and again on every candidate graph. A domain has no default placement; a
+  `DOMAIN WIDE` rule is an ordinary ranked rule.
+- A broker emitter writes a record key only through `KEY <expression>`. Nothing derives a record
+  key from the branch key: there is no `KEY FROM BRANCH` and no implicit key. `PARTITION FROM
+  BRANCH` selects the destination partition only.
+- A partition count changes only by beginning a partition epoch. In a running domain a key's state
+  reaches another partition only through a per-key claim from the one unit that may hold the key
+  outside its partition, and `ALTER PARAMETRIZER … SET PARTITIONS` is refused until the transition
+  retires. No count change rebuilds the domain.
+- Unqualified, *partition* names a parametrizer partition in Models, statements, messages, metrics
+  and documentation. An external system's own partition is always qualified: a *transport
+  partition*, as in `INSTANCES PER TRANSPORT PARTITION`, or an external partition. *Shard* names
+  an external unit Nervix does not observe, and never a Nervix partition.
 
 ### Materialized state
 
@@ -1309,9 +1352,18 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
   any order. Full effect follows the last adoption, with rollback in reverse. Other prerequisites
   change only by provisioning. Cluster parameters cannot change in a roll. Only prerequisites
   reject incompatible peers. Mixed values in the current shape add no alternate representation.
-- Use the definition's `NAME` for each option. New names take `--<area>-<name>` and the environment
-  twin uses `NERVIX_` plus the name in upper snake case. Expose resolved settings with secrets
-  redacted, including per-node capabilities and committed-versus-running drift.
+- Name each option for what reads it and what it is: its consumer (one service or operation, or
+  `node-` for the node itself), then the transport when the consumer has several, the property, and
+  the direction and unit when the value does not show them, such as
+  `--client-session-grpc-server-https-listen-addr` beside `--endpoint-https-listen-addr`. A protocol
+  or library word alone never names a consumer. A control several services read stays one option
+  named for its actual shared scope, such as `--public-listener-*`, and its help names every
+  consumer. The definition's `NAME`, or the provisioning argument, is the one source of every
+  spelling: the environment twin is `NERVIX_` plus the name in upper snake case, and a cluster
+  parameter's `ALTER CLUSTER SET` keyword is that upper case too. A rename replaces every spelling in
+  one delivery, with no alias. [Option Names](docs/src/node-settings.md#option-names)
+- Expose resolved settings with secrets redacted, including per-node capabilities and
+  committed-versus-running drift.
 - Server command-line, startup settings or initialization changes update the operator's generated
   startup command, chart and example in the same delivery, verified by the server image
   deployment check. [Kubernetes operator](docs/src/installation-kubernetes.md#deployment-qualification)
@@ -1676,14 +1728,15 @@ catalog, count allowance or filename exception substitutes for one.
   which claims no universal ownership proof).
 
 An exception is a reason-bearing expectation on one operation, `expect_lint!` included, and retained
-debt names its repair task; a blanket `allow` and a broad, undocumented, unfulfilled or widened
-expectation fail, and expectations never form a second allowance catalog. Generated reports are
-outputs under `target/`, never enforcement inputs. A new or changed semantic rule ships with allowed
-and rejected compiler fixtures distinguished by the resolved fact, false-positive and false-negative
-controls, precise diagnostic and span assertions, and invalid, unfulfilled and widened-expectation
-checks; source rules also qualify inactive configuration and authored macro fragments, and bounded
-Bolero properties qualify changed source parsing and lossless tooling representations. A replaced
-detector and its numeric entry go at the same cutover.
+debt names its repair task, which passes to another task only with the approval of the human
+directing the session, recorded on both tasks; a blanket `allow` and a broad, undocumented,
+unfulfilled or widened expectation fail, and expectations never form a second allowance catalog.
+Generated reports are outputs under `target/`, never enforcement inputs. A new or changed semantic
+rule ships with allowed and rejected compiler fixtures distinguished by the resolved fact,
+false-positive and false-negative controls, precise diagnostic and span assertions, and invalid,
+unfulfilled and widened-expectation checks; source rules also qualify inactive configuration and
+authored macro fragments, and bounded Bolero properties qualify changed source parsing and lossless
+tooling representations. A replaced detector and its numeric entry go at the same cutover.
 
 ### Analysis toolchain
 
@@ -1715,7 +1768,9 @@ whose cyclomatic complexity exceeds 30 over tracked and newly authored Rust,
 [`non_aws_lc_crypto`](#cryptography) over the product dependency graph, and
 [`branch_inversions`](#a-branch-owns-its-runtime) over the complete checked compiler matrix.
 `timer_expectations` pins the resolved polling waits from that matrix. Removing an expectation
-updates its set and count together with `just ratchet --update`.
+updates its set and count together with `just ratchet --update`. A wait that moves with its owner,
+or whose expectation passes to another task, lists its accepted and new identities under
+`timer_expectation_renames`, keeping its operation and its reason apart from the task it names.
 Its stable source parser sees inactive branches and named or tuple fields; raw identifiers, import
 aliases, qualified paths and conditional documentation attributes are not those facts. CI fails
 when a structural count exceeds `debt-baseline.json`. A change may lower a count, never raise one;
@@ -1828,6 +1883,36 @@ open questions only at the user's request or with their agreement.
   authorizes a test exclusion; [Documentation-only
   selection](docs/src/property-testing-and-fuzzing.md#documentation-only-selection) owns this, and
   `just test-ci-selection` tests it.
+
+### Kani proofs
+
+- A synchronous decision ships with a Kani proof of the production decision when a wrong boundary
+  answer would lose, repeat or hold accepted work, exceed a declared bound, misreport progress,
+  damage accepted bytes, convert a value without its declared rule or confuse two identities, and its
+  full-width or short-sequence inputs are beyond what examples reach. When the verifier cannot
+  reach the decision, move it into a synchronous function beside its owner that the production
+  path calls, preserving its interface, errors and hot-path code; never prove a copy.
+- Register each proof's package, harness, source, solver, budget, bound, assumptions, invariant
+  and witness count in `tests/kani-inventory.toml`. A bounded-sequence claim states its depth,
+  byte lengths, target widths and assumptions; each assumption names the guarantee that justifies
+  it, and each reachable `kani::cover!` witness names a boundary case. Before a proof is accepted,
+  one deliberate error at a time in a disposable copy of its decision fails it; keep the
+  counterexample on the task.
+- Use the pinned verifier through `just install-kani`, `just validate-kani` and
+  `just test-kani [proof-id]`; retain typed results and raw logs under `target/kani/results`. A
+  timeout, unsupported reachable operation, absent witness or missing compiled harness is a failed
+  claim, never a passing skip, and a failure is reproduced from its concrete playback as an owner
+  unit test that fails before the fix.
+- A change to a proved decision, its inputs, its encoding or its invariant updates the harness,
+  its registration and the owning chapter in the same change, runs the affected proofs and carries
+  the `kani` label; removing the decision removes its proof. A changed bound, assumption, witness
+  or budget is a reviewed change of the claim, never a way to pass. CI verifies the complete
+  inventory for a pull request labeled `kani` and judges its run record for the tested revision;
+  release evidence requires that check.
+- Proofs complement owner unit tests, Bolero properties, public scenarios and applicable
+  concurrency checks; they assert nothing about waiting, interleaving, network delivery or physical
+  durability, and a proof's result is never coverage. [Kani Proofs](docs/src/kani-proofs.md) owns
+  applicability, domains, witnesses, qualification, the verifier and its upgrade.
 
 ### Concurrency evidence
 
@@ -2021,15 +2106,6 @@ text calls CRAP a gate; report integrity is mandatory, and the only complexity v
   environment and order. Add and use a focused recipe when needed. Run `just validate` for
   formatting and validation after each development cycle, plus changed or added focused tests.
   `just test` runs the suite and `just test-scenarios --input <feature> ...` selects scenarios.
-- A Kani proof checks a registered, bounded claim on the production decision. Register its
-  package, harness, assumptions, target, invariant and reachable witnesses in
-  `tests/kani-inventory.toml`. Use the pinned verifier through `just install-kani`,
-  `just validate-kani` and `just test-kani [proof-id]`; retain typed results and raw logs under
-  `target/kani/results`. A timeout, unsupported reachable operation, absent witness or missing
-  compiled harness is a failed claim, never a passing skip. CI verifies the complete inventory for
-  a pull request labeled `kani` and judges its run record for the tested revision; release
-  evidence requires that check. Proofs complement owner unit tests, public scenarios and
-  applicable concurrency checks; they do not assert network delivery or physical durability.
 - Run every Rust build, check, lint and test through host-configured kache. Bypassing it
   recompiles cached work and copies artifacts privately. Never unset, clear or override
   `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` or `build.rustc-wrapper` (an empty
@@ -2114,6 +2190,20 @@ and restarts a running Check, so set labels before the run you mean to keep.
   the cache bucket that follows them, in any pull request. When CI malfunctions, it stops, reports
   the evidence to the user and asks for approval; a runner change lands only with the user's
   explicit approval for that change, never inside a feature or a fix.
+- How much work runs at once is policy that only the human directing the session decides, for
+  every local and CI run: the recipe bodies started together, Cargo compiler jobs, test, scenario
+  and runner concurrency, the typed ratchet's configurations and the compiler cache's scheduler
+  settings. An agent never changes or adds a parallelism value or derivation in a workflow, action,
+  Dockerfile, recipe, script, harness default or cache setting on its own initiative, and never
+  inside a change for another purpose. When a run appears to need different parallelism, it stops,
+  reports the evidence (durations, memory peaks, runner-load records, the out-of-memory kill or
+  timeout) to the human and proposes a change to the policy for every run. It proceeds only once the
+  human agrees to that global adjustment; agreement to a temporary, per-job or per-change alignment
+  does not count and is not sought. A concurrency a test's own contract fixes, such as a model
+  checker's serial run, a Turmoil simulation, a Deloxide inventory's declared load or a benchmark's
+  measurement settings, is part of that test, not parallelism policy. `just validate-parallelism`
+  enforces the rule and checks the declarations in `tests/parallelism-contracts.toml`.
+  [How much runs at once](docs/src/developing-nervix.md#how-much-runs-at-once) lists what each place sets today.
 
 ### Finishing a change
 

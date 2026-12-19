@@ -16,8 +16,7 @@ permissions:
   contents: read
 
 env:
-  # Boat machines set en_US.UTF-8, whose collation orders `sort` output differently. Keep the
-  # C.UTF-8 locale of GitHub's runner image, which the scripts and their tests expect.
+  # Keep the C.UTF-8 locale that the scripts and their tests expect.
   LC_ALL: C.UTF-8
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   KACHE_VERSION: "2.5.1"
@@ -25,6 +24,9 @@ env:
   TINYGO_VERSION: "0.41.1"
 
 jobs:
+  # How many recipes and compilers its builds start at once comes from the sizing owner,
+  # scripts/build_parallelism.py, which measures this runner right before each build starts, and
+  # never from this job: a count here is a global decision for the human under AGENTS.md.
   licensing-smoke:
     name: licensing-smoke
     # The runner of the other jobs that build the scenario suite, scenarios-build and
@@ -135,6 +137,11 @@ jobs:
           KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_BUCKET_SECRET_ACCESS_KEY }}
         run: python3 scripts/kache_remote.py start
 
+      - name: Start recording runner load
+        uses: ./.github/actions/runner-load
+        with:
+          phase: start
+
       # The secret reaches only the scenario step, and no step prints it. A fork's pull request
       # receives no secrets, so its run stops here with that reason.
       - name: Production licensing smoke test
@@ -143,6 +150,13 @@ jobs:
         run: |
           just toolchains-install
           just test-licensing-production-smoke
+
+      - name: Publish runner load
+        if: always()
+        uses: ./.github/actions/runner-load
+        with:
+          phase: finish
+          artifact-name: runner-load-licensing-smoke
 
       - name: Publish kache cache
         if: always()

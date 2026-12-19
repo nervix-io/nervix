@@ -60,6 +60,7 @@ port and a time budget, and receives addresses or a typed failure.
 | Each connector crate | Installing the resolver it takes from its host handle at its driver's hook, or resolving and dialling itself; its TLS, framing, protocol handshake, and the error it reports |
 | The host data plane | Retry, acknowledgement, intake, quiesce and shutdown decisions around a connection that could not be opened |
 | `nervix-client-core` | The native session client's resolver and the Tonic connector that dials through it |
+| `nervix-storage-keys` | The resolver of one offline `storage-keys metadata` command, loaded when the first key of a key service needs it, and its installation on that service's Smithy HTTP client and credentials chain |
 
 Connector crates take the resolver from their
 [host handle](./connector-contract.md#host-handles-and-declared-services), so a connector never
@@ -104,6 +105,12 @@ host's files or from the configuration its caller names, and reuses it for the f
 seeds, redirects and reconnects. An owner that already holds a resolver hands its own over
 instead, and the CLI passes its DNS options through. The
 shared C binding always loads the host's `/etc/resolv.conf` and `/etc/hosts`.
+
+An offline `storage-keys metadata` command of the CLI loads one resolver from the same DNS options,
+with the declaration defaults, when the first key of a key service needs it; a command that uses
+only local keys reads neither file. An AWS KMS provider installs it on the Smithy HTTP client that
+carries its AWS KMS requests and every request of its credentials chain, so each of those hosts
+resolves through it. A resolver that cannot be loaded makes the key `source_unreachable`.
 
 ## Node Trace Export
 
@@ -331,10 +338,10 @@ which gossip keeps dialling at the addresses the startup lookup produced.
 [Where The Interconnect Resolves](./interconnect.md#where-the-interconnect-resolves) describes
 both. No path writes a resolved address into its configuration, a plan, a Model or persisted state,
 so a service can move to new addresses without an alteration.
-A captured backup-section opening has no deadline of its own once its cut has ended: it waits for
-the owner for as long as the owner lives, and asks again after the backup retry interval while the
-owner refuses it for request capacity. Pool connection lookups retain their five-second attempt
-budget; the opening and stream ownership are described in [Membership, Consensus, And Bulk Transfer](./interconnect.md#membership-consensus-and-bulk-transfer).
+After a backup cut, opening a section waits for connection and request capacity for as long as its
+owner remains live. Pool connection lookups retain their five-second attempt budget.
+[Membership, Consensus, And Bulk Transfer](./interconnect.md#membership-consensus-and-bulk-transfer)
+
 Consensus data setup shares one `--raft-append-idle-bound` deadline, five seconds by default,
 between an initial management-prefix check and replication-stream admission, including any
 connection lookup either needs. Caller-supplied
@@ -691,10 +698,11 @@ Nervix does not guarantee:
 A node that loads its resolver logs at `info`:
 
 ```text
-loaded the name resolver configuration resolver_configuration=/etc/resolv.conf hosts_file=/etc/hosts name_servers=ResolverConfiguration
+loaded the name resolver configuration dns_resolver_config=/etc/resolv.conf dns_hosts_file=/etc/hosts dns_name_server=ResolverConfiguration
 ```
 
-`name_servers` reads `Explicit([...])` with the servers `--dns-name-server` named. A line of the
+Each key is the name of the option its value comes from. `dns_name_server` reads
+`Explicit([...])` with the servers `--dns-name-server` named. A line of the
 resolver configuration that could not be read is logged at `warn` as
 `ignored a line of the resolver configuration`, with the file and the parser's reason, and a node
 that cannot load its resolver exits with the startup failure [Configuration](#configuration)

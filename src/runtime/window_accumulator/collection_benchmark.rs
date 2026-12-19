@@ -103,9 +103,10 @@ impl WindowCollectionBenchmark {
         );
         let construction = nervix_plexus::parse_route_construction(&set)
             .assured("the benchmark route is valid Plexus");
-        let aggregate = lower_window_assignments(&construction)
-            .assured("the collection route lowers")
-            .inner;
+        let aggregate =
+            lower_window_assignments(&construction, output_schema.arrow_schema().as_ref())
+                .assured("the collection route lowers")
+                .inner;
         let schemas = HashMap::from_iter([
             (from.clone(), Arc::new(input.clone())),
             (to.clone(), Arc::new(output_schema.clone())),

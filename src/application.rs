@@ -60,6 +60,7 @@ pub use cli_values::{HumanBytes, HumanDuration, InternalTransportMode, RefusedCl
 #[cfg(test)]
 use cli_values::{parse_human_bytes, parse_human_duration, parse_trace_sample_ratio};
 use client_consumers::ClientConsumerRouter;
+use client_endpoint_availability::ClientEndpointAvailability;
 use client_producers::ClientProducerRouter;
 use domain_clock::{
     DomainClockAttachmentSenders, DomainClockRetirements, DomainClockTask,
@@ -90,10 +91,6 @@ use nervix_interconnect::{
     DescribeRelayRequest as RemoteDescribeRelayRequest,
     DescribeRelayResponse as RemoteDescribeRelayResponse, DiscardForcedOwnershipRecoveryRequest,
     DomainClockProgressRequest as RemoteDomainClockProgressRequest,
-    DomainDrainStatusRequest as RemoteDomainDrainStatusRequest,
-    DomainDrainStatusResponse as RemoteDomainDrainStatusResponse,
-    EntityDrainStatusRequest as RemoteEntityDrainStatusRequest,
-    EntityDrainStatusResponse as RemoteEntityDrainStatusResponse,
     EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
     EntityGateReleaseResponse as RemoteEntityGateReleaseResponse,
     EntityGateRequest as RemoteEntityGateRequest, EntityGateResponse as RemoteEntityGateResponse,
@@ -142,12 +139,14 @@ mod authentication;
 mod automatic_schedule;
 mod background_task;
 mod backup;
+mod branch_ownership;
 mod cli;
 #[cfg(not(feature = "turmoil"))]
 mod cli_completions;
 mod cli_values;
 mod client_consumers;
 mod client_description;
+mod client_endpoint_availability;
 mod client_link_bounds;
 mod client_producers;
 mod client_traffic;
@@ -160,6 +159,7 @@ mod command_execution;
 mod command_result;
 mod completion;
 mod configured_choices;
+mod continuation_secret;
 mod describe_output;
 mod domain_clock;
 mod domain_lifecycle;
@@ -178,6 +178,7 @@ mod join_supervision;
 mod leader_redirect;
 mod license_description;
 pub mod licensing;
+mod maintenance;
 mod member_probes;
 mod member_runs;
 mod membership_reconciliation;
@@ -204,6 +205,8 @@ pub use nervix_execution::{
 };
 #[cfg(not(feature = "turmoil"))]
 mod process;
+#[cfg(not(feature = "turmoil"))]
+mod process_exit;
 #[cfg(not(feature = "turmoil"))]
 pub use process::run_cli;
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
@@ -539,25 +542,31 @@ impl Application {
             .await
             .change_context(AppError::LoadInterconnectTls)?;
         let interconnect_tls_fingerprint = interconnect_tls_material.fingerprint();
+        let interconnect_identity = TransportIdentity {
+            cluster_id: cluster_id.clone(),
+            node_id: node_id.clone(),
+            advertised_host: interconnect_advertise_addr.host().to_string(),
+            join_terms: settings.join_terms(),
+        };
         let interconnect_tls = interconnect_tls_material
-            .tls_bundle()
+            .tls_bundle(&interconnect_identity)
             .change_context(AppError::LoadInterconnectTls)?;
         if let Some(tracing) = tracing {
             tracing.install_dns(&dns);
         }
         info!(
-            resolver_configuration = %dns_configuration.resolver_configuration.display(),
-            hosts_file = %dns_configuration.hosts_file.display(),
-            name_servers = ?dns_configuration.name_servers,
+            dns_resolver_config = %dns_configuration.resolver_configuration.display(),
+            dns_hosts_file = %dns_configuration.hosts_file.display(),
+            dns_name_server = ?dns_configuration.name_servers,
             "loaded the name resolver configuration"
         );
 
         info!(
-            grpc_mode = grpc_mode.scheme(),
-            grpc_listen_addr = %grpc_listen_addr,
-            grpc_advertise_addr = %grpc_advertise_url,
-            http_listen_addr = %http_listen_addr,
-            https_listen_addr = %https_listen_addr,
+            client_session_grpc_server_transport_mode = grpc_mode.scheme(),
+            client_session_grpc_server_listen_addr = %grpc_listen_addr,
+            client_session_grpc_server_advertise_url = %grpc_advertise_url,
+            endpoint_http_listen_addr = %http_listen_addr,
+            endpoint_https_listen_addr = %https_listen_addr,
             observability_listen_addr = %observability_listen_addr,
             web_console_listen_addr = %web_console_listen_addr,
             interconnect_listen_addr = %interconnect_listen_addr,
@@ -569,14 +578,14 @@ impl Application {
             raft_election_timeout_max = ?raft_timings.election_timeout_max(),
             gossip_interval = ?settings.membership.gossip_interval(),
             clock_skew_tolerance = ?settings.membership.clock_skew_tolerance(),
-            memory = %memory,
-            replica_count,
-            state_snapshot_interval = ?state_snapshot_interval,
+            node_memory_limit = %memory,
+            runtime_state_replica_count = replica_count,
+            runtime_state_snapshot_interval = ?state_snapshot_interval,
             cluster_id,
             %node_id,
-            bootstrap = cluster_bootstrap_host.as_deref().unwrap_or(""),
-            db_path = db_path.display().to_string(),
-            temp_dir = temp_dir.display().to_string(),
+            cluster_bootstrap_host = cluster_bootstrap_host.as_deref().unwrap_or(""),
+            node_data_directory = db_path.display().to_string(),
+            node_temp_directory = temp_dir.display().to_string(),
             resource_max_archive_bytes = resource_store_limits.max_archive_bytes,
             resource_max_extracted_bytes = resource_store_limits.max_extracted_bytes,
             resource_max_file_count = resource_store_limits.max_file_count,
@@ -609,6 +618,7 @@ impl Application {
                     restore_staging_max_bytes,
                     fault_injection: fault_injection.clone(),
                     temp_dir: temp_dir.clone(),
+                    listener_accept_retry_delay: settings.listeners.accept_retry_delay,
                 },
                 runtime_settings,
             );
@@ -669,12 +679,7 @@ impl Application {
 
         let interconnect_result = Transport::bind(
             interconnect_listen_addr,
-            TransportIdentity {
-                cluster_id: cluster_id.clone(),
-                node_id: node_id.clone(),
-                advertised_host: interconnect_advertise_addr.host().to_string(),
-                join_terms: settings.join_terms(),
-            },
+            interconnect_identity.clone(),
             interconnect_tls,
             nervix_interconnect::TransportOptions {
                 accept_retry_delay: settings.listeners.accept_retry_delay,
@@ -799,9 +804,12 @@ impl Application {
             }
         };
         let cluster = Arc::new(cluster);
+        #[cfg(feature = "testing")]
+        fault_injection.register_admission_gossip(node_id.clone(), &cluster);
         let local_health_identity = cluster.local_node_identity().await;
         let application_progress =
             completion::ApplicationProgressState::new(local_health_identity.clone());
+        let completion_exchanges = completion::CompletionExchanges::new();
         let (domain_clock_attachments, mut clock_attachment_installation) =
             domain_clock::DomainClockAttachments::new(application_progress.identity());
         #[cfg(feature = "testing")]
@@ -926,18 +934,13 @@ impl Application {
         // Nothing on this node protects data with these keys yet; its metrics and its reload loop
         // keep the published provider observable and current until that consumer arrives.
         drop(storage_keys.keys);
-        let membership_interval = settings.operational.control_plane.membership_interval();
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
         let health_interval = settings.operational.control_plane.health_probe_interval();
         let leadership_sync_retry = settings.operational.control_plane.leadership_sync_retry();
-        let transaction_sweep_interval = settings
+        let restore_staging_memory_retry = settings
             .operational
             .control_plane
-            .transaction_sweep_interval();
-        let restore_staging_interval = settings
-            .operational
-            .control_plane
-            .restore_staging_sweep_interval();
+            .restore_staging_memory_retry_interval();
         let mut background_tasks = Vec::new();
         background_tasks.extend(storage_keys.reload);
         // The node's failure detection, once initialization has started it: the one background task
@@ -991,6 +994,7 @@ impl Application {
             reload_interconnect_tls(
                 interconnect_tls_transport,
                 interconnect_tls_cluster,
+                interconnect_identity,
                 interconnect_tls_paths,
                 interconnect_tls_fingerprint,
                 interconnect_tls_shutdown,
@@ -1010,7 +1014,6 @@ impl Application {
                 local_node: node_id.clone(),
                 standing: join_standing,
                 clock_skew_tolerance: settings.membership.clock_skew_tolerance(),
-                probe_retry_interval: settings.membership.gossip_interval(),
             };
             background_tasks.push(nervix_primitives::task::spawn(supervision.supervise(
                 shutdown.clone(),
@@ -1025,28 +1028,26 @@ impl Application {
                 controller.run(memory_runtime, memory_shutdown).await;
             }));
         }
-        background_tasks.push(membership_reconciliation::spawn(
+        let (membership_task, mut membership_failure) = membership_reconciliation::spawn(
             membership_reconciliation::MembershipReconciliation {
                 cluster: cluster_for_membership_reconcile,
                 administrator: administrator_for_membership_reconcile,
                 proposer: proposer_for_parameter_seeding,
                 shutdown: membership_reconcile_shutdown,
                 allow_bootstrap,
-                startup_delay,
-                membership_interval,
                 parameter_seeds,
+                metrics: runtime.metrics(),
                 fault: fault_injection.clone(),
             },
-        ));
+            shutdown_coordinator.clone(),
+        );
+        background_tasks.push(membership_task);
         let certificates = HttpsListenerCertificates::new(
             &resource_store,
             &fault_injection,
             &cluster,
             outward_tls.clone(),
         );
-        certificates
-            .register_installation_handler(&interconnect)
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
         let events = SessionEvents::new(settings.operational.session.notice_channel_capacity());
         let service = SessionServiceImpl {
             inner: Arc::new(SessionServiceInner {
@@ -1070,12 +1071,15 @@ impl Application {
                 admission_shutdown: shutdown_coordinator.admission_token(),
                 drain_support_shutdown: shutdown.clone(),
                 events: events.clone(),
+                leadership: session::leadership::LeadershipPublication::new(),
                 subscription_interests: SubscriptionInterests::new(
                     cluster.clone(),
                     runtime.metrics(),
                 ),
                 subscription_sampler: SubscriptionSampler::default(),
                 interconnect: interconnect.clone(),
+                drain_peers: Default::default(),
+                completion_exchanges: completion_exchanges.clone(),
                 application_progress: application_progress.clone(),
                 domain_clock_attachments,
                 client_producers: ClientProducerRouter::new(
@@ -1091,6 +1095,11 @@ impl Application {
                     consensus.proposer().local_node_id().clone(),
                     settings.operational.links,
                     client_links,
+                ),
+                client_endpoint_availability: ClientEndpointAvailability::new(
+                    runtime.clone(),
+                    interconnect.clone(),
+                    consensus.proposer().local_node_id().clone(),
                 ),
                 service_tasks: ServiceTasks::default(),
                 authentication_pacing: SessionServiceImpl::new_authentication_pacing(
@@ -1114,17 +1123,45 @@ impl Application {
                 resource_replication_executions: DashMap::with_hasher(RandomState::new()),
                 retained_backups: Default::default(),
                 captured_backup_sections: DashMap::with_hasher(RandomState::new()),
+                backup_stage_additions: watch::channel(0).0,
                 restored_state_uploads: DashMap::with_hasher(RandomState::new()),
                 restore_archives: Default::default(),
+                continuations: crate::state_inspection_cursor::ContinuationSeal::new(
+                    consensus.proposer().local_node_id().clone(),
+                ),
             }),
         };
-        info!(mode = grpc_mode.scheme(), addr = %grpc_listen_addr, "nervix gRPC server listening");
-        info!(addr = %http_listen_addr, "nervix HTTP server listening");
-        info!(addr = %https_listen_addr, "nervix HTTPS server listening");
-        info!(addr = %observability_listen_addr, "nervix observability server listening");
-        info!(addr = %web_console_listen_addr, "nervix web console server listening");
+        service
+            .inner
+            .service_tasks
+            .spawn(session::leadership::observe_leadership(
+                service.inner.leadership.clone(),
+                consensus.proposer(),
+                cluster.clone(),
+            ));
+        info!(
+            client_session_grpc_server_listen_addr = %grpc_listen_addr,
+            client_session_grpc_server_transport_mode = grpc_mode.scheme(),
+            "the client-session gRPC server is listening"
+        );
+        info!(
+            endpoint_http_listen_addr = %http_listen_addr,
+            "the endpoints are listening over HTTP"
+        );
+        info!(
+            endpoint_https_listen_addr = %https_listen_addr,
+            "the endpoints are listening over HTTPS"
+        );
+        info!(
+            observability_listen_addr = %observability_listen_addr,
+            "the observability server is listening"
+        );
+        info!(
+            web_console_listen_addr = %web_console_listen_addr,
+            "the web console is listening over HTTP"
+        );
         if let Some(addr) = web_console_https_listen_addr {
-            info!(addr = %addr, "nervix web console TLS server listening");
+            info!(web_console_https_listen_addr = %addr, "the web console is listening over HTTPS");
         }
 
         let listener_shutdown = shutdown_coordinator.admission_token();
@@ -1265,38 +1302,31 @@ impl Application {
         let registry = service.inner.registry.clone();
         #[cfg(feature = "testing")]
         fault_injection.pause_initial_cluster_parameters_if_armed(&node_id).await;
-        let record = loop {
-            nervix_primitives::task::consume_budget().await;
-            let record = if has_bootstrap_candidates {
-                cluster.live_cluster_parameters().await
-            } else {
-                consensus.observer().cluster_parameters()
-            };
-            if let Some(record) = record {
-                preflight::validate_selected_policy(
-                    &record.values,
-                    &node_id,
-                    &capabilities,
-                    &settings.operational,
-                    &db_path,
-                )
-                .change_context(AppError::Preflight)?;
-                break record;
-            }
-            nervix_primitives::expect_lint!(nervix::undeclared_timer, "Startup polls gossip (or consensus) for a cluster parameter record. https://app.clickup.com/t/86bd9guqu", sleep(settings.membership.gossip_interval())).await;
-        };
+        let observer = consensus.observer();
+        let record = membership_reconciliation::wait_for_initial_parameters(
+            &cluster, &observer, has_bootstrap_candidates,
+        ).await?;
+        preflight::validate_selected_policy(
+            &record.values,
+            &node_id,
+            &capabilities,
+            &settings.operational,
+            &db_path,
+        ).change_context(AppError::Preflight)?;
         interconnect.install_cluster_parameters(record.values);
         runtime.install_cluster_parameters(record.values);
         registry.install_cluster_parameters(record.values);
         // Runtime admission waits for the same or a later committed publication before installing
         // the graph; a returning node never runs its stale local policy or schedule.
         runtime.set_construction_parameters(record);
+        let mut committed = observer.subscribe_cluster_parameters();
         loop {
+            nervix_primitives::task::consume_budget().await;
             match service.caught_up_cluster_parameters() {
                 Ok(_) => break,
                 Err(cluster_parameters::ClusterParameterAdmissionError::AwaitingPublication
                     | cluster_parameters::ClusterParameterAdmissionError::AwaitingCatchUp) => {
-                    nervix_primitives::expect_lint!(nervix::undeclared_timer, "Startup polls until applied parameters catch up with the construction record. https://app.clickup.com/t/86bd9guqu", sleep(settings.membership.gossip_interval())).await;
+                    committed.changed().await.change_context(AppError::ClusterParameterSourceStopped)?;
                 }
                 Err(error) => {
                     return Err(Report::new(error).change_context(AppError::InvalidClusterParameters));
@@ -1691,7 +1721,7 @@ impl Application {
             NodeLossJudge {
                 proposer: consensus.proposer(),
                 cluster: cluster.clone(),
-                cadence: health_interval,
+                metrics: runtime.metrics(),
                 shutdown: shutdown.clone(),
             }
             .spawn(),
@@ -1707,7 +1737,6 @@ impl Application {
                 consensus: consensus.observer(),
                 local_node_id: node_id,
                 awaiting_initial_bootstrap_peer: has_bootstrap_candidates,
-                startup_delay,
                 cadence: health_interval,
                 shutdown: shutdown_coordinator.runtime_support_token(),
                 fault_injection: fault_injection.clone(),
@@ -1726,6 +1755,15 @@ impl Application {
             fault_injection.clone(),
             shutdown.clone(),
         ));
+        background_tasks.push(nervix_primitives::task::spawn({
+            let wire = completion::TransportWire::new(
+                interconnect.clone(),
+                consensus.observer(),
+                application_progress.identity(),
+            );
+            let shutdown = shutdown.clone();
+            async move { completion_exchanges.run(wire, shutdown).await }
+        }));
 
         let parameter_events = events.clone();
         let schedule_rx = consensus.observer().subscribe_schedule();
@@ -1743,7 +1781,7 @@ impl Application {
                 schedule_shutdown,
                 schedule_service.inner.runtime_admission.retry_interval(),
             )
-            .run(None, |mut announced_parameters| {
+            .run(Some((&consensus_for_schedule, &cluster_for_schedule)), None, |mut announced_parameters| {
                 let events = &parameter_events;
                 let cluster = &cluster_for_schedule;
                 let consensus = &consensus_for_schedule;
@@ -1786,10 +1824,10 @@ impl Application {
             .register_handler::<nervix_interconnect::DomainClockAttachRequest, _, _>(move |context, request| {
                 let service = clock_attach_service.clone();
                 async move {
-                    let availability = service.inner.cluster.availability_state().await;
                     service.inner.domain_clock_attachments.attach(
-                        context.peer_node_id(), context.peer_process_epoch(), &request,
-                        &availability.live_identities(),
+                        context.peer_node_id(),
+                        context.peer_process_epoch(),
+                        &request,
                     )
                 }
             })
@@ -1825,9 +1863,6 @@ impl Application {
         service
             .register_domain_stop_handlers(&interconnect)
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
-        service
-            .register_entity_drop_handlers(&interconnect)
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
         interconnect
             .register_handler::<PublishResourceReplica, _, _>(move |context, request| {
                 let service = resource_replica_service.clone();
@@ -1856,6 +1891,11 @@ impl Application {
             .inner
             .client_consumers
             .serve_links(&interconnect)
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        service
+            .inner
+            .client_endpoint_availability
+            .serve(&interconnect)
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
         let describe_ingestor_service = service.clone();
         interconnect
@@ -1938,29 +1978,6 @@ impl Application {
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
-        let domain_drain_service = service.clone();
-        interconnect
-            .register_handler::<RemoteDomainDrainStatusRequest, _, _>(move |_context, request| {
-                let service = domain_drain_service.clone();
-                async move {
-                    let result = match service.apply_current_cluster_state().await {
-                        Ok(()) => {
-                            service
-                                .inner
-                                .runtime
-                                .force_flush_domain_if_idle(&request.domain);
-                            Ok(service.local_domain_drain_status(&request.domain))
-                        }
-                        Err(error) => Err(RemoteOperationFailure::failed(
-                            RemoteOperationSubject::domain(&request.domain),
-                            format!("{error:#}"),
-                        )),
-                    };
-                    RemoteDomainDrainStatusResponse { result }
-                }
-            })
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-
         let entity_gate_service = service.clone();
         interconnect
             .register_handler::<RemoteEntityGateRequest, _, _>(move |_context, request| {
@@ -2001,36 +2018,13 @@ impl Application {
         service.register_mqtt_session_retirement_service(shutdown.clone())?;
         service.register_wasm_state_recovery_interconnect_handler()?;
         service.register_partition_transition_handler()?;
+        service.register_branch_ownership_handler()?;
         service.register_stopping_node_drain_handler()?;
         service.register_wasm_state_recovery_coordinator(shutdown.clone());
         service.register_partition_transition_retirement(shutdown.clone());
 
-        let entity_drain_service = service.clone();
-        interconnect
-            .register_handler::<RemoteEntityDrainStatusRequest, _, _>(move |_context, request| {
-                let service = entity_drain_service.clone();
-                async move {
-                    let result = service.local_entity_drain_status(
-                        &request.operation,
-                        &request.domain,
-                        &request.relays,
-                        &request.targets,
-                        request.purpose,
-                        request.round,
-                    );
-                    if let Ok(status) = &result
-                        && (status.buffered_relay_batches != 0
-                            || status.node_work_items != 0
-                            || status.outstanding_acks != 0)
-                    {
-                        service
-                            .inner
-                            .runtime
-                            .force_flush_domain_if_idle(&request.domain);
-                    }
-                    RemoteEntityDrainStatusResponse { result }
-                }
-            })
+        service
+            .register_drain_handler()
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
         let entity_gate_release_service = service.clone();
@@ -2311,70 +2305,38 @@ impl Application {
             move_hold_service.run_recorded_move_hold_ends().await;
         }));
 
-        let transaction_service = service.clone();
-        let transaction_shutdown = shutdown.clone();
+        let leader_maintenance_service = service.clone();
+        let leader_maintenance_shutdown = shutdown.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            let mut observed_leadership = None;
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let is_leader = transaction_service
-                    .inner
-                    .consensus
-                    .current_leader()
-                    .await
-                    .as_ref()
-                    == Some(transaction_service.inner.consensus.local_node_id());
-                if observed_leadership != Some(is_leader) {
-                    transaction_service.inner.transaction_bindings.clear();
-                    let schedule = transaction_service.inner.consensus.current_schedule().await;
-                    match transaction_service
-                        .inner
-                        .registry
-                        .synchronize_cluster_schedule(&schedule)
-                    {
-                        Ok(()) => observed_leadership = Some(is_leader),
-                        Err(error) => {
-                            warn!(
-                                is_leader,
-                                error = %format_args!("{error:#}"),
-                                "failed to synchronize registry after leadership state change"
-                            );
-                            nervix_primitives::select! {
-                                _ = transaction_shutdown.cancelled() => break,
-                                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Checks the leadership and registry again after synchronization failed. https://app.clickup.com/t/86bd9gn2u", sleep(leadership_sync_retry)) => {}
-                            }
-                            continue;
-                        }
-                    }
-                }
-                if is_leader {
-                    transaction_service.reconcile_transactions_once().await;
-                }
-                // A backup archive outlives leadership on the node that assembled it, so every
-                // node releases the archives whose retry validity ended.
-                transaction_service.sweep_retained_backups();
-                transaction_service.sweep_restore_archives();
-                nervix_primitives::select! {
-                    _ = transaction_shutdown.cancelled() => break,
-                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "250 ms poll for leadership change, command and transaction recovery, and five kinds of expiry. https://app.clickup.com/t/86bd9gn2u", sleep(transaction_sweep_interval)) => {}
-                }
-            }
+            maintenance::run_leader_maintenance(
+                leader_maintenance_service,
+                leader_maintenance_shutdown,
+                leadership_sync_retry,
+            )
+            .await;
+        }));
+
+        // A backup archive outlives leadership on the node that assembled it, so every node
+        // releases the archives and stages nothing can take any more.
+        let archive_retention_service = service.clone();
+        let archive_retention_shutdown = shutdown.clone();
+        background_tasks.push(nervix_primitives::task::spawn(async move {
+            maintenance::run_archive_retention(
+                archive_retention_service,
+                archive_retention_shutdown,
+            )
+            .await;
         }));
 
         let restore_maintenance_service = service.clone();
         let restore_maintenance_shutdown = shutdown.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                nervix_primitives::select! {
-                    _ = restore_maintenance_shutdown.cancelled() => break,
-                    _ = restore_maintenance_service.sweep_restore_checkpoint_staging() => {}
-                }
-                nervix_primitives::select! {
-                    _ = restore_maintenance_shutdown.cancelled() => break,
-                    _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Restore checkpoint staging reclamation re-reads consensus retention every second. https://app.clickup.com/t/86bd9gn2u", sleep(restore_staging_interval)) => {}
-                }
-            }
+            maintenance::run_restore_staging_maintenance(
+                restore_maintenance_service,
+                restore_maintenance_shutdown,
+                restore_staging_memory_retry,
+            )
+            .await;
         }));
 
         let clock_authority_service = service.clone();
@@ -2786,6 +2748,7 @@ impl Application {
         // still tracked, so none outlives the runtime.
         shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::ServiceTasks);
         service.inner.service_tasks.wait_stopped().await;
+        service.inner.drain_peers.finish().await;
         // An installation of the committed state that a background or service task, or a request
         // handler, began still runs in a task of the runtime admission, which holds the
         // installation turn until the installation ends. Taking the turn waits for the last one,
@@ -2872,6 +2835,9 @@ impl Application {
             return Err(Report::new(refusal).change_context(AppError::JoinRefused));
         }
         gossip_failure.result()?;
+        if let Ok(failure) = membership_failure.try_recv() {
+            return Err(failure);
+        }
         initialization_result?;
         listeners.result?;
         cluster_shutdown_result?;

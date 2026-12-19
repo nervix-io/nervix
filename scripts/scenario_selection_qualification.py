@@ -66,7 +66,7 @@ def qualify(binary: Path, evidence: Path) -> None:
         for name, selection in cases:
             attempt = evidence / name
             attempt.mkdir()
-            command = [str(binary), *selection, "--concurrency", "1", "--retry", "0", "--suite-budget", "30s"]
+            command = [str(binary), *selection, "--retry", "0", "--suite-budget", "30s"]
             record = {"name": name, "command": command, "passed": False}
             report["controls"].append(record)
             report["counts"]["executed"] += 1

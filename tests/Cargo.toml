@@ -74,6 +74,7 @@ arrow-schema = { workspace = true }
 async-nats = { workspace = true, features = ["nkeys"] }
 aws-config = { workspace = true }
 aws-credential-types = { workspace = true }
+aws-sdk-kms = { workspace = true }
 aws-sdk-sqs = { workspace = true }
 nervix-crypto = { workspace = true }
 nervix-licensing-protocol = { workspace = true }
@@ -113,6 +114,9 @@ iceberg = { workspace = true }
 iceberg-catalog-rest = { workspace = true }
 iceberg-storage-opendal = { workspace = true }
 lapin = { workspace = true }
+# A server process names the harness as its tracer before it executes, so the debugger the harness
+# starts may read the stacks of a process that outstays its exit bound.
+libc = { workspace = true }
 meticulous = { workspace = true }
 mongodb = { workspace = true }
 # This is mysql_async's AWS-LC-backed Rustls feature; do not use default-rustls-ring.
@@ -165,8 +169,6 @@ ort = { workspace = true, features = [
 otel-prost = { workspace = true }
 # The scripted gRPC receiver writes a status with a RetryInfo detail through the crates the OTEL
 # connector reads one with.
-otel-tonic = { workspace = true }
-otel-tonic-types = { workspace = true }
 playwright-rs = { workspace = true }
 prost = { workspace = true }
 pulsar = { workspace = true }
@@ -201,6 +203,7 @@ tokio-tungstenite = { workspace = true, features = ["__rustls-tls", "connect"] }
 tokio-util = { workspace = true, features = ["codec"] }
 toml = { workspace = true }
 tonic = { workspace = true }
+tonic-types = { workspace = true }
 tower-service = { workspace = true }
 tracing = { workspace = true }
 ubyte = { workspace = true }

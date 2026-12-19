@@ -182,20 +182,36 @@ impl PartitionedRelay {
                 "the relay is scheduled as two partition units"
             );
         }
-        let nodes = vec![
-            NodeSchedule::new(Model::Schema(order), other),
-            NodeSchedule::new(Model::Schema(key.clone()), other),
+        let mut parametrizer_node =
             NodeSchedule::new(
                 Model::Parametrizer(CreateParametrizer {
                     labels: Default::default(),
-                    name: parametrizer,
-                    schema: key.name,
+                    name: parametrizer.clone(),
+                    schema: key.name.clone(),
                     ttl: "5m".to_string(),
                     partitions: ParametrizerPartitions::Direct(partitions.count()),
                     max_branches: nonzero_ext::nonzero!(1024u64),
                 }),
                 other,
-            ),
+            )
+            .with_resolved_parametrization(Some(
+                ResolvedParametrization::parametrized(parametrizer, key.clone(), partitions),
+            ));
+        for (index, owner) in owners.into_iter().enumerate() {
+            let partition = u32::try_from(index).assured("the parametrizer has two partitions");
+            assert!(
+                parametrizer_node.placement.place_unit(
+                    Unit::partition(partition),
+                    Some(owner.clone()),
+                    vec![owner.clone()],
+                ),
+                "the parametrizer is scheduled as two partition units"
+            );
+        }
+        let nodes = vec![
+            NodeSchedule::new(Model::Schema(order), other),
+            NodeSchedule::new(Model::Schema(key.clone()), other),
+            parametrizer_node,
             relay,
         ];
         ScheduledDomain::new(self.domain.clone(), nodes, Vec::new())

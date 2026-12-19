@@ -139,11 +139,10 @@ record/frame retention and aggregate retention multipliers, upload, restore and 
 capacities, and the server notice bounds `notice_capacity` and `notice_bytes`. These are local to
 the client process and never sent to the server. The native client's
 `ClientCapabilities::from_options` validates these values and all derived byte bounds once. Retry
-and restoration delays each double within the selected ceiling; neither base can exceed its
-ceiling. A call that is redirected or waits for an election makes at most as many attempts as its
-budget (`retry_timeout`, or `backup_wait_timeout` for a `BACKUP` command) holds waits of
-`retry_backoff`, 1,200 by default for any call other than a `BACKUP`; every wait lasts at least
-`retry_backoff`, so a shorter backoff schedule never runs out of attempts before the call's deadline.
+and restoration delays each double within the selected ceiling. Retry delays pace reconnection,
+transport failures and outcomes for which the server provides no announcement. A request waiting
+for leadership or write readiness resumes as soon as its session announces it, within
+`retry_timeout` or `backup_wait_timeout` for the `BACKUP` command.
 Subscription defaults retain 32 events and one frame per subscription, with four times those bounds
 in total. Upload and restore each queue eight frames by default, and each session's requests queue
 32 frames. The client retains at most 128 unread server notices and 1 MiB of them by default, each
@@ -182,14 +181,27 @@ beneath the client used before it declared them:
 - `remembered_reset_streams` (50) and `reset_stream_duration` (1 second): how many calls the client
   cancelled it remembers at once, and for how long, so that frames the node sent before it learned of
   a cancellation are ignored rather than counted as protocol errors.
+- `data_frame_budget_permille` (500): the framing overhead of small DATA frames one connection may
+  hold unread, in thousandths of `connection_window_bytes`. HTTP/2 flow control counts the bytes
+  DATA frames carry, not the frames, so every nonempty frame shorter than 256 bytes counts its
+  shortfall from 256 until the client reads it, larger frames give budget back, and a node that
+  exceeds the budget is disconnected with `ENHANCE_YOUR_CALM`. A frame the client discards rather
+  than holds, for a call its caller cancelled or whose answer the caller stopped reading, costs the
+  budget nothing, however many arrive. As a share of the window, it lets
+  the node fill any window with frames of the same average size, 256 / (1 + permille / 1000) bytes,
+  about 171 bytes at the default: half the window, 2.5 MiB at the default window.
+- `max_empty_data_frames` (100): how many empty DATA frames that end no call the node may send over
+  the life of one connection, beyond the one each call may receive when it opens and after each
+  nonempty DATA frame, before the client ends the connection with `ENHANCE_YOUR_CALM`.
 - `connection_attempt_delay` (300 milliseconds): when a node's host name has both IPv4 and IPv6
   addresses, how long the attempt to the family the resolver answered first runs before the other
   family is tried too, RFC 8305's Connection Attempt Delay. It takes 10 milliseconds, the shortest
   RFC 8305 permits, through 2 seconds, its maximum.
 
-The header list, send buffer and both reset counts each take every positive 32-bit value, and the
-reset duration the deadline bounds above; a host binding refuses zero, or a value beyond 32 bits,
-before it connects.
+The header list, send buffer, both reset counts, the data frame budget share and the empty frame
+count each take every positive 32-bit value, and the reset duration the deadline bounds above; a
+host binding refuses zero, or a value beyond 32 bits, before it connects. A share whose bytes of
+the connection window do not fit the platform's address space is refused before connecting.
 
 The other transport choices are fixed rather than options, each for the reason given:
 
@@ -290,12 +302,26 @@ domain no longer exists, or because the relay was redefined so that it announces
 subscription ends: `next_subscription()` reports `Ended` with `RelayRemoved` or `RelayChanged` and
 the server's message, exactly as when the server ends a generation, and the client never opens it
 again on its own. When the session refuses it for any other reason, `next_subscription()` reports
-`RestorationFailed` with its `SubscriptionRestorationCause`, the server's message and the wait
-before the next attempt: the session holds a transaction, the statement, name or filter was refused,
-the serving node could not open it now, the session rejected the request without serving it, or the
-attempt failed in the client. The client keeps trying on that session, after a wait that starts at
-`restoration_backoff` and doubles up to `restoration_max_backoff` (one second and thirty seconds by
-default), until the subscription opens, the session ends, or the subscription is deleted.
+`RestorationFailed` with its `SubscriptionRestorationCause`, the server's message and the
+`RestorationWait` the next attempt waits for: the session holds a transaction, the statement, name
+or filter was refused, the serving node could not open it now, the session rejected the request
+without serving it, or the attempt failed in the client. The client keeps trying on that session
+until the subscription opens, the session ends, or the subscription is deleted, and it sends each
+attempt again only once what its wait names has happened:
+
+- `Announcement`: the server registered the refusal and announces when its cause has passed.
+- `TransactionEnd`: the session holds a transaction, and the client waits until the transaction it
+  learned its session holds is no longer active; the wait is over at once when it holds none.
+- `RequestAnswered`: the session already had as many requests in flight as it admits, and the
+  client waits until another of its requests on the session has its terminal reply.
+- `Retry { after }`: nothing announces that the cause has passed, and the client sends the attempt
+  again after `after`. Only these declared retries take the backoff, which starts at
+  `restoration_backoff` and doubles with each declared retry up to `restoration_max_backoff` (one
+  second and thirty seconds by default).
+
+An event that arrives between the refusal and the wait still ends the wait, so a wait never misses
+its event; a burst of them costs at most one more attempt. A wait stops at once when the
+subscription is deleted or the session ends.
 `Client::subscription_lifecycle(&name)` reads the state a subscription is in. `subscribe` and
 `unsubscribe` reopen a closed session like every other call. Deleting a
 subscription that no open session holds, because its session ended or the current session refused to
@@ -458,7 +484,7 @@ match client.next_domain_clock_event().await? {
         println!("{}: session lost; the clock is attached again on the next session", gap.domain)
     }
     DomainClockEvent::RestorationFailed(failure) => {
-        println!("{}: {}; retrying in {:?}", failure.domain, failure.message, failure.retry_after)
+        println!("{}: {}; attaching again {}", failure.domain, failure.message, failure.wait)
     }
 }
 ```
@@ -497,10 +523,14 @@ that answers the attach with the domain not found ends the attachment with `Ende
 would. A node that is still starting answers that attach only once it has installed the cluster's
 committed domains, so a restart never ends an attachment. When the new session refuses that attach
 for any other reason, the event is `RestorationFailed` with its `DomainClockRestorationCause`, the
-server's message and the wait before the client sends the attach again on the same session: the
-session holds a transaction, it rejected the request without serving it, or the attempt failed in
-the client. The wait starts at `restoration_backoff` on each new session and doubles up to
-`restoration_max_backoff`, one second and thirty seconds by default. An attach the session leaves
+server's message and the `RestorationWait` before the client sends the attach again on the same
+session: the session holds a transaction, and the attach waits for `TransactionEnd`; it rejected the
+request because the session had as many requests in flight as it admits, and the attach waits for
+`RequestAnswered`; or it rejected the request for another reason or the attempt failed in the
+client, and the attach waits for a declared `Retry`, which starts at `restoration_backoff` on each
+new session and doubles with each declared retry up to `restoration_max_backoff`, one second and
+thirty seconds by default. A clock's attach is never announced. The wait ends at once when the
+client detaches the clock or the session ends. An attach the session leaves
 unanswered past `request_timeout` ends that session, and the next one attaches the clock again. Waiting for the
 next event reopens a closed session when a followed clock waits for it, including a call already
 waiting when the unanswered attach ends its session; a failure to open one is returned while the
@@ -614,7 +644,11 @@ and one still waiting to be sent as not admitted. `Producer::admission()` tells 
 admitted now and `Producer::end()` how the producer ended: `Closed`, `Ended` with the server's
 reason, or `ReopenRequired`. The same handle restores an attachment after reconnect only when the
 domain generation, endpoint contract, schema, policy and credit grant still match. `connection()`
-reports active, interrupted, restoring, reopen required or closed. A changed or removed endpoint
+reports active, interrupted, restoring, reopen required or closed. A restoration the session
+refuses for now stays restoring and waits as a subscription's does: for the server's announcement
+when the refusal says one follows, for another of its requests to be answered when the session had
+too many in flight, and otherwise for a declared retry of the restoration backoff; closing the
+producer ends that wait at once. A changed or removed endpoint
 requires the application to open another producer. `close` takes the producer by reference and
 releases its attachment from a task of its own, so a caller that stops waiting still releases it;
 a second close, or a close while the producer waits to be restored, returns at once. Dropping a
@@ -666,7 +700,8 @@ stale reference reports `StaleReference`. Reading, receiving, or decoding the ba
 ACK. A server attachment ends with its session or endpoint. Applications using the sample loop
 should handle `ClientError::ConsumerInterrupted` explicitly: the first read after a session loss
 or endpoint relocation returns it, and later reads use a fresh attachment if its generation and
-contract still match. `connection()` reports its current state. A changed or removed endpoint
+contract still match. `connection()` reports its current state; a restoration the session refuses
+for now stays restoring and waits as a producer's does. A changed or removed endpoint
 returns `ClientError::ConsumerReopenRequired` and needs an explicit new open. An old delivery cannot
 ACK through the new attachment; its reference expires,
 and a settlement whose answer was lost returns `ClientError::SettlementUnknown`. The Rust client's
@@ -777,11 +812,11 @@ from that exact terminal outcome rather than from a coincidental progress count,
 as uncertain if `retry_timeout` passes first. A recovered committed operation returns a successful
 `CommandOutcome` containing the retained aggregate quiesce output. A direct `COMMIT` outcome has no
 per-statement `statements`; its message contains only the maximum quiesce level actually executed.
-If a peer briefly has no leader address while an election converges, the client waits and retries
-within `retry_timeout` instead of returning the transient `NotLeader` outcome. An `OutcomeUnknown`
-outcome means the command may have been admitted and its result is not known yet, for example
-because leadership moved while it applied; the client retries it with the same execution reference
-within the same deadline, which recovers the recorded outcome.
+If an election leaves a peer without a usable leader address, the client sends the command again
+when its session announces a usable leader. A leader that regains confirmation it can accept
+writes announces its readiness on the open session. For an `OutcomeUnknown` after a leadership
+loss, the client uses the same notices and execution reference to recover the recorded outcome.
+These waits use the call's deadline.
 
 An explicit attach by another session takes over the binding. Attach to a retained tombstone
 returns an unsuccessful command outcome whose transaction status names `Committed`, `Failed`,

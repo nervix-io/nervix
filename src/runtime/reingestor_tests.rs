@@ -51,17 +51,11 @@ async fn reingestor_parametrized_entrypoint_splits_precomputed_keys_with_arrow_f
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &root_relay,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &root_relay, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
     let template = BranchTemplate {
@@ -137,7 +131,6 @@ async fn reingestor_parametrized_entrypoint_splits_precomputed_keys_with_arrow_f
         IngestorRouteTemplate {
             branch: template,
             ack_boundary: BranchAckBoundary::Reingestor(AckMode::Attached),
-            branch_limit: None,
             flush_policy: RuntimeFlushPolicy::Immediate {
                 minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
             },
@@ -402,17 +395,11 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
         0,
         Vec::new(),
         None,
-        RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+        RelayPartitioning::Whole,
         nervix_primitives::sync::Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &root_relay,
-            Unit::SINGLE,
-            services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &root_relay, Unit::SINGLE, services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let schema = test_schema(&[("tenant", ParseAsType::String), ("value", ParseAsType::U32)]);
     let template = BranchTemplate {
@@ -453,7 +440,6 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
         template: IngestorRouteTemplate {
             branch: template.clone(),
             ack_boundary: BranchAckBoundary::Reingestor(AckMode::Detached),
-            branch_limit: None,
             flush_policy: RuntimeFlushPolicy::Immediate {
                 minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
             },
@@ -497,6 +483,7 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
                 ingestor: &named("tenant_partition"),
                 template: &template,
                 domain_clock: &domain_clock,
+                enforced_stop: None,
             },
             &mut instances,
             prepared,
@@ -543,13 +530,7 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
     let relay = named("tenant_orders");
     let output_services = test_relay_boundary_services();
     let owner_task = runtime
-        .spawn_relay_owner_task(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            output_services.clone(),
-            RelayRetention::default(),
-        )
+        .spawn_relay_owner_task(&domain, &relay, Unit::SINGLE, output_services.clone(), None)
         .expect("a whole relay schedules its single unit");
     let mut output_subscription = output_services.subscription_receiver();
     let schema = test_schema(&[
@@ -628,7 +609,6 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
                 partition_transition: None,
             },
             ack_boundary: BranchAckBoundary::Reingestor(AckMode::Attached),
-            branch_limit: None,
             flush_policy: RuntimeFlushPolicy::Immediate {
                 minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
             },
@@ -1788,7 +1768,7 @@ async fn a_drop_between_an_input_predicates_rejected_rows_releases_them_and_the_
         vm: offloaded_vm_settings(),
         flush: FlushPolicy::Immediate,
         // A row whose user id is zero divides by zero, so the predicate rejects it with an error.
-        filter_where: Some("input.user_id / input.user_id > (0 AS U32)"),
+        filter_where: Some("input.user_id / input.user_id > (CAST::<U32>(0))"),
         ..BufferingReingestorSetup::default()
     });
     let mut events = reingestor.runtime.subscribe_events();
@@ -1828,7 +1808,7 @@ async fn a_drop_between_a_routes_failed_rows_releases_their_shares_and_the_route
         vm: offloaded_vm_settings(),
         flush: FlushPolicy::Immediate,
         // A row whose user id is zero divides by zero, so the route fails it with an error.
-        route: "INHERIT ALL WHERE input.user_id / input.user_id > (0 AS U32)",
+        route: "INHERIT ALL WHERE input.user_id / input.user_id > (CAST::<U32>(0))",
         ..BufferingReingestorSetup::default()
     });
     let mut events = reingestor.runtime.subscribe_events();
@@ -1867,10 +1847,10 @@ async fn a_drop_ends_an_arm_waiting_for_a_data_worker_and_releases_the_routes_ro
         flush: FlushPolicy::Immediate,
         // The route's program runs inline. A row whose user id is zero divides by zero, so the
         // route fails it with an error.
-        route: "INHERIT ALL WHERE input.user_id / input.user_id > (0 AS U32)",
+        route: "INHERIT ALL WHERE input.user_id / input.user_id > (CAST::<U32>(0))",
         // The arm's condition runs behind the data-path semaphore.
         route_arms: Some(FixtureArms {
-            plexus: "ON EVALUATION ERROR WHERE input.user_id = (0 AS U32) LOG",
+            plexus: "ON EVALUATION ERROR WHERE input.user_id = (CAST::<U32>(0)) LOG",
             vm: offloaded_vm_settings(),
         }),
         audit_route: Some("INHERIT ALL"),
@@ -1916,10 +1896,10 @@ async fn a_drop_ends_a_node_arm_waiting_for_a_data_worker_and_releases_the_kept_
         flush: FlushPolicy::Immediate,
         // The predicate's program runs inline. A row whose user id is zero divides by zero, so the
         // predicate fails it with an error, which goes to the reingestor's own arms.
-        filter_where: Some("input.user_id / input.user_id > (0 AS U32)"),
+        filter_where: Some("input.user_id / input.user_id > (CAST::<U32>(0))"),
         // The arm's condition runs behind the data-path semaphore.
         node_arms: Some(FixtureArms {
-            plexus: "ON EVALUATION ERROR WHERE input.user_id = (0 AS U32) LOG",
+            plexus: "ON EVALUATION ERROR WHERE input.user_id = (CAST::<U32>(0)) LOG",
             vm: offloaded_vm_settings(),
         }),
         ..BufferingReingestorSetup::default()
@@ -1963,8 +1943,8 @@ async fn a_drop_ends_a_hand_over_while_a_later_routes_output_waits_and_releases_
         },
         entry_point_capacity: 1,
         // Both routes carry user 3. The other messages still belong to only one route each.
-        route: "INHERIT ALL WHERE input.user_id <= (3 AS U32)",
-        audit_route: Some("INHERIT ALL WHERE input.user_id >= (3 AS U32)"),
+        route: "INHERIT ALL WHERE input.user_id <= (CAST::<U32>(3))",
+        audit_route: Some("INHERIT ALL WHERE input.user_id >= (CAST::<U32>(3))"),
         ..BufferingReingestorSetup::default()
     });
     // A batch nobody takes holds the first route's entry point's one place.

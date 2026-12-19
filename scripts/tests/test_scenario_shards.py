@@ -17,6 +17,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from scripts import build_parallelism
 from scripts import scenario_shards as shards
 
 # Workspace package and target names, as `cargo metadata --no-deps` lists some of them: a package
@@ -240,6 +241,22 @@ class ArchiveTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             return shards.unpack(root, self.archive)
 
+    def test_pack_sizes_stripping_and_compression_separately(self) -> None:
+        strip_size = build_parallelism.RunnerSize(cpus=2, usable_cpus=8, follows_load=True)
+        compression_size = build_parallelism.RunnerSize(cpus=3, usable_cpus=8, follows_load=True)
+        with (
+            mock.patch.object(build_parallelism, "size_runner", side_effect=[strip_size, compression_size]) as size,
+            mock.patch.object(shards, "ThreadPoolExecutor", wraps=shards.ThreadPoolExecutor) as pool,
+            mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as spawn,
+        ):
+            build, packed = self.build()
+        self.assertEqual(size.call_count, 2)
+        self.assertTrue(all(call.kwargs["memory_per_cpu"] > 0 for call in size.call_args_list))
+        pool.assert_called_once_with(max_workers=2)
+        compressor, = [call.args[0] for call in spawn.call_args_list if call.args[0][0] == "zstd"]
+        self.assertIn("-T3", compressor)
+        self.assertEqual(self.unpack(self.shard_checkout(build)), packed)
+
     def test_a_shard_restores_every_packed_file_into_a_checkout_of_the_build_path(self) -> None:
         build, packed = self.build()
         objects = {path.as_posix() for path in shards.coverage_objects(build.root, shards.object_pattern(TARGETS))}
@@ -435,10 +452,19 @@ class RecipeTests(unittest.TestCase):
         directories = re.findall(r'\(coverage_tools_dir / "([a-z-]+)"\)', group)
         self.assertEqual(sorted(directories), ["cli", "deadlock-report", "paced-simulation"])
         self.assertIn("[private, parallel]\ntest-scenarios-coverage-binaries:", self.justfile)
-        self.assertIn('(run-with-jobs "test-scenarios-coverage-binaries" "6")', self.recipe("test-scenarios-coverage-build"))
+        # The builds start together in a run of the sizing owner, which admits each Cargo
+        # invocation when the machine has room for it; no recipe count caps them.
+        self.assertEqual(
+            self.recipe("test-scenarios-coverage-build").strip(),
+            ': (run-with-jobs "test-scenarios-coverage-build-targets" "")',
+        )
+        self.assertEqual(
+            self.recipe("test-scenarios-coverage-build-targets").splitlines()[0],
+            ": build-deps coverage-clean-workspace test-scenarios-coverage-binaries",
+        )
 
     def test_every_binary_a_run_starts_ends_up_beside_the_suite(self) -> None:
-        build = self.recipe("test-scenarios-coverage-build")
+        build = self.recipe("test-scenarios-coverage-build-targets")
         shard = self.recipe("test-scenarios-coverage-shard")
         for binary in ("nervix-cli", "nervix-deadlock-report", "nervix-paced-simulation", "libnervix_client_ffi.so"):
             self.assertIn(f'/llvm-cov-target/debug/{binary}"', shard)

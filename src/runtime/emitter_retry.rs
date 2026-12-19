@@ -78,14 +78,6 @@ impl EmitterBufferedKeepalive {
         }
     }
 
-    pub(super) fn refresh(&mut self, acks: &EmitterAcknowledgements) {
-        if acks.is_empty() {
-            self.clear();
-        } else if self.next.is_none() {
-            self.arm();
-        }
-    }
-
     pub(super) fn clear(&mut self) {
         self.next = None;
     }
@@ -217,19 +209,6 @@ impl EmitterRetrySchedule {
         }
         self.acks.extend(acks);
         if let Some(retry_at) = self.retry_at
-            && self.ack_alive_at.is_none()
-        {
-            self.ack_alive_at = Some(self.next_ack_alive_at(retry_at));
-        }
-    }
-
-    /// Branch retirement replaces the held-work view without moving the physical retry or an
-    /// already armed keepalive beat. Connector-staged work is included by the caller.
-    pub(super) fn replace_acks(&mut self, acks: EmitterAcknowledgements) {
-        self.acks = acks;
-        if self.acks.is_empty() {
-            self.ack_alive_at = None;
-        } else if let Some(retry_at) = self.retry_at
             && self.ack_alive_at.is_none()
         {
             self.ack_alive_at = Some(self.next_ack_alive_at(retry_at));
@@ -884,7 +863,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn buffered_keepalive_preserves_its_beat_and_refreshes_only_surviving_obligations() {
+    async fn buffered_keepalive_preserves_its_beat_and_clears_when_nothing_is_held() {
         let mut keepalive = EmitterBufferedKeepalive::new(SharedRemoteAckTiming::default());
         keepalive.include_batch(&EmitterPublishBatch::from_batch(
             input_batch(),
@@ -908,8 +887,6 @@ mod tests {
             runtime,
             connector: Some(EmitterRecordAcknowledgements::new(staged)),
         };
-        keepalive.refresh(&held);
-        assert_eq!(keepalive.next, beat);
         keepalive.next = Some(
             PhysicalDeadlineCapability::operational()
                 .after(Duration::ZERO)
@@ -936,31 +913,9 @@ mod tests {
         );
         assert!(!keepalive.take_due());
 
-        keepalive.refresh(&EmitterAcknowledgements::default());
+        keepalive.clear();
         assert!(keepalive.next.is_none());
         assert!(!keepalive.take_due());
-    }
-
-    #[nervix_primitives::test]
-    async fn retiring_the_last_branch_ack_keeps_the_physical_retry_deadline() {
-        let (acks, completion) = AckSet::root();
-        let mut retry = EmitterRetrySchedule::new(SharedRemoteAckTiming::default());
-        retry
-            .schedule(Duration::from_secs(60), acks.clone(), false)
-            .assured("a one-minute fixture retry fits the physical clock");
-        let deadline = retry.retry_at;
-        assert!(retry.ack_alive_at.is_some());
-        acks.no_ack("emitter source branch retired");
-        retry.replace_acks(EmitterAcknowledgements::default());
-        assert!(retry.is_active());
-        assert_eq!(retry.retry_at, deadline);
-        assert!(retry.ack_alive_at.is_none());
-        assert!(retry.acks.is_empty());
-        assert!(!retry.retry_is_due());
-        assert_eq!(
-            completion.wait().await,
-            AckOutcome::NoAck("emitter source branch retired".to_string())
-        );
     }
 
     #[nervix_primitives::test]

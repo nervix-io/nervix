@@ -43,7 +43,7 @@ use arrow_cast::{
     cast::{CastOptions, cast_with_options},
     display::FormatOptions,
 };
-use arrow_ord::cmp::{eq, gt, gt_eq, lt, lt_eq, neq};
+use arrow_ord::cmp::{distinct, eq, gt, gt_eq, lt, lt_eq, not_distinct};
 use arrow_schema::{ArrowError, DataType, Field};
 use arrow_select::{
     filter::{FilterBuilder, FilterPredicate, prep_null_mask_filter},
@@ -94,7 +94,7 @@ use crate::{
     },
     regexp::{ActivePattern, BatchPatterns, PatternSource, RegexpCall, RegexpFunction},
     semantics::{
-        ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, FloatClass,
+        ArmExecution, BitwiseOperation, BuiltinLowering, CaseMapping, Equality, FloatClass,
         TemporalArithmetic, Volatility, binary_arm_execution, builtin_arm_execution,
         builtin_semantics_for_lowering, unary_arm_execution,
     },
@@ -1736,30 +1736,6 @@ impl Instruction {
         op: BinaryOp,
         row_errors: &mut RowErrors,
     ) -> error_stack::Result<TypedArray, RuntimeError> {
-        if let BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom = op {
-            let left_operand = registers.any_operand(left)?;
-            let right_operand = registers.any_operand(right)?;
-            // Two present values are distinct exactly where `=` is false, so floats compare by IEEE
-            // 754 here as `=` does, rather than by the total order of the Arrow equality kernel.
-            let equal = match left.ty {
-                RegisterType::Float32 => Comparison::Eq.evaluate(
-                    registers.operand::<Float32Array>(left)?,
-                    registers.operand::<Float32Array>(right)?,
-                ),
-                RegisterType::Float64 => Comparison::Eq.evaluate(
-                    registers.operand::<Float64Array>(left)?,
-                    registers.operand::<Float64Array>(right)?,
-                ),
-                _ => eq(&left_operand, &right_operand)
-                    .map_err(|error| arrow_kernel_error("distinctness eq kernel failed", error))?,
-            };
-            return Ok(TypedArray::Boolean(execute_distinctness(
-                left_operand,
-                right_operand,
-                &equal,
-                op,
-            )));
-        }
         if let Some(arithmetic) = TemporalArithmetic::of(op, left.ty, right.ty) {
             return execute_temporal_arithmetic(
                 registers, left, right, arithmetic, row_errors, self.span,
@@ -1975,42 +1951,15 @@ impl NumericBinary {
             BinaryOp::Mul => Some(Self::Arithmetic(Arithmetic::Mul)),
             BinaryOp::Div => Some(Self::Arithmetic(Arithmetic::Div)),
             BinaryOp::Rem => Some(Self::Arithmetic(Arithmetic::Rem)),
-            BinaryOp::Eq => Some(Self::Comparison(Comparison::Eq)),
-            BinaryOp::NotEq => Some(Self::Comparison(Comparison::NotEq)),
             BinaryOp::Lt => Some(Self::Comparison(Comparison::Lt)),
             BinaryOp::LtEq => Some(Self::Comparison(Comparison::LtEq)),
             BinaryOp::Gt => Some(Self::Comparison(Comparison::Gt)),
             BinaryOp::GtEq => Some(Self::Comparison(Comparison::GtEq)),
-            BinaryOp::And
-            | BinaryOp::Or
-            | BinaryOp::IsDistinctFrom
-            | BinaryOp::IsNotDistinctFrom => None,
+            _ => op
+                .equality()
+                .map(|equality| Self::Comparison(Comparison::for_equality(equality))),
         }
     }
-}
-
-/// `IS DISTINCT FROM`, or `IS NOT DISTINCT FROM` for its negation, over two operands and the
-/// equality `=` found between them.
-///
-/// Two nulls are not distinct, a null and a value are, and two values are distinct exactly where
-/// `equal` is false, so the result is never null. `equal` holds a meaningful bit only where both
-/// operands are present, which is the only place it is read.
-fn execute_distinctness(
-    left: Operand<'_, dyn Array>,
-    right: Operand<'_, dyn Array>,
-    equal: &BooleanArray,
-    op: BinaryOp,
-) -> BooleanArray {
-    let rows = equal.len();
-    let left_present = left.validity(rows);
-    let right_present = right.validity(rows);
-    let both_present = &left_present & &right_present;
-    let both_absent = &!&left_present & &!&right_present;
-    let not_distinct = &(&both_present & equal.values()) | &both_absent;
-    if let BinaryOp::IsDistinctFrom = op {
-        return BooleanArray::new(!&not_distinct, None);
-    }
-    BooleanArray::new(not_distinct, None)
 }
 
 fn execute_integer_binary<T>(
@@ -2140,7 +2089,7 @@ pub(crate) fn unary_constant(
     }
 }
 
-/// Casts a one-row constant with the conversion `AS` applies to a row: the value, or the reason
+/// Converts a one-row constant with the scalar kernel: the value, or the reason
 /// that row fails.
 pub(crate) fn cast_constant(
     value: TypedArray,
@@ -2391,16 +2340,14 @@ fn execute_binary_bool(
             registers.column::<BooleanArray>(right)?,
         )
         .map_err(|error| arrow_kernel_error("boolean or kernel failed", error))?,
-        BinaryOp::Eq => eq(
-            &registers.operand::<BooleanArray>(left)?,
-            &registers.operand::<BooleanArray>(right)?,
-        )
-        .map_err(|error| arrow_kernel_error("boolean eq kernel failed", error))?,
-        BinaryOp::NotEq => neq(
-            &registers.operand::<BooleanArray>(left)?,
-            &registers.operand::<BooleanArray>(right)?,
-        )
-        .map_err(|error| arrow_kernel_error("boolean neq kernel failed", error))?,
+        BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
+            compare_with_arrow_ord(
+                &registers.operand::<BooleanArray>(left)?,
+                &registers.operand::<BooleanArray>(right)?,
+                op,
+                "boolean comparison",
+            )?
+        }
         _ => {
             return Err(Report::new(RuntimeError::InvalidRegisterType {
                 reg: RegisterRef::new(RegisterSpace::Temp, RegisterType::Boolean, 0),
@@ -2418,10 +2365,6 @@ fn compare_with_arrow_ord(
     context: &str,
 ) -> error_stack::Result<BooleanArray, RuntimeError> {
     match op {
-        BinaryOp::Eq => eq(left, right)
-            .map_err(|error| arrow_kernel_error(&format!("{context} eq kernel failed"), error)),
-        BinaryOp::NotEq => neq(left, right)
-            .map_err(|error| arrow_kernel_error(&format!("{context} neq kernel failed"), error)),
         BinaryOp::Gt => gt(left, right)
             .map_err(|error| arrow_kernel_error(&format!("{context} gt kernel failed"), error)),
         BinaryOp::Lt => lt(left, right)
@@ -2435,10 +2378,21 @@ fn compare_with_arrow_ord(
                 message: format!("{context} comparison helper received arithmetic operator {op:?}"),
             }))
         }
-        BinaryOp::And | BinaryOp::Or | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
-            Err(Report::new(RuntimeError::InvalidBatch {
-                message: format!("{context} comparison helper received boolean operator {op:?}"),
-            }))
+        BinaryOp::And | BinaryOp::Or => Err(Report::new(RuntimeError::InvalidBatch {
+            message: format!("{context} comparison helper received boolean operator {op:?}"),
+        })),
+        BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::IsDistinctFrom | BinaryOp::IsNotDistinctFrom => {
+            match op
+                .equality()
+                .verified("this arm matches the four equality operators")
+            {
+                Equality::Equal => not_distinct(left, right).map_err(|error| {
+                    arrow_kernel_error(&format!("{context} eq kernel failed"), error)
+                }),
+                Equality::Unequal => distinct(left, right).map_err(|error| {
+                    arrow_kernel_error(&format!("{context} neq kernel failed"), error)
+                }),
+            }
         }
     }
 }
@@ -2464,8 +2418,7 @@ fn execute_nullif(
         Some(predicate) => predicate,
         None => {
             let left = left.as_array();
-            eq(&left, &right)
-                .map_err(|error| arrow_kernel_error("nullif eq kernel failed", error))?
+            compare_with_arrow_ord(&left, &right, BinaryOp::Eq, "nullif")?
         }
     };
     let output = nullif(left.as_array(), &predicate)
@@ -2632,7 +2585,7 @@ fn execute_builtin(
             &column(0)?,
             &column(1)?,
         )?)),
-        BuiltinLowering::Slice => Ok(execute_list_slice(&column(0)?, count(1)?, count(2)?)?),
+        BuiltinLowering::ListRange => Ok(execute_list_range(&column(0)?, count(1)?, count(2)?)?),
         BuiltinLowering::ListMin => Ok(execute_list_extremum(&column(0)?, ListExtremum::Min)?),
         BuiltinLowering::ListMax => Ok(execute_list_extremum(&column(0)?, ListExtremum::Max)?),
         BuiltinLowering::Mean => Ok(execute_list_mean(&column(0)?, row_errors, span)?),
@@ -3594,7 +3547,7 @@ fn execute_list_overlap(
     Ok(BooleanArray::from(output))
 }
 
-fn execute_list_slice(
+fn execute_list_range(
     input: &TypedArray,
     start: CountOperand<'_>,
     length: CountOperand<'_>,
@@ -3624,7 +3577,7 @@ fn execute_list_slice(
                 let remaining = range.len() - start;
                 let end = start
                     .checked_add(length.min(remaining))
-                    .assured("the slice end is bounded by the list row's length");
+                    .assured("the range end is bounded by the list row's length");
                 Some((start, end))
             }
             _ => None,
@@ -3632,7 +3585,7 @@ fn execute_list_slice(
         let Some((begin, end)) = bounds else {
             validity.push(false);
             identity = false;
-            offsets.push(*offsets.last().verified("slice offsets start at zero"));
+            offsets.push(*offsets.last().verified("range offsets start at zero"));
             continue;
         };
         validity.push(true);
@@ -3640,16 +3593,16 @@ fn execute_list_slice(
         let first = range
             .start
             .checked_add(begin)
-            .assured("the slice start is bounded by the child range");
+            .assured("the range start is bounded by the child range");
         let last = range
             .start
             .checked_add(end)
-            .assured("the slice end is bounded by the child range");
+            .assured("the range end is bounded by the child range");
         for index in first..last {
             selected.push(u64::try_from(index).assured("an Arrow child index fits a u64"));
         }
         let next = i32::try_from(selected.len())
-            .map_err(|_| collection_too_large("slice", CollectionLimit::VectorOffsets))?;
+            .map_err(|_| collection_too_large("list_range", CollectionLimit::VectorOffsets))?;
         offsets.push(next);
     }
     if identity && let ListColumn::Variable(_) = list {
@@ -3657,7 +3610,7 @@ fn execute_list_slice(
     }
     let indices = UInt64Array::from_iter_values(selected);
     let child = take(list.values().as_ref(), &indices, None)
-        .map_err(|error| collection_arrow_error("list slice take", error))?;
+        .map_err(|error| collection_arrow_error("list range take", error))?;
     let field = StdArc::new(Field::new("item", list.element_data_type().clone(), false));
     let nulls = validity
         .iter()
@@ -3669,7 +3622,7 @@ fn execute_list_slice(
         child,
         nulls,
     )
-    .map_err(|error| collection_arrow_error("list slice construction", error))?;
+    .map_err(|error| collection_arrow_error("list range construction", error))?;
     Ok(TypedArray::Generic(StdArc::new(result)))
 }
 
@@ -6083,7 +6036,7 @@ fn cast_typed_array(
     Ok(output)
 }
 
-/// Converts every value of `input` to `target` as `AS` does. A value the target cannot hold becomes
+/// Converts every value of `input` to `target`. A value the target cannot hold becomes
 /// null, which the caller reports as that row's cast failure.
 pub(crate) fn cast_values(
     input: &TypedArray,
@@ -6102,12 +6055,6 @@ pub(crate) fn cast_values(
         }
         (TypedArray::Utf8(values), RegisterType::Datetime) => {
             StdArc::new(parse_rfc3339_datetimes(values))
-        }
-        (TypedArray::Boolean(values), RegisterType::Datetime) => {
-            new_null_array(&target.data_type(), values.len())
-        }
-        (TypedArray::Datetime(values), RegisterType::Boolean) => {
-            new_null_array(&target.data_type(), values.len())
         }
         _ => cast_with_options(input.as_array(), &target.data_type(), &cast_options)?,
     };
@@ -6239,6 +6186,10 @@ mod list_shape;
 #[cfg(test)]
 #[path = "runtime_list_cast_tests.rs"]
 mod list_cast_tests;
+
+#[cfg(test)]
+#[path = "runtime_list_range_tests.rs"]
+mod list_range_tests;
 
 #[cfg(test)]
 #[path = "runtime_admission_tests.rs"]
@@ -6644,7 +6595,7 @@ mod tests {
     #[test]
     fn executes_program_and_populates_error_side_channel() {
         let parsed =
-            parse_program("SET div = input.left / input.right, parsed = input.raw AS INT64")
+            parse_program("SET div = input.left / input.right, parsed = PARSE::<I64>(input.raw)")
                 .expect("must parse");
         let schema = schema(vec![
             Field::new("left", DataType::Int64, true),
@@ -7639,11 +7590,11 @@ mod tests {
     #[test]
     fn executes_cast_matrix_and_reports_failures() {
         let parsed = parse_program(
-            "SET i_from_f = input.flt AS INT64, i_from_b = input.flag AS INT64, f_from_b = \
-             input.flag AS FLOAT64, s_from_i = input.num AS STRING, s_from_f = input.flt AS \
-             STRING, s_from_b = input.flag AS STRING, b_from_i = input.num AS BOOLEAN, b_from_f = \
-             input.flt AS BOOLEAN, b_from_s = input.txt AS BOOLEAN, f_from_s = input.txt AS \
-             FLOAT64",
+            "SET i_from_f = CAST::<I64>(input.flt), i_from_b = CAST::<I64>(input.flag), f_from_b \
+             = CAST::<F64>(input.flag), s_from_i = CAST::<STRING>(input.num), s_from_f = \
+             CAST::<STRING>(input.flt), s_from_b = CAST::<STRING>(input.flag), b_from_i = \
+             CAST::<BOOL>(input.num), b_from_f = CAST::<BOOL>(input.flt), b_from_s = \
+             PARSE::<BOOL>(input.txt), f_from_s = PARSE::<F64>(input.txt)",
         )
         .expect("must parse");
         let schema = schema(vec![
@@ -7735,9 +7686,10 @@ mod tests {
 
     #[test]
     fn kernel_casts_only_report_new_nulls() {
-        let parsed =
-            parse_program("SET parsed = input.text AS INT64, narrowed = input.wide AS INT8")
-                .expect("must parse");
+        let parsed = parse_program(
+            "SET parsed = PARSE::<I64>(input.text), narrowed = CAST::<I8>(input.wide)",
+        )
+        .expect("must parse");
         let schema = schema(vec![
             Field::new("text", DataType::Utf8, true),
             Field::new("wide", DataType::Int64, true),
@@ -7791,69 +7743,6 @@ mod tests {
                 .all(|error| error.code() == ErrorCode::CastFailed)
         );
         assert!(output.errors().row(3).is_empty());
-    }
-
-    #[test]
-    fn preserves_row_errors_for_nonconvertible_scalar_cast_pairs() {
-        let parsed = parse_program(
-            "SET datetime_from_bool = input.flag AS DATETIME, bool_from_datetime = \
-             input.occurred_at AS BOOLEAN",
-        )
-        .expect("must parse");
-        let schema = schema(vec![
-            Field::new("flag", DataType::Boolean, true),
-            Field::new(
-                "occurred_at",
-                DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
-                true,
-            ),
-        ]);
-        let compiled = compile_program_with_output_fields(
-            &parsed,
-            schema.clone(),
-            vec![
-                Field::new(
-                    "datetime_from_bool",
-                    DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
-                    true,
-                ),
-                Field::new("bool_from_datetime", DataType::Boolean, true),
-            ],
-        );
-        let batch = TypedBatch::try_new(
-            schema,
-            vec![
-                TypedArray::Boolean(BooleanArray::from(vec![Some(true), None])),
-                TypedArray::Datetime(
-                    TimestampNanosecondArray::from(vec![Some(1), None]).with_timezone_utc(),
-                ),
-            ],
-        )
-        .expect("batch must build");
-
-        let output = execute_program_sync(&compiled, &batch).expect("execution must succeed");
-        let TypedArray::Datetime(datetime_from_bool) = output_column(&output, "datetime_from_bool")
-        else {
-            panic!("datetime_from_bool must be Datetime");
-        };
-        let TypedArray::Boolean(bool_from_datetime) = output_column(&output, "bool_from_datetime")
-        else {
-            panic!("bool_from_datetime must be Boolean");
-        };
-
-        assert!(datetime_from_bool.is_null(0));
-        assert!(datetime_from_bool.is_null(1));
-        assert!(bool_from_datetime.is_null(0));
-        assert!(bool_from_datetime.is_null(1));
-        assert_eq!(output.errors().row(0).len(), 2);
-        assert!(
-            output
-                .errors()
-                .row(0)
-                .iter()
-                .all(|error| error.code() == ErrorCode::CastFailed)
-        );
-        assert!(output.errors().row(1).is_empty());
     }
 
     #[test]
@@ -8007,10 +7896,10 @@ mod tests {
     #[test]
     fn executes_narrow_numeric_and_float32_paths() {
         let parsed = parse_program(
-            "SET u8_sum = input.u8 + (1 AS U8), i8_abs = abs(input.i8), u16_keep = \
-             coalesce(input.u16, 0 AS U16), u32_same = nullif(input.u32, 999 AS U32), u64_sum = \
-             input.u64 + (2 AS U64), f32_sum = input.f32 + (1.5 AS F32), f32_text = input.f32 AS \
-             STRING",
+            "SET u8_sum = input.u8 + (CAST::<U8>(1)), i8_abs = abs(input.i8), u16_keep = \
+             coalesce(input.u16, CAST::<U16>(0)), u32_same = nullif(input.u32, CAST::<U32>(999)), \
+             u64_sum = input.u64 + (CAST::<U64>(2)), f32_sum = input.f32 + (CAST::<F32>(1.5)), \
+             f32_text = CAST::<STRING>(input.f32)",
         )
         .expect("must parse");
         let schema = schema(vec![
@@ -8084,9 +7973,10 @@ mod tests {
     #[test]
     fn executes_numeric_binary_dispatch_for_all_scalar_widths() {
         let parsed = parse_program(
-            "SET u8_eq = input.u8 = (5 AS U8), u16_sum = input.u16 + (2 AS U16), i16_rem = \
-             input.i16 % (4 AS I16), i32_gte = input.i32 >= (9 AS I32), u32_product = input.u32 * \
-             (3 AS U32), u64_lt = input.u64 < (20 AS U64), f32_lte = input.f32 <= (1.5 AS F32)",
+            "SET u8_eq = input.u8 = (CAST::<U8>(5)), u16_sum = input.u16 + (CAST::<U16>(2)), \
+             i16_rem = input.i16 % (CAST::<I16>(4)), i32_gte = input.i32 >= (CAST::<I32>(9)), \
+             u32_product = input.u32 * (CAST::<U32>(3)), u64_lt = input.u64 < (CAST::<U64>(20)), \
+             f32_lte = input.f32 <= (CAST::<F32>(1.5))",
         )
         .expect("must parse");
         let schema = schema(vec![
@@ -8345,8 +8235,8 @@ mod tests {
             &parsed,
             schema.clone(),
             vec![
-                Field::new("equal", DataType::Boolean, true),
-                Field::new("nullified", DataType::Boolean, true),
+                Field::new("equal", DataType::Boolean, false),
+                Field::new("nullified", DataType::Boolean, false),
             ],
         );
         let batch = TypedBatch::try_new(
@@ -8357,12 +8247,16 @@ mod tests {
                     Some(0.0),
                     Some(1.5),
                     None,
+                    None,
+                    Some(1.5),
                 ])),
                 TypedArray::Float64(Float64Array::from(vec![
                     Some(f64::NAN),
                     Some(-0.0),
                     Some(1.5),
                     Some(1.5),
+                    None,
+                    None,
                 ])),
             ],
         )
@@ -8377,17 +8271,14 @@ mod tests {
             panic!("nullified must be Boolean");
         };
 
-        // `nullif` nulls its first argument exactly where `=` holds. NaN equals nothing, including
-        // itself, and `0.0` equals `-0.0`.
-        assert!(!equal.value(0));
-        assert!(!nullified.value(0));
-        assert!(equal.value(1));
-        assert!(nullified.value(1));
-        assert!(equal.value(2));
-        assert!(nullified.value(2));
-        // A null operand makes the comparison null and leaves the already-null value in place.
-        assert!(equal.is_null(3));
-        assert!(nullified.value(3));
+        assert_eq!(
+            equal,
+            &BooleanArray::from(vec![false, true, true, false, true, false])
+        );
+        assert_eq!(
+            nullified,
+            &BooleanArray::from(vec![false, true, true, true, true, false])
+        );
     }
 
     #[test]
@@ -8674,7 +8565,7 @@ mod tests {
     #[test]
     fn count_sized_text_in_an_unselected_arm_neither_allocates_nor_fails() {
         let parsed = parse_program(
-            "SET guarded = CASE WHEN input.count < (10 AS U64) THEN repeat(input.text, \
+            "SET guarded = CASE WHEN input.count < (CAST::<U64>(10)) THEN repeat(input.text, \
              input.count) ELSE 'skipped' END",
         )
         .expect("must parse");
@@ -8812,9 +8703,10 @@ mod tests {
     #[test]
     fn executes_datetime_comparisons_and_casts() {
         let parsed = parse_program(
-            "SET occurred_text = input.occurred_at AS STRING, occurred_roundtrip = \
-             (input.occurred_at AS STRING) AS DATETIME, occurred_nanos = input.occurred_at AS \
-             INT64 WHERE input.occurred_at > ('2026-04-07T00:00:00Z' AS DATETIME)",
+            "SET occurred_text = CAST::<STRING>(input.occurred_at), occurred_roundtrip = \
+             PARSE::<DATETIME>(CAST::<STRING>(input.occurred_at)), occurred_nanos = \
+             CAST::<I64>(input.occurred_at) WHERE input.occurred_at > \
+             (PARSE::<DATETIME>('2026-04-07T00:00:00Z'))",
         )
         .expect("must parse");
         let schema = schema(vec![Field::new(
@@ -9775,16 +9667,16 @@ mod tests {
         // The literal program pairs every operand with a literal, a null constant, a cast
         // literal or a constant call; the column program carries the same value in a column.
         let literal_program = parse_program(
-            "SET i64_sum = input.i64 + 3, i64_greater = input.i64 > 3, i32_sum = input.i32 + (3 \
-             AS I32), i32_less = input.i32 < (3 AS I32), f64_product = input.f64 * 1.5, f64_equal \
-             = input.f64 = 1.5, f32_sum = input.f32 + (1.5 AS F32), text_equal = input.text = \
-             'b', flag_equal = input.flag = true, at_later = input.at > from_unix('second', 100), \
-             null_sum = input.i64 + nullif(3, 3), padded = lpad(input.text, 3, '*'), tagged = \
-             concat(input.text, '-', 'x'), has_b = contains(input.text, 'b'), fallback = \
-             coalesce(input.text, 'none'), split = split_part(input.text, 'b', 1), replaced = \
-             replace(input.text, 'b', 'c'), position = strpos(input.text, 'b'), translated = \
-             translate(input.text, 'ab', 'xy'), chosen = CASE WHEN input.flag THEN 'yes' ELSE \
-             'no' END, nulled = nullif(input.i64, 3)",
+            "SET i64_sum = input.i64 + 3, i64_greater = input.i64 > 3, i32_sum = input.i32 + \
+             (CAST::<I32>(3)), i32_less = input.i32 < (CAST::<I32>(3)), f64_product = input.f64 * \
+             1.5, f64_equal = input.f64 = 1.5, f32_sum = input.f32 + (CAST::<F32>(1.5)), \
+             text_equal = input.text = 'b', flag_equal = input.flag = true, at_later = input.at > \
+             from_unix('second', 100), null_sum = input.i64 + nullif(3, 3), padded = \
+             lpad(input.text, 3, '*'), tagged = concat(input.text, '-', 'x'), has_b = \
+             contains(input.text, 'b'), fallback = coalesce(input.text, 'none'), split = \
+             split_part(input.text, 'b', 1), replaced = replace(input.text, 'b', 'c'), position = \
+             strpos(input.text, 'b'), translated = translate(input.text, 'ab', 'xy'), chosen = \
+             CASE WHEN input.flag THEN 'yes' ELSE 'no' END, nulled = nullif(input.i64, 3)",
         )
         .expect("must parse");
         let column_program = parse_program(

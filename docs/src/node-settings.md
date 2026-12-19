@@ -20,9 +20,10 @@ its properties. Cluster parameters have one committed Raft record, seeded at the
 and changed through `ALTER CLUSTER SET`. Every admitted node announces its
 [node record](#the-node-record), which holds its resolved capability claim, through Raft.
 
-Runtime admission and failed committed-runtime installation share the configured
-`--control-plane-runtime-state-retry-interval`, 500ms by default. Committed schedule and domain
-updates can wake an installation retry sooner, and success ends that cadence.
+Runtime admission starts when the node's record commits and a quorum confirms the read of the
+cluster state. A failed local runtime installation retries at
+`--control-plane-runtime-state-retry-interval`, 500ms by default. Schedule, domain and resource
+updates can wake a failed installation sooner.
 
 Canonical Kafka start admission derives its deadline from the interconnect checkpoint-transfer
 contract. Selecting and durably adopting a start cut waits for that transfer, so it shares the
@@ -80,7 +81,7 @@ that HTTP connectors may use.
 | `--public-listener-http1-request-head-timeout` | 30 s | Complete HTTP/1 request head |
 | `--public-listener-tls-handshake-timeout` | 10 s | HTTPS, console TLS and gRPC TLS handshake |
 | `--public-listener-io-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress, except while an HTTP endpoint prepares a request's answer |
-| `--listener-accept-retry-delay` | 100 ms | Public and interconnect accepts after a node-local failure |
+| `--listener-accept-retry-delay` | 100 ms | Public, interconnect and ZeroMQ listening socket accepts after a node-local failure |
 | `--public-listener-http1-keepalive` | true | HTTP/1 connection reuse |
 | `--endpoint-http-max-request-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
 | `--endpoint-http-request-body-copy-unit-bytes` | 64 KiB | Body bytes one cooperative unit of a body move copies before it yields, at most 64 KiB |
@@ -98,6 +99,10 @@ that HTTP connectors may use.
 | `--client-session-grpc-server-stream-send-buffer-bytes` | 400 KiB | Response bytes one gRPC stream queues before it waits |
 | `--client-session-grpc-server-max-pending-reset-streams` | 20 | Client-reset gRPC streams that may wait unaccepted |
 | `--client-session-grpc-server-max-error-reset-streams` | 1,024 | gRPC streams the listener resets for a client's protocol errors |
+| `--client-session-grpc-server-remembered-reset-streams` | 50 | gRPC streams the listener reset that it remembers at once |
+| `--client-session-grpc-server-reset-stream-duration` | 1 s | How long the listener remembers each gRPC stream it reset |
+| `--client-session-grpc-server-data-frame-budget-permille` | 500 | Framing overhead of small unread DATA frames one gRPC connection may hold, in thousandths of its connection window |
+| `--client-session-grpc-server-max-empty-data-frames` | 100 | Empty DATA frames without END_STREAM, beyond each stream's allowance, one gRPC connection may receive |
 | `--client-session-grpc-server-keepalive-ping-interval` | 30 s | HTTP/2 server ping interval |
 | `--client-session-grpc-server-keepalive-ping-timeout` | 20 s | HTTP/2 ping acknowledgement budget |
 | `--public-listener-tcp-keepalive-idle-time` | 60 s | Kernel TCP keepalive idle time |
@@ -135,7 +140,28 @@ size. The listener accepts HTTP/2 frames of up to 16 KiB, the frame every HTTP/2
 the windows, not the frame size, bound what a connection buffers. HTTP/2's rapid-reset protection
 ends a connection with `ENHANCE_YOUR_CALM` when its client resets more than
 `--client-session-grpc-server-max-pending-reset-streams` streams the listener has not accepted yet, or makes the listener
-reset more than `--client-session-grpc-server-max-error-reset-streams` streams for its protocol errors.
+reset more than `--client-session-grpc-server-max-error-reset-streams` streams for its protocol errors. The listener
+remembers up to `--client-session-grpc-server-remembered-reset-streams` streams it reset, each for
+`--client-session-grpc-server-reset-stream-duration`, so that frames a client sent before it learned of the reset are
+ignored rather than counted as protocol errors. The HTTP/2 header compression table a client may
+use is 4,096 bytes, the size RFC 7541 and RFC 9113 start every connection with; the header list
+bound, not the table, bounds what a request carries.
+
+HTTP/2 flow control counts the bytes DATA frames carry, not the frames, so a client sending tiny
+frames would cost the listener far more memory than its window. Every nonempty DATA frame shorter
+than 256 bytes therefore counts its shortfall from 256 bytes against the connection's data frame
+budget until the listener reads it, and larger frames give budget back. A frame the listener
+discards rather than holds, for a stream it reset or whose request its service stopped reading,
+costs the budget nothing, however many arrive. The budget is
+`--client-session-grpc-server-data-frame-budget-permille` thousandths of `--client-session-grpc-server-connection-receive-window-bytes`, 512 KiB at the
+defaults, and a client that exceeds it is disconnected with `ENHANCE_YOUR_CALM`. Because the budget
+is a share of the window, the frames a client may fill the window with keep the same average size,
+256 / (1 + permille / 1000) bytes or about 171 bytes at the default of 500, whatever the window is.
+Startup refuses a share whose bytes do not fit the address space. An empty DATA frame that does not
+end its stream carries nothing; each stream may send one when it opens and again after each nonempty
+DATA frame, and a connection that sends more than `--client-session-grpc-server-max-empty-data-frames` others over its
+life is disconnected with `ENHANCE_YOUR_CALM`. The defaults are the values hyper 1.12 and h2 0.4.20
+applied before Nervix declared them.
 
 An endpoint or console WebSocket collects up to `--public-listener-websocket-write-buffer-bytes` of outgoing frames
 before writing them to its connection. A peer that stops reading holds at most that buffer, one
@@ -295,9 +321,9 @@ without adding a prerequisite or changing graph acceptance.
 | `--interconnect-stream-receive-window` | 64 KiB | Advertised HTTP/2 receive credit per non-bulk stream |
 | `--interconnect-connection-receive-window` | 256 KiB | Advertised HTTP/2 receive credit per non-bulk connection, at least 65,535 bytes |
 | `--interconnect-connection-setup-timeout` | 5s | One DNS, TCP, TLS and binding budget |
-| `--interconnect-reconnect-backoff` | 200ms | First reconnect delay |
-| `--interconnect-max-reconnect-backoff` | 5s | Reconnect ceiling, at least the first delay |
-| `--interconnect-reconnect-jitter-permille` | 0 | Downward jitter in thousandths, from 0 through 1,000 |
+| `--interconnect-reconnect-backoff` | 200ms | First pause of every retry towards another node: a redial, a request sent again and a relay cancellation asked again; also the least spacing between two dials of one pool slot |
+| `--interconnect-max-reconnect-backoff` | 5s | Longest pause of a retry towards another node, at least the first pause |
+| `--interconnect-reconnect-jitter-permille` | 0 | Downward jitter of each retry pause in thousandths, from 0 through 1,000 |
 | `--dns-cache-entries` | 4,096 | Cached name/type answers |
 | `--dns-positive-max-ttl` | 1h | Positive DNS TTL ceiling |
 | `--dns-negative-max-ttl` | 30s | Negative DNS TTL ceiling |
@@ -398,7 +424,6 @@ These options have the same node-capability change procedure and environment-var
 | `--raft-append-idle-bound` | 5s |
 | `--raft-snapshot-transfer-timeout` | 30s |
 | `--raft-membership-mutation-timeout` | 10s |
-| `--raft-retention-interval` | 5s |
 | `--raft-retention-admission-timeout` | 30s |
 | `--raft-purge-batch-entries` | 1 |
 | `--raft-api-channel-capacity` | 65,536 |
@@ -419,10 +444,10 @@ The duration options in this table use positive whole milliseconds and reject fr
 rounding the configured value in the engine.
 The default replication retry series remains 200ms, 400ms, 800ms, then 1s at its ceiling.
 
-Retention admission polls at the smaller of the retention interval divided by 100 and its
-admission timeout divided by 600, with a one-millisecond engine floor: 50ms by default. Snapshot
-replication lag is twice the snapshot entry threshold, saturating only at the integer ceiling
-and remaining strictly greater than that threshold; the threshold cannot be `u64::MAX`.
+A mutation that finds the retained log above its cap waits up to the retention admission timeout
+for a purge or truncation to announce room; the store announces each one, so the wait has no poll.
+Snapshot replication lag is twice the snapshot entry threshold, saturating only at the integer
+ceiling and remaining strictly greater than that threshold; the threshold cannot be `u64::MAX`.
 Snapshot chunks follow the executor's bulk chunk bound. The replication chapter owns durability,
 whole-transfer deadlines and the explicit maintained OpenRaft configuration.
 
@@ -430,20 +455,35 @@ whole-transfer deadlines and the explicit maintained OpenRaft configuration.
 
 Each incarnation's claim also records its resolved control-plane, session, client-link, trace export
 and web console capabilities. `DESCRIBE CLUSTER` reports those values for live and departed nodes.
-Reconcile cadences are exported locally as `nervix_control_plane_cadence_seconds{operation="..."}`;
-`membership` and `scheduling` identify their respective passes. Resource replication instead wakes
+Reconcile cadences are exported locally as `nervix_control_plane_cadence_seconds{operation="..."}`.
+Membership reconciliation wakes when its inputs change. Resource replication wakes
 when the committed catalog, node availability or leadership changes. Only a copy whose fetch or
 local installation failed waits for `--control-plane-resource-replication-retry-interval`, which
 defaults to one second. A node capability changes when that node restarts. It changes neither the
 cluster's accepted Models nor an existing operation's deadline.
 
+The leader's maintenance, archive retention and restore staging maintenance have no cadence either.
+Each runs when an input it reads changes and at the exact instant something it keeps becomes due, as
+[The Leader's Maintenance](control-plane.md#the-leaders-maintenance), [Archive
+Retention](backup-and-restore-architecture.md#archive-retention) and [Restore Staging
+Maintenance](backup-and-restore-architecture.md#restore-staging-maintenance) describe, so none of
+them works on a node where nothing changes and nothing is due. Two failures whose end nothing
+announces keep a retry of their own, armed only while one is owed. A node that could not synchronize
+its registry with the committed schedule after its leadership changed tries again after
+`--control-plane-leadership-sync-retry`, 250ms by default, or as soon as a new schedule commits. A
+restore staging round is skipped while the executor's `bulk` memory class has no room for its fixed
+working set: it never waits in that class's queue, because a queued charge would hold every other
+bulk charge on the node behind it. Nothing announces that room returned, so the skipped round runs
+again after `--control-plane-restore-staging-memory-retry-interval`, one second by default. [Node
+Memory 07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this setting with it.
+
 | Capability | Default |
 | --- | --- |
-| Membership, scheduling and application-health rounds | 1s |
+| Scheduling and application-health rounds | 1s |
 | Retry after a resource fetch or local installation failed | 1s |
-| Transaction/archive sweep and leadership-sync retry | 250ms |
+| Registry synchronization retry after a leadership change | 250ms |
 | Runtime-state admission, installation and capability-announcement retry | 500ms |
-| Restore-staging sweep and interconnect TLS reload | 1s |
+| Restore staging retry after bulk memory had no room, and interconnect TLS reload | 1s |
 | Leader's Kafka partition watch | 1s |
 | Inferencer model inspection deadline | 30s |
 | Concurrent transaction recoveries / resource replications | 8 / 4 |
@@ -452,7 +492,7 @@ cluster's accepted Models nor an existing operation's deadline.
 | Session nesting / vector entries | 64 / 262,144 |
 | Per-session outbound queue memory | 128 MiB |
 | Session notice backlog / rows per subscription frame | 256 / 256 |
-| Session leadership check / selected-domain snapshot | 250ms / 500ms |
+| Selected-domain snapshot | 500ms |
 | Authentication attempts per second after failure | 10 |
 | Client-link heartbeat / producer open / consumer open | 2s / 20s / 20s |
 | Producer answer / consumer answer / consumer writer queues | 64 / 64 / 64 |
@@ -490,32 +530,45 @@ permits different operational cadences within one cluster without a uniform-hear
 [Client Session Protocol](client-session-protocol.md#session-limits) and
 [Cluster Interconnect](interconnect.md#client-producer-links) own the framing and failure rules.
 
-Forced-recovery budgets, handoff reconciliation polling, entity-gate polling, domain-drain
-polling and readiness propagation are committed cluster parameters. Their defaults are 5s,
-250ms, 25ms, 50ms and 30s respectively. First-bootstrap flags seed them; later changes use
+Forced-recovery budgets, handoff reconciliation polling, domain-drain polling and readiness
+propagation are committed cluster parameters. Their defaults are 5s, 250ms, 50ms and 30s
+respectively. First-bootstrap flags seed them; later changes use
 `ALTER CLUSTER SET`. New operations capture the current committed values at their owning
 admission boundary. An expired forced-recovery budget fails that recovery attempt: the schedule is
 not published, every replica keeps its state, and the next scheduling pass prepares the recovery
-again. The initial membership, scheduling, health and resource pass delays derive from the gossip
-round. Derived values have no independent flag.
+again. The first scheduling pass delay derives from the gossip round. Failure detection starts
+its first health round immediately. Membership starts its first pass as soon as its inputs are
+available. Derived values have no independent flag.
 
-Local transaction-application and gate release/engagement retries, clock-progress delivery,
-clock authority reassignment, backup retries and restore conversion admission have their own
-`--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
-gate release and engagement, 200ms for clock progress and for clock authority reassignment
-(`--control-plane-domain-clock-authority-retry-interval`), 50ms for backups, and a 30s restore
-conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
-`--control-plane-runtime-state-retry-interval` keeps runtime admission, installation and node
-capability publication retries at 500ms by default, independently of the Raft heartbeat. A node
-may tune that retry without changing the cluster's consensus prerequisite.
-Completion probes use one Raft heartbeat. A stopping node's cordon release keeps four heartbeats
+Gate release and engagement retries and restore conversion admission have their own
+`--control-plane-*` capabilities. Their defaults are 100ms for gate release and engagement, and a
+30s restore conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
+Backups wait for the domain's lease and local alteration guard to become available within each
+cut's budget. After the cut, a section waits for a stream while its owner is live.
+[The Quiesced Cut](backup-and-restore-architecture.md#the-quiesced-cut)
+A clock-progress delivery, a receiver's clock attachment, a subscription's interest check and a
+joining node's clock probe that fail on the way are sent again on the interconnect's retry back-off
+as soon as a connection can carry them. [Sending A Request Again](./interconnect.md#sending-a-request-again)
+
+`--gossip-interval` paces gossip and the delays explicitly derived from the gossip round. A node
+waiting for cluster parameters wakes when gossip publishes them or when its own committed record
+catches up.
+Clock authority reassignment wakes on changes in consensus, membership and committed domain
+state. See [Domain Clock](./domain-clock.md) for clock moves and progress delivery.
+`--control-plane-runtime-state-retry-interval` paces retries of a failed local runtime installation.
+A node can tune this interval independently of the Raft heartbeat without changing the cluster's
+consensus prerequisite. Neither paces a completion barrier: a barrier is told when the progress it
+waits for changes ([Application Progress](./interconnect.md#application-progress)), and its
+deadline is its only timer. A stopping node's cordon release keeps four heartbeats
 and its leader observation uses one tenth of a heartbeat. Those two ratios are hidden tunables
 that [Desired Placement 06](https://app.clickup.com/t/86bd72dnh) deletes along with the
 stopping node's drain request, its cordon and the cordon's release.
-`--shutdown-task-grace-period` controls cooperative listener and background-task stop grace, two seconds by
-default. `--shutdown-timeout` bounds only the moves of a stopping node's work to other nodes, ten
-minutes by default, counted from the end of its save, which has no limit of its own; [Shutdown And
-Recovery](shutdown.md#the-shutdown-timeout) describes both.
+`--shutdown-task-grace-period` controls cooperative listener and background-task stop grace, and
+the time the process has to exit once its terminal teardown has finished, two seconds by default.
+`--shutdown-timeout` bounds only the moves of a stopping node's work to other nodes, ten minutes by
+default, counted from the end of its save, which has no limit of its own; [Shutdown And
+Recovery](shutdown.md#the-shutdown-timeout) describes both, and [Process
+Exit](shutdown.md#process-exit) the exit.
 
 The complete parameter record stays allocation-free and `Copy`. Its validated parameter projection stores
 whole seconds and subsecond nanoseconds in eight bytes; every permitted duration, through
@@ -570,9 +623,9 @@ node's capability line, and changing one requires restarting that node.
 | --- | --- | --- |
 | `--web-console-request-timeout` | 2m | how long a backup download waits for its opening and for each next frame, and a restore for its connection to take a chunk and for its reply once the last chunk was sent |
 | `--web-console-connect-timeout` | 3s | how long the console waits for the answer to its credential check after a connection failed, before it keeps the credentials for the next attempt |
-| `--web-console-retry-backoff` | 250ms | the first wait before the console connects again, and before it repeats a command whose outcome is unknown; each further wait doubles |
+| `--web-console-retry-backoff` | 250ms | the first wait before the console connects again to a node that did not answer, and before it repeats a command whose outcome is unknown, or a command or an upload whose leader may not have confirmed its lease; each further wait doubles |
 | `--web-console-retry-max-backoff` | 5s, at least each first wait | the longest wait those doubling backoffs and the subscription restoration backoff reach |
-| `--web-console-restoration-backoff` | 1s | the first wait before an interrupted subscription tab is restored again, which doubles; the period of the session's retry timer; and the pause before a download or a restore is streamed again |
+| `--web-console-restoration-backoff` | 1s | the first wait before a subscription tab is restored again after a refusal nothing announces the end of, which doubles; and the pause before a download or a restore is streamed again for a cause nothing announces the end of |
 | `--web-console-restore-frame-capacity` | 4 frames | restore frames the browser keeps queued on its connection: 1 MiB at the default 4 MiB session frame |
 
 Every wait is a whole number of milliseconds from 1ms through 24 hours, because browser timers
@@ -629,13 +682,20 @@ not copy them.
 The node detects its properties once, in the [startup preflight](#the-startup-preflight), after
 every check that can refuse it: the CPU model, the GPUs and the ONNX Runtime each in their own
 probe, side by side, each a plain blocking call that holds no CPU permit, because a probe uses
-little CPU and may never return. `--node-property-detection-timeout` (`NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT`,
-a node capability, `30s` by default) bounds how long the preflight waits for them. A probe that has
-not answered by then is recorded as `undetected (detection did not finish within the node detection
-timeout)`, and a probe that never returns keeps only its own blocking thread until the process
-exits. Detection
-never refuses the start. The ONNX Runtime probe loads the library every inferencer of the process
-uses. In an ordinary build it takes the path `ORT_DYLIB_PATH` supplies, or asks the dynamic loader
+little CPU and may never return. The three probes are admitted together and handed each to a
+thread of its own before any of them begins: a probe stuck inside the dynamic loader holds the
+loader's locks, which starting a thread waits for, so a probe that began while another still
+waited for its thread could keep the preflight from ever reaching its refusal.
+`--node-property-detection-timeout` (`NERVIX_NODE_PROPERTY_DETECTION_TIMEOUT`, a node capability,
+`30s` by default) bounds how long the preflight waits for them. A probe that
+fails, such as one whose library is not installed, records its property as `undetected` with the
+reason, and the node starts. A probe that has not answered by the timeout refuses the start: a probe
+that never returns is stuck in the operating system, typically opening a library on storage that
+stopped answering, and the dynamic loader holds one process-wide lock while it opens a library,
+which the rest of the node, and even its ordinary exit, would then wait on forever. A machine that
+cannot open a library is not usable, so the node stops at once, as the [startup
+preflight](#the-startup-preflight) describes. The ONNX Runtime probe loads the library every
+inferencer of the process uses. In an ordinary build it takes the path `ORT_DYLIB_PATH` supplies, or asks the dynamic loader
 for the platform's default library name. A library that fails to load leaves the `onnx` properties
 undetected with that reason. After loading the library, the probe
 uses the one ONNX Runtime environment every inferencer shares and makes one attempt to register the
@@ -646,6 +706,23 @@ A FIPS image uses the packaged ONNX Runtime at `/usr/local/lib/libonnxruntime.so
 leave `ORT_DYLIB_PATH` unset or specify that path. Nervix refuses a different path before opening
 the library. The node starts, its `onnx` properties report that the library is unavailable, and the
 startup log names the qualification refusal. Model inspection and inference share this rule.
+
+### ONNX Runtime Telemetry
+
+A Nervix server keeps ONNX Runtime's own telemetry off. The official ONNX Runtime builds, which the
+images ship and the development setup downloads, send telemetry to Microsoft by default. On Linux
+and macOS, the library starts an uploader when the process first loads it. The uploader sends a
+report about the machine over HTTPS (its operating system, CPU, memory and a hashed device
+identifier) and keeps that identifier and a queue of unsent events under the user's cache
+directory. At exit, the library waits for an upload that has not finished, without a limit.
+
+The library's switch for all of it is the environment variable `ORT_DISABLE_TELEMETRY`, which it
+reads once, when the process first loads it. Its API switch only mutes some events and leaves the
+uploader running. A server sets `ORT_DISABLE_TELEMETRY=1` in its own environment as its first step,
+before it starts any thread and before anything can load the library. So the library starts no
+uploader, sends nothing and writes nothing under the cache directory, in every image and however
+the server is started. The server replaces any value it was started with, and no setting turns the
+library's telemetry on.
 
 ### Tags
 
@@ -717,8 +794,11 @@ restored from an archive keeps its own UUID and key.
 ## Cluster Licensing
 
 A cluster starts with the embedded free policy, which disables every capability: the catalog's
-`licensing.dummy` and `storage.encryption` are disabled. Licensing never limits base features: it refuses no
-node join, domain creation or restore, so a cluster has only the limits it has without a license.
+`licensing.dummy`, `storage.encryption` and its four external key providers,
+`storage.encryption.vault`, `storage.encryption.aws_kms`, `storage.encryption.google_kms` and
+`storage.encryption.azure_key_vault`, are disabled. Licensing never limits base features: it
+refuses no node join, domain creation or restore, so a cluster has only the limits it has without a
+license.
 Free mode contacts no licensing service, including after restart. [Licensing](licensing.md)
 describes what a license adds and how to obtain one. [Licensing Architecture](licensing-architecture.md)
 explains how the cluster publishes policy, preserves authority through leader changes and
@@ -809,13 +889,17 @@ seeded at bootstrap and changed with `ALTER CLUSTER SET`:
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `LICENSING_REQUEST_TIMEOUT` | `30s` | One request, including resolution, TLS and response body |
+| `LICENSING_REQUEST_TIMEOUT` | `30s` | One service request, including resolution, TLS and response body. Also the initial service retry backoff and the spacing between automatic attempts. |
 | `LICENSING_RETRY_BACKOFF_MAX` | `10m` | Exponential retry ceiling; full jitter starts at the request budget |
 | `LICENSING_STREAM_IDLE_TIMEOUT` | `90s` | Licensing stream idle budget |
 
 Each has its corresponding `--licensing-...` bootstrap flag and `NERVIX_LICENSING_...` environment
 variable. Validated durations retain nanosecond precision across the complete declared range in
 compact inline storage, preserving the Raft command footprint without additional allocations.
+
+Committing a licensing deadline and applying a licensing stop use changes in cluster state to
+retry. [Licensing Architecture](licensing-architecture.md#consensus-and-licensing-time) describes
+what wakes these operations.
 
 Only a committed, verified decision grants licensed usage. The coordinator verifies receipt,
 each replica verifies apply, and recovery and snapshot installation rebuild verification from
@@ -959,19 +1043,30 @@ yet. A capability the cluster does not know is left out of the section and count
 `conditions not understood`. `licensing.dummy` changes nothing in Nervix: the free policy disables
 it, and a license whose plan enables it shows that a verified decision reached the cluster.
 `storage.encryption` permits Nervix to protect the state it stores, though no storage feature
-reads it yet; the free policy disables it. A follower marks the leader's incarnation- and
-tenure-bound connectivity observation as reported. Connectivity distinguishes reachable service,
+reads it yet; the free policy disables it. Each of its four external key provider add-ons,
+`storage.encryption.vault`, `storage.encryption.aws_kms`, `storage.encryption.google_kms` and
+`storage.encryption.azure_key_vault`, has a row of its own, granted, removed and kept under a grace
+independently of the others. A use of storage encryption with an external provider needs
+`storage.encryption` and that provider's add-on: `LicensingPolicy::storage_encryption` judges a
+read by the provider that protected the state, a write by the provider selected now, and both also
+by the provider of the metadata secret, all from one published cut. The use is disabled when one of
+them is, permitted until the earliest grace deadline among them when one is permitted only under a
+grace, and enabled otherwise; a provider named twice counts once, and the node's local keys need no
+add-on. A follower marks the leader's incarnation- and tenure-bound connectivity observation as
+reported. Connectivity distinguishes reachable service,
 transport outage and non-retryable service refusal, retaining each outage or refusal's start and
 typed cause. Connectivity grants nothing; a failed request renews no deadline.
 A degraded inspection also reports its decision-verification rejection.
 The command carries the same observation in a typed cluster-license state-inspection envelope
 with one unit and shared Row sections, so applications need not parse display text.
 
-A signed decision that removes `storage.encryption` while the conditions in force enable it starts
-a committed grace period at receipt: the capability stays `permitted` until the start plus the
-signed `transition.capability_removal_grace`, and is disabled from that deadline on; a grace of zero
-disables it at once. A decision that takes it away again while it is still under grace starts no
-second grace. Removing `licensing.dummy`, which nothing uses, takes effect at once. A signed
+A signed decision that removes `storage.encryption` or one of its external key providers while the
+conditions in force enable it starts a committed grace period at receipt: the capability stays
+`permitted` until the start plus the signed `transition.capability_removal_grace`, and is disabled
+from that deadline on; a grace of zero disables it at once. Capabilities one decision removes
+together share one transition and one deadline; a later decision that removes another capability
+starts a transition of its own and moves no running deadline. A decision that takes a capability
+away again while it is still under grace starts no second grace. Removing `licensing.dummy`, which nothing uses, takes effect at once. A signed
 reduction of a cluster quota below existing usage starts a committed grace period at receipt the
 same way, with `transition.quota_reduction_grace`. The current catalog declares no cluster quota, so
 no quota grace starts until a capability's own limit brings one; licensing never limits nodes or
@@ -1059,7 +1154,7 @@ policy from the policy each node has installed.
 | --- | --- | --- |
 | `DOMAIN_DRAIN_TIMEOUT` | 30s | Budget for draining a domain's admitted work |
 | `ENTITY_GATE_DEADLINE` | 30s | Budget for a coordinated entity gate |
-| `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work; paces retries |
+| `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work; paces a relay delivery's retries |
 | `REMOTE_ACK_SWEEP_INTERVAL` | 1s | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
 | `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery |
 
@@ -1069,9 +1164,12 @@ admission budget exactly, including its nanoseconds; an assignment that breaks t
 one statement; an invalid combination publishes nothing. None of the three is a liveness timer: a
 remote delivery and an acknowledgement wait for their receiver for as long as membership and the
 transport keep its run, as [Liveness And Deadlines](interconnect.md#liveness-and-deadlines)
-states. A delivery's retries are paced from the alive interval, starting at a quarter of it and
-doubling up to twenty-five of it, 25 milliseconds up to 2.5 seconds at the default; these are
-derivations without flags of their own.
+states. A relay delivery's retries are paced from the alive interval, starting at a quarter of it
+and doubling up to twenty-five of it, 25 milliseconds up to 2.5 seconds at the default; these are
+derivations without flags of their own. The alive interval paces no resend of a report, an outcome
+or an acknowledgement another node needs: such an envelope goes again once a connection to its node
+returns, or after the interconnect's retry back-off while the connection that carried its failure
+stays, as [Sending A Request Again](interconnect.md#sending-a-request-again) describes.
 
 Both domain drain and gate budgets must independently fit every admitted node's shutdown timeout. Parameter transitions capture those capacity claims in their commit fence;
 a concurrently changed claim requires revalidation. A node joining or restarting with insufficient
@@ -1209,7 +1307,8 @@ It refuses to start at the first check that fails, exiting with status `1` and
 6. It loads its name resolver, as [Name Resolution](name-resolution.md#resolver-lifetime)
    describes.
 7. Once every check passed, it detects its [properties](#detected-properties), waiting at most its
-   `--node-property-detection-timeout`. Detection never refuses the start.
+   `--node-property-detection-timeout`. A probe that fails leaves its property undetected; a probe
+   that has not answered by then refuses the start.
 
 Each refusal names the setting or directory it judged, with the values involved:
 
@@ -1223,6 +1322,15 @@ Each refusal names the setting or directory it judged, with the values involved:
 | Volumes | `the capacity of the volume holding the database directory <path> cannot be read` |
 | Quotas | `restore-staging-max-bytes (128GiB) exceeds the 64GiB capacity of the volume holding the database directory <path>`, for a quota the operator gave, or `resource-max-extracted-bytes (16GiB) exceeds the 5GiB capacity of the volume holding the database directory <path>` |
 | Resolver | `failed to load the name resolver configuration`, above the cause that resolver loading reports |
+| Property detection | `node property detection did not finish within node-property-detection-timeout (30s)`, above `the ONNX Runtime probe did not answer`, naming every probe that had not answered (`the CPU model, GPU and ONNX Runtime probes did not answer`) |
+
+A probe that has not answered may hold the dynamic loader's process-wide lock forever, and the
+ordinary exit runs library destructors under that lock, so this one refusal ends the process at
+once: the refusal goes straight to the process's error output, and the process exits with status
+`1` without running its exit handlers, as [Process Exit](./shutdown.md#process-exit) describes.
+Nothing is lost, since the node has opened no store and bound no listener yet. Raise
+`--node-property-detection-timeout` only for a host whose probes are slow but answer, such as a GPU
+host whose CUDA libraries load slowly.
 
 Only the restore-staging quota, a node capability, follows the volume. The resource quotas are
 cluster parameters with fixed defaults, 4 GiB and 16 GiB, and the database volume must hold each of
@@ -1522,9 +1630,9 @@ what a node is provisioned with, not settings. A diagnostic build adds `--deadlo
 `--deadlock-active-only`, with `NERVIX_DEADLOCK_EVIDENCE_DIRECTORY` and `NERVIX_DEADLOCK_ACTIVE_ONLY`, under
 their own heading; they choose what the deadlock detector records and checks, and are not settings
 either. Every other group is the command-line form of one owner's class-typed group: each option is
-named by its definition's
-`NAME`, has the environment variable `NERVIX_` followed by that name with underscores, and shows
-the default its definition returns. Cluster-parameter help identifies it as a bootstrap default. Durations and byte quantities print in the edge's forms, such as `250ms`,
+named by its definition's `NAME`, chosen as [Option Names](#option-names) states, has the
+environment variable `NERVIX_` followed by that name with underscores, and shows the default its
+definition returns. Cluster-parameter help identifies it as a bootstrap default. Durations and byte quantities print in the edge's forms, such as `250ms`,
 `15m` and `64MiB`, which read back to exactly the same value.
 
 The session listener's `--client-session-grpc-server-tls-cert` and `--client-session-grpc-server-tls-key` paths belong to that provisioning
@@ -1553,7 +1661,7 @@ describes, defaults included.
 | `--interconnect-concurrent-handshakes` and the other [transport capacities](#transport-resolver-and-database-capacities) | node capability | interconnect transport |
 | `--interconnect-relay-batch-bytes`, `--interconnect-relay-decoded-bytes`, `--interconnect-bulk-chunk-bytes`, `--interconnect-bulk-receive-window` | node capability | peer receive bounds |
 | `--public-listener-*`, `--listener-accept-retry-delay`, `--endpoint-http-max-request-body-bytes`, `--endpoint-http-request-body-copy-unit-bytes`, `--endpoint-http-request-body-timeout`, `--endpoint-websocket-max-message-bytes`, `--endpoint-websocket-max-frame-bytes`, `--client-session-grpc-server-max-header-list-bytes`, `--client-session-grpc-server-max-handlers-per-connection`, `--client-session-grpc-server-request-handler-timeout`, `--client-session-grpc-server-max-streams-per-connection`, `--client-session-grpc-server-keepalive-ping-interval`, `--client-session-grpc-server-keepalive-ping-timeout` | node capability | [listener bounds](#listener-bounds) |
-| `--vm-*`, `--wasm-stack-bytes`, `--wasm-memory-reservation-bytes`, `--udf-watchdog`, `--connector-retry-multiplier`, `--connector-retry-jitter-percent`, `--kafka-domain-assignment-retry`, `--connector-partition-topology-poll-interval`, `--syslog-intake-queue-capacity`, `--syslog-read-chunk-bytes` | node capability | [engine and connector host](#engine-and-connector-host-capabilities) |
+| `--vm-*`, `--wasm-stack-bytes`, `--wasm-memory-reservation-bytes`, `--udf-watchdog`, `--connector-retry-multiplier`, `--connector-retry-jitter-percent`, `--connector-partition-topology-poll-interval`, `--syslog-intake-queue-capacity`, `--syslog-read-chunk-bytes` | node capability | [engine and connector host](#engine-and-connector-host-capabilities) |
 | `--state-inspection-max-rows`, `--state-inspection-max-sections`, `--state-inspection-read-timeout` | node capability | [state inspection](#state-inspection-capabilities) |
 | `--entity-labels-max-count`, `--entity-labels-max-key-bytes`, `--entity-labels-max-value-bytes`, `--entity-labels-max-bytes` | cluster parameter | [entity label limits](#entity-label-limits) |
 | `--node-unavailability-timeout` | cluster parameter | membership |
@@ -1564,7 +1672,7 @@ describes, defaults included.
 | `--runtime-state-snapshot-interval` | cluster parameter | runtime |
 | `--domain-drain-timeout`, `--entity-gate-deadline`, `--remote-ack-*`, `--remote-relay-*` | cluster parameter | cluster policy |
 | `--runtime-delivery-capacity` and the data-plane runtime options above | node capability | data-plane capacity |
-| `--ownership-forced-recovery-budget`, `--ownership-handoff-poll-interval`, `--entity-gate-poll-interval`, `--domain-drain-poll-interval`, `--runtime-readiness-propagation-bound` | cluster parameter | coordination guarantees |
+| `--ownership-forced-recovery-budget`, `--ownership-handoff-poll-interval`, `--domain-drain-poll-interval`, `--runtime-readiness-propagation-bound` | cluster parameter | coordination guarantees |
 | `--emitter-batch-max-messages`, `--client-producer-session-bytes`, `--client-consumer-session-bytes`, `--udf-code-bytes`, `--udf-compile-budget`, `--connector-http-request-max-header-bytes`, `--connector-http-request-max-header-fields`, `--client-batch-rows` | cluster parameter | model and session policy |
 | `--restore-staging-max-bytes` | node capability | runtime |
 | `--transaction-idle-timeout`, `--transaction-tombstone-retention`, `--transaction-max-statements`, `--transaction-max-source-bytes`, `--transaction-max-open` | cluster parameter | transaction limits |
@@ -1612,7 +1720,6 @@ not alter a graph's stored execution contract. Each flag has an environment twin
 | `--udf-watchdog` | 5 s | positive; each call of a compiled Roto UDF that returns later fails its whole batch |
 | `--connector-retry-multiplier` | 2 | positive multiplier applied to the wait of a retry cadence after each failure |
 | `--connector-retry-jitter-percent` | 0 | 0 through 100 percent added to the next multiplied delay, within the declared cap |
-| `--kafka-domain-assignment-retry` | 100 ms | positive retry cadence while a domain-offset assignment is unavailable |
 | `--connector-partition-topology-poll-interval` | 1 s | positive Pulsar partition inspection and topology observer reconciliation cadence; Kafka inspection follows `--control-plane-kafka-partition-watch-interval` |
 | `--syslog-intake-queue-capacity` | 64 frames | positive, within the native channel permit bound; stream intake backpressures when full |
 | `--syslog-read-chunk-bytes` | 8 KiB | positive, addressable bytes per stream read, further limited by the frame bound |
@@ -1730,6 +1837,99 @@ Rendered duration options preserve every nanosecond. Compact values use the larg
 such as `250ms` or `15m`; a large fractional value uses whole seconds and remaining nanoseconds,
 such as `169112806400s 601538000ns`. These values read back unchanged when settings are reapplied
 or another option is overridden.
+
+## Option Names
+
+An option's name tells a reader of a deployment which part of Nervix reads the value and what the
+value is, without the reference at hand. A declared setting's name is its definition's `NAME`; a
+provisioning option's name is declared once on its argument at the command-line edge. Every
+spelling an operator meets derives from that one name: the long option `--<name>`, the environment
+variable `NERVIX_` followed by the name in upper case with underscores, and, for a cluster
+parameter, its `ALTER CLUSTER SET` keyword in the same upper case and its `DESCRIBE CLUSTER` entry.
+A repeatable option keeps its singular name, and its variable takes a comma-separated list, as
+`--dns-name-server` and `NERVIX_DNS_NAME_SERVER` do. An option has exactly one spelling.
+
+Help shows every option that takes a value with the kind of value it takes, and parse errors and
+the generated reference show the same word: `--node-data-directory <PATH>`,
+`--public-listener-io-idle-timeout <DURATION>`. The name says what the value is for, so the
+placeholder never repeats it. The kinds are `ADDR` (a host or IP address with its port), `URL`,
+`PATH` (a file or directory), `NAME` (an identifier), `PASSWORD`, `JSON` (an inline document),
+`TAGS` (`key=value` tags), `LIST` (names separated by commas, in order), `MODE` (one of the choices
+the option lists), `BOOL`, `DURATION` (such as `250ms` or `15m`), `BYTES` (such as `64MiB`),
+`COUNT` (a whole number of the things the name counts), `PERCENT`, `PERMILLE`, `FACTOR` (a whole
+multiplier) and `RATIO` (a fraction from 0 to 1).
+
+A name is built from these parts, in this order, each used only when the reader needs it:
+
+1. **The consumer**: the one service, operation or component that reads the value. Examples are
+   `client-session-grpc-server` (the server of native client sessions), `endpoint` (graph HTTP and
+   WebSocket endpoints), `web-console`, `interconnect`, `raft`, `runtime-state`, `state-inspection`,
+   `emitter-batch`, `connector` and `shutdown`. A value that describes the node itself starts
+   with `node-`: `--node-data-directory`, `--node-memory-limit`, `--node-trace-export-otlp-endpoint`.
+   A protocol or library word is never the consumer by itself, because several services speak
+   gRPC, HTTP and TLS and run on the same runtime. The session server's options say
+   `client-session-grpc-server`, and the outward TLS policy says `outward-tls`, because the
+   interconnect keeps its own fixed TLS.
+2. **The transport**, when the consumer serves more than one or when the value bounds the transport
+   itself: `--endpoint-http-…` beside `--endpoint-websocket-…`,
+   `--client-session-grpc-server-http-listen-addr` beside its `https` twin, and
+   `--public-listener-http1-…` beside `--public-listener-tcp-keepalive-…`.
+3. **The property**, with the operation it applies to when the consumer performs several:
+   `listen-addr` and `advertise-addr`, `request-handler-timeout`, `request-body-timeout`,
+   `keepalive-ping-interval`, `catch-up-pages-per-pass`.
+4. **The direction**, when the value bounds one direction of a flow: `stream-receive-window-bytes`,
+   `stream-send-buffer-bytes`, `max-request-body-bytes`.
+5. **The unit**, when the property does not already imply it. A byte quantity that the property
+   does not name as a size says `-bytes`, such as `stream-send-buffer-bytes` beside
+   `--node-memory-limit`. A count names what it counts and the scope it counts within, such as
+   `max-streams-per-connection` or `receive-queue-capacity`. A duration names what it bounds or
+   paces, such as `-timeout`, `-interval`, `-delay` or `-grace-period`.
+
+A control that several services read stays one setting, named for the scope it actually covers, and
+its help names every service it reaches. The `--public-listener-*` controls are read by the graph
+endpoints, the web console and the observability listener, and the TCP, idle and TLS handshake ones
+also by the session server; `--listener-accept-retry-delay` is read by the public and interconnect
+listeners and by the listening sockets of ZeroMQ clients ([Listener Bounds](#listener-bounds) lists
+each scope). A shared control is not split into
+one option per consumer, and an option named for one consumer never governs another.
+
+A node that serves native client sessions and graph endpoints over HTTPS shows the rule:
+
+| Option | Consumer | Transport | Property |
+| --- | --- | --- | --- |
+| `--client-session-grpc-server-https-listen-addr` | The server of native client sessions | gRPC over HTTPS | Listen address |
+| `--endpoint-https-listen-addr` | Graph HTTP and WebSocket endpoints | HTTPS | Listen address |
+| `--public-listener-max-connections` | Shared: each endpoint, web console, observability and native gRPC listener | TCP | Most connections each listener admits |
+
+Both addresses are HTTPS listeners of the same node, for two different services, so each name
+starts with its service, and changing one never moves the other. The connection ceiling is one
+setting that every public listener enforces for itself, so its name gives the scope they share and
+its help lists the four listeners. Each service's own bounds stay its own:
+`--client-session-grpc-server-max-streams-per-connection` never limits an endpoint, and
+`--endpoint-http-max-request-body-bytes` never limits a session.
+
+A new option uses the shortest spelling that still names its consumer and its property. An area
+word that already belongs to one consumer starts the name, such as `raft-`, `interconnect-`,
+`session-`, `client-link-`, `web-console-`, `transaction-`, `licensing-` or `execution-`. A word
+that several consumers could claim, such as `runtime`, `listener`, `database`, `state`, `grpc`,
+`http`, `tls` or `otel`, needs its consumer in front of it.
+
+Renaming an option replaces every spelling in one delivery, with no alias, second variable or
+second default: the definition's `NAME` or the provisioning argument, the variable, help, parsing
+and rendering, startup and refusal messages, inspection output, fixtures, scripts and Compose
+files, the local dashboard (`.zellij/layouts/local-3-nodes.kdl` and the `cluster-dashboard` recipe,
+see [Local Multi-Node Setup](developing-nervix.md#local-multi-node-setup)), examples, manuals and the
+generated [nervix-server Reference](nervix-server-reference.md). The shipped Kubernetes operator's
+generated startup command, environment, chart and example change in the same delivery, qualified by
+the server-image [deployment checks](installation-kubernetes.md#deployment-qualification) on both
+native architectures. Values, defaults, units, bounds and behaviour stay as they were.
+
+Unit tests at the command-line edge require every option to read the variable its name gives,
+every option that takes a value to show one of the kinds above, agreeing with the type it parses,
+every settings option to be named by its definition, the session server's options to carry their
+twins, and the help of the refusal drain timeout, the WebSocket write buffer and the accept retry
+delay to name the services each reaches. The registered `node-settings-command-line` Bolero
+property requires every rendered setting to read back unchanged under its name.
 
 ## Rolling Changes
 
@@ -1965,14 +2165,25 @@ defaults.
 
 ## Names And Observability
 
-Flags use `--<area>-<name>` and environment variables use `NERVIX_<AREA>_<NAME>`. Durations and
-sizes use the existing human-readable forms. The [nervix-server Reference](nervix-server-reference.md)
-is the help output, whose names and defaults come from the declarations.
+Options, their environment variables and cluster-parameter keywords are named as
+[Option Names](#option-names) states. Durations and sizes use the existing human-readable forms. The
+[nervix-server Reference](nervix-server-reference.md) is the help output, whose names and defaults
+come from the declarations.
 
 Startup reports resolved settings with credentials and sensitive material redacted: the
 `starting nervix server` line at `info` names the Raft heartbeat and the election timeouts derived
 from it, the gossip interval, the clock-skew tolerance, the memory limit with where it came
-from, and the storage key source as `file <path>`, `inline (redacted)` or `none`. Gossip exposes per-node prerequisites and the running committed revision. `DESCRIBE CLUSTER`
+from, and the storage key source as `file <path>`, `inline (redacted)` or `none`. Before it,
+`the native runtime capacity was resolved` reports the runtime's worker threads, permits and stack
+size, and as each listener starts it reports the service and the address it bound, such as `the
+client-session gRPC server is listening`. In these startup lines and in the records
+[Shutdown And Recovery](shutdown.md) lists, a key that carries a setting's value is the name of the
+option it comes from in snake case, such as `node_data_directory`, `runtime_state_replica_count`,
+`execution_thread_stack_bytes`, `shutdown_timeout` and `shutdown_task_grace_period`. A value
+resolved from several options, or derived from them, is named for what it is:
+`client_session_grpc_server_listen_addr` is the session server's HTTP or HTTPS listen address by
+its transport mode, and `blocking_pool_thread_ceiling` the blocking pool's derived thread ceiling.
+Gossip exposes per-node prerequisites and the running committed revision. `DESCRIBE CLUSTER`
 shows each live node's prerequisites and the timings that differ from the leader's, and
 `nervix_cluster_timing_drift_nodes` counts those nodes. Committed parameters and capability
 records, once a node announces them, are reported beside the running values they govern, with the
@@ -2070,8 +2281,12 @@ before opening the database or binding listeners.
 ### Password Creation Policy
 
 `ALTER CLUSTER SET USER_PASSWORD_PBKDF2_ITERATIONS = 210000;` changes the cost of newly created user
-credentials. The setting defaults to 210,000 and accepts positive counts through 1,000,000.
-`--user-password-pbkdf2-iterations` (`NERVIX_USER_PASSWORD_PBKDF2_ITERATIONS`) seeds it only at first bootstrap.
+credentials. The setting defaults to 210,000 and accepts 1,000 through 1,000,000: AWS-LC's FIPS
+module approves PBKDF2 from 1,000 iterations, and every build keeps to its bounds.
+`--user-password-pbkdf2-iterations` (`NERVIX_USER_PASSWORD_PBKDF2_ITERATIONS`) seeds it only at first bootstrap. The
+default user's `--initial-user-password` must be inside the
+[password profile](cryptography.md#the-password-profile), at least 15 characters and at most 128
+bytes, or the node refuses to start.
 The value is cluster policy, because every node must honor the same creation promise.
 Existing users and admitted CREATE USER command executions retain their exact credential.
 Verification uses a persisted common work count that never falls below any cost the cluster has

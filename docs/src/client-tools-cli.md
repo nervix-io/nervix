@@ -41,7 +41,7 @@ server options and their environment variables.
 | `--server <URL>` | | `http://127.0.0.1:47391` | session gRPC endpoint; the scheme selects TLS |
 | `--tls <preferred\|required>` | | `preferred` | `required` refuses to connect over a non-`https` URL |
 | `--tls-ca-cert <PATH>` | | | PEM certificate authority used to verify the server |
-| `--dns-resolver-config <PATH>` | `NERVIX_DNS_RESOLVER_CONFIG` | `/etc/resolv.conf` | resolver configuration for native hostname connections |
+| `--dns-resolver-config <PATH>` | `NERVIX_DNS_RESOLVER_CONFIG` | `/etc/resolv.conf` | resolver configuration for native hostname connections and the key services of `storage-keys metadata` |
 | `--dns-hosts-file <PATH>` | `NERVIX_DNS_HOSTS_FILE` | `/etc/hosts` | hosts file consulted before DNS |
 | `--dns-name-server <ADDRESS:PORT>` | `NERVIX_DNS_NAME_SERVER` | from resolver configuration | replacement name server; repeatable or comma-separated |
 | `--domain <NAME>` | | `default` | domain the session starts in |
@@ -78,8 +78,8 @@ name with underscores. The typed native client definitions supply both help and 
 | `--backup-wait-timeout` | 10 min | how long a backup may go, including recovery, without its answer or a server progress report |
 | `--retry-backoff` | 100 ms | initial reconnect/recovery delay |
 | `--retry-max-backoff` | 1 s | ceiling for doubled retry delays |
-| `--restoration-backoff` | 1 s | first wait before a subscription, clock, producer or consumer restoration the new session refused is sent again on it |
-| `--restoration-max-backoff` | 30 s | ceiling for doubled restoration waits |
+| `--restoration-backoff` | 1 s | first declared retry before a subscription, clock, producer or consumer restoration the new session refused, with nothing to announce its end, is sent again on it |
+| `--restoration-max-backoff` | 30 s | ceiling for doubled declared restoration retries |
 | `--subscription-record-capacity` | 32 | events retained per subscription |
 | `--subscription-retained-frames` | 1 | frame-limit units of bytes retained per subscription, including each event's header |
 | `--subscriptions-retained-in-full` | 4 | multiplier for the aggregate subscription record and byte bounds |
@@ -98,6 +98,8 @@ name with underscores. The typed native client definitions supply both help and 
 | `--max-error-reset-streams` | 1024 | calls reset for the node's protocol errors before the CLI ends the connection |
 | `--remembered-reset-streams` | 50 | cancelled calls remembered at once, so that frames the node sent for them are ignored |
 | `--reset-stream-duration` | 1 s | how long each cancelled call is remembered |
+| `--data-frame-budget-permille` | 500 | framing overhead of small unread DATA frames one connection may hold before the CLI ends it, in thousandths of the connection window |
+| `--max-empty-data-frames` | 100 | empty DATA frames that end no call, beyond each call's allowance, the node may send over one connection's life before the CLI ends it |
 | `--connection-attempt-delay` | 300 ms | how long an attempt to one address family of a node's host name runs before the other family is tried too |
 
 The server reports every request the CLI sends while it still serves it, four times per the shorter
@@ -119,11 +121,10 @@ memory; it does not change wire-frame limits or server policy. Overflow still en
 affected subscription with `ConsumerOverflow`, preserving other events. A notice that does not fit
 the notice bounds drops the notices held, and the next read reports that gap.
 
-A call that is redirected or waits for an election is sent again at most as many times as its
-budget holds waits of `--retry-backoff`: the budget is `--retry-timeout`, or `--backup-wait-timeout`
-for a `BACKUP` command, which allows 1,200 attempts by default for any call other than a `BACKUP`.
-Every wait lasts at least `--retry-backoff`, so a shorter backoff schedule never runs out of
-attempts before the deadline of a call that has one.
+A command waiting for a leader resumes as soon as its session announces a usable leader. If the
+same leader becomes able to accept writes again, its readiness notice also resumes the command.
+These waits use `--retry-timeout`, or `--backup-wait-timeout` for a `BACKUP` command.
+`--retry-backoff` paces reconnection, failed transfers and outcomes whose recovery has no notice.
 
 For a slow connection, for example:
 
@@ -135,7 +136,8 @@ nervix-cli --connect-timeout 30s --request-timeout 3m --retry-timeout 5m --retry
 
 The client runs in one of these modes. A subcommand takes precedence over the other modes:
 
-1. **A subcommand**, such as `subscribe`, `domain-clock`, `backup`, `restore`, or `drain-node`.
+1. **A subcommand**, such as `subscribe`, `domain-clock`, `backup`, `restore`, `drain-node`, or
+   `storage-keys metadata`.
 2. **`--suggest`**, which prints completion candidates as JSON and exits; see [Completion](#completion).
 3. **`--command`**, which submits Plexus, prints the result, and exits. A single supported
    inspection with `FORMAT JSON` reserves stdout for its typed JSON report; see
@@ -160,7 +162,7 @@ never from the text it printed:
 | `1` | It failed: the server reported that a statement failed, a subscription or an upload was refused, a statement was refused before it was sent, or the CLI could not connect, authenticate, or obtain an answer to a request that changed nothing. |
 | `2` | The arguments were invalid. |
 | `3` | An outcome did not arrive: a command or an upload may have taken effect and its outcome is not known yet, or a completed `BACKUP` did not download its archive. The CLI printed the execution reference or upload identity that recovers it; see [Uncertain Outcomes](#uncertain-outcomes). |
-| `130` | Ctrl-C cancelled the command before the server admitted it, so it changed nothing; see [Interrupting A Statement](#interrupting-a-statement). |
+| `130` | Ctrl-C cancelled the command before the server admitted it, or a `storage-keys metadata` command before its document was complete, so it changed nothing; see [Interrupting A Statement](#interrupting-a-statement). |
 
 A command of several statements takes the status of its worst statement: an unknown outcome over a
 failure, and a failure over a completion. The REPL reports each statement's outcome as it ends and
@@ -810,6 +812,26 @@ retries the units it still owns.
 The subcommand exits with status `1` for that failed outcome, even when some units moved; a
 completed drain exits `0`, and an outcome that is not known yet exits `3` with its execution
 reference.
+
+## Preparing The Metadata Secret
+
+```bash
+nervix-cli storage-keys metadata generate --config providers.json --provider site --key metadata --output metadata.json
+nervix-cli storage-keys metadata wrap --config providers.json --provider site --key metadata --input-file metadata.secret --output metadata.json
+nervix-cli storage-keys metadata rewrap --config providers.json --input metadata.json --provider site --key metadata-2027 --output next.json
+```
+
+These subcommands prepare a deployment's metadata secret offline: `generate` makes a fresh one,
+`wrap` protects one read from a file, and `rewrap` moves the exact same secret under another
+wrapping key: a local key, a key in AWS KMS or a key held by Azure Key Vault. They work before a
+Nervix cluster exists and need no license. A key in AWS KMS or Azure Key Vault requires network
+access to that service and permission to use the configured key; for AWS KMS the CLI takes the
+credentials the AWS SDK's default chain finds. Every host a key service needs resolves through the
+`--dns-*` options. Each writes one wrapped document, readable only by its owner, and refuses an
+existing output unless `--replace` is given. Ctrl-C before the document is complete cancels the
+command with status `130` and writes nothing. [Protecting The Metadata
+Secret](storage-keys.md#protecting-the-metadata-secret) describes the providers configuration, the
+document and every refusal.
 
 ## Shell Completions
 

@@ -365,10 +365,14 @@ address, the HTTPS listener's address is preferred. The certificate and key are 
 startup; rotation requires a restart. Console HTTPS configuration is independent of native gRPC
 TLS configuration.
 
-The console session is served only by the leader. A console session on any other node is ended at
-once with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader, and the console
-reconnects to the leader's advertised console endpoint. A console session also ends this way when
-its node stops leading, which the node checks every 250 milliseconds.
+The console session is served only by the leader. A console session whose node observes that another
+node leads is ended with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader's
+advertised console endpoint, at once when the session opens on such a node, and the console
+reconnects there. While its node knows no leader, during an election, or while discovery has not
+established the leader's console endpoint, the session stays open, also when it opened then, and
+`LeadershipObserved` tells the console so. It is told again when its own node leads. An election
+therefore ends a console session with one redirect, straight to the node that won, or leaves it open
+when its node leads again.
 
 The console listener serves three WebSockets, each carrying one kind of call with exactly the
 frames its gRPC method carries:
@@ -569,17 +573,10 @@ A session serves each request on one of two lanes:
   before it, so it is sent once the operation it names is known to wait. In a batch with other
   statements it keeps its place on the ordered lane.
 
-A consumer open served through another node than the emitter's can hold the ordered lane for as
-long as that node's `bulk` pool has no room for the consumer's window, because the node reserves the
-window before it answers ([Emitter Consumers](#emitter-consumers)). Every request the client wrote
-after the open on this lane waits with it: commands, `SHOW` and `DESCRIBE` included, transaction
-attach, subscriptions, domain clock attach and detach, and other opens. The concurrent lane keeps
-serving, including reads, settlements and closes of consumers already open, and so do producers'
-credit requests and batches. A `CancelRequest` after admission does not end the wait; ending the
-session withdraws the open. A client that must keep its commands answered opens consumers that may
-wait on a session of their own. This lasts until [Client consumers: Relay a forwarded consumer's
-deliveries as its client reads them](https://app.clickup.com/t/86bd91e5q) removes the window's
-reservation, so that no open waits for memory.
+A consumer open waits for no node memory, so it holds the ordered lane only while the node that
+executes the emitter attaches the consumer, within the consumer open timeout
+([Emitter Consumers](#emitter-consumers)); ending the session withdraws an open still waiting for
+that node.
 
 A cancellation is on neither lane: it is answered as soon as it arrives. Neither is a submitted
 batch or a producer close: the receive loop hands both to the producer's own task and reads the
@@ -822,12 +819,15 @@ because a client recovers from both the same way.
 from the durable record of an earlier attempt with the same reference, `Recovered`. A recovered
 failure is the same failure: its message and diagnostics are the ones retained when it happened.
 
-Every `OutcomeUnknown` cause permits a repeat on the existing open session. `LeadershipLost` can
-mean an unconfirmed lease on the node that still leads; it does not by itself identify another
-endpoint. The Rust client and web console back off and repeat there under the same execution
-reference. A subsequent redirect, a session-ending event, or a transport ending supplies the reason
-to reconnect. The console starts its per-command wait at 250 milliseconds, doubles it up to five
-seconds while the answer remains unknown, and keeps processing session messages during the wait.
+Every `OutcomeUnknown` cause permits a repeat under the same execution reference. For
+`LeadershipLost`, the Rust client waits until the session names a usable leader or sends
+`LeaderWriteReady` for the node already serving the session. If the session ends first, the
+client recovers it before repeating the command. `StillApplying` and `NotYetAuthoritative` use
+the configured retry delay because their resolution has no session announcement.
+
+The console starts its per-command wait at 250 milliseconds and doubles it up to five seconds
+while the answer remains unknown. An observation that its node leads and the end of the session
+each end that wait at once. The console keeps processing session messages meanwhile.
 Held commands retain their issue order, and the selected domain, clock and subscription tabs keep
 their existing attachments. Only a terminal disposition is rendered as the command's outcome.
 
@@ -926,10 +926,11 @@ alteration, and removal (including corridor and domain-wide placement rules), `R
 `CREATE DOMAIN`, `CREATE USER`,
 `CREATE RESOURCE`, `START`, `STOP`, `DROP NODE`, `CORDON NODE`, `UNCORDON NODE`, `DRAIN NODE`,
 `RELOCATE`, `RESET WASM PROCESSOR ... STATE`, `ALTER CLUSTER SET`, `ACTIVATE LICENSE`,
-`RELEASE LICENSE`, `ROTATE LICENSE CLUSTER KEY`, and `BACKUP`. So is every transaction request: a
-request that begins, commits, or reverts a transaction, one sent while the session is bound to a
-transaction, and one that carries an expected transaction position. An ordinary request carries at
-most one persistent statement; several statements in one request always form a transaction request.
+`RELEASE LICENSE`, `ROTATE LICENSE CLUSTER KEY`, `ROTATE CONTINUATION SECRET`, and `BACKUP`. So is
+every transaction request: a request that begins, commits, or reverts a transaction, one sent while
+the session is bound to a transaction, and one that carries an expected transaction position. An
+ordinary request carries at most one persistent statement; several statements in one request always
+form a transaction request.
 
 Reads record nothing. `SHOW`, `DESCRIBE`, `LOOKUP`, `DESCRIBE TRANSACTION`, and `SHOW TRANSACTIONS`
 accept any well-formed reference, and repeating one reads again. Uploads have an identity of their
@@ -949,8 +950,10 @@ The leader serializes the requests that carry one reference, then consults its r
 
 - **No record.** The request is admitted as new, subject to the checks above.
 - **Applying.** The request joins the admitted execution and waits for it. After a leader change,
-  the new leader resumes every applying record on its own in its next reconciliation pass, which
-  runs every 250 milliseconds, so the work completes whether or not anyone repeats it.
+  the new leader resumes every applying record on its own as soon as it is elected, after any
+  attempt that still owns the reference has ended, so the work completes whether or not anyone
+  repeats it. A restore resumes only on a leader that holds its archive, as [Backup And
+  Restore](backup-and-restore.md#retries-disconnects-and-leader-changes) describes.
 - **Finished.** The request returns the retained outcome once that outcome is authoritative on each
   node in the leader's current completion participant set. The leader can retire an unreachable
   node from that set; the node must catch up before its local reads reflect the completed effect.
@@ -1245,10 +1248,12 @@ owns their units and retry counting.
 ### What A Session Is Told
 
 After its limits announcement, every session receives `LeadershipObserved` and then
-`DomainsObserved`, and each again whenever it changes. The serving node checks leadership at its
-session leadership-check capability, 250 milliseconds by default. Leadership is one of
-three states: the serving node leads, a remote node leads, with whichever of its endpoints discovery
-has established, or no leader is known. Selecting a domain with `SelectDomainRequest` opts the
+`DomainsObserved`, and each again whenever it changes. The serving node observes leadership once
+for all its sessions and tells each of them as soon as it observes a change. Consensus announces a
+leader's election and gossip announces the endpoints the leader advertises. Native sessions hear
+about a new term, even when the same node wins with the same endpoints. Leadership is one of three
+states: the serving node leads, a remote node leads, with whichever of its endpoints discovery has
+established, or no leader is known. Selecting a domain with `SelectDomainRequest` opts the
 session into that domain's observations as well: a `ClusterObserved` summary and a
 `DomainSnapshotObserved` carrying the domain's live graph as a JSON document and its declared
 entities, at once and then at its session snapshot capability, 500 milliseconds by default.
@@ -1264,6 +1269,11 @@ reports, so a client routes notices by kind and never by their text:
 | `Runtime` | A failure the runtime of the serving node, or of another node, recovered from | `Error` |
 | `ControlPlane` | A control-plane failure the serving node recovered from | `Error` |
 | `Licensing` | A licensing lifecycle observation, a refresh/policy warning, or the licensing stop gate closing (`Error`) and lifting (`Info`) | `Info`, `Warning`, `Error` |
+
+If the serving leader refuses a write because it cannot confirm its lease, it starts one wait for
+that term. When it can write again, it sends `LeaderWriteReady` to its native sessions. A leader
+whose tenure ends instead reports its successor through `LeadershipObserved`. The notice carries
+no request identity. Several requests can use the same notice and repeat their own references.
 
 A `Runtime` notice that reports an error of a graph node also carries that error as typed fields:
 `ServerNotice.error` is a `NoticeError` table holding the error's `ErrorClass` (one of the eleven
@@ -1284,6 +1294,16 @@ command: [command completion](./command-completion.md#application-progress) foll
 terminal outcome. The [CLI](./client-tools-cli.md#asynchronous-output) labels all notice kinds; the
 [console](./client-tools-web-console.md#following-cluster-events) routes membership and leadership
 to its event panel and the other kinds to its transcript.
+
+A session that the node refused a producer, consumer or subscription open with the recovery
+`Announced` is also told, once, when that open can be sent again: `RefusedOpenAvailable` names the
+kind of the open, `Producer`, `Consumer` or `Subscription`, and the request identity of the open it
+refused. It travels on the session's ordered control lane, as `LeadershipObserved` and
+`ProducerAdmissionChanged` do, always after the refusal it names, so a session that reads late
+still receives it. It is never a server notice, whose bus skips what a session that fell behind
+missed. It means ask again and nothing more: the open sent again can be refused again, and is then
+registered and announced again. [Refused Opens And Their
+Announcements](#refused-opens-and-their-announcements) says which refusal waits for what.
 
 A session that falls behind the node's notice bus skips the notices it missed; the node logs how
 many. The Rust client holds at most `notice_capacity` notices and `notice_bytes` bytes of them its
@@ -1316,8 +1336,11 @@ client reconnects to the leader and repeats the request. Because persistent comm
 transactions only ever run on the leader, a follower holds no execution state a client could lose.
 
 The console session is the exception: the web console is served only by the leader. A console
-session on any other node, and a console session whose node stops leading, is ended with a
-`SessionEnding` that names the leader, and the console reconnects to the leader's console endpoint.
+session whose node observes that another node leads is ended with a `SessionEnding` that names the
+leader's console endpoint, and the console reconnects there. A console session whose node knows no
+leader, or no console endpoint of the leader, stays open and is told so, and meanwhile a request of
+it that needs the leader is answered with `LeaderRedirect` as on any node that does not lead. The web
+console holds such requests until it is told that its node leads, or is redirected.
 
 ### Deadlines And Cancellation
 
@@ -1347,10 +1370,11 @@ once neither the answer nor a report arrived within it. A request that goes sile
 `request_timeout` causes the client to end every request still waiting on that session, and the
 next request opens a new one. The deadline bounds silence only: a request the server still serves
 is reported however long it waits, so a wait ends on a node that stopped answering, not on one that
-is slow to answer. While an election converges it retries with a delay that starts at
-`retry_backoff` and doubles up to `retry_max_backoff`, 100 milliseconds and one second by default,
-until the call's deadline passes: a call makes at most as many attempts as its budget holds waits of
-`retry_backoff`, so the attempts never run out first. When a call's deadline passes before a
+is slow to answer. While leadership is unavailable the client listens for a usable leader or
+write readiness on the session. It subscribes before each request, so a notice arriving before
+a refusal arrives still makes the request eligible to retry. Timed retries for reconnection,
+unannounced outcomes and failed transfers start at `retry_backoff` and double up to
+`retry_max_backoff`, 100 milliseconds and one second by default. When a call's deadline passes before a
 command's outcome is known, and the command may have been admitted, the call fails as uncertain and
 names the execution reference. When a nonterminal
 server answer arrived before the deadline, the Rust client's report also retains the last such
@@ -1393,7 +1417,7 @@ belongs to it:
 
 1. It opens a new session against the servers it knows: its configured seeds, then at most 32
    endpoints it learned from redirects and leadership observations, oldest first, then the server it
-   was using, with the same backoff as an election.
+   was using. It uses the configured reconnect backoff while those servers cannot be reached.
 2. It attaches every domain clock it followed.
 3. It publishes the new session to its callers and ends the old one. When the old session was still
    open, as after a leader redirect, ending it reports an interruption for every subscription and
@@ -1417,13 +1441,29 @@ from the server, and never restores it again. Any other refusal leaves it interr
 serving node cannot open now, a session that already holds as many requests as it admits, or a
 transaction a caller attached meanwhile, which makes the session refuse session-local requests. The
 client then reports a restoration failure for that subscription or clock, carrying its typed cause,
-the server's message and the wait before the next attempt, and sends the request again on the same
-session. A restoration the session leaves unanswered past the request timeout ends that session
-instead, as any request that outlives the timeout does, and the next session restores it again. The
-wait starts at `restoration_backoff` and doubles after each refusal up to `restoration_max_backoff`,
-one second and thirty seconds by default. It keeps trying for as long as the session stays open and
-the client still wants the subscription or follows the clock; the next session starts again from
-`restoration_backoff`. An attach answered `DomainClockAlreadyAttached` means
+the server's message and what it waits for before the next attempt, and sends the request again on
+the same session once that happens. It waits for one of four things, which the refusal decides:
+
+- **The announcement.** A refusal whose recovery is `Announced` was registered by the serving
+  node, which sends `RefusedOpenAvailable` naming the refused request once the refusal's cause has
+  passed. The client sends the request again when it arrives, and sends nothing while it waits.
+- **Its own transaction's end.** A refusal as `InTransaction` passes when the client's own session
+  transaction ends, which the client observes itself; no server message is involved.
+- **One of its own requests being answered.** A `RequestRejected` with `TooManyRequestsInFlight`
+  passes when one of the client's own requests in flight is answered.
+- **A declared retry.** A refusal whose recovery is `Retry`, and every other rejection or local
+  failure of the attempt, is a refusal nothing announces. The wait starts at `restoration_backoff`
+  and doubles after each such refusal up to `restoration_max_backoff`, one second and thirty
+  seconds by default.
+
+The restoration failure carries that wait as a typed `RestorationWait`: `Announcement`,
+`TransactionEnd`, `RequestAnswered`, or `Retry` with the length of the declared retry, the only
+one that carries a length. A detach, a deletion or the end of the session ends the wait at once. A
+restoration the session
+leaves unanswered past the request timeout ends that session instead, as any request that outlives
+the timeout does, and the next session restores it again. The client keeps trying for as long as
+the session stays open and it still wants the subscription or follows the clock; the next session
+starts its declared retry again from `restoration_backoff`. An attach answered `DomainClockAlreadyAttached` means
 the session already holds the attachment, so the client follows the clock on that session and reads
 its frames from then on.
 
@@ -1532,7 +1572,10 @@ sequenceDiagram
 ```
 
 A refusal at any step releases everything taken before it, and the name stays free. The reply is
-`SubscriptionRefused`, whose typed refusal says why, beside the server's message and diagnostics:
+`SubscriptionRefused`, whose typed refusal says why and whose recovery says what the client waits
+for before it sends the request again ([Refused Opens And Their
+Announcements](#refused-opens-and-their-announcements)), beside the server's message and
+diagnostics:
 
 | Refusal | Meaning | Sending the request again |
 | --- | --- | --- |
@@ -1543,7 +1586,7 @@ A refusal at any step releases everything taken before it, and the name stays fr
 | `RelayNotFound` | The committed state the serving node installed holds no such relay in the domain. | Is refused the same way while the relay is absent. |
 | `RelayChanged` | The relay's current definition announces another schema than the request's `expected_schema`. | Is refused the same way; a subscribe without an expected schema opens it under the current definition. |
 | `InvalidFilter` | The `WHERE` predicate does not compile against the relay's definition. | Is refused the same way while the definition and the domain's functions stay. |
-| `Unavailable` | The serving node could not open it now: it has not yet proved it caught up with the committed state, it could not apply the current runtime revision, a live node did not confirm the interest, or the relay was redefined while it opened. | Can open it. |
+| `Unavailable` | The serving node could not open it now: it has not yet proved it caught up with the committed state, it could not apply the current runtime revision, a live node did not confirm the interest, or the relay was redefined while it opened. | Can open it; the serving node announces when, except after a runtime revision it could not apply or an interest a node that stays refused to confirm. |
 
 `DomainNotFound`, `RelayNotFound` and `RelayChanged` describe the committed state the serving node
 applied, and a client restoring the subscription ends it on any of them. A node that has not yet
@@ -1673,7 +1716,7 @@ protocol reports the losses the server knows of and states which ones it cannot 
 | Batches published while the subscription was opening | Not reported; they precede the subscription |
 | Batches lost in transit while relay ownership moves or a node-to-node delivery fails | Not reported; the nodes log them |
 | The session itself | Not reported by the server, whose session is gone; the Rust client reports an interruption of each subscription the server had not ended |
-| A restoration the new session refused | Not a server event; the Rust client reports each refused attempt with its typed cause, and the gap lasts until an attempt succeeds. A refusal that says the relay was removed or redefined ends the subscription instead, reported as the server's `SubscriptionEnded` would be |
+| A restoration the new session refused | Not a server event; the Rust client reports each refused attempt with its typed cause and what it waits for before the next, and the gap lasts until an attempt succeeds. A refusal that says the relay was removed or redefined ends the subscription instead, reported as the server's `SubscriptionEnded` would be |
 
 ### Restoration And Bounded Consumers
 
@@ -1687,9 +1730,12 @@ of the generation it replaces as its `expected_schema`. A restoration the new se
 `RelayNotFound` or `DomainNotFound` ends the subscription as `RelayRemoved`, and one it refuses as
 `RelayChanged` ends it as `RelayChanged`: the client reports `Ended` with that reason and the
 server's message, exactly once, and the subscription reads `Ended` as if the server had ended its
-generation. Any other refusal is reported as a restoration failure with its typed cause and sent
-again on that session after a growing wait, as [Reconnecting A Session](#reconnecting-a-session)
-describes. Each interruption, refused attempt and ended restoration reaches the caller's next read
+generation. Any other refusal is reported as a restoration failure with its typed cause and what
+the client waits for, and sent again on that session once that happens: the serving node's
+`RefusedOpenAvailable` naming the refused request, the end of the client's own transaction, one of
+its own requests being answered, or, for a refusal nothing announces, a growing wait, as
+[Reconnecting A Session](#reconnecting-a-session) and [Refused Opens And Their
+Announcements](#refused-opens-and-their-announcements) describe. Each interruption, refused attempt and ended restoration reaches the caller's next read
 as soon as the client records it, without waiting for another change to the subscriptions it holds.
 
 A generation the server ended is never restored, because a new session would not change why it
@@ -1850,7 +1896,9 @@ interconnect traffic and survives nothing: it ends silently with its session. Th
 reports the gap as an interruption when the session ends, clears its previous tick, and attaches
 every clock it followed again on its next session. An attach that session refuses as
 `DomainClockAttachRefused`, or rejects without serving it, is reported as a restoration failure with
-its typed cause and sent again on the same session after a growing wait; an attach it leaves
+its typed cause and sent again on the same session once its wait ends: an announcement, the end
+of the session's transaction, an answer to another of its requests, or, for a refusal nothing
+announces, a declared retry; an attach it leaves
 unanswered past the request timeout ends that session instead, and the next session attaches the
 clock again, which a caller already waiting for clock events opens at once. A reply that the
 session already follows the clock moves the attachment to that session: the caller keeps the clock
@@ -2073,8 +2121,13 @@ producer and its submission ledger. It reports every batch sent without an outco
 `OpenIngestorRequest`, compares the returned `START` generation, endpoint contract, schema, policy
 and grant with the first open, then publishes the new attachment to the same producer handle. A
 different generation or contract, a removed or stopped endpoint, or an incompatible schema makes
-the handle require an explicit new open. Temporary owner and capacity refusals are retried with
-bounded physical backoff while the new exchange lives. Closing or dropping the handle fences a
+the handle require an explicit new open. Temporary owner and capacity refusals are sent again once
+the serving node announces them, or after the declared retry for a refusal it does not announce,
+while the new exchange lives ([Refused Opens And Their
+Announcements](#refused-opens-and-their-announcements)). A reopening the session rejects as
+`TooManyRequestsInFlight` is sent again once one of the client's own requests is answered, and one
+rejected as `ServerBusy` after a declared retry; neither ends the handle. Meanwhile the handle stays
+restoring, and the client reports no restoration failure event for a producer or a consumer. Closing or dropping the handle fences a
 late open and releases any attachment it created. The shared binding opens producers through these
 same Rust client handles, so its hosts restore them the same way; the web console does not open
 producers.
@@ -2082,8 +2135,8 @@ producers.
 A serving node whose runtime has not yet passed its process-start linearizable catch-up barrier
 refuses producer and consumer opens as `EndpointUnavailable`. Its local domain snapshot may still
 show the state before a committed `START`, so it does not classify a missing or stopped endpoint as
-terminal until that barrier passes. The client retries this temporary refusal with its bounded
-restoration backoff.
+terminal until that barrier passes. The serving node announces this temporary refusal once it
+passes the barrier, and the client opens the endpoint again then.
 
 The node that executes the endpoint answers only for the endpoint it runs. The serving node has
 already checked the open against the committed domain and schedule, and the executing node's
@@ -2097,8 +2150,9 @@ stopped endpoint is still classified, by the serving node, on the next attempt.
 A transient failure while reconstructing the executing node's graph does not require a client to
 submit another configuration command. The node's background installation supervisor retries the
 current admitted revision on the admission loop's half-second cadence, or sooner on a committed
-schedule or domain update. Until installation completes, the endpoint's existing
-temporary-unavailability behavior and the client's restoration backoff continue to apply.
+schedule or domain update. Until installation completes, opens are refused as
+`EndpointUnavailable`, and the serving node announces them once the executing node runs the
+endpoint.
 
 Node byte capacities derive from memory or explicit local overrides;
 [Execution Capabilities](node-settings.md#execution-capabilities) defines those admission ceilings.
@@ -2109,29 +2163,30 @@ Node byte capacities derive from memory or explicit local overrides;
 outstanding batch and byte limits. The serving node validates the committed schedule and schema,
 reserves the requested bytes against the session's committed cap (32 MiB by default), and attaches
 to the executing node before sending `OpenEmitterOutcome.Opened`. It refuses an open that cannot
-hold the emitter's maximum IPC batch. A consumer on the emitter's own node reserves no node memory
-at its open, and no node refuses an open for lack of memory: the emitter's node charges each
-delivery to its `bulk` memory pool when it prepares it, waiting while the pool is full, until the
-application settles it. A consumer attached through another node holds its window in that serving
-node's `bulk` pool from its open, which waits for room instead of refusing, so the deliveries it
-relays never wait for memory
-([Client Consumer Streams](./interconnect.md#client-consumer-streams)). Consumers attached through
-one node therefore share its `bulk` pool: while the pool has no room for another window, the next
-such open waits until a consumer closes or other work frees room, however long that takes. The
-wait holds the session's ordered lane ([Two Lanes](#two-lanes)), and ending the session withdraws
-the open. At most 32 consumer handles belong to one session. The request identity of the open is
-its `ConsumerId`. The protocol and its
-FlatBuffers shape are identical over native gRPC and the console WebSocket. An opened reply also
-carries the domain `START` generation and the emitter endpoint contract fingerprint. The fingerprint
-is BLAKE3 of canonical emitter Plexus with flush cadence normalized to immediate, a `0xff` separator,
-and the ordered output fields serialized as JSON. A flush-only change therefore keeps the live
-endpoint contract while changes to construction, publishing or ACK behavior do not.
+hold the emitter's maximum IPC batch. No node reserves memory for a consumer at its open, and no
+open waits for memory or is refused for lack of it: the emitter's node charges each delivery to its
+`bulk` memory pool when it prepares it, waiting while the pool is full, until the application
+settles it. A consumer attached through another node sets nothing aside on that serving node, which
+asks the executing node for one delivery at a time, the next as soon as the client takes the last
+one, and so holds at most one delivery the client has not read ([Client Consumer
+Streams](./interconnect.md#client-consumer-streams)). A client that reads slowly holds back only its
+own consumer: the deliveries its serving node has not asked for stay on the emitter's node. At most
+32 consumer handles belong to one session. The request identity of the open is its `ConsumerId`. The
+protocol and its FlatBuffers shape are identical over native gRPC and the console WebSocket. An
+opened reply also carries the domain `START` generation and the emitter endpoint contract
+fingerprint. The fingerprint is BLAKE3 of canonical emitter Plexus with flush cadence normalized to
+immediate, a `0xff` separator, and the ordered output fields serialized as JSON. A flush-only change
+therefore keeps the live endpoint contract while changes to construction, publishing or ACK behavior
+do not.
 
 `ReadEmitterBatchRequest` is a concurrent, potentially long read. It occupies one of the 64
 ordinary in-flight request places but does not hold the ordered lane or receive loop. Its reply
 is a `ReadEmitterBatchOutcome`: `Batch` carries one canonical Arrow IPC stream, a stable delivery
 identity, a fresh attempt reference, source relay, opaque branch fingerprint, member count and
-execution-time snapshot; `Ended` says the attachment is gone. It does not distinguish relocation
+execution-time snapshot; `Ended` says the attachment is gone: its emitter endpoint ended, or the
+emitter ended the consumer because it left an attempt unanswered past `ACK TIMEOUT`. Once that end
+has reached the node serving the session, no read returns a batch the consumer held. It does not
+distinguish relocation
 from removal or a changed contract. A client retaining the desired consumer reports the
 interruption, then checks a fresh open on the current exchange against its pinned generation and
 contract. A large reply uses the normal bounded transfer parts. Reading the reply never
@@ -2145,11 +2200,14 @@ writes: the declared schema, every delivered row in order, and every value and n
 `Reject` with a bounded non-sensitive reason. It runs beside the ordered lane and answers with
 `Confirmed`, `StaleReference`, `WrongConsumer`, `InvalidReason`, or `ConsumerEnded`. An ACK waits
 for that confirmation. ACK is idempotent while its bounded result remains; a reference revoked by
-retry, timeout, detach, or reassignment cannot settle a newer attempt. The emitter's physical
+retry, timeout, detach, or reassignment cannot settle a newer attempt, and once its consumer ended
+a settlement answers `ConsumerEnded`. The emitter's physical
 backoff controls retry. `CloseEmitterRequest` detaches and answers `Closed` or `NotOpen`.
 
-A read the server answers with a batch assigns that attempt to its consumer, so a reply nobody
-waits for would strand the attempt until its ACK timeout. A caller of the Rust client that stops
+The emitter assigns an attempt to a consumer when it hands the attempt out, up to the consumer's
+window and before any read asks for it, and the attempt's `ACK TIMEOUT` runs from then. A read the
+server answers with a batch hands that attempt to the client, so a reply nobody waits for would
+strand the attempt until its `ACK TIMEOUT` ends the consumer. A caller of the Rust client that stops
 waiting for a read therefore leaves the read with its consumer, and the next read of the same
 attachment receives its reply instead of sending a read of its own; a read of an attachment that
 has since ended is dropped with it. Closing a consumer, like closing a producer, sends the close
@@ -2180,6 +2238,81 @@ Interconnect](./interconnect.md#client-consumer-streams) owns the forwarding for
 The executing node exports active consumer and forwarding credit gauges, retained IPC work
 gauges, and retry, application ACK, and rejection counters. `DESCRIBE EMITTER` reads those values
 from the scheduled owner, including when the command enters through another node.
+
+## Refused Opens And Their Announcements
+
+Every refusal of a producer open (`ProducerRefused`), a consumer open (`EmitterRefused`) and a
+subscription (`SubscriptionRefused`) carries a `RefusalRecovery` beside its typed refusal. It says
+what the client waits for before it sends the open again:
+
+- `Announced`: the session registered this refused open, and sends `RefusedOpenAvailable` naming its
+  request once the cause of the refusal has passed. The client sends the open again when it
+  arrives.
+- `Retry`: nothing announces that the cause has passed. A refusal that opening again cannot cure,
+  such as `DomainNotFound`, carries `Retry` too, and the client treats it as its refusal says; a
+  client that retries a refusal nothing announces does so at its own declared pace.
+
+The serving node subscribes to every input a cause of the open's kind can read before it judges the
+open: the committed schedule, its own catch-up, initialization and applied cluster parameters, the
+room the session's own producers or consumers hold, and, for a subscription, its own application
+progress. A cause that passes while the open is judged, or between the judgement and the
+registration, therefore still ends the wait. A cause that names another node starts its own waits
+once the open was judged, each reading the current state once subscribed. The wait for each
+registration runs on a task of its own once the refusal is queued, arms no timer, and ends when it
+queues its one announcement, when the session ends, or when its registration is replaced or ended.
+Its announcement is queued on the session's ordered control lane, behind the refusal it names.
+
+A session holds a bounded number of registrations. It registers at most as many refused producer
+opens as producers it may hold, 32, and at most as many refused consumer opens as consumers it may
+hold, 32; a refusal beyond either bound is answered `Retry`. For subscriptions it registers at most
+one refusal for each subscription name: a later refused subscribe of the same name replaces the
+earlier registration, whose request is then never announced, and opening a subscription of that
+name ends it. The session holds no more registrations than subscription names, the same bound as
+the subscriptions it holds.
+
+A producer or consumer open is refused, and waits, as follows. `EndpointUnavailable` has several
+causes, each with its own wait:
+
+| Refusal | Cause | Recovery | What ends the wait |
+| --- | --- | --- | --- |
+| `EndpointUnavailable` | The serving node has not passed its process-start catch-up barrier, applied the committed cluster parameters, or completed its initialization | `Announced` | The serving node becoming ready |
+| `EndpointUnavailable` | The committed schedule places the endpoint on no node, or its target or endpoint contract could not be read from it | `Announced` | The next committed schedule change |
+| `EndpointUnavailable` | The node the schedule places the endpoint on does not execute it, or did not answer the open within the open's deadline over a link that stayed | `Announced` | That node executing the endpoint, which it answers over the [awaited client endpoints](./interconnect.md#awaited-client-endpoints) exchange, at once when it already does; the next committed schedule change; or that node leaving the membership |
+| `EndpointUnavailable` | The link or stream to the node the schedule places the endpoint on ended, or could not open, before that node answered | `Announced` | A new connection to that node; that node executing the endpoint; the next committed schedule change; or that node leaving the membership |
+| `TooManyProducers`, `TooManyConsumers`, `SessionCapacityExhausted` | The session already holds as many producers or consumers, or as many of their bytes, as it may | `Announced` | One of the session's own producers or consumers of that kind releasing its room |
+| `InTransaction` | The session holds a transaction | `Retry` | The client's own transaction ending, which the client observes itself |
+| `DomainNotFound`, `DomainStopped`, `IngestorNotFound`, `EmitterNotFound`, `NotClientIngestor`, `NotClientEmitter`, `SchemaMismatch`, `InvalidLimits` | Opening again cannot cure it | `Retry` | Nothing: the client does not open it again as it was |
+
+A subscription is refused, and waits, as follows:
+
+| Refusal | Cause | Recovery | What ends the wait |
+| --- | --- | --- | --- |
+| `Unavailable` | The serving node has not passed its process-start catch-up barrier | `Announced` | The serving node passing it |
+| `Unavailable` | The relay's target could not be read from the committed schedule, or its rows could not be described or framed | `Announced` | The next committed schedule change |
+| `Unavailable` | The serving node has not installed the relay yet | `Announced` | The serving node's own application progress advancing |
+| `Unavailable` | Every live node that did not confirm the interest left the membership, or the relay was redefined while the subscription opened | `Announced` | Nothing more: it is announced at once |
+| `Unavailable` | A live node had yet to report the current runtime revision ready at the deadline, or reported a failure applying it | `Announced` | Every live node reporting that revision or a newer one ready through the [all-live-node barrier](command-completion.md#all-live-node-barriers) |
+| `Unavailable` | A node that stays did not confirm the interest, or the serving node met another failure | `Retry` | A declared retry: nothing can say when such a failure passes |
+| `InTransaction` | The session holds a transaction | `Retry` | The client's own transaction ending |
+| `NameInUse` | The session holds a subscription of that name | `Retry` | The name becoming free, which the client decides itself |
+| `InvalidStatement`, `InvalidFilter` | The request or its predicate is not valid against the relay's definition | `Retry` | A declared retry; a restoration's own request never causes one, and retrying them stays as it was |
+| `DomainNotFound`, `RelayNotFound`, `RelayChanged` | The committed state lacks the domain or the relay, or the relay's definition changed | `Retry` | Nothing: a restoration ends the subscription instead |
+
+A domain clock attachment carries no recovery: its `InTransaction` refusal passes when the client's
+own transaction ends, and the node registers nothing for it. Any request answered
+`RequestRejected` with `TooManyRequestsInFlight` waits for one of the client's own requests in flight
+to be answered; `ServerBusy` and every other rejection, and a local failure of the attempt such as
+an encoding failure or an unexpected reply, are declared retries.
+
+The client waits for exactly what its refusal names: the announcement, its own transaction's end,
+one of its requests being answered, or a declared retry, and a detach, a deletion or the end of the
+session ends any of these waits. The announcement means ask again and nothing more. A client that no
+longer wants the open ignores it, and an announcement whose session ended is never sent.
+
+For example, a node can take several seconds to finish a graph change. If it is still applying the
+change when a subscription reopen reaches its deadline, Nervix refuses the attempt and keeps
+watching the progress of that revision. Once every live node is ready at that revision or a later
+one, the serving node sends the availability notice. The client can reopen as soon as it arrives.
 
 ## Resource Uploads
 
@@ -2213,10 +2346,13 @@ The console posts the selected files to its own HTTP path, `/console/resources/u
 upload identity it chooses once per upload. A node that cannot propose for the upload as the
 leader, because another node leads, none is known, or it could not confirm its lease, answers
 `409 Conflict`. That refusal decided nothing, so the console sends the same files under the same
-upload identity again, to the leader it knows by then, after the wait it takes before reconnecting,
-which doubles from 250 ms up to five seconds, for as long as its upload dialog stays open, as the
-Rust client opens another call after a redirect or a reply without a leader. A success names the
-installed version, and every other answer is final.
+upload identity again as soon as its session names a leader, for as long as its upload dialog stays
+open, as the Rust client opens another call after a redirect or a reply without a leader. The status
+does not say which cause refused the upload, and nothing announces that a leader can confirm its
+lease again, so while its session knows of a leader the console also repeats after the wait it takes
+before reconnecting, which doubles from 250 ms up to five seconds. While its session was told that no
+leader is known, it repeats nothing. A success names the installed version, and every other answer is
+final.
 
 The Rust client builds one deterministic archive in a temporary file before opening an upload
 call. Archive construction uses bounded 1 MiB read and write buffers. Only a successfully
@@ -2506,8 +2642,9 @@ leader its session follows. It reads the archive file the operator chose once to
 it before the start, and again as it streams. The stream ends with the chunk that completes the
 declared size instead of a half-close, and the console watches for a reply that arrives before
 every chunk was sent. It repeats a redirected, interrupted, or still-applying restore under the
-same reference, statement and archive, and reports the outcome as unknown, naming the reference,
-when ten minutes of repetitions leave it unknown. It reports the outcome as unknown as well when
+same reference, statement and archive, and one that was answered without a leader as soon as its
+session names one. It reports the outcome as unknown, naming the reference, when the reference's
+retry validity ends without it. It reports the outcome as unknown as well when
 the restore ends without it after an attempt may have had the restore admitted, by sending the
 whole archive without learning the outcome or by an `OutcomeUnknown` answer: when the file can no
 longer be read, a reply cannot be accepted, the leader refuses a later stream, or the leader no
@@ -2560,8 +2697,9 @@ with origin `Recovered`; if it was not, the repetition admits it for the first t
 **Leadership change.** A gRPC session on the former leader receives `LeadershipObserved` naming the
 new leader, or no leader during an election, and its next leader operation is redirected. A command
 that leadership moved under returns `OutcomeUnknown` with cause `LeadershipLost`, and repeating it
-on the new leader recovers its outcome. A console session on the former leader ends with a
-`SessionEnding` that names the new leader, and the console reconnects there.
+on the new leader recovers its outcome. A console session on the former leader is told that no leader
+is known and stays open through the election, then ends with a `SessionEnding` that names the new
+leader, and the console reconnects there at once.
 
 **Full restart.** When every node stops and restarts from its own storage, the cluster reopens its
 committed state, including every retained execution record, transaction, and upload record.
@@ -2600,7 +2738,7 @@ exchange, packaging and qualification. Application APIs belong in the [C and C++
 [JVM](client-library-jvm.md) guides.
 
 Each host suite follows a clock across a session loss and a declared testing-build attach refusal.
-It reads `INTERRUPTED`, then the `RESTORATION_FAILED` cause, message and positive retry wait,
+It reads `INTERRUPTED`, then the `RESTORATION_FAILED` cause, message and its typed wait,
 and the restored `STATE`. These are the existing clock outcomes projected through each binding;
 the [suite action exchange](integration-test-lifecycle.md#client-suites) supplies the fault and
 clears unused refusals during teardown.
@@ -2624,7 +2762,8 @@ The C ABI's public contract is `crates/client-ffi/include/nervix_client.h`.
   use copied builder inputs or canonical Arrow IPC. Releasing a delivery settles nothing;
   producer outcome waits retain their submission identity after cancellation.
 - Error kinds, dispositions, restoration causes and endpoint refusal/reopen reasons are typed.
-  Restoration events expose cause, message and retry wait. A session-event queue overflow is a
+  Restoration events expose cause, message and a typed wait; only a declared retry carries a
+  length. A session-event queue overflow is a
   failed wait, distinct from a subscription consumer-overflow event.
 
 The C ABI also exposes an independently retained typed state-inspection envelope through
@@ -2714,6 +2853,10 @@ The protocol guarantees:
   subscription discarded before its next rows, and its end. The Rust client and its bindings also
   report the loss of the session a subscription lived on, and every attempt to restore it that a
   new session refused.
+- **Announced refusals.** A refused open whose recovery is `Announced` is announced exactly once,
+  after its refusal, as soon as its cause passes while the session lives, a cause that passed while
+  the open was judged included; a session that reads late still receives it, and an ended session
+  is told nothing.
 - **One outcome per batch.** Every submitted batch receives exactly one terminal outcome, never
   completed before its acknowledgement root resolved, and a producer's end follows every outcome it
   owed.
@@ -2788,15 +2931,16 @@ The protocol makes a client's view of its own work explicit rather than inferred
   server ended. The web console shows each tab's state on the tab: pending, active, interrupted,
   restoring, ended, resubscribing, or closing. Console restoration carries the acknowledged
   schema and ends a tab on `DomainNotFound`, `RelayNotFound` or `RelayChanged`. Other failures
-  report their typed cause, diagnostics and bounded retry wait only in that tab, leaving REPL
+  report their typed cause, diagnostics and what the tab waits for only in that tab, leaving REPL
   history intact; see [Web Console](./client-tools-web-console.md). Each node exports `nervix_session_subscriptions`, the
   number of subscription leases it holds per relay, and
   `nervix_session_subscription_dropped_rows_total`, the rows its `DROPPING` subscriptions discarded,
   both labeled by `domain` and `relay`; see [Metrics And
   Observability](./metrics-and-observability.md#raw-metrics). Skipped rows are reported only to the
   client.
-- **Leadership.** `LeadershipObserved` tells every session which node leads and where to reach it,
-  and `SHOW CLUSTER STATUS` shows each node's availability.
+- **Leadership.** `LeadershipObserved` tells every session which node leads and where to reach it.
+  `LeaderWriteReady` tells native sessions when their serving leader can write again after
+  refusing a write. `SHOW CLUSTER STATUS` shows each node's availability.
 - **Producers.** A client learns every batch's outcome and every admission change and end of its
   producers. `SHOW INGESTORS` and `DESCRIBE INGESTOR` show each client ingestor's attached and
   forwarded producers, its outstanding batches and bytes, and the batches holding its window, and
@@ -2854,7 +2998,7 @@ backup download report the unavailable installation, staging or read through the
 failure outcomes. No transfer starts before this admission check and no wire shape changes.
 
 Producer and consumer session-byte admission uses the committed cluster limits. A producer's
-existing grant carries its exact row bound, which the admission worker enforces for that
+existing grant carries its exact row bound, which the producer's request intake enforces for that
 attachment. The compiled defaults are request preferences, not server admission ceilings.
 
 Placement-policy choices use `ChoiceTarget::PlacementPolicy` with no dependencies. They offer
@@ -3118,5 +3262,8 @@ turn: it refuses a call whose header list reaches its `header_list_bytes`, queue
 `send_buffer_bytes` of one call's request for a node that stops reading, ignores frames for the
 `remembered_reset_streams` calls it most recently cancelled within `reset_stream_duration`, and ends
 the connection with `ENHANCE_YOUR_CALM` once it has reset `max_error_reset_streams` calls for the
-node's protocol errors. It lets the node open no stream towards it. These transport bounds introduce
-no session wire message and do not change command admission or recovery identity.
+node's protocol errors, once the framing overhead of small DATA frames it holds unread exceeds
+`data_frame_budget_permille` thousandths of its connection window, or once the node has sent more
+than `max_empty_data_frames` empty DATA frames beyond each call's allowance. It lets the node open
+no stream towards it. These transport bounds introduce no session wire message and do not change
+command admission or recovery identity.

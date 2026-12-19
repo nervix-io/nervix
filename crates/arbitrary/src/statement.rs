@@ -191,6 +191,7 @@ pub enum StatementVariant {
     ResolveOperation,
     ShowOperations,
     AlterClient,
+    RotateContinuationSecret,
 }
 
 impl StatementVariant {
@@ -278,6 +279,7 @@ impl StatementVariant {
             Statement::RefreshLicense(_) => Self::RefreshLicense,
             Statement::ReleaseLicense(_) => Self::ReleaseLicense,
             Statement::RotateLicenseClusterKey(_) => Self::RotateLicenseClusterKey,
+            Statement::RotateContinuationSecret(_) => Self::RotateContinuationSecret,
         }
     }
 }
@@ -340,9 +342,6 @@ impl Arbitrary<'_> {
                 std::time::Duration::from_millis(self.entropy.between(1..=1000)),
             ),
             nervix_models::ClusterParameterChange::OwnershipHandoffPollInterval(
-                std::time::Duration::from_millis(self.entropy.between(1..=1000)),
-            ),
-            nervix_models::ClusterParameterChange::EntityGatePollInterval(
                 std::time::Duration::from_millis(self.entropy.between(1..=1000)),
             ),
             nervix_models::ClusterParameterChange::DomainDrainPollInterval(
@@ -633,7 +632,7 @@ impl Arbitrary<'_> {
             StatementVariant::AlterDeduplicator => {
                 let operations = self.operations(|arbitrary| match arbitrary.entropy.byte() % 3 {
                     0 => AlterDeduplicatorOperation::SetDeduplicateOn {
-                        expressions: arbitrary.key_expression_list(),
+                        key: arbitrary.processor_key(),
                     },
                     1 => AlterDeduplicatorOperation::SetMaxTime {
                         max_time: arbitrary.duration(),
@@ -966,6 +965,9 @@ impl Arbitrary<'_> {
             }
             StatementVariant::RotateLicenseClusterKey => {
                 Statement::RotateLicenseClusterKey(nervix_models::RotateLicenseClusterKey)
+            }
+            StatementVariant::RotateContinuationSecret => {
+                Statement::RotateContinuationSecret(nervix_models::RotateContinuationSecret)
             }
         }
     }

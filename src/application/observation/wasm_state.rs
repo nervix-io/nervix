@@ -50,7 +50,7 @@ use crate::{
         session_service::SessionServiceImpl,
     },
     runtime::{WasmDescriptionPlan, WasmDescriptionSize, WasmDescriptionSource},
-    state_inspection_cursor::WasmStateInspectionCursor,
+    state_inspection_cursor::{ContinuationScope, InspectedState, WasmStateInspectionCursor},
 };
 
 /// One read's committed processor schedule, its resolved selection and its budgets.
@@ -66,6 +66,11 @@ struct WasmInspectionPlan {
     /// The most guest-state sections the reply carries.
     sections: usize,
     cursor: Option<WasmStateInspectionCursor>,
+    /// The continuation secret this node applied when the read was planned, which seals the
+    /// continuation of every returned entry.
+    secret: Option<nervix_consensus::ContinuationSecret>,
+    /// The read a continuation of this plan belongs to.
+    continuation_scope: ContinuationScope,
     limits: SessionLimits,
 }
 
@@ -466,19 +471,25 @@ impl SessionServiceImpl {
             return Err(StateInspectionRejection::InvalidLimit);
         }
         let token = show.page.as_ref().and_then(|page| page.after.as_deref());
+        let secret = self.inner.consensus.continuation_secret();
+        let scope = ContinuationScope::new(
+            InspectedState::WasmProcessor,
+            domain.clone(),
+            nervix_models::NodeRef::new(ModelKind::WasmProcessor, show.processor.clone()),
+            selection,
+        );
         let cursor = match token {
-            Some(token) => Some(
-                WasmStateInspectionCursor::decode(token, limits.string_bytes()).map_err(
-                    |error| inspection_refusal(error, StateInspectionRejection::StaleContinuation),
-                )?,
-            ),
+            Some(token) => Some(self.open_continuation::<WasmStateInspectionCursor>(
+                secret.as_ref(),
+                &scope,
+                token,
+                limits.string_bytes(),
+            )?),
             None => None,
         };
+        // The seal bound the continuation to this domain, processor and selector.
         if let Some(cursor) = &cursor
-            && (cursor.domain != *domain
-                || cursor.processor != show.processor
-                || cursor.control_revision != state.revision
-                || cursor.selection != selection
+            && (cursor.control_revision != state.revision
                 || processor.placed.placement.unit(cursor.unit).is_none())
         {
             return Err(StateInspectionRejection::StaleContinuation);
@@ -502,6 +513,8 @@ impl SessionServiceImpl {
             entries,
             sections,
             cursor,
+            secret,
+            continuation_scope: scope,
             limits,
         })
     }
@@ -602,7 +615,7 @@ impl SessionServiceImpl {
                     {
                         budget.spend(&entry, &plan.limits)?;
                         last = Some(entry.key());
-                        let continuation = plan.continuation(unit, entry.key())?;
+                        let continuation = self.wasm_continuation(&plan, unit, entry.key()).await?;
                         output(
                             CommandRecord::WasmState(WasmStateRecord::Branch {
                                 unit,
@@ -895,22 +908,26 @@ impl SessionServiceImpl {
 
 type WasmUnitFrames = BoxStream<'static, Result<WasmStatePageFrame, StateInspectionRejection>>;
 
-impl WasmInspectionPlan {
-    fn continuation(
+impl SessionServiceImpl {
+    /// The continuation that resumes `plan` after the entry `after` of `unit`.
+    async fn wasm_continuation(
         &self,
+        plan: &WasmInspectionPlan,
         unit: Unit,
         after: WasmStateEntryKey,
     ) -> Result<String, StateInspectionRejection> {
-        WasmStateInspectionCursor {
-            domain: self.domain.clone(),
-            processor: self.processor.clone(),
-            control_revision: self.control_revision,
-            selection: self.selection,
+        let cursor = WasmStateInspectionCursor {
+            control_revision: plan.control_revision,
             unit,
             after,
-        }
-        .encode(self.limits.string_bytes())
-        .map_err(|error| inspection_refusal(error, StateInspectionRejection::ReplyTooLarge))
+        };
+        self.seal_continuation(
+            plan.secret.as_ref(),
+            &plan.continuation_scope,
+            &cursor,
+            plan.limits.string_bytes(),
+        )
+        .await
     }
 }
 

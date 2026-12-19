@@ -40,7 +40,6 @@ impl ControlPlaneCadences {
         family.set_help(help.to_string());
         family.set_field_type(MetricType::GAUGE);
         for (operation, duration) in [
-            ("membership", capabilities.membership_interval()),
             ("scheduling", capabilities.scheduling_interval()),
             ("health", capabilities.health_probe_interval()),
             (
@@ -52,12 +51,8 @@ impl ControlPlaneCadences {
                 capabilities.runtime_state_retry_interval(),
             ),
             (
-                "transaction_sweep",
-                capabilities.transaction_sweep_interval(),
-            ),
-            (
-                "restore_staging",
-                capabilities.restore_staging_sweep_interval(),
+                "restore_staging_memory_retry",
+                capabilities.restore_staging_memory_retry_interval(),
             ),
         ] {
             let mut label = LabelPair::new();

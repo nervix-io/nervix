@@ -65,8 +65,11 @@ too: `call_queue_capacity`, the calls that queue while a connection is opened (1
 `header_list_bytes`, the largest header list the session accepts from the node on one call (16
 KiB); `send_buffer_bytes`, the request bytes one call queues before it waits for the node to read (1
 MiB); `max_error_reset_streams`, the calls reset for the node's protocol errors before the session
-ends the connection (1,024); and `remembered_reset_streams`, the cancelled calls remembered at once
-so that frames the node had already sent for them are ignored (50). `reset_stream_duration` is how
+ends the connection (1,024); `remembered_reset_streams`, the cancelled calls remembered at once so
+that frames the node had already sent for them are ignored (50); `data_frame_budget_permille`, the
+framing overhead of small unread DATA frames a connection may hold, in thousandths of its connection
+window (500); and `max_empty_data_frames`, the empty DATA frames beyond each call's allowance the
+node may send over a connection's life (100). `reset_stream_duration` is how
 long each is remembered and `connection_attempt_delay` how long an attempt to one address family of
 a node's host name runs before the other family is tried too, in seconds (1 and 0.3 by default; the
 delay takes 0.01 through 2, as RFC 8305 bounds it).
@@ -298,10 +301,12 @@ opening it.
 
 `RESTORATION_FAILED` says the new session refused for now to open the subscription again, for
 example because the node it reached has not caught up with the cluster yet. Its
-`restoration_failure` carries the `RestorationCause`, the server's message and how long the session
-waits before it tries again; the subscription stays and the session keeps trying. The suite asks
-its scenario to refuse one restoration, checks those details, then reads rows after a later attempt
-succeeds:
+`restoration_failure` carries the `RestorationCause`, the server's message and the
+`RestorationWait` the session waits for before it tries again: `ANNOUNCEMENT` from the server,
+`TRANSACTION_END` of the session's transaction, `REQUEST_ANSWERED` for another of its requests, or a
+declared `RETRY`, the only wait whose `retry_after_nanos` is not `None`. The subscription stays and
+the session keeps trying. The suite asks its scenario to refuse one restoration with nothing to
+announce its end, checks those details, then reads rows after a later attempt succeeds:
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_subscriptions.py:restoration_failed}}
@@ -364,9 +369,11 @@ attaches again on its next session, and reports the clock again with a `STATE` e
 
 When the new session refuses for now to attach the clock again, a `RESTORATION_FAILED` event carries
 the same `RestorationFailure` a subscription's does, with `IN_TRANSACTION`, `REJECTED` or `FAILED` as
-its cause, the refusal message and a positive retry wait in nanoseconds. Keep following the clock:
-the library retries and reports `STATE` when the attachment is restored. The suite provokes an
-`IN_TRANSACTION` refusal before these checks:
+its cause, the refusal message and its wait, never `ANNOUNCEMENT`. A transaction's refusal waits
+for `TRANSACTION_END` and has no retry length; a session that holds no transaction sends it again at
+once. Keep following the clock: the library attaches it again once the wait ends and reports `STATE`
+when the attachment is restored. The suite provokes an `IN_TRANSACTION` refusal of a session that
+holds no transaction before these checks:
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_clocks.py:clock_restoration_failed}}
