@@ -775,7 +775,7 @@ fn retained_references_keep_the_frame_until_the_last_one_is_released() {
         succeeded(nx_schema_field_count(schema, ROWS, &mut count));
         nx_schema_free(schema);
     }
-    assert_eq!(count, 17);
+    assert_eq!(count, 19);
     // SAFETY: releasing null is allowed and does nothing.
     unsafe { nx_event_release(ptr::null_mut()) };
 }
@@ -1239,7 +1239,7 @@ unsafe fn read_schema(schema: *mut Schema) {
             failure_kind(nx_schema_field(
                 schema,
                 ROWS,
-                17,
+                19,
                 &mut name,
                 &mut name_len,
                 &mut field_type,

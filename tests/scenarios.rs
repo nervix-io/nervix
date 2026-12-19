@@ -27335,7 +27335,10 @@ async fn when_each_plexus_statement_is_refused(world: &mut ScenarioWorld, #[step
         panic!("the table names its columns");
     };
     assert_eq!(header.as_slice(), ["statement", "diagnostic"]);
-    assert!(!refusals.is_empty(), "the table lists at least one statement");
+    assert!(
+        !refusals.is_empty(),
+        "the table lists at least one statement"
+    );
     let mut unmet = Vec::new();
     for refusal in refusals {
         nervix_primitives::task::consume_budget().await;

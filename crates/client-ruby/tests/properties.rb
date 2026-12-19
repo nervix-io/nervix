@@ -1,6 +1,9 @@
 # encoding: UTF-8
 # frozen_string_literal: true
 
+# The gem's entry file requires this before the extension; these checks embed the extension alone.
+require 'bigdecimal'
+
 # Complete logical-value oracles for the native Ruby builder/reader and field descriptions.
 module RubyProperties
   NX = Nervix::Client
