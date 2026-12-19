@@ -1049,9 +1049,13 @@ description of the whole chain, such as
 emitter reports that description as its transient error and runtime event for as long as the
 request stays pending, which `DESCRIBE EMITTER` shows. It names the status or the cause of the
 connection and never the target, a redirect's `Location`, a header value, a credential, the
-proxy's credentials or a body. A refused request is not an attempt failure: it is a record
-rejection with class `refused`, operation `publish` and its numeric status, and so is a redirect
-its client does not follow.
+proxy's credentials or a body. A status its statement's `ON RESPONSE` arms call `MISCONFIGURED`
+is an attempt failure too, `HTTP endpoint answered with misconfigured status <status>`, reported
+as the emitter's misconfiguration. A status the arms refuse is not an attempt failure: it is a
+record rejection with class `refused`, or `destination_limit` for `REFUSED AS DESTINATION LIMIT`,
+operation `publish` and its numeric status as `error.external_code`, whatever the status is, a
+`2xx` or a redirect its client does not follow included. A connection or TLS failure never
+reaches the arms.
 
 A declared header the HTTP emitter cannot carry once its client secrets are rendered, or one beyond
 the cluster's header limits when it opens, is an `InvalidDeclaredHeader` beneath
@@ -2439,9 +2443,13 @@ the memory budgets cannot hold, `Execution` for preflight work the executor coul
 `WatermarkAboveMemory` with the memory limit and where it came from, `DirectoryUnavailable` and
 `DirectoryNotWritable` with the directory and its path, `VolumeUnreadable` for a volume whose size
 cannot be read, `QuotaExceedsVolume` with the setting, the quota, the volume's capacity and the
-directory, and `Resolver` for a name resolver that does not load. A check that failed on an
-operation keeps that operation's report beneath its variant: the operating system's error for a
-directory or a volume, the executor's for its limits or its admission, and the resolver loader's.
+directory, `Resolver` for a name resolver that does not load, and `OnnxRuntimeUnavailable` for
+ONNX Runtime, which every node loads before it serves, that did not load, above the detection's
+`OnnxRuntimeUnavailable` and the load's `OnnxEnvironmentError`: `UnqualifiedLibrary` for a path a
+FIPS server refuses, `LoadLibrary` with the library, above the loader's own error,
+`BuildEnvironment`, or `CreateSession` for a library that created no session in its environment. A check that failed on an operation keeps that operation's report beneath its
+variant: the operating system's error for a directory or a volume, the executor's for its limits or
+its admission, and the resolver loader's.
 The node logs the whole chain at `error` as `the startup preflight refused this node` and exits
 with it. [The Startup Preflight](./node-settings.md#the-startup-preflight) lists the checks.
 
@@ -2782,6 +2790,17 @@ A `CLIENT PRODUCER` batch rejected this way is answered `processing_failed` with
 with a null `error.payload`. A measure that could not run at all, as opposed to failing for one
 payload, ends the intake of its batch as `IngestorIntakeError::RateLimit`, which the host reports as
 an ingestor error before the batch is presented again.
+
+A poll whose answer an [`HTTP REQUEST`](./ingestors.md#http-poll-responses) ingestor's `ON
+RESPONSE` arms refuse ends the poll as `IngestorPollAnswer::Refused`: the connector's typed cause,
+the status, beneath `IngestorError::Refused`, the class the arm names (`refused`, or
+`destination_limit` for `REFUSED AS DESTINATION LIMIT`), the status as `error.external_code`, and
+the body it read whole within `MAX BODY SIZE`. The host offers it to the ingestor's own error arms
+as a message error of operation `poll` whose message renders the whole chain once, such as
+`refused poll: the source of the HTTP ingestor refused its poll: HTTP ingestor returned status 404
+Not Found`, with the body as `error.payload` only while an arm reads that field and a null
+`error.payload` where the body was larger than the bound or could not be read. Nothing of the
+answer enters the graph, and the next poll runs on schedule.
 
 ### Emitter And Emitter Rejections
 

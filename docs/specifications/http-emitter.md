@@ -13,8 +13,8 @@ path and evidence in the Architecture And Internals section.
 An HTTP emitter sends one HTTP request for each eligible relay record. The statement fixes the
 request head: its method, its path with optional query, and its headers. Every request the emitter
 sends has that head, and a record supplies only the body: a codec produces it, or the emitter
-explicitly sends no body. Receipt of complete successful response headers is the external
-acknowledgement boundary.
+explicitly sends no body. Receipt of complete final response headers whose status the statement's
+`ON RESPONSE` arms call `OK` is the external acknowledgement boundary.
 
 HTTP emission uses the existing domain-owned `HTTP CLIENT` and the emitter
 lifecycle, branch, sensitivity, materialized-state, flush, and error contracts. The endpoint and
@@ -33,12 +33,17 @@ CREATE HTTP REQUEST EMITTER <name>
   METHOD '<method>'
   PATH '<path>'
   [HEADERS { '<name>' = '<value>' | CLIENT SECRET '<key>', ... }]
+  ON RESPONSE <status>[, <status>, ...] <outcome>
+  ...
+  ON RESPONSE ANY <outcome>
   MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>
   (ENCODE USING <codec> | WITHOUT BODY)
 ```
 
-`METHOD`, `PATH`, `MODE`, the complete retry policy, and exactly one body selection are required,
-in that order, and the optional `HEADERS` follows `PATH`. `METHOD` and `PATH` are string literals,
+`METHOD`, `PATH`, the `ON RESPONSE` arms ending with `ON RESPONSE ANY`, `MODE`, the complete retry
+policy, and exactly one body selection are required, in that order, and the optional `HEADERS`
+follows `PATH`. The arms say what each final answer means, as
+[Publishing and response handling](#publishing-and-response-handling) describes. `METHOD` and `PATH` are string literals,
 and `HEADERS` has the form the HTTP polling ingestor's `HEADERS` has. `MODE ACK` is the
 request/response mode: it takes no acknowledgement window or `ACK TIMEOUT`. HTTP emission supports
 neither `NO ACK` nor a parallel publishing mode. The referenced client's `timeout_ms` bounds each
@@ -92,6 +97,11 @@ CREATE HTTP REQUEST EMITTER deliver_event
       'content-type' = 'application/json',
       'authorization' = CLIENT SECRET 'secret.api_token'
     }
+    ON RESPONSE 2xx OK
+    ON RESPONSE 401, 403, 407 MISCONFIGURED
+    ON RESPONSE 408, 425, 429, 5xx RETRY
+    ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+    ON RESPONSE ANY REFUSED
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING event_body_codec
   INHERIT event_id, payload
@@ -113,6 +123,9 @@ CREATE HTTP REQUEST EMITTER notify_north
     METHOD 'POST'
     PATH '/v1/tenants/north/notifications'
     HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' }
+    ON RESPONSE 2xx OK
+    ON RESPONSE 401, 403 MISCONFIGURED
+    ON RESPONSE ANY RETRY
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     WITHOUT BODY
   FLUSH IMMEDIATE;
@@ -289,37 +302,42 @@ There is no total ordering guarantee across independent source relays, branches,
 different emitters. A request can continue executing at the destination after Nervix loses its
 connection or changes owners, so sequential sending cannot order those ambiguous remote effects.
 
-Success requires complete, valid final response headers with a `2xx` status. `202` means the
-endpoint accepted the request; Nervix does not poll for the endpoint's later processing result.
-`204` is also success. Interim responses do not acknowledge the record.
+Complete, valid final response headers are judged by the statement's `ON RESPONSE` arms, every
+`2xx` included. A status the arms call `OK`, such as `202` or `204` under `ON RESPONSE 2xx OK`,
+delivers the record; for a `202`, Nervix does not poll for the endpoint's later processing result.
+Interim responses do not acknowledge the record.
 
 Response bodies and trailers are not graph data, do not select success, and are not parsed or
 buffered in full. Nervix can stop reading them as soon as final headers determine the outcome.
-A body that stalls or fails after complete successful headers does not turn success into a retry.
+A body that stalls or fails after headers the arms call `OK` does not turn delivery into a retry.
 Each request uses a fresh connection, which is never reused. hyper reads the response: over
 HTTP/1.1 a head of more than 100 fields or 417,792 bytes, and over HTTP/2 a header list of
 16,384 bytes or more as HTTP/2 counts it, fails the attempt without acknowledging it. These bounds apply separately to each
 interim or final head. Malformed framing in the final headers fails the attempt even if its status
 is `2xx`, and so does a status above `599`.
 
-The following classification is fixed:
+Services use statuses differently, so the statement, not Nervix, says what each final status
+means. A status in an arm is three digits from `100` to `599` or a whole hundred such as `5xx`. The
+arms are tried in written order and the first one naming the final status decides; the last arm
+names `ANY`, every status the arms above it leave. `CREATE` and `ALTER` refuse a status outside
+that range and a status an earlier arm already names. No fixed table or fallback stands beside the
+arms.
 
 | Outcome | Action |
 | --- | --- |
-| Final `200`–`299` | Mark the record delivered and acknowledge its attached upstream work. |
-| `408`, `425`, `429`, or `500`–`599` | Retain and retry the request with backpressure. |
-| `401`, `403`, or `407` | Report an authentication or authorization infrastructure failure; retain and retry until corrected. |
-| Other final `300`–`499` | Reject this record through the emitter's error arms; do not retry it locally. |
-| `101` | Reject this record through the emitter's error arms; an emitter cannot upgrade the connection. |
-| DNS, connection, TLS, timeout, malformed response, excessive response headers, connection loss before complete final headers, or a declared proxy that cannot be reached or refuses its tunnel | Report an infrastructure failure; retain and retry the request. |
+| `OK` | Mark the record delivered and acknowledge its attached upstream work. |
+| `RETRY` | Retain and retry the request with backpressure. |
+| `MISCONFIGURED` | Report the emitter misconfigured; retain and retry after the retry policy's maximum until corrected. |
+| `REFUSED` | Reject this record through the emitter's error arms; do not retry it locally. |
+| `REFUSED AS DESTINATION LIMIT` | Reject this record through the emitter's error arms as larger than the endpoint takes. |
+| DNS, connection, TLS, timeout, malformed response, excessive response headers, connection loss before complete final headers, or a declared proxy that cannot be reached or refuses its tunnel | Report an infrastructure failure; retain and retry the request. These failures never reach the arms. |
 
 Without `follow_redirects`, no redirect is followed, including a redirect to the same origin. With
 it, a `301`, `302`, `307` or `308`, or a `303` to a `GET` or `HEAD`, whose one `Location` names the
-client's origin sends the same request there; any other redirect is the final response and rejects
-the record. `304` is not delivery success.
-`409` is a rejection; Nervix does not infer that it means an earlier attempt succeeded. A status
-outside the valid final HTTP status range is a malformed response. Missing routes may therefore
-reject records with `404`; unavailable services may hold them with `503`.
+client's origin sends the same request there; any other redirect is the final response and takes
+the outcome the arms give its status. A `304` and a `101` mean nothing special either.
+`409` implies an earlier delivery only where an arm says so, as `ON RESPONSE 409 OK` does. A status
+outside the valid final HTTP status range is a malformed response.
 
 A definitive rejection affects only its record. Once its error arms resolved that record,
 later eligible records may proceed. A transient failure holds the current request and all later
@@ -333,12 +351,12 @@ declared maximum. Completing a flush resets the backoff. Retry continues until t
 completes or execution ends. There is no hidden attempt limit or HTTP-library retry policy that
 bypasses this cadence.
 
-On any retryable HTTP response, one valid `Retry-After` field supplies a minimum delay. Integer
+On an answer the arms call `RETRY`, one valid `Retry-After` field supplies a minimum delay. Integer
 seconds are measured physically. An HTTP date is compared with actual UTC when the response is
 received, with a date in the past contributing zero delay. The next attempt waits for the larger
 of that delay and the declared backoff. The backoff maximum does not shorten a server-requested
 delay. Missing, repeated, malformed, or unrepresentable values contribute no server delay.
-`Retry-After` does not turn a terminal response into a retry.
+`Retry-After` does not turn another outcome into a retry, and a `MISCONFIGURED` answer ignores it.
 See [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3).
 
 Request timeouts, backoff, and server retry delays are physical. Domain pacing affects `COLLECT`
@@ -364,9 +382,10 @@ header is refused when the statement is validated, so no record can carry one. V
 complete candidate graph remains atomic.
 
 Expression failures retain their normal error classification. Codec failures identify `encode`.
-Rejected response statuses use code `external` and operation `publish`. The diagnostic identifies
-the emitter and safe reason, including a numeric status where applicable. HTTP does not add a
-response-body scope.
+A status the arms call `REFUSED` is a `refused` error, and one they call
+`REFUSED AS DESTINATION LIMIT` a `destination_limit` error, both of the operation `publish`, with
+the status as `error.external_code`. The diagnostic identifies the emitter and safe reason,
+including the numeric status. HTTP does not add a response-body scope.
 
 Message-error construction sees the original eligible input and the captured materialized-state
 snapshot. With a codec, `partial_output` is the all-optional view of the attempted codec payload.
@@ -375,9 +394,10 @@ routes preserve the source branch and use the emitter's declared flush policy. E
 cannot re-enter the same policy if constructing its error record fails.
 
 Infrastructure failures appear in emitter status and runtime events while pending requests retain
-their acknowledgement leases. Normal retryable failures stay pending; no error arm silently converts
-a non-successful HTTP response into delivery success. Work abandoned when execution cannot continue
-is a batch failure, which is always reported and refuses the work it held.
+their acknowledgement leases. Normal retryable failures stay pending; only an `ON RESPONSE` arm
+that says `OK` makes a status delivery success, and no error arm converts a refused answer into
+one. Work abandoned when execution cannot continue is a batch failure, which is always reported and
+refuses the work it held.
 
 ### Configuration changes
 
@@ -481,16 +501,19 @@ three-node clusters.
 6. Path normalization preserves encoded separators and query order. Absolute URLs, authority
    changes, malformed escapes, fragments, backslashes, and paths normalized to a leading `//` are
    refused at `CREATE` and `ALTER`. The target examples above produce their specified outcomes.
-7. `200`, `202`, and `204` complete delivery. A response body that stalls after successful headers
+7. `200`, `202`, and `204` complete delivery under `ON RESPONSE 2xx OK`, and a `409` under
+   `ON RESPONSE 409 OK`. A response body that stalls after headers the arms call `OK`
    cannot delay that completion or trigger a duplicate request. Malformed or excessive final headers
    fail the attempt even when the status is `200`.
 8. A flush containing several records delivers its first record, receives `503` or `429` for the
    next, then retries only the pending request. Its head and body remain identical.
-9. Physical timeout, connection loss, authentication failure, and each retryable status retain work
-   and expose a transient failure. `Retry-After` seconds and dates extend the delay; invalid values
+9. Physical timeout, connection loss and each status the arms call `RETRY` retain work and expose
+   a transient failure, and a status they call `MISCONFIGURED` retains work and shows the emitter
+   misconfigured. `Retry-After` seconds and dates extend the delay; invalid values
    do not. Domain acceleration does not shorten these physical waits.
-10. A terminal `400`, `404`, `409`, `413`, or redirect reaches the configured message-error route
-    with safe diagnostics and the original branch. Other records continue after error handling.
+10. A status the arms call `REFUSED` or `REFUSED AS DESTINATION LIMIT`, a redirect the client does
+    not follow included, reaches the configured message-error route with safe diagnostics, its
+    status as `error.external_code` and the original branch. Other records continue after error handling.
     Redirects a client does not follow cause no request to their `Location`.
 11. HTTPS trust, hostname verification, and mounted client certificates follow the declared
     configuration. An invalid certificate never produces an acknowledged request.

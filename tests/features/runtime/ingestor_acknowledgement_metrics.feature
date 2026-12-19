@@ -433,6 +433,11 @@ Feature: Ingestor acknowledgement and lifecycle interactions
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER forwarded FROM events
         TO receiver_api METHOD 'POST' PATH '/events'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 403 MISCONFIGURED
+        ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION events_subscription TO events;

@@ -112,6 +112,9 @@ pub enum OptionValue {
     Clause,
     /// A byte size: a whole number greater than zero followed by its unit, such as `16MiB`.
     Size,
+    /// `ON RESPONSE <statuses> <outcome> … ON RESPONSE ANY <outcome>`: the ordered arms that say
+    /// what each answer of an HTTP service means, the last one naming every other status.
+    ResponseArms,
 }
 
 /// One choice an option offers.
@@ -631,6 +634,10 @@ pub enum ExternalAnswers {
     /// an operation's outcome applies alike to every record it covers. The outcomes the entity
     /// declares classify the answers they name, and every other answer is transient.
     WholeOperation,
+    /// The outside system answers, and the entity's statement writes what every answer means:
+    /// its arms name each answer's outcome, the last of them every answer the earlier arms do not
+    /// name. The entity declares no outcome of its own, so no reader keeps a second table.
+    Statement,
     /// The transport carries no answer from the outside system: nothing its peer sends refuses a
     /// record or reports a misconfiguration, and what the connector addresses is a peer, never an
     /// external entity a lookup could confirm. Every failed send or receive is transient, no record
@@ -647,6 +654,10 @@ impl ExternalAnswers {
                 "every answer judges a whole operation, never a single record: no answer rejects a \
                  record, and an answer no declared outcome names is transient"
             }
+            Self::Statement => {
+                "the statement's arms name the outcome of every answer, in written order, the last \
+                 arm every answer the others do not name; the entity declares no outcome of its own"
+            }
             Self::None => {
                 "the peer answers nothing; every failed send or receive is transient, no answer \
                  rejects a record or reports a misconfiguration, and no external entity is verified"
@@ -657,8 +668,17 @@ impl ExternalAnswers {
     /// Whether the outside system answers nothing, so the entity declares no outcome.
     pub const fn is_none(self) -> bool {
         match self {
-            Self::Classified | Self::WholeOperation => false,
+            Self::Classified | Self::WholeOperation | Self::Statement => false,
             Self::None => true,
+        }
+    }
+
+    /// Whether the entity's statement, not its declaration, names the outcome of every answer, so
+    /// the entity declares none.
+    pub const fn written_by_statement(self) -> bool {
+        match self {
+            Self::Statement => true,
+            Self::Classified | Self::WholeOperation | Self::None => false,
         }
     }
 
@@ -666,7 +686,7 @@ impl ExternalAnswers {
     /// declare a record rejection.
     pub const fn judges_records(self) -> bool {
         match self {
-            Self::Classified => true,
+            Self::Classified | Self::Statement => true,
             Self::WholeOperation | Self::None => false,
         }
     }

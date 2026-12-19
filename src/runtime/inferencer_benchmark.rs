@@ -123,6 +123,8 @@ impl InferencerBranchFixture {
     /// Plan, bind and instantiate the inferencer `model` describes, as a published plan revision
     /// does, against a resource store holding the generated ONNX fixtures.
     pub(in crate::runtime) async fn new(model: InferencerFixtureModel) -> Self {
+        // The fixture's runtime stands for a node's, which loaded ONNX Runtime when it started.
+        crate::runtime::loaded_onnx_environment();
         let runtime = Runtime::new();
         let domain = name::<DomainName>("inference");
         runtime.sync_domains(&BTreeMap::from([(
