@@ -345,6 +345,8 @@ Registers are typed. The types are:
 - the fourteen scalar types: eight integer widths, two float widths, `Boolean`, `Utf8`, `Binary`,
   and `Duration`, a signed count of nanoseconds
 - `Datetime`, a nanosecond UTC timestamp
+- `Decimal`, with the precision and scale of its type, held in 128 bits up to 38 digits and in 256
+  above
 - `Generic`, for lists
 
 The register spaces are `Input`, `Temp`, `Condition`, and `Output`. An `Instruction` carries its
@@ -482,6 +484,8 @@ All paths are relative to the repository root.
 | `crates/simd-kernels/src/checked.rs`, `benches/checked_lanes.rs` | Checked integer addition, subtraction and multiplication in vector registers at the selected SIMD level, returning each lane's value together with the failure words, and their measurement beside the lane loop they replaced |
 | `crates/simd-kernels/src/division.rs`, `division/lanes.rs`, `benches/constant_division.rs` | Constant integer divisors prepared once per call, exact reciprocal quotient and remainder kernels, and comparisons with scalar reciprocal and checked division loops |
 | `crates/nervix-vm/src/datetime.rs` and `datetime/` | Fixed-unit datetime kernels, calendar arithmetic, time zones, formats, and the `DURATION` operators and conversions in `datetime/duration.rs` |
+| `crates/nervix-vm/src/decimal.rs` | The comparison of two `DECIMAL` operands of any digits and either width, and the members of an `IN` set moved to the digits of its operand |
+| `crates/decimal/src/lib.rs` | A decimal's digits, its value, canonical text and stored bytes, and how two values of any digits compare and a value moves to other digits |
 | `crates/nervix-vm/src/text_column.rs` | The bounded builder for `STRING` and `BYTES` values whose length an argument chooses |
 | `crates/nervix-vm/src/text_search.rs`, `regexp.rs` | Splitting, joining, `LIKE`, `contains_any`, NFC normalization, and regular expressions with their caches |
 | `crates/nervix-vm/src/membership.rs`, `extremum.rs`, `count.rs` | `IN` sets, `greatest`, `least`, and `clamp`, and integer counts read without narrowing |
@@ -607,6 +611,8 @@ is reported before the probe takes its nonscalar fallback.
 A `TypedArray` has one variant per scalar register type, plus these:
 
 - `Datetime`, a nanosecond UTC timestamp array
+- `Decimal128` and `Decimal256`, the two widths a decimal is stored in, each array carrying its
+  precision and scale
 - `Generic`, for lists
 - `Uninitialized`, for an output no assignment has written yet
 
@@ -621,6 +627,7 @@ Each Plexus type has one Arrow representation, and the VM executes over all of t
 | `BYTES` | `Binary`. Its values may be empty or hold any octets, and are never read as UTF-8 without an explicit conversion. |
 | `DATETIME` | `Timestamp(Nanosecond, "+00:00")`. RFC 3339 is only a wire representation of it. |
 | `DURATION` | `Duration(Nanosecond)`: signed nanoseconds. The literal form `1h 30m` is only how text shows it. |
+| `DECIMAL<p, s>` | `Decimal128(p, s)` up to 38 digits and `Decimal256(p, s)` above: the unscaled integer. Two pairs of digits are two types. |
 | `ARRAY<T, n>`, `VEC<T>` | `FixedSizeList` and `List` of the element type |
 
 Execution checks the schema once and then works through these steps:
@@ -863,7 +870,7 @@ about vector instructions it supports.
 | --- | --- | --- |
 | Arrow compute kernel | Boolean logic, `STRING`/`BYTES`/`DATETIME`/`DURATION` comparisons, `LIKE`/`ILIKE`, `contains`/`starts_with`/`ends_with`, casts, `CASE`/`coalesce`/`nullif` selection, filter/take/zip/interleave, UTC `date_part`, `bitwise_and`/`or`/`xor`, list `sum` per row | Whatever Arrow 58.4's kernels do; Nervix adds none of its own |
 | Explicit SIMD lanes | Checked `+` and `-` over `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, and `U64`, and through the `I64` lanes over `DURATION` and `DATETIME`, checked `*` below 64 bits, integer column-by-scalar `/` and `%` below 64 bits, and `I64` column-by-scalar `/` | `nervix-simd-kernels` selects the vector instructions once per process, with a scalar fallback, and every level computes the same lanes; the [SIMD kernels 07 report](https://app.clickup.com/t/86bc85vc3) and [08 report](https://app.clickup.com/t/86bc85vcf) inspect the generated code |
-| One pass over value buffers | Integer division by a column, `U64` column-by-scalar `/` and `%` and `I64` column-by-scalar `%` with a prepared reciprocal, checked `*` over `I64` and `U64`, checked float arithmetic, numeric comparisons, fixed-width `IN`, `abs`/`sign`/negation, `ceil`/`floor`/`round`/`trunc`, `sqrt`, shifts, classification, fixed-unit `date_trunc`/`date_bin`/`date_add`/`date_diff`, `to_unix`/`from_unix`, `DURATION` negation, `duration_floor`/`duration_ceil`/`duration_round`/`to_duration`, `length`/`octet_length`/`bit_length`, ASCII `lower`/`upper`, list `count` | Written so LLVM may auto-vectorize the loop for the target CPU; no claim that it does |
+| One pass over value buffers | Integer division by a column, `U64` column-by-scalar `/` and `%` and `I64` column-by-scalar `%` with a prepared reciprocal, checked `*` over `I64` and `U64`, checked float arithmetic, numeric comparisons, fixed-width `IN`, `DECIMAL` comparisons, `abs`/`sign`/negation, `ceil`/`floor`/`round`/`trunc`, `sqrt`, shifts, classification, fixed-unit `date_trunc`/`date_bin`/`date_add`/`date_diff`, `to_unix`/`from_unix`, `DURATION` negation, `duration_floor`/`duration_ceil`/`duration_round`/`to_duration`, `length`/`octet_length`/`bit_length`, ASCII `lower`/`upper`, list `count` | Written so LLVM may auto-vectorize the loop for the target CPU; no claim that it does |
 | Library with runtime SIMD dispatch | JSON structure (simd-json), base64 (base64-simd), hexadecimal (faster-hex), `sha256` (AWS-LC through the [cryptography boundary](cryptography.md#digests-and-randomness), with CPU instruction detection) | The library selects instructions at run time; `xxh3_64` selects them when the binary is built |
 | Irregular, per row | Transcendental math, `round(value, digits)`, zoned and calendar datetimes, datetime formatting and parsing, Unicode case mapping and NFC, regular expressions, Aho-Corasick, substring and padding functions, `md5`, IP and URL parsing, JSON path walk and conversion, most list functions, UUIDs | Batch API with optimized substeps; scalar work per row |
 
@@ -1092,6 +1099,21 @@ The reference owns each family's contract. These notes describe its implementati
     alone or as a list element, a `JSON_VALUE` target, and every numeric function and aggregate.
   - A folded operator or conversion applies the lane contract of its kernel, as [Folding, Sharing,
     And Scalar Values](#folding-sharing-and-scalar-values) describes.
+- **Decimals.** A `DECIMAL<p, s>` is an unscaled integer in an Arrow `Decimal128(p, s)` or
+  `Decimal256(p, s)` array, with a scalar register type that carries its digits.
+  - `=`, `!=`, the four orderings, `BETWEEN` and `IS [NOT] DISTINCT FROM` take two decimals of any
+    digits and compare their numbers. Arrow's comparison kernels refuse two different pairs of
+    digits, so the VM has one of its own. It resolves once per batch which operand moves to the
+    other's scale and by which power of ten. A row then costs one integer comparison, after one
+    multiplication where the scales differ. A product that overflows 256 bits lies beyond every
+    number the other side holds, so its sign decides and no comparison fails.
+  - An `IN` set moves each member to the operand's digits when it is prepared. A member the operand's
+    digits cannot hold equals no value of it and is left out.
+  - `CASE`, `IF`, `coalesce`, `nullif`, `greatest`, `least`, `clamp` and the list functions of any
+    element type take one exact decimal type, whose unscaled integers order as its numbers do.
+  - The compiler refuses everything else: arithmetic, conversions to and from every type, a
+    `JSON_VALUE` target, and every numeric function, aggregate and sketch. Arrow counts a decimal as
+    a number, so each of those rules decides it by name before it asks `DataType::is_numeric`.
 - **Strings.**
   - `length`, `bit_length`, `octet_length`, and `trim` read or copy contiguous slices.
   - `LIKE` and `ILIKE` are Arrow kernels behind a pattern-length bound.

@@ -691,6 +691,8 @@ Expression types match the full Nervix internal schema type set:
 - integers: `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - floating point: `F32`, `F64`
 - other scalars: `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`
+- exact decimal numbers: `DECIMAL<p, s>`, which take [comparisons and the functions of any
+  type](schemas-and-codecs.md#decimals)
 - lists: `ARRAY<...>` and `VEC<...>`
 
 A conversion that is the whole value assigned to a declared field can use the field's type. For

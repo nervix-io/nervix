@@ -97,7 +97,8 @@ reads every branch, and the unparametrized execution when the entity has one.
 only for parametrized state. `FOR BRANCH KEY` names one complete key: it supplies every field of the
 parametrizer's key schema exactly once, each with a literal of the field's exact declared type, a
 string, a boolean, a signed 64-bit integer, a finite 64-bit float or a `DURATION` such as `30s`,
-with no conversion between them. Any other selector is refused as `invalid_selection`. The selector
+with no conversion between them. A `DATETIME` and a `DECIMAL` have no literal, so a key that holds one
+is read with `FOR ALL BRANCHES`. Any other selector is refused as `invalid_selection`. The selector
 is resolved once, while the read is planned, to the fingerprint of the key's canonical text; from
 then on the read, its continuation and every refusal carry only that fingerprint, never the key's
 values. Selection is the same vocabulary `RESET WASM PROCESSOR ... STATE` uses for its scope.

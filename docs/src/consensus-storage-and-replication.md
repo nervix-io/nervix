@@ -718,7 +718,7 @@ writes beside its publishing mode, its retained-publication flag and MQTT 5 prop
 `REDIS PUBSUB` ingestor's `CHANNEL` or `PATTERN` subscription, the ordered `RATE LIMIT` clauses
 an ingestor body writes, an emitter's `INSTANCES` declaration, the error arms each route and emitter
 writes, the `DURATION` type with the duration literals expressions, subscription bindings and branch
-selections hold,
+selections hold, the `DECIMAL` type with the precision and scale each declaration writes,
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
 whose signaling data exists only on its WebSockets variant, the parametrizer partition count every
 resolved parametrization of the committed Models carries, and the partition epoch the
@@ -749,7 +749,7 @@ choice, domain, resource and user labels, placement node rules, the label edit a
 parameters, the durable restore installation gate and the committed schedule, in which a relay of a
 partitioned parametrizer is scheduled as one unit per partition.
 The current shape also requires inferencer state bindings and their initial expressions, each inferencer's working memory,
-the `DURATION` type with the duration literals its Models hold,
+the `DURATION` type with the duration literals its Models hold, the `DECIMAL` type with its digits,
 typed ingestor and emitter instancing, exact-unit placement-group members
 and entity-versus-unit transaction gate targets. Placement Models carry corridor or domain-wide
 coverage; domain records carry pace, and relocation statements retain exact partition or instance

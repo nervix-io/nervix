@@ -545,10 +545,12 @@ The clauses are ordered: optional `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED` or
 `AFTER 'continuation'`; optional `FORMAT TEXT` or `FORMAT JSON`. The default selector reads all
 branches and the default format is text. `LIMIT` is positive and cannot exceed the serving node's
 inspection row capability. Branch key fields follow the same typed, complete-key rules as state reset: string, boolean, signed
-64-bit integer, finite 64-bit float and `DURATION` literals match their declared field types exactly. `FOR ALL
-BRANCHES` reads every branch regardless of its key field types. Every `SHOW ... STATE` statement
-shares these clauses, the envelope, the continuation rules and the refusals described here;
-[State Inspection](state-inspection.md) describes how a read is answered across them.
+64-bit integer, finite 64-bit float and `DURATION` literals match their declared field types exactly.
+A `DATETIME` or `DECIMAL` key field has no such literal, so no selector names one branch of a key
+that holds one. `FOR ALL BRANCHES` reads every branch regardless of its key field types. Every
+`SHOW ... STATE` statement shares these clauses, the envelope, the continuation rules and the
+refusals described here; [State Inspection](state-inspection.md) describes how a read is answered
+across them.
 
 Every successful read carries `CommandOutcome.state`, a typed `StateInspection` envelope. It names
 the domain and relay, complete selected branch/row/Arrow-byte counts, and each execution unit's
