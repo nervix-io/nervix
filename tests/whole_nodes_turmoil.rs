@@ -249,8 +249,9 @@ fn whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling(
 fn whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins() {
     Scenario {
         name: "clock moves follow recovered write readiness",
-        fault_plan: "isolate all voters to lapse one leader's lease, repair until the same leader \
-                     can write, then isolate that leader while the other two elect",
+        fault_plan: "withhold the followers' elections and isolate all voters to lapse one \
+                     leader's lease, repair until the same leader can write, then restore the \
+                     followers' elections and isolate that leader while the other two elect",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -1163,6 +1164,11 @@ async fn clock_write_fault_plan(
         .zip(sessions)
         .find_map(|(host, client)| (host != leader_host).then_some(client))
         .assured("two sessions reach other voters");
+    let followers = NODES
+        .into_iter()
+        .filter(|host| *host != leader_host)
+        .map(|host| host.parse().assured("the fixture node name is valid"))
+        .collect::<Vec<ClusterNodeName>>();
     let client = sessions[0];
     command(
         client,
@@ -1184,6 +1190,14 @@ async fn clock_write_fault_plan(
     timeout(READY, proposal.wait_until_first_proposal())
         .await
         .map_err(|_| io::Error::other("the initial leader never proposed the clock move"))?;
+    // A follower that hears nothing from its leader runs a pre-vote each time its election timeout
+    // passes. After the repair, the cut-off leader, whose lease has lapsed, grants the first such
+    // pre-vote that reaches it, and that follower wins the next term, unless the leader's first
+    // append reached the follower before. Only the schedule decides that race, so this phase keeps
+    // the followers from campaigning and the second phase lets them elect.
+    for follower in &followers {
+        pauses.withhold_consensus_elections(follower);
+    }
     for host in NODES {
         request(faults, Fault::Partition(host)).await?;
     }
@@ -1204,7 +1218,7 @@ async fn clock_write_fault_plan(
     }
     trace.record(
         "observer",
-        "the isolated leader refused exactly one clock move",
+        "the isolated leader refused exactly one clock move while its followers could not campaign",
     );
 
     request(faults, Fault::Repair(leader_host)).await?;
@@ -1239,6 +1253,10 @@ async fn clock_write_fault_plan(
         "the same leader committed the clock move after renewing its lease",
     );
 
+    for follower in &followers {
+        pauses.allow_consensus_elections(follower);
+    }
+    trace.record("observer", "the followers' elections are restored");
     check_clock_move_after_leader_changes(survivor, faults, pauses, &leader, &domain).await?;
     reach_clock_checkpoint(timeline + Duration::from_secs(25), "replacement leader").await?;
     trace.record(
