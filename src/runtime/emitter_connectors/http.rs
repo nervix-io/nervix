@@ -48,6 +48,7 @@ impl EmitterComposition for HttpRequestEmitterPlan {
                 target: self.target.clone(),
                 headers: self.headers.clone(),
             },
+            responses: self.responses.clone(),
             header_limits: unit
                 .context
                 .runtime

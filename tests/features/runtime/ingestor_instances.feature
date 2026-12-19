@@ -604,25 +604,25 @@ Feature: Ingestor instances are independent placement units
       """
 
     Examples:
-      | nodes | entity                | input                             |
-      | 1     | HTTP REQUEST          | FROM broker METHOD 'GET' EVERY 1s |
-      | 3     | HTTP REQUEST          | FROM broker METHOD 'GET' EVERY 1s |
-      | 1     | HTTP ENDPOINT         | FROM ingress                      |
-      | 3     | HTTP ENDPOINT         | FROM ingress                      |
-      | 1     | WEBSOCKETS ENDPOINT   | FROM ingress                      |
-      | 3     | WEBSOCKETS ENDPOINT   | FROM ingress                      |
-      | 1     | WEBSOCKETS CONNECTION | FROM broker                       |
-      | 3     | WEBSOCKETS CONNECTION | FROM broker                       |
-      | 1     | REDIS PUBSUB          | FROM broker CHANNEL 'events'      |
-      | 3     | REDIS PUBSUB          | FROM broker CHANNEL 'events'      |
-      | 1     | PROMETHEUS QUERY      | FROM broker QUERY 'up' EVERY 1s   |
-      | 3     | PROMETHEUS QUERY      | FROM broker QUERY 'up' EVERY 1s   |
-      | 1     | ZEROMQ PULL           | FROM broker                       |
-      | 3     | ZEROMQ PULL           | FROM broker                       |
-      | 1     | SYSLOG LISTENER       | FROM broker                       |
-      | 3     | SYSLOG LISTENER       | FROM broker                       |
-      | 1     | CLIENT PRODUCER       | FROM SCHEMA event                 |
-      | 3     | CLIENT PRODUCER       | FROM SCHEMA event                 |
+      | nodes | entity                | input                                                                      |
+      | 1     | HTTP REQUEST          | FROM broker METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s |
+      | 3     | HTTP REQUEST          | FROM broker METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s |
+      | 1     | HTTP ENDPOINT         | FROM ingress                                                               |
+      | 3     | HTTP ENDPOINT         | FROM ingress                                                               |
+      | 1     | WEBSOCKETS ENDPOINT   | FROM ingress                                                               |
+      | 3     | WEBSOCKETS ENDPOINT   | FROM ingress                                                               |
+      | 1     | WEBSOCKETS CONNECTION | FROM broker                                                                |
+      | 3     | WEBSOCKETS CONNECTION | FROM broker                                                                |
+      | 1     | REDIS PUBSUB          | FROM broker CHANNEL 'events'                                               |
+      | 3     | REDIS PUBSUB          | FROM broker CHANNEL 'events'                                               |
+      | 1     | PROMETHEUS QUERY      | FROM broker QUERY 'up' EVERY 1s                                            |
+      | 3     | PROMETHEUS QUERY      | FROM broker QUERY 'up' EVERY 1s                                            |
+      | 1     | ZEROMQ PULL           | FROM broker                                                                |
+      | 3     | ZEROMQ PULL           | FROM broker                                                                |
+      | 1     | SYSLOG LISTENER       | FROM broker                                                                |
+      | 3     | SYSLOG LISTENER       | FROM broker                                                                |
+      | 1     | CLIENT PRODUCER       | FROM SCHEMA event                                                          |
+      | 3     | CLIENT PRODUCER       | FROM SCHEMA event                                                          |
 
   Scenario Outline: Pulsar single-consumer types refuse a fixed count above one
     Given a 1 node nervix cluster is started

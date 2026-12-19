@@ -378,6 +378,11 @@ Feature: JAQ native codec
         TO api
           METHOD 'POST'
           PATH '/readings'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING reading_body_codec
         INHERIT ALL

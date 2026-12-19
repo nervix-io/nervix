@@ -102,6 +102,7 @@ fn option_value(value: OptionValue) -> String {
         OptionValue::Client(connector) => format!("{connector} client"),
         OptionValue::Clause => "composed clause".to_owned(),
         OptionValue::Size => "byte size".to_owned(),
+        OptionValue::ResponseArms => "ordered status arms ending with ANY".to_owned(),
     }
 }
 
@@ -382,6 +383,9 @@ fn buffer_bound(bound: BufferBound) -> String {
              refused again"
         }
         BufferOverflow::FailPoll => "when exceeded, fails the poll; the next poll reads again",
+        BufferOverflow::OmitPayload => {
+            "when exceeded, the error reaches its arms without a payload"
+        }
         BufferOverflow::RejectValue => {
             "when exceeded, ends the payload at that value as a decode rejection; the values \
              before it stay sent and nothing after it is read"

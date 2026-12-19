@@ -66,6 +66,9 @@ fn an_http_request_head_is_checked_against_its_body_origin_and_client() {
             method: method.to_string(),
             path: path.to_string(),
             headers,
+            responses: nervix_models::HttpResponseRules::every_status(
+                nervix_models::HttpResponseOutcome::Retry,
+            ),
         }));
         emitter
     };

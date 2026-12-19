@@ -42,6 +42,11 @@ Feature: An installation a node began finishes when the request that began it en
       CREATE HTTP REQUEST EMITTER published FROM state
         ATTACHED
         TO stopping_api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -80,6 +85,11 @@ Feature: An installation a node began finishes when the request that began it en
       CREATE HTTP REQUEST EMITTER published FROM events
         ATTACHED
         TO pausing_api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE;
       START;

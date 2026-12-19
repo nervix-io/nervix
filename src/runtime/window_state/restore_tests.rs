@@ -127,14 +127,9 @@ impl StoredWindow {
     /// restore admits; the opened window keeps no more than it.
     async fn share_on(&self, executor: &Executor) -> u64 {
         let layout = || {
-            layout::WindowCheckpointLayout::parse(
-                &self.payload,
-                executor,
-                WindowSnapshotLifetime::Recorded,
-                None,
-            )
-            .assured("the stored window's layout parses")
-            .assured("the stored window has a lifetime")
+            layout::WindowCheckpointLayout::parse(&self.payload, executor, None)
+                .assured("the stored window's layout parses")
+                .assured("the stored window has a lifetime")
         };
         let input = self.input.arrow_schema();
         let arguments = WindowArgumentColumns::snapshot_schema(&self.plan);

@@ -24,7 +24,7 @@ Feature: Emitters write envelope clauses only where their entity declares them
     And these Plexus commands fail with "found MANDATORY"
       """
       CREATE HTTP REQUEST EMITTER generated FROM events TO destination_client
-        METHOD 'POST' PATH '/events' MODE ACK RETRY POLICY BACKOFF 1s MAX 30s
+        METHOD 'POST' PATH '/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED MODE ACK RETRY POLICY BACKOFF 1s MAX 30s
         ENCODE USING events_codec
         MANDATORY
         FLUSH IMMEDIATE;

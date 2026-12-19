@@ -304,6 +304,48 @@ impl DecodeRejections {
         self.count.inc();
         self.status.record_decode_rejection(rejection);
     }
+
+    /// Offers `error`, the outside system's refusal of one of the ingestor's polls, to its own
+    /// arms, with the answer's `body` as `error.payload` where an arm reads it and `row` as its
+    /// transport facts. Nothing of the answer is taken in, whatever the arms do.
+    pub(super) async fn consume_refused_poll(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+        error: RaisedMessageError,
+        refused: RefusedPoll<'_>,
+    ) {
+        let node = NodeRef::new(ModelKind::Ingestor, ingestor.clone());
+        let bytes = match (self.refused_bytes(ingestor), refused.body) {
+            (RefusedPayloadBytes::Keep, Some(body)) => Some(bytes::Bytes::from(body)),
+            (RefusedPayloadBytes::Keep | RefusedPayloadBytes::Discard, _) => None,
+        };
+        offer_refused_payload(
+            runtime,
+            RefusalContext {
+                routing: &self.routing,
+                domain,
+                node: &node,
+                metadata: &self.metadata,
+            },
+            RefusedPayload {
+                bytes,
+                metadata: Some(refused.row),
+                acks: AckSet::empty(),
+            },
+            error,
+        )
+        .await;
+    }
+}
+
+/// A poll's answer the outside system refused, as its ingestor's arms read it.
+pub(super) struct RefusedPoll<'a> {
+    /// The answer's body, where the connector read it whole within its bound.
+    pub(super) body: Option<Vec<u8>>,
+    /// The answer's transport facts.
+    pub(super) row: &'a IngestMetadataRow<'a>,
 }
 
 /// Where a payload that failed before it became rows is offered to its ingestor's own arms.

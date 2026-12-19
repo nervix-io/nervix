@@ -1509,16 +1509,43 @@ so the next lifetime publishes after every copy its predecessor left. A key whos
 released has no task left at its former unit, so when the partition removes that branch, the unit
 writes the empty checkpoint itself. The same holds for an inferencer's tensors and a window's rows.
 
-A branch continues only from a generation of its own incarnation. One it finds from an earlier
-lifetime is withdrawn by publishing a generation without keys before the branch takes input. That
-covers a node that ended between the removal and the last checkpoint, and a promoted replica whose
-copy predates the removal. One from a later lifetime stays: a unit saves its branch list less often
-than its partition decides, so after a crash it can restore the branch that the key's present one
-replaced. That branch starts empty, its removal leaves the present branch's keys alone, and the
-present branch continues from them. A branch the partition has just created withdraws the generation
-of every other incarnation, because a partition that lost its branches numbers them anew.
+The keys follow [the lifetimes of their branch key](#the-lifetimes-of-a-branch-key). An earlier
+lifetime's keys are withdrawn by publishing a generation without keys before the branch takes input.
 Unparametrized work has no branch to remove, so its generation names no incarnation and it continues
 from whichever one it finds.
+
+### The lifetimes of a branch key
+
+A parametrizer partition numbers the lifetimes of its branches in the order they begin, so a key
+that returns after its branch ended belongs to a new lifetime with a higher incarnation. A
+deduplicator's keys, a window's rows and an inferencer's carried tensors are each published under
+their branch key, named with the incarnation that published them. One rule, `BranchLifetime` in
+`nervix-branches`, decides what a branch does with the state it finds under its key:
+
+| The state's incarnation | When the branch opens its state | When the unit builds the branch for its key | When the partition removes the branch |
+| --- | --- | --- | --- |
+| The branch's own | Continues from it | Continues from it | Withdraws it |
+| A later one | Leaves it | Withdraws it | Leaves it |
+| An earlier one, or none | Withdraws it | Withdraws it | Withdraws it |
+
+- **An earlier incarnation's state is withdrawn.** That covers a node that ended between a removal
+  and the branch's last checkpoint, and a promoted replica whose copy predates the removal.
+- **A later incarnation's state stays with it.** A unit saves its list of branches on its own
+  schedule, apart from the state its branches save, and arms each save one
+  `RUNTIME_STATE_SNAPSHOT_INTERVAL` after the last, while every branch's state follows the interval
+  in force. A save of the list can also be late or fail. After a crash, the unit can therefore
+  restore the branch that the key's present one replaced. That branch starts empty and leaves the
+  present branch's state as it is: its checkpoint publishes nothing over it, and its removal
+  withdraws nothing. The present branch, which the unit builds again when the key's next record
+  arrives, continues from the state it saved.
+- **A branch the unit builds for its key withdraws every other incarnation's state**, a higher one
+  included, because a partition that lost its branches numbers them anew. It keeps its own.
+
+Each kind applies the rule where it opens, builds and removes its state: the deduplicator's keyspace,
+the window's restore, and the inferencer's carried state. A window reads the incarnation of a sealed
+copy it cannot open as its own from the copy's header alone, without opening its sections. The rule
+is a synchronous decision over two full-width incarnations, and the Kani proofs
+`branch-lifetime-own`, `branch-lifetime-order` and `branch-lifetime-creation` prove it.
 
 ### Periodically snapshotted branch state
 
@@ -1629,8 +1656,12 @@ drops the retained old tasks and accepts completion.
 ### Checkpoint replication
 
 Every replicated runtime state owns its replication: the domain offsets of a Kafka ingestor, the
-state of a deduplicator, window or WASM processor branch, a materialized relay, an entity's
-branch-aggregated metrics, and the branch lifecycle of a branch-keyed entity. On the node that owns
+state of a deduplicator, window or WASM processor branch, the tensors of an inferencer branch, a
+materialized relay, an entity's branch-aggregated metrics, and the branch lifecycle of a
+branch-keyed entity. Which of them a graph node keeps comes from the one declaration of each kind's
+state, which [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps) describes.
+A state that declaration holds without a replica, such as the rows a reorderer holds, has no
+replication, and no task polls or offers it. On the node that owns
 a placement, the replication records the highest revision each replica reported holding on its
 stable storage, and offers the placement's newest checkpoint to the replicas that do not hold it
 yet. On a replica, it carries the owner's announcements to the task that keeps the replica's copy

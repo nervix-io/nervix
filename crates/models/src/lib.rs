@@ -67,6 +67,7 @@ mod node_loss;
 mod node_operations;
 mod node_record;
 mod node_selector;
+mod node_state;
 mod parametrizer_partitions;
 pub use node_selector::{NODE_SCOPE, NODE_TAG_FUNCTION, NodeSelectorField};
 mod node_ref;
@@ -77,6 +78,7 @@ mod password_credential;
 mod placement;
 mod prerequisites;
 pub use node_operations::*;
+pub use node_state::{OwnershipStateComponent, StateReplication};
 pub use password_credential::{
     PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
 };
@@ -183,13 +185,15 @@ pub use connector::{
     EnvelopeValueType, ExternalAnswers, ExternalCodeDeclaration, ExternalName,
     ExternalNameDeclaration, ExternalNameError, ExternalOutcomeDeclaration, ExternalResponseCode,
     FirstPoll, GcsConfigEntry, HTTP_CLIENT_SECRET_KEY_PREFIX, HTTP_DEFAULT_MAX_BODY_SIZE,
-    HTTP_MAX_BODY_SIZE_CLAUSE, HeaderLayout, HeaderModel, HeaderNames, HeaderPair,
-    HeaderPairsError, HeaderValueType, HeaderValues, HostPort, HostPortError, HttpBodyReading,
-    HttpConfigEntry, HttpEmitter, HttpEmitterChange, HttpEmitterEntity, HttpEndpointIngestor,
-    HttpEndpointIngestorChange, HttpIngestor, HttpIngestorEntity, HttpRequestEmitter,
-    HttpRequestEmitterChange, HttpRequestEmitterMode, HttpRequestHeader, HttpRequestHeaderValue,
-    HttpRequestHeadersError, HttpRequestIngestMode, HttpRequestIngestor,
-    HttpRequestIngestorAlteration, HttpRequestIngestorChange, HttpRequestPublishingMode,
+    HTTP_HIGHEST_STATUS, HTTP_LOWEST_STATUS, HTTP_MAX_BODY_SIZE_CLAUSE, HTTP_RESPONSE_ARM_CLAUSE,
+    HeaderLayout, HeaderModel, HeaderNames, HeaderPair, HeaderPairsError, HeaderValueType,
+    HeaderValues, HostPort, HostPortError, HttpBodyReading, HttpConfigEntry, HttpEmitter,
+    HttpEmitterChange, HttpEmitterEntity, HttpEndpointIngestor, HttpEndpointIngestorChange,
+    HttpIngestor, HttpIngestorEntity, HttpRequestEmitter, HttpRequestEmitterChange,
+    HttpRequestEmitterMode, HttpRequestHeader, HttpRequestHeaderValue, HttpRequestHeadersError,
+    HttpRequestIngestMode, HttpRequestIngestor, HttpRequestIngestorAlteration,
+    HttpRequestIngestorChange, HttpRequestPublishingMode, HttpResponseArm, HttpResponseOutcome,
+    HttpResponseRules, HttpResponseRulesError, HttpStatusPattern, HttpStatusPatternError,
     ICEBERG_STORE_ENCODINGS, IcebergCatalog, IcebergCatalogProperties, IcebergEmitter,
     IcebergEmitterChange, IcebergEmitterEntity, IcebergFileIoEntry, IcebergLocationError,
     IcebergNamespace, IcebergPropertyCollision, IcebergRestConfigEntry, IcebergStorageBackend,
@@ -548,9 +552,8 @@ pub use statement::{
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};
 pub use unit_placement::{
-    DomainPlacement, NodePlacement, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
-    OwnershipStateReset, OwnershipStateResetCause, OwnershipTransition, RecordGeneration,
-    ScheduledUnit, UnitRecord,
+    DomainPlacement, NodePlacement, OwnershipStateRecoveryOutcome, OwnershipStateReset,
+    OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
 };
 pub use wasm_state_generation::{
     InvalidWasmStateGeneration, WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations,

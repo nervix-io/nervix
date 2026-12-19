@@ -925,6 +925,13 @@ emitter, or along a correlation timeout ([Execution
 Plans](execution-plans.md#incremental-changes-and-rebuilds)). A relay that an entity the move leaves
 alone writes into, in any of those ways, is fenced.
 
+The hold covers what the current schedule runs: the moved units and the other members of their hard
+groups. An entity the same change creates can join such a group, as an ingestor with `INSTANCES PER
+TRANSPORT PARTITION` joins the partitions of every relay it writes, and its creation can be what
+moves the group. It runs nothing yet, so it has nothing to drain and nothing to hand over: no phase
+of the hold waits for it and no freeze covers it. It starts beside the group once the change is in
+place.
+
 The hold closes its relays upstream first, in the order an alteration's hold uses. When a moved
 entity delivers into a relay the hold fences, because an entity the move leaves alone writes into it
 too, the moved entity drains before that relay closes, so it never waits at the hold that waits for
@@ -1012,6 +1019,35 @@ absent. They do not block the handoff; destroying the old task negatively acknow
 attached work. Replicated state is available immediately when the destination was already a replica.
 Otherwise the state kind starts from its normal empty or local recovery boundary. When the schedule
 has a replica slot, the live former owner is the first replica candidate after the new primary.
+
+### What Each Graph Node Keeps
+
+Every kind of graph node declares once, in the vocabulary beside the ownership state components,
+each state it keeps and whether a replica keeps a copy of it. Forced recovery, planned handoff,
+replica polling, backup capture and `DESCRIBE` read that declaration, and none of them keeps a list
+of kinds of its own. The declaration names every kind, so a new kind does not compile until it says
+what it keeps. A graph node keeps some states only under the configuration the table names.
+
+| Graph node | State its replicas keep | State only its owner holds |
+| --- | --- | --- |
+| Parametrizer | branch lifecycle | none |
+| Relay | materialized rows, `WITH MATERIALIZED STATE` | none |
+| Generator, hash map | branch-aggregated metrics | none |
+| Ingestor | branch-aggregated metrics, branch lifecycle, Kafka positions read `OFFSET BY DOMAIN` | what its `RATE LIMIT` still allows |
+| Reingestor, junction | branch-aggregated metrics, branch lifecycle | messages a `REQUIRED WAIT` retains |
+| Deduplicator | branch-aggregated metrics, branch lifecycle, the keys it has seen | messages a `REQUIRED WAIT` retains |
+| Window processor | branch-aggregated metrics, branch lifecycle, its open windows | messages a `REQUIRED WAIT` retains |
+| WASM processor | branch-aggregated metrics, branch lifecycle, its guest's saves | messages a `REQUIRED WAIT` retains |
+| Inferencer | branch-aggregated metrics, branch lifecycle, its tensors with `STATE` | messages a `REQUIRED WAIT` retains |
+| Reorderer | branch-aggregated metrics, branch lifecycle | the rows it holds, messages a `REQUIRED WAIT` retains |
+| Correlator | branch-aggregated metrics, branch lifecycle | the records it holds, messages a `REQUIRED WAIT` retains |
+| Emitter | branch-aggregated metrics | records it has not completed, rows staged for an Iceberg commit, messages a `REQUIRED WAIT` retains |
+
+Nothing saves a state only its owner holds, and no replica copies it, so a forced recovery cannot
+continue it. Each such state is known debt that only shrinks: the declaration names the open task
+that gives it a replica, and a test fails when one is added. [When The Former Owner Is
+Gone](shutdown.md#when-the-former-owner-is-gone) describes how a recovery reports it. What passes
+through relays, route buffers and collect buffers is not state of any kind here.
 
 `RELOCATE` differs from the others in one respect: it holds and commits its whole unit at once,
 because the unit is the plan the operator inspected and approved. A hold that cannot complete

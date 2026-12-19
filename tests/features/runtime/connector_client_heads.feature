@@ -82,10 +82,15 @@ Feature: Connector names head client definitions
         'endpoint' = 'http://127.0.0.1:19080',
         'timeout_ms' = 5000
       };
-      CREATE HTTP REQUEST INGESTOR polling FROM api METHOD 'GET' EVERY 1s
+      CREATE HTTP REQUEST INGESTOR polling FROM api METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER publishing FROM events TO api METHOD 'POST' PATH '/events'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 403 MISCONFIGURED
+        ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR polling;
@@ -109,6 +114,11 @@ Feature: Connector names head client definitions
     And these Plexus statements fail with "HTTP REQUEST emitter requires a HTTP client, found KAFKA client 'wrong_client'"
       """
       CREATE HTTP REQUEST EMITTER wrong_kind FROM events TO wrong_client METHOD 'POST' PATH '/events'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 403 MISCONFIGURED
+        ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       """
