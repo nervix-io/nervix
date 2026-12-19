@@ -695,7 +695,7 @@ Feature: Window statistics
     And the last command output contains
       """
       structure 1:
-        functions: AVG, STDDEV_POP, VAR_SAMP
+        functions: <value_moments>
         storage: moments
         references: 3
         input: input.value
@@ -722,6 +722,6 @@ Feature: Window statistics
       """
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | value_moments                    |
+      | 1            | AVG::<F64>, STDDEV_POP, VAR_SAMP |
+      | 3            | AVG::<F64>, STDDEV_POP, VAR_SAMP |

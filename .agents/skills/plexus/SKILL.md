@@ -705,6 +705,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     `BOOL`, and expect a float out of range, untrimmed text and `t`/`yes` booleans to fail. The error
     shows the value unless the operand reads a sensitive field.
     See [Conversions](../../../docs/src/filter-map-functions.md#conversions);
+  - `SUM`, `AVG`, `sum`, and `mean` return the type of the field they fill, or the type written
+    after the name in a filter, an operand, or an argument (`SUM::<I64>(input.small) > 1000`). A
+    sum of integers returns any integer type, a sum of floats and an average `F32` or `F64`; any
+    other type is reached with `CAST`. See [Result Types Of
+    Totals](../../../docs/src/filter-map-functions.md#result-types-of-totals);
   - a field, call, or `SET`/`INHERIT` target named like a reserved word (`end`, `from`, `in`, `all`,
     `null`, ...) is written between backticks where it stands bare (`` `end` = input.end ``), while
     `input.end` and `udf::case(...)` need none; a statement keyword such as `to`, `on`, or `by` is an
