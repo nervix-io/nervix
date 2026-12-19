@@ -340,7 +340,9 @@ const RESTART_DEADLINE: Duration = Duration::from_secs(15);
 /// would start the next lookup, round after round, until the group's session times out.
 ///
 /// A single commit can slip out of any round, when its coordinator's thread reads the address
-/// before it is told of the change. Several groups do not all have that luck.
+/// before it is told of the change. On a busy host eight groups rarely all do so in time, on a quiet
+/// one they often do. A driver that repeats such a commit without end also fails
+/// `a_commit_whose_broker_never_returns_ends_with_its_group_session`, and that in every run.
 #[nervix_primitives::test]
 async fn commits_their_broker_dropped_are_answered_once_it_returns() {
     let cluster = cluster();

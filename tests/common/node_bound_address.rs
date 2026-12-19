@@ -81,7 +81,7 @@ const NODE_HOSTS: [Ipv4Addr; 3] = [
 
 /// The loopback address the hold listens on. Nodes and fixtures bind `127.0.0.<n>` to
 /// `127.0.6.<n>`, and nothing else binds this one.
-pub(crate) const KEEPER_HOST: Ipv4Addr = Ipv4Addr::new(127, 0, 255, 254);
+const KEEPER_HOST: Ipv4Addr = Ipv4Addr::new(127, 0, 255, 254);
 
 /// The most ports one address draws, its first included. A drawn port is free when the pool hands
 /// it out and held at once, so even a second taken port is remote: the limit only ends an address

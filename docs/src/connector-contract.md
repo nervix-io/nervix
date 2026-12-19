@@ -1159,13 +1159,14 @@ driver returns, so a later assignment or seek cannot overtake it. Group commits 
 one-in-flight owner; a failed commit does not prevent attempting unsubscribe. Consumer-group commits
 retain one admitted job per ingestor instance until librdkafka ends the native call, including when
 the waiting caller is cancelled or its thirty-second deadline expires. librdkafka sends a commit at
-most three times and gives each of them `socket.timeout.ms` to be answered. A commit it could not
-send, because the connection to the group's coordinator was lost, waits for a coordinator for at
-most `session.timeout.ms` and is sent as soon as there is one, so a broker restart costs the commits
-it catches on their way one coordinator lookup. Nervix's fork of librdkafka keeps that rule. The
-release it is based on took such a commit for a failure of the coordinator it had just found and
-looked the coordinator up again, round after round. Admission refusals remain transient ingestor
-failures; they never reject a record as invalid.
+most three times and gives each of them `socket.timeout.ms` to be sent and answered. When it loses
+the connection to the group's coordinator before it sent the commit, the commit waits for a
+coordinator for at most `session.timeout.ms` and is sent as soon as there is one. A broker restart
+therefore costs the commits it catches on their way one coordinator lookup, and a broker that is
+gone for good gets every commit given up. Nervix's fork of librdkafka keeps that rule. The release
+it is based on tried a commit it could not send again without end, and took it for a failure of the
+coordinator it had just found, so that it looked the coordinator up again, round after round.
+Admission refusals remain transient ingestor failures; they never reject a record as invalid.
 
 librdkafka's producer flush parks its thread until every record was answered, so the producer's own
 polling thread makes it, as [Finishing an emitter](#finishing-an-emitter) describes: a finish takes

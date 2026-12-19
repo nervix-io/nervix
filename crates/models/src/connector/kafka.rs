@@ -393,11 +393,11 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Fixed(KAFKA_COMMIT_ANSWER_DEADLINE),
         },
         DeclaredWait {
-            wait: "the driver's end of a commit whose deadline passed, or of the last commit of a \
+            wait: "the driver giving up a commit whose deadline passed, or the last commit of a \
                    consumer it closes in MODE NO ACK",
             bound: WaitBound::Driver(
-                "session.timeout.ms, 45 s, without a coordinator, and socket.timeout.ms, 60 s, \
-                 for the answer to each of at most 3 sends",
+                "session.timeout.ms, 45 s, while it finds no coordinator, and socket.timeout.ms, \
+                 60 s, for each of at most 3 attempts to send the commit and have it answered",
             ),
         },
         DeclaredWait {

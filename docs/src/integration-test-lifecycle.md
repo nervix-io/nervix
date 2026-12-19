@@ -551,11 +551,16 @@ zero. The same oracle runs on one and three nodes.
 The Kafka commit-restart scenario gives eight ingestors a consumer group each on one topic of the
 mock broker, and stalls the emitter that acknowledges their records until the broker holds its
 answers. Once the nodes together run eight connector calls, the commits, it restarts the broker. Each
-group's next record must arrive within twenty seconds, and no record twice. Whether a restart gets
-in a commit's way is a race between two of librdkafka's threads: with the driver Nervix used before,
-about one commit in three was still waiting after twenty seconds, so eight groups let such a driver
-pass about one run in twenty. Every node starts with sixteen connector permits, so that no commit
-waits for another one's. The same oracle runs on one and three nodes.
+group's next record must arrive within twenty seconds, and no record twice. Every node starts with
+sixteen connector permits, so that no commit waits for another one's. Whether a restart gets in a
+commit's way is a race between two of librdkafka's threads. With the driver Nervix used before, one
+commit in seven to one in twenty-five was still waiting after twenty seconds, so this scenario
+failed for that driver in some runs and passed in others.
+
+The Kafka lost-broker scenario fails for such a driver in every run. It brings one ingestor's commit
+on its way in the same manner, takes the broker down for good, drops the ingestor, and requires that
+its owner runs no connector call within a minute. A commit that is tried again without end keeps its
+connector worker instead. Both scenarios run on one and three nodes.
 
 The Kafka producer-retirement scenario checks that the owner of a Kafka emitter has run no
 connector call on a blocking thread, holds the same broker's replies and drops the emitter. It then sends a record
