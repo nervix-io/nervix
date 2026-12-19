@@ -284,6 +284,7 @@ mod mqtt_sessions;
 mod mqtt_subscription_refusal;
 mod mysql_isolation;
 mod mysql_rules;
+mod native_libraries;
 mod nats_authentication;
 mod nats_delivery;
 mod nats_stream_consumers;
@@ -909,6 +910,9 @@ struct ScenarioWorld {
     silent_interconnect_peers: Vec<nervix_primitives::net::TcpStream>,
     last_interconnect_attempt_error: Option<String>,
     server_process: Option<ServerProcess>,
+    /// The native libraries of the scenario's server process: the ONNX Runtime library it was
+    /// configured with and its dynamic loader's record.
+    native_libraries: native_libraries::NativeLibraryWorld,
     /// What a server command a scenario ran to its end printed, and how it exited.
     server_command_output: Option<std::process::Output>,
     server_process_cluster: Option<ServerProcessCluster>,
@@ -5433,24 +5437,6 @@ fn then_server_process_refused_its_start_because_a_probe_did_not_answer(
         probes.contains(&probe.as_str()),
         "the detection refusal names {probes:?}, not the {probe} probe"
     );
-}
-
-#[given("a nervix-server process enforces the FIPS model library policy with a replacement")]
-async fn given_server_enforces_the_fips_model_library_policy(world: &mut ScenarioWorld) {
-    let replacement = std::env::var("ORT_DYLIB_PATH")
-        .assured("the scenario recipe supplies a real ONNX Runtime library outside the image");
-    assert_ne!(replacement, "/usr/local/lib/libonnxruntime.so");
-    let options = [
-        ServerProcessOption::Environment {
-            variable: "NERVIX_TEST_REQUIRE_PACKAGED_ONNX_RUNTIME".to_owned(),
-            value: "1".to_owned(),
-        },
-        ServerProcessOption::Environment {
-            variable: "ORT_DYLIB_PATH".to_owned(),
-            value: replacement,
-        },
-    ];
-    start_ready_server_process(world, &options).await;
 }
 
 /// Starts the scenario's server process without waiting for it to accept commands, for a
