@@ -58,6 +58,7 @@ enum Message {
     ForcedPrepare(crate::PrepareForcedOwnershipRecoveryRequest),
     ForcedPrepared(OwnershipHandoffResponse<crate::ForcedOwnershipRecoveryPreparation>),
     ForcedDiscard(crate::DiscardForcedOwnershipRecoveryRequest),
+    HandoffDiscard(crate::DiscardOwnershipHandoffStateRequest),
     KafkaStart(crate::KafkaStartRequest),
     KafkaStartResponse(Result<crate::KafkaStartResponse, RemoteOperationFailure>),
 }
@@ -307,6 +308,30 @@ impl<'a> Messages<'a> {
         }
     }
 
+    /// A handoff preparation's discard, with either wait.
+    fn handoff_discard(&mut self) -> crate::DiscardOwnershipHandoffStateRequest {
+        let wait = if self.arbitrary.entropy().flag() {
+            crate::PreparationDiscardWait::Answer
+        } else {
+            crate::PreparationDiscardWait::UntilStored
+        };
+        crate::DiscardOwnershipHandoffStateRequest {
+            coordination: CoordinationIdentity::new(
+                self.arbitrary.cluster_node(),
+                self.number(),
+                self.number(),
+            ),
+            operation_id: self.arbitrary.string(),
+            domain: self.arbitrary.rule_name(),
+            entity: NodeRef::new(
+                self.arbitrary.model_kind(),
+                self.arbitrary.rule_name::<ModelName>(),
+            ),
+            unit: self.unit(),
+            wait,
+        }
+    }
+
     fn checkpoints(&mut self) -> Vec<OwnershipHandoffCheckpoint> {
         let count = self.arbitrary.entropy().count(4);
         let mut checkpoints = Vec::with_capacity(count);
@@ -549,6 +574,7 @@ impl<'a> Messages<'a> {
                 };
                 Message::ForcedPrepared(response)
             }
+            17 => Message::HandoffDiscard(self.handoff_discard()),
             _ => {
                 let nanos = self
                     .arbitrary
@@ -722,6 +748,14 @@ impl Message {
                 )
                 .await;
             }
+            Self::HandoffDiscard(m) => {
+                round_trip(
+                    executor,
+                    crate::DiscardOwnershipHandoffStateRequest::CLASS,
+                    m,
+                )
+                .await;
+            }
             Self::Confirm(m) => {
                 round_trip(executor, ConfirmOwnershipHandoffStateRequest::CLASS, m).await;
             }
@@ -764,6 +798,9 @@ impl Message {
             }
             Self::ForcedDiscard(m) => {
                 damaged!(m, crate::DiscardForcedOwnershipRecoveryRequest::CLASS)
+            }
+            Self::HandoffDiscard(m) => {
+                damaged!(m, crate::DiscardOwnershipHandoffStateRequest::CLASS)
             }
             Self::Confirm(m) => damaged!(m, ConfirmOwnershipHandoffStateRequest::CLASS),
             Self::CaptureResponse(m) => damaged!(m, CaptureOwnershipHandoffStateRequest::CLASS),
@@ -1019,6 +1056,16 @@ fn runtime_state_wire_variant_boundaries() {
             Message::ForcedDiscard(crate::DiscardForcedOwnershipRecoveryRequest { preparation })
                 .check(&executor)
                 .await;
+        }
+        for wait in [
+            crate::PreparationDiscardWait::Answer,
+            crate::PreparationDiscardWait::UntilStored,
+        ] {
+            nervix_primitives::task::consume_budget().await;
+            let mut messages = Messages::new(b"handoff-discard-waits");
+            let mut discard = messages.handoff_discard();
+            discard.wait = wait;
+            Message::HandoffDiscard(discard).check(&executor).await;
         }
         let page = BranchCheckpointPage {
             cursor: BranchCheckpointCursor {

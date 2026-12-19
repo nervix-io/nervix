@@ -35,10 +35,11 @@ use nervix_interconnect::{
     DiscardForcedOwnershipRecoveryRequest,
     DiscardOwnershipHandoffStateRequest as RemoteDiscardOwnershipHandoffStateRequest,
     EntityGatePurpose, ForcedOwnershipRecoveryRound, HandlerRegistrationError,
+    PreparationDiscardWait,
     PrepareForcedOwnershipRecoveryRequest as RemotePrepareForcedOwnershipRecoveryRequest,
     PrepareOwnershipHandoffStateRequest as RemotePrepareOwnershipHandoffStateRequest,
     ReconcileOwnershipHandoffPreparationsRequest as RemoteReconcileOwnershipHandoffPreparationsRequest,
-    Transport,
+    RetryEnd, Transport,
 };
 use nervix_models::{
     ChangeDependencies, ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName,
@@ -59,6 +60,7 @@ use super::{
     entity_gate::{
         ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants, HoldSettlement,
     },
+    owed_request::{self, CommittedMember, Owed},
     session_service::SessionServiceImpl,
     transaction::TransactionStepImpactRecorder,
 };
@@ -645,40 +647,13 @@ impl Drop for ForcedRecoveryPreparations<'_> {
         let service = self.service.clone();
         let attempts = std::mem::take(&mut self.attempts);
         self.service.inner.service_tasks.spawn(async move {
-            let retry_interval = service
-                .inner
-                .operational
-                .control_plane
-                .entity_gate_release_retry_interval();
-            let mut pending = FuturesUnordered::new();
-            for preparation in attempts {
-                let service = &service;
-                pending.push(async move {
-                    loop {
-                        nervix_primitives::task::consume_budget().await;
-                        match service
-                            .discard_forced_recovery_on_destination(&preparation)
-                            .await
-                        {
-                            Ok(()) => return,
-                            Err(error) => debug!(
-                                domain = preparation.domain.as_str(),
-                                destination = %preparation.destination,
-                                operation_id = preparation.operation_id,
-                                error = %format_args!("{error:#}"),
-                                "forced recovery preparation discard remains pending"
-                            ),
-                        }
-                        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends the discard of a forced-recovery preparation, with no end but node stop. https://app.clickup.com/t/86bd9gtwp", sleep(retry_interval)).await;
-                    }
-                });
+            let mut discards = FuturesUnordered::new();
+            for preparation in &attempts {
+                discards.push(service.discard_forced_recovery_preparation(preparation));
             }
-            let cleanup = async { while pending.next().await.is_some() {} };
-            service
-                .inner
-                .drain_support_shutdown
-                .run_until_cancelled(cleanup)
-                .await;
+            while discards.next().await.is_some() {
+                nervix_primitives::task::consume_budget().await;
+            }
         });
     }
 }
@@ -1204,30 +1179,89 @@ pub(in crate::application) fn planned_move_change(
 }
 
 impl SessionServiceImpl {
-    async fn discard_forced_recovery_on_destination(
+    /// Discards `preparation` on its destination. It ends once the destination answers, once
+    /// committed membership no longer lists the destination, or once this node stops. A destination
+    /// out of the live set is waited for until it returns. A new run of the destination does not end
+    /// the discard: a restarted destination can still hold the rejected round's durable record.
+    async fn discard_forced_recovery_preparation(
         &self,
         preparation: &RemotePrepareForcedOwnershipRecoveryRequest,
-    ) -> OwnershipHandoffResult<()> {
-        if preparation.destination == *self.inner.consensus.local_node_id() {
-            return self
-                .discard_local_forced_ownership_recovery(preparation.clone())
-                .await;
+    ) {
+        let presence = CommittedMember {
+            node: &preparation.destination,
+            transport: &self.inner.interconnect,
+            consensus: &self.inner.consensus,
+        };
+        let owed = owed_request::deliver(&presence, &self.inner.drain_support_shutdown, || {
+            self.send_forced_recovery_discard_round(preparation)
+        })
+        .await;
+        match owed {
+            Owed::Answered(Ok(())) | Owed::Stopped => {}
+            Owed::Answered(Err(error)) => warn!(
+                domain = preparation.domain.as_str(),
+                destination = %preparation.destination,
+                operation_id = preparation.operation_id,
+                error = %format_args!("{error:#}"),
+                "the destination refused to discard a forced-recovery preparation"
+            ),
+            Owed::Ended(error) => warn!(
+                domain = preparation.domain.as_str(),
+                destination = %preparation.destination,
+                operation_id = preparation.operation_id,
+                error = %format_args!("{error:#}"),
+                "a forced-recovery preparation discard ended unanswered: no later send avoids its \
+                 failure"
+            ),
+            Owed::MemberLeft => debug!(
+                domain = preparation.domain.as_str(),
+                destination = %preparation.destination,
+                operation_id = preparation.operation_id,
+                "the destination of a forced-recovery preparation left the cluster before it was \
+                 discarded"
+            ),
         }
-        self.inner
+    }
+
+    /// One round of a forced-recovery preparation's discard: the discard goes again whenever the
+    /// link to the destination can carry it, until the destination answers it or the live set no
+    /// longer lists it.
+    async fn send_forced_recovery_discard_round(
+        &self,
+        preparation: &RemotePrepareForcedOwnershipRecoveryRequest,
+    ) -> owed_request::Sent<OwnershipHandoffResult<()>, Report<nervix_interconnect::RequestError>>
+    {
+        let destination = &preparation.destination;
+        if destination == self.inner.consensus.local_node_id() {
+            return owed_request::Sent::Answered(
+                self.discard_local_forced_ownership_recovery(preparation.clone())
+                    .await,
+            );
+        }
+        let answer = self
+            .inner
             .interconnect
-            .request(
-                &preparation.destination,
-                DiscardForcedOwnershipRecoveryRequest {
-                    preparation: preparation.clone(),
-                },
-            )
-            .await
-            .map_err(|error| {
-                error.change_context(OwnershipHandoffError::Transport(
-                    "forced-recovery discard".to_owned(),
-                ))
-            })?
-            .map_err(OwnershipHandoffError::of_remote_rejection)
+            .retry::<DiscardForcedOwnershipRecoveryRequest>(destination)
+            .until_answered(|| {
+                self.inner.interconnect.request(
+                    destination,
+                    DiscardForcedOwnershipRecoveryRequest {
+                        preparation: preparation.clone(),
+                    },
+                )
+            })
+            .await;
+        match answer {
+            Ok(answer) => owed_request::Sent::Answered(
+                answer.map_err(OwnershipHandoffError::of_remote_rejection),
+            ),
+            Err(error) => {
+                if let Some(RetryEnd::MemberLeft) = RetryEnd::of(&error) {
+                    return owed_request::Sent::MemberOut;
+                }
+                owed_request::Sent::Ended(error)
+            }
+        }
     }
 
     pub(super) async fn discard_local_forced_ownership_recovery(
@@ -1239,31 +1273,97 @@ impl SessionServiceImpl {
                 "forced recovery discard reached a different destination node",
             ));
         }
-        let observed_tenure = self.inner.consensus.current_leader_tenure();
-        let origin = &preparation.round.coordination;
-        if !observed_tenure.is_some_and(|tenure| {
-            preparation.round.leader_term < tenure.term()
-                || (preparation.round.leader_term == tenure.term()
-                    && origin.coordinator() == tenure.leader_id())
-        }) {
-            return Err(OwnershipHandoffError::participant(
-                "forced recovery discard names a leadership term or leader the destination has \
-                 not observed",
-            ));
-        }
+        self.observe_forced_recovery_round(&preparation.round).await;
         // A restarted destination can still hold the rejected incarnation's durable record.
         #[cfg(feature = "testing")]
         let domain = preparation.domain.clone();
-        self.inner
-            .runtime
-            .discard_forced_recovery_preparation(preparation)
-            .await?;
+        self.discard_forced_recovery_until_stored(preparation).await;
         #[cfg(feature = "testing")]
         self.inner
             .runtime
             .fault_injection()
             .observe_forced_recovery_discard(&domain);
         Ok(())
+    }
+
+    /// Waits until this node observed the leadership of `round`, or a later one. A discard from a
+    /// leadership this node has not observed yet is held until it has, which only this node's own
+    /// consensus can announce, rather than refused and sent again.
+    async fn observe_forced_recovery_round(&self, round: &ForcedOwnershipRecoveryRound) {
+        // Subscribed before the read, so a leadership observed after it wakes the wait.
+        let mut leadership = self.inner.consensus.subscribe_topology();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let observed = self.inner.consensus.current_leader_tenure();
+            let origin = &round.coordination;
+            if observed.is_some_and(|tenure| {
+                round.leader_term < tenure.term()
+                    || (round.leader_term == tenure.term()
+                        && origin.coordinator() == tenure.leader_id())
+            }) {
+                return;
+            }
+            if !leadership.changed().await {
+                // Consensus stopped with this node, whose stop ends the request.
+                return std::future::pending().await;
+            }
+        }
+    }
+
+    /// Discards the forced-recovery preparation `preparation` names until this node's state store
+    /// takes the discard. Nothing announces that a failed store works again, so a failed discard
+    /// goes again at this node's declared retry pace, armed only while the discard is owed.
+    async fn discard_forced_recovery_until_stored(
+        &self,
+        preparation: RemotePrepareForcedOwnershipRecoveryRequest,
+    ) {
+        let mut reported = false;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let error = match self
+                .inner
+                .runtime
+                .discard_forced_recovery_preparation(preparation.clone())
+                .await
+            {
+                Ok(()) => return,
+                Err(error) => error,
+            };
+            if reported {
+                debug!(
+                    domain = preparation.domain.as_str(),
+                    operation_id = preparation.operation_id,
+                    error = %format_args!("{error:#}"),
+                    "the state store failed a forced-recovery preparation discard again"
+                );
+            } else {
+                warn!(
+                    domain = preparation.domain.as_str(),
+                    operation_id = preparation.operation_id,
+                    error = %format_args!("{error:#}"),
+                    "this node's state store failed to discard a forced-recovery preparation; \
+                     it discards it again"
+                );
+                reported = true;
+            }
+            self.wait_to_discard_preparation_again().await;
+        }
+    }
+
+    /// Waits out this node's declared pause before a preparation discard its state store failed is
+    /// tried again.
+    async fn wait_to_discard_preparation_again(&self) {
+        nervix_primitives::declare_timer!(
+            retry,
+            "Discards a preparation again after this node's state store failed the discard",
+            setting = "control-plane-ownership-preparation-discard-retry-interval" => sleep(
+                self.inner
+                    .operational
+                    .control_plane
+                    .ownership_preparation_discard_retry_interval(),
+            )
+        )
+        .await;
     }
 
     /// Validates the captured request policy before the runtime's installation wait.
@@ -2040,28 +2140,32 @@ impl SessionServiceImpl {
             if node == self.inner.consensus.local_node_id() {
                 return self.confirm_local_ownership_handoff_state(request).await;
             }
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                match self.inner.interconnect.request(node, request.clone()).await {
-                    Ok(Ok(())) => return Ok(()),
-                    Ok(Err(failure)) => {
-                        return Err(OwnershipHandoffError::of_remote_rejection(failure));
-                    }
-                    Err(error) => {
-                        debug!(
-                            %node,
-                            error = %format_args!("{error:#}"),
-                            "ownership handoff participant confirmation is waiting for interconnect"
-                        );
-                        nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends a handoff confirmation after a transport failure, within the preparation deadline. https://app.clickup.com/t/86bd9gtwp", sleep(
-                            self.inner
-                                .operational
-                                .control_plane
-                                .entity_gate_release_retry_interval(),
-                        ))
-                        .await;
-                    }
+            // The confirmation goes again whenever the link to the participant can carry it. A
+            // participant out of the live set is waited for until it returns, and committed
+            // membership dropping it ends the confirmation; the preparation's deadline bounds both.
+            let presence = CommittedMember {
+                node,
+                transport: &self.inner.interconnect,
+                consensus: &self.inner.consensus,
+            };
+            let owed = owed_request::deliver(&presence, &self.inner.drain_support_shutdown, || {
+                self.send_ownership_handoff_confirmation_round(node, &request)
+            })
+            .await;
+            match owed {
+                Owed::Answered(answer) => {
+                    answer.map_err(OwnershipHandoffError::of_remote_rejection)
                 }
+                Owed::MemberLeft => Err(OwnershipHandoffError::participant(format!(
+                    "participant node '{node}' left the cluster before it confirmed the ownership \
+                     handoff"
+                ))),
+                Owed::Ended(error) => Err(error.change_context(OwnershipHandoffError::Transport(
+                    "ownership handoff confirmation".to_owned(),
+                ))),
+                Owed::Stopped => Err(OwnershipHandoffError::transport(
+                    "this node stopped while it confirmed the ownership handoff",
+                )),
             }
         };
         match nervix_primitives::declare_timer!(
@@ -2075,6 +2179,53 @@ impl SessionServiceImpl {
             Err(_) => Err(OwnershipHandoffError::deadline(format!(
                 "timed out confirming ownership handoff participant node '{node}'"
             ))),
+        }
+    }
+
+    /// One round of a confirmation: it goes again whenever the link to `node` can carry it, until
+    /// the participant answers it or the live set no longer lists it.
+    async fn send_ownership_handoff_confirmation_round(
+        &self,
+        node: &ClusterNodeName,
+        request: &RemoteConfirmOwnershipHandoffStateRequest,
+    ) -> owed_request::Sent<
+        nervix_interconnect::OwnershipHandoffResponse<()>,
+        Report<nervix_interconnect::RequestError>,
+    > {
+        let answer = self
+            .inner
+            .interconnect
+            .retry::<RemoteConfirmOwnershipHandoffStateRequest>(node)
+            .until_answered(|| {
+                #[cfg(feature = "testing")]
+                if let Some(broken) = self.inner.runtime.fault_injection().take_link_break(
+                    node,
+                    crate::fault_injection::LinkBreakRequest::OwnershipHandoffConfirmation,
+                ) {
+                    self.inner
+                        .interconnect
+                        .break_link_on_next_request_for_test::<RemoteConfirmOwnershipHandoffStateRequest>(
+                            node.clone(),
+                            broken,
+                        );
+                }
+                self.inner.interconnect.request(node, request.clone())
+            })
+            .await;
+        match answer {
+            Ok(answer) => owed_request::Sent::Answered(answer),
+            Err(error) => {
+                if let Some(RetryEnd::MemberLeft) = RetryEnd::of(&error) {
+                    debug!(
+                        %node,
+                        error = %format_args!("{error:#}"),
+                        "an ownership handoff confirmation waits for its participant to return to \
+                         the live set"
+                    );
+                    return owed_request::Sent::MemberOut;
+                }
+                owed_request::Sent::Ended(error)
+            }
         }
     }
 
@@ -2228,6 +2379,9 @@ impl SessionServiceImpl {
                     domain: domain.clone(),
                     unit: moved.unit,
                     entity: moved.entity.clone(),
+                    // A move's own first discard never waits for a participant's store: what fails
+                    // is left to the move's clean-up.
+                    wait: PreparationDiscardWait::Answer,
                 },
             )
             .await
@@ -2352,46 +2506,176 @@ impl SessionServiceImpl {
             cleanup.publication_may_be_in_flight = false;
         }
 
-        while !cleanup.attempts.is_empty() {
+        let mut discards = FuturesUnordered::new();
+        for attempt in cleanup.attempts.values() {
+            for node in attempt.moved.preparation_nodes() {
+                discards.push(self.discard_handoff_preparation(
+                    &cleanup.coordination,
+                    &cleanup.operation_id,
+                    &cleanup.domain,
+                    &attempt.moved,
+                    node,
+                ));
+            }
+        }
+        while discards.next().await.is_some() {
             nervix_primitives::task::consume_budget().await;
-            let attempts = cleanup.attempts.values().cloned().collect::<Vec<_>>();
-            for attempt in attempts {
-                nervix_primitives::task::consume_budget().await;
-                let moved = attempt.moved;
-                let result = nervix_primitives::select! {
-                    _ = self.inner.drain_support_shutdown.cancelled() => return,
-                    result = self.discard_ownership_handoff_preparation_on_node(
-                        &cleanup.coordination,
-                        &cleanup.operation_id,
-                        &cleanup.domain,
-                        &moved,
-                    ) => result,
-                };
-                match result {
-                    Ok(()) => {
-                        cleanup
-                            .attempts
-                            .remove(&NodeUnitRef::new(moved.entity.clone(), moved.unit));
-                    }
-                    Err(error) => {
-                        debug!(
-                            domain = cleanup.domain.as_str(),
-                            destination = %moved.destination,
-                            coordination = %cleanup.coordination,
-                            operation_id = cleanup.operation_id,
-                            error = %format_args!("{error:#}"),
-                            "durable ownership handoff preparation discard retry remains pending"
-                        );
-                    }
+        }
+    }
+
+    /// Discards the preparation of `moved` on `node`. It ends once the node answers, once committed
+    /// membership no longer lists the node, or once this node stops. A node out of the live set is
+    /// waited for until it returns. A new run of the node does not end the discard: a node keeps its
+    /// handoff preparations across a restart.
+    async fn discard_handoff_preparation(
+        &self,
+        coordination: &CoordinationIdentity,
+        operation_id: &str,
+        domain: &DomainName,
+        moved: &PlannedOwnershipMove,
+        node: &ClusterNodeName,
+    ) {
+        let presence = CommittedMember {
+            node,
+            transport: &self.inner.interconnect,
+            consensus: &self.inner.consensus,
+        };
+        let owed = owed_request::deliver(&presence, &self.inner.drain_support_shutdown, || {
+            self.send_handoff_preparation_discard_round(
+                coordination,
+                operation_id,
+                domain,
+                moved,
+                node,
+            )
+        })
+        .await;
+        match owed {
+            Owed::Answered(Ok(())) | Owed::Stopped => {}
+            Owed::Answered(Err(failure)) => warn!(
+                domain = domain.as_str(),
+                %node,
+                %coordination,
+                operation_id,
+                %failure,
+                "a node refused to discard a durable ownership handoff preparation"
+            ),
+            Owed::Ended(error) => warn!(
+                domain = domain.as_str(),
+                %node,
+                %coordination,
+                operation_id,
+                error = %format_args!("{error:#}"),
+                "a durable ownership handoff preparation discard ended unanswered: no later send \
+                 avoids its failure"
+            ),
+            Owed::MemberLeft => debug!(
+                domain = domain.as_str(),
+                %node,
+                %coordination,
+                operation_id,
+                "a node left the cluster before its durable ownership handoff preparation was \
+                 discarded"
+            ),
+        }
+    }
+
+    /// One round of a handoff preparation's discard. This node discards its own preparation until
+    /// its store takes the discard. Another node is asked to do the same before it answers, and
+    /// the request goes again whenever the link to that node can carry it, until the node answers
+    /// it or the live set no longer lists it.
+    async fn send_handoff_preparation_discard_round(
+        &self,
+        coordination: &CoordinationIdentity,
+        operation_id: &str,
+        domain: &DomainName,
+        moved: &PlannedOwnershipMove,
+        node: &ClusterNodeName,
+    ) -> owed_request::Sent<
+        nervix_interconnect::OwnershipHandoffResponse<()>,
+        Report<nervix_interconnect::RequestError>,
+    > {
+        if node == self.inner.consensus.local_node_id() {
+            self.discard_prepared_handoff_state_until_stored(
+                coordination,
+                operation_id,
+                domain,
+                &moved.entity,
+                moved.unit,
+            )
+            .await;
+            return owed_request::Sent::Answered(Ok(()));
+        }
+        let request = RemoteDiscardOwnershipHandoffStateRequest {
+            coordination: coordination.clone(),
+            operation_id: operation_id.to_string(),
+            domain: domain.clone(),
+            unit: moved.unit,
+            entity: moved.entity.clone(),
+            wait: PreparationDiscardWait::UntilStored,
+        };
+        let answer = self
+            .inner
+            .interconnect
+            .retry::<RemoteDiscardOwnershipHandoffStateRequest>(node)
+            .until_answered(|| self.inner.interconnect.request(node, request.clone()))
+            .await;
+        match answer {
+            Ok(answer) => owed_request::Sent::Answered(answer),
+            Err(error) => {
+                if let Some(RetryEnd::MemberLeft) = RetryEnd::of(&error) {
+                    return owed_request::Sent::MemberOut;
                 }
+                owed_request::Sent::Ended(error)
             }
-            if cleanup.attempts.is_empty() {
-                return;
+        }
+    }
+
+    /// Discards this node's preparation of `unit` of `entity` that `coordination` and
+    /// `operation_id` made, until this node's state store takes the discard. Nothing announces that
+    /// a failed store works again, so a failed discard goes again at this node's declared retry
+    /// pace, armed only while the discard is owed.
+    pub(in crate::application) async fn discard_prepared_handoff_state_until_stored(
+        &self,
+        coordination: &CoordinationIdentity,
+        operation_id: &str,
+        domain: &DomainName,
+        entity: &NodeRef,
+        unit: Unit,
+    ) {
+        let mut reported = false;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let error = match self.inner.runtime.discard_prepared_ownership_handoff_state(
+                coordination,
+                operation_id,
+                domain,
+                entity,
+                unit,
+            ) {
+                Ok(()) => return,
+                Err(error) => error,
+            };
+            if reported {
+                debug!(
+                    domain = domain.as_str(),
+                    %coordination,
+                    operation_id,
+                    error = %format_args!("{error:#}"),
+                    "the state store failed a durable ownership handoff preparation discard again"
+                );
+            } else {
+                warn!(
+                    domain = domain.as_str(),
+                    %coordination,
+                    operation_id,
+                    error = %format_args!("{error:#}"),
+                    "this node's state store failed to discard a durable ownership handoff \
+                     preparation; it discards it again"
+                );
+                reported = true;
             }
-            nervix_primitives::select! {
-                _ = self.inner.drain_support_shutdown.cancelled() => return,
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Resends the discard of handoff preparations, with no end but node stop. https://app.clickup.com/t/86bd9gtwp", sleep(self.inner.operational.control_plane.entity_gate_release_retry_interval())) => {}
-            }
+            self.wait_to_discard_preparation_again().await;
         }
     }
 

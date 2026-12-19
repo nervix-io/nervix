@@ -37,10 +37,8 @@ pub struct OperationalArgs {
     pub control_plane_transaction_recovery_concurrency: Option<NonZeroU64>,
     #[arg(value_name = super::value_kind::COUNT, long = ResourceReplicationConcurrency::NAME, env = "NERVIX_CONTROL_PLANE_RESOURCE_REPLICATION_CONCURRENCY", help = capability_help(NodeOperationalCapabilities::default().control_plane.resource_replication_concurrency().to_string(), ResourceReplicationConcurrency::DERIVATION))]
     pub control_plane_resource_replication_concurrency: Option<NonZeroU64>,
-    #[arg(value_name = super::value_kind::DURATION, long = EntityGateReleaseRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_ENTITY_GATE_RELEASE_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.entity_gate_release_retry_interval()).to_string(), EntityGateReleaseRetryInterval::DERIVATION))]
-    pub control_plane_entity_gate_release_retry_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = EntityGateEngagementRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_ENTITY_GATE_ENGAGEMENT_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.entity_gate_engagement_retry_interval()).to_string(), EntityGateEngagementRetryInterval::DERIVATION))]
-    pub control_plane_entity_gate_engagement_retry_interval: Option<HumanDuration>,
+    #[arg(value_name = super::value_kind::DURATION, long = OwnershipPreparationDiscardRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_OWNERSHIP_PREPARATION_DISCARD_RETRY_INTERVAL", help = format!("Discard a handoff or forced-recovery preparation again after this node's state store failed the discard, which no event announces; {}", capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.ownership_preparation_discard_retry_interval()).to_string(), OwnershipPreparationDiscardRetryInterval::DERIVATION)))]
+    pub control_plane_ownership_preparation_discard_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionWait::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_WAIT", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_wait()).to_string(), RestoreAdmissionWait::DERIVATION))]
     pub control_plane_restore_admission_wait: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_retry_interval()).to_string(), RestoreAdmissionRetryInterval::DERIVATION))]
@@ -144,11 +142,8 @@ impl OperationalArgs {
                     .control_plane_transaction_recovery_concurrency,
                 resource_replication_concurrency: self
                     .control_plane_resource_replication_concurrency,
-                entity_gate_release_retry_interval: self
-                    .control_plane_entity_gate_release_retry_interval
-                    .map(|value| value.0),
-                entity_gate_engagement_retry_interval: self
-                    .control_plane_entity_gate_engagement_retry_interval
+                ownership_preparation_discard_retry_interval: self
+                    .control_plane_ownership_preparation_discard_retry_interval
                     .map(|value| value.0),
                 restore_admission_wait: self
                     .control_plane_restore_admission_wait
@@ -231,13 +226,10 @@ impl OperationalArgs {
             control_plane_resource_replication_concurrency: Some(
                 settings.control_plane.resource_replication_concurrency(),
             ),
-            control_plane_entity_gate_release_retry_interval: Some(HumanDuration(
-                settings.control_plane.entity_gate_release_retry_interval(),
-            )),
-            control_plane_entity_gate_engagement_retry_interval: Some(HumanDuration(
+            control_plane_ownership_preparation_discard_retry_interval: Some(HumanDuration(
                 settings
                     .control_plane
-                    .entity_gate_engagement_retry_interval(),
+                    .ownership_preparation_discard_retry_interval(),
             )),
             control_plane_restore_admission_wait: Some(HumanDuration(
                 settings.control_plane.restore_admission_wait(),
@@ -333,12 +325,8 @@ impl OperationalArgs {
             self.control_plane_resource_replication_concurrency,
         );
         command_line.optional(
-            EntityGateReleaseRetryInterval::NAME,
-            self.control_plane_entity_gate_release_retry_interval,
-        );
-        command_line.optional(
-            EntityGateEngagementRetryInterval::NAME,
-            self.control_plane_entity_gate_engagement_retry_interval,
+            OwnershipPreparationDiscardRetryInterval::NAME,
+            self.control_plane_ownership_preparation_discard_retry_interval,
         );
         command_line.optional(
             RestoreAdmissionWait::NAME,

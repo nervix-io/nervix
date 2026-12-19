@@ -96,7 +96,7 @@ use nervix_interconnect::{
     EntityGateReleaseResponse as RemoteEntityGateReleaseResponse,
     EntityGateRequest as RemoteEntityGateRequest, EntityGateResponse as RemoteEntityGateResponse,
     Envelope, LookupRequest as RemoteLookupRequest, LookupResponse as RemoteLookupResponse,
-    OwnershipHandoffFailure, PeerResolver,
+    OwnershipHandoffFailure, PeerResolver, PreparationDiscardWait,
     PrepareForcedOwnershipRecoveryRequest as RemotePrepareForcedOwnershipRecoveryRequest,
     RemoteOperationFailure, RemoteOperationSubject, RuntimeErrorEvent as RemoteRuntimeErrorEvent,
     StreamHandlerError, StreamingResponse,
@@ -185,6 +185,7 @@ mod member_runs;
 mod membership_reconciliation;
 mod model_mutation;
 mod model_validation;
+mod move_settlement;
 mod node_detection;
 mod node_identity;
 mod node_initialization;
@@ -195,6 +196,7 @@ mod node_settings;
 mod observability_http;
 mod observation;
 mod operation;
+mod owed_request;
 mod ownership_handoff;
 mod ownership_hold;
 mod partition_transition;
@@ -2300,6 +2302,20 @@ impl Application {
                 move |_context, request| {
                     let service = discard_handoff_service.clone();
                     async move {
+                        if let PreparationDiscardWait::UntilStored = request.wait {
+                            // The clean-up that owes the discard waits until this node's store
+                            // took it.
+                            service
+                                .discard_prepared_handoff_state_until_stored(
+                                    &request.coordination,
+                                    &request.operation_id,
+                                    &request.domain,
+                                    &request.entity,
+                                    request.unit,
+                                )
+                                .await;
+                            return Ok(());
+                        }
                         let result = service
                             .inner
                             .runtime

@@ -4619,6 +4619,20 @@ impl Observer {
             .clone()
     }
 
+    /// Whether the membership Raft committed lists `node`, voter or learner. It is read from the
+    /// metrics a [`RaftTopologyWatcher`] wakes on, so a waiter that subscribed to the topology
+    /// before this read wakes at the committed change that drops `node`.
+    pub fn committed_membership_lists(&self, node: &ClusterNodeName) -> bool {
+        self.inner
+            .raft
+            .metrics()
+            .borrow_watched()
+            .committed_membership_config
+            .membership()
+            .nodes()
+            .any(|(member, _)| member == node)
+    }
+
     pub async fn membership_nodes(&self) -> BTreeMap<ClusterNodeName, String> {
         let metrics = self.inner.raft.metrics().borrow_watched().clone();
         metrics

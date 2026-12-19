@@ -38,7 +38,7 @@ use nervix_primitives::{
     collections::DashMap,
     sync::{
         Arc, Notify,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         blocking::RwLock,
         broadcast, mpsc, oneshot, watch,
     },
@@ -112,6 +112,7 @@ mod relay_memory;
 mod relay_partition_fanout;
 mod relay_slicing;
 pub use relay_slicing::RelayCapabilityRefusal;
+mod proposal_barrier;
 mod relocation_commit;
 mod request_progress;
 mod resource_discovery;
@@ -179,6 +180,7 @@ use pause::TestPause;
 use payload_decoding_hold::PayloadDecodingHold;
 use processor_forward::{ProcessorForwardFaultKey, ProcessorForwardFaultState};
 use relay_memory::RelayMemoryFill;
+pub(crate) use relocation_commit::RelocationCommitFailure;
 use relocation_commit::RelocationCommitRefusal;
 use resource_publication::ResourcePublicationRefusal;
 use resource_upload_reply::ResourceUploadReplyLoss;
@@ -316,6 +318,11 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next relocation commit, each keeping whether
     /// it was delivered.
     refused_relocation_commits: DashMap<DomainName, RelocationCommitRefusal, RandomState>,
+    /// Whether the next barrier that settles a planned move is refused as a lapsed lease refuses
+    /// a write.
+    proposal_barrier_refusal_armed: AtomicBool,
+    /// How many barriers that settle a planned move this process proposed.
+    proposal_barriers_proposed: AtomicUsize,
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
     refused_model_publications: DashMap<DomainName, ModelPublicationRefusal, RandomState>,
@@ -709,6 +716,8 @@ impl Default for FaultInjection {
                 handoff_engagement_transport_failures: DashMap::default(),
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
+                proposal_barrier_refusal_armed: AtomicBool::new(false),
+                proposal_barriers_proposed: AtomicUsize::new(0),
                 refused_model_publications: DashMap::default(),
                 entity_drain: EntityDrainFaults::default(),
                 domain_drain: DomainDrainFaults::default(),

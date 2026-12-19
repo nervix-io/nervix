@@ -46,7 +46,8 @@ use nervix_primitives::{
 };
 use nervix_recovery::Discarded as _;
 use nervix_server::{
-    ConfiguredFaultInjection, HeldDomainQuestion, LinkBreakRequest, SchedulerMode,
+    ConfiguredFaultInjection, HeldDomainQuestion, LinkBreakRequest, OwnershipHandoffReleaseEvent,
+    SchedulerMode,
     application::{Application, NodeIdentity, NodeSettings, SimulationSeeds},
     capacity::{CapacitySettings, CpuDetection},
 };
@@ -241,6 +242,45 @@ fn whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling(
             Fixture::new()
                 .assured("the simulation provisions node directories and certificates")
                 .run(run, Check::Drain(fault))
+        });
+    }
+}
+
+#[test]
+fn whole_nodes_send_a_moves_requests_again_when_their_link_returns_and_end_them_with_membership() {
+    for (fault, plan) in [
+        (
+            GateRequestFault::BrokenEngagement,
+            "break the link to the former owner under the move's gate engagement",
+        ),
+        (
+            GateRequestFault::PartitionedRelease,
+            "partition the former owner while the move releases its hold, then repair it",
+        ),
+        (
+            GateRequestFault::DepartedRelease,
+            "crash the former owner while its release is owed, then drop it from the cluster",
+        ),
+        (
+            GateRequestFault::RestartedDiscard,
+            "restart a forced recovery's destination while the discard of its refused preparation \
+             is owed",
+        ),
+        (
+            GateRequestFault::LapsedBarrier,
+            "lose the outcome of a move's commit while every voter is cut off, so the leader owes \
+             the barrier that settles the move with its lease lapsed, then repair every link",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::GateRequests(fault))
         });
     }
 }
@@ -520,6 +560,7 @@ enum Check {
     Placement,
     OneWayLoss(OneWayLossTarget),
     BackupOwnerDeparture,
+    GateRequests(GateRequestFault),
     Barrier(BarrierFault),
     BranchFollowing,
     Retirement(RetirementFault),
@@ -598,6 +639,28 @@ enum DrainFault {
     Restart,
     LeaderLoss,
     Ceiling,
+}
+
+/// What a planned move's requests to its former owner meet on their way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GateRequestFault {
+    /// The link to the former owner breaks under the gate engagement: the move completes once the
+    /// link returns and the engagement goes again.
+    BrokenEngagement,
+    /// The former owner is partitioned while the move releases its hold: the move completes,
+    /// leaving that release to the background, which delivers it once the partition heals.
+    PartitionedRelease,
+    /// The former owner crashes while its release is owed and never returns: dropping it from the
+    /// cluster ends the release.
+    DepartedRelease,
+    /// A forced recovery of the owner's work is refused once the owner answers again, and its
+    /// destination restarts while the discard of its preparation is owed: the discard reaches the
+    /// destination's new run, which still holds the preparation's durable record.
+    RestartedDiscard,
+    /// The leader loses the outcome of the move's commit while its lease lapsed, so it owes the
+    /// barrier that settles the move: Raft refuses the barrier, nothing proposes it again while the
+    /// leader stays cut off, and after the repair the move settles and its holds end.
+    LapsedBarrier,
 }
 
 /// A fault a node meets while it holds a question about a whole domain.
@@ -777,6 +840,7 @@ impl Fixture {
             | Check::Disrupt
             | Check::Drain(_)
             | Check::DomainDrain(_)
+            | Check::GateRequests(_)
             | Check::ClockWrite
             | Check::Resources
             | Check::ResourceJoin
@@ -1026,6 +1090,7 @@ async fn exercise(
         | Check::Disrupt
         | Check::Drain(_)
         | Check::DomainDrain(_)
+        | Check::GateRequests(_)
         | Check::BackupOwnerDeparture => {}
     }
     let initial_leader = host_name(&leader)?;
@@ -1068,6 +1133,9 @@ async fn exercise(
         }
         Check::DomainDrain(fault) => {
             return domain_drain_fault_plan(trace, faults, pauses, leader, owner, fault).await;
+        }
+        Check::GateRequests(fault) => {
+            return gate_request_fault_plan(trace, faults, pauses, leader, owner, fault).await;
         }
         _ => {}
     }
@@ -3516,6 +3584,374 @@ async fn entity_drain_fault_plan(
         request(&faults, Fault::Repair(source)).await?;
     }
     Ok(())
+}
+
+/// How long a move whose gate engagement met a broken link may take in all: far below the gate's
+/// deadline, so the move cannot have waited for that deadline and must have sent the engagement
+/// again as the link returned.
+const ENGAGEMENT_RESEND_BOUND: Duration = Duration::from_secs(10);
+
+/// Moves the deduplicator from its owner to the third node while the requests the move sends its
+/// former owner meet `fault`.
+async fn gate_request_fault_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    owner: ClusterNodeName,
+    fault: GateRequestFault,
+) -> io::Result<()> {
+    let coordinator = host_name(&leader)?;
+    let source = host_name(&owner)?;
+    let destination = NODES
+        .into_iter()
+        .find(|node| *node != coordinator && *node != source)
+        .assured("a third node is available to receive the state");
+    assert_ne!(
+        source, coordinator,
+        "the move's requests cross a real interconnect"
+    );
+    let moved_to: ClusterNodeName = destination
+        .parse()
+        .assured("the fixture's destination is a node name");
+    let domain = domain();
+    let client = ready(coordinator).await?;
+    client.set_domain(Some(domain.clone())).await;
+    if fault == GateRequestFault::RestartedDiscard {
+        return restarted_discard_plan(
+            trace,
+            &faults,
+            &controls,
+            &client,
+            coordinator,
+            source,
+            destination,
+        )
+        .await;
+    }
+    if fault == GateRequestFault::LapsedBarrier {
+        return lapsed_barrier_plan(
+            trace,
+            &faults,
+            &controls,
+            &client,
+            &leader,
+            &owner,
+            destination,
+        )
+        .await;
+    }
+    let relocation =
+        format!("RELOCATE DEDUPLICATOR dedupe ONTO NODE {destination} IGNORE PREFERENCES;");
+    if fault == GateRequestFault::BrokenEngagement {
+        controls.break_link_under_next(owner.clone(), LinkBreakRequest::EntityGateEngagement);
+        let started = Instant::now();
+        command(&client, &relocation).await?;
+        let took = started.elapsed();
+        if !controls.link_broke_under(&owner, LinkBreakRequest::EntityGateEngagement) {
+            return Err(io::Error::other(
+                "the move's engagement never met the broken link",
+            ));
+        }
+        if took >= ENGAGEMENT_RESEND_BOUND {
+            return Err(io::Error::other(format!(
+                "the move took {took:?} after the link under its engagement broke"
+            )));
+        }
+        wait_for_state(&client, Some(&moved_to)).await?;
+        trace.record(
+            "observer",
+            format!("the engagement to {source} went again once its link returned"),
+        );
+        return Ok(());
+    }
+
+    controls.observe_ownership_handoff_release(domain.clone(), owner.clone());
+    controls.pause_ownership_handoff_release(domain.clone());
+    let moving = begin_command(&client, relocation);
+    timeout(
+        READY,
+        controls.wait_for_ownership_handoff_release_pause(&domain),
+    )
+    .await
+    .map_err(|_| io::Error::other("the move never reached the release of its holds"))?;
+    match fault {
+        GateRequestFault::PartitionedRelease => request(&faults, Fault::Partition(source)).await?,
+        GateRequestFault::DepartedRelease => request(&faults, Fault::Crash(source)).await?,
+        GateRequestFault::BrokenEngagement
+        | GateRequestFault::RestartedDiscard
+        | GateRequestFault::LapsedBarrier => unreachable!("those plans returned above"),
+    }
+    controls.release_ownership_handoff_release_pause(&domain);
+    let moved = timeout(READY, moving)
+        .await
+        .map_err(|_| io::Error::other("the move did not answer while its former owner was out"))?
+        .map_err(io::Error::other)?;
+    moved?;
+    trace.record(
+        "observer",
+        format!("the move completed and left {source}'s release to the background"),
+    );
+    if fault == GateRequestFault::PartitionedRelease {
+        release_costs_no_requests_while_away(&controls, &domain, &owner).await?;
+        trace.record(
+            "observer",
+            format!("the release owed to {source} sent nothing while {source} was away"),
+        );
+    }
+
+    let repaired = Instant::now();
+    let event = match fault {
+        GateRequestFault::PartitionedRelease => {
+            request(&faults, Fault::Repair(source)).await?;
+            OwnershipHandoffReleaseEvent::HoldEnded
+        }
+        GateRequestFault::DepartedRelease => {
+            drop_departed_node(&client, source).await?;
+            OwnershipHandoffReleaseEvent::ParticipantLeft
+        }
+        GateRequestFault::BrokenEngagement
+        | GateRequestFault::RestartedDiscard
+        | GateRequestFault::LapsedBarrier => unreachable!("those plans returned above"),
+    };
+    timeout(
+        READY,
+        controls.wait_for_ownership_handoff_release(&domain, &owner, event),
+    )
+    .await
+    .map_err(|_| io::Error::other(format!("the release owed to {source} never ended")))?;
+    eprintln!(
+        "the release owed to {source} ended {:?} after its node was repaired or dropped",
+        repaired.elapsed()
+    );
+    trace.record(
+        "observer",
+        format!("the release owed to {source} ended once its node returned or left"),
+    );
+    Ok(())
+}
+
+/// How long a release owed to a node out of the live set is watched for sends: fifty intervals of
+/// the removed 100ms retry.
+const AWAY_WINDOW: Duration = Duration::from_secs(5);
+
+/// Requires that the release owed to `owner` sends nothing while `owner` stays away, once its
+/// first send found the node unreachable.
+async fn release_costs_no_requests_while_away(
+    controls: &ConfiguredFaultInjection,
+    domain: &DomainName,
+    owner: &ClusterNodeName,
+) -> io::Result<()> {
+    timeout(
+        READY,
+        controls.wait_for_ownership_handoff_release(
+            domain,
+            owner,
+            OwnershipHandoffReleaseEvent::RetryUnanswered,
+        ),
+    )
+    .await
+    .map_err(|_| io::Error::other("the background release never found its node unreachable"))?;
+    let before = controls.ownership_handoff_release_unanswered(domain, owner);
+    sleep(AWAY_WINDOW).await;
+    let sent = controls
+        .ownership_handoff_release_unanswered(domain, owner)
+        .checked_sub(before)
+        .assured("the count of unanswered release requests only grows");
+    eprintln!(
+        "the release owed to an unreachable node went unanswered {before} time(s) before and \
+         {sent} time(s) during {AWAY_WINDOW:?} away"
+    );
+    if sent != 0 {
+        return Err(io::Error::other(format!(
+            "the release owed to an unreachable node was sent {sent} more time(s) in \
+             {AWAY_WINDOW:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses a prepared forced recovery of the deduplicator's owner and restarts the recovery's
+/// destination while the discard of its preparation is owed.
+///
+/// The coordinator is cordoned, so the recovery prepares on the third node. Severing the
+/// coordinator from the owner makes it recover the owner's work; mending the link before the
+/// recovery is published brings the owner back, so the publication is refused and its preparation
+/// owes a discard. The destination is partitioned before that publication, so the discard cannot
+/// reach its first run, and it restarts while the discard is owed.
+async fn restarted_discard_plan(
+    trace: SemanticTrace,
+    faults: &mpsc::Sender<FaultRequest>,
+    controls: &ConfiguredFaultInjection,
+    client: &Client,
+    coordinator: &'static str,
+    source: &'static str,
+    destination: &'static str,
+) -> io::Result<()> {
+    let domain = domain();
+    command(client, &format!("CORDON NODE {coordinator};")).await?;
+    controls.pause_first_forced_recovery_publication(domain.clone());
+    request(faults, Fault::Sever(coordinator, source)).await?;
+    timeout(
+        READY,
+        controls.wait_for_forced_recovery_publication_pause(&domain),
+    )
+    .await
+    .map_err(|_| io::Error::other("the coordinator never prepared the owner's recovery"))?;
+    trace.record(
+        "observer",
+        format!("{coordinator} prepared the recovery of {source}'s work on {destination}"),
+    );
+    request(faults, Fault::Mend(coordinator, source)).await?;
+    wait_for_node_live(client, source).await?;
+    request(faults, Fault::Partition(destination)).await?;
+    controls.release_forced_recovery_publication(&domain);
+    trace.record(
+        "observer",
+        format!(
+            "{source} answers again, so its recovery is refused while {destination} is cut off"
+        ),
+    );
+    request(faults, Fault::Crash(destination)).await?;
+    request(faults, Fault::Repair(destination)).await?;
+    request(faults, Fault::Restart(destination)).await?;
+    timeout(READY, controls.wait_for_forced_recovery_discard(&domain))
+        .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "{destination}'s new run never discarded the refused preparation"
+            ))
+        })?;
+    trace.record(
+        "observer",
+        format!("{destination}'s new run discarded the refused preparation"),
+    );
+    Ok(())
+}
+
+/// How long the cut-off leader stays without a route to a quorum after Raft refused its barrier:
+/// eight intervals of the removed 100ms retry, so a barrier sent again on a timer would be proposed
+/// several times in it.
+const ISOLATED_BARRIER_WINDOW: Duration = Duration::from_millis(800);
+
+/// Lapses the leader's lease while it owes the barrier that settles a move, then repairs every link.
+///
+/// The move's commit is held until every voter is cut off and the leader's lease lapsed. The leader
+/// then loses what became of the commit, so the move's hold lasts until a barrier settles it. Raft
+/// refuses that barrier while no quorum acknowledges the leader, and nothing proposes it again while
+/// the leader stays cut off. After the repair, a leader that kept its tenure proposes the barrier
+/// once more as soon as it can write; when the cut-off followers' elections move the leadership
+/// instead, the next leadership's first entry settles the move, and the barrier is proposed at most
+/// once more. Either way the former owner's hold ends.
+async fn lapsed_barrier_plan(
+    trace: SemanticTrace,
+    faults: &mpsc::Sender<FaultRequest>,
+    controls: &ConfiguredFaultInjection,
+    client: &Client,
+    leader: &ClusterNodeName,
+    owner: &ClusterNodeName,
+    destination: &'static str,
+) -> io::Result<()> {
+    let domain = domain();
+    let leader_host = host_name(leader)?;
+    controls.observe_ownership_handoff_release(domain.clone(), owner.clone());
+    controls.pause_ownership_handoff_commit(domain.clone());
+    // Kept until the plan ends, so the session that runs the move stays open.
+    let _moving = begin_command(
+        client,
+        format!("RELOCATE DEDUPLICATOR dedupe ONTO NODE {destination} IGNORE PREFERENCES;"),
+    );
+    timeout(
+        READY,
+        controls.wait_for_ownership_handoff_commit_pause(&domain),
+    )
+    .await
+    .map_err(|_| io::Error::other("the move never reached its commit"))?;
+    let starting_lease = controls
+        .wait_for_clock_write_lease(leader)
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    for host in NODES {
+        request(faults, Fault::Partition(host)).await?;
+    }
+    wait_for_clock_lease_to_lapse(controls, leader).await?;
+    controls.lose_next_relocation_commit_outcome(domain.clone());
+    controls.release_ownership_handoff_commit_pause(&domain);
+    timeout(READY, async {
+        while controls.proposal_barriers_proposed() == 0 {
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("the leader never proposed the barrier that settles the move"))?;
+    sleep(ISOLATED_BARRIER_WINDOW).await;
+    let proposed = controls.proposal_barriers_proposed();
+    if proposed != 1 {
+        return Err(io::Error::other(format!(
+            "the cut-off leader proposed the barrier {proposed} times before a voter replied"
+        )));
+    }
+    trace.record(
+        "observer",
+        format!("Raft refused {leader_host}'s barrier once while its lease lapsed"),
+    );
+
+    // Every link is restored: a leadership the followers' elections moved can reach the former
+    // owner, which applies the settling revision before its hold ends.
+    for host in NODES {
+        request(faults, Fault::Repair(host)).await?;
+    }
+    timeout(
+        READY,
+        controls.wait_for_ownership_handoff_release(
+            &domain,
+            owner,
+            OwnershipHandoffReleaseEvent::HoldEnded,
+        ),
+    )
+    .await
+    .map_err(|_| io::Error::other("the move's settlement never ended the former owner's hold"))?;
+    let proposed = controls.proposal_barriers_proposed();
+    let kept_tenure = controls
+        .current_clock_write_lease(leader)
+        .is_some_and(|lease| lease.tenure() == starting_lease.tenure());
+    if kept_tenure && proposed != 2 {
+        return Err(io::Error::other(format!(
+            "the leader that kept its tenure proposed the barrier {proposed} times in all, rather \
+             than once more after it could write"
+        )));
+    }
+    if proposed > 2 {
+        return Err(io::Error::other(format!(
+            "the barrier was proposed {proposed} times in all, more than once after the repair"
+        )));
+    }
+    let settled_by = if kept_tenure {
+        format!("{leader_host} proposed the barrier once more when it could write")
+    } else {
+        "the next leadership's entry settled the move".to_string()
+    };
+    trace.record(
+        "observer",
+        format!("after the repair {settled_by}, ending the former owner's hold"),
+    );
+    Ok(())
+}
+
+/// Drops `host` from the cluster once it is no longer live: membership refuses to drop a live node.
+async fn drop_departed_node(client: &Client, host: &str) -> io::Result<()> {
+    let statement = format!("DROP NODE {host};");
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if command(client, &statement).await.is_ok() {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("{host} was never dropped from the cluster")))
 }
 
 /// A change to the running graph that pauses its domain: a schema change.
