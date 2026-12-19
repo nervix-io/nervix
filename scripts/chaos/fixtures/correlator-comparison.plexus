@@ -117,7 +117,7 @@ CREATE CORRELATOR chaos_correlate_settle
   RIGHT FROM chaos_correlate_payments
   ATTACHED
   CORRELATE BY SCHEMA chaos_correlate_key
-    LEFT INHERIT order_id SET payable = true
+    LEFT INHERIT order_id SET payable = TRUE
     RIGHT INHERIT order_id SET payable = right.amount / right.units > 0
   MATCH EARLIEST
   MAX TIME 30m
