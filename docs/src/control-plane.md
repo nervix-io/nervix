@@ -919,10 +919,24 @@ not consult `ON QUIESCE`: an already admitted payload continues through its rout
 and endpoint admission stop. The drain includes relay rings, processor work, moved-ingestor ACK
 roots, emitter buffers and active publishing, and an Iceberg emitter's staged commit. Internal
 relays whose every producer moves with the same hard group remain open so admitted work can reach
-the group's output boundary.
+the group's output boundary. A producer is any entity that writes rows into the relay, whichever way
+it writes them: along a route, through an error arm of a route, of the entity itself or of an
+emitter, or along a correlation timeout ([Execution
+Plans](execution-plans.md#incremental-changes-and-rebuilds)). A relay that an entity the move leaves
+alone writes into, in any of those ways, is fenced.
+
+The hold closes its relays upstream first, in the order an alteration's hold uses. When a moved
+entity delivers into a relay the hold fences, because an entity the move leaves alone writes into it
+too, the moved entity drains before that relay closes, so it never waits at the hold that waits for
+it. Each phase closes a fenced relay together with the first moved unit that reads it, and drains
+only moved units, so no phase holds more than the move itself does. Moved ingestors drain first only
+when their rows reach a fenced relay. Every phase stays in force until the whole hold is engaged,
+and the drain of the whole hold freezes the state for capture. A move without such a relay closes
+everything at once.
 
 The hold's participants are the live nodes on which the current or the target schedule runs a
-moved entity, a relay the hold fences, or an entity that writes to such a relay. An ingestor that
+moved entity, a relay the hold fences, or an entity that writes rows into such a relay, in any of
+the ways above. An ingestor that
 runs on every node counts on each node it is assigned to. Only those nodes can admit work into the
 moved unit, hold work it must drain, or run the unit once the handoff activates. The coordinator
 asks no other node to hold anything and waits for none of them, so a live node that runs none of
@@ -998,6 +1012,35 @@ absent. They do not block the handoff; destroying the old task negatively acknow
 attached work. Replicated state is available immediately when the destination was already a replica.
 Otherwise the state kind starts from its normal empty or local recovery boundary. When the schedule
 has a replica slot, the live former owner is the first replica candidate after the new primary.
+
+### What Each Graph Node Keeps
+
+Every kind of graph node declares once, in the vocabulary beside the ownership state components,
+each state it keeps and whether a replica keeps a copy of it. Forced recovery, planned handoff,
+replica polling, backup capture and `DESCRIBE` read that declaration, and none of them keeps a list
+of kinds of its own. The declaration names every kind, so a new kind does not compile until it says
+what it keeps. A graph node keeps some states only under the configuration the table names.
+
+| Graph node | State its replicas keep | State only its owner holds |
+| --- | --- | --- |
+| Parametrizer | branch lifecycle | none |
+| Relay | materialized rows, `WITH MATERIALIZED STATE` | none |
+| Generator, hash map | branch-aggregated metrics | none |
+| Ingestor | branch-aggregated metrics, branch lifecycle, Kafka positions read `OFFSET BY DOMAIN` | what its `RATE LIMIT` still allows |
+| Reingestor, junction | branch-aggregated metrics, branch lifecycle | messages a `REQUIRED WAIT` retains |
+| Deduplicator | branch-aggregated metrics, branch lifecycle, the keys it has seen | messages a `REQUIRED WAIT` retains |
+| Window processor | branch-aggregated metrics, branch lifecycle, its open windows | messages a `REQUIRED WAIT` retains |
+| WASM processor | branch-aggregated metrics, branch lifecycle, its guest's saves | messages a `REQUIRED WAIT` retains |
+| Inferencer | branch-aggregated metrics, branch lifecycle, its tensors with `STATE` | messages a `REQUIRED WAIT` retains |
+| Reorderer | branch-aggregated metrics, branch lifecycle | the rows it holds, messages a `REQUIRED WAIT` retains |
+| Correlator | branch-aggregated metrics, branch lifecycle | the records it holds, messages a `REQUIRED WAIT` retains |
+| Emitter | branch-aggregated metrics | records it has not completed, rows staged for an Iceberg commit, messages a `REQUIRED WAIT` retains |
+
+Nothing saves a state only its owner holds, and no replica copies it, so a forced recovery cannot
+continue it. Each such state is known debt that only shrinks: the declaration names the open task
+that gives it a replica, and a test fails when one is added. [When The Former Owner Is
+Gone](shutdown.md#when-the-former-owner-is-gone) describes how a recovery reports it. What passes
+through relays, route buffers and collect buffers is not state of any kind here.
 
 `RELOCATE` differs from the others in one respect: it holds and commits its whole unit at once,
 because the unit is the plan the operator inspected and approved. A hold that cannot complete

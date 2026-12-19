@@ -60,6 +60,7 @@ port and a time budget, and receives addresses or a typed failure.
 | Each connector crate | Installing the resolver it takes from its host handle at its driver's hook, or resolving and dialling itself; its TLS, framing, protocol handshake, and the error it reports |
 | The host data plane | Retry, acknowledgement, intake, quiesce and shutdown decisions around a connection that could not be opened |
 | `nervix-client-core` | The native session client's resolver and the Tonic connector that dials through it |
+| `nervix-storage-keys` | The resolver of one offline `storage-keys metadata` command, loaded when the first key of a key service needs it, and its installation on that service's Smithy HTTP client and credentials chain |
 
 Connector crates take the resolver from their
 [host handle](./connector-contract.md#host-handles-and-declared-services), so a connector never
@@ -104,6 +105,12 @@ host's files or from the configuration its caller names, and reuses it for the f
 seeds, redirects and reconnects. An owner that already holds a resolver hands its own over
 instead, and the CLI passes its DNS options through. The
 shared C binding always loads the host's `/etc/resolv.conf` and `/etc/hosts`.
+
+An offline `storage-keys metadata` command of the CLI loads one resolver from the same DNS options,
+with the declaration defaults, when the first key of a key service needs it; a command that uses
+only local keys reads neither file. An AWS KMS provider installs it on the Smithy HTTP client that
+carries its AWS KMS requests and every request of its credentials chain, so each of those hosts
+resolves through it. A resolver that cannot be loaded makes the key `source_unreachable`.
 
 ## Node Trace Export
 
