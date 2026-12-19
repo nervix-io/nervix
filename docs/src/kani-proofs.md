@@ -101,6 +101,7 @@ The registered families cover the decisions listed below.
 | Bounded writes | `nervix-bounded-write` | `bounded-write-accept`, `bounded-write-refuse`, `bounded-write-outcome`, `bounded-write-sticky-example` | Bounded sequences: up to three writes of zero to four arbitrary bytes under limits of one to twelve bytes, with every encoder result | [Value Models](./wire-schema-binding.md#value-models) |
 | Replica checkpoint progress | `nervix-checkpoint-replication` | `replica-progress-report`, `replica-progress-holding`, `replica-progress-awaiting` | Bounded sequences of up to four reports over three replica identities, every membership, full-width `u64` revisions | [Checkpoint replication](./data-plane-concurrency.md#checkpoint-replication) |
 | Whole-unit durations | `nervix-duration-interchange` | `duration-write-` and `duration-read-` for `nanoseconds`, `microseconds`, `milliseconds` and `seconds` | Full width: every `i64` nanosecond count written under every rounding rule, every `i128` whole count read | [Encoding Rules](./wire-schema-binding.md#encoding-rules) |
+| Decimal digits | `nervix-decimal` | `decimal-digits-bound` | Full width: every 256-bit unscaled integer under every precision from 1 to 76 and every scale up to it | [Decimals](./schemas-and-codecs.md#decimals) |
 | Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
@@ -111,7 +112,14 @@ to split an oversized result must tell a full buffer from a bad encoding. The pr
 decides which replicas hold a checkpoint, and a stale report counted as current misstates what
 recovery can rely on. The duration conversion decides which whole number a duration becomes, and a
 tie rounded the wrong way or a count past the range changes a value without the rule the codec
-wrote. The branch share rule decides how many live branches each partition may hold. Its proofs
+wrote. The decimal digits check decides whether a value from outside, a client's column, a peer's
+stream or a restored archive, holds no more digits than its type, since Arrow carries any 256-bit
+integer in a decimal column; admitting one more digit lets a `DECIMAL<p, s>` hold a number its type
+does not. Its proof checks every unscaled integer against bounds it computes by multiplication,
+not the tables the check reads. The comparison of decimals of other digits and their change of
+scale decide which rows a route selects, change no value at a boundary and confuse no key, since
+keys of one type compare exact unscaled integers; their Bolero properties hold them to an
+independent big-integer reference at the edges of every width. The branch share rule decides how many live branches each partition may hold. Its proofs
 check the remainder boundary, the shares of scheduled units, and the groups shown by
 `DESCRIBE PARAMETRIZER`. The groups cover all partitions in order and add up to the effective
 maximum, including one branch per partition when the resolved count exceeds the declared total.

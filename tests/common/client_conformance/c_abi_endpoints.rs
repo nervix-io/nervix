@@ -448,6 +448,31 @@ fn decimal_words(text: &str, digits: Digits) -> io::Result<Vec<u8>> {
     Ok(words)
 }
 
+/// The decimal column `name` of `rows`, `price` or `notional`, as unscaled words the binding reads
+/// from each row's text.
+fn decimal_column(name: &str, rows: &[Row]) -> io::Result<HostColumn> {
+    if name == "price" {
+        let mut values = Vec::with_capacity(rows.len() * PRICE.width());
+        for row in rows {
+            values.extend(decimal_words(row.price, PRICE)?);
+        }
+        return Ok(scalar(values));
+    }
+    let mut values = Vec::with_capacity(rows.len() * NOTIONAL.width());
+    for row in rows {
+        match row.notional {
+            Some(text) => values.extend(decimal_words(text, NOTIONAL)?),
+            None => values.resize(values.len() + NOTIONAL.width(), 0),
+        }
+    }
+    Ok(HostColumn {
+        states: Some(states_of(rows.iter().map(|row| row.notional.is_some()))),
+        offsets: Vec::new(),
+        leaf: 0,
+        values: HostValues::Fixed(values),
+    })
+}
+
 /// The column `name` of `rows`, as a host lays it out.
 fn column(name: &str, rows: &[Row]) -> io::Result<HostColumn> {
     let fixed = |bytes: &dyn Fn(&Row) -> Vec<u8>| scalar(rows.iter().flat_map(bytes).collect());
@@ -541,28 +566,7 @@ fn column(name: &str, rows: &[Row]) -> io::Result<HostColumn> {
             leaf: 0,
             values: varlen_values(rows.iter().map(|row| Some(row.secret.as_bytes()))),
         },
-        "price" => {
-            let mut values = Vec::with_capacity(rows.len() * PRICE.width());
-            for row in rows {
-                values.extend(decimal_words(row.price, PRICE)?);
-            }
-            scalar(values)
-        }
-        "notional" => {
-            let mut values = Vec::with_capacity(rows.len() * NOTIONAL.width());
-            for row in rows {
-                match row.notional {
-                    Some(text) => values.extend(decimal_words(text, NOTIONAL)?),
-                    None => values.resize(values.len() + NOTIONAL.width(), 0),
-                }
-            }
-            HostColumn {
-                states: Some(states_of(rows.iter().map(|row| row.notional.is_some()))),
-                offsets: Vec::new(),
-                leaf: 0,
-                values: HostValues::Fixed(values),
-            }
-        }
+        "price" | "notional" => decimal_column(name, rows)?,
         other => {
             return Err(io::Error::other(format!(
                 "the probe holds no column named '{other}'"

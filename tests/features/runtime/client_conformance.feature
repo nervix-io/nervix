@@ -130,7 +130,7 @@ Feature: Cross-language client conformance
       CREATE SCHEMA priced_message (
         id U32,
         tenant STRING,
-        price DECIMAL< 10, 2 >,
+        price DECIMAL< 10, 2 > OPTIONAL,
         notional DECIMAL< 40, 4 > OPTIONAL
       );
       CREATE WIRE JSON SCHEMA typed_row_wire MODE STRICT (
@@ -237,7 +237,7 @@ Feature: Cross-language client conformance
       """
       {"id":3,"tenant":"acme","u8v":1,"i8v":-1,"u16v":1,"i16v":-1,"u32v":1,"i32v":-1,"u64v":9007199254740993,"i64v":-9007199254740993,"f32v":1.5,"f64v":0.1,"flag":true,"text":"","raw":"AA==","at":"1970-01-01T00:00:00.000000001Z","maybe":9007199254740992,"secret":"s3"}
       """
-    And client "app" opens producer "priced" on ingestor "priced_ingestor" expecting fields "id U32, tenant STRING, price DECIMAL< 10, 2 >, notional DECIMAL< 40, 4 > OPTIONAL"
+    And client "app" opens producer "priced" on ingestor "priced_ingestor" expecting fields "id U32, tenant STRING, price DECIMAL< 10, 2 > OPTIONAL, notional DECIMAL< 40, 4 > OPTIONAL"
     And producer "priced" submits batch "decimals" with rows
       | id | tenant | price        | notional                                   |
       | 4  | beta   | 99999999.99  | 999999999999999999999999999999999999.9999  |

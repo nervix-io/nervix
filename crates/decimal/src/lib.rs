@@ -490,6 +490,10 @@ fn big_to_i256(value: &BigInt) -> Option<i256> {
     Some(i256::from_le_bytes(extended))
 }
 
+#[cfg(kani)]
+mod kani_proofs;
+#[cfg(any(kani, test))]
+mod powers_of_ten;
 #[cfg(test)]
 mod tests;
 

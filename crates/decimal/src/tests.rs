@@ -38,6 +38,17 @@ fn ten_to(exponent: u32) -> i256 {
 }
 
 #[test]
+fn the_written_out_powers_of_ten_are_the_powers_an_arbitrary_precision_integer_computes() {
+    for (exponent, power) in crate::powers_of_ten::POWERS_OF_TEN.iter().enumerate() {
+        let exponent = u32::try_from(exponent).assured("the table holds 77 powers");
+        let expected =
+            crate::big_to_i256(&bigdecimal::num_bigint::BigInt::from(10_u8).pow(exponent))
+                .assured("ten to the 76th fits 256 bits");
+        assert_eq!(*power, expected, "ten to the {exponent}");
+    }
+}
+
+#[test]
 fn digits_hold_one_to_76_and_a_scale_up_to_the_precision() {
     for (precision, scale) in [
         (1, 0),

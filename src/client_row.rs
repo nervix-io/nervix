@@ -21,8 +21,8 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{CellWriter, RowSchema, WireEncodeError};
 use nervix_models::{
-    DecimalDigits, DecimalValue, DecimalWidth, DurationValue, FieldName, ParametrizerName,
-    ParseAsType, SchemaField, Timestamp, i256,
+    DecimalDigits, DecimalType, DecimalValue, DecimalWidth, DurationValue, FieldName,
+    ParametrizerName, ParseAsType, SchemaField, Timestamp, i256,
 };
 use thiserror::Error;
 
@@ -139,6 +139,21 @@ enum ArrowColumn<'a> {
 }
 
 impl<'a> ArrowColumn<'a> {
+    /// A decimal column of `decimal`, already checked to be its Arrow type, in the width its
+    /// digits take.
+    fn decimal(decimal: DecimalType, array: &'a dyn Array) -> Self {
+        match decimal.width() {
+            DecimalWidth::Bits128 => Self::Decimal128 {
+                array: downcast(array),
+                digits: decimal.digits(),
+            },
+            DecimalWidth::Bits256 => Self::Decimal256 {
+                array: downcast(array),
+                digits: decimal.digits(),
+            },
+        }
+    }
+
     fn new(
         field: &FieldName,
         expected: &ParseAsType,
@@ -178,16 +193,7 @@ impl<'a> ArrowColumn<'a> {
             ParseAsType::Bytes => Self::Bytes(downcast(array)),
             ParseAsType::Datetime => Self::Datetime(downcast(array)),
             ParseAsType::Duration => Self::Duration(downcast(array)),
-            ParseAsType::Decimal(decimal) => match decimal.width() {
-                DecimalWidth::Bits128 => Self::Decimal128 {
-                    array: downcast(array),
-                    digits: decimal.digits(),
-                },
-                DecimalWidth::Bits256 => Self::Decimal256 {
-                    array: downcast(array),
-                    digits: decimal.digits(),
-                },
-            },
+            ParseAsType::Decimal(decimal) => Self::decimal(*decimal, array),
             ParseAsType::Array { element, .. } => {
                 let array: &FixedSizeListArray = downcast(array);
                 let element_nullable = match array.data_type() {

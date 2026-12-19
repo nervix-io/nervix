@@ -580,6 +580,34 @@ impl Compiler {
         }
     }
 
+    /// Refuses a window aggregate with a DECIMAL in any argument, a list element included: no
+    /// aggregate takes one yet. `first_type` is the first argument's type, already inferred.
+    fn refuse_decimal_window_arguments(
+        &self,
+        function: WindowAggregateFunction,
+        args: &[SpannedExpr],
+        first_type: &DataType,
+    ) -> error_stack::Result<(), CompileError> {
+        for (index, argument) in args.iter().enumerate() {
+            let argument_type = if index == 0 {
+                first_type.clone()
+            } else {
+                self.infer_expr_type(argument)?
+            };
+            if holds_decimal(&argument_type) {
+                return Err(Report::new(CompileError {
+                    code: CompileErrorCode::TypeMismatch,
+                    message: format!(
+                        "function '{}' takes no DECIMAL argument, found {argument_type:?}",
+                        function.plexus_name()
+                    ),
+                    span: argument.span,
+                }));
+            }
+        }
+        Ok(())
+    }
+
     fn injected_window_aggregate_call_type(
         &self,
         function: WindowAggregateFunction,
@@ -599,23 +627,7 @@ impl Compiler {
             }));
         }
         let first_type = self.infer_expr_type(&args[0])?;
-        for (index, argument) in args.iter().enumerate() {
-            let argument_type = if index == 0 {
-                first_type.clone()
-            } else {
-                self.infer_expr_type(argument)?
-            };
-            if holds_decimal(&argument_type) {
-                return Err(Report::new(CompileError {
-                    code: CompileErrorCode::TypeMismatch,
-                    message: format!(
-                        "function '{}' takes no DECIMAL argument, found {argument_type:?}",
-                        function.plexus_name()
-                    ),
-                    span: argument.span,
-                }));
-            }
-        }
+        self.refuse_decimal_window_arguments(function, args, &first_type)?;
         match function {
             WindowAggregateFunction::CollectArray => {
                 let Some(width) = self.window_message_width else {
