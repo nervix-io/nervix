@@ -1634,17 +1634,22 @@ UDFs did for `DURATION` and do for `DECIMAL`.
    their rules in `conversion.rs`. Decide every catch-all arm the type would otherwise fall into
    in silence: a generic array, a conversion kernel, a JSON target. A register type with parameters
    carries them, and a register bank that stores two Arrow widths, as a decimal's 128 and 256 bits
-   do, admits each array by the width its parameters choose. Arrow counts a decimal as a number, so
-   every rule that asks `DataType::is_numeric` decides decimals explicitly before it.
+   do, admits each array by the width its parameters choose. A bank for such a type exists only in
+   the programs that hold a value of it, as `DecimalBank` does, because every run of a program sets
+   up and drops the banks it has. Arrow counts a decimal as a number, so every rule that asks
+   `DataType::is_numeric` decides decimals explicitly before it.
 5. **Runtime values.** Add the `RuntimeValue` variant with its remote, serializable, backup and
    key-text forms, its retained size, the reverse Arrow mapping, the IPC field layouts a peer's
    stream is held to, the client Row encoder, deduplication and reorder key parts, and window
    argument values. A payload wider than every existing variant is boxed, as a decimal's is, so no
-   existing type's value, key or message grows. When Arrow builds the type's column without
-   checking its values, as it does a decimal's digits, every decoder of a stream the node did not
-   write checks them before any owner reads one. Add it to the projection of runtime values into a program's input columns, which
-   is how a program reads it from materialized state, a branch key or a lookup: a type missing there
-   compiles and then fails every message.
+   existing type's value, key or message grows. Every measure that sizes a key group, a page or the
+   room of a restore counts the width of the type's column and the box beside it: a measure that
+   falls back to the eight bytes of the other scalars lets a group outgrow its bound. When Arrow
+   builds the type's column without checking its values, as it does a decimal's digits, every
+   decoder of a stream the node did not write checks them before any owner reads one. Add it to the
+   projection of runtime values into a program's input columns, which is how a program reads it from
+   materialized state, a branch key or a lookup: a type missing there compiles and then fails every
+   message.
 6. **Decisions.** Every boundary either carries the type in a representation it declares or refuses
    it when the statement is created, with a typed error naming the field: codecs and their wire
    bindings, WASM guest schemas, UDF signatures, inferencer tensors, header writes and envelope

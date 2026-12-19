@@ -225,13 +225,32 @@ enum NarrowedRegister {
     Scalar(OnceCell<TypedArray>),
 }
 
+/// The decimal registers of one bank, by the width their values are stored in.
+struct DecimalBank {
+    narrow: Vec<Option<Register<Decimal128Array>>>,
+    wide: Vec<Option<Register<Decimal256Array>>>,
+}
+
+impl DecimalBank {
+    /// The registers `layout` declares. A program without a decimal has no decimal bank, so running
+    /// it neither sets up nor drops one.
+    fn new(layout: &RegisterLayout) -> Option<Self> {
+        if layout.decimal128 == 0 && layout.decimal256 == 0 {
+            return None;
+        }
+        Some(Self {
+            narrow: vec![None; layout.decimal128],
+            wide: vec![None; layout.decimal256],
+        })
+    }
+}
+
 macro_rules! declare_typed_bank {
     ($($Variant:ident => $field:ident, $setter:ident, $accessor:ident, $Array:ty, [$($data_type:tt)+];)+) => {
         struct TypedBank {
             $($field: Vec<Option<Register<$Array>>>,)+
             datetime: Vec<Option<Register<TimestampNanosecondArray>>>,
-            decimal128: Vec<Option<Register<Decimal128Array>>>,
-            decimal256: Vec<Option<Register<Decimal256Array>>>,
+            decimals: Option<DecimalBank>,
             generic: Vec<Option<Register<ArrayRef>>>,
         }
 
@@ -240,8 +259,7 @@ macro_rules! declare_typed_bank {
                 Self {
                     $($field: vec![None; layout.$field],)+
                     datetime: vec![None; layout.datetime],
-                    decimal128: vec![None; layout.decimal128],
-                    decimal256: vec![None; layout.decimal256],
+                    decimals: DecimalBank::new(layout),
                     generic: vec![None; layout.generic],
                 }
             }
@@ -251,7 +269,7 @@ macro_rules! declare_typed_bank {
             const LABEL: &'static str = stringify!($Array);
 
             fn admits(ty: RegisterType) -> bool {
-                ty == RegisterType::$Variant
+                matches!(ty, RegisterType::$Variant)
             }
 
             fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
@@ -282,7 +300,7 @@ impl RegisterArray for TimestampNanosecondArray {
     const LABEL: &'static str = "TimestampNanosecondArray";
 
     fn admits(ty: RegisterType) -> bool {
-        ty == RegisterType::Datetime
+        matches!(ty, RegisterType::Datetime)
     }
 
     fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
@@ -310,11 +328,13 @@ impl RegisterArray for Decimal128Array {
     }
 
     fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
-        bank.decimal128.get(index).and_then(Option::as_ref)
+        let decimals = bank.decimals.as_ref()?;
+        decimals.narrow.get(index).and_then(Option::as_ref)
     }
 
     fn slot_mut(bank: &mut TypedBank, index: usize) -> Option<&mut Option<Register<Self>>> {
-        bank.decimal128.get_mut(index)
+        let decimals = bank.decimals.as_mut()?;
+        decimals.narrow.get_mut(index)
     }
 
     fn from_typed(typed: &TypedArray) -> Option<&Self> {
@@ -334,11 +354,13 @@ impl RegisterArray for Decimal256Array {
     }
 
     fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
-        bank.decimal256.get(index).and_then(Option::as_ref)
+        let decimals = bank.decimals.as_ref()?;
+        decimals.wide.get(index).and_then(Option::as_ref)
     }
 
     fn slot_mut(bank: &mut TypedBank, index: usize) -> Option<&mut Option<Register<Self>>> {
-        bank.decimal256.get_mut(index)
+        let decimals = bank.decimals.as_mut()?;
+        decimals.wide.get_mut(index)
     }
 
     fn from_typed(typed: &TypedArray) -> Option<&Self> {
@@ -354,7 +376,7 @@ impl RegisterArray for ArrayRef {
     const LABEL: &'static str = "ArrayRef";
 
     fn admits(ty: RegisterType) -> bool {
-        ty == RegisterType::Generic
+        matches!(ty, RegisterType::Generic)
     }
 
     fn slot(bank: &TypedBank, index: usize) -> Option<&Register<Self>> {
@@ -474,7 +496,9 @@ macro_rules! impl_register_bank {
                 &self,
                 reg: RegisterRef,
             ) -> error_stack::Result<&Register<A>, RuntimeError> {
-                self.ensure_type(reg, A::admits, A::LABEL)?;
+                if !A::admits(reg.ty) {
+                    return Err(Self::wrong_type(reg, A::LABEL));
+                }
                 A::slot(self.bank(reg.space), reg.index)
                     .ok_or_else(|| Report::new(RuntimeError::MissingRegister { reg }))
             }
@@ -522,7 +546,9 @@ macro_rules! impl_register_bank {
                 reg: RegisterRef,
                 value: Register<A>,
             ) -> error_stack::Result<(), RuntimeError> {
-                self.ensure_type(reg, A::admits, A::LABEL)?;
+                if !A::admits(reg.ty) {
+                    return Err(Self::wrong_type(reg, A::LABEL));
+                }
                 let slot = A::slot_mut(self.bank_mut(reg.space), reg.index)
                     .ok_or_else(|| Report::new(RuntimeError::MissingRegister { reg }))?;
                 *slot = Some(value);
@@ -673,20 +699,11 @@ macro_rules! impl_register_bank {
                 }
             }
 
-            fn ensure_type(
-                &self,
-                reg: RegisterRef,
-                admits: fn(RegisterType) -> bool,
-                label: &'static str,
-            ) -> error_stack::Result<(), RuntimeError> {
-                if admits(reg.ty) {
-                    Ok(())
-                } else {
-                    Err(Report::new(RuntimeError::InvalidRegisterType {
-                        reg,
-                        expected: label,
-                    }))
-                }
+            /// The error for a register read or written as an array its type does not admit. It
+            /// stays out of line, so each access pays one comparison with a constant.
+            #[cold]
+            fn wrong_type(reg: RegisterRef, expected: &'static str) -> Report<RuntimeError> {
+                Report::new(RuntimeError::InvalidRegisterType { reg, expected })
             }
         }
     };
