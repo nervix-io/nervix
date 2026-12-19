@@ -301,7 +301,7 @@ zeroize = { workspace = true }
 # library's allocator, which its sanitizer stands in for.
 [target.'cfg(not(fuzzing))'.dependencies]
 tikv-jemallocator = { workspace = true, features = [
-  "unprefixed_malloc_on_supported_platforms",
+  "override_allocator_on_supported_platforms",
 ] }
 
 [dev-dependencies]

@@ -16,7 +16,7 @@ use nervix_models::Unit;
 use ort::value::Tensor;
 
 use super::{super::OnnxSessionOptions, *};
-use crate::{metrics::RuntimeMetrics, runtime::inferencer::onnx_environment};
+use crate::metrics::RuntimeMetrics;
 
 const MIB: u64 = 1024 * 1024;
 /// The weights of the table model, and the matrix one of its runs computes.
@@ -37,12 +37,11 @@ fn load(
 ) -> (Session, SessionMemory) {
     // The test stands for a node, which loaded ONNX Runtime when it started. That also took the
     // memory the library keeps for the whole process, which no session holds.
-    crate::runtime::loaded_onnx_environment();
+    let environment = crate::runtime::loaded_onnx_environment();
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/onnx")
         .join(file);
     SessionMemory::count_load(working_memory, metrics, || {
-        let environment = onnx_environment().change_context(InferencerError::InitializeSession)?;
         OnnxSessionOptions::inference(environment, working_memory)
             .change_context(InferencerError::InitializeSession)?
             .commit_from_file(&path)

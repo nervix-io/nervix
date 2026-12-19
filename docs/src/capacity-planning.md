@@ -83,8 +83,9 @@ The figure leaves out:
 - scratch memory a data-path thread keeps for itself after it ran certain quantized models, tens of
   kilobytes for each thread.
 
-The figure covers host memory, where every session runs. It is a measurement and not a limit: no work
-waits or is refused because of it.
+The figure covers host memory, where every session runs. `nervix_jemalloc_allocated_bytes` includes
+it, and the node's held memory, `nervix_held_memory_bytes`, does not. It is a measurement and not a
+limit: no work waits or is refused because of it.
 
 UDF-bearing expressions, JAQ transformations, inferencer model runs and the render of a WASM guest's
 state run behind the node's data-path semaphore, which has one permit for each CPU by default, so a
