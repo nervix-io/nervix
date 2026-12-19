@@ -168,6 +168,13 @@ impl SessionPool {
 struct PoolStatistics(*mut ort::sys::OrtKeyValuePairs);
 
 impl PoolStatistics {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "ONNX Runtime's function table copies a pool's counters into a collection, \
+                      without running a model or waiting"
+        )
+    )]
     fn read(pool: &Allocator) -> error_stack::Result<Self, SessionPoolError> {
         let api = ort::api();
         let mut statistics = std::ptr::null_mut();
@@ -186,6 +193,11 @@ impl PoolStatistics {
         Ok(Self(statistics))
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "ONNX Runtime's function table looks one name up in a \
+                                   collection this value owns")
+    )]
     fn bytes(&self, statistic: &'static CStr) -> error_stack::Result<u64, SessionPoolError> {
         if self.0.is_null() {
             return Err(Report::new(SessionPoolError::Statistic { statistic }));
@@ -207,6 +219,12 @@ impl PoolStatistics {
 }
 
 impl Drop for PoolStatistics {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "ONNX Runtime's function table frees the collection this value owns"
+        )
+    )]
     fn drop(&mut self) {
         if !self.0.is_null() {
             // SAFETY: the collection belongs to this value, released exactly once.
@@ -228,6 +246,11 @@ pub(super) struct SessionMemory {
 
 impl SessionMemory {
     /// Loads a session with `load`, on the calling thread, and counts what the load left allocated.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the one load of a branch's session, \
+                                   which its admitted job runs")
+    )]
     pub(super) fn count_load(
         working_memory: InferencerWorkingMemory,
         metrics: &InferencerStateMetrics,
