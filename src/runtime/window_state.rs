@@ -20,6 +20,7 @@ use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
+use nervix_branches::{BranchLifetime, StateOpening};
 use nervix_execution::{
     BudgetedBuffer, ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
@@ -972,16 +973,6 @@ pub(super) enum WindowPersistence {
     },
 }
 
-/// Which branch lifetime a decoded window snapshot must belong to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WindowSnapshotLifetime {
-    /// The lifetime of the branch restoring the window. A snapshot of another lifetime decodes as
-    /// nothing, without its Arrow sections being opened.
-    Branch(u64),
-    /// Whatever lifetime the snapshot names, as a backup reads a stored window.
-    Recorded,
-}
-
 /// The schemas a window snapshot's two Arrow sections are laid out by.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WindowSnapshotSchemas<'a> {
@@ -991,18 +982,22 @@ pub(super) struct WindowSnapshotSchemas<'a> {
     pub(super) arguments: &'a StdArc<ArrowSchema>,
 }
 
-/// Decode a sealed window checkpoint for the branch lifetime `lifetime` names, its decoding jobs
-/// above the inline size waiting for data-path permits.
+/// Decode a sealed window checkpoint as tests read what one lifetime of a branch published: the
+/// snapshot when its header names the lifetime `incarnation`, and nothing, without its Arrow
+/// sections being opened, when it names another lifetime or none. It reads the header and opens
+/// the sections as a restore does.
+#[cfg(test)]
 pub(super) async fn decode_window_processor_snapshot(
     payload: &[u8],
     executor: &Executor,
     schemas: WindowSnapshotSchemas<'_>,
-    lifetime: WindowSnapshotLifetime,
+    incarnation: u64,
 ) -> Result<Option<WindowProcessorStateSnapshot>, Report<WindowSnapshotError>> {
-    let Some(layout) = layout::WindowCheckpointLayout::parse(payload, executor, lifetime, None)?
-    else {
+    let framed = layout::FramedHeader::read(payload, executor)?;
+    if framed.lifetime() != Some(incarnation) {
         return Ok(None);
-    };
+    }
+    let layout = layout::WindowCheckpointLayout::open_sections(payload, executor, framed, None)?;
     let decoded = decode_window_processor_layout(payload, executor, schemas, layout).await?;
     Ok(Some(decoded.snapshot))
 }
@@ -1086,14 +1081,9 @@ pub(in crate::runtime) fn window_restore_share(
 ) -> u64 {
     use meticulous::ResultExt as _;
 
-    let layout = layout::WindowCheckpointLayout::parse(
-        payload,
-        executor,
-        WindowSnapshotLifetime::Recorded,
-        None,
-    )
-    .assured("a stored test window's layout parses")
-    .assured("a stored test window has a lifetime");
+    let layout = layout::WindowCheckpointLayout::parse(payload, executor, None)
+        .assured("a stored test window's layout parses")
+        .assured("a stored test window has a lifetime");
     let opening = WindowOpening::of_sections(
         executor,
         schemas,
@@ -1280,6 +1270,12 @@ impl ReplicatedWindowProcessorState {
     /// window on `executor`, whose decoding jobs above the inline size wait for data-path permits.
     /// The rows of a window reopened this way give their state-read memory back once they are the
     /// live window's.
+    ///
+    /// The window follows the lifetimes of its branch key as [`BranchLifetime::opening`] decides.
+    /// The branch continues from a window its own lifetime published. It withdraws one an earlier
+    /// lifetime left, so the next copy it publishes, empty or not, replaces it. It leaves one a later
+    /// lifetime published as it is, for the branch it belongs to: a unit restored from a list of
+    /// branches older than the window finds it under the lifetime the key's present branch replaced.
     pub(super) async fn restore_state(
         &self,
         plan: &WindowAccumulatorPlan,
@@ -1287,39 +1283,53 @@ impl ReplicatedWindowProcessorState {
         incarnation: u64,
         executor: &Executor,
     ) -> error_stack::Result<RestoredWindow, WindowProcessorError> {
+        let lifetime = BranchLifetime::new(Some(incarnation));
         let published = self.generations.load();
         let Some(source) = &published.value else {
             return Ok(RestoredWindow::empty(plan, incarnation));
         };
         let mut snapshot = match source {
-            WindowPublishedSnapshot::Live(snapshot) => snapshot.clone(),
+            WindowPublishedSnapshot::Live(snapshot) => {
+                let opening = lifetime.opening(BranchLifetime::new(snapshot.incarnation));
+                if let Some(empty) = self.start_unless_continued(opening, plan, incarnation) {
+                    return Ok(empty);
+                }
+                snapshot.clone()
+            }
             WindowPublishedSnapshot::Sealed(sealed) => {
+                // The header names the lifetime, and only the branch's own opens its sections.
+                let framed = layout::FramedHeader::read(sealed.bytes(), executor)
+                    .change_context(WindowProcessorError::RestoreSnapshotEntry)?;
+                let opening = lifetime.opening(BranchLifetime::new(framed.lifetime()));
+                if let Some(empty) = self.start_unless_continued(opening, plan, incarnation) {
+                    return Ok(empty);
+                }
+                let layout = layout::WindowCheckpointLayout::open_sections(
+                    sealed.bytes(),
+                    executor,
+                    framed,
+                    None,
+                )
+                .change_context(WindowProcessorError::RestoreSnapshotEntry)?;
                 let arguments = super::WindowArgumentColumns::snapshot_schema(plan);
-                let decoded = decode_window_processor_snapshot(
+                let decoded = decode_window_processor_layout(
                     sealed.bytes(),
                     executor,
                     WindowSnapshotSchemas {
                         input: &input_schema.arrow_schema(),
                         arguments: &arguments,
                     },
-                    WindowSnapshotLifetime::Branch(incarnation),
+                    layout,
                 )
                 .await
-                .change_context(WindowProcessorError::RestoreSnapshotEntry)?;
-                let Some(decoded) = decoded else {
-                    self.generations.mark_live_dirty();
-                    return Ok(RestoredWindow::empty(plan, incarnation));
-                };
+                .change_context(WindowProcessorError::RestoreSnapshotEntry)?
+                .snapshot;
                 if self.held_state.is_some() {
                     decoded.claim_restored_buffers(executor);
                 }
                 decoded
             }
         };
-        if snapshot.incarnation != Some(incarnation) {
-            self.generations.mark_live_dirty();
-            return Ok(RestoredWindow::empty(plan, incarnation));
-        }
         if snapshot
             .entries
             .iter()
@@ -1353,6 +1363,24 @@ impl ReplicatedWindowProcessorState {
         })
     }
 
+    /// The empty window a branch starts with when the published window is not its own, which it
+    /// withdraws or leaves as `opening` decides, or nothing when the branch continues from it.
+    fn start_unless_continued(
+        &self,
+        opening: StateOpening,
+        plan: &WindowAccumulatorPlan,
+        incarnation: u64,
+    ) -> Option<RestoredWindow> {
+        match opening {
+            StateOpening::Continue => None,
+            StateOpening::Leave => Some(RestoredWindow::empty(plan, incarnation)),
+            StateOpening::Withdraw => {
+                self.generations.mark_live_dirty();
+                Some(RestoredWindow::empty(plan, incarnation))
+            }
+        }
+    }
+
     /// Publish the owning branch task's live window as the window everything else reads, as a copy
     /// of kind `copy` the snapshot task persists at `pace`.
     pub(super) fn replace_state(
@@ -1367,6 +1395,27 @@ impl ReplicatedWindowProcessorState {
         snapshot.retain_memory(self.held_state.as_ref(), self.state_observations.as_ref());
         self.publish(Some(WindowPublishedSnapshot::Live(snapshot)));
         Ok(())
+    }
+
+    /// The lifetime of the branch key that the window published last belongs to: none when no
+    /// window is published, or when it names none, as the copy of a withdrawn window does. A sealed
+    /// window's lifetime is read from its header alone.
+    pub(super) fn published_lifetime(
+        &self,
+        executor: &Executor,
+    ) -> error_stack::Result<BranchLifetime, WindowSnapshotError> {
+        let published = self.generations.load();
+        let incarnation = match &published.value {
+            None => None,
+            Some(WindowPublishedSnapshot::Live(snapshot)) => snapshot.incarnation,
+            Some(WindowPublishedSnapshot::Sealed(sealed)) => match &sealed.restored {
+                Some(snapshot) => snapshot.incarnation,
+                None => {
+                    layout::WindowCheckpointLayout::recorded_lifetime(sealed.bytes(), executor)?
+                }
+            },
+        };
+        Ok(BranchLifetime::new(incarnation))
     }
 
     /// Publish that no window is left, unless the last publication holds none or one that admitted
@@ -1562,7 +1611,7 @@ mod tests {
                 input: &input_schema.arrow_schema(),
                 arguments: &arguments,
             },
-            WindowSnapshotLifetime::Branch(incarnation),
+            incarnation,
         )
         .await
     }
@@ -2179,7 +2228,7 @@ mod tests {
     /// A sealed window restores every retained row: its sequence, its ingestion time, its branch
     /// bit for bit, its input and argument values with their metadata, and the window's next
     /// sequence, branch lifetime and every aggregate's typed state. A snapshot of another branch
-    /// lifetime restores nothing.
+    /// lifetime restores nothing, and its header alone names the lifetime it was sealed for.
     #[test]
     fn bolero_window_snapshots_restore_every_retained_row_and_typed_state() {
         use meticulous::{OptionExt as _, ResultExt as _};
@@ -2227,6 +2276,14 @@ mod tests {
                         .await
                         .assured("a sealed window header opens");
                     assert!(other.is_none(), "another branch lifetime restores nothing");
+                    let recorded =
+                        layout::WindowCheckpointLayout::recorded_lifetime(&payload, &executor)
+                            .assured("a sealed window header opens");
+                    assert_eq!(
+                        recorded,
+                        Some(generated.incarnation),
+                        "the header names the lifetime the window was sealed for"
+                    );
                 });
             });
     }

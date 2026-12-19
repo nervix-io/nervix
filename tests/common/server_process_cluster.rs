@@ -229,18 +229,6 @@ impl ServerProcessCluster {
         self.member_mut(node)?.wait_for_log(fragment).await
     }
 
-    pub(crate) async fn publish_http_eventually(
-        &mut self,
-        node: &str,
-        host: &str,
-        path: &str,
-        payload: &str,
-    ) -> io::Result<()> {
-        self.member_mut(node)?
-            .publish_http_eventually(host, path, payload)
-            .await
-    }
-
     /// How many processes the members' current startups launched, a relaunch after a lost bind
     /// included. A diagnostic process records its evidence as it starts, so a cluster no step
     /// restarted holds one evidence file for each of them.
@@ -433,6 +421,34 @@ impl ServerProcessCluster {
         self.nodes.get_mut(node_id).ok_or_else(|| {
             io::Error::other(format!("the process cluster has no member {node_id:?}"))
         })
+    }
+
+    /// Posts `payload` to the HTTP endpoints of `node_id` under `host` and `path`, as every member
+    /// serves them.
+    pub(crate) async fn publish_http(
+        &self,
+        node_id: &str,
+        host: &str,
+        path: &str,
+        payload: &str,
+    ) -> io::Result<()> {
+        self.member(node_id)?
+            .publish_http(host, path, payload)
+            .await
+    }
+
+    /// Posts `payload` to the HTTP endpoints of `node_id` until the member admits it, as a member
+    /// that has just restarted does once it serves its endpoints again.
+    pub(crate) async fn publish_http_eventually(
+        &mut self,
+        node_id: &str,
+        host: &str,
+        path: &str,
+        payload: &str,
+    ) -> io::Result<()> {
+        self.member_mut(node_id)?
+            .publish_http_eventually(host, path, payload)
+            .await
     }
 
     pub(crate) async fn run_commands(&self, domain: &str, commands: &str) -> io::Result<String> {
