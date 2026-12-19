@@ -835,6 +835,15 @@ where shutdown differs from `DRAIN NODE`, `RELOCATE`, and placement consolidatio
 activate the destination only once every live node has prepared the revision and is ready at it,
 which is their completion barrier and has no stopping node's budget to keep.
 
+The save ended the sessions of the node's ingestors, but a record one of them admitted can rest on
+another node, in an emitter or a junction that keeps it for longer than a move may take. Its
+acknowledgement stays open until that node has finished it, and the ingestor's move waits for that.
+So the leader asks every node that can hold such a record to deliver it, as
+[Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines for every move,
+and the other node's cadence never turns the stop into a disruption. The ended session confirms
+nothing on its transport any more, so the node that takes the ingestor over can read the record
+again, as it does any record whose acknowledgement was open when the save ended.
+
 Each participant closes intake and boundary gates, requests a force flush and confirms its
 admission hold. The coordinator asks all participants at once when their part of the hold drains.
 Each participant tracks its own admitted work and keeps flushing it as it moves. It publishes its

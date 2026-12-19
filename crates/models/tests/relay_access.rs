@@ -15,17 +15,19 @@
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, ModelVariant};
 use nervix_models::{
-    CorrelationTimeoutAction, ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArms,
+    AckMode, CorrelationTimeoutAction, ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArms,
     ErrorClassSelector, MaterializedStateDependency, MaterializedStatePolicy, Model, ModelKind,
     ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayAccess, RelayName, RelayStateRead,
-    RelayStateReadWay, RelayWrite, RelayWriteWay, RequestedResourceVersion,
+    RelayStateReadWay, RelayWrite, RelayWriteWay, RequestedResourceVersion, RowAcknowledgement,
 };
 use strum::IntoEnumIterator as _;
 
-/// A Model whose clauses name relays, and the relays it reads and writes.
+/// A Model whose clauses name relays, the relays it reads and writes, and what it does with the
+/// acknowledgement of the rows it reads.
 struct Example {
     model: Model<RequestedResourceVersion>,
     reads: &'static [&'static str],
+    acknowledgement: RowAcknowledgement,
     state: &'static [StateRead],
     writes: Vec<Write>,
 }
@@ -155,49 +157,90 @@ fn node_writes(carries: &'static [&'static str]) -> Vec<Write> {
 const INPUTS: &[&str] = &["first_in", "second_in"];
 
 /// Gives the clauses of a processor-shaped Model that name relays the relays every such example
-/// uses, and leaves every other field as the generator filled it.
+/// uses, and leaves every other field but its `mode` as the generator filled it.
 macro_rules! processor_example {
-    ($arbitrary:ident, $Variant:ident, $create:ident) => {{
+    ($arbitrary:ident, $Variant:ident, $create:ident, $mode:ident, $acknowledgement:expr) => {{
         let mut model = $arbitrary.$create();
         model.from = inputs(INPUTS);
         model.output_routes = routes();
         model.materialized_state = dependencies();
         model.error_arms = own_arms();
+        model.mode = $mode;
         Example {
             model: Model::$Variant(model),
             reads: INPUTS,
+            acknowledgement: $acknowledgement,
             state: DEPENDENCY_READS,
             writes: node_writes(INPUTS),
         }
     }};
 }
 
-/// The example of `kind`, or `None` for a kind that reads and writes no relay. The match names
-/// every kind, so a new one states here which of the two it is before this test compiles.
-fn example_of(kind: ModelKind) -> Option<Example> {
+/// The example of `kind` that reads its rows in `mode`, or `None` for a kind that reads and writes
+/// no relay. The match names every kind, so a new one states here which of the two it is, and what
+/// it does with the acknowledgement of a row it reads, before this test compiles.
+fn example_of(kind: ModelKind, mode: AckMode) -> Option<Example> {
     let mut arbitrary = Arbitrary::new(&[], Domain::Vocabulary);
+    let (passed_on, ends_here) = match mode {
+        AckMode::Attached => (RowAcknowledgement::PassedOn, RowAcknowledgement::EndsHere),
+        AckMode::Detached => (
+            RowAcknowledgement::AnsweredByRelay,
+            RowAcknowledgement::AnsweredByRelay,
+        ),
+    };
     match kind {
-        ModelKind::Junction => Some(processor_example!(arbitrary, Junction, create_junction)),
+        ModelKind::Junction => Some(processor_example!(
+            arbitrary,
+            Junction,
+            create_junction,
+            mode,
+            passed_on
+        )),
         ModelKind::Deduplicator => Some(processor_example!(
             arbitrary,
             Deduplicator,
-            create_deduplicator
+            create_deduplicator,
+            mode,
+            passed_on
         )),
-        ModelKind::Reorderer => Some(processor_example!(arbitrary, Reorderer, create_reorderer)),
+        ModelKind::Reorderer => Some(processor_example!(
+            arbitrary,
+            Reorderer,
+            create_reorderer,
+            mode,
+            passed_on
+        )),
         ModelKind::WindowProcessor => Some(processor_example!(
             arbitrary,
             WindowProcessor,
-            create_window_processor
+            create_window_processor,
+            mode,
+            ends_here
         )),
-        ModelKind::Inferencer => Some(processor_example!(arbitrary, Inferencer, create_inferencer)),
+        ModelKind::Inferencer => Some(processor_example!(
+            arbitrary,
+            Inferencer,
+            create_inferencer,
+            mode,
+            passed_on
+        )),
         ModelKind::WasmProcessor => Some(processor_example!(
             arbitrary,
             WasmProcessor,
-            create_wasm_processor
+            create_wasm_processor,
+            mode,
+            passed_on
         )),
-        ModelKind::Reingestor => Some(processor_example!(arbitrary, Reingestor, create_reingestor)),
+        ModelKind::Reingestor => Some(processor_example!(
+            arbitrary,
+            Reingestor,
+            create_reingestor,
+            mode,
+            passed_on
+        )),
         ModelKind::Correlator => {
             let mut model = arbitrary.create_correlator();
+            model.mode = mode;
             model.left = inputs(&["left_in"]);
             model.right = inputs(&["right_in"]);
             model.output_routes = routes();
@@ -228,6 +271,7 @@ fn example_of(kind: ModelKind) -> Option<Example> {
             Some(Example {
                 model: Model::Correlator(model),
                 reads: &["left_in", "right_in"],
+                acknowledgement: passed_on,
                 state: DEPENDENCY_READS,
                 writes,
             })
@@ -239,6 +283,7 @@ fn example_of(kind: ModelKind) -> Option<Example> {
             Some(Example {
                 model: Model::Generator(model),
                 reads: &[],
+                acknowledgement: RowAcknowledgement::NoRows,
                 state: &[StateRead {
                     relay: "sampled",
                     way: RelayStateReadWay::GeneratorSource,
@@ -253,18 +298,21 @@ fn example_of(kind: ModelKind) -> Option<Example> {
             Some(Example {
                 model: Model::Ingestor(model),
                 reads: &[],
+                acknowledgement: RowAcknowledgement::NoRows,
                 state: &[],
                 writes: node_writes(&[]),
             })
         }
         ModelKind::Emitter => {
             let mut model = arbitrary.create_emitter();
+            model.mode = mode;
             model.from = inputs(INPUTS);
             model.materialized_state = dependencies();
             model.error_arms = own_arms();
             Some(Example {
                 model: Model::Emitter(model),
                 reads: INPUTS,
+                acknowledgement: ends_here,
                 state: DEPENDENCY_READS,
                 writes: vec![Write {
                     relay: "own_failed",
@@ -292,10 +340,20 @@ fn example_of(kind: ModelKind) -> Option<Example> {
     }
 }
 
+/// Every kind in both acknowledgement modes.
+fn kinds_and_modes() -> Vec<(ModelKind, AckMode)> {
+    let mut cases = Vec::new();
+    for kind in ModelKind::iter() {
+        cases.push((kind, AckMode::Attached));
+        cases.push((kind, AckMode::Detached));
+    }
+    cases
+}
+
 #[test]
 fn every_kind_of_node_names_every_relay_it_reads_and_writes() {
-    for kind in ModelKind::iter() {
-        let Some(example) = example_of(kind) else {
+    for (kind, mode) in kinds_and_modes() {
+        let Some(example) = example_of(kind, mode) else {
             continue;
         };
         assert_eq!(example.model.kind(), kind, "the example is of its own kind");
@@ -318,6 +376,7 @@ fn every_kind_of_node_names_every_relay_it_reads_and_writes() {
 
         let mut expected = RelayAccess {
             record_inputs: reads.iter().collect(),
+            acknowledgement: example.acknowledgement,
             ..RelayAccess::default()
         };
         for (relay, read) in state.iter().zip(example.state) {
@@ -334,7 +393,20 @@ fn every_kind_of_node_names_every_relay_it_reads_and_writes() {
             });
         }
 
-        assert_eq!(example.model.relay_access(), expected, "{kind:?}");
+        assert_eq!(example.model.relay_access(), expected, "{kind:?} {mode:?}");
+    }
+}
+
+#[test]
+fn a_row_a_route_or_a_correlation_timeout_writes_carries_the_acknowledgement_on() {
+    for (way, carries_on) in [
+        (RelayWriteWay::Route { position: 0 }, true),
+        (RelayWriteWay::CorrelationTimeout, true),
+        (RelayWriteWay::RouteErrorArm { position: 0 }, false),
+        (RelayWriteWay::NodeErrorArm, false),
+        (RelayWriteWay::EmitterErrorArm, false),
+    ] {
+        assert_eq!(way.carries_acknowledgement_on(), carries_on, "{way:?}");
     }
 }
 
@@ -344,7 +416,7 @@ fn a_relay_and_configuration_read_and_write_no_relay() {
         for seed in 0..=u8::MAX {
             let bytes = [seed; 64];
             let model = Arbitrary::new(&bytes, Domain::Vocabulary).model_of(variant);
-            if example_of(model.kind()).is_some() {
+            if example_of(model.kind(), AckMode::Attached).is_some() {
                 continue;
             }
             assert_eq!(model.relay_access(), RelayAccess::default(), "{variant:?}");
@@ -359,7 +431,7 @@ fn a_node_takes_its_work_from_the_rows_it_reads_and_a_generator_from_the_state_i
         (ModelKind::Generator, vec!["sampled"]),
         (ModelKind::Ingestor, Vec::new()),
     ] {
-        let example = example_of(kind).assured("the kind is one of a node");
+        let example = example_of(kind, AckMode::Attached).assured("the kind is one of a node");
         let expected = intake.into_iter().map(relay).collect::<Vec<_>>();
 
         assert_eq!(

@@ -184,6 +184,22 @@ fn whole_nodes_hold_domain_drain_questions_across_partitions_restarts_and_depart
 }
 
 #[test]
+fn whole_nodes_finish_an_ingestors_move_once_the_node_holding_its_row_is_reachable_again() {
+    let plan = "partition the node that holds a moved ingestor's row while it is asked to deliver \
+                it, then repair it";
+    Scenario {
+        name: plan,
+        fault_plan: plan,
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::RecordDelivery)
+    });
+}
+
+#[test]
 fn whole_nodes_hold_stop_questions_across_partitions_restarts_and_leader_changes() {
     for (fault, plan) in [
         (
@@ -546,6 +562,7 @@ enum Check {
     Disrupt,
     Drain(DrainFault),
     DomainDrain(DomainDrainFault),
+    RecordDelivery,
     ClockWrite,
     Resources,
     ResourceJoin,
@@ -819,6 +836,7 @@ impl Fixture {
             | Check::Disrupt
             | Check::Drain(_)
             | Check::DomainDrain(_)
+            | Check::RecordDelivery
             | Check::ClockWrite
             | Check::Resources
             | Check::ResourceJoin
@@ -1007,6 +1025,9 @@ async fn exercise(
         }
         Check::ForwardedConsumers => {
             return forwarded_consumers_plan(trace, &first, &second).await;
+        }
+        Check::RecordDelivery => {
+            return record_delivery_plan(trace, faults, pauses, leader).await;
         }
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
         Check::OneWayLoss(target) => {
@@ -3796,6 +3817,117 @@ async fn domain_drain_fault_plan(
     trace.record(
         "observer",
         "the operation finished once every node answered",
+    );
+    Ok(())
+}
+
+/// [`GRAPH`] with a deduplicator whose route keeps a row for an hour, so the batch of a producer
+/// completes only once something makes the deduplicator flush.
+fn resting_graph() -> String {
+    let resting = "TO deduped INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;";
+    let graph = GRAPH.replace("TO deduped INHERIT ALL FLUSH IMMEDIATE;", resting);
+    assert!(
+        graph.contains(resting),
+        "the graph's deduplicator has one route"
+    );
+    graph
+}
+
+/// A planned move of the client ingestor waits for a row that rests on a node taking no part in the
+/// move. That node is partitioned from the others while the leader asks it to deliver the row, so the
+/// question ends with its link. The leader asks again once the node is reachable, the row is
+/// delivered, its producer hears that the batch completed, and the move finishes within the entity
+/// gate's deadline.
+async fn record_delivery_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    pauses: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    let coordinator = host_name(&leader)?;
+    let mut others = NODES.into_iter().filter(|name| *name != coordinator);
+    let (Some(holding), Some(destination), None) = (others.next(), others.next(), others.next())
+    else {
+        return Err(io::Error::other(format!(
+            "the leader {leader} is not one of the three simulated nodes"
+        )));
+    };
+    let holder: ClusterNodeName = holding.parse().assured("the simulated holder is named");
+    let domain = domain();
+    let client = ready(coordinator).await?;
+    command(&client, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    client.set_domain(Some(domain.clone())).await;
+    command(&client, "BEGIN;").await?;
+    command(&client, &resting_graph()).await?;
+    command(&client, "COMMIT;").await?;
+    command(&client, "START;").await?;
+    for placed in [
+        format!(
+            "RELOCATE INGESTOR ingest, RELAY inbound ONTO NODE {coordinator} IGNORE PREFERENCES;"
+        ),
+        format!(
+            "RELOCATE DEDUPLICATOR dedupe, RELAY deduped ONTO NODE {holding} IGNORE PREFERENCES;"
+        ),
+    ] {
+        consume_budget().await;
+        command(&client, &placed).await?;
+    }
+    let producer = open_event_producer(&client).await?;
+    let sending =
+        AbortOnDropHandle::new(spawn(async move { send_event(&producer, EVENT_KEY).await }));
+    wait_for_state(&client, Some(&holder)).await?;
+    assert!(
+        !sending.is_finished(),
+        "the batch waits for the row to be delivered"
+    );
+    trace.record("observer", format!("the row rests on {holding}"));
+
+    let question = HeldDomainQuestion::RecordDelivery;
+    pauses.pause_domain_question_on(holder.clone(), domain.clone(), question);
+    let moving = client.clone();
+    let statement = format!("RELOCATE INGESTOR ingest ONTO NODE {destination} IGNORE PREFERENCES;");
+    let running = AbortOnDropHandle::new(spawn(async move { moving.execute(&statement).await }));
+    timeout(
+        READY,
+        pauses.wait_for_domain_question_pause(&holder, &domain, question),
+    )
+    .await
+    .map_err(|_| io::Error::other("the leader did not ask the node that holds the row"))?;
+    trace.record(
+        "observer",
+        format!("the move asks {holding}, which takes no part in it, to deliver the row"),
+    );
+    request(&faults, Fault::Partition(holding)).await?;
+    pauses.release_domain_question_pause(&holder, &domain, question);
+    sleep(DRAIN_PARTITION).await;
+    assert!(
+        !running.is_finished(),
+        "the move finished while its ingestor's row was out of reach"
+    );
+    request(&faults, Fault::Repair(holding)).await?;
+    trace.record(
+        "observer",
+        format!("{holding} was partitioned and repaired"),
+    );
+
+    let outcome = timeout(READY, running)
+        .await
+        .map_err(|_| io::Error::other("the move did not answer"))?
+        .map_err(io::Error::other)?
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    assert!(
+        outcome.succeeded(),
+        "the move answered: {}",
+        outcome.message
+    );
+    let sent = timeout(READY, sending)
+        .await
+        .map_err(|_| io::Error::other("the producer never heard of its batch"))?
+        .map_err(io::Error::other)??;
+    assert_eq!(sent, ProducerOutcome::Completed);
+    trace.record(
+        "observer",
+        "the row was delivered, its batch completed and the move finished",
     );
     Ok(())
 }

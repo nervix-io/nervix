@@ -285,7 +285,8 @@ impl Serving {
                 | DrainWatch::PausedDomain(_)
                 | DrainWatch::BackupCut(_)
                 | DrainWatch::DropReport(_)
-                | DrainWatch::PartitionTransition(_) => {
+                | DrainWatch::PartitionTransition(_)
+                | DrainWatch::RecordDelivery(_) => {
                     return Some((refused("the fixture answers only a stop's questions"), self));
                 }
             };

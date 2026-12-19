@@ -1178,8 +1178,9 @@ not repeatedly acquire the registry guard.
 
 The runtime closes intake and the affected boundary gates, then requests a force flush and
 confirms the admission hold. Each participant registers with the affected owners and reads the
-work counts. When those owners see work leave, they wake the participant to read again and flush
-what remains. The participant sends updated counts for timeout diagnostics and publishes its
+work counts. When those owners see work leave, or enter a buffer that a flush releases, they wake the
+participant to read again and flush what remains. The participant sends updated counts for timeout
+diagnostics and publishes its
 ownership freeze when the local scope drains. Capture requires both the held operation and its
 own coordination identity's freeze. The observation retains the operation's registry guard through
 publication, so release cannot withdraw its hold between observing drain and publishing capture
@@ -1196,7 +1197,9 @@ generation requires evidence that work moved since the last flush. This lets a p
 retry finish on its own wake.
 
 The force-flush and quiesce checks cover completion visibility. Freeze checks cover publication
-and wakeup order.
+and wakeup order. `shuttle_a_held_gate_flushes_every_batch_handed_to_a_route_around_its_flush` covers
+a batch an ingestor hands its route around the route's flush, which moves between two counts of one
+unit and changes neither total.
 The ownership drain reads force-flush obligations before admitted-work counts. Acquiring a
 completed flush therefore makes a parked message that the flush resumed visible to that drain.
 `loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion` exercises the production
@@ -1250,12 +1253,32 @@ reach their state. A paused domain's question and a drop's report first wait for
 the runtime revision they name, so neither is answered from a state older than the pause or the
 drop.
 
+One question names graph nodes instead of the whole domain: deliver what they hold, for a hold on
+another node that waits until an ingestor's records are finished ([Planned Ownership Handoffs And
+Failover](control-plane.md#planned-ownership-handoffs-and-failover)). It registers with the counts of
+those graph nodes' units, the transit of the relays they read and what their emitters hold, stands
+until its coordinator withdraws it and announces no reading, because its coordinator reads what is
+left from the ingestor's own node. It has those units flush at once and again whenever something moved
+in them since, even when their counts show no work, since a row inside a WASM guest shows in none.
+Only the participants of those units owe that flush, and each is asked on its own. One that has not
+begun the flush it already owes covers the request with it, one that is flushing flushes once more
+when it finishes, and none waits for another. An emitter retrying a destination that is down
+therefore holds up its own flush alone, whether or not the question names it. The domain's own
+generation ends once no participant owes it, whatever newer flush of its unit one of them owes. Every
+participant waits on one announcement of both kinds, and one that is asked for nothing waits on. A
+unit that a planned move holds on the node is left out: the move's own drain flushes it and freezes it
+once it holds nothing, and a frozen unit finishes no flush until the move ends.
+
 The production-owner Shuttle checks
 `shuttle_a_paused_domain_question_announces_its_part_drained_once_its_last_work_leaves`,
 `shuttle_a_paused_domain_question_waits_for_the_pausing_revision`,
-`shuttle_a_cancelled_paused_domain_question_leaves_no_registration` and
-`shuttle_a_burst_of_releases_costs_one_more_read` explore the registration before the read, a
-release between the read and the wait, the revision wait, withdrawal and coalescing.
+`shuttle_a_cancelled_paused_domain_question_leaves_no_registration`,
+`shuttle_a_burst_of_releases_costs_one_more_read`,
+`shuttle_a_delivery_question_delivers_every_row_that_arrives_around_its_flushes` and
+`shuttle_a_cancelled_delivery_question_leaves_no_registration` explore the registration before the
+read, a release between the read and the wait, a row that arrives around a flush, the revision wait,
+withdrawal and coalescing. `shuttle_a_request_for_a_unit_is_covered_by_a_flush_that_begins_after_it`
+explores a request that falls into a flush under way.
 
 A node's save waits for every domain it runs with one registration of this kind for each domain,
 made afresh before each look at them, so work that leaves any of them wakes the save's next look.

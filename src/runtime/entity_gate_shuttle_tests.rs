@@ -1086,6 +1086,85 @@ fn shuttle_an_ownership_handoff_freezes_only_after_admitted_route_flush_complete
     explore(move || handoff_freeze_follows_admitted_route_flush(deadline));
 }
 
+/// Batches an ingestor hands its route while its node drains the hold of its move.
+const HANDED_ON_BATCHES: usize = 2;
+
+/// A held gate flushes every batch its ingestor hands to a route, wherever the handing on falls
+/// against the route's flush and the drain's registration, reads and waits, so no batch rests in the
+/// route and the drain ends. The batch moves from what the ingestor counts to what the route counts,
+/// which changes no count the drain reads.
+fn handoff_drain_flushes_every_batch_handed_to_a_route(deadline: Instant) {
+    shuttle::future::block_on(async {
+        let runtime = Runtime::default();
+        let domain = DomainName::parse("default").assured("valid domain");
+        let entity = NodeRef::new(
+            ModelKind::Ingestor,
+            ModelName::parse("source").assured("valid source"),
+        );
+        let targets =
+            EntityGateTargets::Units(vec![NodeUnitRef::new(entity.clone(), Unit::SINGLE)]);
+        let counters = runtime.node_quiesce_counters(&domain, entity);
+        let mut flushes = runtime.force_flush_participant(&domain, counters.clone());
+        let mut dispatching = Vec::with_capacity(HANDED_ON_BATCHES);
+        for _ in 0..HANDED_ON_BATCHES {
+            dispatching.push(NodeQuiesceWorkGuard::begin(counters.clone()));
+        }
+        let request = held_ownership_drain(&runtime, &domain, targets, deadline);
+        let held = runtime
+            .entity_drain(&request)
+            .assured("the observation names the held gate");
+
+        let ingestor = nervix_primitives::task::spawn(async move {
+            let mut route = OutputBufferQuiesceGauge::new(counters);
+            let mut buffered = 0_usize;
+            while buffered != 0 || !dispatching.is_empty() {
+                nervix_primitives::task::consume_budget().await;
+                nervix_primitives::select! {
+                    flush = flushes.changed() => {
+                        let flush = flush.assured("the coordinator stays open while the check runs");
+                        route.remove_batches(buffered);
+                        buffered = 0;
+                        flush.complete();
+                    }
+                    () = nervix_primitives::task::yield_now(), if !dispatching.is_empty() => {
+                        route.add_batch();
+                        buffered += 1;
+                        drop(dispatching.pop());
+                    }
+                }
+            }
+            (flushes, route)
+        });
+        let draining = runtime.clone();
+        let drain = nervix_primitives::task::spawn(async move {
+            draining
+                .drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {})
+                .await
+        });
+        // A batch no flush is asked for would rest in the route, and this join would never return.
+        let (mut flushes, route) = ingestor.await.assured(CHECK_TASK_JOINS);
+        let finishing = nervix_primitives::task::spawn(async move {
+            while let Ok(flush) = flushes.changed().await {
+                nervix_primitives::task::consume_budget().await;
+                flush.complete();
+            }
+        });
+        let drained = drain
+            .await
+            .assured(CHECK_TASK_JOINS)
+            .assured("nothing ends the hold while the check runs");
+        assert!(drained.is_drained());
+        finishing.abort();
+        drop(route);
+    });
+}
+
+#[test]
+fn shuttle_a_held_gate_flushes_every_batch_handed_to_a_route_around_its_flush() {
+    let deadline = far_future_deadline(Instant::now());
+    explore(move || handoff_drain_flushes_every_batch_handed_to_a_route(deadline));
+}
+
 fn held_ownership_drain(
     runtime: &Runtime,
     domain: &DomainName,
