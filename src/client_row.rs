@@ -314,10 +314,10 @@ impl<'a> ArrowColumn<'a> {
             }
             Self::Decimal128 { array, digits } => {
                 let unscaled = i256::from_i128(array.value(index));
-                writer.push_decimal(Self::decimal(unscaled, *digits)?)
+                writer.push_decimal(Self::decimal_value(unscaled, *digits)?)
             }
             Self::Decimal256 { array, digits } => {
-                writer.push_decimal(Self::decimal(array.value(index), *digits)?)
+                writer.push_decimal(Self::decimal_value(array.value(index), *digits)?)
             }
             Self::FixedList { array, element } => {
                 let start = usize::try_from(array.value_offset(index))
@@ -355,7 +355,7 @@ impl ArrowColumn<'_> {
     /// The decimal of `digits` an unscaled integer of a decimal column is. Every decimal column was
     /// held to its digits where it entered the node, and a value that still holds more digits is
     /// refused rather than sent.
-    fn decimal(
+    fn decimal_value(
         unscaled: i256,
         digits: DecimalDigits,
     ) -> Result<DecimalValue, Report<WireEncodeError>> {

@@ -206,3 +206,20 @@ pub enum RemoteRuntimeElementValue {
     /// variant grows.
     Decimal(Box<RemoteDecimal>),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A text and a list were the widest payloads of these enums before a `DECIMAL` joined them, in
+    /// memory and archived, so an enum of the widest two has the size they had.
+    #[test]
+    fn a_decimal_makes_no_carried_value_larger() {
+        let in_memory = size_of::<Result<String, Vec<RemoteRuntimeElementValue>>>();
+        assert_eq!(size_of::<RemoteRuntimeValue>(), in_memory);
+        assert_eq!(size_of::<RemoteRuntimeElementValue>(), in_memory);
+        let archived = size_of::<rkyv::Archived<Result<i64, String>>>();
+        assert_eq!(size_of::<ArchivedRemoteRuntimeValue>(), archived);
+        assert_eq!(size_of::<ArchivedRemoteRuntimeElementValue>(), archived);
+    }
+}

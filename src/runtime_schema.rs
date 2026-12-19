@@ -493,8 +493,8 @@ enum SerializableRuntimeValue {
     Datetime(String),
     /// A `DURATION`, as its signed count of nanoseconds.
     Duration(i64),
-    /// A `DECIMAL`, as its digits and its canonical text.
-    Decimal(SerializableDecimal),
+    /// A `DECIMAL`, as its digits and its canonical text, boxed so every other value keeps its size.
+    Decimal(Box<SerializableDecimal>),
     F32(f32),
     F64(f64),
     Array(Vec<SerializableRuntimeValue>),
@@ -3482,11 +3482,11 @@ impl From<&RuntimeValue> for SerializableRuntimeValue {
             RuntimeValue::String(v) => Self::String(v.clone()),
             RuntimeValue::Datetime(v) => Self::Datetime(v.to_rfc3339()),
             RuntimeValue::Duration(v) => Self::Duration(v.nanoseconds()),
-            RuntimeValue::Decimal(v) => Self::Decimal(SerializableDecimal {
+            RuntimeValue::Decimal(v) => Self::Decimal(Box::new(SerializableDecimal {
                 precision: v.digits().precision(),
                 scale: v.digits().scale(),
                 value: v.to_string(),
-            }),
+            })),
             RuntimeValue::F32(v) => Self::F32(v.into_inner()),
             RuntimeValue::F64(v) => Self::F64(v.into_inner()),
             RuntimeValue::Array(values) => Self::Array(values.iter().map(Self::from).collect()),
@@ -5874,6 +5874,15 @@ mod tests {
         for<'a> <N as TryFrom<&'a str>>::Error: std::fmt::Debug,
     {
         N::try_from(raw).expect("valid name")
+    }
+
+    /// A text and a list were the widest payloads of these enums before a `DECIMAL` joined them, so
+    /// an enum of just those two has the size they had.
+    #[test]
+    fn a_decimal_makes_no_runtime_value_larger() {
+        let before = size_of::<Result<String, Vec<RuntimeValue>>>();
+        assert_eq!(size_of::<RuntimeValue>(), before);
+        assert_eq!(size_of::<SerializableRuntimeValue>(), before);
     }
 
     #[test]

@@ -1046,13 +1046,26 @@ mod tests {
     use ordered_float::OrderedFloat;
 
     use super::{
-        AdmittedKey, DeduplicatorKey, DeduplicatorKeyspace, PublishedKeys, ReorderKeyPart,
-        ReplicatedDeduplicatorState, RowAdmission, RuntimeStatePlacement,
-        decode_deduplicator_snapshot, encode_deduplicator_snapshot,
+        AdmittedKey, DeduplicatorKey, DeduplicatorKeyPartSnapshot, DeduplicatorKeyspace,
+        PublishedKeys, ReorderKeyPart, ReplicatedDeduplicatorState, RowAdmission,
+        RuntimeStatePlacement, decode_deduplicator_snapshot, encode_deduplicator_snapshot,
     };
     use crate::runtime::{BranchKey, RuntimeState, test_fixtures::string_branch_key};
 
     const MAX_TIME: Duration = Duration::from_secs(600);
+
+    /// A text and bytes were the widest payloads of a key part before a `DECIMAL` joined it, in
+    /// memory and archived, so an enum of the widest two has the size a key part had.
+    #[test]
+    fn a_decimal_makes_no_key_part_larger() {
+        let in_memory = size_of::<Result<String, Vec<u8>>>();
+        assert_eq!(size_of::<ReorderKeyPart>(), in_memory);
+        assert_eq!(size_of::<DeduplicatorKeyPartSnapshot>(), in_memory);
+        assert_eq!(
+            size_of::<rkyv::Archived<DeduplicatorKeyPartSnapshot>>(),
+            size_of::<rkyv::Archived<Result<i64, String>>>()
+        );
+    }
 
     fn empty_state() -> Arc<ReplicatedDeduplicatorState> {
         state_of(None)
