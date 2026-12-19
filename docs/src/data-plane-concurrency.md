@@ -1498,6 +1498,13 @@ batch for that branch and queues later batches, which preserves processor order.
 have different runtimes and execute independently. A unit takes its part out of a branch before it
 ends the part's runtime, so the branch's lock is not nested over branch execution.
 
+The branch's lock is a bounded protocol on the batch path. Its key is one lifetime of one branch on
+this node, and only the units serving that branch here take it, each for one synchronous access to
+its own part; no guard crosses an await, and no unit takes another branch's lock while it holds one.
+Dropping the links to earlier lifetimes that hold nothing takes a newer lifetime's lock before an
+older one of the same key, never the reverse. A unit reaches the lock through the branch it
+resolved, never through a collection of branches.
+
 ### Deduplicator keys
 
 A deduplicator keyspace belongs to the task for one branch. That task prunes, reserves, and

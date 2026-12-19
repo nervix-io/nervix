@@ -922,17 +922,19 @@ pub(super) struct ParametrizerPartitionService {
 }
 
 impl ParametrizerPartitionService {
-    /// A partition unit's service on this node. `inherited` is the view of the service it
-    /// replaces, whose branches' parts this one holds from now on.
+    /// A partition unit's service on this node. `replaced` is the service it takes the place
+    /// of: the branches' parts on this node stay with the branches, so this one's view holds
+    /// the containers the replaced one's view held from now on.
     pub(super) fn new(
         subject: BranchPartitionSubject,
         owner: Option<ParametrizerPartition>,
         scheduled_owner: ClusterNodeName,
         partitioning: RelayPartitioning,
         generation: u64,
-        inherited: Option<&BranchTableView>,
+        replaced: Option<&Self>,
     ) -> Arc<Self> {
-        let view = match (&owner, inherited) {
+        let inherited = replaced.map(|replaced| replaced.view.load_full());
+        let view = match (&owner, inherited.as_deref()) {
             (Some(owner), Some(inherited)) => {
                 BranchTableView::of_table(scheduled_owner.clone(), &owner.table)
                     .adopting_parts(inherited)
@@ -1035,22 +1037,22 @@ impl ParametrizerPartitionService {
     /// reaches this node, or keeps one whose key moved to another partition.
     pub(super) fn hold(&self, key: &BranchKey, incarnation: u64) -> BranchParts {
         let view_key = ViewKey(key.clone());
-        let held = blocking::Mutex::new(None);
+        let mut held = None;
         self.view.rcu(|current| {
             let existing = current.branches.get(&view_key);
             if let Some(parts) = existing.and_then(|entry| entry.parts.lifetime(incarnation)) {
-                *held.lock() = Some(parts);
+                held = Some(parts);
                 return current.clone();
             }
             // The owner's decision about another lifetime of the key stands: the held one is behind
             // it, where its unit finds it to stop it.
             if let Some(entry) = existing.filter(|entry| entry.decision.is_some()) {
-                *held.lock() = Some(entry.parts.link_earlier(incarnation));
+                held = Some(entry.parts.link_earlier(incarnation));
                 return current.clone();
             }
             let earlier = existing.map(|entry| &entry.parts);
             let parts = BranchParts::new(incarnation, earlier);
-            *held.lock() = Some(parts.clone());
+            held = Some(parts.clone());
             let mut next = BranchTableView::clone(current);
             next.branches.insert(
                 view_key.clone(),
@@ -1061,8 +1063,7 @@ impl ParametrizerPartitionService {
             );
             StdArc::new(next)
         });
-        held.into_inner()
-            .assured("every attempt of the update above records the container it publishes")
+        held.assured("every attempt of the update above records the container it publishes")
     }
 
     /// Let `key`'s entry leave this node's view once the owner removed it and its last part has

@@ -110,17 +110,13 @@ impl FollowedDecisions {
             if decision.draining || claimed || parts.holding(node).is_some() {
                 continue;
             }
-            let prepared = nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "each branch the partition creates instantiates the unit's part once",
-                PreparedProcessorBranch::prepare(
-                    context.clone(),
-                    &template,
-                    branch.clone(),
-                    ProcessorBranchLifetime::Appeared,
-                    decision.incarnation,
-                    &RetainedStateOpening::OnNodeExecutor,
-                )
+            let prepared = PreparedProcessorBranch::prepare(
+                context.clone(),
+                &template,
+                branch.clone(),
+                ProcessorBranchLifetime::Appeared,
+                decision.incarnation,
+                &RetainedStateOpening::OnNodeExecutor,
             )
             .await;
             let prepared = match prepared {
@@ -176,17 +172,13 @@ async fn end_unreachable(
     };
     let branch = Some(key.clone());
     if let Some(task) = part.slot.live() {
-        nervix_primitives::expect_lint!(
-            nervix::lifecycle_call,
-            "a branch removed while its part was built ends that part once",
-            stop_processor_branch_task(
-                &context.domain,
-                template.owner.node.identifier.clone(),
-                &branch,
-                task,
-                ProcessorBranchStopMode::Evict,
-                context.runtime_handle.graceful_task_stop(),
-            )
+        stop_processor_branch_task(
+            &context.domain,
+            template.owner.node.identifier.clone(),
+            &branch,
+            task,
+            ProcessorBranchStopMode::Evict,
+            context.runtime_handle.graceful_task_stop(),
         )
         .await;
     }

@@ -375,6 +375,13 @@ impl Runtime {
 
     /// Take the node's end of the guest-requested state resets. The one coordinator calls it once,
     /// while the node starts.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the node's one coordinator attaches once as it starts"
+        )
+    )]
     pub(crate) fn attach_guest_wasm_state_reset_coordinator(&self) -> GuestWasmStateResets {
         let receiver = self.inner.guest_wasm_state_resets.unclaimed.lock().take();
         GuestWasmStateResets(

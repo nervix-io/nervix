@@ -5415,6 +5415,22 @@ workloads = [
 ]
 
 [[owner]]
+gap = "These workloads reach each branch's tracked parts lock as processor and generator units build, visit, take and end their parts, and as removed lifetimes are unlinked newest first. Two units of the same branch racing a part's creation against an earlier lifetime's unlink is not forced by these public scenarios. The partition view's publication and the units' async channels are outside Deloxide."
+path = "src/runtime/parametrizer_partition/parts.rs"
+workloads = [
+  "scenario.processor-partitions-deduplicator",
+  "stress.processor-partitions-deduplicator",
+  "scenario.processor-partitions-generator",
+  "stress.processor-partitions-generator",
+  "scenario.processor-partitions-window",
+  "stress.processor-partitions-window",
+  "scenario.processor-partitions-wasm",
+  "stress.processor-partitions-wasm",
+  "scenario.processor-partition-recovery-drain",
+  "stress.processor-partition-recovery-drain",
+]
+
+[[owner]]
 gap = "The listed schedule-transition workloads reach the tracked maintenance-handle lock when an existing partition service is replaced. The partition registry's async owner lock and immutable branch-table publication are outside Deloxide; focused Shuttle and Turmoil checks cover their ordering and transport faults."
 path = "src/runtime/parametrizer_partition/install.rs"
 workloads = [
@@ -5766,6 +5782,14 @@ workloads = [
   "stress.client-alter-drain",
   "scenario.backup-parked-wait-slow-reads",
   "stress.backup-parked-wait-slow-reads",
+]
+
+[[owner]]
+gap = "The tracked lock holding the coordinator's end of guest state resets is taken once, as the node's one coordinator attaches while the node starts. No other path takes it, so it has no order with another tracked lock. The request channel and each branch's waiting flag are async primitives and atomics outside Deloxide."
+path = "src/runtime/wasm_guest_state_reset.rs"
+workloads = [
+  "scenario.wasm-reset-authority-recovery",
+  "stress.wasm-reset-authority-recovery",
 ]
 
 [[owner]]

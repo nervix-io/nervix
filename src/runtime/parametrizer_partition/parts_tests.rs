@@ -249,23 +249,19 @@ async fn a_replaced_service_hands_its_parts_to_the_next() {
         .runtime
         .installed_branch_partition(&unit.domain, &named("by_tenant"), Unit::SINGLE)
         .assured("the test partition is installed");
-    let inherited = replaced.view.load_full();
     let next = ParametrizerPartitionService::new(
         replaced.subject.clone(),
         None,
         named("node-2"),
         RelayPartitioning::Whole,
         2,
-        Some(&inherited),
+        Some(&*replaced),
     );
     unit.follower
         .view()
         .assured("the first service is followed");
     unit.runtime
-        .inner
-        .parametrizer_partitions
-        .insert(partition_key(&replaced.subject), next.clone());
-    replaced.supersede();
+        .install_partition_service(&next, Some(&*replaced));
 
     nervix_primitives::time::timeout(std::time::Duration::from_secs(30), unit.follower.changed())
         .await

@@ -290,6 +290,10 @@ impl Drop for GeneratorParts {
 impl GeneratorBranch {
     /// Run `visit` with the unit's state of this branch, if it holds any. The branch's parts are
     /// locked while it runs, so it must not wait.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the generator unit's synchronous visit of its own branch state")
+    )]
     pub(super) fn with_state<T>(
         &self,
         unit: &GeneratorParts,

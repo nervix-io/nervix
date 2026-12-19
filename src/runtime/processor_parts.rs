@@ -92,6 +92,10 @@ impl ProcessorParts {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the processor unit's synchronous visit of its own branch part")
+    )]
     fn with_held<T>(
         &self,
         key: &Option<BranchKey>,

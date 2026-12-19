@@ -167,6 +167,29 @@ impl Runtime {
         Ok(owner)
     }
 
+    /// Install a partition unit's service on this node in place of `replaced`, then wake the
+    /// replaced service's followers so that each finds the newer one, whose view holds the same
+    /// parts.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed schedule installs or replaces each partition unit's service once"
+        )
+    )]
+    pub(super) fn install_partition_service(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        replaced: Option<&ParametrizerPartitionService>,
+    ) {
+        self.inner
+            .parametrizer_partitions
+            .insert(partition_key(&service.subject), service.clone());
+        if let Some(replaced) = replaced {
+            replaced.supersede();
+        }
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -310,23 +333,15 @@ impl Runtime {
                 } else {
                     None
                 };
-                // The branches' parts on this node stay with the branches: the new service's view
-                // holds the containers the replaced one held.
-                let inherited = existing.as_ref().map(|existing| existing.view.load_full());
                 let service = ParametrizerPartitionService::new(
                     subject.clone(),
                     owner,
                     scheduled_owner,
                     partitioning,
                     self.next_branch_place_request(),
-                    inherited.as_deref(),
+                    existing.as_deref(),
                 );
-                self.inner
-                    .parametrizer_partitions
-                    .insert(service_key, service.clone());
-                if let Some(existing) = &existing {
-                    existing.supersede();
-                }
+                self.install_partition_service(&service, existing.as_deref());
                 if node.unit_executes_on(unit, local_node_id) {
                     self.start_parametrizer_partition_maintenance(&service);
                 }

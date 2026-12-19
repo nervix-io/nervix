@@ -29,6 +29,17 @@ use super::super::{
 /// The parts one cluster node runs for one incarnation of one branch. Cloning shares the same
 /// container; two handles are the same container when [`Self::same`] says so.
 #[derive(Clone)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        reason = "the branch owns its parts; each graph node's unit changes only its own part, \
+                  and the lock orders those units' accesses to the one container",
+        key = "one branch incarnation on this node",
+        bound = "one synchronous access by a unit serving the branch at a time, at most one per \
+                 graph node of its subgraph; the guard never crosses an await"
+    )
+)]
 pub(in crate::runtime) struct BranchParts(Arc<BranchPartsInner>);
 
 struct BranchPartsInner {
@@ -117,6 +128,12 @@ impl BranchParts {
 
     /// Run `visit` with the part `node` holds in this incarnation, if any. The container's lock is
     /// held while `visit` runs, so it must not wait.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the unit's synchronous visit of its own part under the branch's bounded lock"
+        )
+    )]
     pub(in crate::runtime) fn with_part<T>(
         &self,
         node: &NodeRef,
@@ -128,6 +145,11 @@ impl BranchParts {
 
     /// Run `visit` with the part `node` holds in this incarnation, installing the one `create`
     /// makes when it holds none. The container's lock is held meanwhile, so neither may wait.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the unit's synchronous creation and visit of its own part \
+                                   under the branch's bounded lock")
+    )]
     pub(in crate::runtime) fn with_part_or_install<T>(
         &self,
         node: &NodeRef,
