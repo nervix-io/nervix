@@ -2117,6 +2117,19 @@ The compiler accepts this contract on a constant, including an associated consta
 source scanner validates the gate before excluding a constant, including inactive code. The
 reason remains reviewed evidence; neither parser nor compiler proves its prose true.
 
+An embedded library's own default can fix a value as well. Nervix sets every bound a library would
+otherwise choose itself, and unless how Nervix drives the library on one path calls for another
+value, that bound's default is the library's own at the release Nervix pins, with the release and
+the library's name for the default as its reason. A path departs from it only for a reason of its
+own, as the interconnect does for its small DATA frame budget, never for ingestors or emitters in
+general. A setting that exists stays configurable; only its default moves from the library into
+Nervix, as the native client's and the gRPC listener's HTTP/2 settings took h2's values. A
+dependency upgrade that moves a library default revises every Nervix default copied from it. The
+interconnect's HTTP/2 connections take three such values from h2: five seconds of memory for each
+stream a node reset, at most twice the streams a peer may open at once and at least 50 such streams
+remembered, and a 4,096-byte HPACK header table ([Declared Transport
+Policy](interconnect.md#declared-transport-policy)).
+
 The one-minute and fifteen-minute metric EMA windows, their decay conversion, the steps of the
 percentile windows, the unit and precision of the HDR histograms that metric snapshots carry, the
 published histogram buckets and the published connector-interaction duration buckets are fixed
