@@ -525,15 +525,17 @@ TO <relay>
 
 `COLLECT FOR` is optional on graph nodes that consume relay input through `FROM`. It is unavailable
 to ingestors, which read external systems rather than relays. When omitted, each incoming Arrow
-batch proceeds directly to node execution. When present, Nervix maintains an input batch
-independently for each source relay and branch, then executes the node when the duration
-expires or the optional size boundary is reached. Correlators configure the clause independently
+batch proceeds directly to node execution. When present, Nervix maintains an input batch for each
+source relay, then executes the node when the duration expires or the optional size boundary is
+reached. A processor that preserves the parametrization keeps that batch in each branch's part of
+the processor; a reingestor or an emitter, an edge of the branch's subgraph, keeps one for all
+branches of the relay and executes each branch's rows as a batch of their own when it releases. Correlators configure the clause independently
 after each `LEFT FROM` and `RIGHT FROM` relay list. Emitters place it after their complete
 `FROM <relay> [WHERE ...] [, ...]` list. All emitter inputs declare the same payload schema, but
-they may belong to different parametrizers; collection remains independent for each source
-relay and branch. Generators do not read a `FROM` relay and therefore have no input
-collection clause. The duration is measured on the domain clock and starts when the source and
-branch collector changes from empty to non-empty. A paced domain's `TIME RATE` scales that wait.
+they may belong to different parametrizers; each source relay still collects on its own.
+Generators do not read a `FROM` relay and therefore have no input collection clause. The duration
+is measured on the domain clock and starts when the source's collector changes from empty to
+non-empty. A paced domain's `TIME RATE` scales that wait.
 
 Relay-consuming processors and emitters may write `ATTACHED | DETACHED` after their complete
 input list and optional `COLLECT FOR`; correlators place it after `RIGHT FROM` and that side's

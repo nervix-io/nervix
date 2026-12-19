@@ -22,7 +22,7 @@ An Arrow batch, an external payload, a driver request and a commit are different
 
 | Boundary | What it controls | What it measures |
 | --- | --- | --- |
-| `COLLECT FOR` | Optional input gathering before expression execution | A separate source relay and branch's incoming Arrow work |
+| `COLLECT FOR` | Optional input gathering before expression execution | One source relay's incoming Arrow work, every branch of it together |
 | `FLUSH EACH ... MAX BATCH SIZE ...` or `FLUSH IMMEDIATE` | Release of constructed output to publication | Logical cadence and Arrow memory; immediate flush has its documented physical 100 µs minimum window |
 | `BATCH MAX MESSAGES ... MAX SIZE ...` | One external container or the entity's declared native write/file | Eligible source records and exact encoded bytes at that entity's boundary |
 | Publishing `MODE` | The external completion point, confirmation window and retry policy | Payload confirmations or the entity's native per-record answers |

@@ -33,21 +33,20 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{future::pending, task::Poll};
+use std::{collections::VecDeque, future::pending, task::Poll};
 
 use ahash::{HashSet, HashSetExt};
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
-use indexmap::IndexMap;
 use meticulous::OptionExt as _;
 use nervix_models::{DiscardedWorkKind, RelayName, Unit};
 use nervix_primitives::sync::{Arc, CancellationToken, mpsc, watch};
 use thiserror::Error;
 
 use super::{
-    BranchBufferTimingResult, BranchKey, DomainClock, DomainForceFlushCompletion,
-    DomainForceFlushParticipant, NodeQuiesceCounters, NodeQuiesceWorkGuard, RelayRecordBatch,
-    RelayRuntimeFanIn, RelayTryRecv, RuntimeInputCollectPolicy, RuntimeInputCollector,
+    BranchBufferTimingResult, DomainClock, DomainForceFlushCompletion, DomainForceFlushParticipant,
+    NodeQuiesceCounters, NodeQuiesceWorkGuard, RelayRecordBatch, RelayRuntimeFanIn, RelayTryRecv,
+    RuntimeInputCollectPolicy, RuntimeInputCollector,
     branch_buffering::{BranchBufferDeadline, RuntimeWake, wait_for_branch_buffer_deadline},
     entity_drop,
 };
@@ -274,22 +273,150 @@ impl RelayInputCollectionFailure {
     }
 }
 
+/// The input one relay's consumer collected and has not yet handed on.
 #[derive(Debug)]
 struct RelayInputCollection {
-    mode: RelayInputCollectionMode,
-    /// Collected batches keyed by branch, in the order the branches first collected. Arrival order
-    /// decides which branch flushes next, and the key resolves the branch a batch belongs to, so
-    /// this is one ordered map instead of a map plus a separate order sequence to scan.
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-        )
-    )]
-    pending: IndexMap<Option<BranchKey>, RuntimeInputCollector>,
+    gathering: RelayInputGathering,
     quiesce_counters: Option<Arc<NodeQuiesceCounters>>,
+    /// The relay batches this collection holds, released or not, each admitted to the node's
+    /// quiesce count when it arrived and withdrawn when it leaves.
     pending_batches: usize,
+}
+
+#[derive(Debug)]
+enum RelayInputGathering {
+    /// Each relay batch runs as it arrives.
+    Immediate,
+    Collect(RelayCollect),
+}
+
+/// The collection of one relay's input at a reingestor or emitter. These edges of a branch's
+/// subgraph keep nothing per branch: every branch of the relay collects together, under one timer
+/// started by the first batch an empty collection receives and one size boundary over everything
+/// it holds, and each branch's batches leave as a batch of their own when the collection releases.
+#[derive(Debug)]
+struct RelayCollect {
+    domain_clock: DomainClock,
+    /// The relay's collected batches in arrival order.
+    collector: RuntimeInputCollector,
+    /// Batches the collection released and the consumer has not yet taken, each branch's batches
+    /// next to each other in arrival order, the branches in the order they first collected. Every
+    /// batch here arrived before any batch the collector holds.
+    released: VecDeque<RelayRecordBatch>,
+    /// What the released batches carry, in the node's line for route and collect buffers, until
+    /// each leaves.
+    released_held: nervix_execution::HeldBytes,
+}
+
+impl RelayCollect {
+    /// Whether the collection's timer has expired.
+    fn is_due(&self) -> error_stack::Result<bool, RelayInputCollectionError> {
+        let snapshot = self
+            .domain_clock
+            .snapshot()
+            .change_context(RelayInputCollectionError::ReleaseClock)?;
+        self.collector
+            .is_due(&self.domain_clock, &snapshot)
+            .change_context(RelayInputCollectionError::InspectDeadline)
+    }
+
+    /// Releases everything the collector holds, behind whatever was released before.
+    fn release(&mut self) {
+        if self.collector.is_empty() {
+            return;
+        }
+        let batches = self.collector.take_pending();
+        let mut carried = 0_u64;
+        for batch in &batches {
+            carried = carried
+                .checked_add(batch.held_bytes())
+                .assured("the batches one collection holds in memory fit in u64");
+        }
+        self.released_held.resize(
+            self.released_held
+                .bytes()
+                .checked_add(carried)
+                .assured("the batches one collection holds in memory fit in u64"),
+        );
+        // Positions sorted by key bring each branch's batches together, in their arrival order,
+        // without a list of branches. The branches then leave in the order they first collected.
+        let mut positions = (0..batches.len()).collect::<Vec<_>>();
+        positions.sort_by(
+            |left, right| match (&batches[*left].key, &batches[*right].key) {
+                (Some(left), Some(right)) => left.identity_order(right),
+                (left, right) => left.is_some().cmp(&right.is_some()),
+            },
+        );
+        let mut groups = positions
+            .chunk_by(|left, right| batches[*left].key == batches[*right].key)
+            .collect::<Vec<_>>();
+        groups.sort_unstable_by_key(|group| group[0]);
+        let mut slots = batches.into_iter().map(Some).collect::<Vec<_>>();
+        for group in groups {
+            for position in group {
+                let batch = slots[*position]
+                    .take()
+                    .verified("each position belongs to exactly one branch's group");
+                self.released.push_back(batch);
+            }
+        }
+    }
+
+    /// The batches of the next released branch, in arrival order.
+    fn next_released(&mut self) -> Option<Vec<RelayRecordBatch>> {
+        let first = self.released.pop_front()?;
+        let mut group = vec![first];
+        while self
+            .released
+            .front()
+            .is_some_and(|next| next.key == group[0].key)
+        {
+            let next = self
+                .released
+                .pop_front()
+                .verified("the loop condition saw this front batch");
+            group.push(next);
+        }
+        let mut leaving = 0_u64;
+        for batch in &group {
+            leaving = leaving
+                .checked_add(batch.held_bytes())
+                .assured("the batches one collection holds in memory fit in u64");
+        }
+        self.released_held.resize(
+            self.released_held
+                .bytes()
+                .checked_sub(leaving)
+                .verified("every released batch counted its bytes when the collection released it"),
+        );
+        Some(group)
+    }
+
+    fn merged_acks(&self) -> AckSet {
+        AckSet::merged(
+            self.released
+                .iter()
+                .map(RelayRecordBatch::merged_acks)
+                .chain([self.collector.merged_acks()]),
+        )
+    }
+
+    /// Every batch the collection holds, released ones first, in the order they would leave.
+    fn take_every_batch(&mut self) -> Vec<RelayRecordBatch> {
+        self.released_held.resize(0);
+        let mut batches = std::mem::take(&mut self.released)
+            .into_iter()
+            .collect::<Vec<_>>();
+        batches.extend(self.collector.take_pending());
+        batches
+    }
+
+    fn no_ack_held(&self, reason: &str) {
+        for batch in &self.released {
+            batch.merged_acks().no_ack(reason.to_string());
+        }
+        self.collector.no_ack_pending(reason);
+    }
 }
 
 impl RelayInputCollection {
@@ -297,9 +424,21 @@ impl RelayInputCollection {
         mode: RelayInputCollectionMode,
         quiesce_counters: Option<Arc<NodeQuiesceCounters>>,
     ) -> Self {
+        let gathering = match mode {
+            RelayInputCollectionMode::Immediate => RelayInputGathering::Immediate,
+            RelayInputCollectionMode::Collect {
+                policy,
+                domain_clock,
+                held,
+            } => RelayInputGathering::Collect(RelayCollect {
+                domain_clock,
+                collector: RuntimeInputCollector::new(policy, &held),
+                released: VecDeque::new(),
+                released_held: held.hold_shared(0),
+            }),
+        };
         Self {
-            mode,
-            pending: IndexMap::new(),
+            gathering,
             quiesce_counters,
             pending_batches: 0,
         }
@@ -309,15 +448,11 @@ impl RelayInputCollection {
         &mut self,
         batch: RelayRecordBatch,
     ) -> Result<Option<RelayRecordBatch>, RelayInputCollectionFailure> {
-        let (policy, domain_clock, held) = match &self.mode {
-            RelayInputCollectionMode::Immediate => return Ok(Some(batch)),
-            RelayInputCollectionMode::Collect {
-                policy,
-                domain_clock,
-                held,
-            } => (*policy, domain_clock, held),
+        let collect = match &mut self.gathering {
+            RelayInputGathering::Immediate => return Ok(Some(batch)),
+            RelayInputGathering::Collect(collect) => collect,
         };
-        let snapshot = match domain_clock.snapshot() {
+        let snapshot = match collect.domain_clock.snapshot() {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 return Err(RelayInputCollectionFailure {
@@ -326,12 +461,15 @@ impl RelayInputCollection {
                 });
             }
         };
-        let key = batch.key.clone();
-        let collection = self
-            .pending
-            .entry(key.clone())
-            .or_insert_with(|| RuntimeInputCollector::new(policy, held));
-        let size_boundary_reached = collection.push(batch, domain_clock, &snapshot);
+        let size_boundary_reached = collect
+            .collector
+            .push(batch, &collect.domain_clock, &snapshot);
+        let released = if size_boundary_reached {
+            collect.release();
+            collect.next_released()
+        } else {
+            None
+        };
         self.pending_batches = self
             .pending_batches
             .checked_add(1)
@@ -339,85 +477,66 @@ impl RelayInputCollection {
         if let Some(counters) = &self.quiesce_counters {
             counters.admit(1);
         }
-        if size_boundary_reached {
-            return self.take(&key).map(Some);
-        }
-        Ok(None)
+        let Some(group) = released else {
+            return Ok(None);
+        };
+        self.hand_on(group).map(Some)
     }
 
-    fn deadlines(&self) -> Vec<(DomainClock, BranchBufferDeadline)> {
-        let domain_clock = match &self.mode {
-            RelayInputCollectionMode::Immediate => return Vec::new(),
-            RelayInputCollectionMode::Collect { domain_clock, .. } => domain_clock,
+    fn deadline(&self) -> Option<(DomainClock, BranchBufferDeadline)> {
+        let RelayInputGathering::Collect(collect) = &self.gathering else {
+            return None;
         };
-        self.pending
-            .values()
-            .filter_map(RuntimeInputCollector::deadline)
-            .map(|deadline| (domain_clock.clone(), deadline))
-            .collect()
+        let deadline = collect.collector.deadline()?;
+        Some((collect.domain_clock.clone(), deadline))
     }
 
     fn take_due(&mut self) -> Result<Option<RelayRecordBatch>, RelayInputCollectionFailure> {
-        let domain_clock = match &self.mode {
-            RelayInputCollectionMode::Immediate => return Ok(None),
-            RelayInputCollectionMode::Collect { domain_clock, .. } => domain_clock.clone(),
-        };
-        let snapshot = match domain_clock.snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                return Err(RelayInputCollectionFailure {
-                    error: error.change_context(RelayInputCollectionError::ReleaseClock),
-                    acks: self.pending_acks(),
-                });
-            }
-        };
-        let mut due_key = None;
-        for (key, collection) in &self.pending {
-            let is_due = match collection.is_due(&domain_clock, &snapshot) {
-                Ok(is_due) => is_due,
-                Err(error) => {
-                    return Err(RelayInputCollectionFailure {
-                        error: error.change_context(RelayInputCollectionError::InspectDeadline),
-                        acks: self.pending_acks(),
-                    });
-                }
-            };
-            if is_due {
-                due_key = Some(key.clone());
-                break;
-            }
-        }
-        let key = due_key;
-        let Some(key) = key else {
+        let RelayInputGathering::Collect(collect) = &mut self.gathering else {
             return Ok(None);
         };
-        self.take(&key).map(Some)
+        if collect.released.is_empty() {
+            match collect.is_due() {
+                Ok(true) => collect.release(),
+                Ok(false) => return Ok(None),
+                Err(error) => {
+                    return Err(RelayInputCollectionFailure {
+                        error,
+                        acks: collect.merged_acks(),
+                    });
+                }
+            }
+        }
+        let Some(group) = collect.next_released() else {
+            return Ok(None);
+        };
+        self.hand_on(group).map(Some)
     }
 
     fn take_any(&mut self) -> Result<Option<RelayRecordBatch>, RelayInputCollectionFailure> {
-        let Some((key, _)) = self.pending.first() else {
+        let RelayInputGathering::Collect(collect) = &mut self.gathering else {
             return Ok(None);
         };
-        let key = key.clone();
-        self.take(&key).map(Some)
+        collect.release();
+        let Some(group) = collect.next_released() else {
+            return Ok(None);
+        };
+        self.hand_on(group).map(Some)
     }
 
-    fn take(
+    /// Hands on one released branch's batches as one batch.
+    fn hand_on(
         &mut self,
-        key: &Option<BranchKey>,
+        group: Vec<RelayRecordBatch>,
     ) -> Result<RelayRecordBatch, RelayInputCollectionFailure> {
-        let mut collection = self
-            .pending
-            .shift_remove(key)
-            .verified("take is only called with a key the pending map still holds");
         self.pending_batches = self
             .pending_batches
-            .checked_sub(collection.pending_len())
+            .checked_sub(group.len())
             .verified("every batch in this collection raised the pending count when it arrived");
         if let Some(counters) = &self.quiesce_counters {
-            counters.withdraw_admitted(collection.pending_len());
+            counters.withdraw_admitted(group.len());
         }
-        match RelayRecordBatch::concat_preserving(collection.take_pending()) {
+        match RelayRecordBatch::concat_preserving(group) {
             Ok(batch) => Ok(batch),
             Err(failure) => {
                 let failure = *failure;
@@ -434,11 +553,10 @@ impl RelayInputCollection {
     }
 
     fn pending_acks(&self) -> AckSet {
-        AckSet::merged(
-            self.pending
-                .values()
-                .map(RuntimeInputCollector::merged_acks),
-        )
+        match &self.gathering {
+            RelayInputGathering::Immediate => AckSet::empty(),
+            RelayInputGathering::Collect(collect) => collect.merged_acks(),
+        }
     }
 }
 
@@ -454,10 +572,11 @@ impl RelayInputCollection {
             counters.withdraw_admitted(self.pending_batches);
         }
         self.pending_batches = 0;
-        for (_, mut collection) in std::mem::take(&mut self.pending) {
-            for batch in collection.take_pending() {
-                released.release_batch(kind, batch);
-            }
+        let RelayInputGathering::Collect(collect) = &mut self.gathering else {
+            return;
+        };
+        for batch in collect.take_every_batch() {
+            released.release_batch(kind, batch);
         }
     }
 }
@@ -499,8 +618,8 @@ impl Drop for RelayInputCollection {
         if let Some(counters) = &self.quiesce_counters {
             counters.withdraw_admitted(self.pending_batches);
         }
-        for collection in self.pending.values() {
-            collection.no_ack_pending("relay interaction dropped collected input");
+        if let RelayInputGathering::Collect(collect) = &self.gathering {
+            collect.no_ack_held("relay interaction dropped collected input");
         }
     }
 }
@@ -668,7 +787,7 @@ impl RelayInteractionInputs {
     fn collection_deadlines(&self) -> Vec<(DomainClock, BranchBufferDeadline)> {
         self.sources
             .iter()
-            .flat_map(|source| source.collection.deadlines())
+            .filter_map(|source| source.collection.deadline())
             .collect()
     }
 
@@ -2981,5 +3100,214 @@ mod tests {
         };
         assert!(failure.error.current_context().is_wake_timing());
         assert!(failure.error.contains::<DomainClockAccessError>());
+    }
+
+    /// A relay's collection over its own line of held memory, without quiesce counters.
+    fn collection(
+        policy: RuntimeInputCollectPolicy,
+        held: nervix_execution::HeldLine,
+    ) -> RelayInputCollection {
+        RelayInputCollection::new(
+            RelayInputCollectionMode::Collect {
+                policy,
+                domain_clock: test_domain_clock(&domain("relay_interaction")),
+                held,
+            },
+            None,
+        )
+    }
+
+    /// The tenant a released batch belongs to and the values of its rows, in their order.
+    fn released(batch: &RelayRecordBatch) -> (String, Vec<i64>) {
+        let Some(key) = batch.key.as_ref() else {
+            panic!("a collected parametrized batch keeps its branch");
+        };
+        let Some(RuntimeValue::String(tenant)) = key.field_value("tenant") else {
+            panic!("the test branch key holds a STRING tenant");
+        };
+        let rows = usize::try_from(batch.message_count()).expect("a test batch count fits usize");
+        let values = (0..rows)
+            .map(|row| {
+                let record = batch.runtime_row(row).expect("the counted row exists");
+                let Ok(Some(RuntimeValue::I64(value))) = record.value("value") else {
+                    panic!("test value must be I64")
+                };
+                value
+            })
+            .collect();
+        (tenant.clone(), values)
+    }
+
+    fn tenant_batch(value: i64, tenant: &str) -> RelayRecordBatch {
+        batch_with(value, branch(tenant), AckSet::empty())
+    }
+
+    #[test]
+    fn one_deadline_times_every_branch_of_a_relay() {
+        let memory = nervix_execution::HeldMemory::new();
+        let mut collection = collection(
+            RuntimeInputCollectPolicy {
+                interval: std::time::Duration::from_secs(60),
+                max_batch_size: None,
+            },
+            memory.line(nervix_models::HeldMemoryHolder::Buffers),
+        );
+        for (value, tenant) in [(1, "alpha"), (2, "beta"), (3, "gamma")] {
+            let collected = collection
+                .push(tenant_batch(value, tenant))
+                .expect("the running clock collects the batch");
+            assert!(collected.is_none(), "no size boundary is declared");
+        }
+
+        assert!(
+            collection.deadline().is_some(),
+            "the relay's input waits on one timer, started by its first batch"
+        );
+    }
+
+    #[test]
+    fn a_size_boundary_reached_across_branches_releases_every_branch() {
+        let memory = nervix_execution::HeldMemory::new();
+        let one_batch = tenant_batch(1, "alpha").estimated_bytes();
+        let mut collection = collection(
+            RuntimeInputCollectPolicy {
+                interval: std::time::Duration::from_secs(60),
+                max_batch_size: Some(
+                    one_batch
+                        .checked_add(1)
+                        .expect("a one-row batch is far below u64"),
+                ),
+            },
+            memory.line(nervix_models::HeldMemoryHolder::Buffers),
+        );
+        assert!(
+            collection
+                .push(tenant_batch(1, "alpha"))
+                .expect("the running clock collects the batch")
+                .is_none(),
+            "one branch's batch stays below the relay's boundary"
+        );
+        let first = collection
+            .push(tenant_batch(2, "beta"))
+            .expect("the running clock collects the batch")
+            .expect("two branches together reach the relay's boundary");
+        assert_eq!(released(&first), ("alpha".to_string(), vec![1]));
+
+        let second = collection
+            .take_due()
+            .expect("the running clock reads the release")
+            .expect("the other branch left with the same boundary, before its timer");
+        assert_eq!(released(&second), ("beta".to_string(), vec![2]));
+        assert!(
+            collection
+                .take_due()
+                .expect("the running clock reads the release")
+                .is_none()
+        );
+        assert!(collection.deadline().is_none());
+    }
+
+    #[test]
+    fn released_branches_leave_in_first_appearance_with_their_rows_in_order() {
+        let memory = nervix_execution::HeldMemory::new();
+        let mut collection = collection(
+            RuntimeInputCollectPolicy {
+                interval: std::time::Duration::from_secs(60),
+                max_batch_size: None,
+            },
+            memory.line(nervix_models::HeldMemoryHolder::Buffers),
+        );
+        for (value, tenant) in [
+            (1, "gamma"),
+            (2, "alpha"),
+            (3, "gamma"),
+            (4, "beta"),
+            (5, "alpha"),
+        ] {
+            collection
+                .push(tenant_batch(value, tenant))
+                .expect("the running clock collects the batch");
+        }
+        let take = |collection: &mut RelayInputCollection| {
+            collection
+                .take_any()
+                .expect("collected batches of one schema concatenate")
+                .map(|batch| released(&batch))
+        };
+
+        assert_eq!(
+            take(&mut collection),
+            Some(("gamma".to_string(), vec![1, 3]))
+        );
+        // A batch arriving while the release goes out follows every batch released before it.
+        collection
+            .push(tenant_batch(6, "gamma"))
+            .expect("the running clock collects the batch");
+        assert_eq!(
+            take(&mut collection),
+            Some(("alpha".to_string(), vec![2, 5]))
+        );
+        assert_eq!(take(&mut collection), Some(("beta".to_string(), vec![4])));
+        assert_eq!(take(&mut collection), Some(("gamma".to_string(), vec![6])));
+        assert_eq!(take(&mut collection), None);
+    }
+
+    #[test]
+    fn released_branches_count_as_held_until_each_leaves() {
+        let memory = nervix_execution::HeldMemory::new();
+        let holder = nervix_models::HeldMemoryHolder::Buffers;
+        let counters = nervix_primitives::sync::Arc::new(NodeQuiesceCounters::default());
+        let mut collection = RelayInputCollection::new(
+            RelayInputCollectionMode::Collect {
+                policy: RuntimeInputCollectPolicy {
+                    interval: std::time::Duration::from_secs(60),
+                    max_batch_size: None,
+                },
+                domain_clock: test_domain_clock(&domain("relay_interaction")),
+                held: memory.line(holder),
+            },
+            Some(counters.clone()),
+        );
+        let alpha = tenant_batch(1, "alpha");
+        let beta = tenant_batch(2, "beta");
+        let beta_bytes = beta.held_bytes();
+        let carried = alpha
+            .held_bytes()
+            .checked_add(beta_bytes)
+            .expect("two one-row batches fit u64");
+        for batch in [alpha, beta] {
+            collection
+                .push(batch)
+                .expect("the running clock collects the batch");
+        }
+        let held = |memory: &nervix_execution::HeldMemory| {
+            memory
+                .report()
+                .bytes_of(holder)
+                .expect("a report lists every kind of holder")
+        };
+        assert_eq!(held(&memory), carried);
+        assert_eq!(counters.outstanding_work(), 2);
+
+        let first = collection
+            .take_any()
+            .expect("collected batches of one schema concatenate")
+            .expect("the collection holds two branches");
+        assert_eq!(released(&first).0, "alpha");
+        assert_eq!(
+            held(&memory),
+            beta_bytes,
+            "the branch still waiting to leave stays on the collection's line"
+        );
+        assert_eq!(counters.outstanding_work(), 1);
+
+        drop(first);
+        let second = collection
+            .take_any()
+            .expect("collected batches of one schema concatenate")
+            .expect("the second branch is still released");
+        assert_eq!(released(&second).0, "beta");
+        assert_eq!(held(&memory), 0);
+        assert_eq!(counters.outstanding_work(), 0);
     }
 }

@@ -9,6 +9,9 @@ reingestor or emitter that ends the branch. A reingestor can enter a different p
 computing its destination key, or send the record onward unparametrized. An emitter is not a part
 of any branch: the rows it receives have left their branch, so it keeps no branch state and follows
 no decision of the parametrizer partition, and a branch's removal never discards rows it holds.
+Neither edge keeps anything per branch: the `COLLECT FOR` of a reingestor or emitter gathers all
+branches of a source relay together, and each branch's rows leave the collection as a batch of
+their own.
 The registry compares the destination parametrizer with every input relay's parametrizer. The
 scheduler can place the units that serve a partition on different cluster nodes.
 
