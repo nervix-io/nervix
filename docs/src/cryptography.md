@@ -264,9 +264,11 @@ facts; private cluster keys never enter its Row sections.
 does not depend on which digest byte differs; the width is public.
 
 The boundary's random fill returns only a complete value. AWS-LC's `RAND_bytes` contract aborts
-if sufficient entropy cannot be obtained, and otherwise returns success; it provides no partial,
-default or deterministic substitute. The transport still accepts an environment-owned entropy
-callback for deterministic simulation, without changing the production cryptographic generator.
+if sufficient entropy cannot be obtained and otherwise returns success. An unexpected error
+returned to Rust takes the immediate process exit path. A controlled exit uses status `1`,
+including before the runtime starts. An abort in the provider keeps the operating system's
+termination signal. The transport's deterministic simulation callback belongs to the simulation
+and production draws from AWS-LC. [AWS-LC random generator contract](https://aws.github.io/aws-lc/rand.h.html)
 
 ## Password Credentials
 
