@@ -27,8 +27,10 @@ use error_stack::Report;
 use nervix_connector::{
     ClientConfigError, ClientConfigResult, ConfiguredDeadline, optional_bool_client_config_value,
 };
-use nervix_models::{ClientConfigEntry, ConnectorKind, CreateClientHttp};
+use nervix_models::{ClientConfigEntry, CreateClientHttp};
 use url::Url;
+
+use super::HTTP;
 
 /// The configuration key by which a client opts into following redirects.
 const FOLLOW_REDIRECTS: &str = "follow_redirects";
@@ -48,7 +50,7 @@ impl ClientTransport {
         let contract = CreateClientHttp::TRANSPORT;
         let Some(timeout) = ConfiguredDeadline::timeout(config)? else {
             return Err(Report::new(ClientConfigError::MissingRequired {
-                connector: ConnectorKind::Http,
+                connector: HTTP,
                 key: contract.timeout.key().to_string(),
             }));
         };
@@ -202,7 +204,7 @@ mod tests {
             .expect_err("timeout_ms is required");
         assert!(matches!(
             missing.current_context(),
-            ClientConfigError::MissingRequired { connector: ConnectorKind::Http, key }
+            ClientConfigError::MissingRequired { connector: HTTP, key }
                 if key == "timeout_ms"
         ));
         assert_eq!(

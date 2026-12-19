@@ -300,6 +300,7 @@ mod password_credentials;
 mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;
+mod process_fatal_shutdown;
 mod processor_state_inspection;
 mod pulsar_delivery;
 mod pulsar_emission;
@@ -928,6 +929,8 @@ struct ScenarioWorld {
     /// When the last signal was sent to the server process, taken before the signal is delivered
     /// so an exit measured against it can only look later, never earlier.
     last_server_signal_at: Option<Instant>,
+    /// The instant a test asked a real process to end one of its services.
+    fatal_service_triggered_at: Option<Instant>,
     /// The cross-language client probe a scenario started, until a step reads its report.
     client_probe: Option<ClientProbe>,
     /// The host suite a scenario started on its cluster tier, until a step reads its results.
@@ -45169,6 +45172,11 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 close_browser(world).await;
                 if let Some(provisioning) = &mut world.metadata_provisioning {
                     provisioning.cleanup_azure().await;
+                    if let Err(error) = provisioning.clean_up_vault().await {
+                        append_cucumber_log_line(&format!(
+                            "scenario teardown failed: Vault Transit mounts and policies: {error}"
+                        ));
+                    }
                 }
                 world.active_session = None;
                 world.unread_session = None;
