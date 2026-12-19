@@ -1641,8 +1641,12 @@ drops the retained old tasks and accepts completion.
 ### Checkpoint replication
 
 Every replicated runtime state owns its replication: the domain offsets of a Kafka ingestor, the
-state of a deduplicator, window or WASM processor branch, a materialized relay, an entity's
-branch-aggregated metrics, and the branch lifecycle of a branch-keyed entity. On the node that owns
+state of a deduplicator, window or WASM processor branch, the tensors of an inferencer branch, a
+materialized relay, an entity's branch-aggregated metrics, and the branch lifecycle of a
+branch-keyed entity. Which of them a graph node keeps comes from the one declaration of each kind's
+state, which [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps) describes.
+A state that declaration holds without a replica, such as the rows a reorderer holds, has no
+replication, and no task polls or offers it. On the node that owns
 a placement, the replication records the highest revision each replica reported holding on its
 stable storage, and offers the placement's newest checkpoint to the replicas that do not hold it
 yet and take offers. On a replica, it carries the owner's offers to the task that keeps the

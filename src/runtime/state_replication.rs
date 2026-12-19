@@ -92,6 +92,7 @@ mod handoff_capture;
 mod ingestor_unit_layout;
 mod preparation;
 mod published_branch_state;
+mod replicated_states;
 
 pub(in crate::runtime) use checkpoint_announcement::CheckpointAnnouncementTasks;
 pub(in crate::runtime) use checkpoint_listing::OwnerCheckpointListing;
@@ -1014,14 +1015,6 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) fn node_has_branch_lifecycle(kind: ModelKind) -> bool {
-        kind.is_processor()
-            || matches!(
-                kind,
-                ModelKind::Ingestor | ModelKind::Reingestor | ModelKind::Parametrizer
-            )
-    }
-
     fn expected_ownership_handoff_placements(
         &self,
         domain: &DomainName,
@@ -1054,7 +1047,7 @@ impl Runtime {
                 .change_context_lazy(unplaceable)?;
             expected.insert(placement);
         }
-        if !Self::node_has_branch_lifecycle(node.kind()) {
+        if !node.keeps(OwnershipStateComponent::BranchLifecycle) {
             return Ok(expected);
         }
         let branch_lru = self
@@ -1075,16 +1068,7 @@ impl Runtime {
             ))
         })?;
         expected.insert(branch_lru);
-        let state_kind = match node.kind() {
-            ModelKind::Inferencer if node.inferencer_model.is_some() => {
-                Some(RuntimeStateKind::Inferencer)
-            }
-            ModelKind::Deduplicator => Some(RuntimeStateKind::Deduplicator),
-            ModelKind::WasmProcessor => Some(RuntimeStateKind::WasmProcessor),
-            ModelKind::WindowProcessor => Some(RuntimeStateKind::WindowProcessor),
-            _ => None,
-        };
-        if let Some(state_kind) = state_kind {
+        if let Some((_, state_kind)) = Self::replicated_branch_state(node) {
             for entry in decode_branch_lru_snapshot(&snapshot.payload)
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?
             {

@@ -32878,6 +32878,153 @@ async fn then_within_duration_node_eventually_reports_scheduled_field(
     }
 }
 
+/// The failover of one scheduled unit a scenario waits for in `SHOW CLUSTER STATUS`: the unit, the
+/// node that reads the status, and the lost owner the failover took the unit over from.
+struct ReportedTakeover {
+    node_id: String,
+    kind: String,
+    name: String,
+    source: String,
+    observation: PhaseDeadline,
+}
+
+impl ReportedTakeover {
+    fn new(
+        world: &ScenarioWorld,
+        duration: &str,
+        node_id: &str,
+        unit: [&str; 2],
+        source: &str,
+    ) -> Self {
+        let [kind, name] = unit;
+        let duration =
+            parse_duration_text(duration).expect("step duration must be a valid duration");
+        Self {
+            node_id: expand_placeholders(world, node_id),
+            kind: expand_placeholders(world, kind),
+            name: expand_placeholders(world, name),
+            source: expand_placeholders(world, source),
+            observation: PhaseDeadline::after(duration),
+        }
+    }
+
+    /// Waits until the unit's status line reports its failover from the lost owner and `accepted`
+    /// takes the line's fields, and returns them. `expected` names what the wait is for in a
+    /// timeout's message.
+    async fn fields(
+        &self,
+        world: &mut ScenarioWorld,
+        expected: &str,
+        accepted: impl Fn(&[String]) -> bool,
+    ) -> Vec<String> {
+        let transition = format!("transition_from={}", self.source);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            assert!(
+                !self.observation.has_passed(),
+                "timed out waiting for scheduled {} {} to report a failover from {} {expected}. \
+                 last output: {:?}, last error: {:?}",
+                self.kind,
+                self.name,
+                self.source,
+                world.last_command_output,
+                world.last_command_error
+            );
+            match world
+                .cluster()
+                .status_text(&self.node_id, self.observation)
+                .await
+            {
+                Ok(output) => {
+                    world.last_command_output = Some(output.clone());
+                    if let Some(fields) =
+                        scheduled_node_status_fields(&output, &world.domain, &self.kind, &self.name)
+                        && fields.contains(&transition.as_str())
+                    {
+                        let fields = fields.into_iter().map(str::to_owned).collect::<Vec<_>>();
+                        if accepted(&fields) {
+                            return fields;
+                        }
+                    }
+                }
+                Err(error) => world.last_command_error = Some(format!("{error:#}")),
+            }
+            self.observation.pause(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// The `component:cause` entries of a status line's `resets=` field, none when the line names
+    /// no reset.
+    fn resets(fields: &[String]) -> Vec<&str> {
+        let Some(resets) = fields
+            .iter()
+            .find_map(|field| field.strip_prefix("resets="))
+        else {
+            return Vec::new();
+        };
+        resets.split(',').collect()
+    }
+}
+
+/// Waits until the scheduled unit's `SHOW CLUSTER STATUS` line reports that its failover from the
+/// lost owner reset its state and names `reset`, one `component:cause` entry, among the resets.
+#[then(
+    expr = "within {string} node {string} eventually reports scheduled {string} {string} taken \
+            over from {string} resetting {string}"
+)]
+async fn then_within_duration_node_eventually_reports_scheduled_takeover_reset(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    kind: String,
+    name: String,
+    source: String,
+    reset: String,
+) {
+    let takeover = ReportedTakeover::new(world, &duration, &node_id, [&kind, &name], &source);
+    let reset = expand_placeholders(world, &reset);
+    takeover
+        .fields(
+            world,
+            &format!("with state_recovery=reset that resets {reset}"),
+            |fields| {
+                fields.iter().any(|field| field == "state_recovery=reset")
+                    && ReportedTakeover::resets(fields).contains(&reset.as_str())
+            },
+        )
+        .await;
+}
+
+/// Waits until the scheduled unit's `SHOW CLUSTER STATUS` line reports its failover from the lost
+/// owner, and requires that the failover names no reset with `cause`.
+#[then(
+    expr = "within {string} node {string} eventually reports scheduled {string} {string} taken \
+            over from {string} with no reset caused by {string}"
+)]
+async fn then_within_duration_node_eventually_reports_scheduled_takeover_without_cause(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    kind: String,
+    name: String,
+    source: String,
+    cause: String,
+) {
+    let takeover = ReportedTakeover::new(world, &duration, &node_id, [&kind, &name], &source);
+    let cause = format!(":{}", expand_placeholders(world, &cause));
+    let fields = takeover.fields(world, "with any resets", |_| true).await;
+    let caused = ReportedTakeover::resets(&fields)
+        .into_iter()
+        .filter(|reset| reset.ends_with(&cause))
+        .collect::<Vec<_>>();
+    assert!(
+        caused.is_empty(),
+        "the failover of scheduled {} {} names resets ending in {cause}: {caused:?}",
+        takeover.kind,
+        takeover.name
+    );
+}
+
 #[then(
     expr = "within {string} node {string} eventually reports scheduled {string} {string} replicas \
             without placeholder {string}"
