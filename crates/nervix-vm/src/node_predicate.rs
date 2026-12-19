@@ -25,8 +25,7 @@ use arrow_schema::{DataType, Field, Schema};
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
     ClusterNodeName, CommittedNodeRecord, Detected, Expression, Literal, NODE_SCOPE,
-    NODE_TAG_FUNCTION, NodeSelectorField, OnnxRuntime, OnnxRuntimeDetection, PropertyText,
-    TagValue,
+    NODE_TAG_FUNCTION, NodeSelectorField, PropertyText, TagValue,
 };
 use nervix_primitives::sync::StdArc;
 use strum::IntoEnumIterator as _;
@@ -154,29 +153,24 @@ impl NodePredicate {
             }))
             .into(),
             NodeSelectorField::OnnxVersion => StringArray::from_iter(values.map(|record| {
-                Self::onnx(&record.properties.onnx)?
+                record
+                    .properties
+                    .onnx
                     .version
                     .value()
                     .map(PropertyText::as_str)
             }))
             .into(),
-            NodeSelectorField::OnnxCuda => {
-                BooleanArray::from_iter(values.map(|record| Some(record.properties.onnx.cuda())))
-                    .into()
-            }
+            NodeSelectorField::OnnxCuda => BooleanArray::from_iter(
+                values.map(|record| Some(record.properties.onnx.cuda.registered())),
+            )
+            .into(),
             NodeSelectorField::CudaAvailable => BooleanArray::from_iter(
                 values.map(|record| Some(record.properties.cuda_available())),
             )
             .into(),
             NodeSelectorField::GpuModels => Self::gpu_models(records),
             NodeSelectorField::OnnxProviders => Self::onnx_providers(records),
-        }
-    }
-
-    fn onnx(detection: &OnnxRuntimeDetection) -> Option<&OnnxRuntime> {
-        match detection {
-            OnnxRuntimeDetection::Loaded(runtime) => Some(runtime),
-            OnnxRuntimeDetection::Undetected(_) => None,
         }
     }
 
@@ -197,11 +191,7 @@ impl NodePredicate {
         let field = Field::new("item", DataType::Utf8, false);
         let mut array = ListBuilder::new(StringBuilder::new()).with_field(StdArc::new(field));
         for row in records.values() {
-            let Some(runtime) = Self::onnx(&row.record.properties.onnx) else {
-                array.append(false);
-                continue;
-            };
-            let Some(providers) = runtime.providers.value() else {
+            let Some(providers) = row.record.properties.onnx.providers.value() else {
                 array.append(false);
                 continue;
             };

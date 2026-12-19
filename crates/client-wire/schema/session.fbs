@@ -1895,12 +1895,12 @@ table NodeGpuDevices { devices: [NodeGpuDevice] (required); driver: NodeTextDete
 table NodeNoGpuDevice {}
 union NodeGpuInventory { NodeGpuDevices, NodeNoGpuDevice, NodeUndetected }
 table NodeOnnxRuntime { version: NodeTextDetection (required); providers: NodeProvidersDetection (required); cuda: NodeCudaRegistration = null; }
-union NodeOnnxDetection { NodeOnnxRuntime, NodeUndetected }
 table NodeDetectedProperties {
   architecture: string (required);
   cpu_model: NodeTextDetection (required);
   gpus: NodeGpuInventory (required);
-  onnx: NodeOnnxDetection (required);
+  /// The ONNX Runtime the node loaded at startup: every node loads it before it serves.
+  onnx: NodeOnnxRuntime (required);
 }
 table NodeTagEntry { key: string (required); value: string (required); }
 table NodeInspectionRecord {

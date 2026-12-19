@@ -83,9 +83,8 @@ The figure leaves out:
 - scratch memory a data-path thread keeps for itself after it ran certain quantized models, tens of
   kilobytes for each thread.
 
-The first session a node creates also counts the library's one-time setup, about 1.2 MiB, which the
-process keeps after that session ends. The figure covers host memory, where every session runs. It
-is a measurement and not a limit: no work waits or is refused because of it.
+The figure covers host memory, where every session runs. It is a measurement and not a limit: no work
+waits or is refused because of it.
 
 UDF-bearing expressions, JAQ transformations, inferencer model runs and the render of a WASM guest's
 state run behind the node's data-path semaphore, which has one permit for each CPU by default, so a
@@ -137,15 +136,15 @@ for concurrent backup and restore work, allow that buffer for each encoding job 
 checkpoint or tensor working memory. Persisted checkpoint segments are 64 KiB. The staging and
 installation charges are detailed in [Backup And Restore Architecture](backup-and-restore-architecture.md).
 
-An ONNX binding inspection reserves one bulk chunk (`--execution-bulk-chunk-bytes`, at most
-64 KiB by default) from the bulk budget for sequential native-image preparation. That buffer is
-read and released behind the control semaphore, with cancellation checked between reads. Its
-thirty-second deadline includes waiting for that memory, for a control permit, image preparation and the native session's build, metadata extraction and release. ONNX
-Runtime's own heap remains outside this buffer charge; the inspection's session keeps no working
-memory, since it never runs the model. Only an absolute `ORT_DYLIB_PATH` naming a
-regular file receives the read hint; other library discovery and load failures remain the external
-loader's responsibility. Kernel I/O and native calls cannot be preempted by dropping their awaiter;
-a running job retains its charge until it returns and checks cancellation between bounded reads.
+An ONNX binding inspection is admitted with a bulk admission token behind the control semaphore.
+Its thirty-second deadline includes waiting for that admission, for a control permit, and the
+native session's build, metadata extraction and release. ONNX Runtime's own heap remains outside
+the executor's charges; the inspection's session keeps no working memory, since it never runs the
+model. The inspection uses the ONNX Runtime the node loaded at startup and reads no library: at
+startup, the ONNX Runtime probe reads an `ORT_DYLIB_PATH` that names an absolute path to a regular
+file once, sequentially, through one bulk chunk (`--execution-bulk-chunk-bytes`, at most 64 KiB by
+default) charged to the bulk budget, before it opens the library. Native calls cannot be preempted
+by dropping their awaiter; a running job retains its charge until it returns.
 
 What an inferencer's charges cover: loading a branch's session behind the data-path semaphore is
 charged only an admission token of the bulk memory class, and each model run is charged its working set from the relay pool, the mapped

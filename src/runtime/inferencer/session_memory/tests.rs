@@ -35,6 +35,9 @@ fn load(
     working_memory: InferencerWorkingMemory,
     metrics: &InferencerStateMetrics,
 ) -> (Session, SessionMemory) {
+    // The test stands for a node, which loaded ONNX Runtime when it started. That also took the
+    // memory the library keeps for the whole process, which no session holds.
+    crate::runtime::loaded_onnx_environment();
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/onnx")
         .join(file);
@@ -46,15 +49,6 @@ fn load(
             .change_context_lazy(|| InferencerError::LoadModel { path: path.clone() })
     })
     .assured("`just generate-test-onnx` wrote the model")
-}
-
-/// The first session a process creates also sets the library up for good, which no session holds.
-fn set_the_library_up() {
-    drop(load(
-        "scalar_identity.onnx",
-        InferencerWorkingMemory::Released,
-        &recorder(),
-    ));
 }
 
 fn score(session: &mut Session) {
@@ -87,7 +81,6 @@ fn a_native_allocation_is_counted_by_the_process_allocator() {
 /// ONNX Runtime reads the table as the model stores it, so its own statistics leave it out.
 #[test]
 fn a_session_is_counted_with_the_weights_the_library_reads_in_place() {
-    set_the_library_up();
     for working_memory in [
         InferencerWorkingMemory::Released,
         InferencerWorkingMemory::Retained,
@@ -114,7 +107,6 @@ fn a_session_is_counted_with_the_weights_the_library_reads_in_place() {
 
 #[test]
 fn a_retained_session_is_counted_with_its_pool_and_a_released_one_as_it_was_loaded() {
-    set_the_library_up();
     let released = recorder();
     let (mut session, mut memory) = load(
         "table_score.onnx",
@@ -156,7 +148,6 @@ fn a_retained_session_is_counted_with_its_pool_and_a_released_one_as_it_was_load
 /// precision.
 #[test]
 fn jobs_that_take_little_share_one_read_of_the_pool() {
-    set_the_library_up();
     let metrics = recorder();
     let (_session, mut memory) = load(
         "table_score.onnx",
@@ -191,7 +182,6 @@ fn jobs_that_take_little_share_one_read_of_the_pool() {
 /// the branch's state and not a second time with its session.
 #[test]
 fn a_tensor_still_held_is_not_counted_with_the_pool_it_came_from() {
-    set_the_library_up();
     let metrics = recorder();
     let (mut session, mut memory) = load(
         "matrix_identity.onnx",
