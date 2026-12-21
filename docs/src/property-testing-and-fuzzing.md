@@ -810,8 +810,10 @@ their timestamps, so preparing assets again keeps the native server's compiled a
 
 On a shared host, a cold sanitizer build can exceed the runner's build deadline.
 `just prepare-bolero <id>` prepares one exact registered target through the same instrumented
-build path that runs its campaigns. `CARGO_BUILD_JOBS=1 just prepare-archive-counts-fuzz` uses that
-command for the declared server library shared by the registry and window count properties.
+build path that runs its campaigns. `just prepare-archive-counts-fuzz` uses that command for the
+declared server library shared by the registry and window count properties. Run either as
+`just sized <recipe>`, so the [sizing owner](./build-and-test-parallelism.md) admits each of its
+Cargo invocations and sizes its compilers from the machine.
 Then run the registered campaigns with `just fuzz`. Preparation records its own build log and
 metadata with a 7,200-second compilation deadline; it does not count as a completed fuzz campaign.
 An expected sanitizer or randomized skip contributes no execution or coverage evidence. The Check
@@ -897,12 +899,12 @@ that run in parallel, each in a job of its own:
   harness and 3 for any other, plus the inventory's PR duration and 15 seconds for each of its
   targets. The plan depends only on the inventory and the shard count, so every runner computes the
   same one, and `just fuzz-plan <count>` prints it.
-- Each shard job discovers every registered target, prepares its own declared harnesses with one
-  Cargo build job and the 7,200-second preparation deadline, and runs
-  `just coverage-bolero 30 <number>/<count>`: the runner tests, its share of the campaigns and the
-  complete failure qualification. Only the server preparation is held to one build job; discovery
-  and library builds use every core. A shard samples CPU use, steal time and used memory every five
-  seconds and adds the summary to its job summary. Samples also retain guest-reported MHz,
+- Each shard job discovers every registered target, prepares its own declared harnesses with the
+  7,200-second preparation deadline, and runs `just coverage-bolero 30 <number>/<count>`: the runner
+  tests, its share of the campaigns and the complete failure qualification. The preparation runs in
+  a run of the [sizing owner](./build-and-test-parallelism.md), which admits each of its builds and
+  sizes its compilers from the runner. A shard samples CPU use, steal time and used memory every
+  five seconds and adds the summary to its job summary. Samples also retain guest-reported MHz,
   UTC and CPU/memory/I/O pressure. Every build step first records the shared short CPU, memory
   access and filesystem calibration, with JSON and Markdown artifacts. The
   [runner diagnostics contract](integration-test-lifecycle.md) owns its bounds, units and limits;
@@ -1167,6 +1169,11 @@ skip otherwise.
 Put the Bolero test beside its production owner, name it `bolero_...`, bound iterations
 and input length, and assert the complete current-value contract. Register the package, full
 test name, source, domain version, features, corpus, budgets and invariant in the inventory.
+A property that calls an API behind a feature of its package is gated on that feature with
+`#[cfg(feature = ...)]` on its module or test, and registers it: a build of the package without
+the feature still compiles its other tests, and the Bolero runs build the property with its
+registered features. `models-arrow-types` and `models-otel-mappings` need the `arrow` feature of
+`nervix-models`.
 Check in current-domain seeds, run `just validate-bolero`,
 `just test-bolero <id>` and `just fuzz <id> 30`, then run
 `just validate`. Both CI jobs include the target in the same change; the shard plan places it with
