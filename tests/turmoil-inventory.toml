@@ -152,4 +152,5 @@ tests = [
   "whole_nodes_resume_placement_work_after_a_partition_and_election",
   "whole_nodes_retire_a_partition_transition_through_lost_answers_restarts_and_leader_changes",
   "whole_nodes_run_the_graph_through_client_sessions",
+  "whole_nodes_trust_a_leader_that_reloaded_renewed_credentials",
 ]

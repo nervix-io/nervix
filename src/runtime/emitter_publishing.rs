@@ -453,9 +453,24 @@ impl EmitterConnectorState {
         }
     }
 
-    /// Gives up what the open connector staged once the emitter has retried committing it for as
-    /// long as its `GIVE UP AFTER` allows. Answers whether it gave the staged rows up.
-    pub(super) async fn give_up_staged_if_due(
+    /// Gives up staged rows once their retry limit expires. A drop can end the cleanup, leaving
+    /// the connector to release its staged rows and returning `None` to the task.
+    pub(super) async fn give_up_staged_until_drop(
+        &mut self,
+        give_up: &mut EmitterGiveUp,
+        buffer: &mut EmitterBatchBuffer,
+        node_drop: &NodeDrop,
+    ) -> Option<bool> {
+        if !self.staged_give_up().has_run_out() {
+            return Some(false);
+        }
+        let abandonment = std::pin::pin!(self.give_up_staged_if_due(give_up, buffer));
+        node_drop.cut(abandonment).await
+    }
+
+    /// Gives up staged rows once their retry limit expires as part of an attempt whose caller
+    /// already ends its waits at a drop.
+    async fn give_up_staged_if_due(
         &mut self,
         give_up: &mut EmitterGiveUp,
         buffer: &mut EmitterBatchBuffer,

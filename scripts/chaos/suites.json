@@ -2,7 +2,7 @@
   "ci_reserve_minutes": 21,
   "suites": {
     "smoke": {
-      "description": "Three-node baseline, a leader crash with its restart, connector counters across ingestor and emitter owner crashes, the recovery from an isolated follower's partition, endpoint intake on one node and through a three-node owner crash, the lifetimes workloads through a three-node owner crash, every state inspection family read through a partitioned three-node owner crash, the Python binding through graceful stop, crash and restart, and the rolling node-settings changes: a relay receive bound rolled across every node, a parameter change a returning node adopts and one applied live under load, and a node refused over a prerequisite",
+      "description": "Three-node baseline, a leader crash with its restart, connector counters across ingestor and emitter owner crashes, the recovery from an isolated follower's partition, endpoint intake on one node and through a three-node owner crash, the lifetimes workloads through a three-node owner crash, every state inspection family read through a partitioned three-node owner crash, the Python binding through graceful stop, crash and restart, the rolling node-settings changes: a relay receive bound rolled across every node, a parameter change a returning node adopts and one applied live under load, and a node refused over a prerequisite, and node files reloaded on SIGHUP under load: unchanged files, interconnect credentials renewed from the run authority, and a key refused and then corrected",
       "entries": [
         {
           "id": "stateful-partitions-3-owner-crash",
@@ -33,6 +33,13 @@
           "shard": 1,
           "budget_minutes": 9,
           "run": ["partition-recovery", "--case", "follower"]
+        },
+        {
+          "id": "credential-renewal",
+          "shard": 1,
+          "budget_minutes": 8,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["credential-renewal"]
         },
         {
           "id": "endpoints-1",
@@ -659,6 +666,13 @@
           "shard": 14,
           "budget_minutes": 23,
           "run": ["repartition", "--partitioning", "inherited-group", "--growth", "sequential", "--fault", "holder-crash"]
+        },
+        {
+          "id": "credential-renewal",
+          "shard": 14,
+          "budget_minutes": 8,
+          "note": "budget estimated before the first CI measurement",
+          "run": ["credential-renewal"]
         },
         {
           "id": "binding-endpoints-1",
