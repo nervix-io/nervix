@@ -75,7 +75,7 @@ Feature: Native libraries a node loads before it serves
     Then within "30s" client "reader" observes a new publication of inferencer "running" for tenant "beta"
     When client "reader" executes these Plexus commands
       """
-      SHOW INFERENCER running STATE FORMAT JSON;
+      SHOW INFERENCER running STATE tensor_1 FORMAT JSON;
       """
     Then the last processor state counts 2 rows in 2 branches
     When these Plexus commands are executed on the server process

@@ -56,6 +56,8 @@ fn read(max_rows: u64) -> ReadProcessorStatePage {
         control_revision: 1,
         schema: SchemaFingerprint::from_digest([7; 32]),
         selection: StateInspectionBranchSelection::All,
+        table: None,
+        where_clause: None,
         partition_exclusions: None,
         after: None,
         max_rows,
@@ -103,6 +105,7 @@ fn pending_page() -> ProcessorStatePageDescriptor {
         offset: 3,
         last_branch: None,
         more: true,
+        examined_offsets: Vec::new(),
         runs: vec![
             run(ProcessorStateSection::Pending, 2),
             run(ProcessorStateSection::Pending, 1),
@@ -1589,6 +1592,7 @@ fn materialized_descriptor(generation: &MaterializedGeneration) -> MaterializedS
         offset: records,
         last_branch,
         more: false,
+        examined_offsets: Vec::new(),
     }
 }
 
@@ -1601,6 +1605,7 @@ fn materialized_read(max_rows: u64) -> ReadMaterializedStatePage {
         control_revision: 1,
         schema: SchemaFingerprint::from_digest([7; 32]),
         selection: StateInspectionBranchSelection::All,
+        where_clause: None,
         after: None,
         max_rows,
         max_bytes: 16 * 1024 * 1024,

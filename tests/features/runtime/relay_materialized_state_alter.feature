@@ -218,7 +218,7 @@ Feature: Altering relay materialized state
     Given client "inspection" is connected to node "node-1"
     When client "inspection" submits this Plexus command request
       """
-      SHOW RELAY events MATERIALIZED STATE FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record FORMAT JSON;
       """
     Then the typed inspection refuses the read with "not_materialized"
 

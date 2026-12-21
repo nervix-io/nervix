@@ -99,6 +99,34 @@ pub enum FrontendErrorKind {
     NodeScopeOutsideSelector,
     #[error("{found:?} is unavailable in a node selector. Use the node scope")]
     ScopeUnavailableInNodeSelector { found: FieldScope },
+    #[error("the state scope is available only in state table conditions")]
+    StateScopeOutsideStateTable,
+    #[error(
+        "{found:?} is unavailable in a state table condition. Use {}",
+        if *parametrized {
+            "partition, branch, or state"
+        } else {
+            "the state scope"
+        }
+    )]
+    ScopeUnavailableInStateTable {
+        found: FieldScope,
+        parametrized: bool,
+    },
+    #[error("{found} is unavailable on an unparametrized node. Use the state scope")]
+    UnparametrizedStateTableScope { found: &'static str },
+    #[error(
+        "bare field '{field}' is unavailable in a state table condition; use {}",
+        if *parametrized {
+            "partition, branch.<field>, or state.<column>"
+        } else {
+            "state.<column>"
+        }
+    )]
+    BareFieldUnavailableInStateTable {
+        field: FieldName,
+        parametrized: bool,
+    },
     #[error("INHERIT is not valid for set-only routes")]
     InheritInSetOnlyRoute,
     #[error("INVOKE is not valid for internal set-only routes")]
@@ -384,6 +412,9 @@ pub enum SemanticScopePolicy<'a> {
         namespace: &'a str,
     },
     NodeSelector,
+    StateTable {
+        parametrized: bool,
+    },
     Unavailable,
 }
 
@@ -403,6 +434,10 @@ impl<'a> SemanticScopePolicy<'a> {
         Self::WriteOnly { namespace }
     }
 
+    pub const fn state_table(parametrized: bool) -> Self {
+        Self::StateTable { parametrized }
+    }
+
     pub const fn unavailable() -> Self {
         Self::Unavailable
     }
@@ -411,9 +446,13 @@ impl<'a> SemanticScopePolicy<'a> {
         match self {
             Self::ReadWrite { read_namespace, .. } => Ok(read_namespace),
             Self::ReadOnly { namespace } => Ok(namespace),
-            Self::WriteOnly { .. } | Self::NodeSelector | Self::Unavailable => Err(
-                FrontendError::report(span, FrontendErrorKind::BareFieldReadUnavailable),
-            ),
+            Self::WriteOnly { .. }
+            | Self::NodeSelector
+            | Self::StateTable { .. }
+            | Self::Unavailable => Err(FrontendError::report(
+                span,
+                FrontendErrorKind::BareFieldReadUnavailable,
+            )),
         }
     }
 
@@ -423,9 +462,13 @@ impl<'a> SemanticScopePolicy<'a> {
                 write_namespace, ..
             } => Ok(write_namespace),
             Self::WriteOnly { namespace } => Ok(namespace),
-            Self::ReadOnly { .. } | Self::NodeSelector | Self::Unavailable => Err(
-                FrontendError::report(span, FrontendErrorKind::BareSetTargetUnavailable),
-            ),
+            Self::ReadOnly { .. }
+            | Self::NodeSelector
+            | Self::StateTable { .. }
+            | Self::Unavailable => Err(FrontendError::report(
+                span,
+                FrontendErrorKind::BareSetTargetUnavailable,
+            )),
         }
     }
 }
@@ -651,7 +694,8 @@ pub fn lower_parametrization(
                 | FieldScope::Payload
                 | FieldScope::PartialOutput
                 | FieldScope::Node
-                | FieldScope::Error => Err(FrontendError::report(
+                | FieldScope::Error
+                | FieldScope::State => Err(FrontendError::report(
                     span,
                     FrontendErrorKind::ScopeUnavailableDuringParametrization {
                         found: reference.scope.clone(),
@@ -1511,6 +1555,56 @@ pub(crate) fn lower_result(
             ModelLiteral::Null => Literal::Null,
         }),
         ModelExpression::Field(reference) => {
+            if let SemanticScopePolicy::StateTable { parametrized } = scope_policy {
+                let (relay, field) = match &reference.scope {
+                    FieldScope::Bare
+                        if reference.field.as_str().eq_ignore_ascii_case("partition") =>
+                    {
+                        if !parametrized {
+                            return Err(FrontendError::report(
+                                span,
+                                FrontendErrorKind::UnparametrizedStateTableScope {
+                                    found: "partition",
+                                },
+                            ));
+                        }
+                        ("partition".to_string(), "partition".to_string())
+                    }
+                    FieldScope::Bare => {
+                        return Err(FrontendError::report(
+                            span,
+                            FrontendErrorKind::BareFieldUnavailableInStateTable {
+                                field: reference.field.clone(),
+                                parametrized,
+                            },
+                        ));
+                    }
+                    FieldScope::Branch => {
+                        if !parametrized {
+                            return Err(FrontendError::report(
+                                span,
+                                FrontendErrorKind::UnparametrizedStateTableScope {
+                                    found: "branch",
+                                },
+                            ));
+                        }
+                        ("branch".to_string(), reference.field.as_str().to_string())
+                    }
+                    FieldScope::State => {
+                        ("state".to_string(), reference.field.as_str().to_string())
+                    }
+                    other => {
+                        return Err(FrontendError::report(
+                            span,
+                            FrontendErrorKind::ScopeUnavailableInStateTable {
+                                found: other.clone(),
+                                parametrized,
+                            },
+                        ));
+                    }
+                };
+                return Ok(spanned(Expr::FieldRef(FieldRef { relay, field }), span));
+            }
             if scope_policy == SemanticScopePolicy::NodeSelector
                 && reference.scope != FieldScope::Node
             {
@@ -1544,6 +1638,12 @@ pub(crate) fn lower_result(
                         ));
                     }
                     nervix_models::NODE_SCOPE.to_string()
+                }
+                FieldScope::State => {
+                    return Err(FrontendError::report(
+                        span,
+                        FrontendErrorKind::StateScopeOutsideStateTable,
+                    ));
                 }
             };
             Expr::FieldRef(FieldRef {

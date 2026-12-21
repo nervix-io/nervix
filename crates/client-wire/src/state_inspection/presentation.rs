@@ -151,8 +151,20 @@ impl StateInspection {
         }
         let page = match &self.result {
             StateInspectionResult::Page(page) => page,
-            StateInspectionResult::Rejected(reason) => {
-                output.put(format_args!("inspection refused: {}\n", reason.as_ref()))?;
+            StateInspectionResult::Table(table) => {
+                return state_table_text(table, output);
+            }
+            StateInspectionResult::Rejected(refusal) => {
+                match &refusal.detail {
+                    Some(detail) => output.put(format_args!(
+                        "inspection refused: {}: {detail}\n",
+                        refusal.reason.as_ref()
+                    ))?,
+                    None => output.put(format_args!(
+                        "inspection refused: {}\n",
+                        refusal.reason.as_ref()
+                    ))?,
+                }
                 return Ok(output);
             }
         };
@@ -170,60 +182,7 @@ impl StateInspection {
             output.put(format_args!("{}\n", super::wasm::binding_line(binding)))?;
         }
         for unit in &page.units {
-            let label = match unit.unit.kind() {
-                nervix_models::UnitKind::Single => "single".to_string(),
-                _ => unit.unit.label_suffix().trim_start().to_string(),
-            };
-            let replicas = unit
-                .replicas
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            output.put(format_args!(
-                "unit: {}\nowner: {}\nreplicas: {}\norigin: {} generation={} revision={} \
-                 stage={}\n",
-                label,
-                unit.owner,
-                replicas,
-                unit.origin.node,
-                unit.origin.generation,
-                unit.origin.revision,
-                unit.origin.stage.as_ref()
-            ))?;
-            if let Some(memory) = unit.counts.resident_memory {
-                output.put(format_args!(
-                    "private state bytes: {}\nshared memory held by node: {}\n",
-                    memory.private_bytes, memory.shared_input_bytes
-                ))?;
-            }
-            if let Some(state) = &unit.wasm {
-                let mut lines = super::wasm::wasm_unit_summary_lines(state);
-                lines.extend(super::wasm::entry_lines(state));
-                for line in lines {
-                    output.put(format_args!("{line}\n"))?;
-                }
-            }
-            for section in &unit.sections {
-                output.put(format_args!(
-                    "section: {} omitted_rows={}\n",
-                    section.name, section.omitted_rows
-                ))?;
-                for frame in &section.frames {
-                    let lines = frame
-                        .batch()
-                        .display_lines(&section.schema)
-                        .map_err(|error| {
-                            error.change_context(WireDecodeError::InvalidValue {
-                                field: "StateInspectionSection.frames",
-                                kind: "rows conforming to their schema",
-                            })
-                        })?;
-                    for line in lines {
-                        output.put(format_args!("{line}\n"))?;
-                    }
-                }
-            }
+            write_page_unit(unit, &mut output)?;
         }
         if let Some(continuation) = &page.continuation {
             output.put(format_args!("continuation: {continuation}\n"))?;
@@ -251,6 +210,138 @@ impl StateInspection {
         serialized.assured("the inspection serializer writes only valid JSON values");
         let text = String::from_utf8(output.bytes).assured("serde_json writes UTF-8 text");
         BoundedRendering::Within(text)
+    }
+}
+
+fn write_page_unit(
+    unit: &super::StateInspectionUnit,
+    output: &mut BoundedText,
+) -> Result<(), TextStop> {
+    let label = match unit.unit.kind() {
+        nervix_models::UnitKind::Single => "single".to_string(),
+        _ => unit.unit.label_suffix().trim_start().to_string(),
+    };
+    let replicas = unit
+        .replicas
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    output.put(format_args!(
+        "unit: {}\nowner: {}\nreplicas: {}\norigin: {} generation={} revision={} stage={}\n",
+        label,
+        unit.owner,
+        replicas,
+        unit.origin.node,
+        unit.origin.generation,
+        unit.origin.revision,
+        unit.origin.stage.as_ref()
+    ))?;
+    if let Some(memory) = unit.counts.resident_memory {
+        output.put(format_args!(
+            "private state bytes: {}\nshared memory held by node: {}\n",
+            memory.private_bytes, memory.shared_input_bytes
+        ))?;
+    }
+    if let Some(state) = &unit.wasm {
+        let mut lines = super::wasm::wasm_unit_summary_lines(state);
+        lines.extend(super::wasm::entry_lines(state));
+        for line in lines {
+            output.put(format_args!("{line}\n"))?;
+        }
+    }
+    for section in &unit.sections {
+        output.put(format_args!(
+            "section: {} omitted_rows={}\n",
+            section.name, section.omitted_rows
+        ))?;
+        for frame in &section.frames {
+            let lines = frame
+                .batch()
+                .display_lines(&section.schema)
+                .map_err(|error| {
+                    error.change_context(WireDecodeError::InvalidValue {
+                        field: "StateInspectionSection.frames",
+                        kind: "rows conforming to their schema",
+                    })
+                })?;
+            for line in lines {
+                output.put(format_args!("{line}\n"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn state_table_text(
+    table: &StateTablePage,
+    mut output: BoundedText,
+) -> Result<BoundedText, TextStop> {
+    let schema = table.row_schema();
+    output.put(format_args!(
+        "table: {}\nrows: {}\n",
+        table.table, table.rows
+    ))?;
+    let names = table
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let escaped = serde_json::to_string(&column.display_name())
+                .assured("serializing a column display name to JSON has no failing case");
+            (index, escaped)
+        })
+        .collect::<Vec<_>>();
+    for frame in &table.frames {
+        let batch = frame.batch();
+        batch.conform(&schema).map_err(|error| {
+            error.change_context(WireDecodeError::InvalidValue {
+                field: "StateTablePage.frames",
+                kind: "flat rows conforming to the state table columns",
+            })
+        })?;
+        for row in batch.rows() {
+            let line = crate::row_text::render_state_table_row(row, &names);
+            output.put(format_args!("{line}\n"))?;
+        }
+    }
+    if let Some(continuation) = &table.continuation {
+        output.put(format_args!("continuation: {continuation}\n"))?;
+    }
+    Ok(output)
+}
+
+struct StateTableColumnsJson<'a>(&'a [StateTableColumn]);
+
+impl Serialize for StateTableColumnsJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct ColumnJson<'a> {
+            scope: &'static str,
+            name: &'a nervix_models::FieldName,
+            display_name: String,
+            #[serde(rename = "type")]
+            ty: &'a nervix_models::ParseAsType,
+            optional: bool,
+            sensitive: bool,
+        }
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for column in self.0 {
+            let scope = match column.scope {
+                StateTableColumnScope::Partition => "partition",
+                StateTableColumnScope::Branch => "branch",
+                StateTableColumnScope::State => "state",
+            };
+            seq.serialize_element(&ColumnJson {
+                scope,
+                name: &column.field.name,
+                display_name: column.display_name(),
+                ty: &column.field.ty,
+                optional: column.field.optional,
+                sensitive: column.field.sensitive,
+            })?;
+        }
+        seq.end()
     }
 }
 
@@ -397,9 +488,20 @@ impl Serialize for StateInspection {
                     output.serialize_entry("wasm_binding", &super::wasm::BindingJson(binding))?;
                 }
             }
-            StateInspectionResult::Rejected(reason) => {
+            StateInspectionResult::Table(table) => {
+                output.serialize_entry("outcome", "table")?;
+                output.serialize_entry("table", &table.table)?;
+                output.serialize_entry("columns", &StateTableColumnsJson(&table.columns))?;
+                output.serialize_entry("frames", &table.frames)?;
+                output.serialize_entry("rows", &table.rows)?;
+                output.serialize_entry("continuation", &table.continuation)?;
+            }
+            StateInspectionResult::Rejected(refusal) => {
                 output.serialize_entry("outcome", "rejected")?;
-                output.serialize_entry("rejection", reason.as_ref())?;
+                output.serialize_entry("rejection", refusal.reason.as_ref())?;
+                if let Some(detail) = &refusal.detail {
+                    output.serialize_entry("detail", detail)?;
+                }
             }
         }
         output.end()
