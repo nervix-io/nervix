@@ -58,10 +58,16 @@ relocated_chain_rest=4
 relocated_chain_flood=400
 # The readings each branch of the direct window's source receives in a round's trickle, which takes
 # seconds to produce, and how many readings have to enter direct_input before the window moves: one
-# more than the sixteen batches the relay holds. The slow link takes three seconds to pass that many
-# batches on, so some of them are still on their way when the move begins.
+# more than the sixteen batches the relay holds. The slow link passes about one of these small batches
+# on every one to three seconds, so most of them are still on their way when the move begins.
 relocated_chain_trickle=200
 relocated_chain_trickle_entered=17
+# The entity gate deadline of the scenario's cluster. Over the slow link a relay hands on about one
+# small batch every one to three seconds, also while no move is under way, so a move that waits until
+# direct_input has handed on the sixteen batches it holds takes up to about a minute. The default of
+# thirty seconds would refuse such a move for the link's pace alone. Two minutes leave the move room
+# to finish, while a window that takes none of those batches in still holds the move up past them.
+relocated_chain_gate_deadline=2m
 relocated_chain_settle_bound=180
 # Where each part of a round runs, set by relocated_chain_choose_nodes.
 relocated_chain_source_node=''
@@ -437,6 +443,9 @@ run_relocated_chain() {
     phase 'relocated chain: install and place the graph'
     failure_category=product
     relocated_chain_choose_nodes "${case_dir}"
+    cli_command "ALTER CLUSTER SET ENTITY_GATE_DEADLINE = ${relocated_chain_gate_deadline};" \
+        >"${case_dir}/gate-deadline.txt" 2>&1 \
+        || relocated_chain_fail product "ENTITY_GATE_DEADLINE could not be set to ${relocated_chain_gate_deadline}; see relocated-chain/gate-deadline.txt"
     cli_command "CREATE UNPACED DOMAIN ${relocated_chain_domain};" >"${case_dir}/create-domain.txt" 2>&1
     cp "${script_dir}/fixtures/relocated-chain.plexus" "${artifact_dir}/fixtures/relocated-chain.plexus"
     relocated_chain_cli "$(<"${artifact_dir}/fixtures/relocated-chain.plexus")" \

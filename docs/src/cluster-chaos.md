@@ -3736,7 +3736,12 @@ The sources, their relays and the junction run on one of the other nodes, and th
 last one. The link from the first to the last carries the `delay` profile of [Link
 Degradation](#link-degradation) through every round, so a reading arrives 180 ms after it was sent.
 The run proves the delay with a ping before and after it installs the fault. The leader reaches both
-nodes at full speed, so a move is under way while readings still cross that link.
+nodes at full speed, so a move is under way while readings still cross that link. Over that link a
+relay hands on about one small batch every one to three seconds, also while no move is under way,
+so a move that waits until the window's relay has handed on everything it holds can take about a
+minute. The run therefore sets `ENTITY_GATE_DEADLINE` to two minutes for its cluster: the link's pace
+alone refuses no move, while a window that takes none of those batches in still holds its move up
+past the deadline.
 
 Each of four rounds starts there, with `chain_collected` beside the junction in the first and third
 round and beside the window in the others. A round then takes five steps:
