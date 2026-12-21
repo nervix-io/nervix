@@ -4,7 +4,7 @@
 
 A running graph holds state: the latest row of every branch of a materialized relay, the keys a
 deduplicator remembers, the rows a window retains, the rows a reorderer holds back, the records a
-correlator waits to match, the tensors an inferencer carries and the checkpoints of a WASM guest.
+correlator waits to match, the named state an inferencer carries and the checkpoints of a WASM guest.
 State inspection lets an operator and a program read that state while the graph runs. One family
 of Plexus statements, `SHOW <kind> <name> [MATERIALIZED] STATE`, reads it. A complete read has a
 typed `StateInspection` value. WASM state reaches the reader as records while the command runs.
@@ -83,7 +83,7 @@ state, and `SHOW OPERATIONS` for its waiting operations, both with no domain and
 | `SHOW REORDERER ... STATE <table>` | The rows each route of a branch holds back | `pending` |
 | `SHOW CORRELATOR ... STATE <table>` | The records each side of a branch waits to match | `left`, `right` |
 | `SHOW WINDOW PROCESSOR ... STATE <table>` | The inputs and metadata each branch's window retains | `rows`, `header`, `accumulators` |
-| `SHOW INFERENCER ... STATE <table>` | The `STATE` headers and tensors each branch carries | `header`, then `tensor_1` onwards in `STATE` declaration order |
+| `SHOW INFERENCER ... STATE <table>` | The record of state schema fields each branch carries | `header`; `state`, one row per branch with one typed column per state field |
 | `SHOW WASM PROCESSOR ... STATE` | The committed guest-state facts and the guest's description of each checkpoint | None: typed WASM facts on `StateInspectionPage` |
 | `DESCRIBE LICENSE` | The published licensing policy | `summary`, `capabilities`, `transitions` (`StateInspectionPage`) |
 | `SHOW OPERATIONS` | The requests for an operation that still wait, and what each waits for | `operations`, `waits` (`StateInspectionPage`) |
@@ -177,7 +177,7 @@ The whole read, every unit and page included, runs under the serving node's
 | Materialized relay | Shared Arrow views of the unit's materialized rows, captured under the relay's assignment barrier; a stopped domain's stored state | One row per branch group | The rows' logical payload bytes | The committed control revision, the schema, every captured source lifetime and row watermark (the cut fingerprint), and the last branch and offset |
 | Deduplicator | One immutable published generation per selected branch, with expired keys excluded at one domain-clock reading | Remembered keys | The key values and their `seen_at` timestamps | Each branch's publication and visible expiry prefix |
 | Window processor | One immutable published generation per selected branch | Retained inputs only | The `MAX STATE SIZE` charge of the retained state | Each branch's publication and lifetime |
-| Inferencer | The tensor generation each selected branch published | Tensor rows only | The declared tensors' bytes of each selected branch | The publication cut, the owner incarnations, the committed revision and the selector |
+| Inferencer | The record generation each selected branch published | `state` rows only | The declared fields' bytes of each selected branch | The publication cut, the owner incarnations, the committed revision and the selector |
 | Reorderer | A bounded copy of what the branch task held at the end of its last event | Held rows, once per route that holds them | The logical Arrow bytes each route charges against `MAX BATCH SIZE` | Every read branch's lifetime and the events it handled |
 | Correlator | A bounded copy of what the branch task held at the end of its last event | Pending records of both sides | The batches the pending records keep alive, each counted once | As for a reorderer |
 | WASM processor | The unit's committed guest-state lifetimes, latest reset, recoveries and checkpoint samples, and a scratch render of each returned checkpoint | None: `LIMIT` counts branch entries, `branches` counts the selected branches and `rows` is zero | Zero | The committed control revision the read was planned at |
@@ -329,7 +329,7 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | Reason | When the read is refused | What a reader does |
 | --- | --- | --- |
 | `unknown_entity` | The domain or the entity of that kind is not in the committed schedule | Check the name and the active domain |
-| `not_materialized` | The relay has no materialized state, or the inferencer declares no `STATE` | Read a stateful entity |
+| `not_materialized` | The relay has no materialized state, or the inferencer declares no `STATE SCHEMA` | Read a stateful entity |
 | `invalid_selection` | The selector does not fit the entity's parametrization, or a branch key is incomplete or mistyped | Write a selector its key schema admits |
 | `invalid_limit` | `LIMIT` exceeds the serving node's row bound or the session's collection bound | Ask for fewer rows |
 | `stale_continuation` | The continuation does not open for this read (it was changed, shortened, sealed for another read or under a secret replaced since) or any of its fences changed, or a change committed between planning the read and the owner's answer | Start a new read |
@@ -375,7 +375,7 @@ the attempt needed, and reads again within the read's deadline.
 A receiving coordinator admits a page's memory one step ahead of what spends it: the descriptor's
 length first, then everything the bodies take, before it reads a body. Processor pages charge for
 the selected column buffers, the views and indices that gather them, and the stored run records that
-name their branches. Inferencer pages size their column builders for the accepted tensors and
+name their branches. Inferencer pages size their column builders for the accepted records and
 headers. Materialized pages charge a requested key catalog by its representation and set aside,
 for each selected row, what encoding that row into the page's container adds; their receiver admits
 the container's length and what opening a container of the layout the descriptor declares takes,
@@ -422,9 +422,9 @@ schedule's output schemas for any result conversion whose type comes from the as
 - A field declared sensitive, and a sensitive field of a branch key, is a redacted cell in every
   read, local or remote; text renders it as `"<masked>"`.
 - A value derived from a sensitive field is redacted like it: a deduplicator key expression, a
-  reorderer order key or a window argument that reads one. An inferencer's whole `values` cell is
-  redacted when any input or branch-key field is sensitive, while port names, shapes and lifecycle
-  facts stay visible.
+  reorderer order key or a window argument that reads one. An inferencer's state field declared
+  sensitive is a redacted cell, and every state field's cell is redacted when any input or
+  branch-key field is sensitive, while the lifecycle facts of its `header` stay visible.
 - The columns an inspection adds, watermarks, sequences, arrival and deadline times and the metadata
   sections' facts, are not sensitive by construction.
 - A selector's key values stay in the statement: the read keeps only their fingerprint.
@@ -460,13 +460,13 @@ and its validation; [Rust WASM Guest SDK](./wasm-guest-sdk.md#describing-state) 
 
 A summary asks the owner for counts with a zero-row page. `DESCRIBE RELAY` for a materialized relay,
 `DESCRIBE DEDUPLICATOR`, `DESCRIBE REORDERER`, `DESCRIBE CORRELATOR` and `DESCRIBE WINDOW PROCESSOR`
-report each execution unit's `branches:`, row or key count and `state bytes:`. Resident
-counts appear as `private state bytes:` and `shared memory held by node:`. An inferencer reports
-its native tensor footprint as `private state bytes:`. A unit whose owner
-cannot answer reports the typed refusal in place of each count, as in
-`rows: unavailable (owner_unavailable)`. `DESCRIBE INFERENCER` reports each unit's published
-branches, bytes and persistence progress from its owner's typed summary, and a unit whose owner
-cannot answer reports the same typed refusal in place of each of them, as in
+report each execution unit's `branches:`, row or key count and `state bytes:`. Resident counts
+appear as `private state bytes:` and `shared memory held by node:`. An inferencer reports its native
+tensor footprint as `private state bytes:`. A unit whose owner cannot answer reports the typed
+refusal in place of each count, as in `rows: unavailable (owner_unavailable)`. `DESCRIBE INFERENCER`
+reports each unit's published branches, bytes, loaded model sessions with the native memory they
+hold, and persistence progress from its owner's typed summary, and a unit whose owner cannot answer
+reports the same typed refusal in place of each of them, as in
 `branches: unavailable (owner_unavailable)`. The processor summaries prefix a partitioned unit's
 lines with its partition, as in `partition 1 rows: 1`, and the materialized relay summary with the
 label of its placement line, as in `partition 1: rows: 1`. `DESCRIBE WASM PROCESSOR` reports the
@@ -538,7 +538,7 @@ A read does not provide:
 - a snapshot across requests, a cursor cache or a page history: a changed cut refuses a resume;
 - a WASM description fresher than the committed checkpoint, or any guest-state value;
 - inferencer header progress as a fence: persistence and replica progress may advance while the
-  tensors stay fixed;
+  record stays fixed;
 - metrics of its own: the command's typed outcome, its `debug` diagnostics and the `DESCRIBE`
   summaries are its observability;
 - state no statement reads yet: the lifecycle of a parametrizer's branches (which branches exist,

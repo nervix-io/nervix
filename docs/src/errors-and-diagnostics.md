@@ -603,10 +603,12 @@ reported as a typed `ConstructionAlterationError` beneath the alteration's own c
 the route's relay for an ingestor. An emitter's `SET ON CONFLICT` keeps the destination's typed
 conflict-clause error beneath a context naming its entity, since the clause is checked against the
 stored `VALUES` mapping where the alteration applies.
-A Pulsar subscription `TYPE` that reads through one consumer with more than one instance is the
-registry's typed `ConnectorDeclarationIssue::PulsarSingleConsumerType`, which `CREATE` and every
-alteration reach through the same ingestor validation, so `SET TYPE` and `SET FROM` also leave the
-stored definition unchanged.
+A fixed count above one beside a Pulsar subscription `TYPE` that reads through one consumer is the
+vocabulary's typed `UnmetInstancingRequirement`, which names the entity, the count, the types the
+`PULSAR TOPIC` declaration requires for it and the type the statement writes. The grammar raises it
+on a statement it reads whole, a `CREATE` or a `SET FROM`, and the registry raises it beneath
+`IngestorInstancingError::Requirement` for an alteration of one part, such as `SET TYPE`, so every
+alteration leaves the stored definition unchanged.
 An input, route, or dependency operation
 that junctions, deduplicators, reorderers, and reingestors share is reported in the altered
 processor's own error where it is detected, so the report begins at the failure rather than at a
@@ -1043,9 +1045,11 @@ Deadline failures are infrastructure outcomes and leave pending rows on the host
 they do not become definite record rejections.
 
 An HTTP request attempt that fails is an `HttpAttemptError`, owned by the HTTP emitter: a timeout, a
-DNS, connection, TLS, send or response-header failure, an invalid destination, a declared proxy that
-could not be reached, a tunnel request the proxy did not answer or refused with its status, or a
-retryable or authentication status with its number. A failure to reach the proxy keeps its own DNS,
+DNS, connection, TLS, send or response-header failure, a response body the statement's arms test that
+broke off or stayed silent for `idle_timeout_ms`, an invalid destination, a declared proxy that
+could not be reached, a tunnel request the proxy did not answer or refused with its status, an answer
+whose arms' programs the node could not run as it stops, or an answer the arms call `RETRY` or
+`MISCONFIGURED`, with its status and the service's own code where an arm takes one from the body. A failure to reach the proxy keeps its own DNS,
 connection or TLS failure beneath `HttpAttemptError::Proxy`. The emitter keeps the resolver's
 `DnsLookupError`, hyper's error for an exchange or a response head hyper could not complete, the
 socket or TLS error, rustls's refusal of a host no certificate can name, or the
@@ -1054,14 +1058,26 @@ the context beneath it, and attaches the description of the whole chain, such as
 `HTTP TLS handshake failed: invalid peer certificate: UnknownIssuer`, to its publish failure. The
 emitter reports that description as its transient error and runtime event for as long as the
 request stays pending, which `DESCRIBE EMITTER` shows. It names the status or the cause of the
-connection and never the target, a redirect's `Location`, a header value, a credential, the
-proxy's credentials or a body. A status its statement's `ON RESPONSE` arms call `MISCONFIGURED`
-is an attempt failure too, `HTTP endpoint answered with misconfigured status <status>`, reported
-as the emitter's misconfiguration. A status the arms refuse is not an attempt failure: it is a
+connection, with the code an arm takes from the body, and never the target, a redirect's `Location`,
+a header value, a credential, the proxy's credentials or any other part of a body. An answer its
+statement's `ON RESPONSE` arms call `MISCONFIGURED` is an attempt failure too, `HTTP endpoint answered
+with misconfigured status <status>`, followed by `and code '<code>'` where the arm has one, reported
+as the emitter's misconfiguration. An answer the arms refuse is not an attempt failure: it is a
 record rejection with class `refused`, or `destination_limit` for `REFUSED AS DESTINATION LIMIT`,
-operation `publish` and its numeric status as `error.external_code`, whatever the status is, a
-`2xx` or a redirect its client does not follow included. A connection or TLS failure never
-reaches the arms.
+operation `publish`, and the service's own code from the body, or else the numeric status, as
+`error.external_code`, whatever the status is, a `2xx` or a redirect its client does not follow
+included. A connection or TLS failure never reaches the arms.
+
+An answer whose body the arms test but cannot read is a record rejection too, of the operation
+`publish` with the status as `error.external_code`: class `limit` for a body above the statement's
+`MAX RESPONSE SIZE`, as in `HTTP endpoint answered with status 200 and a body above MAX RESPONSE SIZE
+64KiB`, and class `codec` for one that is not one value of its `RESPONSE FORMAT`, whose message ends
+with the `JaqFormatError` that says why, as in `HTTP endpoint answered with status 200 and a body
+RESPONSE FORMAT JSON cannot read: failed to decode JSON payload`. A `WHERE JAQ` matcher or `CODE JAQ`
+program that fails on a body is no error: the matcher does not match, and the answer keeps its status
+as its code. A program that does not compile is refused at `CREATE` and `ALTER` as
+`InvalidHttpEmitterResponseProgram` or `InvalidHttpIngestorResponseProgram`, naming the clause and the
+arm above the program's own `JaqProgramError`.
 
 A declared header the HTTP emitter cannot carry once its client secrets are rendered, or one beyond
 the cluster's header limits when it opens, is an `InvalidDeclaredHeader` beneath
@@ -1179,14 +1195,13 @@ than `max_message_size` is a `RabbitMqRecordError`, owned by the RabbitMQ emitte
 body size and the limit as typed fields and becomes a record rejection of that message with class
 `destination_limit` and operation `publish`, reaching every member of a batch message. Its close
 carries the 406 of every failed precondition, so the declared reply text is what identifies it. A
-close with 403 or 404 fails the attempt as a misconfiguration, which the emitter retries after its
-policy's `MAX`. Any other close, a
-lost connection, and a close whose reason never arrives fail the attempt as an infrastructure
-failure, which the emitter retries on its backoff. A write the broker answered keeps that
-`BrokerAnswer` as its typed cause, and `DESCRIBE EMITTER` shows it, such as `RABBITMQ answered 403:
-ACCESS_REFUSED - write access to exchange 'events' in vhost '/' refused for user 'orders'`. A write no
-broker answered, such as one whose connection was lost, keeps Lapin's error, typed, as the
-attachment `DESCRIBE EMITTER` shows.
+close with 403 or 404 fails the attempt as a misconfiguration, which the emitter retries on its
+growing retry cadence. Any other close, a lost connection, and a close whose reason never arrives
+fail the attempt as an infrastructure failure, which the emitter retries on its backoff. A write the
+broker answered keeps that `BrokerAnswer` as its typed cause, and `DESCRIBE EMITTER` shows it, such
+as `RABBITMQ answered 403: ACCESS_REFUSED - write access to exchange 'events' in vhost '/' refused
+for user 'orders'`. A write no broker answered, such as one whose connection was lost, keeps Lapin's
+error, typed, as the attachment `DESCRIBE EMITTER` shows.
 
 A message the broker returns unrouted under `MANDATORY`, carried by a publisher confirm under `ACK` or
 before the round trip that ends a `NO ACK` write, is a record rejection with class `refused` and
@@ -2190,10 +2205,13 @@ and code site. It preserves the `ort::logging` tracing target and the `ort` span
 location. Native diagnostic text may contain tensor values, so it never enters the log, including
 under trace logging; this projection applies to model inspection and both execution modes.
 
-Stateful inferencer validation names the inferencer and offending port when a declaration repeats
-a port, uses a non-fixed state axis, mixes `BATCH` with `STATE`, or supplies an `INITIAL` expression
-that reads fields, is nondeterministic, or has the wrong type, shape or nullability. Model binding
-validation checks both ports of each state pair and requires complete input and output coverage.
+Stateful inferencer validation names the inferencer and the offending field or port when the state
+schema is missing or declares an `OPTIONAL` or non-`F32` field, when `INITIALIZE` or `SAVE` leaves
+a field unset, sets one twice or names one the schema does not declare, when a field is read by no
+model input or by several, when a declared port's tensor type differs from its field's, when a
+declaration repeats a port or mixes `BATCH` with state, or when an `INITIALIZE` value reads fields,
+is nondeterministic, or has the wrong type, shape or nullability. Model binding validation checks
+every state port against the model and requires complete input and output coverage.
 These are configuration refusals before activation.
 
 Every inferencer runs its model at admission. It offers its own failures to its own error arms,
@@ -2536,8 +2554,9 @@ report. A route's arms may inspect the eligible original input, its captured mat
 snapshot, and an all-optional `partial_output` of construction completed before failure; a node's
 own arms, which receive the failures before any route, read no `partial_output`. The scope's
 `error.payload`, an optional `SENSITIVE` `BYTES` value, holds the bytes a transport payload's codec
-refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT`
-refused, and is null for every other error; only an ingestor's own arms
+refused (the value that failed, for a payload read value by value), those of a payload its `RATE
+LIMIT` refused, or the body of an HTTP poll's answer its `ON RESPONSE` arms refuse or cannot read,
+and is null for every other error; only an ingestor's own arms
 receive such a payload, and the ingestor copies the bytes only while one of them reads the field.
 The optional `error.retry_after` is a `DURATION` when the failure says how long to wait before
 trying again. A `THROTTLED` rate-limit error fills it from the allowance engine's next admission
@@ -2583,8 +2602,8 @@ What each failure gets:
 | An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `CORRELATE WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
 | A window result's calculation fails, for example by dividing by zero | `evaluation` |
 | Nervix cannot build the output row or batch of a window result | `internal` |
-| A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write | `codec` |
-| A record over `MAX SIZE`, a payload over a `RATE LIMIT` clause's `BURST`, a window row its retention bound cannot admit, a WASM guest that exhausts `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` | `limit` |
+| A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write, an HTTP answer whose body is not in the `RESPONSE FORMAT` its `ON RESPONSE` arms read | `codec` |
+| A record over `MAX SIZE`, a payload over a `RATE LIMIT` clause's `BURST`, a window row its retention bound cannot admit, a WASM guest that exhausts `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS`, an HTTP answer whose body is larger than its `ON RESPONSE` arms read | `limit` |
 | A record larger than its destination can take, whether the destination answered so or the connector found it before sending: a broker's largest message or packet, a request body over what the server accepts (HTTP `413`), a document over the server's document limit, more message attributes than the destination carries | `destination_limit` |
 | A required field left unset, a value a connector or an admission check refuses, a mapped value its row store does not hold | `validation` |
 | A destination that refuses a record, a model that refuses a row, a guest's declared message error, an emitter publish that fails for good | `refused` |
@@ -2609,7 +2628,9 @@ shutdown deadline is `interrupted`, the rows an emitter still holds when its `GI
 passes are `unavailable`, and a broken invariant of the emitter's own bookkeeping is `internal`. An
 error that arrives with no row, at a node's own arms, carries a class the step that failed names: a
 decode rejection is `codec`, a payload over a `RATE LIMIT` burst is `limit`, a failed `RATE LIMIT`
-measure is `evaluation`. A batch failure, which names no row and reaches no arm, carries a class
+measure is `evaluation`, and an HTTP poll is `refused` or `destination_limit` where an `ON RESPONSE`
+arm refuses its answer, and `limit` or `codec` where the arms cannot read the answer's body. A batch
+failure, which names no row and reaches no arm, carries a class
 too: a batch failure an emitter's connector reports itself carries the class the connector names.
 When an error arm fails, the event that reports the failure carries the class and node of the error
 the arm could not handle.
@@ -2642,10 +2663,13 @@ a SQLSTATE, an HTTP status, a broker's error name or reason code. Each emitter e
 declaration states which code space it fills and the form a code takes there, and the [capability
 matrix](./connector-capabilities.md) renders it per entity. The connector takes the code from the
 typed answer it classified, never from message text, so a row refused by its destination and a row
-given up after a failed attempt carry the code of that answer. A refusal Nervix or the connector's
+given up after a failed attempt carry the code of that answer. The one exception is written by the
+user: an HTTP request's `CODE JAQ` program selects the service's own code, of at most 128 bytes, from
+the answer's body. A refusal Nervix or the connector's
 client made before the outside system answered, such as a record over a limit the client checks
 itself, a failure that got no answer, and every entity whose destination answers with no code of
-its own leave the field null. No code space quotes a row's values.
+its own leave the field null. No code space quotes a row's values, so a `CODE JAQ` program must select
+the service's code and never a value of the record that the service sends back.
 `StructuredMessageError::scope_arrow_schema` is the one definition of the `error` scope that both
 the registry's validation and the runtime's compiled error programs read.
 
@@ -2808,8 +2832,17 @@ the body it read whole within `MAX BODY SIZE`. The host offers it to the ingesto
 as a message error of operation `poll` whose message renders the whole chain once, such as
 `refused poll: the source of the HTTP ingestor refused its poll: HTTP ingestor returned status 404
 Not Found`, with the body as `error.payload` only while an arm reads that field and a null
-`error.payload` where the body was larger than the bound or could not be read. Nothing of the
+`error.payload` where the body was larger than the bound or could not be read. Where the arm takes
+the service's own code from the body, that is the `error.external_code` instead. Nothing of the
 answer enters the graph, and the next poll runs on schedule.
+
+An answer whose body the arms [test](./ingestors.md#http-poll-response-bodies) but cannot read ends the
+poll the same way, beneath `IngestorError::Unjudged` and with the status as its code: class `limit`
+above `HttpRequestIngestorError::ResponseTooLarge`, with a null `error.payload`, for a body larger than
+`MAX BODY SIZE`, and class `codec` above the `JaqFormatError` that says why, with the body as
+`error.payload`, for one that is not one value of the statement's `RESPONSE FORMAT`. Its message is
+such as `refused poll: the HTTP ingestor cannot read the answer its arms judge: failed to decode JSON
+payload`. A poll whose programs the node could not run as it stops fails as a transient read instead.
 
 ### Emitter And Emitter Rejections
 
@@ -2908,10 +2941,15 @@ instead of rebuilding the TLS failure from text. Native-root loading remains the
 diagnostic; its bundled roots still permit client construction when the native store is empty.
 
 An HTTP polling request whose response exceeds `MAX BODY SIZE` fails that poll with a typed
-`ResponseTooLarge` cause. DNS, connection, TLS, response-body and timeout failures retain their
-typed transport causes with the request URL removed. A non-`2xx` answer, a redirect the client
-does not follow included, reports its numeric status without target, `Location` or header values.
-The ingestor host reports the failed poll and may poll again on its next cadence.
+`ResponseTooLarge` cause where no `ON RESPONSE` arm tests the body; where one does, the poll raises
+a `limit` error on the ingestor's own error arms instead. DNS, connection, TLS, response-body and
+timeout failures retain their typed transport causes with the request URL removed. An answer the
+ingestor's arms call `RETRY` or `MISCONFIGURED`, a redirect the client does not follow included,
+fails the poll and reports its numeric status, with any code an arm takes from the body, without
+target, `Location` or header values. An answer they refuse raises a `refused` or
+`destination_limit` error with the operation `poll` on the ingestor's own error arms, as
+[HTTP Poll Responses](ingestors.md#http-poll-responses) describes. The ingestor host reports a
+failed poll and may poll again on its next cadence.
 
 An HTTP emitter's request head is checked when its statement is: `CREATE` and `ALTER` refuse a
 method, a path or a declared header no request can carry, naming the emitter and never quoting a
@@ -2923,19 +2961,25 @@ record with the `encode` operation when a flush releases it. An admitted request
 source record and the materialized state its batch was admitted with until it completes, so every
 rejection of it gives the handler the same input, state and attempted codec record.
 
-An HTTP endpoint's complete final `2xx` headers deliver the record. Other `3xx`/`4xx` statuses,
-except `401`, `403`, `407`, `408`, `425` and `429` and a redirect the client follows, reject only
-their record with class `refused` and operation `publish`; `101` has the same outcome. The rejection message includes the numeric
-status but no destination, headers or body. The exception statuses and `5xx` keep the
-request pending. `403` reports the permission refusal as a misconfiguration. `401` and `407`
-report transient authentication failures with their status. DNS, connection, TLS, timeout, malformed or oversized response
-headers, invalid final framing, loss before complete final headers, and a declared proxy that
-cannot be reached or refuses its tunnel are infrastructure failures as well. The connector reports
-them without a request URL or sensitive response value. The emitter
-host owns their retry schedule and keeps the prepared request and ACK lease while they are pending.
-A valid `Retry-After` on a transient status can only lengthen that schedule, and only up to the
-retry policy's `MAX`: it never turns a delivered or rejected record into a retry, and an invalid one
-is ignored rather than reported.
+An HTTP emitter judges every complete final head by its statement's `ON RESPONSE` arms and holds no
+status table of its own, as
+[HTTP Emitter Architecture](http-emitter-architecture.md#outcomes-retry-and-acknowledgements)
+describes. An answer the arms call `OK` delivers the record. One they call `REFUSED` or
+`REFUSED AS DESTINATION LIMIT`, a redirect the client does not follow included, rejects only its
+record with class `refused` or `destination_limit` and operation `publish`, and a body an arm tests
+that is above `MAX RESPONSE SIZE` or not one value of `RESPONSE FORMAT` rejects it with class
+`limit` or `codec`. The rejection message includes the numeric status but no destination, headers
+or body, and `error.external_code` carries the code an arm took from the body, or else the status.
+An answer the arms call `RETRY` or `MISCONFIGURED` keeps the request pending and reports its status
+with any such code, as a transient failure or as a misconfiguration. DNS, connection, TLS, timeout,
+malformed or oversized response headers, invalid final framing, loss before complete final headers,
+a body an arm tests that breaks off or outlasts its deadlines, and a declared proxy that cannot be
+reached or refuses its tunnel are infrastructure failures as well. The connector reports them
+without a request URL or sensitive response value. The emitter host owns their retry schedule and
+keeps the prepared request and ACK lease while they are pending. A valid `Retry-After` on an answer
+the arms call `RETRY` can only lengthen that schedule, and only up to the retry policy's `MAX`: it
+never turns a delivered or rejected record into a retry, an answer the arms call `MISCONFIGURED`
+ignores it, and an invalid one is ignored rather than reported.
 
 A batch container that cannot be produced keeps its `BatchContainerError` report in the packing
 outcome until the emitter builds the message error of each member. That message error is a fixed
@@ -4685,7 +4729,10 @@ different unit identity. A WASM reset whose selected local unit has no superviso
 `UnitUnavailable` with that unit; cleanup still reaches the other selected units and owners.
 
 The registry owns typed `IngestorInstancingError` causes for unsupported instancing, missing or
-different construction partition structures and Kafka's required domain-offset mode. The
+different construction partition structures, and an instancing form written without the option
+choices its entity declares the form needs, such as Kafka's domain-owned offsets for
+`INSTANCES PER TRANSPORT PARTITION` or a Pulsar subscription type that more than one consumer reads
+for a fixed count above one. The
 surrounding report identifies the domain and ingestor. Correct the declaration before activation.
 A count change uses the ownership-handoff preparation boundary to preserve the offset lifetime.
 Start planning separately validates the complete resolved unit declaration.

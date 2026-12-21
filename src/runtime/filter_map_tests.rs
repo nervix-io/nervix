@@ -1059,17 +1059,28 @@ async fn emitter_invocations_run_after_set_for_selected_rows_and_append_headers(
         .collect::<Vec<_>>();
     let batch = RelayRecordBatch::from_messages(input_schema, messages).expect("batch must build");
 
-    let plan = plan_emitter_filter_map_batch(
-        &Executor::default(),
-        &SharedRemoteAckTiming::default(),
-        &emitter.name,
+    let execution_now = Timestamp::from_unix_nanos(1);
+    let executed = execute_emitter_filter_map(
+        ProgramRun {
+            executor: &Executor::default(),
+            now: execution_now,
+            ack_timing: &SharedRemoteAckTiming::default(),
+        },
         &program,
-        batch,
-        Timestamp::from_unix_nanos(1),
+        &batch,
         &HashMap::default(),
     )
     .await
     .expect("emitter filter-map must execute");
+    let plan = settle_emitter_filter_map(
+        &emitter.name,
+        &program,
+        batch,
+        executed,
+        execution_now,
+        &HashMap::default(),
+    )
+    .expect("emitter filter-map must settle");
 
     let output = plan
         .batch

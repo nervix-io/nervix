@@ -166,8 +166,9 @@ owns creation and cursor retention.
 
 A Pulsar subscription's type is a required typed field of the subscription, with no default: a
 statement writes one of its four variants, and neither a Model nor a plan can leave the choice to
-the driver. The registry, not the type, refuses a single-consumer variant with more than one
-instance, because that rule holds only until partitioning defines instances for these types.
+the driver. The type carries no instance count: the `PULSAR TOPIC` declaration states that a fixed
+count above one requires a variant more than one consumer reads, and the grammar, completion, the
+visual draft and the registry read that one declaration.
 
 The Pulsar emitter's running publishing choice keeps related state together: the `NO ACK` variant
 owns its pending receipt futures and an optional first driver failure; the `ACK` variant owns its
@@ -360,11 +361,14 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX SUM DECML` archive signature identifies the current Model layout. It keeps
-the ordered `ON RESPONSE` arms and required `ANY` action of HTTP poll ingestors and emitters.
+The registry's `NERVIX DEC BODYR` archive signature identifies the current Model layout. It keeps
+the ordered `ON RESPONSE` arms of HTTP poll ingestors and emitters, each with its body condition and
+code program, the `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required
+`ANY` action.
 Expressions carry the conversion function and its optional written type, and a call of `SUM`,
 `AVG`, `sum` or `mean` its optional written result type, including in statements preserved by
-transactions. The layout also carries
+transactions. The layout also carries an inferencer's state declaration and the
+`INPUTS` bindings that read a state field whole,
 the shared and per-use client settings blocks and the order of entries in each block,
 the optional positive `MAX REQUESTS` count on `HTTP` and `CLICKHOUSE` clients,
 the `parametrizer` kind with its required positive branch maximum, that union, a
@@ -396,8 +400,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_dc2029d980d4c977_` keyspaces and `ClusterState`
-metadata encoding 104 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_9e1dd06d1bc9fb8c_` keyspaces and `ClusterState`
+metadata encoding 108 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,

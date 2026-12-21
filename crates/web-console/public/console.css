@@ -3487,7 +3487,8 @@ button {
 .create-correlator-match,
 .create-correlator-left-timeout,
 .create-correlator-right-timeout,
-.create-inferencer-state-initial,
+.create-inferencer-state-initialize,
+.create-inferencer-input-source,
 .create-inferencer-working-memory,
 .create-wasm-rejected-state {
   display: flex;
@@ -3512,7 +3513,8 @@ button {
 .create-correlator-right-timeout legend,
 .create-window-aggregate-references legend,
 .create-correlator-route-references legend,
-.create-inferencer-state-initial legend,
+.create-inferencer-state-initialize legend,
+.create-inferencer-input-source legend,
 .create-inferencer-working-memory legend,
 .create-wasm-rejected-state legend,
 .create-generator-route-references legend,
@@ -3595,7 +3597,7 @@ button {
 .create-processor-route-list,
 .create-processor-route-actions,
 .create-inferencer-input-list,
-.create-inferencer-state-list,
+.create-inferencer-state-field-list,
 .create-inferencer-output-list,
 .create-inferencer-tensor-actions,
 .create-inferencer-generated,

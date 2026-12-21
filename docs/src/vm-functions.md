@@ -1531,7 +1531,8 @@ Histogram buckets are not charged, as the reference
 A branch task marks its window dirty after every admission and every emission that changes it. It
 publishes an immutable generation through an `ArcSwap` on these occasions:
 
-- at each replication poll, while the window is dirty
+- when it first changes after a publication, no sooner than one `--runtime-state-publication-interval`
+  after the previous publication request
 - before an ownership-handoff checkpoint
 - when the branch stops
 

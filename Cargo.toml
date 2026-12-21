@@ -296,6 +296,14 @@ uuid = { workspace = true, features = ["v7"] }
 webpki-roots = { workspace = true }
 zeroize = { workspace = true }
 
+# ONNX Runtime and the server's other C libraries allocate through jemalloc too, so the process's
+# memory figures cover them and a thread's counters include what they take. A fuzz build keeps the C
+# library's allocator, which its sanitizer stands in for.
+[target.'cfg(not(fuzzing))'.dependencies]
+tikv-jemallocator = { workspace = true, features = [
+  "override_allocator_on_supported_platforms",
+] }
+
 [dev-dependencies]
 alloc_count = { workspace = true }
 # Resource tests build uploaded archives.
@@ -844,7 +852,9 @@ rcgen-pq = { package = "rcgen", version = "0.14.10", default-features = false }
 # name's size, and skips a name that is not UTF-8 instead of panicking (upstream PRs
 # confluentinc/librdkafka#5706 and fede1024/rust-rdkafka#884). And it gives every failed
 # OAUTHBEARER OIDC token request a message, which librdkafka needs to report the failure and ask
-# again; without one a client stayed without a token, silently.
+# again; without one a client stayed without a token, silently. And it lets an offset commit that was
+# never sent wait for its group's coordinator; librdkafka took it for a failure of that coordinator,
+# so a broker restart could hold a commit back for a whole group session, and a lost broker forever.
 # Its `fips` feature builds librdkafka, and libcurl's Rustls backend beneath its OIDC token
 # requests, on aws-lc-fips-sys, the FIPS module aws-lc-rs selects with its own `fips`, and takes
 # precedence over `aws-lc` as aws-lc-rs's does, so a FIPS server links that module alone.

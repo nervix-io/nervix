@@ -198,15 +198,6 @@ pub(crate) enum ConnectorDeclarationIssue {
         ConnectorKind::Sqs
     )]
     SqsStandardQueueDeduplication { queue: nervix_models::SqsQueueName },
-    #[error(
-        "{} subscription TYPE {kind} reads through one consumer, so it refuses INSTANCES \
-         {instances}",
-        ConnectorKind::Pulsar
-    )]
-    PulsarSingleConsumerType {
-        kind: nervix_models::PulsarSubscriptionType,
-        instances: nervix_models::IngestorInstances,
-    },
     /// An `ON LOST IN FLIGHT` clause the entity or the publishing mode refuses, or one missing
     /// where every transport of the entity can break a transfer partway.
     #[error(transparent)]
@@ -437,6 +428,8 @@ pub(crate) enum RegistryError {
         node: ModelName,
         port: String,
     },
+    #[error("inferencer '{node}' declares invalid state in domain '{domain}'")]
+    InferencerStateDeclaration { domain: DomainName, node: ModelName },
     #[error("ingestor '{ingestor}' has invalid instancing in domain '{domain}'")]
     IngestorInstancing {
         domain: DomainName,
@@ -638,6 +631,28 @@ pub(crate) enum RegistryError {
     InvalidHttpEmitterResponseArms {
         domain: DomainName,
         emitter: ModelName,
+    },
+    /// The program's compile error is the frame beneath, rendered once in the chain.
+    #[error(
+        "ingestor '{ingestor}' in domain '{domain}' cannot run the {clause} program of its ON \
+         RESPONSE arm {arm}"
+    )]
+    InvalidHttpIngestorResponseProgram {
+        domain: DomainName,
+        ingestor: ModelName,
+        clause: &'static str,
+        arm: usize,
+    },
+    /// The program's compile error is the frame beneath, rendered once in the chain.
+    #[error(
+        "emitter '{emitter}' in domain '{domain}' cannot run the {clause} program of its ON \
+         RESPONSE arm {arm}"
+    )]
+    InvalidHttpEmitterResponseProgram {
+        domain: DomainName,
+        emitter: ModelName,
+        clause: &'static str,
+        arm: usize,
     },
     /// The refusal of the client and codec pair is the frame beneath, rendered once in the chain.
     #[error("ingestor '{ingestor}' in domain '{domain}' cannot read its answers")]

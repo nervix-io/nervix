@@ -25,8 +25,9 @@ Feature: HTTP poll answers read value by value
       CREATE RELAY tenant_events SCHEMA tenant_event PARAMETRIZED BY by_tenant;
       CREATE HTTP CLIENT feed CONFIG {
         'endpoint' = '{{http_receiver.api}}/feed',
-        'timeout_ms' = 5000
-      } INGESTOR { 'idle_timeout_ms' = 60000 };
+        'timeout_ms' = 5000,
+        'idle_timeout_ms' = 60000
+      };
       CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' MAX BODY SIZE 64B ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
@@ -81,8 +82,9 @@ Feature: HTTP poll answers read value by value
       CREATE RELAY tenant_events SCHEMA tenant_event PARAMETRIZED BY by_tenant;
       CREATE HTTP CLIENT feed CONFIG {
         'endpoint' = '{{http_receiver.api}}/feed',
-        'timeout_ms' = 1000
-      } INGESTOR { 'idle_timeout_ms' = 5000 };
+        'timeout_ms' = 1000,
+        'idle_timeout_ms' = 5000
+      };
       CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
@@ -131,8 +133,9 @@ Feature: HTTP poll answers read value by value
       CREATE RELAY tenant_events SCHEMA tenant_event PARAMETRIZED BY by_tenant;
       CREATE HTTP CLIENT feed CONFIG {
         'endpoint' = '{{http_receiver.api}}/feed',
-        'timeout_ms' = 30000
-      } INGESTOR { 'idle_timeout_ms' = 1000 };
+        'timeout_ms' = 30000,
+        'idle_timeout_ms' = 1000
+      };
       CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
@@ -177,8 +180,9 @@ Feature: HTTP poll answers read value by value
       CREATE RELAY tenant_events SCHEMA tenant_event PARAMETRIZED BY by_tenant;
       CREATE HTTP CLIENT feed CONFIG {
         'endpoint' = '{{http_receiver.api}}/feed',
-        'timeout_ms' = 5000
-      } INGESTOR { 'idle_timeout_ms' = 5000 };
+        'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000
+      };
       CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' MAX BODY SIZE 64B ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
@@ -229,8 +233,9 @@ Feature: HTTP poll answers read value by value
       CREATE RELAY tenant_events SCHEMA tenant_event PARAMETRIZED BY by_tenant;
       CREATE HTTP CLIENT feed CONFIG {
         'endpoint' = '{{http_receiver.api}}/feed',
-        'timeout_ms' = 5000
-      } INGESTOR { 'idle_timeout_ms' = 5000 };
+        'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000
+      };
       CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
@@ -278,8 +283,9 @@ Feature: HTTP poll answers read value by value
       CREATE RELAY tenant_events SCHEMA tenant_event UNPARAMETRIZED;
       CREATE RELAY undecodable SCHEMA undecodable_value UNPARAMETRIZED;
       CREATE HTTP CLIENT feed CONFIG {
-        'endpoint' = '{{http_receiver.api}}/feed', 'timeout_ms' = 5000
-      } INGESTOR { 'idle_timeout_ms' = 5000 };
+        'endpoint' = '{{http_receiver.api}}/feed', 'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000
+      };
       CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         ON CODEC ERROR SEND TO undecodable SET body = leak_sensitive(error.payload)
@@ -319,8 +325,9 @@ Feature: HTTP poll answers read value by value
       CREATE RELAY tenant_events SCHEMA tenant_event PARAMETRIZED BY by_tenant;
       CREATE HTTP CLIENT feed CONFIG {
         'endpoint' = '{{http_receiver.api}}/feed',
-        'timeout_ms' = 5000
-      } INGESTOR { 'idle_timeout_ms' = 60000 };
+        'timeout_ms' = 5000,
+        'idle_timeout_ms' = 60000
+      };
       CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
@@ -379,8 +386,9 @@ Feature: HTTP poll answers read value by value
       CREATE RELAY tenant_events SCHEMA tenant_event PARAMETRIZED BY by_tenant;
       CREATE HTTP CLIENT feed CONFIG {
         'endpoint' = '{{http_receiver.api}}/feed',
-        'timeout_ms' = 5000
-      } INGESTOR { 'idle_timeout_ms' = 5000 };
+        'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000
+      };
       CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE BUFFER MAX SIZE 128B ON OVERFLOW DROP NEWEST
         DECODE USING tenant_event_codec
@@ -433,8 +441,9 @@ Feature: HTTP poll answers read value by value
       };
       CREATE HTTP CLIENT feed CONFIG {
         'endpoint' = '{{http_receiver.api}}/feed',
-        'timeout_ms' = 5000
-      } INGESTOR { 'idle_timeout_ms' = 5000 };
+        'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000
+      };
       """
     When these Plexus statements fail
       """

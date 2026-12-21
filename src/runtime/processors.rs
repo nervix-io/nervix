@@ -14,9 +14,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
     CorrelatorMatchPolicy, FieldName, FieldPath, InferencerExecutionMode,
-    InferencerTensorDeclaration, InferencerTensorMapping, MessageErrorClass, MessageErrorOperation,
-    ModelKind, ModelName, NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName,
-    ResourceName, RouteConstruction, Timestamp, i256,
+    InferencerTensorDeclaration, MessageErrorClass, MessageErrorOperation, ModelKind, ModelName,
+    NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName, ResourceName, RouteConstruction,
+    Timestamp, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -316,7 +316,9 @@ pub(super) enum RelayProcessorOperationTemplate {
         resource: ResourceName,
         resource_version: u64,
         file: String,
-        inputs: Vec<InferencerTensorMapping>,
+        /// The model inputs the VM evaluates for every message; a state field reaches the model
+        /// through `state`.
+        inputs: Vec<crate::registry::InferencerMessageInputPlan>,
         output_schema: Vec<InferencerTensorDeclaration>,
         mode: InferencerExecutionMode,
         /// What every branch's session keeps of a model run's working memory for its next run.
@@ -555,7 +557,7 @@ pub(super) struct CompiledInferencerInputProgram {
 impl CompiledInferencerInputProgram {
     pub(super) fn compile(
         processor: &ModelName,
-        mappings: &[InferencerTensorMapping],
+        mappings: &[crate::registry::InferencerMessageInputPlan],
         input_schema: &CompiledSchema,
         udfs: Option<&UdfExecutor>,
         vm_settings: nervix_vm::VmSettings,

@@ -70,7 +70,7 @@ pub(super) async fn prepare_inferencer_checkpoint(
     if node.schema_fingerprint != descriptor.schema {
         return Err(Report::new(InferencerRestoreError::Schema));
     }
-    let plan = InferencerArchivePlan::of_scheduled(node)
+    let plan = InferencerArchivePlan::of_scheduled(node, &scheduled.schedule)
         .ok_or_else(|| Report::new(InferencerRestoreError::Model))?;
     if plan.model != descriptor.model {
         return Err(Report::new(InferencerRestoreError::Model));

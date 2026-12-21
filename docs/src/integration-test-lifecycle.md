@@ -548,6 +548,20 @@ answer. It waits for a running connector call on a blocking thread before sendin
 ingestor, then releases the replies and waits for the class's pending and running jobs to return to
 zero. The same oracle runs on one and three nodes.
 
+The Kafka commit-restart scenario gives eight ingestors a consumer group each on one topic of the
+mock broker, and stalls the emitter that acknowledges their records until the broker holds its
+answers. Once the nodes together run eight connector calls, the commits, it restarts the broker. Each
+group's next record must arrive within twenty seconds, and no record twice. Every node starts with
+sixteen connector permits, so that no commit waits for another one's. Whether a restart gets in a
+commit's way is a race between two of librdkafka's threads. With the driver Nervix used before, one
+commit in seven to one in twenty-five was still waiting after twenty seconds, so this scenario
+failed for that driver in some runs and passed in others.
+
+The Kafka lost-broker scenario fails for such a driver in every run. It brings one ingestor's commit
+on its way in the same manner, takes the broker down for good, drops the ingestor, and requires that
+its owner runs no connector call within a minute. A commit that is tried again without end keeps its
+connector worker instead. Both scenarios run on one and three nodes.
+
 The Kafka producer-retirement scenario checks that the owner of a Kafka emitter has run no
 connector call on a blocking thread, holds the same broker's replies and drops the emitter. It then sends a record
 through an HTTP ingestor and waits for that class's completed jobs on the owner to reach one, the
@@ -1530,7 +1544,7 @@ almost no margin when the first scan precedes the branch's expiry and the next s
 Focused TTL scenarios configure the existing branch expiration scan override to 100 milliseconds
 before cluster startup, keeping the declared TTL and the absence assertions intact. The stateful
 inferencer TTL outline uses this cadence on one and three nodes and still requires both returning
-branches to start from `INITIAL` after their relay presence and retained state have disappeared.
+branches to start from `INITIALIZE` after their relay presence and retained state have disappeared.
 
 Two kinds of deadline meet in every scenario.
 
@@ -3323,14 +3337,21 @@ and soon outgrows the step that waits for it. Two measures keep these addresses 
   with `SO_REUSEADDR`, which never listens, holds it. Linux picks no held port for a socket bound to
   port zero or for an outgoing connection, and refuses an explicit bind of it without
   `SO_REUSEADDR`, so neither the harness's own listeners on port zero nor any client socket on the
-  host can take it. A node's listener sets `SO_REUSEADDR`, as every Tokio listener does, and binds
-  beside the hold on its loopback address, after a restart as well. UDP has no hold: a syslog UDP
-  listener binds without `SO_REUSEADDR`, and any UDP socket on the port would refuse it.
+  host can take it. A second TCP socket listens on the port on `127.0.255.254`, a loopback address
+  nothing else binds, so Linux also refuses a listener on every address that sets `SO_REUSEADDR`.
+  Docker publishes a container's port on such a listener and hands out the ports of the range the
+  pool draws from in ascending order. It steps over a port it is refused. A hold without that second
+  socket let it take a drawn port, and the records a scenario sent to its own listener then reached
+  another scenario's container. A node's listener sets `SO_REUSEADDR`, as every Tokio listener does,
+  and binds beside both sockets on its loopback address, after a restart as well. A syslog UDP
+  listener binds without `SO_REUSEADDR`, so a UDP socket on the wildcard address would refuse it: a
+  syslog address holds its port over UDP on `127.0.255.254` alone, which keeps out every UDP socket
+  on the wildcard address, such as the one a resolver asks from.
 - **The check at first use.** The first time a scenario names the address, in the statement that
   creates the client its node binds, the harness binds the port once as that node will, TCP with
-  `SO_REUSEADDR` on the wildcard address and, for a syslog address, UDP as well, and closes it
-  again. A bind refused with `AddrInUse` means another socket took the port, as Docker's proxy does
-  for a port it publishes and as any UDP socket can: the address moves to a freshly drawn and held
+  `SO_REUSEADDR` and, for a syslog address, UDP as well, on the loopback address of each of three
+  nodes, and closes it again. A bind refused with `AddrInUse` means another socket took the port on
+  one of those addresses, which the hold does not prevent: the address moves to a freshly drawn and held
   port before the statement names it, at most eight ports in all, and `cucumber.log` and the
   standard error record each move with the refusal and what the kernel's socket tables list on the
   taken port, each socket with its table, address, state, user and inode and whether this process
@@ -4453,7 +4474,12 @@ owns what the lane proves, its failure classes and its applicability records; th
 it runs and how long it may take.
 
 The lane starts after its prerequisites, `just tests-deps`, and first builds every selected test
-executable and diagnostic paced driver with Cargo under a build budget of its own. No workload
+executable and diagnostic paced driver with Cargo under a build budget of its own. Each build is a
+Cargo step of the sizing owner, `scripts/build_parallelism.py`: right before the build starts, the
+owner measures the machine and sets its compiler count, and while the build compiles
+`nervix-server` or `nervix-scenarios` it holds the server's memory share ([How much runs at
+once](developing-nervix.md#how-much-runs-at-once)). Outside a validation run a step never waits, so
+the owner adds no wait to the build stage. No workload
 runs during that stage. Only after every executable is available does the unchanged workload
 budget start; neither compilation nor warming a local build directory consumes it. Both stages
 record their budget, start, verdict and elapsed time in `lane.json` and the CI step summary. A
@@ -5013,10 +5039,10 @@ Its limits:
   renders. Until the process binds its gRPC port, a readiness probe dials whatever holds that port:
   a socket that took it can hold the probe until its request deadline, and another node that took
   it answers the probe in the process's place.
-- A socket that binds a node-bound address's port explicitly with `SO_REUSEADDR`, or over UDP,
-  after a statement named the address still fails the node's bind, because the address can no
-  longer move. Outside Linux the move names no holder, because the kernel's socket tables cannot be
-  read.
+- A socket that binds a node-bound address's port on a node's own loopback address, explicitly with
+  `SO_REUSEADDR` or over UDP, after a statement named the address still fails the node's bind,
+  because the address can no longer move. Outside Linux the move names no holder, because the
+  kernel's socket tables cannot be read.
 
 ## Qualification Evidence
 
@@ -5046,8 +5072,8 @@ tasks, most of them on a paused clock, stand-in executable images and stand-in c
 | A declared long-running scenario is admitted ahead of ordinary first attempts and behind retries, runs beside the bulk instead of after it, and the suite summary names every undeclared attempt of two minutes, finished or still running | `a_declared_long_scenario_is_admitted_before_queued_ordinary_first_attempts`, `a_retry_runs_before_a_declared_long_first_attempt`, `a_declared_long_scenario_queued_last_runs_beside_the_bulk_instead_of_after_it`, `long_running_is_declared_by_a_tag_of_the_scenario_its_rule_or_its_feature`, `an_undeclared_attempt_of_two_minutes_names_its_scenario_long_running`, `the_suite_summary_names_every_undeclared_attempt_of_two_minutes_finished_or_running` |
 | The port pool is bounded and gives ports back | `a_draw_that_keeps_landing_on_reserved_ports_ends_at_the_draw_limit`, `an_exhausted_draw_gives_back_the_ports_it_had_reserved`, `a_draw_the_operating_system_refuses_is_reported_as_its_own_failure`, `ports_drawn_from_the_operating_system_are_distinct_and_reserved`, `a_released_port_can_be_drawn_again` |
 | A stallable or silent endpoint listens only on a port the pool holds for it until it stops, and records each connection it accepted with its client's address, when it accepted it and when it stopped forwarding or holding it | `an_endpoint_listens_on_a_port_the_pool_holds_for_it_until_it_stops`, `an_endpoint_records_each_connections_peer_and_when_it_ended`, `an_endpoint_records_when_it_accepted_each_connection_in_order` |
-| A stallable endpoint's armed cut forwards exactly the client bytes it allows, ends the dependency's stream after them, resets the client that wrote past it and fires once; an endpoint that waits for its dependency holds a client it accepted while the dependency refused connections and forwards it once the dependency listens | `an_armed_cut_forwards_its_bytes_then_resets_one_connection`, `a_waiting_proxy_holds_a_client_until_its_dependency_listens` |
-| An address a node binds keeps its drawn port off every ephemeral pick and out of its node's way, moves off a port another socket took at its first use and only then, names what held that port, and gives back every port it drew | `a_held_port_is_no_ephemeral_pick`, `a_node_listener_binds_beside_the_hold_on_any_loopback_address_and_after_a_restart`, `naming_a_free_address_binds_its_port_once_and_keeps_it`, `naming_moves_an_address_off_a_port_another_listener_took`, `naming_moves_a_syslog_address_off_a_port_a_udp_socket_took`, `a_zeromq_address_keeps_a_port_only_a_udp_socket_holds`, `a_refusal_other_than_a_taken_port_fails_and_leaves_the_address_unnamed`, `an_address_whose_every_port_is_taken_ends_at_the_draw_limit`, `release_gives_back_every_port_the_address_drew`, `the_listing_names_a_listener_on_the_port_and_its_process`, `a_socket_table_row_reads_its_address_state_owner_and_inode` |
+| A stallable endpoint's armed cut forwards exactly the client bytes it allows, ends the dependency's stream after them or leaves it open until the endpoint stops, resets the client that wrote past it and fires once; an endpoint that waits for its dependency holds a client it accepted while the dependency refused connections and forwards it once the dependency listens | `an_armed_cut_forwards_its_bytes_then_resets_one_connection`, `an_armed_cut_can_spare_the_dependency_whose_stream_then_ends_with_the_proxy`, `a_waiting_proxy_holds_a_client_until_its_dependency_listens` |
+| An address a node binds keeps its drawn port off every ephemeral pick, closed to every socket on the wildcard address and out of its node's way, moves off a port another socket took at its first use and only then, names what held that port, and gives back every port it drew | `a_held_port_is_no_ephemeral_pick`, `a_held_syslog_port_is_no_ephemeral_pick_of_a_udp_socket_on_every_address`, `a_held_port_refuses_a_socket_on_every_address`, `a_node_listener_binds_beside_the_hold_on_any_loopback_address_and_after_a_restart`, `naming_a_free_address_binds_its_port_once_and_keeps_it`, `naming_moves_an_address_off_a_port_another_listener_took`, `naming_moves_a_syslog_address_off_a_port_a_udp_socket_took`, `a_zeromq_address_keeps_a_port_only_a_udp_socket_holds`, `a_refusal_other_than_a_taken_port_fails_and_leaves_the_address_unnamed`, `an_address_whose_every_port_is_taken_ends_at_the_draw_limit`, `release_gives_back_every_port_the_address_drew`, `the_listing_names_a_listener_on_the_port_and_its_process`, `a_socket_table_row_reads_its_address_state_owner_and_inode` |
 | An HTTP receiver answers as scripted, records what it cannot capture, and stops within its budget | `the_receiver_captures_requests_and_answers_its_script_in_order`, `a_lost_response_is_captured_and_the_connection_closes_without_an_answer`, `chunked_bodies_interim_responses_and_raw_bytes_are_served_as_scripted`, `held_responses_and_stalled_bodies_end_within_the_stop_budget`, `requests_awaiting_a_response_are_counted_until_their_final_head_begins`, `a_client_that_leaves_an_unfinished_response_abandons_it`, `a_wait_for_a_request_line_ends_once_that_request_is_captured`, `requests_beyond_the_receiver_bounds_are_faults_not_captures`, `a_tls_receiver_offering_http2_captures_and_answers_requests_over_http2`, `a_tls_receiver_accepts_the_client_certificate_it_issued_and_refuses_others`, `a_tls_receiver_is_refused_by_a_client_that_dials_a_name_its_certificate_lacks`, `every_documented_script_form_parses_and_unknown_forms_are_refused` |
 | A gRPC receiver answers as scripted, records what it cannot capture, and stops within its budget | `the_grpc_receiver_captures_calls_and_answers_its_script_in_order`, `a_lost_grpc_answer_is_captured_and_its_connection_closes_without_one`, `held_grpc_calls_end_when_the_client_resets_them_or_the_receiver_stops`, `a_request_that_is_not_one_bounded_message_is_a_fault_not_a_capture` |
 | A real-process cluster converges only once every node answers and reaches every other node, a relaunched voter through a target newer than the one its killed process had and on the port its new process answers on, and a wait that cannot converge names why | `a_relaunched_member_converges_only_once_every_peer_reaches_its_new_process`, `a_member_that_had_stopped_observing_the_exited_process_converges_on_its_first_target`, `a_started_cluster_converges_once_every_member_reaches_every_peer`, `a_one_member_cluster_converges_without_peers`, `a_member_that_stops_answering_keeps_the_cluster_from_converging`, `a_status_line_convergence_cannot_read_ends_the_wait_with_its_member_and_line`, `an_expired_wait_names_the_condition_a_member_did_not_meet`, `convergence_ends_at_its_budget_with_what_had_not_converged_and_what_each_member_said`, `a_relaunch_relaunches_nothing_while_a_running_member_has_not_reported_its_targets`, `a_failed_relaunch_keeps_its_cause_beneath_the_member_it_relaunched`, `a_relaunched_member_is_asked_where_its_new_process_answers` |
@@ -5077,8 +5103,8 @@ without its key, and asserts that the startup fails with the process's own exit 
 
 The scenarios tagged `@node_bound_port_taken`, in `tests/features/runtime/zeromq_ingestion.feature`
 and `tests/features/runtime/syslog_support.feature`, have another socket take the port a scenario
-drew for its ingest address before any statement names it: a listener with `SO_REUSEADDR` on every
-address for the ZeroMQ address, and a UDP socket on every address for the syslog address, on one-
+drew for its ingest address before any statement names it: a listener with `SO_REUSEADDR` on
+`127.0.0.1` for the ZeroMQ address, and a UDP socket there for the syslog address, on one-
 and three-node clusters. Each asserts that the ingestor becomes ready within 30 seconds and that a
 message sent to the address the scenario names reaches its relay.
 
