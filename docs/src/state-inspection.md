@@ -457,13 +457,13 @@ and its validation; [Rust WASM Guest SDK](./wasm-guest-sdk.md#describing-state) 
 
 A summary asks the owner for counts with a zero-row page. `DESCRIBE RELAY` for a materialized relay,
 `DESCRIBE DEDUPLICATOR`, `DESCRIBE REORDERER`, `DESCRIBE CORRELATOR` and `DESCRIBE WINDOW PROCESSOR`
-report each execution unit's `branches:`, row or key count and `state bytes:`. Resident
-counts appear as `private state bytes:` and `shared memory held by node:`. An inferencer reports
-its native tensor footprint as `private state bytes:`. A unit whose owner
-cannot answer reports the typed refusal in place of each count, as in
-`rows: unavailable (owner_unavailable)`. `DESCRIBE INFERENCER` reports each unit's published
-branches, bytes and persistence progress from its owner's typed summary, and a unit whose owner
-cannot answer reports the same typed refusal in place of each of them, as in
+report each execution unit's `branches:`, row or key count and `state bytes:`. Resident counts
+appear as `private state bytes:` and `shared memory held by node:`. An inferencer reports its native
+tensor footprint as `private state bytes:`. A unit whose owner cannot answer reports the typed
+refusal in place of each count, as in `rows: unavailable (owner_unavailable)`. `DESCRIBE INFERENCER`
+reports each unit's published branches, bytes, loaded model sessions with the native memory they
+hold, and persistence progress from its owner's typed summary, and a unit whose owner cannot answer
+reports the same typed refusal in place of each of them, as in
 `branches: unavailable (owner_unavailable)`. The processor summaries prefix a partitioned unit's
 lines with its partition, as in `partition 1 rows: 1`, and the materialized relay summary with the
 label of its placement line, as in `partition 1: rows: 1`. `DESCRIBE WASM PROCESSOR` reports the

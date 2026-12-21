@@ -29,6 +29,7 @@ OUTPUT_OPTIONS = (
     "paired-running-sum-output",
     "wide-running-sum-output",
     "slow-score-output",
+    "table-score-output",
 )
 
 

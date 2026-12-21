@@ -784,17 +784,19 @@ the model, so the choice applies once per branch.
   another branch's run can use it.
 - `RETAINED` keeps a run's working memory for the branch's next run, in a memory pool of the
   branch's own and a memory plan for each set of input shapes it has run. A later run then
-  allocates almost nothing. The pool never shrinks: each branch keeps up to the largest
-  working memory any of its runs needed until the branch ends, and a batched model keeps a plan
-  for every batch size it runs.
+  allocates almost nothing. The pool grows in steps that double and never shrinks, so until the
+  branch ends it keeps at least the largest working memory any of its runs needed and often more,
+  and a batched model keeps a plan for every batch size it runs.
 
 `RELEASED` costs one allocation and one release per intermediate tensor in every run. That is
 noticeable only for a model made of many small operations, run on small batches: a model of 120
 small operations, run one message at a time, measured about 9% slower per run released than
 retained. A model whose operators do substantial work, or whose batch sizes vary, gains nothing
-measurable from `RETAINED` and keeps the most memory with it. No executor budget counts the memory
-`RETAINED` keeps, and it is kept once per branch, so choose `RETAINED` only for a model
-you have measured; see [Capacity Planning](capacity-planning.md#per-branch-cost-structure).
+measurable from `RETAINED` and keeps the most memory with it. No executor budget limits the memory
+`RETAINED` keeps, and it is kept once per branch, so choose `RETAINED` only for a model you have
+measured. `DESCRIBE INFERENCER` reports what the loaded models hold, retained working memory
+included, as `session bytes`; see [What A Model Session
+Holds](capacity-planning.md#what-a-model-session-holds).
 
 `SHOW CREATE INFERENCER` renders the clause after `FILE`, and `DESCRIBE INFERENCER` reports it as
 `working memory: released` or `working memory: retained`. Nervix also sets every other option of
@@ -1003,19 +1005,27 @@ The static state bytes per branch count the declared native `F32` elements of ev
 snapshot framing and ONNX session memory are outside that count. A stateless inferencer reports
 zero.
 
-For a running stateful inferencer, the summary reports each execution unit's owner and replicas,
-the branches in its published state and their bytes, and publication, persistence and replica
-progress:
+For a running inferencer, the summary reports each execution unit's owner and replicas, the branches
+in its published state and their bytes, the model sessions its branches have loaded and the native
+memory those hold, and publication, persistence and replica progress:
 
 ```text
 owner: node-1
 replicas: node-2
 branches: 2
 state bytes: 16
+private state bytes: 16
+sessions: 2
+session bytes: 8576512
 published revision: 7
 persisted revision: 7
 replica node-2 replicated revision: 7
 ```
+
+`branches` counts the branches that publish carried state, so it is zero for a stateless inferencer
+whatever `sessions` reports. [What A Model Session
+Holds](capacity-planning.md#what-a-model-session-holds) says what `session bytes` covers and how it
+is measured.
 
 These are observations of immutable publications, not a synchronized state cut. Revisions
 are branch-local: a unit's revision at each stage is the highest branch revision observed at that
@@ -1032,7 +1042,8 @@ branch-key values. Any node can serve the command by asking the scheduled unit o
 typed facts.
 
 The [inferencer state metrics](metrics-and-observability.md#inferencer-state) measure active state
-bytes, snapshot failures and branch initialization on each execution owner.
+bytes, loaded sessions and their memory, snapshot failures and branch initialization on each
+execution owner.
 
 ### Inspect Carried Inference State
 
