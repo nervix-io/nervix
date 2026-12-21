@@ -589,6 +589,36 @@ mod tests {
         assert_eq!(revision_its_models_name(&view), 3);
     }
 
+    /// A subscriber learns of every view this node publishes, with its revision, and of nothing
+    /// from an installation that a newer view superseded.
+    #[nervix_primitives::test]
+    async fn a_subscriber_learns_of_each_published_view_and_of_no_superseded_one() {
+        let admission = admission();
+        let mut views = admission.subscribe_registry_views();
+        assert_eq!(*views.borrow_and_update(), None);
+        admission
+            .install_registry_view(&admitted_state(2), &parameters())
+            .await
+            .assured("the fixture state builds");
+        assert!(
+            views
+                .has_changed()
+                .assured("the admission keeps its sender")
+        );
+        let published = (*views.borrow_and_update()).assured("the installation published a view");
+        assert_eq!(published.runtime(), 2);
+        admission
+            .install_registry_view(&admitted_state(1), &parameters())
+            .await
+            .assured("the fixture state builds");
+        assert!(
+            !views
+                .has_changed()
+                .assured("the admission keeps its sender"),
+            "an installation that a newer view superseded announced a publication"
+        );
+    }
+
     #[nervix_primitives::test]
     async fn stale_state_keeps_the_last_applied_schedule_as_the_next_predecessor() {
         let admission = RuntimeAdmission::new(
