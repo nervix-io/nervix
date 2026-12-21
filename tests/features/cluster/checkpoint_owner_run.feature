@@ -432,8 +432,17 @@ Feature: Checkpoints belong to the owner run that wrote them
       """
       RELOCATE INGESTOR payments_in ONTO NODE {{owner}} IGNORE PREFERENCES;
       RELOCATE EMITTER payments_out ONTO NODE {{owner}} IGNORE PREFERENCES;
+      RELOCATE RELAY payments, RELAY unique_payments, RELAY payment_counts
+        ONTO NODE {{window_survivor}} IGNORE PREFERENCES;
       """
-    And within "60s" client "window_owner" opens producer "window_payments" on ingestor "payments_in" expecting fields "tenant STRING, payment_id STRING, attempt STRING"
+    # The paused window replica must not also hold a relay needed to feed the window owner.
+    Then within "60s" the server process cluster reports status with
+      """
+      kind=relay | name=payments | owner={{window_survivor}}
+      kind=relay | name=unique_payments | owner={{window_survivor}}
+      kind=relay | name=payment_counts | owner={{window_survivor}}
+      """
+    When within "60s" client "window_owner" opens producer "window_payments" on ingestor "payments_in" expecting fields "tenant STRING, payment_id STRING, attempt STRING"
     And server process node "{{window_replica}}" receives SIGSTOP
     And producer "window_payments" submits batch "window-former-ahead" with rows
       | tenant | payment_id | attempt      |

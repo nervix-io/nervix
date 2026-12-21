@@ -272,6 +272,73 @@ mod tests {
         assert_eq!(recovered.lsm, persisted.lsm);
         assert_eq!(recovered.payload, persisted.payload);
     }
+
+    #[test]
+    fn inspecting_a_current_owner_checkpoint_keeps_its_live_metric_recorder() {
+        let metrics = RuntimeMetrics::default();
+        let owner = ClusterNodeName::parse("node-1").expect("valid node");
+        let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(42).into(),
+            domain: domain("default"),
+            state: RuntimeState::BranchAggregated,
+            kind: ModelKind::Emitter,
+            identifier: named("assembled"),
+            unit: Unit::SINGLE,
+            branch_key: None,
+        };
+        let state = ReplicatedBranchAggregatedState::new(
+            placement.clone(),
+            Some(owner.clone()),
+            &metrics,
+            None,
+        )
+        .expect("the current owner starts its metric checkpoint");
+        let input = metrics.resolve_node_input_metrics(
+            &placement.domain,
+            placement.kind,
+            &placement.identifier,
+            &named("source_a_events"),
+            Some(&owner),
+            None,
+        );
+        input.observe_delivery(&crate::metrics::DeliveryObservation {
+            messages: 1,
+            bytes: 20,
+            delivered_at: nervix_connector::physical_time::actual_utc_now(),
+            ingested_at: &[],
+        });
+        state.mark_metrics_updated();
+        let saved = state
+            .latest_snapshot(&metrics)
+            .expect("the owner can capture its current checkpoint");
+        assert_eq!(saved.lineage, placement.checkpoint_lineage.current());
+
+        // DESCRIBE reads the saved checkpoint after the first input while the same emitter
+        // keeps its metric handle for later inputs.
+        state
+            .restore_persisted_snapshot(&metrics, saved)
+            .expect("inspection accepts the current checkpoint");
+        input.observe_delivery(&crate::metrics::DeliveryObservation {
+            messages: 1,
+            bytes: 20,
+            delivered_at: nervix_connector::physical_time::actual_utc_now(),
+            ingested_at: &[],
+        });
+        state.mark_metrics_updated();
+        let described = metrics.describe_global_units(
+            &placement.domain,
+            "EMITTER",
+            &placement.identifier,
+            &std::collections::BTreeSet::from([Unit::SINGLE]),
+        );
+        assert!(
+            described.iter().any(|line| {
+                line.contains("messages_total received relay=source_a_events")
+                    && line.contains("total=2")
+            }),
+            "the live input recorder must remain visible after inspection: {described:?}"
+        );
+    }
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -450,6 +517,14 @@ impl ReplicatedBranchAggregatedState {
     }
 
     pub(super) fn mark_metrics_updated(&self) -> u64 {
+        // A live owner's recorder belongs to the committed owner run, even when the placement
+        // was restored from an earlier run. Inspection compares the stored checkpoint against
+        // this revision; leaving the old lineage here would make it replace the live recorders
+        // after every flush, so later measurements would disappear from DESCRIBE.
+        self.current_lineage.fetch_max(
+            self.placement.checkpoint_lineage.current().raft_index(),
+            Ordering::SeqCst,
+        );
         let lsm = self.current_lsm.advance();
         // A change while the totals are marked changed already costs one load. Of the tasks that
         // find them unmarked, the one whose swap marks them wakes the writer.
