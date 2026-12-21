@@ -212,8 +212,6 @@ pub(super) struct MaterializedPartitionMoves {
     holdings: HoldingsTracker,
     retries: ClaimRetries,
     unpersisted: Vec<UnpersistedClaim>,
-    /// When the claimed rows not yet persisted are checked again.
-    persistence_check: Option<Instant>,
     /// The state task's own command channel, which claim tasks report their progress through.
     commands: mpsc::Sender<RelayStateCommand>,
     /// Requests borrow this lifetime so their encoders stop with the holding unit's moves.
@@ -264,7 +262,6 @@ impl MaterializedPartitionMoves {
             holdings,
             retries: ClaimRetries::new(),
             unpersisted: Vec::new(),
-            persistence_check: None,
             commands,
             releases,
             _releases_end: releases_end,
@@ -295,11 +292,7 @@ impl MaterializedPartitionMoves {
 
     /// When the unit next has a failed step to try again or claimed rows to check for persistence.
     pub(super) fn next_wake(&self) -> Option<Instant> {
-        match (self.retries.next_due(), self.persistence_check) {
-            (Some(retry), Some(check)) => Some(retry.min(check)),
-            (Some(retry), None) => Some(retry),
-            (None, check) => check,
-        }
+        self.retries.next_due()
     }
 
     fn publish(&self) {
@@ -447,9 +440,8 @@ impl MaterializedPartitionMoves {
         });
     }
 
-    /// Tries every failed step whose time came again, and asks the holder of every claimed row
-    /// this unit persisted since to forget it.
-    pub(super) fn wake(&mut self, runtime: &Runtime, state: &MaterializedRelayStateRead) {
+    /// Tries every failed step whose time came again.
+    pub(super) fn wake(&mut self, runtime: &Runtime) {
         let now = Instant::now();
         for step in self.retries.take_due(now) {
             match step {
@@ -463,9 +455,18 @@ impl MaterializedPartitionMoves {
                 RetryStep::Forget { key, holder } => self.spawn_forget(runtime, key, holder),
             }
         }
-        if self.persistence_check.is_some_and(|check| check <= now) {
-            self.forget_persisted(runtime, state);
-        }
+    }
+
+    /// Whether a claimed row waits for its revision to be persisted here before its holder is asked
+    /// to forget it: the state task then wakes on every raise of the persisted revision.
+    pub(super) fn awaits_persistence(&self) -> bool {
+        !self.unpersisted.is_empty()
+    }
+
+    /// Asks the holder of every claimed row whose revision is now persisted here to forget it, as
+    /// this node persisted a newer revision.
+    pub(super) fn persisted(&mut self, runtime: &Runtime, state: &MaterializedRelayStateRead) {
+        self.forget_persisted(runtime, state);
     }
 
     /// Asks the holder of every claimed row whose revision is persisted here to forget it. A node
@@ -482,17 +483,6 @@ impl MaterializedPartitionMoves {
             }
         }
         self.unpersisted = waiting;
-        if self.unpersisted.is_empty() {
-            self.persistence_check = None;
-            return;
-        }
-        // The materialized checkpoint writer persists on this cadence, so a check sooner finds
-        // nothing new.
-        let cadence = runtime
-            .inner
-            .state_replication_poll_interval
-            .min(runtime.state_snapshot_interval());
-        self.persistence_check = Some(Instant::now() + cadence);
     }
 
     /// Records that the row claimed for `key` from `holder` is installed here at `revision`; its
