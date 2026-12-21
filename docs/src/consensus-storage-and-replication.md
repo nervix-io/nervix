@@ -692,11 +692,11 @@ waiter one extra read. Callers subscribe before reading, and a burst coalesces i
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
-construction, and an inferencer Model its state schema, `INITIALIZE` and `SAVE` records
-and the `INPUTS` bindings that read a state field. The dedicated database owns exactly four current
-keyspaces:
-`raft_51fd8cd6bbabd19f_logs`, `raft_51fd8cd6bbabd19f_meta`, `raft_51fd8cd6bbabd19f_state` and
-`raft_51fd8cd6bbabd19f_snapshots`, named by the stored-shape marker `51fd8cd6bbabd19f` ([Keyspace
+construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
+`INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` the result
+type it wrote, if any. The dedicated database owns exactly four current keyspaces:
+`raft_03a277220f50529a_logs`, `raft_03a277220f50529a_meta`, `raft_03a277220f50529a_state` and
+`raft_03a277220f50529a_snapshots`, named by the stored-shape marker `03a277220f50529a` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -742,7 +742,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 103. It retains the ordered `ON RESPONSE` arms and
+requires the current `ClusterState` encoding, 104. It retains the ordered `ON RESPONSE` arms and
 required `ANY` action of HTTP poll ingestors and emitters. Stored expressions carry the conversion function
 and its optional written result type. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication

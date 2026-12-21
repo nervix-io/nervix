@@ -129,6 +129,7 @@ pub(in crate::registry) fn unlowerable_predicate() -> Expression {
             Expression::Literal(nervix_models::Literal::String("year".to_string())),
             Expression::Field(FieldReference::scoped(FieldScope::Input, named("value"))),
         ],
+        result_type: None,
     }
 }
 

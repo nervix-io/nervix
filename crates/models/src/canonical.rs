@@ -488,15 +488,22 @@ pub fn expression_to_plexus(
         Expression::Call {
             function,
             arguments,
-        } => Ok(format!(
-            "{}({})",
-            NamePosition::Called.spell(function.as_str()),
-            arguments
+            result_type,
+        } => {
+            let function = NamePosition::Called.spell(function.as_str());
+            let arguments = arguments
                 .iter()
                 .map(expression_to_plexus)
                 .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
+                .join(", ");
+            match result_type {
+                Some(result_type) => Ok(format!(
+                    "{function}::<{}>({arguments})",
+                    parse_as_to_keyword(result_type)
+                )),
+                None => Ok(format!("{function}({arguments})")),
+            }
+        }
         Expression::UdfCall {
             function,
             arguments,
@@ -2432,9 +2439,9 @@ impl CreateJunction {
 
 impl crate::ProcessorKey {
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        let name = NamePosition::Bare.spell(self.schema.as_str());
+        // The key schema is a statement-level reference, which reads any word as it is written.
         let construction = route_construction_to_plexus(&self.construction())?;
-        Ok(format!("SCHEMA {name} {construction}"))
+        Ok(format!("SCHEMA {} {construction}", self.schema.as_str()))
     }
 }
 
@@ -2453,7 +2460,7 @@ impl CreateDeduplicator {
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.push(Clause::line(format!(
             "DEDUPLICATE ON SCHEMA {}",
-            NamePosition::Bare.spell(self.deduplicate_on.schema.as_str())
+            self.deduplicate_on.schema.as_str()
         )));
         clauses.extend(route_construction_clauses(
             &self.deduplicate_on.construction(),
@@ -4190,6 +4197,7 @@ mod tests {
         Expression::Call {
             function: named(name),
             arguments,
+            result_type: None,
         }
     }
 
@@ -5102,6 +5110,7 @@ mod tests {
                             Expression::Literal(Literal::I64(10000)),
                             string_value("2s"),
                         ],
+                        result_type: None,
                     },
                 ),
                 flush_policy: None,
@@ -6376,6 +6385,29 @@ mod tests {
             })
             .expect("must render"),
             r#"JSON_EXISTS(input.doc, $s$$["it's \"quoted\""]$s$)"#
+        );
+    }
+
+    #[test]
+    fn renders_a_total_with_the_result_type_its_call_wrote_or_without_one() {
+        let small = || scoped_field(FieldScope::Input, "small");
+        let written = Expression::Call {
+            function: named("SUM"),
+            arguments: vec![small()],
+            result_type: Some(ParseAsType::U16),
+        };
+        assert_eq!(
+            expression_to_plexus(&written).expect("must render"),
+            "sum::<U16>(input.small)"
+        );
+        let from_field = Expression::Call {
+            function: named("mean"),
+            arguments: vec![small()],
+            result_type: None,
+        };
+        assert_eq!(
+            expression_to_plexus(&from_field).expect("must render"),
+            "mean(input.small)"
         );
     }
 

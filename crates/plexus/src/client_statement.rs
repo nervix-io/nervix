@@ -1588,24 +1588,39 @@ mod tests {
         assert_eq!(parsed.len(), 2);
     }
 
+    /// Parse an example script and lower each window route against the schema of the relay it
+    /// writes, which the script declares before the window.
     fn parse_example_script(name: &str, source: &str) {
         let statements = parse_client_statement_sources(source)
             .unwrap_or_else(|error| panic!("{name} example should parse: {error:?}"));
+        let mut schemas = std::collections::BTreeMap::new();
+        let mut relays = std::collections::BTreeMap::new();
         for statement in &statements {
-            if let ClientStatement::Server(nervix_models::Statement::Create(create)) =
+            let ClientStatement::Server(nervix_models::Statement::Create(create)) =
                 &statement.statement
-                && let nervix_models::Model::WindowProcessor(window_processor) =
-                    create.body.as_ref()
-            {
-                for output in window_processor.output_routes.outputs() {
-                    nervix_vm::window::lower_window_assignments(
-                        &output.construction,
-                        &nervix_models::SchemaField::arrow_schema(&[]),
-                    )
-                    .unwrap_or_else(|error| {
-                        panic!("{name} window aggregate should lower: {error}")
-                    });
+            else {
+                continue;
+            };
+            match create.body.as_ref() {
+                nervix_models::Model::Schema(schema) => {
+                    schemas.insert(schema.name.clone(), schema.fields.clone());
                 }
+                nervix_models::Model::Relay(relay) => {
+                    relays.insert(relay.name.clone(), relay.schema.clone());
+                }
+                nervix_models::Model::WindowProcessor(window_processor) => {
+                    for output in window_processor.output_routes.outputs() {
+                        let fields = &schemas[&relays[&output.relay]];
+                        nervix_vm::window::lower_window_assignments(
+                            &output.construction,
+                            &nervix_models::SchemaField::arrow_schema(fields),
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!("{name} window aggregate should lower: {error}")
+                        });
+                    }
+                }
+                _ => {}
             }
         }
     }

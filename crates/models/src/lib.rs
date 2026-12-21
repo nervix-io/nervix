@@ -300,17 +300,17 @@ pub use connector::{
     SyslogFraming, SyslogIngestMode, SyslogIngestor, SyslogIngestorEntity, SyslogListenerClient,
     SyslogListenerIngestor, SyslogListenerIngestorAlteration, SyslogListenerIngestorChange,
     SyslogListenerTls, SyslogListenerTransport, TransferUnit, UnmetDeliveryRequirement,
-    UnmetPublishingRequirement, WEBSOCKETS_CONTROL_FRAME_BUDGET, WEBSOCKETS_TLS_FAILURE, WaitBound,
-    WebsocketsClientConfig, WebsocketsClientConfigError, WebsocketsConfigEntry,
-    WebsocketsConnectionIngestor, WebsocketsConnectionIngestorChange, WebsocketsEndpointIngestor,
-    WebsocketsEndpointIngestorChange, WebsocketsFrameType, WebsocketsIngestMode,
-    WebsocketsIngestor, WebsocketsIngestorAlteration, WebsocketsIngestorEntity,
-    WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders, WebsocketsUpgradeHeadersError,
-    WrittenChoice, ZeroMqConfigEntry, ZeroMqEmitter, ZeroMqEmitterChange, ZeroMqEmitterEntity,
-    ZeroMqIngestMode, ZeroMqIngestor, ZeroMqIngestorEntity, ZeroMqPullIngestor,
-    ZeroMqPullIngestorAlteration, ZeroMqPullIngestorChange, ZeroMqPushEmitter,
-    ZeroMqPushEmitterChange, ZeroMqPushEmitterMode, ZeroMqPushPublishingMode,
-    validate_clickhouse_client_config, validate_syslog_client_config,
+    UnmetInstancingRequirement, UnmetPublishingRequirement, WEBSOCKETS_CONTROL_FRAME_BUDGET,
+    WEBSOCKETS_TLS_FAILURE, WaitBound, WebsocketsClientConfig, WebsocketsClientConfigError,
+    WebsocketsConfigEntry, WebsocketsConnectionIngestor, WebsocketsConnectionIngestorChange,
+    WebsocketsEndpointIngestor, WebsocketsEndpointIngestorChange, WebsocketsFrameType,
+    WebsocketsIngestMode, WebsocketsIngestor, WebsocketsIngestorAlteration,
+    WebsocketsIngestorEntity, WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders,
+    WebsocketsUpgradeHeadersError, WrittenChoice, ZeroMqConfigEntry, ZeroMqEmitter,
+    ZeroMqEmitterChange, ZeroMqEmitterEntity, ZeroMqIngestMode, ZeroMqIngestor,
+    ZeroMqIngestorEntity, ZeroMqPullIngestor, ZeroMqPullIngestorAlteration,
+    ZeroMqPullIngestorChange, ZeroMqPushEmitter, ZeroMqPushEmitterChange, ZeroMqPushEmitterMode,
+    ZeroMqPushPublishingMode, validate_clickhouse_client_config, validate_syslog_client_config,
 };
 /// The required byte limit of a NATS STREAM pull.
 pub use connector::{NATS_MAX_MESSAGE_SIZE_KEY, NATS_MAX_PULL_BYTES_KEY};
@@ -359,7 +359,7 @@ pub use expression::{
     ConversionFunction, Expression, ExternalValue, FieldReference, FieldScope, Float64Literal,
     Inheritance, InheritedField, Invocation, Literal, MaterializedStateDependency,
     MaterializedStatePolicy, MembershipOperator, RangeOperator, RouteConstruction,
-    RouteParametrization, UnaryOperator,
+    RouteParametrization, TotalFunction, UnaryOperator,
 };
 pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory};
 pub use http_request::{
