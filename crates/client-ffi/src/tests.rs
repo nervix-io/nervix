@@ -46,6 +46,7 @@ mod batches;
 mod clock_events;
 mod command_reports;
 mod connect_options;
+mod decimals;
 mod domain_clock;
 mod endpoints;
 mod field_descriptors;
