@@ -66,6 +66,7 @@ mod redis;
 pub mod restartable_kafka;
 pub mod restartable_pulsar;
 pub mod restartable_rabbitmq;
+pub mod vault;
 
 use collector_output::{CollectorFollower, CollectorOutput};
 use http_readiness::HttpReadiness;
@@ -95,6 +96,7 @@ const DEPENDENCY_CONFIGURATION_FILES: &[&[u8]] = &[
     include_bytes!("kafka_token_server.rs"),
     include_bytes!("pulsar_auth.rs"),
     include_bytes!("redis.rs"),
+    include_bytes!("vault.rs"),
     include_bytes!("../../../docker/clickhouse/https.xml"),
     include_bytes!("../../../docker/mock-server/Dockerfile"),
     include_bytes!("../../../docker/mock-server/app.py"),
@@ -260,6 +262,12 @@ pub const OTEL_COLLECTOR_GRPC_ADDR: &str = "otel_collector_grpc_addr";
 pub const OTEL_COLLECTOR_HTTP_ADDR: &str = "otel_collector_http_addr";
 pub const JAEGER_ADDR: &str = "jaeger_addr";
 pub const SENTRY_ADDR: &str = "sentry_addr";
+/// The HTTPS address of the scenario Vault, a development server that presents the scenario
+/// certificate authority's certificate for `localhost`. A scenario provisions its own Transit
+/// mounts, keys, policies and tokens there through [`vault::VaultAdmin`].
+pub const VAULT_ADDR: &str = "vault_addr";
+/// The plain HTTP address of the same Vault's development listener, which only setup uses.
+pub const VAULT_ADMIN_ADDR: &str = "vault_admin_addr";
 pub const SENTRY_DSN: &str = "sentry_dsn";
 
 #[derive(Clone, Default)]
@@ -1239,6 +1247,41 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         let port = mapped_port(&container, 9443, "Prometheus TLS").await?;
         self.endpoints
             .insert(PROMETHEUS_TLS_ADDR, format!("https://127.0.0.1:{port}"));
+        self.containers.push(RunningContainer::Generic(container));
+        Ok(())
+    }
+
+    /// Start the qualified Vault in development mode, with a TLS listener that presents the
+    /// scenario certificate authority's certificate for `localhost`.
+    pub async fn start_vault(&mut self) -> io::Result<()> {
+        if !self.mark_starting("vault").await? {
+            return Ok(());
+        }
+        let tls = self.ensure_tls()?.clone();
+        let container = self
+            .start_container("vault", vault::TLS_PORT.tcp(), "Vault", || {
+                GenericImage::new(vault::IMAGE, vault::TAG)
+                    .with_exposed_port(vault::ADMIN_PORT.tcp())
+                    .with_exposed_port(vault::TLS_PORT.tcp())
+                    .with_wait_for(WaitFor::message_on_either_std("Vault server started!"))
+                    .with_env_var("VAULT_DEV_ROOT_TOKEN_ID", vault::ROOT_TOKEN)
+                    .with_env_var("SKIP_SETCAP", "true")
+                    .with_copy_to("/vault/tls/listener.json", vault::LISTENER.to_vec())
+                    .with_copy_to("/vault/tls/node.pem", tls.node_pem.clone())
+                    .with_copy_to(
+                        CopyTargetOptions::new("/vault/tls/node-key.pem").with_mode(0o644),
+                        tls.node_key_pem.clone(),
+                    )
+                    .with_cmd(["server", "-dev", "-config=/vault/tls/listener.json"])
+                    .with_startup_timeout(STARTUP_TIMEOUT)
+            })
+            .await?;
+        let tls_port = mapped_port(&container, vault::TLS_PORT, "Vault").await?;
+        let admin_port = mapped_port(&container, vault::ADMIN_PORT, "Vault").await?;
+        self.endpoints
+            .insert(VAULT_ADDR, format!("https://localhost:{tls_port}"));
+        self.endpoints
+            .insert(VAULT_ADMIN_ADDR, format!("http://127.0.0.1:{admin_port}"));
         self.containers.push(RunningContainer::Generic(container));
         Ok(())
     }

@@ -1,8 +1,8 @@
 //! Bounded properties of provisioning's representations: the wrapped metadata document round trips
 //! exactly and refuses malformed input without panicking, the providers configuration reads back
-//! every declared provider and key exactly and refuses malformed input, and two associations share
-//! an encoding exactly when they are equal. Every generator covers each kind of authority, and a
-//! Cloud KMS document carries the key version that wrapped its secret.
+//! every declared provider, key and Vault declaration exactly and refuses malformed input, and two
+//! associations share an encoding exactly when they are equal. Every generator covers each kind of
+//! authority, and a Cloud KMS document carries the key version that wrapped its secret.
 
 use std::{path::PathBuf, time::Duration};
 
@@ -14,10 +14,11 @@ use super::{
     azure::{AzureAlgorithm, AzureIdentity, AzureKeyId},
     config::{ProviderDeclaration, ProvidersConfig},
     google_cloud_kms::property_tests::GeneratedCryptoKey,
+    vault::{VaultNamespace, VaultPath},
     wrapped::{
         Association, AuthorityRecord, AwsKmsAlgorithm, Binding, GoogleAlgorithm, KeyArn,
-        LocalAlgorithm, MAX_DOCUMENT_BYTES, MAX_WRAPPED_SECRET_BYTES, WrappedMetadata,
-        WrappedSecret, WrappedSecretError,
+        LocalAlgorithm, MAX_DOCUMENT_BYTES, MAX_WRAPPED_SECRET_BYTES, VaultAlgorithm,
+        WrappedMetadata, WrappedSecret, WrappedSecretError,
     },
 };
 use crate::{DocumentLimits, Name, document::SecretSource};
@@ -49,6 +50,10 @@ fn spelled(bytes: &[u8], alphabet: &[u8]) -> String {
 #[derive(Debug, bolero::TypeGenerator)]
 enum GeneratedAuthority {
     Local,
+    Vault {
+        namespace: Option<String>,
+        mount: String,
+    },
     AwsKms {
         key_arn: Vec<u8>,
     },
@@ -73,6 +78,19 @@ impl GeneratedAuthority {
                 key: Name::new(key).ok()?,
                 algorithm: LocalAlgorithm::Aes256Kw,
             },
+            Self::Vault { namespace, mount } => {
+                let namespace = match namespace {
+                    None => None,
+                    Some(namespace) => Some(VaultNamespace::new(namespace).ok()?),
+                };
+                AuthorityRecord::Vault {
+                    provider,
+                    key: Name::new(key).ok()?,
+                    namespace,
+                    mount: VaultPath::new(mount).ok()?,
+                    algorithm: VaultAlgorithm::Aes256Gcm96,
+                }
+            }
             Self::AwsKms { key_arn } => AuthorityRecord::AwsKms {
                 provider,
                 key: Name::new(key).ok()?,
@@ -232,6 +250,7 @@ impl GeneratedKey {
 /// The kind of a generated provider that is not local, with what that kind declares.
 #[derive(Debug, bolero::TypeGenerator)]
 enum GeneratedRemote {
+    Vault(GeneratedVault),
     AwsKms(GeneratedAwsKms),
     Azure(GeneratedAzure),
 }
@@ -243,6 +262,60 @@ struct GeneratedProvider {
     remote: Option<GeneratedRemote>,
     name: String,
     keys: Vec<GeneratedKey>,
+}
+
+/// A Vault provider, which declares no keys: a command names the Transit key directly.
+#[derive(Debug, bolero::TypeGenerator)]
+struct GeneratedVault {
+    port: u16,
+    namespace: Option<String>,
+    mount: String,
+    token_file: String,
+    ca_file: String,
+}
+
+impl GeneratedVault {
+    fn address(&self) -> String {
+        format!("https://vault.example.test:{}/", self.port)
+    }
+
+    /// The declaration's text, when its paths and files are valid: the declarations that read
+    /// back exactly.
+    fn document(&self) -> Option<serde_json::Value> {
+        if let Some(namespace) = &self.namespace {
+            VaultNamespace::new(namespace).ok()?;
+        }
+        VaultPath::new(&self.mount).ok()?;
+        if self.token_file.is_empty() || self.ca_file.is_empty() {
+            return None;
+        }
+        let mut document = serde_json::json!({
+            "kind": "vault",
+            "address": self.address(),
+            "mount": self.mount,
+            "token_file": self.token_file,
+            "ca_file": self.ca_file,
+        });
+        if let Some(namespace) = &self.namespace {
+            document["namespace"] = serde_json::json!(namespace);
+        }
+        Some(document)
+    }
+
+    fn check(&self, declaration: &ProviderDeclaration) {
+        let ProviderDeclaration::Vault(vault) = declaration else {
+            panic!("the Vault provider kind changed during parsing");
+        };
+        let expected = url::Url::parse(&self.address()).assured("a synthetic Vault address");
+        assert_eq!(vault.address.as_url(), &expected);
+        assert_eq!(
+            vault.namespace.as_ref().map(VaultNamespace::as_str),
+            self.namespace.as_deref()
+        );
+        assert_eq!(vault.mount.as_str(), self.mount);
+        assert_eq!(vault.token_file, std::path::PathBuf::from(&self.token_file));
+        assert_eq!(vault.ca_file, std::path::PathBuf::from(&self.ca_file));
+    }
 }
 
 /// The characters an AWS region code is written in, and those it begins and ends with.
@@ -474,6 +547,14 @@ struct GeneratedConfig {
     providers: Vec<GeneratedProvider>,
 }
 
+/// The kind of a generated provider that declares keys, which every kind but Vault does.
+#[derive(Clone, Copy)]
+enum KeyedKind<'generated> {
+    Local,
+    AwsKms(&'generated GeneratedAwsKms),
+    Azure(&'generated GeneratedAzure),
+}
+
 /// One provider as the generator wrote it, with the keys it wrote for it.
 struct WrittenProvider<'generated> {
     provider: &'generated GeneratedProvider,
@@ -488,8 +569,8 @@ struct WrittenConfig<'generated> {
 
 impl GeneratedConfig {
     /// The configuration of every generated provider and key whose names are valid and unique,
-    /// each provider with at least one key and valid members, within the entry bound; none when
-    /// the scope is not a valid name. Invalid entries are left out rather than refusing the whole
+    /// each provider with at least one key and valid members, or a Vault provider, which declares
+    /// none, with valid members, within the entry bound; none when the scope is not a valid name. Invalid entries are left out rather than refusing the whole
     /// configuration, so a configuration of many providers and keys of every kind still reads
     /// back.
     fn written(&self) -> Option<WrittenConfig<'_>> {
@@ -501,6 +582,22 @@ impl GeneratedConfig {
             if Name::new(&provider.name).is_err() || providers.contains_key(&provider.name) {
                 continue;
             }
+            let keyed = match &provider.remote {
+                None => KeyedKind::Local,
+                Some(GeneratedRemote::AwsKms(aws)) => KeyedKind::AwsKms(aws),
+                Some(GeneratedRemote::Azure(azure)) => KeyedKind::Azure(azure),
+                Some(GeneratedRemote::Vault(vault)) => {
+                    let Some(declaration) = vault.document() else {
+                        continue;
+                    };
+                    providers.insert(provider.name.clone(), declaration);
+                    written.push(WrittenProvider {
+                        provider,
+                        keys: Vec::new(),
+                    });
+                    continue;
+                }
+            };
             let mut declared = serde_json::Map::new();
             let mut keys = Vec::new();
             for key in &provider.keys {
@@ -510,10 +607,10 @@ impl GeneratedConfig {
                 if Name::new(&key.name).is_err() || declared.contains_key(&key.name) {
                     continue;
                 }
-                let value = match &provider.remote {
-                    None => serde_json::json!({"secret": key.source.json()}),
-                    Some(GeneratedRemote::AwsKms(_)) => serde_json::json!({"key_id": key.key_id()}),
-                    Some(GeneratedRemote::Azure(_)) => serde_json::json!(key.remote_name()),
+                let value = match keyed {
+                    KeyedKind::Local => serde_json::json!({"secret": key.source.json()}),
+                    KeyedKind::AwsKms(_) => serde_json::json!({"key_id": key.key_id()}),
+                    KeyedKind::Azure(_) => serde_json::json!(key.remote_name()),
                 };
                 declared.insert(key.name.clone(), value);
                 keys.push(key);
@@ -524,15 +621,15 @@ impl GeneratedConfig {
             if keys.is_empty() {
                 continue;
             }
-            let declaration = match &provider.remote {
-                None => serde_json::json!({"kind": "local", "keys": declared}),
-                Some(GeneratedRemote::AwsKms(aws)) => {
+            let declaration = match keyed {
+                KeyedKind::Local => serde_json::json!({"kind": "local", "keys": declared}),
+                KeyedKind::AwsKms(aws) => {
                     let Some(declaration) = aws.document(declared) else {
                         continue;
                     };
                     declaration
                 }
-                Some(GeneratedRemote::Azure(azure)) => azure.document(declared),
+                KeyedKind::Azure(azure) => azure.document(declared),
             };
             providers.insert(provider.name.clone(), declaration);
             written.push(WrittenProvider { provider, keys });
@@ -564,6 +661,7 @@ fn bolero_providers_configurations_read_back_every_key_exactly() {
                     .get(&Name::new(&provider.name).assured("checked before writing"))
                     .verified("every written provider was read");
                 match &provider.remote {
+                    Some(GeneratedRemote::Vault(vault)) => vault.check(declared),
                     Some(GeneratedRemote::AwsKms(aws)) => aws.check(keys, declared),
                     Some(GeneratedRemote::Azure(azure)) => azure.check(keys, declared),
                     None => {
@@ -601,6 +699,14 @@ fn bolero_malformed_providers_configurations_are_refused_without_panicking() {
                     ProviderDeclaration::Local { keys } => keys.len(),
                     ProviderDeclaration::AwsKms(aws) => aws.keys().len(),
                     ProviderDeclaration::AzureKeyVault { keys, .. } => keys.len(),
+                    ProviderDeclaration::Vault(vault) => {
+                        assert!(
+                            !vault.token_file.as_os_str().is_empty()
+                                && !vault.ca_file.as_os_str().is_empty(),
+                            "an accepted Vault provider names its token and CA files"
+                        );
+                        continue;
+                    }
                     // A Cloud KMS provider names its keys on the command line, never here.
                     ProviderDeclaration::GoogleCloudKms(_) => continue,
                 };
@@ -617,6 +723,8 @@ struct DecodedAssociation {
     provider: String,
     key: String,
     algorithm: u8,
+    /// The namespace and mount a Vault record, kind 2, carries.
+    vault: Option<(Option<String>, String)>,
     /// The key ARN an AWS KMS record, kind 3, carries.
     key_arn: Option<String>,
     azure: Option<(Uuid, String)>,
@@ -640,9 +748,18 @@ fn decode(mut encoded: &[u8]) -> Option<DecodedAssociation> {
         provider: text(&mut encoded)?,
         key: text(&mut encoded)?,
         algorithm: *take(&mut encoded, 1)?.first()?,
+        vault: None,
         key_arn: None,
         azure: None,
     };
+    if decoded.kind == 2 {
+        let namespace = match *take(&mut encoded, 1)?.first()? {
+            0 => None,
+            1 => Some(text(&mut encoded)?),
+            _ => return None,
+        };
+        decoded.vault = Some((namespace, text(&mut encoded)?));
+    }
     if decoded.kind == 3 {
         let length: [u8; 2] = take(&mut encoded, 2)?.try_into().ok()?;
         let length = usize::from(u16::from_be_bytes(length));
@@ -700,11 +817,23 @@ fn bolero_associations_share_an_encoding_exactly_when_equal() {
                 provider: left.authority().provider().as_str().to_owned(),
                 key: left.authority().key().as_str().to_owned(),
                 algorithm: 1,
+                vault: None,
                 key_arn: None,
                 azure: None,
             };
             match left.authority() {
                 AuthorityRecord::Local { .. } => {}
+                AuthorityRecord::Vault {
+                    namespace, mount, ..
+                } => {
+                    expected.kind = 2;
+                    expected.vault = Some((
+                        namespace
+                            .as_ref()
+                            .map(|namespace| namespace.as_str().to_owned()),
+                        mount.as_str().to_owned(),
+                    ));
+                }
                 AuthorityRecord::AwsKms { key_arn, .. } => {
                     expected.kind = 3;
                     expected.key_arn = Some(key_arn.as_str().to_owned());

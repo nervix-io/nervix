@@ -173,14 +173,16 @@ The metadata secret derives, each with its own purpose and within the scope:
 ## Protecting The Metadata Secret
 
 The metadata secret can be kept wrapped, encrypted under a separate wrapping key, instead of in the
-clear: a local key the operator keeps, a key in AWS KMS, a Google Cloud KMS CryptoKey or a key held
-by Azure Key Vault. `nervix-cli storage-keys metadata` prepares such a wrapped document offline,
-before any cluster exists. It needs no node, cluster session, activation or license. It reads
-nothing but its configuration, the wrapping key's source and its input, and a key service's own
-network: with an AWS KMS key it reaches only AWS KMS and the sources of the provider's credentials
-([AWS KMS](#aws-kms)), with a Cloud KMS key only Cloud KMS and, for the workload's own token, its
-metadata server ([Google Cloud KMS Keys](#google-cloud-kms-keys)), and with Azure Key Vault it needs
-network access to the vault and a Microsoft Entra identity allowed to use the configured key.
+clear: a local key the operator keeps, a HashiCorp Vault Transit key, a key in AWS KMS, a Google
+Cloud KMS CryptoKey or a key held by Azure Key Vault. `nervix-cli storage-keys metadata` prepares
+such a wrapped document offline, before any cluster exists. It needs no node, cluster session,
+activation or license. It reads nothing but its configuration, the wrapping key's source and its
+input, and a key service's own network: with a Vault key it reaches only the configured Vault, with
+a token allowed to use the key ([HashiCorp Vault Transit](#hashicorp-vault-transit)), with an AWS
+KMS key only AWS KMS and the sources of the provider's credentials ([AWS KMS](#aws-kms)), with a
+Cloud KMS key only Cloud KMS and, for the workload's own token, its metadata server ([Google Cloud
+KMS Keys](#google-cloud-kms-keys)), and with Azure Key Vault it needs network access to the vault
+and a Microsoft Entra identity allowed to use the configured key.
 
 | Command | What it does |
 | --- | --- |
@@ -243,8 +245,8 @@ metadata secret.
 | --- | --- |
 | `scope` | Required. The deployment's scope, as its key document names it. Every document a command writes is bound to it, and `rewrap` refuses a document of another scope. |
 | `providers` | Each provider by name, with its `kind`. A provider of a kind this build does not support is refused by name, whatever else the configuration holds. |
-| `kind` | `local` for keys held in local files or other key-document secret sources. `aws_kms` for keys in AWS KMS, with the members [AWS KMS](#aws-kms) lists. `google_cloud_kms` for Cloud KMS CryptoKeys of one project, with the members [Google Cloud KMS Keys](#google-cloud-kms-keys) lists. `azure_key_vault` for keys already provisioned in Azure Key Vault ([Azure Key Vault](#azure-key-vault)). |
-| `keys` | The provider's wrapping keys by name, at least one: a local key with its `secret` in one of the key document's three forms, an AWS KMS key with its `key_id`, an Azure Key Vault key with its name in the vault. A Google Cloud KMS provider declares none: `--key` names the CryptoKey. |
+| `kind` | `local` for keys held in local files or other key-document secret sources. `vault` for keys already provisioned in a HashiCorp Vault Transit engine, with the members [HashiCorp Vault Transit](#hashicorp-vault-transit) lists. `aws_kms` for keys in AWS KMS, with the members [AWS KMS](#aws-kms) lists. `google_cloud_kms` for Cloud KMS CryptoKeys of one project, with the members [Google Cloud KMS Keys](#google-cloud-kms-keys) lists. `azure_key_vault` for keys already provisioned in Azure Key Vault ([Azure Key Vault](#azure-key-vault)). |
+| `keys` | The provider's wrapping keys by name, at least one: a local key with its `secret` in one of the key document's three forms, an AWS KMS key with its `key_id`, an Azure Key Vault key with its name in the vault. A Vault provider declares no keys: a command names the Transit key directly. A Google Cloud KMS provider declares none: `--key` names the CryptoKey. |
 
 A local wrapping key is 32 random bytes written as standard base64, like every secret of the key
 document; `openssl rand -base64 32` writes one. The configuration follows the key document's rules
@@ -306,6 +308,69 @@ which shows no scope, provider or key name. The key's policy or the caller's IAM
 `kms:DescribeKey` and, for each command that uses the key, `kms:GenerateDataKey` (`generate`),
 `kms:Encrypt` (`wrap`, and the key `rewrap` writes under) or `kms:Decrypt` (the key `rewrap` opens
 through). A policy can require the pair with the `kms:EncryptionContextKeys` condition key.
+
+### HashiCorp Vault Transit
+
+A Vault provider names one Vault server and the Transit engine mount that holds its keys. The key a
+command names with `--key` is the Transit key's own name: here `ledger-a7`.
+
+```json
+{
+  "scope": "acme-prod",
+  "providers": {
+    "internal-vault": {
+      "kind": "vault",
+      "address": "https://vault.internal:8200",
+      "namespace": "finance",
+      "mount": "transit",
+      "token_file": "/run/vault-agent/token",
+      "ca_file": "/etc/nervix/vault-ca.pem"
+    }
+  }
+}
+```
+
+| Member | Meaning |
+| --- | --- |
+| `address` | Required. The trusted HTTPS address of the Vault server: an `https` URL with a host and an optional port, and no user information, path, query or fragment. Every request goes there, never to an address a document names. |
+| `namespace` | Optional. The Vault Enterprise namespace of the mount, sent with every request in the `X-Vault-Namespace` header. It is visible ASCII. |
+| `mount` | Required. The path the Transit engine is enabled at, such as `transit` or `team/transit`: segments joined by `/`, none of them empty, `.` or `..`. |
+| `token_file` | Required. The file that holds the Vault token, such as the file sink of a Vault Agent. Nervix reads it again for every request, so a token the agent renews or replaces is used from the next request on, and it never writes or prints the token. |
+| `ca_file` | Required. The PEM file of the certificate authorities that may sign the server's certificate. Only its certificates are trusted. |
+
+```bash
+nervix-cli storage-keys metadata generate --config providers.json --provider internal-vault --key ledger-a7 --output metadata.json
+nervix-cli storage-keys metadata wrap --config providers.json --provider internal-vault --key ledger-a7 --input-file metadata.secret --output protected.json
+nervix-cli storage-keys metadata rewrap --config providers.json --input previous.json --provider internal-vault --key ledger-a7 --output next.json
+```
+
+`generate` asks Transit's `datakey/plaintext` operation for a fresh 256-bit key, `wrap` and the
+destination of `rewrap` use `encrypt`, and the source of `rewrap` uses `decrypt`, all under the
+named key. The key must already exist, of the `aes256-gcm96` type. Nervix never enables an engine
+or creates, rotates or configures a key. The token needs `update` on exactly the operations it
+uses, and nothing else:
+
+```hcl
+path "transit/datakey/plaintext/ledger-a7" { capabilities = ["update"] }
+path "transit/encrypt/ledger-a7"           { capabilities = ["update"] }
+path "transit/decrypt/ledger-a7"           { capabilities = ["update"] }
+```
+
+Never grant `create` on an `encrypt` path: with it, Transit creates a key that does not exist on
+its first use. With `update` alone, or with `disable_upsert` set on the mount's key configuration, a
+missing key is refused and stays missing. Remote provisioning follows the CLI's
+`--dns-resolver-config`, `--dns-hosts-file` and `--dns-name-server` options.
+
+The document keeps the whole ciphertext Transit returns, `vault:v<version>:…`, as its wrapped secret,
+and Nervix never reads the version from it: Vault decrypts with the version the ciphertext names.
+After a key rotates, earlier documents still open while the key's minimum decryption version allows
+their version, and rewrapping a document under the same key moves it to the newest version. Raising
+the minimum decryption version past a document's version makes it unopenable until the minimum is
+lowered again. [Transit key rotation](https://developer.hashicorp.com/vault/docs/secrets/transit#working-set-management)
+
+A request has no deadline of its own: the command waits until Vault answers or the connection fails,
+and Ctrl-C cancels it. It is sent once, follows no redirect and reads no proxy from the environment.
+An answer is read up to 64 KiB, the token file up to 16 KiB and the CA file up to 1 MiB.
 
 ### Google Cloud KMS Keys
 
@@ -451,9 +516,9 @@ A document an AWS KMS key wrapped also records the key's ARN:
 | Member | Meaning |
 | --- | --- |
 | `scope` | The deployment's scope. |
-| `authority` | The provider kind, logical provider and key names, and algorithm. A local key uses AES-256 key wrapping, NIST SP 800-38F KW (`aes-256-kw`), whose integrity check refuses what another key wrapped. An AWS KMS authority also records the `key_arn` of the key that wrapped the secret, 1 to 256 characters of letters, digits and `:/-_.`, and wraps with AWS KMS's symmetric encryption (`symmetric-default`). A Cloud KMS authority names the CryptoKey's full resource name as `key` and the algorithm `google-symmetric-encryption`. An Azure authority also records its `tenant` and the exact versioned key identifier (`kid`) returned by the vault. |
-| `wrapped` | The wrapped secret as standard base64: 1 to 8192 opaque bytes. Local wrapping produces 40 bytes. AWS KMS wrapping keeps the exact ciphertext AWS KMS returned, a Cloud KMS key the exact ciphertext Encrypt answered with, and Azure wrapping the RSA ciphertext bytes returned by the vault. |
-| `version` | For a Cloud KMS key only, which always has one: the full name of the CryptoKeyVersion Encrypt reported it used, a version of the document's key. Refused for every other kind; an Azure authority names its version in its `kid`. |
+| `authority` | The provider kind, logical provider and key names, and algorithm. A local key uses AES-256 key wrapping, NIST SP 800-38F KW (`aes-256-kw`), whose integrity check refuses what another key wrapped. A Vault authority names the Transit key type (`aes256-gcm96`) and also records the key's `mount` and, when the provider has one, its `namespace`. An AWS KMS authority also records the `key_arn` of the key that wrapped the secret, 1 to 256 characters of letters, digits and `:/-_.`, and wraps with AWS KMS's symmetric encryption (`symmetric-default`). A Cloud KMS authority names the CryptoKey's full resource name as `key` and the algorithm `google-symmetric-encryption`. An Azure authority also records its `tenant` and the exact versioned key identifier (`kid`) returned by the vault. |
+| `wrapped` | The wrapped secret as standard base64: 1 to 8192 opaque bytes. Local wrapping produces 40 bytes. Vault wrapping keeps the whole `vault:v<version>:…` ciphertext text Transit returns. AWS KMS wrapping keeps the exact ciphertext AWS KMS returned, a Cloud KMS key the exact ciphertext Encrypt answered with, and Azure wrapping the RSA ciphertext bytes returned by the vault. |
+| `version` | For a Cloud KMS key only, which always has one: the full name of the CryptoKeyVersion Encrypt reported it used, a version of the document's key. Refused for every other kind; an Azure authority names its version in its `kid`, and a Vault ciphertext carries its own. |
 | `binding` | 32 bytes derived from the secret over the scope, the authority and any `version`, with a purpose of their own ([The Derivation Input](#the-derivation-input)). |
 
 Opening a document unwraps its secret through the key it names and derives the binding again. A
@@ -462,6 +527,13 @@ refused, and so is a key that did not wrap it, even under the name of one that d
 secret: the wrapped secret opens only through its key, and the binding reveals no more of the secret
 than a generation identity does. A document is at most 16 KiB, and every member it does not list is
 refused.
+
+For a Vault document, the provider resolves through the operator's configuration, and its namespace
+and mount must be the ones the document records before Nervix sends a request. The server's address
+is not part of the document: a document opens through whichever configured address serves the same
+key, such as a disaster-recovery copy of the Vault, and a Vault that does not hold the key refuses
+to decrypt it. The binding covers the namespace and the mount, along with the other authority
+members, whatever Transit authenticates itself.
 
 For an AWS KMS document, the provider and key names resolve through the operator's configuration,
 which supplies the region, account, endpoint, trust and credentials. Only the key ARN comes from the
@@ -491,6 +563,7 @@ The CLI exits with status `0` once the document is published, `1` when it refuse
 | The output | It exists without `--replace`, its directory does not exist, or it names a directory. |
 | The configuration | It cannot be read, is not valid, exceeds a bound, declares an unsupported kind or a member its kind does not declare, or holds an invalid member. |
 | The key | Its provider or name is not declared, or its secret is `source_unreachable`, `access_denied` or `invalid_material`, as a key document's would be. |
+| A Vault key | `source_unreachable`: the server cannot be reached or its certificate is not trusted. `access_denied`: Vault refuses the token or the operation, as it refuses `encrypt` under a missing key to a token without `create`. `not_configured`: Vault reports no such key or mount. `invalid_material`: the token file or Vault's answer is not of its form. Vault's own words end the report. |
 | An AWS KMS key | `not_configured`: AWS KMS does not find it in the region or refuses its key ID as an invalid ARN. `access_denied`: no credentials were found, AWS KMS refused the request, its signature or its credentials, or the key is disabled, pending deletion or otherwise not enabled. `source_unreachable`: the endpoint's host did not resolve, the connection failed or broke, the request ran out of its bound, or AWS KMS was throttling, failing, unavailable or answered with an error code the CLI does not know. `invalid_material`: the CA file holds no certificate a TLS client can trust or exceeds 1 MiB, the key is of another account, not symmetric, not for encryption or managed by AWS, AWS KMS refused the request as invalid, or an answer was incomplete or named another key. A CA file that cannot be read is `source_unreachable` or `access_denied`, as a secret file would be. |
 | A Google Cloud KMS key | Not a CryptoKey's full resource name, or of another project than its provider's, before any request. Otherwise as Cloud KMS refuses it, as [Google Cloud KMS Keys](#google-cloud-kms-keys) lists. |
 | The secret file of `wrap` | It cannot be read, or does not hold the base64 of exactly 32 bytes. |
@@ -539,7 +612,7 @@ big-endian length bytes. The purpose byte selects the context's layout:
 | Lookup-token key | 2 | empty |
 | Private-header key | 3 | the 16-byte object identity |
 | Generation identity | 4 | `kind len8(key) key len8(generation) generation`, kind 1 single, 2 dictionary, 3 root |
-| Binding of a wrapped metadata document | 5 | `kind len8(provider) provider len8(key) key algorithm`, followed by the authority-specific fields. Local kind 1 uses algorithm 1 (`aes-256-kw`) and adds no fields. AWS KMS kind 3 uses algorithm 1 (`symmetric-default`) and adds `len16(key_arn) key_arn`. Google Cloud KMS kind 4 uses algorithm 1 (`google-symmetric-encryption`) and adds no fields. Azure kind 5 uses algorithm 1 (`RSA-OAEP-256`) and adds the 16-byte tenant UUID followed by the exact versioned key identifier in the remaining bytes. A kind that reports a key version, Google Cloud KMS, then adds `len16(version) version` |
+| Binding of a wrapped metadata document | 5 | `kind len8(provider) provider len8(key) key algorithm`, followed by the authority-specific fields. Local kind 1 uses algorithm 1 (`aes-256-kw`) and adds no fields. Vault kind 2 uses algorithm 1 (`aes256-gcm96`) and adds the namespace, `0` or `1 len8(namespace) namespace`, then `len8(mount) mount`. AWS KMS kind 3 uses algorithm 1 (`symmetric-default`) and adds `len16(key_arn) key_arn`. Google Cloud KMS kind 4 uses algorithm 1 (`google-symmetric-encryption`) and adds no fields. Azure kind 5 uses algorithm 1 (`RSA-OAEP-256`) and adds the 16-byte tenant UUID followed by the exact versioned key identifier in the remaining bytes. A kind that reports a key version, Google Cloud KMS, then adds `len16(version) version` |
 
 A selector is a count byte followed by its components in order; each component is `len8(field)
 field`, a type byte, and the value: text (1) and bytes (2) as a two-byte big-endian length and the
@@ -558,6 +631,7 @@ selector, scope, purpose and generation derive the same key on every node.
 | A name | 1 to 255 bytes. |
 | A selector | 1 to 255 components and at most 4096 encoded bytes. |
 | A wrapped metadata document | At most 16 KiB, read up to one byte more; its wrapped secret 1 to 8192 bytes, its key ARN 1 to 256 bytes and its key version at most 294 bytes. |
+| A Vault provider's files and answers | A token file is read up to 16 KiB, a CA file up to 1 MiB and a Transit answer up to 64 KiB. |
 | An AWS KMS declaration | A region code of 1 to 63 bytes, a key ID of 1 to 2048 bytes and a CA file of at most 1 MiB. |
 
 The two settings are node capabilities ([Node Settings](node-settings.md#the-servers-settings));

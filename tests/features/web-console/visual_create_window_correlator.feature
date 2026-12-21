@@ -292,7 +292,7 @@ Feature: Web console visual window processor and correlator creation
     Then selector ".create-status" contains "Failed"
     And selector ".create-error" contains "visual_bounds_window"
     # A nested aggregate stays invalid.
-    When selector ".create-processor-assignment-expression" is filled with "COUNT(SUM(input.latency))"
+    When selector ".create-processor-assignment-expression" is filled with "COUNT(SUM::<I64>(input.latency))"
     And selector ".create-submit" is clicked
     Then selector ".create-status" contains "Failed"
     And selector ".create-error" contains "aggregate functions must not be nested inside aggregate arguments"

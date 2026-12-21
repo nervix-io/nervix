@@ -824,15 +824,17 @@ nervix-cli storage-keys metadata generate --config providers.json --provider ana
 
 These subcommands prepare a deployment's metadata secret offline: `generate` makes a fresh one,
 `wrap` protects one read from a file, and `rewrap` moves the exact same secret under another
-wrapping key: a local key, a key in AWS KMS, a Google Cloud KMS CryptoKey or a key held by Azure
-Key Vault. `--key` names a local, AWS KMS or Azure Key Vault provider's key by its name and a Google
-Cloud KMS provider's CryptoKey by its full resource name. They work before a Nervix cluster exists
-and need no license. A key in AWS KMS, Google Cloud KMS or Azure Key Vault requires network access
-to that service and permission to use the configured key; for AWS KMS the CLI takes the credentials
-the AWS SDK's default chain finds. Every host a key service needs resolves through the `--dns-*`
-options. Each writes one wrapped document, readable only by its owner, and refuses an existing
-output unless `--replace` is given. Ctrl-C before the document is complete cancels the command with
-status `130` and writes nothing. [Protecting The Metadata
+wrapping key: a local key, a HashiCorp Vault Transit key, a key in AWS KMS, a Google Cloud KMS
+CryptoKey or a key held by Azure Key Vault. `--key` names a local, AWS KMS or Azure Key Vault
+provider's key by its name, a Vault provider's Transit key by its name in Vault and a Google Cloud
+KMS provider's CryptoKey by its full resource name. They work before a Nervix cluster exists and
+need no license. A Vault Transit key requires network access to the configured Vault and a token
+whose policy lets it use that key. A key in AWS KMS, Google Cloud KMS or Azure Key Vault requires
+network access to that service and permission to use the configured key; for AWS KMS the CLI takes
+the credentials the AWS SDK's default chain finds. Every host a key service needs resolves through
+the `--dns-*` options. Each writes one wrapped document, readable only by its owner, and refuses an
+existing output unless `--replace` is given. Ctrl-C before the document is complete cancels the
+command with status `130` and writes nothing. [Protecting The Metadata
 Secret](storage-keys.md#protecting-the-metadata-secret) describes the providers configuration, the
 document and every refusal.
 

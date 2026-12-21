@@ -16313,15 +16313,10 @@ async fn given_junction_reads_materialized_state_slowly(
     delay: String,
 ) {
     let delay = parse_duration_text(&delay).expect("step duration must be a valid duration");
-    let junction = expand_placeholders(world, &junction);
-    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
-        .assured("the scenario domain is an identifier-shaped name");
-    let junction = nervix_models::ModelName::try_from(junction.as_str())
-        .assured("the scenario junction is an identifier-shaped name");
-    world.fault_injection.delay_materialized_dependency_reads(
-        nervix_models::DomainNodeRef::node_in(domain, nervix_models::ModelKind::Junction, junction),
-        delay,
-    );
+    let junction = materialized_read_junction(world, &junction);
+    world
+        .fault_injection
+        .delay_materialized_dependency_reads(junction, delay);
 }
 
 fn accepted_input_processor(
@@ -16562,26 +16557,63 @@ async fn when_accepted_work_classes_stay_full(world: &mut ScenarioWorld, duratio
     when_accepted_work_class_released(world).await;
 }
 
+/// The relay processor `junction` names, as the materialized read seam keys it.
+fn materialized_read_junction(
+    world: &ScenarioWorld,
+    junction: &str,
+) -> nervix_models::DomainNodeRef {
+    let junction = expand_placeholders(world, junction);
+    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let junction = nervix_models::ModelName::try_from(junction.as_str())
+        .assured("the scenario junction is an identifier-shaped name");
+    nervix_models::DomainNodeRef::node_in(domain, nervix_models::ModelKind::Junction, junction)
+}
+
 /// The junction's first read of a message's dependency is slowed too, so a payload that reached
 /// the junction's input may still be read rather than parked. This waits until the junction, whose
 /// reads the scenario slowed, has parked a message on `REQUIRED WAIT`.
 #[then(expr = "junction {string} has parked a message on its materialized state")]
 async fn then_junction_parked_a_message(world: &mut ScenarioWorld, junction: String) {
-    let junction = expand_placeholders(world, &junction);
-    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
-        .assured("the scenario domain is an identifier-shaped name");
-    let junction = nervix_models::ModelName::try_from(junction.as_str())
-        .assured("the scenario junction is an identifier-shaped name");
-    let processor =
-        nervix_models::DomainNodeRef::node_in(domain, nervix_models::ModelKind::Junction, junction);
+    then_junction_parked_messages(world, junction, 1).await;
+}
+
+/// Waits until the junction, whose reads the scenario slowed, has parked that many messages on
+/// `REQUIRED WAIT`.
+#[then(expr = "junction {string} has parked {int} messages on its materialized state")]
+async fn then_junction_parked_messages(world: &mut ScenarioWorld, junction: String, messages: u64) {
+    let processor = materialized_read_junction(world, &junction);
     // A loaded runner delays the slowed read and the delivery before it; the wait ends as soon as
-    // the junction parks the message.
+    // the junction parks the messages.
     nervix_primitives::time::timeout(
         Duration::from_secs(60),
-        world.fault_injection.wait_for_materialized_wait(&processor),
+        world
+            .fault_injection
+            .wait_for_materialized_waits(&processor, messages),
     )
     .await
-    .expect("the junction parks the message on its materialized state");
+    .expect("the junction parks the messages on their materialized state");
+}
+
+/// A junction reads the state its parked messages wait for again, at its recheck interval and as
+/// state changes. This waits until that many of its reads, which the scenario slowed, run at once,
+/// so the step that follows meets the junction while it reads. With no input on its way, each of
+/// them reads for a message the junction has parked.
+#[then(expr = "junction {string} is reading its materialized state for {int} parked messages")]
+async fn then_junction_reads_for_parked_messages(
+    world: &mut ScenarioWorld,
+    junction: String,
+    messages: u64,
+) {
+    let processor = materialized_read_junction(world, &junction);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_materialized_reads(&processor, messages),
+    )
+    .await
+    .expect("the junction reads the state its parked messages wait for again");
 }
 
 fn materialized_snapshot_relay(world: &ScenarioWorld, relay: &str) -> nervix_models::DomainNodeRef {
@@ -45178,6 +45210,11 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 close_browser(world).await;
                 if let Some(provisioning) = &mut world.metadata_provisioning {
                     provisioning.cleanup_azure().await;
+                    if let Err(error) = provisioning.clean_up_vault().await {
+                        append_cucumber_log_line(&format!(
+                            "scenario teardown failed: Vault Transit mounts and policies: {error}"
+                        ));
+                    }
                 }
                 world.active_session = None;
                 world.unread_session = None;

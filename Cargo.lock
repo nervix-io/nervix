@@ -8690,6 +8690,7 @@ dependencies = [
  "nervix-recovery",
  "nervix-test-environment",
  "nervix-tls",
+ "rcgen 0.13.2",
  "reqwest 0.13.5",
  "rustls",
  "rustls-pki-types",
