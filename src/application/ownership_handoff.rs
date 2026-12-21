@@ -1938,25 +1938,7 @@ impl SessionServiceImpl {
             &current_incarnations,
         )?;
         if request.recipient().0 == self.inner.consensus.local_node_id() {
-            // A different preparation of the unit, whose move still holds it, is ended by its own
-            // coordinator or by the reconciliation of a new leader, which takes the lock below.
-            self.inner
-                .runtime
-                .wait_for_ownership_handoff_preparation_room(
-                    &request.coordination,
-                    &request.domain,
-                    &request.entity,
-                    request.unit,
-                )
-                .await?;
-            let _operation = self.inner.ownership_handoff_operations.lock().await;
-            self.verify_ownership_handoff_coordinator(&request.coordination)
-                .await?;
-            return self
-                .inner
-                .runtime
-                .prepare_ownership_handoff_state(request)
-                .await;
+            return self.prepare_local_ownership_handoff_state(request).await;
         }
         let destination = request.recipient().0.clone();
         let response = self
@@ -2451,6 +2433,34 @@ impl SessionServiceImpl {
         Ok(discarded)
     }
 
+    /// Prepares `request`'s move on this node, its destination, once the checks of the request
+    /// passed.
+    ///
+    /// A different preparation of the unit, whose move still holds it, is ended by its own
+    /// coordinator or by the reconciliation of a new leader. This node waits for that before it
+    /// takes the lock that reconciliation takes, so the wait never holds the reconciliation up.
+    async fn prepare_local_ownership_handoff_state(
+        &self,
+        request: RemotePrepareOwnershipHandoffStateRequest,
+    ) -> OwnershipHandoffResult<()> {
+        self.inner
+            .runtime
+            .wait_for_ownership_handoff_preparation_room(
+                &request.coordination,
+                &request.domain,
+                &request.entity,
+                request.unit,
+            )
+            .await?;
+        let _operation = self.inner.ownership_handoff_operations.lock().await;
+        self.verify_ownership_handoff_coordinator(&request.coordination)
+            .await?;
+        self.inner
+            .runtime
+            .prepare_ownership_handoff_state(request)
+            .await
+    }
+
     pub(in crate::application) fn register_prepare_ownership_handoff_handler(
         &self,
         interconnect: &Transport,
@@ -2513,15 +2523,7 @@ impl SessionServiceImpl {
                             &scheduled.placement,
                             &current_incarnations,
                         )?;
-                        let _operation = service.inner.ownership_handoff_operations.lock().await;
-                        service
-                            .verify_ownership_handoff_coordinator(&request.coordination)
-                            .await?;
-                        service
-                            .inner
-                            .runtime
-                            .prepare_ownership_handoff_state(request)
-                            .await
+                        service.prepare_local_ownership_handoff_state(request).await
                     }
                     .await;
                     #[cfg(feature = "testing")]
