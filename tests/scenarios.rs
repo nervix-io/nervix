@@ -297,6 +297,7 @@ mod paced_replication;
 mod paced_simulation;
 mod parametrizer_repartition;
 mod password_credentials;
+mod planned_move_hold_request;
 mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;

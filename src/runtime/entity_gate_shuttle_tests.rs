@@ -1196,6 +1196,47 @@ fn taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor
     });
 }
 
+fn waiting_for_a_holds_end_never_misses_it(anchor: Instant) {
+    shuttle::future::block_on(async {
+        let domain = DomainName::parse("default").assured("the check names a valid domain");
+        let relay = RelayName::parse("events").assured("the check names a valid relay");
+        let operation = Arc::new(EntityGateOperation::new(
+            scope(&domain, &relay),
+            far_future_deadline(anchor),
+        ));
+        assert!(operation.take_up(), "a running hold is taken up");
+        let waiters = [operation.clone(), operation.clone()].map(|operation| {
+            nervix_primitives::task::spawn(async move { operation.wait_until_ended().await })
+        });
+        let release = nervix_primitives::task::spawn({
+            let operation = operation.clone();
+            async move {
+                operation.begin_end();
+                operation.end_lease();
+            }
+        });
+
+        release.await.assured(CHECK_TASK_JOINS);
+        for waiter in waiters {
+            waiter.await.assured(CHECK_TASK_JOINS);
+        }
+        assert!(
+            !operation.lease_runs_at(anchor),
+            "every waiter woke because the hold ended"
+        );
+    });
+}
+
+/// A wait for the end of a hold registers for that end before it reads the hold, so the end wakes
+/// every waiter, whether it comes before a waiter reads, between its read and its wait, or after.
+/// A preparation for the leader's move waits this way for the hold a former coordinator left over
+/// the unit it prepares.
+#[test]
+fn shuttle_a_wait_for_the_end_of_a_hold_registers_before_its_read() {
+    let anchor = Instant::now();
+    explore(move || waiting_for_a_holds_end_never_misses_it(anchor));
+}
+
 /// Taking up a hold as its deadline ends it either keeps the hold past the deadline or finds it
 /// ended and is refused, never both: the coordinator of a planned move never believes in a hold
 /// that has already let traffic through. The release of a kept hold always ends the task that waits
