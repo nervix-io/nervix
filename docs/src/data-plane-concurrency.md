@@ -1166,13 +1166,16 @@ handed on, the dispatches in hand and the batches queued behind them alike. Hand
 after the request do not delay the answer, so input that keeps arriving behind a full relay never
 holds a checkpoint back. The wait for the earlier ones is the contract both callers rely on: they
 stop the entry point's input before they ask, and they treat the answer as the point where
-everything it accepted has been handed on. A planned move's drain sees an acknowledged hand-over
-through its acknowledgement root, but not an unacknowledged one (`MODE NO ACK` input, an endpoint
-request that waits for no reply), whose batch carries no root once the supervisor has it. For that
-input the checkpoint's wait is what keeps the move from capturing, and the successor from
-starting, while the old owner still holds an accepted batch, so a key's batches never reach its
-relay out of order. A planned move therefore still waits behind a slow consumer, as backpressure,
-until a batch waiting for room in a relay can be carried with the move.
+everything it accepted has been handed on. Every hand-over carries its node's count of the batch:
+the route counts a batch while it buffers it, the hand-over takes up that count before the route
+lowers its own, and the dispatch releases it once the root relay holds the batch. A drain therefore
+sees a hand-over, acknowledged or not (`MODE NO ACK` input, an endpoint request that waits for no
+reply), while it waits in the supervisor's channel or behind its branch's dispatch in hand, and
+never reads the node as holding nothing in between. For a planned move the checkpoint's wait also
+keeps the move from capturing, and the successor from starting, while the old owner still holds an
+accepted batch, so a key's batches never reach its relay out of order. A planned move therefore
+still waits behind a slow consumer, as backpressure, until a batch waiting for room in a relay can
+be carried with the move.
 
 The supervisor holds one checkpoint request at a time. It marks the request's place in the order
 of admissions, counts the hand-overs admitted before it, and answers once each of them has left:
@@ -1222,7 +1225,7 @@ tracked blocking-lock detection.
 ### Domain drain questions
 
 A node holds a question about a whole domain the same way: the drain of a paused domain, a step of
-a backup cut's drain, or a drop's report. It registers with every owner of the domain's work on the
+a backup cut's drain, a drop's report, or a step of a stop's drain. It registers with every owner of the domain's work on the
 node and only then reads the domain, and reads again when an owner announces that work left. The
 owners are the node's quiesce counts, the domain's acknowledgement roots, its relays' transit and
 consumer releases, its generator activity, what its emitters hold and the publishes they wait to
@@ -1231,17 +1234,32 @@ completions. Generator activity, emitter holds and confirmation waits are counts
 observer bit, so a generator, emitter or confirmation that ends without an observer performs no
 extra atomic operation or notification. An emitter's buffers each add to and withdraw from the
 unit's held count only their own share, and a buffer that ends withdraws its share as it is
-dropped. An emitter's retry status announces only a retry that ends, as its failure clears or a
-failure without a retry replaces it, never a healthy publish.
+dropped. An emitter's retry status announces a retry that begins, as a failure with a retry replaces
+one without, and one that ends, as its failure clears or a failure without a retry replaces it,
+never a healthy publish: a stop tells what a retry holds from work in motion, so the records an
+emitter hands to its retry schedule turn into held work without any count falling.
 A newly applied revision, or an emitter task that registers or retires its counts, makes the
 question register afresh, because an emitter task registers its counts once it runs, which can
 follow the revision that started it.
 
 While the node holds any work of the domain, the question requests a force-flush generation unless
-one is running, and another only once work moved since the previous one. A paused domain's drain
-and the first step of a cut's drain stand: the node announces each new reading until the
-coordinator withdraws the question, and keeps releasing the work that reaches it after its own part
-drained, because another node's flush can still send it some. The other questions answer once they
+one is running, and another only once work moved since the previous one: a count of work fell, a
+relay took or handed on a batch, or work entered a buffer a flush releases (a route's flush buffer,
+what a processor collects or buffers for its routes, an emitter's buffer), which also wakes the
+question. The last counts although the node's work stays where it was: a batch an ingestor hands
+its route moves between two counts of the same node through no relay, and a batch a relay hands a
+processor or an emitter that already ran the generation waits in its buffer for the next one. Such
+an arrival counts, and wakes anything, only while a drain observes the count it enters, which its
+add reads in the same word, so with no drain registered it costs the hot path nothing beyond the
+add; work that entered before the question registered is in the work its first reading holds, and
+a question that registers afresh compares no motion with an earlier flush. A flush's own work in
+hand neither wakes the question nor counts, so a generation that moved nothing earns no other. A
+paused domain's drain,
+the first step of a cut's drain and the release step of a stop's drain stand: the node announces
+each new reading until the coordinator withdraws the question, and keeps releasing the work that
+reaches it after its own part drained, because another node's flush can still send it some. A
+stop's release step releases nothing until the node applied the stop, and the application of the
+stopping record's revision makes it begin. The other questions answer once they
 reach their state. A paused domain's question and a drop's report first wait for the node to apply
 the runtime revision they name, so neither is answered from a state older than the pause or the
 drop.
@@ -1251,7 +1269,23 @@ The production-owner Shuttle checks
 `shuttle_a_paused_domain_question_waits_for_the_pausing_revision`,
 `shuttle_a_cancelled_paused_domain_question_leaves_no_registration` and
 `shuttle_a_burst_of_releases_costs_one_more_read` explore the registration before the read, a
-release between the read and the wait, the revision wait, withdrawal and coalescing. The counts
+release between the read and the wait, the revision wait, withdrawal and coalescing.
+
+A node's save waits for every domain it runs with one registration of this kind for each domain,
+made afresh before each look at them, so work that leaves any of them wakes the save's next look.
+The report a node owes a stop's owner waits for an announcement of every change of the node's stop
+ledgers, registered before it reads its own, and a completed stop's teardown and a save's last
+step wait for their counts, the publishes on the wire and the transport confirmations of the
+domain's acknowledgement roots, with the same observer bit. The Shuttle checks
+`shuttle_a_stop_release_question_announces_its_node_quiet_once_its_last_publish_ends`,
+`shuttle_a_stop_release_question_reads_again_when_an_emitter_begins_a_retry`,
+`shuttle_a_stop_settle_question_answers_once_the_confirming_generation_completes`,
+`shuttle_a_held_stop_report_answers_once_the_teardown_ends`,
+`shuttle_a_teardown_waits_for_every_publish_on_the_wire_to_end`,
+`shuttle_a_cancelled_stop_question_leaves_no_registration`,
+`shuttle_a_saving_node_looks_again_when_work_leaves_any_of_its_domains` and
+`shuttle_a_save_waits_for_every_transport_confirmation_to_end` explore those waits over their
+production owners. The counts
 publish no new value across locations, so the memory-ordering claims stay those of the drain count's
 Loom models. The observer lock is the drain count's existing one, which only registration and
 cancellation take; announcements, revision and leadership waits are asynchronous and stay outside
@@ -4646,6 +4680,7 @@ against reports and announcements.
 | `runtime.local-drain.taken-batch` | A batch a consumer takes from a relay while a drain observes the domain is never missing from the observation: the consumer's node counts the batch before the consumer returns the relay's admission, the observation reads the relay before the node, and returning the admission releases the node's count to the observation that acquires it | `loom_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it` (`src/runtime/local_drain_loom_models.rs`); fails when the consumer queue's return of an admission is weakened from `AcqRel` to `Relaxed` |
 | `runtime.local-drain.handed-on-batch` | A batch a relay's owner hands on to its consumer while a drain observes the domain is never missing from the observation: the consumer admits the batch before the owner hands it on, the observation reads the relay's transit before its consumers' queues, and handing on releases the consumer's admission to the observation that acquires it | `loom_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it` (`src/runtime/local_drain_loom_models.rs`); fails when `self.handed_on.fetch_add(1, Ordering::Release);` weakened to `self.handed_on.fetch_add(1, Ordering::Relaxed);` |
 | `runtime.local-drain.flush-completion` | A message a force flush resumed is admitted work to a drain observation that sees the flush complete: the participant resumes the message before it completes its obligation, the observation reads the obligations before the node's work, and acquiring the completion makes the resumed message visible | `loom_a_message_a_flush_resumed_is_seen_by_a_drain_that_sees_the_flush_complete` (`src/runtime/local_drain_loom_models.rs`); fails when `self.force_flushes.load(Ordering::Acquire)` weakened to `self.force_flushes.load(Ordering::Relaxed)` |
+| `runtime.local-drain.buffered-arrival` | A batch a route takes into a buffer a force flush releases while a drain observes the node's admitted work, and whose arrival ends before the drain arms its next wake (the window between two of a drain's passes, in which no wake of it is armed, so the arrival's announcement reaches nothing), is in the work the drain's synchronized reading holds, and when the arrival saw the registration the reading also reads its count: the arrival counts itself before it publishes the arrival with a second update of the work-count word, which the drain's synchronization acquires. The drain registers as the domain drain does, with the node's admitted work and then the relay's transit, before it arms any wake. With no drain registered, the arrival counts nothing beyond the work. Notification is outside every Loom model, so the model holds the arrival in that window rather than relying on its wake | `loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it` (`src/runtime/local_drain_loom_models.rs`); fails when `self.word.fetch_add(0, Ordering::AcqRel);` in `src/runtime_drain_count.rs` weakened to `self.word.fetch_add(0, Ordering::Relaxed);` |
 | `runtime.ownership-handoff.flush-completion` | The ownership handoff's drain sees either an unfinished flush or the admitted message it resumed: it acquires flush completion before it reads admitted work. Parked work is retained for transfer and does not hold this drain | `loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion` (`src/runtime/local_drain_loom_models.rs`); fails when `self.force_flushes.load(Ordering::Acquire)` in `src/runtime/entity_gate.rs` weakened to `self.force_flushes.load(Ordering::Relaxed)` |
 | `server.state-assignment.drained-publication` | A state-assignment drain observes every write an operation admitted under the superseded assignment completed before it returns; `ArcSwap` internals stay opaque | `loom_assignment_drain_observes_every_completed_materialized_publication` (`src/runtime/state_store_loom_models.rs`); fails when `.fetch_sub(1, Ordering::Release)` in `src/runtime/state_store.rs` weakened to `.fetch_sub(1, Ordering::Relaxed)` |
 | `interconnect.relay.irreversible-admission` | Concurrent runtime admission and transport cancellation choose exactly one irreversible relay verdict, and a later participant cannot overwrite the winner | `loom_admission_and_cancellation_choose_one_irreversible_verdict` (`crates/interconnect/src/connection/relay_admission_choice.rs`); fails when the verdict's `compare_exchange` from pending is weakened to a `swap` |

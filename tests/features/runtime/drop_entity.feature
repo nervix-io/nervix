@@ -963,8 +963,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 3            |
 
   # Every node answers what it discarded once it applied the drop, and the leader asks every node
-  # at once. The drain poll interval is far longer than the bound, and the bound stays when the poll
-  # interval is gone.
+  # at once, so no timer paces the report within the bound.
   @drop_entity_report_answer
   Scenario Outline: DROP reports what each node discarded as soon as the node applied it on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -975,7 +974,6 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
     When these Plexus commands are executed on the leader node
       """
-      ALTER CLUSTER SET DOMAIN_DRAIN_POLL_INTERVAL = 1m;
       CREATE SCHEMA amount ( tenant STRING, amount I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
