@@ -358,7 +358,8 @@ fn processor_layout(
                 sensitive_keys: Vec::new(),
                 key: key.clone(),
             };
-            left_section.complete_fields = section_fields(&left_section, &key_types, &cancellation)?;
+            left_section.complete_fields =
+                section_fields(&left_section, &key_types, &cancellation)?;
             let mut right_section = SectionLayout {
                 section: ProcessorStateSection::Right,
                 payload: right,
