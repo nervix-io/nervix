@@ -47,7 +47,7 @@ use nervix_models::{StopCut, StopCutKind, StopCuts};
 
 use super::{
     domain_clock::DomainTaskState,
-    domain_drain::{DomainQuestion, FlushDemand},
+    domain_drain::{DomainQuestion, DrainReach, FlushDemand},
     *,
 };
 
@@ -222,6 +222,7 @@ impl Runtime {
                 self.hold_domain_question(
                     DomainQuestion {
                         domain,
+                        reach: DrainReach::Domain,
                         acknowledgements: None,
                         flush: FlushDemand::WhileHolding,
                         read: |runtime: &Self| runtime.observe_stopping_domain(domain),
@@ -234,6 +235,7 @@ impl Runtime {
                 self.hold_domain_question(
                     DomainQuestion {
                         domain,
+                        reach: DrainReach::Domain,
                         acknowledgements: None,
                         flush: FlushDemand::None,
                         read: |runtime: &Self| runtime.observe_stopping_domain(domain),
@@ -267,6 +269,7 @@ impl Runtime {
         self.hold_domain_question(
             DomainQuestion {
                 domain,
+                reach: DrainReach::Domain,
                 acknowledgements: None,
                 flush: FlushDemand::None,
                 read: |runtime: &Self| runtime.observe_stopping_domain(domain),

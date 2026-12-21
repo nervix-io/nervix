@@ -292,10 +292,11 @@ pub(super) async fn evaluate_processor_output_events(
             side_inputs: &scope.side_inputs,
             ingest_metadata: None,
         },
-        batch.acks.clone(),
+        &batch.acks,
         Some(&mut scope.shared),
     )
-    .await?;
+    .await
+    .map_err(|error| PlannedGeneralFailure::new(error, batch.acks.clone()))?;
     let mut success_output_rows = Vec::new();
     let mut success_input_rows = Vec::new();
     let mut message_errors = Vec::new();

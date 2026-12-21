@@ -436,7 +436,8 @@ pub use processor::{
     CorrelatorMatchPolicy, CreateCorrelator, CreateDeduplicator, CreateInferencer, CreateJunction,
     CreateReingestor, CreateReorderer, CreateWasmProcessor, CreateWindowProcessor,
     DescribeInferencer, DescribeWasmProcessor, FlushPolicy, InferencerExecutionMode,
-    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
+    InferencerStateInitialization, InferencerStateSave, InferencerTensorDeclaration,
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerTensorSchemaError,
     InferencerWorkingMemory, InputCollectPolicy, ProcessorInputWhere, ProcessorInputs,
@@ -464,7 +465,9 @@ pub use quiesce::{
     WaitLimit,
 };
 pub use rebind_resource::{RebindResource, RebindResourceMembers, RebindResourceSelection};
-pub use relay_access::{RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay};
+pub use relay_access::{
+    RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay, RowAcknowledgement,
+};
 pub use remote::{
     RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeElementValue,
     RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,

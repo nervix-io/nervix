@@ -1,15 +1,19 @@
-//! The model binding and tensors of a visual inferencer until they become its Model.
+//! The model binding, tensors and carried state of a visual inferencer until they become its
+//! Model.
 //!
 //! Layer: edges.
 //!
 //! - **Owns.** Browser editing of an inferencer's required `WORKING MEMORY` choice with the
-//!   consequence each choice has, its ordered `INPUTS` mappings, `STATE` bindings and
-//!   `OUTPUT SCHEMA` declarations with their dense tensor shapes, the input fields its mapping
-//!   picker inserts, the generated fields its routes may read, the execution mode its shapes
-//!   imply, and their conversion to the inferencer Model's working memory and tensors.
-//! - **Depends on.** Typed tensor vocabulary and its execution-mode rule, expression parsing, and
-//!   the shared processor binding draft.
-//! - **Must not know.** ONNX inspection, tensor conversion or model execution.
+//!   consequence each choice has, its ordered `INPUTS` mappings, each filled by an expression over
+//!   the live input or by one whole field of the state schema, the carried state `STATE SCHEMA`
+//!   names with each listed field's tensor, `INITIALIZE` value and `SAVE` output, its ordered
+//!   `OUTPUT SCHEMA` declarations, every tensor's dense shape, the input fields its mapping picker
+//!   inserts, the generated fields its routes may read, the execution mode its shapes imply, and
+//!   their conversion to the inferencer Model's working memory, tensors and state declaration.
+//! - **Depends on.** Typed tensor vocabulary and its execution-mode rule, expression parsing, the
+//!   shared processor binding draft and selected references.
+//! - **Must not know.** ONNX inspection, the fields or types a schema declares, tensor conversion
+//!   or model execution.
 
 #![cfg_attr(
     nervix_lint,
@@ -19,41 +23,33 @@
 use std::{fmt, num::NonZeroU32};
 
 use error_stack::{Report, ResultExt as _};
+use indexmap::{IndexMap, map::Entry};
 use nervix_models::{
-    FieldName, FieldReference, FieldScope, InferencerExecutionMode, InferencerStateBinding,
-    InferencerStateInitial, InferencerTensorDeclaration, InferencerTensorDimension,
+    FieldName, FieldReference, FieldScope, InferencerExecutionMode, InferencerInputSource,
+    InferencerStateDeclaration, InferencerStateInitial, InferencerStateInitialization,
+    InferencerStateSave, InferencerTensorDeclaration, InferencerTensorDimension,
     InferencerTensorElementType, InferencerTensorMapping, InferencerTensorRepresentation,
-    InferencerTensorSchema, InferencerTensorSchemaError, InferencerWorkingMemory,
+    InferencerTensorSchema, InferencerTensorSchemaError, InferencerWorkingMemory, ModelKind,
+    NodeRef, SchemaName,
 };
 use nervix_plexus::parse_expression;
 use strum::Display;
 
 use super::{
+    SelectedReference,
     inserted_reference::InsertedReference,
     processor_binding_draft::{ProcessorBinding, ProcessorBindingDraft},
     processor_draft::ProcessorDraftError,
 };
 
-/// The tensor list a tensor belongs to, spelled as Plexus writes its clause.
+/// One of the two ordered tensor lists every inferencer declares, spelled as Plexus writes its
+/// clause. The language requires at least one tensor in each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
 pub(super) enum TensorList {
     #[strum(serialize = "INPUTS")]
     Inputs,
-    #[strum(serialize = "STATE")]
-    State,
     #[strum(serialize = "OUTPUT SCHEMA")]
     Outputs,
-}
-
-impl TensorList {
-    /// Whether the language requires at least one tensor in the list. Only a stateful model
-    /// declares `STATE`.
-    pub(super) fn required(self) -> bool {
-        match self {
-            Self::Inputs | Self::Outputs => true,
-            Self::State => false,
-        }
-    }
 }
 
 /// One change to a tensor list's order, or to which of its tensors is edited.
@@ -64,6 +60,18 @@ pub(super) enum TensorListEdit {
     RemoveActive,
     MoveActiveUp,
     MoveActiveDown,
+}
+
+/// The dense shape a shape editor edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EditedShape {
+    /// The `INPUTS` tensor being edited, while an expression fills it.
+    Input,
+    /// The tensor of the state field being edited, which the field's `INPUTS` binding and its
+    /// `SAVE` output both declare.
+    StateField,
+    /// The `OUTPUT SCHEMA` tensor being edited.
+    Output,
 }
 
 /// The kind of one axis, as its choice shows it.
@@ -152,18 +160,16 @@ impl TensorShapeDraft {
         })
     }
 
-    /// The shape, or a refusal naming the first axis whose size does not read.
+    /// The shape, or the refusal `unread` gives for the first axis, counted from one, whose size
+    /// does not read.
     fn build(
         &self,
-        position: TensorPosition,
+        unread: impl Fn(usize) -> ProcessorDraftError,
     ) -> error_stack::Result<InferencerTensorSchema, ProcessorDraftError> {
         let mut dimensions = Vec::with_capacity(self.dimensions.len());
         for (index, dimension) in self.dimensions.iter().enumerate() {
             let Some(dimension) = dimension.dimension() else {
-                return Err(Report::new(ProcessorDraftError::TensorDimension {
-                    tensor: position,
-                    axis: index + 1,
-                }));
+                return Err(Report::new(unread(index + 1)));
             };
             dimensions.push(dimension);
         }
@@ -218,26 +224,162 @@ impl TensorShapeDraft {
     }
 }
 
-/// One `INPUTS` mapping: the model input it fills, its shape, and the expression over the live
-/// input that fills it.
+/// What fills one `INPUTS` mapping on every call, as edited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum InputSourceDraft {
+    /// An expression over the live input, kept exactly as typed until the draft builds, and the
+    /// dense shape declared for it.
+    Expression {
+        shape: TensorShapeDraft,
+        expression: String,
+    },
+    /// The field of the state schema the model receives whole, none until one is chosen. Its
+    /// tensor is the one the carried state declares for that field.
+    State(Option<SelectedReference<FieldName>>),
+}
+
+impl Default for InputSourceDraft {
+    /// An expression to write and a shape to size, as most model inputs are filled.
+    fn default() -> Self {
+        Self::Expression {
+            shape: TensorShapeDraft::default(),
+            expression: String::new(),
+        }
+    }
+}
+
+/// Which of the two sources a mapping reads, as its choice shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputSourceKind {
+    Expression,
+    State,
+}
+
+impl InputSourceDraft {
+    pub(super) fn kind(&self) -> InputSourceKind {
+        match self {
+            Self::Expression { .. } => InputSourceKind::Expression,
+            Self::State(_) => InputSourceKind::State,
+        }
+    }
+}
+
+/// One `INPUTS` mapping: the model input it fills and what fills it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct TensorMappingDraft {
     pub(super) tensor: String,
-    pub(super) shape: TensorShapeDraft,
-    pub(super) expression: String,
+    pub(super) source: InputSourceDraft,
 }
 
-/// One `STATE` binding: the model input a branch's state enters through, the output its successor
-/// leaves through, their shape, and the state's initial value.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub(super) struct StateBindingDraft {
-    pub(super) input: String,
-    pub(super) output: String,
-    pub(super) shape: TensorShapeDraft,
-    pub(super) initial: StateInitialDraft,
+impl TensorMappingDraft {
+    /// Makes the mapping read `kind`. A mapping that already reads it keeps what it holds, and one
+    /// that changes its source starts the new one empty.
+    pub(super) fn read_from(&mut self, kind: InputSourceKind) {
+        if self.source.kind() == kind {
+            return;
+        }
+        self.source = match kind {
+            InputSourceKind::Expression => InputSourceDraft::default(),
+            InputSourceKind::State => InputSourceDraft::State(None),
+        };
+    }
+
+    /// The expression of a mapping an expression fills, as typed.
+    pub(super) fn expression(&self) -> Option<&str> {
+        match &self.source {
+            InputSourceDraft::Expression { expression, .. } => Some(expression),
+            InputSourceDraft::State(_) => None,
+        }
+    }
+
+    /// Replaces the expression of a mapping an expression fills; a mapping that reads a state
+    /// field has none.
+    pub(super) fn set_expression(&mut self, text: String) {
+        if let InputSourceDraft::Expression { expression, .. } = &mut self.source {
+            *expression = text;
+        }
+    }
+
+    /// The state field a mapping that reads one has chosen.
+    pub(super) fn state_field(&self) -> Option<&SelectedReference<FieldName>> {
+        match &self.source {
+            InputSourceDraft::State(field) => field.as_ref(),
+            InputSourceDraft::Expression { .. } => None,
+        }
+    }
+
+    fn shape(&self) -> Option<&TensorShapeDraft> {
+        match &self.source {
+            InputSourceDraft::Expression { shape, .. } => Some(shape),
+            InputSourceDraft::State(_) => None,
+        }
+    }
+
+    fn shape_mut(&mut self) -> Option<&mut TensorShapeDraft> {
+        match &mut self.source {
+            InputSourceDraft::Expression { shape, .. } => Some(shape),
+            InputSourceDraft::State(_) => None,
+        }
+    }
+
+    /// The mapping, or the first missing or unreadable part of it: the model input's name, then
+    /// its shape and expression, or the state field it reads and that field's tensor in `state`.
+    fn build(
+        &self,
+        position: TensorPosition,
+        state: Option<&StateDraft>,
+    ) -> error_stack::Result<InferencerTensorMapping, ProcessorDraftError> {
+        let tensor = tensor_name(
+            &self.tensor,
+            ProcessorDraftError::TensorName { tensor: position },
+        )?;
+        match &self.source {
+            InputSourceDraft::Expression { shape, expression } => {
+                let schema = shape.build(|axis| ProcessorDraftError::TensorDimension {
+                    tensor: position,
+                    axis,
+                })?;
+                let expression = parse_expression(expression.trim())
+                    .change_context(ProcessorDraftError::TensorExpression { tensor: position })?;
+                Ok(InferencerTensorMapping {
+                    tensor,
+                    schema,
+                    source: InferencerInputSource::Expression(expression),
+                })
+            }
+            InputSourceDraft::State(field) => {
+                let Some(field) = field else {
+                    return Err(Report::new(ProcessorDraftError::InputStateField {
+                        tensor: position,
+                    }));
+                };
+                let Some(field) = field.current_name() else {
+                    return Err(Report::new(ProcessorDraftError::InputStateFieldChanged {
+                        tensor: position,
+                    }));
+                };
+                let listed = match state {
+                    Some(state) => state.fields.get(field),
+                    None => None,
+                };
+                let Some(listed) = listed else {
+                    return Err(Report::new(ProcessorDraftError::InputStateFieldUnlisted {
+                        tensor: position,
+                        field: field.clone(),
+                    }));
+                };
+                let schema = listed.tensor(field)?;
+                Ok(InferencerTensorMapping {
+                    tensor,
+                    schema,
+                    source: InferencerInputSource::State(field.clone()),
+                })
+            }
+        }
+    }
 }
 
-/// A state binding's `INITIAL` choice as edited.
+/// A state field's `INITIALIZE` choice as edited.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) enum StateInitialDraft {
     #[default]
@@ -245,6 +387,261 @@ pub(super) enum StateInitialDraft {
     Zeros,
     /// A constant expression, kept exactly as typed until the draft builds.
     Constant(String),
+}
+
+/// Whether a listed state field still belongs to the state schema the draft selects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StateFieldContext {
+    Current,
+    /// Listed from a schema or a domain the draft has since left: shown, but not written until it
+    /// is chosen again.
+    Changed,
+}
+
+/// One field of the state schema as the carried state lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StateFieldDraft {
+    pub(super) context: StateFieldContext,
+    /// The dense tensor the field is carried as, which its type implies: `F32` has no axis and
+    /// `ARRAY<F32, 2>` one axis of 2. The field's `INPUTS` binding and its `SAVE` output both
+    /// declare it.
+    pub(super) shape: TensorShapeDraft,
+    /// The field's first value in a fresh branch.
+    pub(super) initial: StateInitialDraft,
+    /// The model output port the field's next value comes from, kept exactly as typed.
+    pub(super) save: String,
+}
+
+impl StateFieldDraft {
+    /// A field listed just now: one axis to size, and its `INITIALIZE` value and `SAVE` output
+    /// still to choose.
+    fn listed() -> Self {
+        Self {
+            context: StateFieldContext::Current,
+            shape: TensorShapeDraft::default(),
+            initial: StateInitialDraft::Unselected,
+            save: String::new(),
+        }
+    }
+
+    /// The type the field's tensor carries, as a schema writes it, once every axis reads. The
+    /// state schema must declare the field with exactly this type.
+    pub(super) fn carried_type(&self) -> Option<String> {
+        let schema = self.shape.schema()?;
+        Some(schema.message_type().to_canonical_plexus())
+    }
+
+    /// The tensor `field` is carried as, or a refusal naming its first unreadable axis.
+    fn tensor(
+        &self,
+        field: &FieldName,
+    ) -> error_stack::Result<InferencerTensorSchema, ProcessorDraftError> {
+        self.shape
+            .build(|axis| ProcessorDraftError::StateFieldDimension {
+                field: field.clone(),
+                axis,
+            })
+    }
+
+    /// The first value of `field`, or the refusal of a missing choice or an unreadable constant.
+    fn initial_value(
+        &self,
+        field: &FieldName,
+    ) -> error_stack::Result<InferencerStateInitial, ProcessorDraftError> {
+        match &self.initial {
+            StateInitialDraft::Unselected => Err(Report::new(ProcessorDraftError::StateInitial {
+                field: field.clone(),
+            })),
+            StateInitialDraft::Zeros => Ok(InferencerStateInitial::Zeros),
+            StateInitialDraft::Constant(text) => {
+                let constant = parse_expression(text.trim()).change_context(
+                    ProcessorDraftError::StateConstant {
+                        field: field.clone(),
+                    },
+                )?;
+                Ok(InferencerStateInitial::Constant(constant))
+            }
+        }
+    }
+}
+
+/// The carried state `STATE SCHEMA` declares, as edited.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct StateDraft {
+    /// The internal schema whose fields name the carried state, none until it is chosen.
+    pub(super) schema: Option<SelectedReference<SchemaName>>,
+    /// The listed fields, each at most once as a schema declares it once, in the order
+    /// `INITIALIZE` and `SAVE` write them.
+    pub(super) fields: IndexMap<FieldName, StateFieldDraft>,
+    /// The place of the field being edited.
+    pub(super) active: usize,
+}
+
+impl StateDraft {
+    /// The selected schema, while it still belongs to the draft's context.
+    pub(super) fn current_schema(&self) -> Option<&SchemaName> {
+        match &self.schema {
+            Some(schema) => schema.current_name(),
+            None => None,
+        }
+    }
+
+    /// Whether `node` is the current state schema.
+    pub(super) fn selects_schema(&self, node: &NodeRef) -> bool {
+        match &self.schema {
+            Some(schema) => schema.selects(ModelKind::Schema, node),
+            None => false,
+        }
+    }
+
+    /// Whether `field` is listed and belongs to the selected schema.
+    pub(super) fn lists_current(&self, field: &FieldName) -> bool {
+        match self.fields.get(field) {
+            Some(listed) => listed.context == StateFieldContext::Current,
+            None => false,
+        }
+    }
+
+    /// The field being edited, with its name.
+    pub(super) fn active_field(&self) -> Option<(&FieldName, &StateFieldDraft)> {
+        self.fields.get_index(self.active)
+    }
+
+    pub(super) fn active_field_mut(&mut self) -> Option<&mut StateFieldDraft> {
+        match self.fields.get_index_mut(self.active) {
+            Some((_, listed)) => Some(listed),
+            None => None,
+        }
+    }
+
+    /// Edits the field at `index`; a place past the end keeps the field being edited.
+    pub(super) fn select_listed(&mut self, index: usize) {
+        if index < self.fields.len() {
+            self.active = index;
+        }
+    }
+
+    /// Moves the field being edited one place earlier or later; a field already at that end stays.
+    pub(super) fn move_active(&mut self, up: bool) {
+        let other = if up {
+            self.active.checked_sub(1)
+        } else if self.active + 1 < self.fields.len() {
+            Some(self.active + 1)
+        } else {
+            None
+        };
+        if let Some(other) = other {
+            self.fields.swap_indices(self.active, other);
+            self.active = other;
+        }
+    }
+
+    /// Removes the field being edited; the one after it, or else the one before, is edited next.
+    pub(super) fn remove_active(&mut self) {
+        if self.fields.shift_remove_index(self.active).is_some() {
+            self.active = match self.fields.len().checked_sub(1) {
+                Some(last) => self.active.min(last),
+                None => 0,
+            };
+        }
+    }
+
+    /// Selects `node` as the state schema, and reports whether it names another schema than the
+    /// one selected before. Fields listed from another schema stay visible, but must be chosen
+    /// again; selecting the same schema again keeps each listed field as it is.
+    fn select_schema(&mut self, node: &NodeRef) -> bool {
+        if node.kind != ModelKind::Schema {
+            return false;
+        }
+        let selected = SchemaName::from(&node.identifier);
+        let changed = match &self.schema {
+            Some(schema) => *schema.name() != selected,
+            None => true,
+        };
+        if changed {
+            self.mark_fields_changed();
+        }
+        self.schema = Some(SelectedReference::chosen(selected));
+        changed
+    }
+
+    /// Lists `field` at the end and edits it. A field already listed keeps its place and what it
+    /// holds, and becomes current again if it was listed from a schema the draft has since left.
+    fn select_field(&mut self, field: FieldName) {
+        let index = match self.fields.entry(field) {
+            Entry::Occupied(mut listed) => {
+                listed.get_mut().context = StateFieldContext::Current;
+                listed.index()
+            }
+            Entry::Vacant(unlisted) => {
+                let index = unlisted.index();
+                unlisted.insert(StateFieldDraft::listed());
+                index
+            }
+        };
+        self.active = index;
+    }
+
+    fn mark_fields_changed(&mut self) {
+        for listed in self.fields.values_mut() {
+            listed.context = StateFieldContext::Changed;
+        }
+    }
+
+    /// Requires the schema and every listed field again, after the draft moved to another domain.
+    fn invalidate(&mut self) {
+        if let Some(schema) = &mut self.schema {
+            schema.invalidate();
+        }
+        self.mark_fields_changed();
+    }
+
+    /// The declaration, or the first missing or unreadable part of it in form order: the schema,
+    /// then each listed field's `INITIALIZE` value, `SAVE` output port and tensor.
+    fn build(&self) -> error_stack::Result<InferencerStateDeclaration, ProcessorDraftError> {
+        let schema = match &self.schema {
+            Some(schema) => schema
+                .current_name()
+                .ok_or_else(|| Report::new(ProcessorDraftError::StateSchemaChanged))?,
+            None => return Err(Report::new(ProcessorDraftError::StateSchema)),
+        };
+        if self.fields.is_empty() {
+            return Err(Report::new(ProcessorDraftError::StateFields));
+        }
+        let mut initialize = Vec::with_capacity(self.fields.len());
+        let mut save = Vec::with_capacity(self.fields.len());
+        for (field, listed) in &self.fields {
+            if listed.context == StateFieldContext::Changed {
+                return Err(Report::new(ProcessorDraftError::StateFieldChanged {
+                    field: field.clone(),
+                }));
+            }
+            let value = listed.initial_value(field)?;
+            let port = tensor_name(
+                &listed.save,
+                ProcessorDraftError::StateSave {
+                    field: field.clone(),
+                },
+            )?;
+            let schema = listed.tensor(field)?;
+            initialize.push(InferencerStateInitialization {
+                field: field.clone(),
+                value,
+            });
+            save.push(InferencerStateSave {
+                field: field.clone(),
+                output: InferencerTensorDeclaration {
+                    tensor: port,
+                    schema,
+                },
+            });
+        }
+        Ok(InferencerStateDeclaration {
+            schema: schema.clone(),
+            initialize,
+            save,
+        })
+    }
 }
 
 /// One `OUTPUT SCHEMA` declaration: the model output whose values the routes read as a generated
@@ -263,13 +660,6 @@ pub(super) struct OrderedDrafts<T> {
 }
 
 impl<T: Default> OrderedDrafts<T> {
-    fn empty() -> Self {
-        Self {
-            items: Vec::new(),
-            active: 0,
-        }
-    }
-
     /// One empty entry to fill, for a list the language requires at least one of.
     fn one() -> Self {
         Self {
@@ -330,8 +720,8 @@ impl<T: Default> OrderedDrafts<T> {
     }
 }
 
-/// What only an inferencer declares: the model it loads, the working memory its branches keep and
-/// the tensors it exchanges with the model.
+/// What only an inferencer declares: the model it loads, the working memory its branches keep,
+/// the tensors it exchanges with the model and the state it carries between them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct InferencerDraft {
     pub(super) binding: ProcessorBindingDraft,
@@ -339,19 +729,20 @@ pub(super) struct InferencerDraft {
     /// no default.
     pub(super) working_memory: Option<InferencerWorkingMemory>,
     pub(super) inputs: OrderedDrafts<TensorMappingDraft>,
-    pub(super) state: OrderedDrafts<StateBindingDraft>,
+    /// The carried state, none for a model that carries none.
+    pub(super) state: Option<StateDraft>,
     pub(super) outputs: OrderedDrafts<TensorDeclarationDraft>,
 }
 
 impl Default for InferencerDraft {
     /// One input and one output tensor to fill, since the language requires both lists, no
-    /// state, which only a stateful model declares, and no working memory until it is chosen.
+    /// state, which only a stateful model carries, and no working memory until it is chosen.
     fn default() -> Self {
         Self {
             binding: ProcessorBindingDraft::default(),
             working_memory: None,
             inputs: OrderedDrafts::one(),
-            state: OrderedDrafts::empty(),
+            state: None,
             outputs: OrderedDrafts::one(),
         }
     }
@@ -378,12 +769,12 @@ pub(super) fn working_memory_consequence(
     }
 }
 
-/// The checked binding, working memory and tensors of an inferencer.
+/// The checked binding, working memory, tensors and state declaration of an inferencer.
 pub(super) struct InferencerParts {
     pub(super) binding: ProcessorBinding,
     pub(super) working_memory: InferencerWorkingMemory,
     pub(super) inputs: Vec<InferencerTensorMapping>,
-    pub(super) state: Vec<InferencerStateBinding>,
+    pub(super) state: Option<InferencerStateDeclaration>,
     pub(super) output_schema: Vec<InferencerTensorDeclaration>,
 }
 
@@ -399,8 +790,8 @@ fn tensor_name(
 }
 
 impl InferencerDraft {
-    /// The binding and tensors, or the first missing or unreadable one in form order. How the
-    /// tensors' axes combine into an execution mode is the inferencer Model's rule, which the
+    /// The binding, tensors and state, or the first missing or unreadable one in form order. How
+    /// the tensors' axes combine into an execution mode is the inferencer Model's rule, which the
     /// form shows through `execution_mode` and the server applies.
     pub(super) fn build(&self) -> error_stack::Result<InferencerParts, ProcessorDraftError> {
         let binding = self.binding.build()?;
@@ -408,7 +799,10 @@ impl InferencerDraft {
             return Err(Report::new(ProcessorDraftError::WorkingMemory));
         };
         let inputs = self.build_inputs()?;
-        let state = self.build_state()?;
+        let state = match &self.state {
+            Some(state) => Some(state.build()?),
+            None => None,
+        };
         let output_schema = self.build_outputs()?;
         Ok(InferencerParts {
             binding,
@@ -433,58 +827,9 @@ impl InferencerDraft {
                 list: TensorList::Inputs,
                 number: index + 1,
             };
-            let tensor = tensor_name(
-                &mapping.tensor,
-                ProcessorDraftError::TensorName { tensor: position },
-            )?;
-            let schema = mapping.shape.build(position)?;
-            let expression = parse_expression(mapping.expression.trim())
-                .change_context(ProcessorDraftError::TensorExpression { tensor: position })?;
-            inputs.push(InferencerTensorMapping {
-                tensor,
-                schema,
-                expression,
-            });
+            inputs.push(mapping.build(position, self.state.as_ref())?);
         }
         Ok(inputs)
-    }
-
-    fn build_state(&self) -> error_stack::Result<Vec<InferencerStateBinding>, ProcessorDraftError> {
-        let mut state = Vec::with_capacity(self.state.items.len());
-        for (index, binding) in self.state.items.iter().enumerate() {
-            let position = TensorPosition {
-                list: TensorList::State,
-                number: index + 1,
-            };
-            let input = tensor_name(
-                &binding.input,
-                ProcessorDraftError::StateInput { tensor: position },
-            )?;
-            let output = tensor_name(
-                &binding.output,
-                ProcessorDraftError::StateOutput { tensor: position },
-            )?;
-            let schema = binding.shape.build(position)?;
-            let initial = match &binding.initial {
-                StateInitialDraft::Unselected => {
-                    return Err(Report::new(ProcessorDraftError::StateInitial {
-                        tensor: position,
-                    }));
-                }
-                StateInitialDraft::Zeros => InferencerStateInitial::Zeros,
-                StateInitialDraft::Constant(text) => InferencerStateInitial::Constant(
-                    parse_expression(text.trim())
-                        .change_context(ProcessorDraftError::StateConstant { tensor: position })?,
-                ),
-            };
-            state.push(InferencerStateBinding {
-                input,
-                output,
-                schema,
-                initial,
-            });
-        }
-        Ok(state)
     }
 
     fn build_outputs(
@@ -505,33 +850,63 @@ impl InferencerDraft {
                 &declaration.tensor,
                 ProcessorDraftError::TensorName { tensor: position },
             )?;
-            let schema = declaration.shape.build(position)?;
+            let schema = declaration
+                .shape
+                .build(|axis| ProcessorDraftError::TensorDimension {
+                    tensor: position,
+                    axis,
+                })?;
             outputs.push(InferencerTensorDeclaration { tensor, schema });
         }
         Ok(outputs)
     }
 
+    /// The listed state field `field` names, while the inferencer carries state that lists it.
+    fn listed_state_field(&self, field: &FieldName) -> Option<&StateFieldDraft> {
+        match &self.state {
+            Some(state) => state.fields.get(field),
+            None => None,
+        }
+    }
+
     /// The execution mode the tensor shapes imply, by the inferencer Model's rule, once every
-    /// axis of every tensor reads: per message, batched, or the refusal of shapes that mix them.
+    /// axis of every tensor reads: per message, batched, or the refusal of shapes that mix them
+    /// or give a stateful model a `BATCH` axis. A state field's tensor counts as its `INPUTS`
+    /// binding and its `SAVE` output, as the Model declares it twice.
     pub(super) fn execution_mode(
         &self,
     ) -> Option<error_stack::Result<InferencerExecutionMode, InferencerTensorSchemaError>> {
         let mut shapes = Vec::new();
         for mapping in &self.inputs.items {
-            shapes.push((mapping.tensor.clone(), mapping.shape.schema()?));
+            let shape = match &mapping.source {
+                InputSourceDraft::Expression { shape, .. } => Some(shape),
+                // A binding shares its field's tensor, which a field the state does not list
+                // yet has no shape for.
+                InputSourceDraft::State(field) => match field {
+                    Some(field) => self
+                        .listed_state_field(field.name())
+                        .map(|listed| &listed.shape),
+                    None => None,
+                },
+            };
+            if let Some(shape) = shape {
+                shapes.push((mapping.tensor.clone(), shape.schema()?));
+            }
         }
         for declaration in &self.outputs.items {
             shapes.push((declaration.tensor.clone(), declaration.shape.schema()?));
         }
-        for binding in &self.state.items {
-            shapes.push((binding.input.clone(), binding.shape.schema()?));
+        if let Some(state) = &self.state {
+            for listed in state.fields.values() {
+                shapes.push((listed.save.clone(), listed.shape.schema()?));
+            }
         }
         let tensors = shapes
             .iter()
             .map(|(tensor, schema)| (tensor.as_str(), schema));
         Some(InferencerExecutionMode::of_tensors(
             tensors,
-            !self.state.items.is_empty(),
+            self.state.is_some(),
         ))
     }
 
@@ -547,19 +922,120 @@ impl InferencerDraft {
         fields
     }
 
-    /// Appends `field` of the live input to the active `INPUTS` mapping's expression, the one
-    /// place an inferencer reads its input.
+    /// Appends `field` of the live input to the expression of the active `INPUTS` mapping, the
+    /// one place an inferencer reads its input. A mapping that reads a state field takes none.
     pub(super) fn insert_input_field(&mut self, field: FieldName) {
-        if let Some(mapping) = self.inputs.active_mut() {
+        let Some(mapping) = self.inputs.active_mut() else {
+            return;
+        };
+        if let InputSourceDraft::Expression { expression, .. } = &mut mapping.source {
             InsertedReference::Field(FieldReference::scoped(FieldScope::Input, field))
-                .append_to(&mut mapping.expression);
+                .append_to(expression);
         }
+    }
+
+    /// What fills the `INPUTS` mapping being edited.
+    pub(super) fn active_source(&self) -> Option<InputSourceKind> {
+        self.inputs.active().map(|mapping| mapping.source.kind())
+    }
+
+    /// Makes the `INPUTS` mapping being edited read `kind`.
+    pub(super) fn read_active_input_from(&mut self, kind: InputSourceKind) {
+        if let Some(mapping) = self.inputs.active_mut() {
+            mapping.read_from(kind);
+        }
+    }
+
+    /// Binds the `INPUTS` mapping being edited, while it reads a state field, to `field`.
+    pub(super) fn bind_active_input(&mut self, field: FieldName) {
+        if let Some(mapping) = self.inputs.active_mut()
+            && let InputSourceDraft::State(bound) = &mut mapping.source
+        {
+            *bound = Some(SelectedReference::chosen(field));
+        }
+    }
+
+    /// Whether the `INPUTS` mapping being edited currently reads `field` of the state schema.
+    pub(super) fn active_input_reads(&self, field: &FieldName) -> bool {
+        let bound = match self.inputs.active() {
+            Some(mapping) => mapping.state_field(),
+            None => None,
+        };
+        match bound {
+            Some(bound) => bound.current_name() == Some(field),
+            None => false,
+        }
+    }
+
+    /// The tensor the `INPUTS` mapping being edited receives its state field as, once the carried
+    /// state lists that field and every axis of its tensor reads.
+    pub(super) fn active_input_state_tensor(&self) -> Option<InferencerTensorSchema> {
+        let field = self.inputs.active()?.state_field()?;
+        self.listed_state_field(field.name())?.shape.schema()
+    }
+
+    /// Starts carrying state; state already carried keeps what it holds.
+    pub(super) fn carry_state(&mut self) {
+        if self.state.is_none() {
+            self.state = Some(StateDraft::default());
+        }
+    }
+
+    /// Stops carrying state. A mapping that reads a state field keeps its choice, which the draft
+    /// refuses until the mapping reads another source or state is carried again.
+    pub(super) fn remove_state(&mut self) {
+        self.state = None;
+    }
+
+    /// Selects `node` as the state schema. Another schema requires its fields again, in the
+    /// carried state and in every mapping that reads one.
+    pub(super) fn select_state_schema(&mut self, node: &NodeRef) {
+        let changed = match &mut self.state {
+            Some(state) => state.select_schema(node),
+            None => false,
+        };
+        if changed {
+            self.invalidate_state_bindings();
+        }
+    }
+
+    /// Lists `field` of the state schema in the carried state and edits it.
+    pub(super) fn select_state_field(&mut self, field: FieldName) {
+        if let Some(state) = &mut self.state {
+            state.select_field(field);
+        }
+    }
+
+    /// The state field being edited, while the inferencer carries state that lists one.
+    pub(super) fn active_state_field(&self) -> Option<&StateFieldDraft> {
+        let (_, listed) = self.state.as_ref()?.active_field()?;
+        Some(listed)
+    }
+
+    pub(super) fn active_state_field_mut(&mut self) -> Option<&mut StateFieldDraft> {
+        self.state.as_mut()?.active_field_mut()
+    }
+
+    fn invalidate_state_bindings(&mut self) {
+        for mapping in &mut self.inputs.items {
+            if let InputSourceDraft::State(Some(field)) = &mut mapping.source {
+                field.invalidate();
+            }
+        }
+    }
+
+    /// Requires the state schema, the fields the state lists and the fields mappings read again,
+    /// after the draft moved to another domain.
+    pub(super) fn invalidate_state_references(&mut self) {
+        if let Some(state) = &mut self.state {
+            state.invalidate();
+        }
+        self.invalidate_state_bindings();
     }
 
     pub(super) fn tensor_count(&self, list: TensorList) -> usize {
         match list {
             TensorList::Inputs => self.inputs.items.len(),
-            TensorList::State => self.state.items.len(),
             TensorList::Outputs => self.outputs.items.len(),
         }
     }
@@ -568,7 +1044,6 @@ impl InferencerDraft {
     pub(super) fn active_tensor(&self, list: TensorList) -> usize {
         match list {
             TensorList::Inputs => self.inputs.active,
-            TensorList::State => self.state.active,
             TensorList::Outputs => self.outputs.active,
         }
     }
@@ -576,49 +1051,52 @@ impl InferencerDraft {
     pub(super) fn edit_tensors(&mut self, list: TensorList, edit: TensorListEdit) {
         match list {
             TensorList::Inputs => self.inputs.apply(edit),
-            TensorList::State => self.state.apply(edit),
             TensorList::Outputs => self.outputs.apply(edit),
         }
     }
 
-    /// The shape of the tensor of `list` being edited.
-    pub(super) fn active_shape(&self, list: TensorList) -> Option<&TensorShapeDraft> {
-        match list {
-            TensorList::Inputs => match self.inputs.active() {
-                Some(mapping) => Some(&mapping.shape),
+    /// The shape `edited` names: the active input's while an expression fills it, the active
+    /// state field's, or the active output's.
+    pub(super) fn edited_shape(&self, edited: EditedShape) -> Option<&TensorShapeDraft> {
+        match edited {
+            EditedShape::Input => match self.inputs.active() {
+                Some(mapping) => mapping.shape(),
                 None => None,
             },
-            TensorList::State => match self.state.active() {
-                Some(binding) => Some(&binding.shape),
+            EditedShape::StateField => match &self.state {
+                Some(state) => state.active_field().map(|(_, listed)| &listed.shape),
                 None => None,
             },
-            TensorList::Outputs => match self.outputs.active() {
+            EditedShape::Output => match self.outputs.active() {
                 Some(declaration) => Some(&declaration.shape),
                 None => None,
             },
         }
     }
 
-    pub(super) fn active_shape_mut(&mut self, list: TensorList) -> Option<&mut TensorShapeDraft> {
-        match list {
-            TensorList::Inputs => match self.inputs.active_mut() {
-                Some(mapping) => Some(&mut mapping.shape),
+    pub(super) fn edited_shape_mut(
+        &mut self,
+        edited: EditedShape,
+    ) -> Option<&mut TensorShapeDraft> {
+        match edited {
+            EditedShape::Input => match self.inputs.active_mut() {
+                Some(mapping) => mapping.shape_mut(),
                 None => None,
             },
-            TensorList::State => match self.state.active_mut() {
-                Some(binding) => Some(&mut binding.shape),
+            EditedShape::StateField => match &mut self.state {
+                Some(state) => state.active_field_mut().map(|listed| &mut listed.shape),
                 None => None,
             },
-            TensorList::Outputs => match self.outputs.active_mut() {
+            EditedShape::Output => match self.outputs.active_mut() {
                 Some(declaration) => Some(&mut declaration.shape),
                 None => None,
             },
         }
     }
 
-    /// The number of axes of the tensor of `list` being edited.
-    pub(super) fn active_axis_count(&self, list: TensorList) -> usize {
-        match self.active_shape(list) {
+    /// The number of axes of the shape `edited` names.
+    pub(super) fn edited_axis_count(&self, edited: EditedShape) -> usize {
+        match self.edited_shape(edited) {
             Some(shape) => shape.dimensions.len(),
             None => 0,
         }
@@ -632,7 +1110,7 @@ impl InferencerDraft {
 )]
 mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_models::{RequestedResourceVersion, ResourceName};
+    use nervix_models::{ModelName, RequestedResourceVersion, ResourceName};
 
     use super::*;
 
@@ -650,12 +1128,35 @@ mod tests {
         draft.working_memory = Some(InferencerWorkingMemory::Released);
         let input = draft.inputs.active_mut().assured("one input exists");
         input.tensor = "features".into();
-        input.shape.dimensions = vec![DimensionDraft::Size("2".into())];
-        input.expression = "input.vector".into();
+        input.source = InputSourceDraft::Expression {
+            shape: shape(&["2"]),
+            expression: "input.vector".into(),
+        };
         let output = draft.outputs.active_mut().assured("one output exists");
         output.tensor = "score".into();
         output.shape.dimensions = vec![DimensionDraft::Size("1".into())];
         draft
+    }
+
+    fn shape(sizes: &[&str]) -> TensorShapeDraft {
+        TensorShapeDraft {
+            dimensions: sizes
+                .iter()
+                .map(|size| DimensionDraft::Size((*size).to_string()))
+                .collect(),
+            ..TensorShapeDraft::default()
+        }
+    }
+
+    fn field(name: &str) -> FieldName {
+        FieldName::parse(name).assured("test field is valid")
+    }
+
+    fn schema_node(name: &str) -> NodeRef {
+        NodeRef::new(
+            ModelKind::Schema,
+            ModelName::parse(name).assured("test schema is valid"),
+        )
     }
 
     fn refusal(draft: &InferencerDraft) -> ProcessorDraftError {
@@ -669,6 +1170,31 @@ mod tests {
 
     fn position(list: TensorList, number: usize) -> TensorPosition {
         TensorPosition { list, number }
+    }
+
+    fn active_state_field(draft: &mut InferencerDraft) -> &mut StateFieldDraft {
+        draft
+            .active_state_field_mut()
+            .assured("the draft carries state that lists a field")
+    }
+
+    /// A draft carrying `running_state` with its field `total`, carried as `[2]`, starting from
+    /// zeros and saved from `state_out`, and a second input reading it.
+    fn stateful() -> InferencerDraft {
+        let mut draft = complete();
+        draft.carry_state();
+        draft.select_state_schema(&schema_node("running_state"));
+        draft.select_state_field(field("total"));
+        let total = active_state_field(&mut draft);
+        total.shape = shape(&["2"]);
+        total.initial = StateInitialDraft::Zeros;
+        total.save = "state_out".into();
+        draft.inputs.add();
+        let input = draft.inputs.active_mut().assured("a second input exists");
+        input.tensor = "state_in".into();
+        draft.read_active_input_from(InputSourceKind::State);
+        draft.bind_active_input(field("total"));
+        draft
     }
 
     /// The execution mode the form shows, with a refusal compared by its typed context.
@@ -727,37 +1253,38 @@ mod tests {
                 tensor: position(TensorList::Inputs, 1)
             }
         );
-        let input = draft.inputs.active_mut().assured("one input exists");
-        input.tensor = "features".into();
-        input.shape.dimensions = vec![DimensionDraft::Size("0".into())];
-        assert_eq!(
-            refusal(&draft),
-            ProcessorDraftError::TensorDimension {
-                tensor: position(TensorList::Inputs, 1),
-                axis: 1
-            }
-        );
-        let input = draft.inputs.active_mut().assured("one input exists");
-        input.shape.dimensions = vec![DimensionDraft::Size("4294967296".into())];
-        assert_eq!(
-            refusal(&draft),
-            ProcessorDraftError::TensorDimension {
-                tensor: position(TensorList::Inputs, 1),
-                axis: 1
-            }
-        );
-        let input = draft.inputs.active_mut().assured("one input exists");
-        input.shape.dimensions = vec![DimensionDraft::Size(" 2 ".into())];
+        draft.inputs.active_mut().assured("one input exists").tensor = "features".into();
+        for size in ["0", "4294967296"] {
+            let shape = draft
+                .edited_shape_mut(EditedShape::Input)
+                .assured("an expression fills the input");
+            shape.set_size(0, size.into());
+            assert_eq!(
+                refusal(&draft),
+                ProcessorDraftError::TensorDimension {
+                    tensor: position(TensorList::Inputs, 1),
+                    axis: 1
+                }
+            );
+        }
+        let shape = draft
+            .edited_shape_mut(EditedShape::Input)
+            .assured("an expression fills the input");
+        shape.set_size(0, " 2 ".into());
         assert_eq!(
             refusal(&draft),
             ProcessorDraftError::TensorExpression {
                 tensor: position(TensorList::Inputs, 1)
             }
         );
-        draft.insert_input_field(FieldName::parse("vector").assured("valid field"));
+        draft.insert_input_field(field("vector"));
         assert_eq!(
-            draft.inputs.active().assured("one input exists").expression,
-            "input.vector"
+            draft
+                .inputs
+                .active()
+                .assured("one input exists")
+                .expression(),
+            Some("input.vector")
         );
         assert_eq!(
             refusal(&draft),
@@ -782,63 +1309,324 @@ mod tests {
     }
 
     #[test]
-    fn state_needs_both_ports_a_shape_and_an_initial_value() {
+    fn an_input_reads_an_expression_or_a_state_field_and_keeps_its_source_until_it_changes() {
         let mut draft = complete();
-        draft.state.add();
+        draft.read_active_input_from(InputSourceKind::Expression);
+        assert_eq!(
+            draft
+                .inputs
+                .active()
+                .assured("one input exists")
+                .expression(),
+            Some("input.vector"),
+            "choosing the source a mapping reads keeps its expression"
+        );
+        draft.read_active_input_from(InputSourceKind::State);
+        assert_eq!(draft.active_source(), Some(InputSourceKind::State));
+        // A mapping that reads a state field has neither a shape of its own nor an expression a
+        // live input field could be inserted into.
+        assert_eq!(draft.edited_shape(EditedShape::Input), None);
+        assert_eq!(draft.edited_axis_count(EditedShape::Input), 0);
+        draft.insert_input_field(field("vector"));
+        let mapping = draft.inputs.active().assured("one input exists");
+        assert_eq!(mapping.expression(), None);
+        assert_eq!(mapping.state_field(), None);
         assert_eq!(
             refusal(&draft),
-            ProcessorDraftError::StateInput {
-                tensor: position(TensorList::State, 1)
+            ProcessorDraftError::InputStateField {
+                tensor: position(TensorList::Inputs, 1)
             }
         );
-        let binding = draft.state.active_mut().assured("a state binding exists");
-        binding.input = "state_in".into();
+        draft.bind_active_input(field("total"));
+        assert!(draft.active_input_reads(&field("total")));
+        assert!(!draft.active_input_reads(&field("other")));
+        // The inferencer carries no state, so the field has no tensor to read it at.
         assert_eq!(
             refusal(&draft),
-            ProcessorDraftError::StateOutput {
-                tensor: position(TensorList::State, 1)
+            ProcessorDraftError::InputStateFieldUnlisted {
+                tensor: position(TensorList::Inputs, 1),
+                field: field("total"),
             }
         );
-        let binding = draft.state.active_mut().assured("a state binding exists");
-        binding.output = "state_out".into();
-        binding.shape.dimensions = vec![DimensionDraft::Size("2".into())];
+        // Changing back starts the expression and its shape empty.
+        draft.read_active_input_from(InputSourceKind::Expression);
+        let mapping = draft.inputs.active().assured("one input exists");
+        assert_eq!(mapping.source, InputSourceDraft::default());
+        // A binding is made only while the mapping reads a state field.
+        draft.bind_active_input(field("total"));
+        assert!(!draft.active_input_reads(&field("total")));
+    }
+
+    #[test]
+    fn state_needs_a_schema_and_each_listed_field_its_initial_value_save_output_and_tensor() {
+        let mut draft = complete();
+        draft.carry_state();
+        assert_eq!(refusal(&draft), ProcessorDraftError::StateSchema);
+        // A choice of another kind selects nothing.
+        draft.select_state_schema(&NodeRef::new(
+            ModelKind::Relay,
+            ModelName::parse("running_state").assured("valid name"),
+        ));
+        assert_eq!(refusal(&draft), ProcessorDraftError::StateSchema);
+        draft.select_state_schema(&schema_node("running_state"));
+        assert_eq!(refusal(&draft), ProcessorDraftError::StateFields);
+        draft.select_state_field(field("total"));
         assert_eq!(
             refusal(&draft),
             ProcessorDraftError::StateInitial {
-                tensor: position(TensorList::State, 1)
+                field: field("total")
             }
         );
-        let binding = draft.state.active_mut().assured("a state binding exists");
-        binding.initial = StateInitialDraft::Constant("[1 AS".into());
+        active_state_field(&mut draft).initial = StateInitialDraft::Constant("[1 AS".into());
         assert_eq!(
             refusal(&draft),
             ProcessorDraftError::StateConstant {
-                tensor: position(TensorList::State, 1)
+                field: field("total")
             }
         );
-        let binding = draft.state.active_mut().assured("a state binding exists");
-        binding.initial = StateInitialDraft::Constant("[CAST::<F32>(1), CAST::<F32>(10)]".into());
+        active_state_field(&mut draft).initial =
+            StateInitialDraft::Constant("[CAST::<F32>(1), CAST::<F32>(10)]".into());
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::StateSave {
+                field: field("total")
+            }
+        );
+        active_state_field(&mut draft).save = "state_out".into();
+        // A listed field starts with one axis to size.
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::StateFieldDimension {
+                field: field("total"),
+                axis: 1
+            }
+        );
+        draft
+            .edited_shape_mut(EditedShape::StateField)
+            .assured("the listed field has a shape")
+            .set_size(0, "2".into());
+        assert_eq!(
+            active_state_field(&mut draft).carried_type().as_deref(),
+            Some("ARRAY<F32, 2>")
+        );
         let parts = draft.build().assured("the stateful draft is complete");
-        assert_eq!(parts.state.len(), 1);
+        let state = parts.state.assured("the draft carries state");
+        assert_eq!(
+            state.schema,
+            SchemaName::parse("running_state").assured("valid schema")
+        );
+        assert_eq!(state.initialize.len(), 1);
+        assert_eq!(state.initialize[0].field, field("total"));
         assert!(matches!(
-            parts.state[0].initial,
+            state.initialize[0].value,
             InferencerStateInitial::Constant(_)
         ));
-        let binding = draft.state.active_mut().assured("a state binding exists");
-        binding.initial = StateInitialDraft::Zeros;
+        assert_eq!(state.save.len(), 1);
+        assert_eq!(state.save[0].field, field("total"));
+        assert_eq!(state.save[0].output.tensor, "state_out");
+        assert_eq!(
+            state.save[0].output.schema.to_canonical_plexus(),
+            "DENSE TENSOR<F32>[2]"
+        );
+
+        active_state_field(&mut draft).initial = StateInitialDraft::Zeros;
         let parts = draft.build().assured("the stateful draft is complete");
-        assert_eq!(parts.state[0].initial, InferencerStateInitial::Zeros);
+        let state = parts.state.assured("the draft carries state");
+        assert_eq!(state.initialize[0].value, InferencerStateInitial::Zeros);
+
+        draft.remove_state();
+        assert_eq!(
+            draft.build().assured("a stateless draft builds").state,
+            None
+        );
+    }
+
+    #[test]
+    fn a_state_field_binding_reads_the_field_whole_at_the_tensor_the_state_declares() {
+        let mut draft = stateful();
+        assert_eq!(
+            draft
+                .active_input_state_tensor()
+                .map(|tensor| tensor.to_canonical_plexus()),
+            Some("DENSE TENSOR<F32>[2]".to_string())
+        );
+        let parts = draft.build().assured("the stateful draft is complete");
+        let binding = &parts.inputs[1];
+        assert_eq!(binding.tensor, "state_in");
+        assert_eq!(binding.state_field(), Some(&field("total")));
+        let state = parts.state.assured("the draft carries state");
+        // The binding and the SAVE output share the tensor the state declares for the field.
+        assert_eq!(binding.schema, state.save[0].output.schema);
+
+        // A field the state does not list has no tensor to read it at.
+        draft.bind_active_input(field("count"));
+        assert_eq!(draft.active_input_state_tensor(), None);
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::InputStateFieldUnlisted {
+                tensor: position(TensorList::Inputs, 2),
+                field: field("count"),
+            }
+        );
+        draft.bind_active_input(field("total"));
+        // The binding is in INPUTS, before the state section, so an unreadable axis of the field
+        // it reads is reported there, by the field.
+        draft
+            .edited_shape_mut(EditedShape::StateField)
+            .assured("the listed field has a shape")
+            .set_size(0, "two".into());
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::StateFieldDimension {
+                field: field("total"),
+                axis: 1
+            }
+        );
+    }
+
+    #[test]
+    fn another_schema_or_domain_requires_the_state_fields_and_their_bindings_again() {
+        let mut draft = stateful();
+        // Selecting the same schema again changes nothing.
+        draft.select_state_schema(&schema_node("running_state"));
+        draft.build().assured("the stateful draft is complete");
+        draft.select_state_schema(&schema_node("paired_state"));
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::InputStateFieldChanged {
+                tensor: position(TensorList::Inputs, 2)
+            }
+        );
+        draft.bind_active_input(field("total"));
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::StateFieldChanged {
+                field: field("total")
+            }
+        );
+        // Choosing the field again keeps its place and what it holds.
+        draft.select_state_field(field("total"));
+        let parts = draft.build().assured("the field was chosen again");
+        let state = parts.state.assured("the draft carries state");
+        assert_eq!(
+            state.schema,
+            SchemaName::parse("paired_state").assured("valid schema")
+        );
+        assert_eq!(state.save[0].output.tensor, "state_out");
+
+        // Another domain requires the schema, the field and the binding again, each by itself.
+        draft.invalidate_state_references();
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::InputStateFieldChanged {
+                tensor: position(TensorList::Inputs, 2)
+            }
+        );
+        draft.bind_active_input(field("total"));
+        assert_eq!(refusal(&draft), ProcessorDraftError::StateSchemaChanged);
+        // The same schema chosen again keeps the binding chosen again before it.
+        draft.select_state_schema(&schema_node("paired_state"));
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::StateFieldChanged {
+                field: field("total")
+            }
+        );
+        draft.select_state_field(field("total"));
+        draft.build().assured("every reference was chosen again");
+    }
+
+    #[test]
+    fn listed_state_fields_appear_once_and_move_and_remove_around_the_one_edited() {
+        let mut draft = complete();
+        // Without carried state, a field has nowhere to be listed.
+        draft.select_state_field(field("total"));
+        assert_eq!(draft.state, None);
+        draft.carry_state();
+        draft.select_state_schema(&schema_node("paired_state"));
+        draft.select_state_field(field("total"));
+        draft.select_state_field(field("count"));
+        active_state_field(&mut draft).save = "next_count".into();
+        let state = draft.state.as_mut().assured("the draft carries state");
+        assert_eq!(state.active, 1);
+        // A field listed already is edited again in its place, keeping what it holds.
+        draft.select_state_field(field("total"));
+        let state = draft.state.as_mut().assured("the draft carries state");
+        assert_eq!(state.active, 0);
+        assert_eq!(state.fields.len(), 2);
+        assert!(state.lists_current(&field("count")));
+        assert!(!state.lists_current(&field("other")));
+        state.move_active(false);
+        assert_eq!(
+            state
+                .fields
+                .keys()
+                .map(FieldName::as_str)
+                .collect::<Vec<_>>(),
+            ["count", "total"]
+        );
+        assert_eq!(state.active, 1);
+        // The last field cannot move later, and a place past the end selects nothing.
+        state.move_active(false);
+        state.select_listed(5);
+        assert_eq!(state.active, 1);
+        state.select_listed(0);
+        assert_eq!(
+            state
+                .active_field()
+                .map(|(name, listed)| (name.as_str(), listed.save.as_str())),
+            Some(("count", "next_count"))
+        );
+        state.move_active(true);
+        assert_eq!(state.active, 0);
+        state.remove_active();
+        assert_eq!(state.active, 0);
+        assert_eq!(
+            state
+                .fields
+                .keys()
+                .map(FieldName::as_str)
+                .collect::<Vec<_>>(),
+            ["total"]
+        );
+        state.remove_active();
+        state.remove_active();
+        assert!(state.fields.is_empty());
+        assert_eq!(state.active, 0);
+        assert_eq!(state.active_field(), None);
+        assert_eq!(draft.edited_shape(EditedShape::StateField), None);
+        // Carrying state again keeps what the state holds.
+        draft.carry_state();
+        assert_eq!(
+            draft
+                .state
+                .as_ref()
+                .and_then(StateDraft::current_schema)
+                .map(SchemaName::as_str),
+            Some("paired_state")
+        );
+        assert!(
+            draft
+                .state
+                .as_ref()
+                .assured("the draft carries state")
+                .selects_schema(&schema_node("paired_state"))
+        );
     }
 
     #[test]
     fn the_execution_mode_follows_the_batch_axes_by_the_models_rule() {
         let mut draft = complete();
         assert_eq!(mode(&draft), Some(Ok(InferencerExecutionMode::PerMessage)));
-        let input = draft.inputs.active_mut().assured("one input exists");
-        input.shape.add_dimension();
+        let input = draft
+            .edited_shape_mut(EditedShape::Input)
+            .assured("an expression fills the input");
+        input.add_dimension();
         assert_eq!(mode(&draft), None);
-        let input = draft.inputs.active_mut().assured("one input exists");
-        input.shape.dimensions[1] = DimensionDraft::Batch;
+        let input = draft
+            .edited_shape_mut(EditedShape::Input)
+            .assured("an expression fills the input");
+        input.set_kind(1, DimensionKind::Batch);
         assert_eq!(
             mode(&draft),
             Some(Err(InferencerTensorSchemaError::MixedExecutionModes))
@@ -851,24 +1639,54 @@ mod tests {
         output.shape.dimensions.insert(0, DimensionDraft::Batch);
         assert_eq!(mode(&draft), Some(Ok(InferencerExecutionMode::Batched)));
         draft.build().assured("a consistently batched draft builds");
-        draft.state.add();
-        let binding = draft.state.active_mut().assured("a state binding exists");
-        binding.input = "state_in".into();
-        binding.output = "state_out".into();
-        binding.shape.dimensions = vec![DimensionDraft::Size("2".into())];
-        binding.initial = StateInitialDraft::Zeros;
+        // Carried state gives every tensor of the model fixed axes, so a BATCH axis is refused.
+        draft.carry_state();
         assert_eq!(
             mode(&draft),
             Some(Err(InferencerTensorSchemaError::BatchWithState {
                 tensor: "features".into()
             }))
         );
-        let input = draft.inputs.active_mut().assured("one input exists");
-        input.shape.remove_dimension(1);
+        draft.select_state_schema(&schema_node("running_state"));
+        draft.select_state_field(field("total"));
+        let total = active_state_field(&mut draft);
+        total.save = "state_out".into();
+        total.shape = shape(&["2"]);
+        let input = draft
+            .edited_shape_mut(EditedShape::Input)
+            .assured("an expression fills the input");
+        input.remove_dimension(1);
         let output = draft.outputs.active_mut().assured("one output exists");
-        output.shape.remove_dimension(0);
         output.shape.dimensions = vec![DimensionDraft::Dynamic];
         assert_eq!(mode(&draft), Some(Ok(InferencerExecutionMode::PerMessage)));
+        // A state field's tensor is part of the model's tensors, as its SAVE output.
+        active_state_field(&mut draft).shape.dimensions = vec![DimensionDraft::Batch];
+        assert_eq!(
+            mode(&draft),
+            Some(Err(InferencerTensorSchemaError::BatchWithState {
+                tensor: "state_out".into()
+            }))
+        );
+        // A binding of the field reads it at that same tensor, named by the model input.
+        draft.inputs.add();
+        let input = draft.inputs.active_mut().assured("a second input exists");
+        input.tensor = "state_in".into();
+        draft.read_active_input_from(InputSourceKind::State);
+        assert_eq!(
+            mode(&draft),
+            Some(Err(InferencerTensorSchemaError::BatchWithState {
+                tensor: "state_out".into()
+            }))
+        );
+        draft.bind_active_input(field("total"));
+        assert_eq!(
+            mode(&draft),
+            Some(Err(InferencerTensorSchemaError::BatchWithState {
+                tensor: "state_in".into()
+            }))
+        );
+        active_state_field(&mut draft).shape = shape(&[""]);
+        assert_eq!(mode(&draft), None);
     }
 
     #[test]
@@ -955,33 +1773,40 @@ mod tests {
     }
 
     #[test]
-    fn refusals_name_the_tensor_by_its_list_and_place_in_form_order() {
+    fn refusals_name_the_tensor_by_its_list_and_place_or_the_state_field_it_carries() {
         assert_eq!(
             position(TensorList::Outputs, 2).to_string(),
             "OUTPUT SCHEMA tensor 2"
         );
         assert_eq!(
             ProcessorDraftError::TensorDimension {
-                tensor: position(TensorList::State, 1),
+                tensor: position(TensorList::Inputs, 1),
                 axis: 2,
             }
             .to_string(),
-            "STATE tensor 1 axis 2: enter a positive whole size, or choose DYNAMIC or BATCH"
+            "INPUTS tensor 1 axis 2: enter a positive whole size, or choose DYNAMIC or BATCH"
+        );
+        assert_eq!(
+            ProcessorDraftError::StateFieldDimension {
+                field: field("total"),
+                axis: 1,
+            }
+            .to_string(),
+            "State field total axis 1: enter a positive whole size"
+        );
+        assert_eq!(
+            ProcessorDraftError::InputStateFieldUnlisted {
+                tensor: position(TensorList::Inputs, 2),
+                field: field("count"),
+            }
+            .to_string(),
+            "INPUTS tensor 2 reads state field count, which the carried state does not list"
         );
     }
 
     #[test]
     fn each_tensor_list_is_edited_through_the_tensor_it_selects() {
         let mut draft = complete();
-        assert!(TensorList::Inputs.required() && TensorList::Outputs.required());
-        assert!(!TensorList::State.required());
-        assert_eq!(draft.tensor_count(TensorList::State), 0);
-        assert_eq!(draft.active_shape(TensorList::State), None);
-        assert_eq!(draft.active_axis_count(TensorList::State), 0);
-        draft.edit_tensors(TensorList::State, TensorListEdit::Add);
-        assert_eq!(draft.tensor_count(TensorList::State), 1);
-        assert_eq!(draft.active_axis_count(TensorList::State), 1);
-
         draft.edit_tensors(TensorList::Outputs, TensorListEdit::Add);
         assert_eq!(draft.active_tensor(TensorList::Outputs), 1);
         // A selection past the end keeps the tensor being edited.
@@ -995,27 +1820,27 @@ mod tests {
         assert_eq!(draft.active_tensor(TensorList::Outputs), 1);
         assert_eq!(draft.outputs.items[1].tensor, "score");
         let shape = draft
-            .active_shape_mut(TensorList::Outputs)
+            .edited_shape_mut(EditedShape::Output)
             .assured("the moved output is edited");
         shape.add_dimension();
-        assert_eq!(draft.active_axis_count(TensorList::Outputs), 2);
+        assert_eq!(draft.edited_axis_count(EditedShape::Output), 2);
         draft.edit_tensors(TensorList::Outputs, TensorListEdit::RemoveActive);
         assert_eq!(draft.tensor_count(TensorList::Outputs), 1);
         assert_eq!(draft.active_tensor(TensorList::Outputs), 0);
 
-        draft.edit_tensors(TensorList::State, TensorListEdit::RemoveActive);
-        draft.edit_tensors(TensorList::State, TensorListEdit::RemoveActive);
-        assert_eq!(draft.tensor_count(TensorList::State), 0);
-        assert_eq!(draft.active_tensor(TensorList::State), 0);
         // The first tensor cannot move up.
         draft.edit_tensors(TensorList::Inputs, TensorListEdit::MoveActiveUp);
         assert_eq!(draft.active_tensor(TensorList::Inputs), 0);
         assert_eq!(
             draft
-                .active_shape(TensorList::Inputs)
-                .assured("one input exists")
+                .edited_shape(EditedShape::Input)
+                .assured("an expression fills the input")
                 .dimensions,
             vec![DimensionDraft::Size("2".into())]
         );
+        draft.edit_tensors(TensorList::Inputs, TensorListEdit::RemoveActive);
+        assert_eq!(draft.tensor_count(TensorList::Inputs), 0);
+        assert_eq!(draft.edited_shape(EditedShape::Input), None);
+        assert_eq!(draft.edited_axis_count(EditedShape::Input), 0);
     }
 }

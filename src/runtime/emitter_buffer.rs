@@ -690,35 +690,24 @@ impl EmitterPublishBatch {
         Ok(self)
     }
 
-    /// This batch with the envelope `envelope` evaluates for each of its rows, reading `input` as
+    /// Gives each row of this batch the envelope `envelope` evaluates for it, reading `input` as
     /// the source records of its rows.
     ///
     /// Fails only when the envelope cannot be evaluated over the batch at all. A row whose own
     /// envelope cannot be evaluated keeps its reason, and the emitter rejects it when it publishes.
-    pub(super) async fn with_evaluated_envelopes(
-        mut self,
+    /// The batch keeps every acknowledgement it holds, whatever the evaluation ends with.
+    pub(super) async fn evaluate_envelopes(
+        &mut self,
         envelope: &CompiledEnvelope,
-        executor: &Executor,
-        ack_timing: &SharedRemoteAckTiming,
+        run: ProgramRun<'_>,
         input: EnvelopeInput<'_>,
         side_inputs: &HashMap<String, RuntimeValue>,
-        execution_now: Timestamp,
-    ) -> Result<Self, PlannedGeneralFailure> {
+    ) -> PlannedGeneralResult<()> {
         let envelopes = envelope
-            .evaluate(
-                ProgramRun {
-                    executor,
-                    now: execution_now,
-                    ack_timing,
-                },
-                &self.source_relay,
-                &mut self.batch,
-                input,
-                side_inputs,
-            )
+            .evaluate(run, &self.source_relay, &self.batch, input, side_inputs)
             .await?;
         self.envelopes = Some(envelopes);
-        Ok(self)
+        Ok(())
     }
 
     /// This batch with `envelopes` as the envelope of each of its rows.
@@ -1050,7 +1039,7 @@ impl EmitterPublishBatch {
     /// Releases every row the emitter has not resolved as done, as the drop that destroys the
     /// emitter does, and answers how many they were. Staged rows belong to the connector, which
     /// releases them itself.
-    fn release_unresolved_as_done(&self) -> u64 {
+    pub(super) fn release_unresolved_as_done(&self) -> u64 {
         let mut released = 0_u64;
         for (row, state) in self.rows.iter().enumerate() {
             if state.is_resolved() {
