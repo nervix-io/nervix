@@ -686,6 +686,8 @@ impl InterconnectCertificateProfile {
 pub(crate) enum TestCertificateValidity {
     Current,
     Expired,
+    /// Valid now and until this instant, to the second the certificate encodes.
+    ExpiresAt(SystemTime),
 }
 
 impl std::fmt::Debug for InterconnectTestCa {
@@ -811,9 +813,18 @@ impl InterconnectTestCa {
                 .try_into()
                 .map_err(io::Error::other)?,
         ));
-        if validity == TestCertificateValidity::Expired {
-            params.not_before = date_time_ymd(2000, 1, 1);
-            params.not_after = date_time_ymd(2001, 1, 1);
+        match validity {
+            TestCertificateValidity::Current => {}
+            TestCertificateValidity::Expired => {
+                params.not_before = date_time_ymd(2000, 1, 1);
+                params.not_after = date_time_ymd(2001, 1, 1);
+            }
+            TestCertificateValidity::ExpiresAt(expiry) => {
+                let since_epoch = expiry
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_err(io::Error::other)?;
+                params.not_after = date_time_ymd(1970, 1, 1) + since_epoch;
+            }
         }
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![

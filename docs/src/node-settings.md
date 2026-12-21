@@ -1688,7 +1688,11 @@ every file it had` with each input that failed and its reason, or `node file rel
 because the node is stopping`. A reason names an input by its role and never shows the bytes read,
 a secret, an inline document or a path to a secret. Signals that arrive while an attempt runs are
 served together by one more attempt; a signal that arrives while the node starts is held until it
-can serve it; and once the node's stop was requested, a signal reloads nothing.
+can serve it; and once the node's stop was requested, a signal reloads nothing. A stop never waits
+for an attempt that is still reading: the node abandons it, and a read the operating system keeps
+blocked, such as one of a named pipe or of an unresponsive network file system, ends with the
+process, which exits within its task grace period as [Process Exit](shutdown.md#process-exit)
+describes.
 
 ## Typed Definitions And Defaults
 

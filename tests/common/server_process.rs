@@ -486,23 +486,32 @@ impl ListenerTlsFiles {
     }
 }
 
-/// Issues a new certificate and key for `node_id` from `authority` and moves them over
-/// `certificate` and `private_key`, each by one rename, so a reader never sees a file half
+/// Where a renewal writes, and what it issues.
+struct RenewalTarget<'files> {
+    node_id: &'files str,
+    certificate: &'files Path,
+    private_key: &'files Path,
+    staging: &'files Path,
+    validity: TestCertificateValidity,
+}
+
+/// Issues a new certificate and key for the target's node from `authority` and moves them over
+/// its `certificate` and `private_key`, each by one rename, so a reader never sees a file half
 /// written. Returns the new leaf certificate.
 fn renew_certificate(
     authority: &InterconnectTestCa,
-    node_id: &str,
-    certificate: &Path,
-    private_key: &Path,
-    staging: &Path,
+    target: RenewalTarget<'_>,
 ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
-    std::fs::create_dir_all(staging)?;
-    let (issued_certificate, issued_key) = authority.issue_node_with_identity(
-        CLUSTER_ID,
+    let RenewalTarget {
         node_id,
-        TestCertificateValidity::Current,
+        certificate,
+        private_key,
         staging,
-    )?;
+        validity,
+    } = target;
+    std::fs::create_dir_all(staging)?;
+    let (issued_certificate, issued_key) =
+        authority.issue_node_with_identity(CLUSTER_ID, node_id, validity, staging)?;
     let leaf = super::presented_certificate::leaf_of_file(&issued_certificate)?;
     std::fs::rename(&issued_certificate, certificate)?;
     std::fs::rename(&issued_key, private_key)?;
@@ -1345,13 +1354,37 @@ impl ServerProcess {
         &self,
         authority: &InterconnectTestCa,
     ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+        self.renew_interconnect_certificate_valid(authority, TestCertificateValidity::Current)
+    }
+
+    /// Renews the node's interconnect certificate and key from `authority` with a certificate
+    /// that expires at `expiry`, replacing the files it reads. Returns the new leaf certificate.
+    pub(crate) fn renew_interconnect_certificate_expiring(
+        &self,
+        authority: &InterconnectTestCa,
+        expiry: std::time::SystemTime,
+    ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
+        self.renew_interconnect_certificate_valid(
+            authority,
+            TestCertificateValidity::ExpiresAt(expiry),
+        )
+    }
+
+    fn renew_interconnect_certificate_valid(
+        &self,
+        authority: &InterconnectTestCa,
+        validity: TestCertificateValidity,
+    ) -> io::Result<rustls_pki_types::CertificateDer<'static>> {
         let staging = self.next_renewal_directory();
         renew_certificate(
             authority,
-            &self.configuration.node_id,
-            &self.configuration.certificate,
-            &self.configuration.private_key,
-            &staging,
+            RenewalTarget {
+                node_id: &self.configuration.node_id,
+                certificate: &self.configuration.certificate,
+                private_key: &self.configuration.private_key,
+                staging: &staging,
+                validity,
+            },
         )
     }
 
@@ -1370,10 +1403,13 @@ impl ServerProcess {
         let staging = self.next_renewal_directory();
         renew_certificate(
             authority,
-            &self.configuration.node_id,
-            &files.certificate,
-            &files.private_key,
-            &staging,
+            RenewalTarget {
+                node_id: &self.configuration.node_id,
+                certificate: &files.certificate,
+                private_key: &files.private_key,
+                staging: &staging,
+                validity: TestCertificateValidity::Current,
+            },
         )
     }
 
@@ -1388,6 +1424,12 @@ impl ServerProcess {
             ListenerTlsFiles::under(self.root.path(), CLIENT_SESSION_TLS_DIRECTORY).private_key,
             contents,
         )
+    }
+
+    /// The directory the fixture created for this process, which holds every file it gave the
+    /// process apart from storage key documents.
+    pub(crate) fn root(&self) -> &Path {
+        self.root.path()
     }
 
     fn next_renewal_directory(&self) -> PathBuf {
@@ -1435,10 +1477,13 @@ impl ServerProcess {
         let staging = self.next_renewal_directory();
         renew_certificate(
             authority,
-            &self.configuration.node_id,
-            &files.certificate,
-            &files.private_key,
-            &staging,
+            RenewalTarget {
+                node_id: &self.configuration.node_id,
+                certificate: &files.certificate,
+                private_key: &files.private_key,
+                staging: &staging,
+                validity: TestCertificateValidity::Current,
+            },
         )
     }
 

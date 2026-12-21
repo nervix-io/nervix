@@ -95,6 +95,20 @@ pub(super) fn document_path(world: &ScenarioWorld, name: &str) -> PathBuf {
     document(world, name).path()
 }
 
+/// The whole text of the key document `name`, with its dictionary entry, as a scenario writes it.
+pub(super) fn whole_document_text(world: &ScenarioWorld, name: &str) -> String {
+    document(world, name).text(true)
+}
+
+/// The directories that hold the scenario's key documents and their secrets.
+pub(super) fn document_directories(world: &ScenarioWorld) -> Vec<PathBuf> {
+    world
+        .storage_key_documents
+        .values()
+        .map(|document| document.directory.path().to_path_buf())
+        .collect()
+}
+
 fn document<'world>(world: &'world ScenarioWorld, name: &str) -> &'world StorageKeyDocument {
     world
         .storage_key_documents

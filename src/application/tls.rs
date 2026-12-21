@@ -1066,6 +1066,76 @@ mod tests {
         assert_eq!(presented_leaf(&listener), leaf_of(&second.certificate));
     }
 
+    /// Pads the file at `path` with trailing newlines, which PEM ignores, until it is `length`
+    /// bytes long.
+    fn pad_to(path: &std::path::Path, length: u64) {
+        let current = std::fs::metadata(path).expect("the file exists").len();
+        let padding = length
+            .checked_sub(current)
+            .expect("the file is no longer than the length it is padded to");
+        let padding = usize::try_from(padding).expect("the padding is a few bytes");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("the file is writable");
+        io::Write::write_all(&mut file, &vec![b'\n'; padding]).expect("pad the file");
+    }
+
+    /// Writes `source`'s bytes over `target` and sets `target`'s modification time back to what
+    /// it was, so the file keeps its size and its timestamp while its content changes.
+    fn replace_keeping_stamp(target: &std::path::Path, source: &std::path::Path) {
+        let before = std::fs::metadata(target).expect("the file exists");
+        std::fs::write(target, std::fs::read(source).expect("read the replacement"))
+            .expect("replace the file");
+        std::fs::File::options()
+            .write(true)
+            .open(target)
+            .and_then(|file| file.set_modified(before.modified()?))
+            .expect("restore the modification time");
+        let after = std::fs::metadata(target).expect("the file exists");
+        assert_eq!(after.len(), before.len(), "the replacement keeps the size");
+        assert_eq!(
+            after.modified().expect("a modification time"),
+            before.modified().expect("a modification time"),
+            "the replacement keeps the modification time"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_reload_reads_files_whose_size_and_modification_time_did_not_change() {
+        let first = test_tls_files("session", &node_named("node-1"));
+        let second = test_tls_files("session", &node_named("node-1"));
+        for (one, other) in [
+            (&first.certificate, &second.certificate),
+            (&first.private_key, &second.private_key),
+        ] {
+            let length = std::fs::metadata(one)
+                .expect("the file exists")
+                .len()
+                .max(std::fs::metadata(other).expect("the file exists").len());
+            pad_to(one, length);
+            pad_to(other, length);
+        }
+        let listener = ListenerCertificate::load(
+            ListenerCertificateFiles {
+                certificate: first.certificate.clone(),
+                private_key: first.private_key.clone(),
+            },
+            Default::default(),
+        )
+        .await
+        .expect("the first files form a certificate");
+        replace_keeping_stamp(&first.certificate, &second.certificate);
+        replace_keeping_stamp(&first.private_key, &second.private_key);
+        let replacement = listener.check().await.expect("the replacement passes");
+        assert!(
+            matches!(replacement, ListenerCertificateCandidate::Replacement(_)),
+            "files with a new content are a replacement, whatever their size and timestamp say"
+        );
+        assert!(listener.apply(replacement));
+        assert_eq!(presented_leaf(&listener), leaf_of(&second.certificate));
+    }
+
     #[nervix_primitives::test]
     async fn interconnect_files_that_cannot_be_read_are_named_by_their_role() {
         let files = test_tls_files("session", &node_named("node-1"));

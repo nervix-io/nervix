@@ -4,7 +4,9 @@ Feature: Node file reload on SIGHUP
   configuration and hosts file, and its storage-key document with the secrets it names. It checks
   every file before it changes anything, applies the whole set only when every check passed, and
   logs one outcome for each attempt. Nothing else starts a reload: not a changed file, not time,
-  not an earlier failure.
+  not an earlier failure. The node applies the bytes it checked, never a file read again, and a
+  stop never waits for a reload that is still reading. A key document served through a named pipe
+  holds a reload between its checks for as long as a scenario needs.
 
   Scenario: A node presents renewed certificates once SIGHUP asks it to reload its files, and a session it serves keeps running
     Given a nervix-server process is started with a renewable client session certificate
@@ -40,6 +42,8 @@ Feature: Node file reload on SIGHUP
     When the server process receives SIGHUP
     Then the server process log eventually contains "node file reload refused" 2 times
     And the server process log contains "refused=client session certificate: "
+    And the server process's file reload lines do not contain "not a private key"
+    And the server process's file reload lines name none of its files
     And the server process still presents its previous interconnect certificate
     When the server process's client session certificate is renewed by its authority
     And the server process receives SIGHUP
@@ -57,12 +61,73 @@ Feature: Node file reload on SIGHUP
     When the server process receives SIGHUP
     Then the server process log eventually contains "node file reload refused" 2 times
     And the server process log contains "refused=storage keys: "
+    And the server process's file reload lines name none of its files
     And the server process still presents its previous interconnect certificate
     When the secret of dictionary entry "billing-default" in storage key document "keys" is restored
     And the server process receives SIGHUP
     Then the server process log eventually contains "node file reload applied"
     And the server process log contains "changed=interconnect credentials"
     And the server process eventually presents its renewed interconnect certificate
+
+  Scenario: A node keeps every file it had when its interconnect certificate expires between the check and the switch
+    Given a storage key document "keys" with scope "acme-prod"
+    And a nervix-server process is started with a renewable client session certificate and storage keys from document "keys"
+    When the server process's interconnect certificate is renewed by its authority to expire in "30s"
+    And the server process's client session certificate is renewed by its authority
+    And storage key document "keys" is held behind a named pipe
+    And the server process receives SIGHUP
+    And the server process is reading storage key document "keys" through its pipe
+    And the server process's renewed interconnect certificate has expired
+    And storage key document "keys" is written through its pipe
+    Then the server process log eventually contains "node file reload refused" 1 times
+    And the server process log contains "refused=interconnect credentials: the interconnect refused the credentials when it published them"
+    And the server process log contains "has expired"
+    And the server process's file reload lines name none of its files
+    And the server process still presents its previous interconnect certificate
+    And the server process still presents its previous client session certificate
+    When the server process's interconnect certificate is renewed by its authority
+    And storage key document "keys" is written whole again
+    And the server process receives SIGHUP
+    Then the server process log eventually contains "node file reload applied" 1 times
+    And the server process log contains "changed=interconnect credentials, client session certificate"
+    And the server process eventually presents its renewed interconnect certificate
+    And the server process eventually presents its renewed client session certificate
+
+  Scenario: A node applies the files its reload checked, though one is replaced before the node switches to them
+    Given a storage key document "keys" with scope "acme-prod"
+    And a nervix-server process is started with a renewable client session certificate and storage keys from document "keys"
+    When the server process's client session certificate is renewed by its authority
+    And storage key document "keys" is held behind a named pipe
+    And the server process receives SIGHUP
+    And the server process is reading storage key document "keys" through its pipe
+    And the server process's client session certificate is renewed by its authority again
+    And storage key document "keys" is written through its pipe
+    Then the server process log eventually contains "node file reload applied" 1 times
+    And the server process log contains "changed=client session certificate"
+    And the server process eventually presents the client session certificate its reload read
+    When storage key document "keys" is written whole again
+    And the server process receives SIGHUP
+    Then the server process log eventually contains "node file reload applied" 2 times
+    And the server process eventually presents its renewed client session certificate
+
+  Scenario Outline: <signal> stops a node whose reload still waits for a file, and the process exits within its task grace period
+    Given a storage key document "keys" with scope "acme-prod"
+    And a nervix-server process is started with storage keys from document "keys"
+    When storage key document "keys" is held behind a named pipe
+    And the server process receives SIGHUP
+    And the server process is reading storage key document "keys" through its pipe
+    And the server process receives <signal>
+    Then the server process exits with status 0
+    And the server process log contains "node file reload abandoned because the node is stopping"
+    And the server process log contains "the process did not exit within the task grace period after its node stopped; exiting now"
+    And the server process log contains "step=stopping the native runtime and its blocking threads"
+    And the server process log does not contain "node file reload refused"
+    And the server process log does not contain "node file reload applied"
+
+    Examples:
+      | signal  |
+      | SIGINT  |
+      | SIGTERM |
 
   Scenario: SIGHUP reloads only the member it reaches, and the cluster keeps committing over that member's renewed credentials
     Given a 3 node nervix-server process cluster is started
