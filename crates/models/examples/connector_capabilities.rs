@@ -104,6 +104,9 @@ fn option_value(value: OptionValue) -> String {
         OptionValue::Clause => "composed clause".to_owned(),
         OptionValue::Size => "byte size".to_owned(),
         OptionValue::ResponseArms => "ordered status arms ending with ANY".to_owned(),
+        OptionValue::ResponseBodyArms => "how a body is read, then ordered arms ending with ANY, \
+                                          some testing the body"
+            .to_owned(),
     }
 }
 
@@ -410,6 +413,9 @@ fn buffer_bound(bound: BufferBound) -> String {
              refused again"
         }
         BufferOverflow::FailPoll => "when exceeded, fails the poll; the next poll reads again",
+        BufferOverflow::RefuseUnjudged => {
+            "when exceeded, refuses the record or the poll it answers with a limit error"
+        }
         BufferOverflow::OmitPayload => {
             "when exceeded, the error reaches its arms without a payload"
         }

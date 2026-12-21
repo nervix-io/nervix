@@ -361,8 +361,10 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX SAVESTATE` archive signature identifies the current Model layout. It keeps
-the ordered `ON RESPONSE` arms and required `ANY` action of HTTP poll ingestors and emitters.
+The registry's `NERVIX OWNERHTTP` archive signature identifies the current Model layout. It keeps
+the ordered `ON RESPONSE` arms of HTTP poll ingestors and emitters, each with its body condition and
+code program, the `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required
+`ANY` action.
 Expressions carry the conversion function and its optional written type, and a call of `SUM`,
 `AVG`, `sum` or `mean` its optional written result type, including in statements preserved by
 transactions. The layout also carries an inferencer's state declaration and the
@@ -397,8 +399,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_af6ef2804e36721a_` keyspaces and `ClusterState`
-metadata encoding 106 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_e881c0b103c5ad45_` keyspaces and `ClusterState`
+metadata encoding 108 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
