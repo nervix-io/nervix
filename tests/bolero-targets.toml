@@ -1737,10 +1737,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/registry/__fuzz__/registry__execution_revision__tests__bolero_execution_revision_preserves_unit_placement_and_reassignment/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "execution-revision-units"
-invariant = "Planning copies every declared partition placement; moving one partition produces its exact unit-keyed reassignment, changes that partition's ownership base and target and preserves every sibling with its own."
+invariant = "Planning copies every declared partition placement; moving one partition produces its exact unit-keyed reassignment, changes that partition's ownership base and target and preserves every sibling with its own; another observed topology changes every partition's ownership base and none of their targets."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-server"
@@ -1777,6 +1777,21 @@ package = "nervix-server"
 random_iterations = 128
 source = "src/registry/unit_placement.rs"
 test = "registry::unit_placement::tests::bolero_branch_hops_keep_the_partition_of_the_same_parametrization"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/registry/__fuzz__/registry__unit_placement__tests__bolero_a_hop_admits_the_same_policies_under_every_observed_count/corpus"
+domain_version = 1
+features = []
+id = "hop-class-observation"
+invariant = "The policies each placement hop admits while an inherited parametrizer awaits its topology equal those it admits under every observed count, a rule accepted when it was committed never fails when the count is observed, and no route from error arms to an error relay is a placement hop."
+manifest = "Cargo.toml"
+max_input_bytes = 32
+package = "nervix-server"
+random_iterations = 128
+source = "src/registry/unit_placement.rs"
+test = "registry::unit_placement::tests::bolero_a_hop_admits_the_same_policies_under_every_observed_count"
 test_target = "lib"
 
 [[target]]

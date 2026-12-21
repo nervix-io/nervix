@@ -845,7 +845,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `REQUIRE COLOCATION` only for a hard same-cluster-node constraint; `PREFER COLOCATION` and
   `SUGGEST SEPARATION` are soft, `NEUTRAL` leaves scheduler heuristics active, and no hard
   separation policy exists. Lower `RANK` values are stronger, unranked rules are the weakest rule
-  tier, and equal-rank different-policy claims conflict.
+  tier, and equal-rank different-policy claims conflict. A route from error arms to an error relay
+  is no placement hop: no rule covers it, a domain-wide rule included, and no corridor runs through
+  it. A hop's class follows from the declarations alone, so `PARTITIONS INHERITED` counts as
+  several partitions before and after its count is observed.
 - For partitioned processors and generators, read [Processors → Partitioned processing](../../../docs/src/processors.md#partitioned-processing)
   and [Placement Policies](../../../docs/src/placement.md). Verify the owner and replicas of every
   unit with `SHOW CLUSTER STATUS` or the node's `DESCRIBE`; size branch retention and buffering for
