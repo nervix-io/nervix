@@ -105,6 +105,7 @@ async fn a_restore_releases_only_the_transferred_lifecycle_it_read() {
         PreparedRuntimeStateSnapshot {
             preparation: RuntimeStatePreparationIdentity::ForcedRecovery,
             copy: CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm,
                 length: u64::try_from(snapshot.payload.len()).expect("the length fits"),
                 digest: *blake3::hash(&snapshot.payload).as_bytes(),

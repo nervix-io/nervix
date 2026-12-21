@@ -20,6 +20,7 @@ use super::{tests::unchanged_schema_fingerprint, *};
 
 fn inferencer_placement(tenant: &str) -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::Inferencer {
             schema: unchanged_schema_fingerprint(),

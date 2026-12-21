@@ -112,9 +112,15 @@ impl Runtime {
         if ready.is_empty() {
             return;
         }
+        let latest = lifecycle.latest();
+        let lifecycle_lineage = match latest.as_ref() {
+            Some(held) => held.revision().lineage,
+            None => placement.checkpoint_lineage.current(),
+        };
         let changed = nervix_interconnect::BranchCheckpointsChanged {
             lifecycle: placement.to_remote(),
-            lifecycle_lsm: lifecycle.latest().map(|held| held.lsm()),
+            lifecycle_lsm: latest.as_ref().map(|held| held.lsm()),
+            lifecycle_lineage,
             catalog: catalog.cursor(),
         };
         trace!(
@@ -142,9 +148,15 @@ impl Runtime {
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
             return;
         };
+        let latest = lifecycle.latest();
+        let lifecycle_lineage = match latest.as_ref() {
+            Some(held) => held.revision().lineage,
+            None => placement.checkpoint_lineage.current(),
+        };
         let changed = nervix_interconnect::BranchCheckpointsChanged {
             lifecycle: placement.to_remote(),
-            lifecycle_lsm: lifecycle.latest().map(|held| held.lsm()),
+            lifecycle_lsm: latest.as_ref().map(|held| held.lsm()),
+            lifecycle_lineage,
             catalog: lifecycle.catalog().cursor(),
         };
         self.send_changed_branches(&dispatcher, replica.clone(), changed);

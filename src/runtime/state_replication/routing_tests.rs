@@ -10,6 +10,10 @@
 
 use super::*;
 
+pub(super) fn rev(lsm: u64) -> nervix_models::CheckpointRevision {
+    nervix_models::CheckpointRevision::new(nervix_models::CheckpointLineage::new(0), lsm)
+}
+
 #[test]
 fn retiring_one_partition_keeps_the_sibling_route_and_assignment() {
     let routes = StateReplicationRouting::default();
@@ -49,6 +53,7 @@ fn materialized_relay_publication_retains_exact_routes_and_reclaims_ended_branch
         string_branch_key("tenant", "beta"),
     ]
     .map(|branch_key| RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         kind: ModelKind::Relay,
         identifier: named("profiles"),
         state: RuntimeState::MaterializedRelay {
@@ -164,6 +169,7 @@ fn a_materialized_branch_publication_owns_absence_beside_the_relay_snapshot() {
     let acme = string_branch_key("tenant", "acme");
     let beta = string_branch_key("tenant", "beta");
     let root_placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         kind: ModelKind::Relay,
         identifier: named("profiles"),
         state: RuntimeState::MaterializedRelay {
@@ -199,6 +205,7 @@ fn a_materialized_branch_publication_owns_absence_beside_the_relay_snapshot() {
         ReplicatedState::MaterializedRelay(root),
     );
     let branch_placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         unit: nervix_models::Unit::SINGLE,
         branch_key: acme.clone(),
         ..root_placement.clone()
@@ -252,6 +259,7 @@ fn a_materialized_branch_publication_owns_absence_beside_the_relay_snapshot() {
 
 pub(super) fn placed(entity: usize, branch: usize, generation: u8) -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("routes"),
         kind: ModelKind::Deduplicator,
         identifier: named::<ModelName>(&format!("dedup_{entity}")),
@@ -265,6 +273,7 @@ pub(super) fn placed(entity: usize, branch: usize, generation: u8) -> RuntimeSta
 
 pub(super) fn assigned(generation: u8) -> StdArc<ScheduledStateAssignment> {
     StdArc::new(ScheduledStateAssignment {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
         identity: ScheduledStateIdentity {
             inferencer_model: None,
             schema_fingerprint: SchemaFingerprint::from_digest([generation; 32]),
@@ -321,7 +330,7 @@ fn retained_routes_end_before_replacement_and_never_attach_to_the_successor() {
     assert!(!retained.is_current());
     let peer = named::<ClusterNodeName>("node-2");
     admitted.replication().record(&peer, 1);
-    routes.acknowledge(&placement, &peer, 2);
+    routes.acknowledge(&placement, &peer, rev(2));
     assert_eq!(
         first.replication().with_progress(|p| p.held(&peer)),
         Some(1)
@@ -350,7 +359,7 @@ fn retained_routes_end_before_replacement_and_never_attach_to_the_successor() {
     assert!(unheld.state.is_none());
     let third = install(&routes, &slot, &placement);
     routes.retire_domain(&placement.domain);
-    routes.acknowledge(&placement, &named("node-2"), 3);
+    routes.acknowledge(&placement, &named("node-2"), rev(3));
     assert_eq!(
         third
             .replication()
@@ -438,7 +447,7 @@ fn bolero_frame_sequences_preserve_assignments_and_exact_state_lifetimes() {
                     3 => {
                         let lsm =
                             u64::try_from(step).assured("a bounded 64-step trace fits u64") + 1;
-                        routes.acknowledge(&placement, &peer, lsm);
+                        routes.acknowledge(&placement, &peer, rev(lsm));
                         for entry in &mut retained {
                             if entry.live
                                 && entry.placement == placement

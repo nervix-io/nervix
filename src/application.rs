@@ -2688,7 +2688,7 @@ impl Application {
                                     &message.peer_node_id,
                                     crate::runtime::StateSyncAck {
                                         placement,
-                                        lsm: ack.lsm,
+                                        revision: nervix_models::CheckpointRevision::new(ack.lineage, ack.lsm),
                                     },
                                 );
                             }

@@ -64,23 +64,23 @@ use nervix_interconnect::{
     WasmStateResetTarget,
 };
 use nervix_models::{
-    AckMode, BranchKeyFingerprint, ClientConfigEntry, ClientName, ClientProducerEndReason,
-    ClientResourceMount, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, CodecName,
-    CommandExecutionReference, CoordinationIdentity, CorrelationTimeoutAction,
-    CorrelatorMatchPolicy, DomainClockAuthority, DomainConfig, DomainName, DomainNodeRef,
-    DomainNodeUnitRef, DomainState, EmitterName, EndpointName, EndpointType, EntityGateTargets,
-    ErrorArmPosition, ErrorClassSelector, FieldName, FieldPath, FlushPolicy, GeneratorName,
-    InferencerTensorDeclaration, IngestQuiesceMode, IngestQuiesceOverflow, IngestTimestampSource,
-    IngestorName, Literal as ModelLiteral, LookupName, MaterializedStatePolicy, MessageErrorClass,
-    MessageErrorOperation, ModelKind, ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent,
-    OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause, ParametrizerName,
-    ParseAsType, PartitionSeed, RaisedMessageError, RejectedErrorClass, RelayName,
-    RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeField,
-    ReportedError, ResolvedParametrization, ResolvedParametrizerPartitions, ResourceId,
-    ResourceName, RouteConstruction, SchemaFingerprint, SignalingProtocolName, SignalingWireFormat,
-    StructuredMessageError, SubscriptionName, Timestamp, Unit, WasmCheckpointInspection,
-    WasmRejectedStatePolicy, WasmSavedStateRejection, WasmStateGeneration, WasmStateResetScope,
-    message_error_scope,
+    AckMode, BranchKeyFingerprint, CheckpointLineage, ClientConfigEntry, ClientName,
+    ClientProducerEndReason, ClientResourceMount, ClusterNodeIdentity, ClusterNodeIncarnation,
+    ClusterNodeName, CodecName, CommandExecutionReference, CoordinationIdentity,
+    CorrelationTimeoutAction, CorrelatorMatchPolicy, DomainClockAuthority, DomainConfig,
+    DomainName, DomainNodeRef, DomainNodeUnitRef, DomainState, EmitterName, EndpointName,
+    EndpointType, EntityGateTargets, ErrorArmPosition, ErrorClassSelector, FieldName, FieldPath,
+    FlushPolicy, GeneratorName, InferencerTensorDeclaration, IngestQuiesceMode,
+    IngestQuiesceOverflow, IngestTimestampSource, IngestorName, Literal as ModelLiteral,
+    LookupName, MaterializedStatePolicy, MessageErrorClass, MessageErrorOperation, ModelKind,
+    ModelName, NodeRef, NodeUnitRef, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
+    OwnershipStateReset, OwnershipStateResetCause, ParametrizerName, ParseAsType, PartitionSeed,
+    RaisedMessageError, RejectedErrorClass, RelayName, RemoteAckOutcome, RemoteAckRegistration,
+    RemoteAckResolution, RemoteRuntimeField, ReportedError, ResolvedParametrization,
+    ResolvedParametrizerPartitions, ResourceId, ResourceName, RouteConstruction, SchemaFingerprint,
+    SignalingProtocolName, SignalingWireFormat, StructuredMessageError, SubscriptionName,
+    Timestamp, Unit, WasmCheckpointInspection, WasmRejectedStatePolicy, WasmSavedStateRejection,
+    WasmStateGeneration, WasmStateResetScope, message_error_scope,
 };
 #[cfg(test)]
 #[cfg_attr(
@@ -1139,8 +1139,8 @@ pub(crate) use state_inspection_read::{
 pub(crate) use state_replication::StateSyncAck;
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};
 pub(crate) use state_store::{
-    PersistedRuntimeStateEntry, RuntimePersistenceError, RuntimeStatePlacement,
-    staging_signals::RestoreStagingWork,
+    CheckpointLineageHandle, PersistedRuntimeStateEntry, RuntimePersistenceError,
+    RuntimeStatePlacement, staging_signals::RestoreStagingWork,
 };
 pub(crate) use subscription_interests::{
     AdvertisedSubscriptionInterest, SubscriptionInterestIndex,

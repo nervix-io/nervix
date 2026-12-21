@@ -943,7 +943,12 @@ impl Runtime {
             .collect::<Vec<_>>();
         let payload = super::branch_lru_state::encode_branch_lru_snapshot(&entries)
             .change_context(BranchOwnershipError::Encode)?;
+        let lineage = match self.inner.checkpoint_lineages.get(&key) {
+            Some(lineage) => lineage.current(),
+            None => nervix_models::CheckpointLineage::new(0),
+        };
         Ok(PersistedRuntimeStateEntry {
+            lineage,
             lsm: owner.registry.version(),
             payload,
         })
@@ -1940,8 +1945,16 @@ impl Runtime {
             .collect::<Vec<_>>();
         let payload = super::branch_lru_state::encode_branch_lru_snapshot(&entries)
             .change_context(BranchOwnershipError::Encode)?;
-        self.persist_branch_lru_snapshot(placement, PersistedRuntimeStateEntry { lsm, payload })
-            .change_context(BranchOwnershipError::Persist)?;
+        let lineage = placement.checkpoint_lineage.current();
+        self.persist_branch_lru_snapshot(
+            placement,
+            PersistedRuntimeStateEntry {
+                lineage,
+                lsm,
+                payload,
+            },
+        )
+        .change_context(BranchOwnershipError::Persist)?;
         owner.last_persisted_lsm = lsm;
         Ok(())
     }

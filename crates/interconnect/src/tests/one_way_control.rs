@@ -196,6 +196,7 @@ async fn assert_waits_while_its_exchange_lives(frame: ControlEnvelope) {
 async fn a_state_replication_ack_is_taken_in_while_its_receivers_data_path_permits_are_held() {
     assert_taken_in_while_data_path_permits_are_held(ControlEnvelope::StateReplicationAck(
         StateReplicationAck {
+            lineage: nervix_models::CheckpointLineage::new(0),
             placement: placement(),
             lsm: 7,
         },
@@ -208,7 +209,10 @@ async fn a_checkpoint_announcement_is_taken_in_while_its_receivers_data_path_per
     assert_taken_in_while_data_path_permits_are_held(ControlEnvelope::StateCheckpointAvailable(
         StateCheckpointAvailable {
             placement: placement(),
-            checkpoint: crate::OfferedCheckpoint::Revision(7),
+            checkpoint: crate::OfferedCheckpoint::Revision(nervix_models::CheckpointRevision::new(
+                nervix_models::CheckpointLineage::new(0),
+                7,
+            )),
         },
     ))
     .await;

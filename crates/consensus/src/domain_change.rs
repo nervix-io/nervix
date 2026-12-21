@@ -972,7 +972,11 @@ impl StateMachineData {
                 }));
             }
         }
-        match self.schedule.after(domain, &change.writes) {
+        let raft_revision = match &self.last_applied_log_id {
+            Some(log_id) => log_id.index,
+            None => 0,
+        };
+        match self.schedule.after(domain, &change.writes, raft_revision) {
             Ok(schedule) => Ok(schedule),
             Err(error) => {
                 let cause = error.current_context().clone();

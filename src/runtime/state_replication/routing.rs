@@ -229,6 +229,7 @@ impl MaterializedRelayPublication {
 pub(crate) struct StateReplicationRequest {
     pub(in crate::runtime) placement: RuntimeStatePlacement,
     pub(in crate::runtime) state: Option<StdArc<ReplicatedState>>,
+    pub(in crate::runtime) owner: bool,
 }
 
 /// The relationship established when a state is installed. Ending it clears its intake before
@@ -330,6 +331,17 @@ impl StateReplicationRoute {
         &self.placement
     }
 
+    pub(in crate::runtime) fn checkpoint_lineage(
+        &self,
+    ) -> Option<nervix_models::CheckpointLineage> {
+        let assignment = self.assignment.load();
+        let assignment = assignment.as_deref()?;
+        if !assignment.names(&self.placement) {
+            return None;
+        }
+        Some(assignment.checkpoint_lineage)
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(lifecycle, reason = "state ending retires the exact installed route")
@@ -354,6 +366,22 @@ impl Default for StateReplicationRouting {
 }
 
 impl StateReplicationRouting {
+    pub(in crate::runtime) fn set_checkpoint_lineages(
+        &self,
+        lineages: &std::collections::BTreeMap<
+            nervix_models::DomainNodeUnitRef,
+            nervix_models::CheckpointLineage,
+        >,
+    ) {
+        let published = self.current.load_full();
+        for route in published.routes.values() {
+            if let Some(state) = route.state.load_full() {
+                if let Some(lineage) = lineages.get(&route.placement.unit_ref()) {
+                    state.replication().set_lineage(*lineage);
+                }
+            }
+        }
+    }
     /// Visit scalar facts only, on the caller's charged worker, without retaining a tensor or key.
     #[cfg_attr(
         nervix_lint,
@@ -509,9 +537,18 @@ impl StateReplicationRouting {
             Some(route) => Some(route.current_state()?),
             None => None,
         };
+        let owner = assignment.checkpoint_owners.as_ref().is_some_and(|owners| {
+            owners.primary.as_ref() == Some(local)
+                || (owners.primary.is_none() && owners.executors.contains(local))
+        });
+        let placement = placement.clone();
+        placement
+            .checkpoint_lineage
+            .store(assignment.checkpoint_lineage);
         Some(StateReplicationRequest {
-            placement: placement.clone(),
+            placement,
             state,
+            owner,
         })
     }
 
@@ -546,9 +583,19 @@ impl StateReplicationRouting {
         &self,
         placement: &RuntimeStatePlacement,
         node: &ClusterNodeName,
-        lsm: u64,
+        revision: nervix_models::CheckpointRevision,
     ) {
-        self.with_replication(placement, |replication| replication.record(node, lsm));
+        let published = self.current.load();
+        let Some(route) = published.routes.get(placement) else {
+            return;
+        };
+        let Some(state) = route.state.load_full() else {
+            return;
+        };
+        if route.checkpoint_lineage() != Some(revision.lineage) {
+            return;
+        }
+        state.replication().record_in_line(node, revision);
     }
 
     pub(in crate::runtime) fn resolve(
@@ -633,6 +680,9 @@ impl StateReplicationRouting {
         assignment: SharedStateAssignment,
         state: ReplicatedState,
     ) {
+        state
+            .replication()
+            .set_lineage(placement.checkpoint_lineage.current());
         let materialized = matches!(&state, ReplicatedState::MaterializedRelay(_));
         let route = Arc::new(StateReplicationRoute {
             placement: placement.clone(),

@@ -131,6 +131,7 @@ impl Runtime {
                 domains,
                 domain_clock_authorities,
                 &BTreeMap::new(),
+                &BTreeMap::new(),
                 &revision_plan,
             )
             .await;
@@ -155,12 +156,15 @@ impl Runtime {
         domains: &BTreeMap<DomainName, DomainState>,
         domain_clock_authorities: &BTreeMap<DomainName, DomainClockAuthority>,
         mqtt_session_retirements: &BTreeMap<DomainName, nervix_models::OwedSessionRetirements>,
+        checkpoint_lineages: &BTreeMap<DomainNodeUnitRef, CheckpointLineage>,
         revision_plan: &PlannedClusterRevision,
     ) -> error_stack::Result<(), RuntimeError> {
         let mut application = self.inner.schedule_application.lock().await;
         if !application.advances_beyond_applied(revision) {
             return Ok(());
         }
+
+        self.install_checkpoint_lineages(checkpoint_lineages, revision_plan, local_node_id);
 
         Box::pin(self.capture_stop_teardowns(domains)).await;
         self.sync_committed_domains(revision, domains, domain_clock_authorities);
@@ -752,7 +756,7 @@ impl Runtime {
                     .map(|state| state.clone());
                 if let Some(local_replica) = local_replica {
                     let read = ReplicatedMaterializedRelayState::read(&local_replica);
-                    let after_lsm = read.current_lsm();
+                    let after = read.current_revision();
                     let Some(installer) =
                         ReplicatedMaterializedRelayState::current_installer(&local_replica)
                     else {
@@ -766,7 +770,7 @@ impl Runtime {
                             previous_owner,
                             &read,
                             &installer,
-                            Some(after_lsm),
+                            Some(after),
                         )
                         .await
                         .change_context_lazy(|| ExecutionBuildError::RefreshPromotedReplica {
@@ -1840,16 +1844,22 @@ impl Runtime {
                     .cloned()
                     .collect::<Vec<_>>();
                 let required_acks = replica_nodes.len();
+                let offsets_placement = self
+                    .state_placement_for_unit(
+                        domain,
+                        RuntimeStateKind::KafkaOffset,
+                        node.kind(),
+                        node.identifier.clone(),
+                        *unit,
+                        None,
+                    )
+                    .change_context_lazy(|| ExecutionBuildError::AssignState {
+                        node: node.identity(),
+                        state: RuntimeStateKind::KafkaOffset,
+                    })?;
                 let assignment = self
                     .replicated_kafka_offset_state(
-                        RuntimeStatePlacement {
-                            domain: domain.clone(),
-                            state: RuntimeState::KafkaOffset,
-                            kind: node.kind(),
-                            identifier: node.identifier.clone(),
-                            unit: *unit,
-                            branch_key: None,
-                        },
+                        offsets_placement,
                         scheduled.primary_node.clone(),
                         replica_nodes,
                         required_acks,
@@ -1901,18 +1911,21 @@ impl Runtime {
             if node.keeps(OwnershipStateComponent::BranchAggregated)
                 && let Some(primary) = aggregate_primary
             {
-                let aggregate = self
-                    .replicated_branch_aggregated_state(
-                        RuntimeStatePlacement {
-                            domain: domain.clone(),
-                            state: RuntimeState::BranchAggregated,
-                            kind: node.kind(),
-                            identifier: node.identifier.clone(),
-                            unit: *unit,
-                            branch_key: None,
-                        },
-                        Some(primary.clone()),
+                let aggregate_placement = self
+                    .state_placement_for_unit(
+                        domain,
+                        RuntimeStateKind::BranchAggregated,
+                        node.kind(),
+                        node.identifier.clone(),
+                        *unit,
+                        None,
                     )
+                    .change_context_lazy(|| ExecutionBuildError::AssignState {
+                        node: node.identity(),
+                        state: RuntimeStateKind::BranchAggregated,
+                    })?;
+                let aggregate = self
+                    .replicated_branch_aggregated_state(aggregate_placement, Some(primary.clone()))
                     .change_context_lazy(|| ExecutionBuildError::AssignState {
                         node: node.identity(),
                         state: RuntimeStateKind::BranchAggregated,

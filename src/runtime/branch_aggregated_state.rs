@@ -43,6 +43,7 @@ mod tests {
         let first_node = ClusterNodeName::parse("node-1").expect("valid node");
         let next_node = ClusterNodeName::parse("node-2").expect("valid node");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -172,6 +173,7 @@ mod tests {
         let metrics = RuntimeMetrics::default();
         let node = ClusterNodeName::parse("node-1").expect("valid node");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain("default"),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -242,7 +244,14 @@ mod tests {
         );
         let applied_lsm = next.lsm + 1;
         restored
-            .apply_snapshot(&restored_metrics, applied_lsm, &described.payload)
+            .apply_snapshot(
+                &restored_metrics,
+                nervix_models::CheckpointRevision::new(
+                    restored.placement.checkpoint_lineage.current(),
+                    applied_lsm,
+                ),
+                &described.payload,
+            )
             .expect("a replica installs the selected bytes");
         let applied = restored
             .latest_snapshot(&restored_metrics)
@@ -250,6 +259,7 @@ mod tests {
         assert_eq!(applied.lsm, applied_lsm);
         assert_eq!(applied.payload, described.payload);
         let persisted = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: applied_lsm + 1,
             payload: next.payload,
         };
@@ -289,7 +299,9 @@ pub(super) struct ReplicatedBranchAggregatedState {
     pub(super) placement: RuntimeStatePlacement,
     roles: nervix_primitives::sync::blocking::RwLock<StateReplicationRoles>,
     pub(super) current_lsm: LsmSequence,
+    current_lineage: AtomicU64,
     pub(super) last_persisted_lsm: AtomicU64,
+    last_persisted_lineage: AtomicU64,
     /// A revision selects its bytes once. Elapsed metric fields cannot change its descriptor,
     /// stream or persisted payload when another request captures that same revision.
     snapshot: nervix_primitives::sync::blocking::Mutex<BranchAggregatedCheckpoint>,
@@ -323,10 +335,12 @@ impl ReplicatedBranchAggregatedState {
         initial: Option<PersistedRuntimeStateEntry>,
     ) -> error_stack::Result<Self, RuntimePersistenceError> {
         let mut current_lsm = 0;
+        let mut current_lineage = nervix_models::CheckpointLineage::new(0);
         let mut last_persisted_lsm = 0;
         let mut units = std::collections::BTreeSet::from([placement.unit]);
         if let Some(initial) = initial.as_ref() {
             current_lsm = initial.lsm;
+            current_lineage = initial.lineage;
             last_persisted_lsm = initial.lsm;
             let snapshot = decode_branch_aggregated_snapshot(&initial.payload)?;
             units.extend(snapshot.metrics.units());
@@ -344,7 +358,9 @@ impl ReplicatedBranchAggregatedState {
                 primary_node,
             )),
             current_lsm: LsmSequence::restored(current_lsm),
+            current_lineage: AtomicU64::new(current_lineage.raft_index()),
             last_persisted_lsm: AtomicU64::new(last_persisted_lsm),
+            last_persisted_lineage: AtomicU64::new(current_lineage.raft_index()),
             snapshot: nervix_primitives::sync::blocking::Mutex::new(BranchAggregatedCheckpoint {
                 captured: initial,
                 units,
@@ -390,12 +406,21 @@ impl ReplicatedBranchAggregatedState {
         &self,
         metrics: &RuntimeMetrics,
     ) -> error_stack::Result<Option<PersistedRuntimeStateEntry>, RuntimePersistenceError> {
-        let persisted = self.last_persisted_lsm.load(Ordering::SeqCst);
-        if self.current_lsm.current() <= persisted {
+        let persisted = nervix_models::CheckpointRevision::new(
+            nervix_models::CheckpointLineage::new(
+                self.last_persisted_lineage.load(Ordering::SeqCst),
+            ),
+            self.last_persisted_lsm.load(Ordering::SeqCst),
+        );
+        if nervix_models::CheckpointRevision::new(
+            self.placement.checkpoint_lineage.current(),
+            self.current_lsm.current(),
+        ) <= persisted
+        {
             return Ok(None);
         }
         let snapshot = self.latest_snapshot(metrics)?;
-        if snapshot.lsm <= persisted {
+        if snapshot.revision() <= persisted {
             return Ok(None);
         }
         Ok(Some(snapshot))
@@ -410,8 +435,18 @@ impl ReplicatedBranchAggregatedState {
                       accumulation"
         )
     )]
-    pub(super) fn persisted(&self, lsm: u64) {
-        self.last_persisted_lsm.fetch_max(lsm, Ordering::SeqCst);
+    pub(super) fn persisted(&self, revision: nervix_models::CheckpointRevision) {
+        self.last_persisted_lineage
+            .store(revision.lineage.raft_index(), Ordering::SeqCst);
+        self.last_persisted_lsm
+            .store(revision.lsm, Ordering::SeqCst);
+    }
+
+    pub(super) fn current_revision(&self) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(
+            nervix_models::CheckpointLineage::new(self.current_lineage.load(Ordering::SeqCst)),
+            self.current_lsm.current(),
+        )
     }
 
     pub(super) fn mark_metrics_updated(&self) -> u64 {
@@ -451,7 +486,12 @@ impl ReplicatedBranchAggregatedState {
     ) {
         let offered = StdArc::new(offered);
         self.offered.rcu(|held| match held {
-            Some(earlier) if earlier.lsm >= offered.lsm => Some(StdArc::clone(earlier)),
+            Some(earlier)
+                if nervix_models::CheckpointRevision::new(earlier.lineage, earlier.lsm)
+                    >= nervix_models::CheckpointRevision::new(offered.lineage, offered.lsm) =>
+            {
+                Some(StdArc::clone(earlier))
+            }
             Some(_) | None => Some(StdArc::clone(&offered)),
         });
     }
@@ -485,7 +525,11 @@ impl ReplicatedBranchAggregatedState {
         // revision than the one the snapshot is stamped with.
         let lsm = self.current_lsm.current();
         if let Some(snapshot) = captured.captured.as_ref()
-            && snapshot.lsm == lsm
+            && snapshot.revision()
+                == nervix_models::CheckpointRevision::new(
+                    self.placement.checkpoint_lineage.current(),
+                    lsm,
+                )
         {
             return Ok(snapshot.clone());
         }
@@ -498,6 +542,7 @@ impl ReplicatedBranchAggregatedState {
             ),
         };
         let snapshot = PersistedRuntimeStateEntry {
+            lineage: self.placement.checkpoint_lineage.current(),
             lsm,
             payload: encode_branch_aggregated_snapshot(&snapshot)?,
         };
@@ -516,10 +561,13 @@ impl ReplicatedBranchAggregatedState {
     pub(super) fn apply_snapshot(
         &self,
         metrics: &RuntimeMetrics,
-        lsm: u64,
+        revision: nervix_models::CheckpointRevision,
         payload: &[u8],
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let mut captured = self.snapshot.lock();
+        if revision < self.current_revision() {
+            return Ok(());
+        }
         let snapshot = decode_branch_aggregated_snapshot(payload)?;
         captured.units = snapshot.metrics.units();
         captured.units.insert(self.placement.unit);
@@ -530,9 +578,12 @@ impl ReplicatedBranchAggregatedState {
             self.placement.unit,
             snapshot.metrics,
         );
-        self.current_lsm.adopt(lsm);
+        self.current_lineage
+            .store(revision.lineage.raft_index(), Ordering::SeqCst);
+        self.current_lsm.adopt(revision.lsm);
         captured.captured = Some(PersistedRuntimeStateEntry {
-            lsm,
+            lineage: revision.lineage,
+            lsm: revision.lsm,
             payload: payload.to_vec(),
         });
         Ok(())
@@ -552,8 +603,7 @@ impl ReplicatedBranchAggregatedState {
         snapshot: PersistedRuntimeStateEntry,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let mut captured = self.snapshot.lock();
-        let current_lsm = self.current_lsm.current();
-        let supersedes_current = snapshot.lsm > current_lsm;
+        let supersedes_current = snapshot.revision() > self.current_revision();
         if !supersedes_current
             && metrics.has_global_unit_measurements(
                 &self.placement.domain,
@@ -583,8 +633,12 @@ impl ReplicatedBranchAggregatedState {
             decoded.metrics,
         );
         self.current_lsm.adopt(snapshot.lsm);
+        self.current_lineage
+            .store(snapshot.lineage.raft_index(), Ordering::SeqCst);
         self.last_persisted_lsm
             .store(snapshot.lsm, Ordering::SeqCst);
+        self.last_persisted_lineage
+            .store(snapshot.lineage.raft_index(), Ordering::SeqCst);
         captured.captured = Some(snapshot);
         Ok(())
     }

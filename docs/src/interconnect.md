@@ -682,6 +682,10 @@ the revision, branch incarnation, tensor shapes and float bits. The interconnect
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
 A deduplicator checkpoint records the incarnation of the branch its keys belong to, which the
 deduplicator codec reads, so nodes that exchange one also agree on that shape.
+Checkpoint descriptions, branch catalogs and announcements, fetch requests, replication
+acknowledgements, and Kafka offset stream headers carry the committed owner history with the local
+revision. Receivers compare the pair in that order and reject a fetch or acknowledgement from a
+different history. A larger local number alone cannot make a former owner's copy current.
 The current fingerprint also covers materialized inspection page requests and their typed
 descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
 covers processor state pages whose sections name every one of their bounded bodies, the drain

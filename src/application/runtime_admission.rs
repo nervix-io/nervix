@@ -124,6 +124,7 @@ impl RuntimeAdmission {
                 &state.domains,
                 &state.domain_clock_authorities,
                 &state.mqtt_session_retirements,
+                &state.checkpoint_lineages,
                 &planned,
             )
             .await;
@@ -361,6 +362,7 @@ mod tests {
             parameters: None,
             revision: 2,
             schedule: ClusterSchedule::default(),
+            checkpoint_lineages: BTreeMap::new(),
             domains: BTreeMap::new(),
             domain_clock_authorities: BTreeMap::new(),
             mqtt_session_retirements: BTreeMap::new(),
@@ -373,6 +375,7 @@ mod tests {
         let stale = ConsensusRuntimeState {
             parameters: None,
             revision: 1,
+            checkpoint_lineages: BTreeMap::new(),
             schedule: ClusterSchedule::from_iter([ScheduledDomain::new(
                 nervix_models::DomainName::parse("testing")
                     .assured("the fixture domain name is valid"),

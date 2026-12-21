@@ -331,9 +331,14 @@ impl Runtime {
                     .await
                     .change_context(OwnershipHandoffError::Persistence)?
                     .change_context(OwnershipHandoffError::Persistence)?;
-                Ok(PersistedRuntimeStateEntry { lsm: 0, payload })
+                Ok(PersistedRuntimeStateEntry {
+                    lineage: placement.checkpoint_lineage.current(),
+                    lsm: 0,
+                    payload,
+                })
             }
             RuntimeStateKind::WasmProcessor => Ok(PersistedRuntimeStateEntry {
+                lineage: placement.checkpoint_lineage.current(),
                 lsm: 0,
                 payload: Vec::new(),
             }),
@@ -360,7 +365,7 @@ impl Runtime {
         // received, into this node's store, one chunk at a time.
         let mut candidates = Vec::new();
         let mut reset_cause = OwnershipStateResetCause::MissingCheckpoint;
-        match self.capture_local_recovery_checkpoint(placement).await {
+        match self.capture_local_recovery_checkpoint(placement) {
             Ok(Some(source)) => candidates.push(RecoveryCandidate {
                 source: None,
                 descriptor: self.describe_checkpoint_source(&source).await,
@@ -408,21 +413,21 @@ impl Runtime {
             });
         }
         drop(requests);
-        // The newest revision comes first, and among the copies of one revision this node's own,
-        // which needs no transfer.
+        // The newest committed history and then its local revision come first; among equal copies
+        // this node's own needs no transfer.
         candidates.sort_by(|left, right| {
-            let newer = right.descriptor.lsm.cmp(&left.descriptor.lsm);
+            let newer = right.descriptor.revision().cmp(&left.descriptor.revision());
             newer.then(left.source.is_some().cmp(&right.source.is_some()))
         });
         let mut remaining = candidates.as_slice();
         while let Some(newest) = remaining.first() {
             nervix_primitives::task::consume_budget().await;
-            let revision = newest.descriptor.lsm;
+            let revision = newest.descriptor.revision();
             let length = newest.descriptor.length;
             let digest = newest.descriptor.digest;
             let copies = remaining
                 .iter()
-                .take_while(|candidate| candidate.descriptor.lsm == revision)
+                .take_while(|candidate| candidate.descriptor.revision() == revision)
                 .count();
             let (same_revision, older) = remaining.split_at(copies);
             remaining = older;
@@ -449,7 +454,8 @@ impl Runtime {
                     kind = placement.kind.as_str(),
                     name = placement.identifier.as_str(),
                     state = ?placement.state,
-                    lsm = revision,
+                    lineage = revision.lineage.raft_index(),
+                    lsm = revision.lsm,
                     "selected surviving checkpoint for forced ownership recovery"
                 );
                 return Ok(ForcedRecoveryCheckpoint {
@@ -467,14 +473,13 @@ impl Runtime {
     /// A restarted replica publishes its lifecycle handle before its task loads the durable
     /// lifecycle. Forced recovery has validated the installed schedule and may use the store's
     /// selected copy of this exact placement while that handle is still empty.
-    async fn capture_local_recovery_checkpoint(
+    fn capture_local_recovery_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
-        let published = self.capture_state_checkpoint(placement, None).await?;
-        if published.is_some() || placement.state.kind() != RuntimeStateKind::BranchLru {
-            return Ok(published);
-        }
+        // Recovery runs on a survivor, which can be a returning former owner. Its live route may
+        // still exist under the same physical placement, but only the checkpoint it actually
+        // stored is eligible; capturing that route under the new placement would relabel old bytes.
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
@@ -551,6 +556,7 @@ impl Runtime {
             .as_ref()
             .ok_or_else(|| Report::new(failure()))?;
         let metadata = CheckpointMetadata {
+            lineage: descriptor.lineage,
             lsm: descriptor.lsm,
             length: descriptor.length,
             digest: descriptor.digest,
@@ -568,7 +574,10 @@ impl Runtime {
         let Some(source) = selected else {
             return Err(Report::new(failure()));
         };
-        if source.metadata.lsm != descriptor.lsm || source.metadata.digest != descriptor.digest {
+        if source.metadata.revision() != descriptor.revision()
+            || source.metadata.digest != descriptor.digest
+            || source.metadata.length != descriptor.length
+        {
             return Err(Report::new(failure()));
         }
         let receiver = self

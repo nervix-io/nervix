@@ -144,7 +144,7 @@ impl Cluster {
                     node,
                     StateSyncRequest {
                         placement: placement.clone(),
-                        after_lsm: None,
+                        after: None,
                     },
                 )
                 .await?;
@@ -153,6 +153,7 @@ impl Cluster {
                 .map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::other("the populated branch has no checkpoint"))?;
             let request = FetchStateCheckpoint {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 placement,
                 lsm: snapshot.lsm,
                 read: StateCheckpointRead::Published,
@@ -208,7 +209,7 @@ impl SnapshotProbe {
                 node,
                 StateSyncRequest {
                     placement: placement.clone(),
-                    after_lsm: None,
+                    after: None,
                 },
             )
             .await?
@@ -224,6 +225,7 @@ impl SnapshotProbe {
             .fetch(
                 node,
                 FetchStateCheckpoint {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     placement,
                     lsm: revision,
                     read: StateCheckpointRead::Published,
@@ -452,7 +454,7 @@ impl Cluster {
                     node,
                     StateSyncRequest {
                         placement: list.placement.clone(),
-                        after_lsm: None,
+                        after: None,
                     },
                 )
                 .await?;
@@ -533,7 +535,7 @@ impl Cluster {
                         owner,
                         StateSyncRequest {
                             placement: placement.clone(),
-                            after_lsm: None,
+                            after: None,
                         },
                     )
                     .await?
@@ -551,6 +553,7 @@ impl Cluster {
                     .fetch(
                         owner,
                         FetchStateCheckpoint {
+                            lineage: nervix_models::CheckpointLineage::new(0),
                             placement: placement.clone(),
                             lsm: source.lsm,
                             read: StateCheckpointRead::Published,
@@ -565,7 +568,7 @@ impl Cluster {
                             replica,
                             StateSyncRequest {
                                 placement: placement.clone(),
-                                after_lsm: None,
+                                after: None,
                             },
                         )
                         .await?;
@@ -573,6 +576,7 @@ impl Cluster {
                         && snapshot.lsm >= source.lsm
                     {
                         let request = FetchStateCheckpoint {
+                            lineage: nervix_models::CheckpointLineage::new(0),
                             placement: placement.clone(),
                             lsm: snapshot.lsm,
                             read: StateCheckpointRead::Published,

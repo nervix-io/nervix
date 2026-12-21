@@ -108,6 +108,7 @@ impl GeneratedCheckpoint {
     /// Non-security BLAKE3: identifies controlled generated checkpoint bytes in this fixture.
     fn metadata(&self) -> CheckpointMetadata {
         CheckpointMetadata {
+            lineage: self.placement.checkpoint_lineage.current(),
             lsm: self.lsm,
             length: self.length(),
             digest: *blake3::hash(&self.payload).as_bytes(),
@@ -120,6 +121,7 @@ impl GeneratedCheckpoint {
         match self.writer {
             Writer::Sealed if self.payload.len() <= RESTORE_STATE_CHUNK_BYTES => {
                 let entry = PersistedRuntimeStateEntry {
+                    lineage: self.placement.checkpoint_lineage.current(),
                     lsm: self.lsm,
                     payload: self.payload.clone(),
                 };
@@ -166,6 +168,11 @@ impl GeneratedDomain {
         let mut checkpoints = BTreeMap::new();
         for mut placement in placements {
             placement.domain = domain.clone();
+            placement
+                .checkpoint_lineage
+                .store(nervix_models::CheckpointLineage::new(
+                    arbitrary.entropy().any_u64(),
+                ));
             let writer = if restore.is_some() {
                 arbitrary
                     .entropy()
@@ -335,7 +342,13 @@ fn assert_checkpoint_reads_back(store: &RuntimeStateStore, checkpoint: &Generate
         .latest_snapshot(&checkpoint.placement)
         .assured("a stored checkpoint reads back")
         .verified("the checkpoint was stored for this placement above");
-    assert_eq!(latest.lsm, checkpoint.lsm);
+    assert_eq!(
+        (latest.lineage, latest.lsm),
+        (
+            checkpoint.placement.checkpoint_lineage.current(),
+            checkpoint.lsm
+        )
+    );
     assert_eq!(latest.payload, checkpoint.payload);
     let mut reader = store
         .checkpoint_reader(&checkpoint.placement)
@@ -386,7 +399,13 @@ fn assert_listed(listed: &ListedCheckpoint, expected: &GeneratedCheckpoint) {
     let entry = listed
         .read_entry()
         .assured("a listed checkpoint reads whole");
-    assert_eq!(entry.lsm, expected.lsm);
+    assert_eq!(
+        (entry.lineage, entry.lsm),
+        (
+            expected.placement.checkpoint_lineage.current(),
+            expected.lsm
+        )
+    );
     assert_eq!(entry.payload, expected.payload);
 
     let (revision, mut reader) = listed
@@ -432,7 +451,13 @@ fn assert_current_checkpoint(
         .assured("the placement key is bounded");
     assert_eq!(
         stored_revision_index(store, &placement_key),
-        vec![index_key(&placement_key, revision)]
+        vec![generation::revision_index_key(
+            &placement_key,
+            nervix_models::CheckpointRevision::new(
+                placement.checkpoint_lineage.current(),
+                revision,
+            ),
+        )]
     );
     let latest = store
         .latest_snapshot(placement)
@@ -449,6 +474,7 @@ fn assert_current_checkpoint(
 fn replacing_checkpoints_keeps_only_the_current_revision_index() {
     let directory = tempfile::tempdir().assured("the state directory opens");
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: DomainName::parse("orders").assured("domain parses"),
         state: RuntimeState::WasmProcessor {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -469,6 +495,7 @@ fn replacing_checkpoints_keeps_only_the_current_revision_index() {
                 .publish_checkpoint_stream(
                     &placement,
                     CheckpointMetadata {
+                        lineage: nervix_models::CheckpointLineage::new(0),
                         lsm: revision,
                         length: u64::try_from(payload.len()).assured("fixture length fits"),
                         digest: *blake3::hash(&payload).as_bytes(),
@@ -495,6 +522,7 @@ fn replacing_checkpoints_keeps_only_the_current_revision_index() {
         .install_replica_if_newer(
             &placement,
             PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 7,
                 payload: b"replica-7".to_vec(),
             },
@@ -509,6 +537,7 @@ fn replacing_checkpoints_keeps_only_the_current_revision_index() {
         .install_replica_if_newer(
             &placement,
             PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 7,
                 payload: b"replica-7-again".to_vec(),
             },
@@ -550,5 +579,143 @@ fn bolero_runtime_state_checkpoints_read_back_from_the_store() {
             }
             let store = open_store(directory.path());
             case.assert_reads_back(&store);
+        });
+}
+
+/// A small reference model of publication, owner persistence, replica catch-up and restart. A
+/// restarted owner may reuse a local number; only its later committed history makes that copy
+/// newer. Reopening both stores checks the same selection survives a process restart.
+#[test]
+fn bolero_checkpoint_owner_history_survives_publish_persist_crash_restore_and_catch_up() {
+    bolero::check!()
+        .with_iterations(32)
+        .with_max_len(64)
+        .for_each(|bytes: &[u8]| {
+            let owner_dir = tempfile::tempdir().assured("the owner has a temporary database");
+            let replica_dir = tempfile::tempdir().assured("the replica has a temporary database");
+            let mut owner_store = Some(open_store(owner_dir.path()));
+            let mut replica_store = Some(open_store(replica_dir.path()));
+            let mut arbitrary = Arbitrary::new(bytes, Domain::Vocabulary);
+            let placement = generated_placement(&mut arbitrary);
+            let mut lineage = CheckpointLineage::new(1);
+            placement.checkpoint_lineage.store(lineage);
+            let mut published = None::<PersistedRuntimeStateEntry>;
+            let mut owner_persisted = None::<PersistedRuntimeStateEntry>;
+            let mut replica_persisted = None::<PersistedRuntimeStateEntry>;
+            let mut late_former = None::<PersistedRuntimeStateEntry>;
+
+            for (step_number, step) in bytes.chunks_exact(2).enumerate() {
+                match step[0] % 7 {
+                    0 => {
+                        let lsm = published.as_ref().map_or(1, |copy| copy.lsm + 1);
+                        published = Some(PersistedRuntimeStateEntry {
+                            lineage,
+                            lsm,
+                            payload: vec![step[1], step_number as u8],
+                        });
+                    }
+                    1 => {
+                        if let Some(copy) = published.as_ref() {
+                            owner_store
+                                .as_ref()
+                                .assured("the owner store is open")
+                                .persist_captured_snapshot(&placement, copy)
+                                .assured("the owner persists its captured publication");
+                            if owner_persisted
+                                .as_ref()
+                                .is_none_or(|previous| copy.revision() >= previous.revision())
+                            {
+                                owner_persisted = Some(copy.clone());
+                            }
+                        }
+                    }
+                    2 => {
+                        if let Some(copy) = published.as_ref() {
+                            let writer = replica_store
+                                .as_ref()
+                                .assured("the replica store is open")
+                                .latest_snapshot_writer();
+                            let installed = writer
+                                .install_replica_if_newer(&placement, copy.clone())
+                                .assured("the replica compares the complete revision");
+                            writer
+                                .persist(PersistMode::SyncAll)
+                                .assured("the replica makes the selected copy durable");
+                            let model_installs = replica_persisted
+                                .as_ref()
+                                .is_none_or(|previous| copy.revision() > previous.revision());
+                            assert_eq!(installed.is_some(), model_installs);
+                            if model_installs {
+                                replica_persisted = Some(copy.clone());
+                            }
+                        }
+                    }
+                    3 => {
+                        late_former = published.clone();
+                        lineage = CheckpointLineage::new(lineage.raft_index() + 1);
+                        placement.checkpoint_lineage.store(lineage);
+                        published =
+                            owner_persisted
+                                .as_ref()
+                                .map(|stored| PersistedRuntimeStateEntry {
+                                    lineage,
+                                    lsm: stored.lsm,
+                                    payload: stored.payload.clone(),
+                                });
+                    }
+                    4 => {
+                        drop(owner_store.take());
+                        drop(replica_store.take());
+                        owner_store = Some(open_store(owner_dir.path()));
+                        replica_store = Some(open_store(replica_dir.path()));
+                    }
+                    5 => {
+                        if let Some(copy) = late_former.as_ref() {
+                            let installed = replica_store
+                                .as_ref()
+                                .assured("the replica store is open")
+                                .latest_snapshot_writer()
+                                .install_replica_if_newer(&placement, copy.clone())
+                                .assured("a late former-owner copy is compared");
+                            let model_installs = replica_persisted
+                                .as_ref()
+                                .is_none_or(|previous| copy.revision() > previous.revision());
+                            assert_eq!(installed.is_some(), model_installs);
+                            if model_installs {
+                                replica_persisted = Some(copy.clone());
+                            }
+                        }
+                    }
+                    _ => {
+                        // A promoted replica retains its bytes but starts a new committed line.
+                        lineage = CheckpointLineage::new(lineage.raft_index() + 1);
+                        placement.checkpoint_lineage.store(lineage);
+                        published =
+                            replica_persisted
+                                .as_ref()
+                                .map(|stored| PersistedRuntimeStateEntry {
+                                    lineage,
+                                    lsm: stored.lsm,
+                                    payload: stored.payload.clone(),
+                                });
+                    }
+                }
+                assert_eq!(
+                    owner_store
+                        .as_ref()
+                        .assured("the owner store is open")
+                        .latest_snapshot(&placement)
+                        .assured("the owner checkpoint reads"),
+                    owner_persisted,
+                );
+                assert_eq!(
+                    replica_store
+                        .as_ref()
+                        .assured("the replica store is open")
+                        .latest_snapshot(&placement)
+                        .assured("the replica checkpoint reads"),
+                    replica_persisted,
+                );
+            }
         });
 }

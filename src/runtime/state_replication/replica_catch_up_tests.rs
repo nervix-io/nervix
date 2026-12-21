@@ -12,7 +12,10 @@
 
 use std::time::Duration;
 
-use nervix_models::{DomainNodeRef, ModelKind, ModelName, SchemaFingerprint, Timestamp};
+use nervix_models::{
+    CheckpointLineage, CheckpointRevision, DomainNodeRef, ModelKind, ModelName, SchemaFingerprint,
+    Timestamp,
+};
 use nervix_primitives::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -25,6 +28,10 @@ const DEDUPLICATOR: &str = "dedup_orders";
 
 /// The revision of the branch lifecycle the owner and its caught-up replica hold.
 const LIFECYCLE: u64 = 1;
+
+fn rev(lsm: u64) -> CheckpointRevision {
+    CheckpointRevision::new(CheckpointLineage::new(0), lsm)
+}
 
 /// A request a replica round sent its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,8 +72,9 @@ impl StateOwner for InProcessOwner {
     async fn checkpoint_after(
         &self,
         placement: &RuntimeStatePlacement,
-        after_lsm: Option<u64>,
+        after: Option<CheckpointRevision>,
     ) -> error_stack::Result<Option<ReceivedCopy>, StateReplicationError> {
+        let after_lsm = after.map(|revision| revision.lsm);
         self.record(OwnerRequest::Checkpoint {
             branch: placement.branch_key.clone(),
             after_lsm,
@@ -87,11 +95,12 @@ impl StateOwner for InProcessOwner {
     async fn lifecycle_after(
         &self,
         placement: &RuntimeStatePlacement,
-        after_lsm: Option<u64>,
+        after: Option<CheckpointRevision>,
     ) -> error_stack::Result<
         Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
         StateReplicationError,
     > {
+        let after_lsm = after.map(|revision| revision.lsm);
         self.record(OwnerRequest::Lifecycle { after_lsm });
         let Some(source) = self
             .runtime
@@ -218,7 +227,7 @@ impl CaughtUpReplica {
             let checkpoint = state
                 .latest_snapshot()
                 .expect("an empty deduplicator state encodes");
-            lifecycle.hold_passive_checkpoint(&placement, checkpoint.lsm);
+            lifecycle.hold_passive_checkpoint(&placement, checkpoint.revision());
             branches.push(branch);
             states.push(state);
         }
@@ -281,7 +290,7 @@ impl CaughtUpReplica {
             .branch_lifecycle(&self.branch_lru)
             .expect("the owner keeps the entity's lifecycle");
         self.lifecycle.announce_branches_changed(
-            owner.latest().map(|held| held.lsm()),
+            owner.latest().map(|held| held.revision()),
             owner.catalog().cursor(),
         );
     }
@@ -406,6 +415,7 @@ async fn a_replica_drops_the_branches_of_a_state_its_schedule_no_longer_names() 
             named::<ModelName>(DEDUPLICATOR),
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 inferencer_model: None,
                 schema_fingerprint: SchemaFingerprint::from_digest([8; 32]),
@@ -438,12 +448,12 @@ async fn an_announced_revision_the_replica_holds_is_not_fetched_again() {
     let mut replica = CaughtUpReplica::new(4);
     replica.round().await;
 
-    replica.lifecycle.announce_lifecycle(LIFECYCLE);
+    replica.lifecycle.announce_lifecycle(rev(LIFECYCLE));
     replica.lifecycle.announce_branch(
         replica.branches[2].clone(),
         AnnouncedCheckpoint {
             state: replica.branch_state(),
-            lsm: 0,
+            revision: rev(0),
         },
     );
 
@@ -462,7 +472,7 @@ async fn an_announced_branch_is_fetched_while_the_catalog_cannot_be_read() {
         replica.branches[1].clone(),
         AnnouncedCheckpoint {
             state: replica.branch_state(),
-            lsm: revised,
+            revision: rev(revised),
         },
     );
 

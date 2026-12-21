@@ -45,12 +45,19 @@ impl Runtime {
             let Some(published) = state.graph_state_revision() else {
                 continue;
             };
+            let Some(lineage) = route.checkpoint_lineage() else {
+                continue;
+            };
             // The store can replace a checkpoint independently of the live publication. Check
             // its selected revision without reading the payload. A missing, unreadable or
             // older checkpoint leaves this native copy available.
             let durable = store
-                .latest_revision(placement)
-                .is_ok_and(|stored| stored.is_some_and(|revision| revision >= published));
+                .latest_checkpoint_revision(placement)
+                .is_ok_and(|stored| {
+                    stored.is_some_and(|revision| {
+                        revision >= nervix_models::CheckpointRevision::new(lineage, published)
+                    })
+                });
             if !durable {
                 continue;
             }

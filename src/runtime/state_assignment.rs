@@ -12,7 +12,7 @@
 
 use std::collections::BTreeSet;
 
-use nervix_models::ClusterNodeName;
+use nervix_models::{CheckpointLineage, ClusterNodeName};
 use nervix_primitives::{publication::ArcSwapOption, sync::Arc};
 
 use super::{RuntimeStatePlacement, ScheduledStateIdentity};
@@ -22,6 +22,8 @@ use super::{RuntimeStatePlacement, ScheduledStateIdentity};
 pub(in crate::runtime) struct ScheduledStateAssignment {
     pub(in crate::runtime) identity: ScheduledStateIdentity,
     pub(in crate::runtime) checkpoint_owners: Option<CheckpointOwners>,
+    /// The committed history in which the primary publishes periodic checkpoints.
+    pub(in crate::runtime) checkpoint_lineage: CheckpointLineage,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +85,7 @@ mod tests {
         runtime.publish_state_assignment(
             entity.clone(),
             ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: schema,
@@ -93,6 +96,7 @@ mod tests {
         );
         let state = runtime
             .replicated_wasm_processor_state(RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: domain.clone(),
                 kind: ModelKind::WasmProcessor,
                 identifier: processor,
@@ -114,6 +118,7 @@ mod tests {
         runtime.publish_state_assignment(
             entity,
             ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: SchemaFingerprint::from_digest([2; 32]),

@@ -595,6 +595,13 @@ run_stateful() {
     wait_for "stateful work on ${state_owner}, ingestion on ${ingest_node}" "${stateful_placement_bound}" \
         stateful_placed_on "${state_owner}" "${ingest_node}" "${case_dir}/placement-before"
 
+    if [[ "${fault}" == owner-restart-then-crash ]]; then
+        # shellcheck source=checkpoint-owner-run.sh
+        source "${script_dir}/checkpoint-owner-run.sh"
+        run_checkpoint_owner_restart "${case_dir}" "${state_owner}" "${ingest_node}"
+        return
+    fi
+
     # Inspection reads through a node the fault leaves running.
     local inspection_host=""
     if [[ "${inspect_state:-false}" == true ]]; then

@@ -1423,6 +1423,9 @@ pub struct ConsensusRuntimeState {
     pub parameters: Option<ClusterParameterRecord>,
     pub revision: u64,
     pub schedule: ClusterSchedule,
+    /// One Raft-ordered checkpoint history for each placed unit whose owner has an admitted run.
+    pub checkpoint_lineages:
+        BTreeMap<nervix_models::DomainNodeUnitRef, nervix_models::CheckpointLineage>,
     pub domains: BTreeMap<DomainName, DomainState>,
     pub domain_clock_authorities: BTreeMap<DomainName, DomainClockAuthority>,
     /// The MQTT session retirements each domain's ingestor instances owe, by domain. A domain that
@@ -2156,10 +2159,36 @@ impl StateMachineData {
     /// What every node applies from this state: the schedule, the domains, their clock authorities
     /// and the MQTT session retirements their ingestor instances owe, under the runtime revision.
     fn runtime_state(&self) -> ConsensusRuntimeState {
+        let mut checkpoint_lineages = BTreeMap::new();
+        for (domain, _) in self.schedule.schedules() {
+            for (unit, placement) in self.schedule.units(domain) {
+                let Some(owner) = placement.actual.execution_node() else {
+                    continue;
+                };
+                let Some(admitted_run) = self.node_records.get(owner) else {
+                    continue;
+                };
+                let key = nervix_models::DomainNodeUnitRef::new(
+                    nervix_models::DomainNodeRef::node_in(
+                        domain.clone(),
+                        unit.node.kind,
+                        unit.node.identifier.clone(),
+                    ),
+                    unit.unit,
+                );
+                checkpoint_lineages.insert(
+                    key,
+                    nervix_models::CheckpointLineage::new(
+                        placement.owner_revision.max(admitted_run.revision),
+                    ),
+                );
+            }
+        }
         ConsensusRuntimeState {
             parameters: self.parameters,
             revision: self.runtime_revision,
             schedule: (&self.schedule).into(),
+            checkpoint_lineages,
             domains: (&self.domains).into(),
             domain_clock_authorities: (&self.domain_clock_authorities).into(),
             mqtt_session_retirements: self.schedule.owed_session_retirements(),
@@ -2167,7 +2196,7 @@ impl StateMachineData {
     }
 
     fn record_runtime_revision(&mut self, revision: u64, applied: &AppliedConsensusCommand) {
-        if applied.schedule_changed || applied.domains_changed {
+        if applied.schedule_changed || applied.domains_changed || applied.placement_changed {
             self.runtime_revision = revision;
         }
     }
@@ -8805,9 +8834,13 @@ fn transaction_schedule_rollback(
             reason: reason.to_string(),
         }));
     }
+    let raft_revision = match &state.last_applied_log_id {
+        Some(log_id) => log_id.index,
+        None => 0,
+    };
     state
         .schedule
-        .after(domain, &rollback.writes)
+        .after(domain, &rollback.writes, raft_revision)
         .change_context_lazy(|| TransactionMutationError::EffectMismatch {
             id: transaction.id.clone(),
         })

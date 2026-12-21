@@ -171,6 +171,12 @@
           "run": ["stateful", "--nodes", "3", "--state-partitions", "4", "--fault", "owner-crash", "--inspect-state"]
         },
         {
+          "id": "stateful-3-owner-restart-then-crash",
+          "shard": 17,
+          "budget_minutes": 12,
+          "run": ["stateful", "--nodes", "3", "--fault", "owner-restart-then-crash"]
+        },
+        {
           "id": "alteration-handover",
           "shard": 15,
           "budget_minutes": 12,

@@ -465,6 +465,7 @@ impl Runtime {
             return BranchMetricsMark::default();
         }
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind,
@@ -589,6 +590,7 @@ impl Runtime {
     ) -> Vec<String> {
         let identifier = ModelName::from(ingestor);
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -979,6 +981,7 @@ impl Runtime {
             &identifier,
         )? {
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: domain.clone(),
                 state: RuntimeState::BranchAggregated,
                 kind,
@@ -1385,6 +1388,7 @@ mod tests {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("redis_notifications");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -1457,6 +1461,7 @@ mod tests {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("redis_notifications");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -1564,6 +1569,7 @@ mod tests {
             })
         };
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -1617,6 +1623,7 @@ mod tests {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("redis_notifications");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,

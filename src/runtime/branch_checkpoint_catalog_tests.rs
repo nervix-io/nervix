@@ -34,6 +34,7 @@ fn cataloged(branch: &Option<BranchKey>, lsm: u64) -> CatalogedCheckpoint {
     CatalogedCheckpoint {
         branch: branch.clone(),
         state: state(),
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm,
     }
 }
@@ -65,6 +66,34 @@ fn state_inspection_identity_is_stable_for_updates_and_distinct_for_replacements
     let other = BranchCheckpointCatalog::with_epoch(EPOCH + 1);
     let other = other.register(None, state(), 7);
     assert_ne!(other.inspection_identity(), identity);
+}
+
+#[test]
+fn changing_owner_history_reannounces_idle_branches_at_their_existing_numbers() {
+    let catalog = BranchCheckpointCatalog::with_epoch(EPOCH);
+    let _acme = catalog.register_in_line(
+        tenant("acme"),
+        state(),
+        nervix_models::CheckpointLineage::new(10),
+        50,
+    );
+    let _beta = catalog.register_in_line(
+        tenant("beta"),
+        state(),
+        nervix_models::CheckpointLineage::new(10),
+        2,
+    );
+    let before = catalog.cursor();
+    catalog.advance_lineage(nervix_models::CheckpointLineage::new(11));
+    let (_, page) = page(catalog.changes_after(Some(before), page_of(16)));
+    assert_eq!(page.revised.len(), 2);
+    assert!(
+        page.revised
+            .iter()
+            .all(|entry| entry.lineage == nervix_models::CheckpointLineage::new(11))
+    );
+    assert!(page.revised.iter().any(|entry| entry.lsm == 50));
+    assert!(page.revised.iter().any(|entry| entry.lsm == 2));
 }
 
 #[test]

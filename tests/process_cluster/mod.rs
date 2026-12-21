@@ -1,12 +1,12 @@
-//! Steps that fault one member of a real-process cluster at a time and observe the cluster through
-//! the members that keep running.
+//! Steps that fault real-process cluster members and observe the cluster through the members that
+//! keep running or after the whole cluster restarts.
 //!
 //! Layer: test harness.
 //! - **Owns.** Starting a plain three-process cluster, or a cluster of one or three processes with
 //!   a seeded state snapshot interval, naming its members by role in placeholders, delivering a
 //!   signal to one member and observing how it exited, restarting it from its own database,
-//!   posting HTTP payloads to one member, connecting a named client to one member, and reading
-//!   `DESCRIBE INGESTOR` through the running leader.
+//!   killing and restarting all members together, posting HTTP payloads to one member, connecting
+//!   a named client to one member, and reading placement and `DESCRIBE INGESTOR` through the leader.
 //! - **Depends on.** The real-process cluster fixture, the scenario's placeholders, its named
 //!   clients and its Plexus statement splitting.
 //! - **Must not know.** How the server reacts to a fault; scenarios observe that through the
@@ -17,8 +17,8 @@ use nix::sys::signal::Signal;
 
 use super::*;
 
-/// How long a step reads `DESCRIBE INGESTOR` again while waiting for the lines it expects.
-const DESCRIBE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How long a step waits between reading the cluster's public observations.
+const OBSERVATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 impl ScenarioWorld {
     fn process_cluster(&self) -> &ServerProcessCluster {
@@ -332,34 +332,90 @@ async fn when_server_process_node_restarts(world: &mut ScenarioWorld, node_id: S
         .unwrap_or_else(|error| panic!("server process node '{node_id}' did not rejoin: {error}"));
 }
 
-/// Runs `DESCRIBE INGESTOR` through the running leader until its output holds every line of the
-/// docstring. The leader reads a client ingestor's producer counts from the node that executes it.
-#[then(expr = "within {string} the server process cluster describes ingestor {string} with")]
-async fn then_server_process_cluster_describes_ingestor_with(
+#[when("all server process cluster nodes are killed by SIGKILL")]
+async fn when_all_server_process_cluster_nodes_are_killed(world: &mut ScenarioWorld) {
+    world
+        .process_cluster_mut()
+        .kill_all()
+        .await
+        .unwrap_or_else(|error| {
+            panic!("the server process cluster did not die by SIGKILL: {error}")
+        });
+}
+
+#[when("all server process cluster nodes restart from their existing databases")]
+async fn when_all_server_process_cluster_nodes_restart(world: &mut ScenarioWorld) {
+    world
+        .process_cluster_mut()
+        .restart_all()
+        .await
+        .unwrap_or_else(|error| panic!("the server process cluster did not restart: {error}"));
+}
+
+/// Runs an entity's description through the running leader until the expected observations arrive.
+#[then(expr = "within {string} the server process cluster describes {word} {string} with")]
+async fn then_server_process_cluster_describes_with(
     world: &mut ScenarioWorld,
     within: String,
-    ingestor: String,
+    kind: String,
+    name: String,
     #[step] step: &Step,
 ) {
-    let within = parse_duration_text(&within).expect("the step names a valid duration");
+    let name = expand_placeholders(world, &name);
+    let kind = kind.to_ascii_uppercase();
+    wait_for_process_cluster_observation(world, &within, &format!("DESCRIBE {kind} {name};"), step)
+        .await;
+}
+
+#[then(expr = "within {string} the server process cluster reports status with")]
+async fn then_server_process_cluster_reports_status_with(
+    world: &mut ScenarioWorld,
+    within: String,
+    #[step] step: &Step,
+) {
+    wait_for_process_cluster_observation(world, &within, "SHOW CLUSTER STATUS;", step).await;
+}
+
+#[then(expr = "within {string} the server process cluster describes the cluster with")]
+async fn then_server_process_cluster_describes_the_cluster_with(
+    world: &mut ScenarioWorld,
+    within: String,
+    #[step] step: &Step,
+) {
+    wait_for_process_cluster_observation(world, &within, "DESCRIBE CLUSTER;", step).await;
+}
+
+async fn wait_for_process_cluster_observation(
+    world: &mut ScenarioWorld,
+    within: &str,
+    command: &str,
+    step: &Step,
+) {
+    let within = parse_duration_text(within).expect("the step names a valid duration");
     let expected = expand_placeholders(world, docstring(step));
-    let ingestor = expand_placeholders(world, &ingestor);
-    let command = format!("DESCRIBE INGESTOR {ingestor};");
     let deadline = Instant::now() + within;
     loop {
         nervix_primitives::task::consume_budget().await;
         let described = world
             .process_cluster()
-            .run_commands(&world.domain, &command)
+            .run_commands(&world.domain, command)
             .await;
         let output = match described {
             Ok(output) => output,
-            Err(error) => format!("DESCRIBE failed: {error}"),
+            Err(error) => format!("{command} failed: {error}"),
         };
         let mut missing = Vec::new();
-        for line in expected.lines().map(str::trim) {
-            if !line.is_empty() && !output.contains(line) {
-                missing.push(line.to_string());
+        for expected_line in expected
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            if !output.lines().any(|line| {
+                expected_line
+                    .split(" | ")
+                    .all(|fragment| line.contains(fragment))
+            }) {
+                missing.push(expected_line);
             }
         }
         if missing.is_empty() {
@@ -368,8 +424,8 @@ async fn then_server_process_cluster_describes_ingestor_with(
         }
         assert!(
             Instant::now() < deadline,
-            "DESCRIBE INGESTOR {ingestor} never reported {missing:?}; last output:\n{output}"
+            "{command} never reported {missing:?}; last output:\n{output}"
         );
-        nervix_primitives::time::sleep(DESCRIBE_POLL_INTERVAL).await;
+        nervix_primitives::time::sleep(OBSERVATION_POLL_INTERVAL).await;
     }
 }
