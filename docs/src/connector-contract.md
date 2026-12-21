@@ -1407,9 +1407,13 @@ the bound closes that peer's connection, and the scenario observes the connectio
 the bound while the listener goes on reading its other peers. A silent endpoint accepts connections
 and never answers or reads, a stallable endpoint in front of a dependency stops carrying bytes in
 both directions while its connections stay open, or, armed with a count, cuts the connection that
-carries a client's byte past it as a transfer that breaks partway, the NATS endpoint a scenario controls can go down
-and refuse every reconnection, so a Core NATS client cannot flush, and the HTTP and gRPC receivers
-can hold a response; scenarios stand them where the stall belongs.
+carries a client's byte past it as a transfer that breaks partway, the NATS endpoint a scenario
+controls can go down and refuse every reconnection, so a Core NATS client cannot flush, and the HTTP
+and gRPC receivers can hold a response; scenarios stand them where the stall belongs. A cut resets
+the client and ends the dependency's stream right behind the last forwarded byte, or leaves the
+dependency's side open until the scenario ends, as a client that vanishes does. A scenario that
+expects the forwarded messages at a broker takes the second form: RabbitMQ drops a publish it has
+read but not handled yet when its connection ends.
 
 #### Review checklist
 
