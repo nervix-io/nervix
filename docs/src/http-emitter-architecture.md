@@ -256,7 +256,7 @@ the declared proxy from the shared `HttpClientConfig`, so one `HTTP CLIENT` mean
 transport on both sides, as [HTTP client transport](./connector-contract.md#http-client-transport)
 describes. Both directions also use `RustlsClientConfigProvider` for bundled Mozilla roots, native
 roots, additive CA files and the paired client identity; a missing native CA bundle does not
-prevent constructing either transport. It sees neither graph branches nor upstream ACKs. The [connector chapter's HTTP emitter boundary](./connector-contract.md#emitter-boundary)
+prevent constructing either transport. It sees neither graph branches nor upstream ACKs. The [connector chapter's HTTP request emitter](./connector-contract.md#the-http-request-emitter)
 defines the shared contract and host loop in detail.
 
 One HTTP request is prepared for each eligible source record, even when `COLLECT FOR` or `FLUSH`
