@@ -249,12 +249,21 @@ scenarios = [
 ]
 
 [[capability]]
-capability = "ON RESPONSE"
+capability = "ON RESPONSE <statuses>"
 entity = "HTTP REQUEST INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/http_client_ingestion.feature", scenario = "A poll the ON RESPONSE arms refuse reaches the ingestor's own error arms with its status and body on <cluster_size> nodes" },
   { feature = "tests/features/runtime/http_client_ingestion.feature", scenario = "A poll the ON RESPONSE arms call OK is decoded whatever its status on <cluster_size> nodes" },
   { feature = "tests/features/runtime/http_client_ingestion.feature", scenario = "A poll the ON RESPONSE arms call MISCONFIGURED is shown as misconfigured until the endpoint accepts it on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "ON RESPONSE WHERE JAQ"
+entity = "HTTP REQUEST INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "A poll whose body says it failed raises the service's own code on the ingestor's arms, and one that succeeded is decoded on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "A poll answered with a body <case> raises a <class> error on the ingestor's arms and polls again on schedule on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "A poll whose body the arms call <outcome> shows the service's own code and polls again on <cluster_size> nodes" },
 ]
 
 [[capability]]
@@ -2683,6 +2692,7 @@ entity = "HTTP REQUEST EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/http_emitter_responses.feature", scenario = "HTTP terminal response <status> rejects only its record" },
   { feature = "tests/features/runtime/emitter_give_up.feature", scenario = "An HTTP emitter that cannot reach its destination for longer than GIVE UP AFTER fails exactly the rows it did not deliver" },
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "A record given up on carries the code its answers' bodies named on <cluster_size> nodes" },
 ]
 
 [[capability]]
@@ -2803,10 +2813,27 @@ scenarios = [
 ]
 
 [[capability]]
-capability = "ON RESPONSE"
+capability = "ON RESPONSE <statuses>"
 entity = "HTTP REQUEST EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/http_emitter_responses.feature", scenario = "A status the ON RESPONSE arms call OK delivers its record" },
   { feature = "tests/features/runtime/http_emitter_responses.feature", scenario = "A status the ON RESPONSE arms refuse rejects only its record" },
   { feature = "tests/features/runtime/http_emitter_responses.feature", scenario = "A status the ON RESPONSE arms call <outcome> keeps its record until the endpoint accepts it" },
+]
+
+[[capability]]
+capability = "ON RESPONSE WHERE JAQ"
+entity = "HTTP REQUEST EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "An answer whose body says the request failed refuses its record with the service's own code on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "An answer whose body the arms call <outcome> keeps its record and shows the service's own code on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "An answer whose body is <case> refuses its record as <class> on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "The arms test a <format> body on <cluster_size> nodes" },
+]
+
+[[capability]]
+capability = "STALLED PEER idle_timeout_ms"
+entity = "HTTP REQUEST EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/http_response_bodies.feature", scenario = "An HTTP emitter whose endpoint falls silent partway through the body its arms read is reported within idle_timeout_ms on <cluster_size> nodes" },
 ]

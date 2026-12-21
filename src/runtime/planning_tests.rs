@@ -280,7 +280,7 @@ fn eager_binding_prepares_every_processor_family_before_publication() {
             resource_version: 1,
             file: "models/score.onnx".to_string(),
             working_memory: nervix_models::InferencerWorkingMemory::Released,
-            inputs: vec![InferencerTensorMapping {
+            inputs: vec![crate::registry::InferencerMessageInputPlan {
                 tensor: "features".to_string(),
                 schema: inferencer_tensor_schema(nonzero!(2u32)),
                 expression: expression("input.vector"),
@@ -1133,7 +1133,7 @@ fn inferencer_input_mappings_compile_when_template_is_materialized() {
             resource_version: 1,
             file: "models/fraud.onnx".to_string(),
             working_memory: nervix_models::InferencerWorkingMemory::Released,
-            inputs: vec![InferencerTensorMapping {
+            inputs: vec![crate::registry::InferencerMessageInputPlan {
                 tensor: "features".to_string(),
                 schema: inferencer_tensor_schema(nonzero!(2u32)),
                 expression: nervix_plexus::parse_expression("input.missing")
@@ -1572,9 +1572,11 @@ fn parametrized_node_specs_capture_inferencer_as_branch_node() {
                     inputs: vec![InferencerTensorMapping {
                         tensor: "features".to_string(),
                         schema: inferencer_tensor_schema(nonzero!(2u32)),
-                        expression: expression("input.vector"),
+                        source: nervix_models::InferencerInputSource::Expression(expression(
+                            "input.vector",
+                        )),
                     }],
-                    state: Vec::new(),
+                    state: None,
                     output_schema: vec![InferencerTensorDeclaration {
                         tensor: "score".to_string(),
                         schema: inferencer_tensor_schema(nonzero!(1u32)),

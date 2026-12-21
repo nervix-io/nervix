@@ -65,7 +65,7 @@ Nervix classifies each directed hop before applying its effective policy:
 | Hop class | Correspondence | Applicable policies |
 | --- | --- | --- |
 | `identity` | Both sides are single, or their partition structures correspond index for index. An intake declared `INSTANCES PER TRANSPORT PARTITION` maps instance `p` to relay partition `p`, and so does an emitter declared `INSTANCES PER PARTITION` from each input relay. | All four policies. |
-| `fiber` | A declared mapping determines the destination unit without inspecting a record. A partitioned relay feeding a single emitter maps every partition to that emitter, and an input relay feeding an emitter declared `INSTANCES n` maps partition `p` to instance `p mod n`. | All four policies, applied to each fiber. |
+| `fiber` | A declared mapping determines the destination unit without inspecting a record. A relay whose parametrizer has several partitions, or inherits its count, feeding a single emitter maps every partition to that emitter, and an input relay feeding an emitter declared `INSTANCES n` maps partition `p` to instance `p mod n`. | All four policies, applied to each fiber. |
 | `single↔many` | One side has one unit and the other has several, without an identity or fiber contract. | `NEUTRAL` and `SUGGEST SEPARATION`. |
 | `data-dependent` | The unit reached depends on record data or competing consumption. Examples are a competing-consumer ingestor feeding partitions and a reingestor's output into another parametrizer's partitions. | `NEUTRAL` only. |
 
@@ -78,6 +78,12 @@ Validation uses the winning policy after rank resolution. A stronger `NEUTRAL` r
 carve an inapplicable hop out of a broader requirement. A refusal names the hop and its class.
 Every candidate graph is checked, including changes to instancing, parametrizer partitions,
 parametrization and routes. An alteration cannot silently invalidate an existing placement rule.
+
+A hop's class follows from the declarations alone. A parametrizer declared `PARTITIONS INHERITED`
+counts as several partitions while it awaits its sources' transport partitions and under every count
+observed later, one included; `PARTITIONS n INHERITED` counts as its `n`. Observing a count, or a
+change to it, therefore never changes which policies a hop admits, and a rule that validated when it
+was committed stays valid.
 
 ## Defining A Domain-Wide Rule
 
@@ -165,11 +171,16 @@ requirement between every captured node.
 Placement follows the relationships that can deliver messages or state:
 
 - normal output routes;
-- message-error routes;
 - correlation-timeout routes;
 - generator feeds; and
 - materialized-state dependencies, directed from the relay to each reader
   that declares `USING MATERIALIZED STATE`.
+
+A route from a graph node's error arms to its error relay is not a placement hop. No rule covers it,
+a domain-wide rule included, a corridor never runs through it, and inspection lists no class for
+it. A rule from an ingestor to an emitter therefore leaves out the relay the emitter's error arms
+write to. An error relay takes part in a rule only through its other hops, such as a processor that
+reads it, and is otherwise placed by the scheduler's ordinary heuristics.
 
 Relays are corridor members. A producer-to-relay or relay-to-consumer relationship is one placement
 hop. A domain-wide rule covers both independently, and a corridor captures relay nodes between
@@ -429,7 +440,9 @@ appears as `kind=lookup` and a `RELAY` member as `kind=relay`.
 A relocation in a running domain that moves at least one execution unit is a planned ownership change
 and executes as one unit, one hold, one commit: the hold gates exactly the relays the plan lists,
 every moved execution unit drains its admitted work, one schedule write assigns the whole selection to the
-destination, and the gates open once the destination has activated the revision. The unit is
+destination, and the gates open once the destination has activated the revision. A moved ingestor
+has drained once every record it read is finished, so each cluster node that can hold one of them
+delivers it early, whatever its `COLLECT FOR` or `FLUSH EACH` cadence. The unit is
 atomic, because the plan is what you inspected and approved; a unit containing a runtime node that
 cannot drain is excluded with a narrower selection or `IGNORE PREFERENCES`, or the stall is
 resolved and the statement retried. See
@@ -560,7 +573,10 @@ hard requirements it also reports the colocation group and its current host clus
 `DESCRIBE DOMAIN` reports named rules, their domain-wide or corridor scope, the per-hop classes and
 effective policies, and every effective colocation group. Each group includes its exact unit
 members, host cluster node, and the effective hard bonds holding it together. Use those relationships to diagnose why a runtime node remains
-in a larger group after a carve-out.
+in a larger group after a carve-out. Inspection reads the validated graph, in which a graph node of
+an inherited parametrizer has no units: it reports that node's hops, classes and effective
+policies, and no group lists its units. `SHOW CLUSTER STATUS` shows where those units run once the
+transport partitions are observed.
 
 `SHOW CLUSTER STATUS` provides the complete scheduled-owner view when you need to compare placement
 with other runtime nodes outside hard colocation groups. [Observing Node

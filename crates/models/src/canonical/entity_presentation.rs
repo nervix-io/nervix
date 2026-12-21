@@ -107,17 +107,31 @@ impl PayloadOption {
 
 #[derive(Debug, Clone)]
 enum PresentedOption {
+    /// The value the statement writes after the option's keywords.
     Written(String),
+    /// The option as the statement writes it, its keywords included: one whose value opens with
+    /// clauses of its own before them.
+    WrittenInFull(String),
     Default(&'static str),
     Payload(PayloadOption),
 }
 
 impl PresentedOption {
-    fn value(&self) -> String {
+    /// The option in full, opened by `keywords` where its text does not already hold them.
+    fn text(&self, keywords: &str) -> String {
         match self {
-            Self::Written(value) => value.clone(),
-            Self::Default(value) => (*value).to_owned(),
-            Self::Payload(value) => value.value(),
+            Self::Written(value) => format!("{keywords} {value}"),
+            Self::WrittenInFull(text) => text.clone(),
+            Self::Default(value) => format!("{keywords} {value}"),
+            Self::Payload(value) => format!("{keywords} {}", value.value()),
+        }
+    }
+
+    /// Whether the entity's body writes the option before its mode.
+    fn is_written_in_body(&self) -> bool {
+        match self {
+            Self::Written(_) | Self::WrittenInFull(_) => true,
+            Self::Default(_) | Self::Payload(_) => false,
         }
     }
 }
@@ -203,6 +217,16 @@ impl EntityPresentation {
             .insert(declaration.keywords, PresentedOption::Written(value));
     }
 
+    /// The `ON RESPONSE` option of an HTTP request: its arms, after the clauses that say how they
+    /// read a body where one tests it.
+    fn response_arms(&mut self, responses: &crate::HttpResponseRules) {
+        let declaration = self.declaration(crate::HTTP_RESPONSE_ARM_CLAUSE);
+        self.options.insert(
+            declaration.keywords,
+            PresentedOption::WrittenInFull(responses.to_canonical_plexus()),
+        );
+    }
+
     fn defaulted_option(&mut self, keywords: &str, value: String) {
         let declaration = self.declaration(keywords);
         let presentation = match declaration.presence {
@@ -258,7 +282,7 @@ impl EntityPresentation {
         let mut options = Vec::new();
         for declaration in self.boundary.options() {
             if let Some(option) = self.options.get(declaration.keywords) {
-                options.push(format!("{} {}", declaration.keywords, option.value()));
+                options.push(option.text(declaration.keywords));
             }
         }
         if let Some(conflict) = &self.conflict {
@@ -317,8 +341,10 @@ impl EntityPresentation {
             words.push(locator.clone());
         }
         for declaration in self.boundary.options() {
-            if let Some(PresentedOption::Written(value)) = self.options.get(declaration.keywords) {
-                words.push(format!("{} {value}", declaration.keywords));
+            if let Some(option) = self.options.get(declaration.keywords)
+                && option.is_written_in_body()
+            {
+                words.push(option.text(declaration.keywords));
             }
         }
         words.join(" ")
@@ -489,10 +515,7 @@ impl IngestorPresentationModel for HttpRequestIngestor {
             "MAX BODY SIZE",
             self.max_body_size.map(|limit| limit.to_string()),
         );
-        presentation.written_option(
-            crate::HTTP_RESPONSE_ARM_CLAUSE,
-            self.responses.option_value(),
-        );
+        presentation.response_arms(&self.responses);
         presentation.written_option("EVERY", duration_literal(self.every.as_nanos()));
         presentation
     }
@@ -692,10 +715,7 @@ impl EmitterEntity {
                     presentation
                         .written_option("HEADERS", request_headers_to_plexus(&entity.headers));
                 }
-                presentation.written_option(
-                    crate::HTTP_RESPONSE_ARM_CLAUSE,
-                    entity.responses.option_value(),
-                );
+                presentation.response_arms(&entity.responses);
             }
             Self::Kafka(KafkaEmitter::Topic(entity)) => {
                 presentation.external_locator(entity.topic.as_str())

@@ -3,8 +3,8 @@
 //! Layer: language.
 //!
 //! - **Owns.** The body of a `PULSAR TOPIC` ingestor: its client, topic, subscription with who
-//!   owns it and the type it reads as, instances, delivery mode and quiesce mode, and the delivery
-//!   modes a Pulsar subscription offers.
+//!   owns it and the type it reads as, instances read after the type they depend on, delivery mode
+//!   and quiesce mode, and the delivery modes a Pulsar subscription offers.
 //! - **Depends on.** The shared ingestor clauses and the Pulsar vocabulary.
 //! - **Must not know.** The Pulsar driver or how a subscription is acknowledged, verified or
 //!   removed at run time.
@@ -22,35 +22,48 @@ use nervix_models::{
 };
 
 use super::delivery::{
-    NamedDelivery, ParallelAck, SequentialAck, ack_parallel, ack_sequential, no_ack,
-    optional_instances, rate_limits_after, start_position, suspend_only_quiesce_clause,
+    ChosenBeforeInstances, NamedDelivery, ParallelAck, SequentialAck, ack_parallel, ack_sequential,
+    no_ack, optional_instances_after, rate_limits_after, start_position,
+    suspend_only_quiesce_clause,
 };
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{ParseError, client_ref, external_name, kw, kw_phrase3},
 };
 
-/// `FROM <client> TOPIC '<topic>' SUBSCRIPTION '<subscription>'
-/// (OWNED BY INGESTOR START AT EARLIEST|LATEST)|PROVISIONED
-/// TYPE SHARED|KEY_SHARED|FAILOVER|EXCLUSIVE [INSTANCES <n>] MODE … ON QUIESCE SUSPEND`.
 impl NamedDelivery for PulsarIngestMode {
     fn delivery_kind(&self) -> IngestDeliveryKind {
         self.acknowledgement().kind()
     }
 }
 
+/// The subscription's type decides whether a fixed count above one can follow, as the
+/// `PULSAR TOPIC` declaration requires.
+impl ChosenBeforeInstances for PulsarSubscription {
+    fn chosen(&self, option: &str) -> Option<&'static str> {
+        PulsarTopicIngestor::subscription_choice(self, option)
+    }
+}
+
+/// `FROM <client> TOPIC '<topic>' SUBSCRIPTION '<subscription>'
+/// (OWNED BY INGESTOR START AT EARLIEST|LATEST)|PROVISIONED
+/// TYPE SHARED|KEY_SHARED|FAILOVER|EXCLUSIVE
+/// [INSTANCES <n> | INSTANCES PER TRANSPORT PARTITION] MODE … ON QUIESCE SUSPEND`, with a count
+/// above one only after `TYPE SHARED` or `TYPE KEY_SHARED`.
 pub(super) fn topic_body<'src>()
 -> impl Parser<'src, &'src [Token], PulsarTopicIngestor, extra::Err<ParseError<'src>>> + Clone {
     client_ref()
         .then_ignore(kw(Identifier::Topic))
         .then(external_name::<PulsarTopicName>())
-        .then(subscription())
-        .then(optional_instances::<PulsarTopicIngestor>())
+        .then(subscription().then_with_ctx(optional_instances_after::<
+            PulsarTopicIngestor,
+            PulsarSubscription,
+        >()))
         .then_ignore(kw(Identifier::Mode))
         .then(mode().then_with_ctx(rate_limits_after::<PulsarTopicIngestor, PulsarIngestMode>()))
         .then(suspend_only_quiesce_clause())
         .map(
-            |(((((client, topic), subscription), instances), (mode, rate_limits)), quiesce)| {
+            |((((client, topic), (subscription, instances)), (mode, rate_limits)), quiesce)| {
                 PulsarTopicIngestor {
                     client,
                     topic,
@@ -512,6 +525,188 @@ mod subscription_type_tests {
             &TYPES,
         );
         assert_offers_exactly("ALTER PULSAR TOPIC INGESTOR events SET TYPE ", &TYPES);
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        harness,
+        reason = "tests current Pulsar instance counts beside each subscription type through the \
+                  composed grammar"
+    )
+)]
+mod instances_tests {
+    //! Layer: test harness.
+    //! - **Owns.** Instance counts and the transport-partition form read, offered and refused
+    //!   beside each subscription type, as the `PULSAR TOPIC` declaration states them.
+    //! - **Depends on.** The composed statement parser and its conformance checks.
+    //! - **Must not know.** Driver options, broker state or how instances are scheduled.
+    use std::num::NonZeroU64;
+
+    use meticulous::OptionExt as _;
+    use nervix_models::{
+        IngestorEntity, IngestorInput, IngestorInstances, Model, PulsarIngestor,
+        PulsarTopicIngestor,
+    };
+    use rstest::rstest;
+
+    use crate::{
+        conformance_support::{assert_offers_exactly, created_model},
+        ingestor::suggest_create_ingestor,
+        parser_support::ParseFromSourceError,
+        statement::parse_statement,
+    };
+
+    /// Every statement below up to its subscription's type.
+    const HEAD: &str = "CREATE PULSAR TOPIC INGESTOR intake FROM pulsar_main TOPIC 'orders' \
+                        SUBSCRIPTION 'readers' PROVISIONED";
+
+    /// A replaced source, up to its subscription's type.
+    const REPLACED: &str = "ALTER PULSAR TOPIC INGESTOR intake SET FROM pulsar_main TOPIC \
+                            'orders' SUBSCRIPTION 'readers' PROVISIONED";
+
+    /// A `PULSAR TOPIC` ingestor statement whose subscription reads as `kind`, writing `instances`
+    /// in full or nothing for its instances.
+    fn statement(kind: &str, instances: &str) -> String {
+        format!(
+            "{HEAD} TYPE {kind} {instances} MODE NO ACK ON QUIESCE SUSPEND DECODE USING \
+             event_codec TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;"
+        )
+    }
+
+    /// The instances of the Pulsar topic source `statement` creates.
+    fn created_instances(statement: &str) -> IngestorInstances {
+        let Some(Model::Ingestor(ingestor)) = created_model(statement) else {
+            panic!("the composed grammar accepts the statement: {statement}");
+        };
+        let IngestorInput::Transport(input) = ingestor.input else {
+            panic!("the PULSAR TOPIC head names a transport");
+        };
+        let IngestorEntity::Pulsar(PulsarIngestor::Topic(PulsarTopicIngestor {
+            instances, ..
+        })) = input.source
+        else {
+            panic!("the PULSAR TOPIC head constructs the Pulsar topic Model");
+        };
+        instances
+    }
+
+    /// The diagnostics the grammar refuses `source` with, each with the text it underlines.
+    fn refusals(source: &str) -> Vec<(String, String)> {
+        let error = parse_statement(source).expect_err("the grammar refuses the statement");
+        let ParseFromSourceError::Parse { diagnostics, .. } = error.current_context() else {
+            panic!("expected a parse refusal, got {error:?}");
+        };
+        let mut refusals = Vec::new();
+        for diagnostic in diagnostics {
+            refusals.push((
+                diagnostic.message.clone(),
+                source[diagnostic.span.clone()].to_owned(),
+            ));
+        }
+        refusals
+    }
+
+    /// A type that more than one consumer reads takes any count, so completion offers a count
+    /// beside the transport-partition form. A type that reads through one consumer fits one
+    /// instance, which a statement leaves out, or the transport-partition form, so completion
+    /// offers that form alone, on a new statement and on a replaced source alike.
+    #[rstest]
+    #[case::shared("SHARED", &["PER TRANSPORT PARTITION", "instance_count"])]
+    #[case::key_shared("KEY_SHARED", &["PER TRANSPORT PARTITION", "instance_count"])]
+    #[case::failover("FAILOVER", &["PER TRANSPORT PARTITION"])]
+    #[case::exclusive("EXCLUSIVE", &["PER TRANSPORT PARTITION"])]
+    fn completion_offers_a_count_only_after_a_type_several_consumers_read(
+        #[case] kind: &str,
+        #[case] forms: &[&str],
+    ) {
+        assert_offers_exactly(&format!("{HEAD} TYPE {kind} INSTANCES "), forms);
+        assert_offers_exactly(&format!("{REPLACED} TYPE {kind} INSTANCES "), forms);
+    }
+
+    /// A partial word reopens the transport-partition form after every type, on the statement
+    /// grammar and on the ingestor grammar that reads the partial word again.
+    #[rstest]
+    #[case::shared("SHARED")]
+    #[case::key_shared("KEY_SHARED")]
+    #[case::failover("FAILOVER")]
+    #[case::exclusive("EXCLUSIVE")]
+    fn a_partial_word_reopens_the_transport_partition_form_after_every_type(#[case] kind: &str) {
+        let partial = format!("{HEAD} TYPE {kind} INSTANCES P");
+        assert_offers_exactly(&partial, &["PER TRANSPORT PARTITION"]);
+        let offered = suggest_create_ingestor(&partial, partial.len());
+        assert!(
+            offered
+                .iter()
+                .any(|suggestion| suggestion == "PER TRANSPORT PARTITION"),
+            "{offered:?}"
+        );
+    }
+
+    /// Written after a type that reads through one consumer, a count above one is refused by the
+    /// grammar, which names the entity, the count, the types a count above one needs and the type
+    /// the statement writes, and underlines the clause. The same holds on a replaced source.
+    #[rstest]
+    #[case::failover_two("FAILOVER", 2)]
+    #[case::failover_three("FAILOVER", 3)]
+    #[case::exclusive_two("EXCLUSIVE", 2)]
+    #[case::exclusive_large("EXCLUSIVE", u64::MAX)]
+    fn a_count_above_one_after_a_single_consumer_type_is_refused_naming_both_clauses(
+        #[case] kind: &str,
+        #[case] count: u64,
+    ) {
+        let expected = format!(
+            "PULSAR TOPIC ingestors write INSTANCES {count} only with TYPE SHARED or KEY_SHARED; \
+             the statement writes TYPE {kind}"
+        );
+        let clause = format!("INSTANCES {count}");
+        for written in [clause.clone(), clause.to_ascii_lowercase()] {
+            let source = statement(kind, &written);
+            let refusals = refusals(&source);
+            assert!(
+                refusals.contains(&(expected.clone(), written.clone())),
+                "{refusals:?}"
+            );
+        }
+        let replaced = format!(
+            "{REPLACED} TYPE {kind} {clause} MODE NO ACK ON QUIESCE SUSPEND DECODE USING \
+             event_codec;"
+        );
+        let refusals = refusals(&replaced);
+        assert!(refusals.contains(&(expected, clause)), "{refusals:?}");
+    }
+
+    /// One instance, written or left out, and the transport-partition form fit every type; any
+    /// count fits a type that more than one consumer reads.
+    #[rstest]
+    #[case::shared("SHARED", true)]
+    #[case::key_shared("KEY_SHARED", true)]
+    #[case::failover("FAILOVER", false)]
+    #[case::exclusive("EXCLUSIVE", false)]
+    fn one_instance_and_the_transport_partition_form_fit_every_type(
+        #[case] kind: &str,
+        #[case] several: bool,
+    ) {
+        assert_eq!(
+            created_instances(&statement(kind, "")),
+            IngestorInstances::ONE
+        );
+        assert_eq!(
+            created_instances(&statement(kind, "INSTANCES 1")),
+            IngestorInstances::ONE
+        );
+        assert_eq!(
+            created_instances(&statement(kind, "INSTANCES PER TRANSPORT PARTITION")),
+            IngestorInstances::PerTransportPartition
+        );
+        if several {
+            assert_eq!(
+                created_instances(&statement(kind, "INSTANCES 3")),
+                IngestorInstances::Count(NonZeroU64::new(3).assured("three is positive"))
+            );
+        }
     }
 }
 

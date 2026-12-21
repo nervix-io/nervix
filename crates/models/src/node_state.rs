@@ -251,7 +251,7 @@ impl OwnershipStateComponent {
             // An inferencer carries tensors only between the `STATE` inputs and outputs it
             // declares.
             Self::Inferencer => {
-                matches!(model, Model::Inferencer(inferencer) if !inferencer.state.is_empty())
+                matches!(model, Model::Inferencer(inferencer) if inferencer.state.is_some())
             }
             // Messages wait only for a `REQUIRED WAIT` among the materialized state a graph node
             // reads.

@@ -18,7 +18,7 @@
 use std::{collections::BTreeMap, io};
 
 use imbl::OrdSet;
-use nervix_models::Timestamp;
+use nervix_models::{DomainName, Timestamp};
 use nervix_primitives::sync::Arc;
 
 use crate::{
@@ -182,6 +182,14 @@ impl TransactionRecords {
     /// The transactions whose commit is in progress, in id order.
     pub(crate) fn committing(&self) -> Vec<String> {
         self.committing.iter().cloned().collect()
+    }
+
+    pub(crate) fn has_uncommitted_step_in(&self, domain: &DomainName) -> bool {
+        self.committing
+            .iter()
+            .filter_map(|id| self.entries.get(id))
+            .filter(|transaction| &transaction.domain == domain)
+            .any(ReplicatedTransaction::has_uncommitted_step)
     }
 
     /// The finished transactions that finished at or before `finished_before`, earliest first.

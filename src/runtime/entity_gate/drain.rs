@@ -21,6 +21,7 @@ use futures_util::stream::FuturesUnordered;
 use nervix_interconnect::{EntityDrainRequest, RemoteOperationFailure, RemoteOperationSubject};
 
 use super::*;
+use crate::runtime_drain_count::DrainCountObserver;
 
 #[derive(Default)]
 struct DrainOwners {
@@ -34,21 +35,46 @@ struct DrainMotion {
     node_work: usize,
     acknowledgements: usize,
     relay_transit: Vec<(u64, u64)>,
+    /// How often work entered a buffer of the held units that a force flush releases while the
+    /// drain observed them, which only rises.
+    buffered_admissions: u64,
 }
 
 impl DrainMotion {
     fn progressed_since(&self, before: &Self) -> bool {
         // The flush itself briefly counts as node work. A rise in that count alone cannot
         // drive another flush. Work handed on through relays, completed ACKs, and a fall in
-        // retained work can leave another participant with work that needs flushing.
+        // retained work can leave another participant with work that needs flushing. So can work
+        // that entered a buffer after the buffer's flush ran, such as a batch an ingestor hands
+        // its route, which leaves every count where it was.
         self.relay_batches != before.relay_batches
             || self.node_work < before.node_work
             || self.acknowledgements < before.acknowledgements
             || self.relay_transit != before.relay_transit
+            || self.buffered_admissions != before.buffered_admissions
     }
 }
 
 impl DrainOwners {
+    /// Registers with every count the drain for `purpose` reads, and with the count on which a unit
+    /// announces work that enters one of its buffers.
+    fn observe(&self, purpose: EntityGatePurpose) -> Vec<DrainCountObserver<'_>> {
+        let mut counts = Vec::new();
+        for counters in &self.counters {
+            counts.push(counters.drain_count(purpose).observe());
+            if !purpose.keeps_parked_work() {
+                counts.push(counters.admitted_count().observe());
+            }
+        }
+        for roots in &self.roots {
+            counts.push(roots.drain_count(purpose.keeps_parked_work()).observe());
+        }
+        for relay in &self.relays {
+            counts.push(relay.transit().drain_count().observe());
+        }
+        counts
+    }
+
     fn motion(&self, status: &EntityDrainStatus) -> DrainMotion {
         let obligations: usize = self
             .counters
@@ -68,6 +94,11 @@ impl DrainOwners {
                 .iter()
                 .map(|relay| relay.transit().drain_progress())
                 .collect(),
+            buffered_admissions: self
+                .counters
+                .iter()
+                .map(|counter| counter.buffered_admissions())
+                .sum(),
         }
     }
 }
@@ -145,23 +176,7 @@ impl Runtime {
                 .map(|flushes| flushes.observe_completions());
             let owners = self.entity_drain_owners(scope);
             let mut last_flush = None;
-            let counts = owners
-                .counters
-                .iter()
-                .map(|counter| counter.drain_count(purpose).observe())
-                .chain(
-                    owners
-                        .roots
-                        .iter()
-                        .map(|root| root.drain_count(purpose.keeps_parked_work()).observe()),
-                )
-                .chain(
-                    owners
-                        .relays
-                        .iter()
-                        .map(|relay| relay.transit().drain_count().observe()),
-                )
-                .collect::<Vec<_>>();
+            let counts = owners.observe(purpose);
             let consumer_releases = owners
                 .relays
                 .iter()
