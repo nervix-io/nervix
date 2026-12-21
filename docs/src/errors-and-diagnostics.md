@@ -603,10 +603,12 @@ reported as a typed `ConstructionAlterationError` beneath the alteration's own c
 the route's relay for an ingestor. An emitter's `SET ON CONFLICT` keeps the destination's typed
 conflict-clause error beneath a context naming its entity, since the clause is checked against the
 stored `VALUES` mapping where the alteration applies.
-A Pulsar subscription `TYPE` that reads through one consumer with more than one instance is the
-registry's typed `ConnectorDeclarationIssue::PulsarSingleConsumerType`, which `CREATE` and every
-alteration reach through the same ingestor validation, so `SET TYPE` and `SET FROM` also leave the
-stored definition unchanged.
+A fixed count above one beside a Pulsar subscription `TYPE` that reads through one consumer is the
+vocabulary's typed `UnmetInstancingRequirement`, which names the entity, the count, the types the
+`PULSAR TOPIC` declaration requires for it and the type the statement writes. The grammar raises it
+on a statement it reads whole, a `CREATE` or a `SET FROM`, and the registry raises it beneath
+`IngestorInstancingError::Requirement` for an alteration of one part, such as `SET TYPE`, so every
+alteration leaves the stored definition unchanged.
 An input, route, or dependency operation
 that junctions, deduplicators, reorderers, and reingestors share is reported in the altered
 processor's own error where it is detected, so the report begins at the failure rather than at a
@@ -2184,10 +2186,13 @@ and code site. It preserves the `ort::logging` tracing target and the `ort` span
 location. Native diagnostic text may contain tensor values, so it never enters the log, including
 under trace logging; this projection applies to model inspection and both execution modes.
 
-Stateful inferencer validation names the inferencer and offending port when a declaration repeats
-a port, uses a non-fixed state axis, mixes `BATCH` with `STATE`, or supplies an `INITIAL` expression
-that reads fields, is nondeterministic, or has the wrong type, shape or nullability. Model binding
-validation checks both ports of each state pair and requires complete input and output coverage.
+Stateful inferencer validation names the inferencer and the offending field or port when the state
+schema is missing or declares an `OPTIONAL` or non-`F32` field, when `INITIALIZE` or `SAVE` leaves
+a field unset, sets one twice or names one the schema does not declare, when a field is read by no
+model input or by several, when a declared port's tensor type differs from its field's, when a
+declaration repeats a port or mixes `BATCH` with state, or when an `INITIALIZE` value reads fields,
+is nondeterministic, or has the wrong type, shape or nullability. Model binding validation checks
+every state port against the model and requires complete input and output coverage.
 These are configuration refusals before activation.
 
 Every inferencer runs its model at admission. It offers its own failures to its own error arms,
@@ -4679,7 +4684,10 @@ different unit identity. A WASM reset whose selected local unit has no superviso
 `UnitUnavailable` with that unit; cleanup still reaches the other selected units and owners.
 
 The registry owns typed `IngestorInstancingError` causes for unsupported instancing, missing or
-different construction partition structures and Kafka's required domain-offset mode. The
+different construction partition structures, and an instancing form written without the option
+choices its entity declares the form needs, such as Kafka's domain-owned offsets for
+`INSTANCES PER TRANSPORT PARTITION` or a Pulsar subscription type that more than one consumer reads
+for a fixed count above one. The
 surrounding report identifies the domain and ingestor. Correct the declaration before activation.
 A count change uses the ownership-handoff preparation boundary to preserve the offset lifetime.
 Start planning separately validates the complete resolved unit declaration.

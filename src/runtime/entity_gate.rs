@@ -596,13 +596,16 @@ pub(super) struct NodeQuiesceCounters {
     /// The relay queues the node's tasks read. A queued batch is none of the node's work until the
     /// node takes it, and only the drain of a planned move tells one reader's backlog from another's.
     inputs: QuiesceInputs,
-    /// How often work entered a buffer of this node that a force flush releases while a drain
-    /// observed this node's admitted work: a route's flush buffer, or what a processor collects or
-    /// buffers for its routes. It only rises, and a drain that releases work with force flushes
-    /// compares it across its flushes: work that arrived after its flush ran waits for another
-    /// one, even when its arrival left every count of work where it was, as a batch an ingestor
-    /// handed its route or a batch its relay handed a processor that had already taken the flush
-    /// does. Work that arrived before the drain registered is in the work its first reading holds.
+    /// How often work arrived where this node keeps it until a force flush releases it, while a
+    /// drain observed this node's admitted work: when it entered a route's flush buffer, or what a
+    /// processor collects or buffers for its routes, and when a batch the node took in from a relay
+    /// left the node's hands. The second shows what no buffer here announces: a batch a reingestor
+    /// or an emitter collects, the messages an emitter counts apart, and a row a WASM guest keeps.
+    /// It only rises, and a drain that releases work with force flushes compares it across its
+    /// flushes: work that arrived after its flush ran waits for another one, even when its arrival
+    /// left every count of work where it was, as a batch an ingestor handed its route or a batch its
+    /// relay handed a processor that had already taken the flush does. Work that arrived before the
+    /// drain registered is in the work its first reading holds.
     buffered_admissions: AtomicU64,
 }
 
@@ -665,8 +668,8 @@ impl NodeQuiesceCounters {
         self.force_flushes.load(Ordering::Acquire)
     }
 
-    /// How often work entered a buffer of this node that a force flush releases while a drain
-    /// observed this node's admitted work.
+    /// How often work arrived where this node keeps it until a force flush releases it, while a
+    /// drain observed this node's admitted work.
     pub(super) fn buffered_admissions(&self) -> u64 {
         self.buffered_admissions.load(Ordering::Relaxed)
     }
@@ -723,6 +726,16 @@ impl NodeQuiesceCounters {
     pub(super) fn withdraw_admitted(&self, items: usize) {
         self.admitted.subtract(items);
         self.outstanding.subtract(items);
+    }
+
+    /// Withdraws one batch this node took in from a relay, once the node has put what it keeps of the
+    /// batch where a force flush finds it. While a drain observes this node's admitted work, that
+    /// counts in [`Self::buffered_admissions`] and wakes the drain like an entry in a buffer: no
+    /// count shows a row a WASM guest keeps, and an emitter counts its messages apart.
+    fn withdraw_taken_in(&self) {
+        self.admitted
+            .subtract_announced(1, &self.buffered_admissions);
+        self.outstanding.subtract(1);
     }
 
     /// Parks `items` of admitted work on required materialized state, which leaves the node
@@ -819,6 +832,9 @@ impl NodeQuiesceCounters {
 pub(super) struct NodeQuiesceWorkGuard {
     pub(super) counters: Arc<NodeQuiesceCounters>,
     pub(super) required_materialized_wait: bool,
+    /// Whether the work is a batch the node took in from a relay, so that the end of this guard is
+    /// the batch's arrival in whatever the node keeps until a flush.
+    taken_in: bool,
 }
 
 impl NodeQuiesceWorkGuard {
@@ -827,7 +843,14 @@ impl NodeQuiesceWorkGuard {
         Self {
             counters,
             required_materialized_wait: false,
+            taken_in: false,
         }
+    }
+
+    /// The same work, which is a batch the node took in from a relay.
+    pub(super) fn for_taken_in_batch(mut self) -> Self {
+        self.taken_in = true;
+        self
     }
 
     pub(super) fn park_for_required_materialized_state(&mut self) {
@@ -851,6 +874,10 @@ impl Drop for NodeQuiesceWorkGuard {
     fn drop(&mut self) {
         if self.required_materialized_wait {
             self.counters.withdraw_parked(1);
+            return;
+        }
+        if self.taken_in {
+            self.counters.withdraw_taken_in();
             return;
         }
         self.counters.withdraw_admitted(1);

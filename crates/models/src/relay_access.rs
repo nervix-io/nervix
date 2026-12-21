@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** For every kind of Model, the relays whose rows its node reads, the relays whose
 //!   materialized state it reads and the relays it writes rows into, with how it reads or writes
-//!   each and whose rows it carries there.
+//!   each, whose rows it carries there and what becomes of the acknowledgement those rows carry.
 //! - **Depends on.** The Models and the clauses of them that name a relay.
 //! - **Must not know.** How a graph is built, held, stopped, placed or executed from the answer.
 //!
@@ -23,7 +23,7 @@
 )]
 
 use crate::{
-    CorrelationTimeoutAction, CorrelationTimeoutPolicy, CreateClientAzureBlob,
+    AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CreateClientAzureBlob,
     CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
     CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
     CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
@@ -42,12 +42,51 @@ use crate::{
 pub struct RelayAccess<'model> {
     /// The relays whose rows the node reads, in written order, a correlator's left side first.
     pub record_inputs: Vec<&'model RelayName>,
+    /// What the node does with the acknowledgement of the rows it reads.
+    pub acknowledgement: RowAcknowledgement,
     /// The relays whose materialized state the node reads, in written order. State is resolved by
     /// key rather than delivered, so a read of it carries no rows.
     pub state_reads: Vec<RelayStateRead<'model>>,
     /// Every way the node writes rows into a relay. A relay it writes in several ways is listed
     /// once for each.
     pub writes: Vec<RelayWrite<'model>>,
+}
+
+/// What a node does with the acknowledgement of the rows it reads, by which each row's source
+/// learns that the row is finished. The Data-Plane Concurrency chapter's table of pass-through and
+/// terminal nodes states where each kind answers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RowAcknowledgement {
+    /// The node reads no rows.
+    #[default]
+    NoRows,
+    /// The node is `DETACHED`: the relay answers for a row as it hands the row over, so the source
+    /// of a row the node holds waits for nothing more.
+    AnsweredByRelay,
+    /// The node is terminal: it answers for each row itself, and no row it writes carries the
+    /// acknowledgement on.
+    EndsHere,
+    /// The node is pass-through: the rows it writes from a row carry the row's acknowledgement on,
+    /// and it answers itself only for a row that ends at the node.
+    PassedOn,
+}
+
+impl RowAcknowledgement {
+    /// Of a pass-through node that reads its rows in `mode`.
+    const fn passed_on(mode: AckMode) -> Self {
+        match mode {
+            AckMode::Attached => Self::PassedOn,
+            AckMode::Detached => Self::AnsweredByRelay,
+        }
+    }
+
+    /// Of a terminal node that reads its rows in `mode`.
+    const fn ending(mode: AckMode) -> Self {
+        match mode {
+            AckMode::Attached => Self::EndsHere,
+            AckMode::Detached => Self::AnsweredByRelay,
+        }
+    }
 }
 
 /// One relay whose materialized state a node reads.
@@ -93,6 +132,20 @@ pub enum RelayWriteWay {
     CorrelationTimeout,
 }
 
+impl RelayWriteWay {
+    /// Whether a row a pass-through node writes this way carries on the acknowledgement of the row
+    /// it came from. A record an error arm sends is a new row: the node answers for the failed row
+    /// itself, once the relay has taken the record.
+    pub const fn carries_acknowledgement_on(self) -> bool {
+        match self {
+            Self::Route { position: _ } | Self::CorrelationTimeout => true,
+            Self::RouteErrorArm { position: _ } | Self::NodeErrorArm | Self::EmitterErrorArm => {
+                false
+            }
+        }
+    }
+}
+
 impl<'model> RelayAccess<'model> {
     /// The relays the node takes its work from, in written order: every relay whose rows it reads,
     /// and the relay a generator samples. Nothing new reaches the node once all of them are closed.
@@ -111,16 +164,19 @@ impl<'model> RelayAccess<'model> {
             .map(|read| read.relay)
     }
 
-    /// What a node with routes reads and writes: the rows of `inputs`, the state of
-    /// `dependencies`, its routes with their error arms, and its own error arms.
+    /// What a node with routes reads and writes: the rows of `inputs` with what becomes of their
+    /// `acknowledgement`, the state of `dependencies`, its routes with their error arms, and its
+    /// own error arms.
     fn of_processor(
         inputs: &'model ProcessorInputs,
+        acknowledgement: RowAcknowledgement,
         dependencies: &'model [MaterializedStateDependency],
         outputs: &'model ProcessorOutputs,
         error_arms: &'model ErrorArms,
     ) -> Self {
         let mut access = Self {
             record_inputs: input_relays(inputs),
+            acknowledgement,
             state_reads: dependency_reads(dependencies),
             writes: Vec::new(),
         };
@@ -188,7 +244,7 @@ impl<'model> RelayAccess<'model> {
             match_policy: _,
             max_time: _,
             timeout_policy,
-            mode: _,
+            mode,
             filter_where: _,
             materialized_state,
             error_arms,
@@ -197,6 +253,7 @@ impl<'model> RelayAccess<'model> {
         record_inputs.extend(input_relays(right));
         let mut access = Self {
             record_inputs,
+            acknowledgement: RowAcknowledgement::passed_on(*mode),
             state_reads: dependency_reads(materialized_state),
             writes: Vec::new(),
         };
@@ -223,12 +280,13 @@ impl<'model> RelayAccess<'model> {
             batch: _,
             flush_policy: _,
             error_arms,
-            mode: _,
+            mode,
             construction: _,
             materialized_state,
         } = emitter;
         let mut access = Self {
             record_inputs: input_relays(from),
+            acknowledgement: RowAcknowledgement::ending(*mode),
             state_reads: dependency_reads(materialized_state),
             writes: Vec::new(),
         };
@@ -247,6 +305,7 @@ impl<'model> RelayAccess<'model> {
         } = generator;
         let mut access = Self {
             record_inputs: Vec::new(),
+            acknowledgement: RowAcknowledgement::NoRows,
             state_reads: vec![RelayStateRead {
                 relay: materialized_relay,
                 way: RelayStateReadWay::GeneratorSource,
@@ -311,7 +370,7 @@ impl<Version> Model<Version> {
                 name: _,
                 from,
                 output_routes,
-                mode: _,
+                mode,
                 materialized_state,
                 filter_where: _,
                 error_arms,
@@ -322,7 +381,7 @@ impl<Version> Model<Version> {
                 from,
                 output_routes,
                 parametrized_by: _,
-                mode: _,
+                mode,
                 filter_where: _,
                 materialized_state,
                 error_arms,
@@ -335,7 +394,7 @@ impl<Version> Model<Version> {
                 parametrized_by: _,
                 deduplicate_on: _,
                 max_time: _,
-                mode: _,
+                mode,
                 filter_where: _,
                 materialized_state,
                 error_arms,
@@ -348,21 +407,7 @@ impl<Version> Model<Version> {
                 parametrized_by: _,
                 order_by: _,
                 max_time: _,
-                mode: _,
-                filter_where: _,
-                materialized_state,
-                error_arms,
-            })
-            | Self::WindowProcessor(CreateWindowProcessor {
-                labels: _,
-                name: _,
-                from,
-                output_routes,
-                parametrized_by: _,
-                width: _,
-                step: _,
-                state_limit: _,
-                mode: _,
+                mode,
                 filter_where: _,
                 materialized_state,
                 error_arms,
@@ -380,7 +425,7 @@ impl<Version> Model<Version> {
                 inputs: _,
                 state: _,
                 output_schema: _,
-                mode: _,
+                mode,
                 filter_where: _,
                 materialized_state,
                 error_arms,
@@ -396,11 +441,37 @@ impl<Version> Model<Version> {
                 file: _,
                 limits: _,
                 rejected_state_policy: _,
-                mode: _,
+                mode,
                 filter_where: _,
                 materialized_state,
                 error_arms,
-            }) => RelayAccess::of_processor(from, materialized_state, output_routes, error_arms),
+            }) => RelayAccess::of_processor(
+                from,
+                RowAcknowledgement::passed_on(*mode),
+                materialized_state,
+                output_routes,
+                error_arms,
+            ),
+            Self::WindowProcessor(CreateWindowProcessor {
+                labels: _,
+                name: _,
+                from,
+                output_routes,
+                parametrized_by: _,
+                width: _,
+                step: _,
+                state_limit: _,
+                mode,
+                filter_where: _,
+                materialized_state,
+                error_arms,
+            }) => RelayAccess::of_processor(
+                from,
+                RowAcknowledgement::ending(*mode),
+                materialized_state,
+                output_routes,
+                error_arms,
+            ),
             Self::Relay(CreateRelay {
                 labels: _,
                 name: _,

@@ -45,6 +45,16 @@ pub(crate) struct EntityHoldOrder {
     whole: EntityHoldDrain,
 }
 
+/// When a planned move drains the ingestors it moves whose rows reach no relay it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MovedIngestorTurn {
+    /// Under the whole hold, beside every other moved node.
+    WithTheHold,
+    /// In a phase of their own before any other, which lasts until everything they read is
+    /// acknowledged, so no moved node that takes their records in freezes before them.
+    BeforeAnyNodeFreezes,
+}
+
 /// One phase of a hold: what it closes, and what has to drain before the next phase closes more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntityHoldPhase {
@@ -227,22 +237,24 @@ impl EntityHoldOrder {
     ///   since a node drains no sooner than the relays it reads close in `plan`'s order, and no reader
     ///   of it drains before it closes. Only a relay that has to empty before the hold closes one
     ///   further down closes sooner, in a phase of its own.
-    /// - The moved ingestors go first only when their rows reach a relay the move holds. Every other
-    ///   one drains under the whole hold.
+    /// - The moved ingestors go first only when their rows reach a relay the move holds, or when
+    ///   `ingestors` asks for it. Every other one drains under the whole hold.
     ///
     /// A moved ingestor that goes first has to hand on what it read. Where its rows can wait in a node
     /// the move leaves in place, for a relay the move closes, nothing lets that node deliver them
-    /// later, so there the ingestor's phase lasts until everything it read is acknowledged.
+    /// later, so there the ingestor's phase lasts until everything it read is acknowledged. When
+    /// `ingestors` asks for every moved ingestor to go first, their phase lasts that long too.
     ///
     /// The order names only nodes `existing` runs: a node it lacks has delivered nothing, so no
     /// phase waits for it.
-    pub(crate) fn plan_move(
+    pub(super) fn plan_move(
         existing: &DomainSchedule,
         moved: &[NodeUnitRef],
         held: &[RelayName],
         rows: HeldRows,
+        ingestors: MovedIngestorTurn,
     ) -> Self {
-        if held.is_empty() {
+        if held.is_empty() && ingestors == MovedIngestorTurn::WithTheHold {
             return Self::default();
         }
         let emptied = rows.emptied();
@@ -258,37 +270,50 @@ impl EntityHoldOrder {
             }
         }
         let moved = moved.iter().collect::<BTreeSet<_>>();
-        let stays = |node: &NodeRef| {
-            let Some(scheduled) = existing.nodes.get(node) else {
-                return false;
-            };
-            scheduled
-                .declared_units()
-                .into_iter()
-                .any(|unit| !moved.contains(&NodeUnitRef::new(node.clone(), unit)))
-        };
-        let waiting = flow.relays_leading_through(held, stays);
+        // The moved ingestors that go first: those that only have to hand on what they read, and
+        // those whose phase lasts until everything they read is acknowledged.
         let mut handing_on = BTreeSet::new();
         let mut acknowledged = BTreeSet::new();
-        for writer in flow.writers_into(&leading) {
-            if !moved_ingestors.contains(writer) {
-                continue;
+        match ingestors {
+            MovedIngestorTurn::BeforeAnyNodeFreezes => {
+                for ingestor in moved_ingestors {
+                    if existing.nodes.contains_key(ingestor) {
+                        acknowledged.insert(ingestor.clone());
+                    }
+                }
             }
-            let writes = &flow.access(writer).writes;
-            if writes.iter().any(|write| waiting.contains(write.relay)) {
-                acknowledged.insert(writer.clone());
-            } else {
-                handing_on.insert(writer.clone());
+            MovedIngestorTurn::WithTheHold => {
+                let stays = |node: &NodeRef| {
+                    let Some(scheduled) = existing.nodes.get(node) else {
+                        return false;
+                    };
+                    scheduled
+                        .declared_units()
+                        .into_iter()
+                        .any(|unit| !moved.contains(&NodeUnitRef::new(node.clone(), unit)))
+                };
+                let waiting = flow.relays_leading_through(held, stays);
+                for writer in flow.writers_into(&leading) {
+                    if !moved_ingestors.contains(writer) {
+                        continue;
+                    }
+                    let writes = &flow.access(writer).writes;
+                    if writes.iter().any(|write| waiting.contains(write.relay)) {
+                        acknowledged.insert(writer.clone());
+                    } else {
+                        handing_on.insert(writer.clone());
+                    }
+                }
             }
         }
         let mut waits = Vec::new();
-        for (ingestors, drain) in [
+        for (first, drain) in [
             (handing_on, EntityHoldDrain::HandedOn),
             (acknowledged, EntityHoldDrain::Acknowledged),
         ] {
-            if !ingestors.is_empty() {
+            if !first.is_empty() {
                 waits.push(MovePhase {
-                    nodes: ingestors,
+                    nodes: first,
                     emptied: BTreeSet::new(),
                     drain,
                 });

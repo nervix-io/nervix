@@ -312,26 +312,31 @@ impl Arbitrary<'_> {
         } else {
             PulsarSubscriptionOwnership::Provisioned
         };
-        let kind = self.pulsar_subscription_type();
-        // A type that reads through one consumer keeps one consumer per topic: one fixed instance,
-        // or the partition topics dealt among the instances.
-        let instances = if kind.reads_through_one_consumer() {
-            if self.entropy.flag() {
-                nervix_models::IngestorInstances::PerTransportPartition
-            } else {
-                nervix_models::IngestorInstances::Count(NonZeroU64::MIN)
-            }
-        } else {
+        let subscription = PulsarSubscription {
+            name,
+            ownership,
+            kind: self.pulsar_subscription_type(),
+        };
+        // The declaration admits a count above one only beside a type more than one consumer reads;
+        // beside the others one consumer per topic remains: one fixed instance, or the partition
+        // topics dealt among the instances.
+        let competing = <PulsarTopicIngestor as nervix_models::IngestorDeclaration>::CAPABILITIES
+            .instancing
+            .competing_requires();
+        let several_fit = nervix_models::ChoiceRequirement::all_met(competing, &|option| {
+            PulsarTopicIngestor::subscription_choice(&subscription, option)
+        });
+        let instances = if several_fit {
             self.ingestor_instances()
+        } else if self.entropy.flag() {
+            nervix_models::IngestorInstances::PerTransportPartition
+        } else {
+            nervix_models::IngestorInstances::Count(NonZeroU64::MIN)
         };
         let source = PulsarTopicIngestor {
             client,
             topic,
-            subscription: PulsarSubscription {
-                name,
-                ownership,
-                kind,
-            },
+            subscription,
             instances,
             mode: self.pulsar_mode(),
             rate_limits: RateLimits::NONE,

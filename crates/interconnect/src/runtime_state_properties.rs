@@ -29,8 +29,8 @@ use crate::{
     EntityDrainStatusEnvelope, EntityDrainStep, EntityGatePurpose, EntityGateReleaseRequest,
     EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
-    PrepareOwnershipHandoffStateRequest, RemoteOperationSubject, TransportError,
-    UnitPartitionHoldings,
+    PrepareOwnershipHandoffStateRequest, RecordDeliveryRequest, RemoteOperationSubject,
+    TransportError, UnitPartitionHoldings,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
     domain_stop::{
         StopDrainRequest, StopDrainStatus, StopDrainStep, StopReportAnswer, StopReportRequest,
@@ -1165,6 +1165,19 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 ),
                 units: transition_units.clone(),
             });
+            let graph_nodes = (0..messages.arbitrary.entropy().byte() % 4)
+                .map(|_| {
+                    NodeRef::new(
+                        messages.arbitrary.model_kind(),
+                        messages.arbitrary.rule_name::<ModelName>(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let delivery = DrainWatch::RecordDelivery(RecordDeliveryRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                graph_nodes,
+            });
             let cancel = DrainQuestion::Cancel(coordination.clone());
             let publishing = EmitterPublishingDrainStatusEnvelope {
                 emitter: messages.arbitrary.rule_name(),
@@ -1286,6 +1299,7 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     stop_drain,
                     stop_report,
                     transition,
+                    delivery,
                 ] {
                     round_trip_drain_frame(&codec, DrainQuestion::Watch(watch)).await;
                 }

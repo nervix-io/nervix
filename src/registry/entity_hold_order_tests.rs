@@ -1,15 +1,18 @@
-use std::{collections::BTreeSet, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::Entropy;
 use nervix_models::{
-    ClusterNodeName, CreateGenerator, DomainSchedule, EntityGateTargets, Model, ModelKind,
+    AckMode, ClusterNodeName, CreateGenerator, DomainSchedule, EntityGateTargets, Model, ModelKind,
     ModelName, NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementGroup,
     ProcessorOutputs, RelayName, ScheduledDomain, ScheduledNode, SchemaFingerprint, Unit,
 };
 use nonzero_ext::nonzero;
 
-use super::{EntityHoldDrain, EntityHoldOrder, EntityHoldPhase, HeldRows};
+use super::{EntityHoldDrain, EntityHoldOrder, EntityHoldPhase, HeldRows, MovedIngestorTurn};
 use crate::registry::{
     EntityGatePlan,
     test_fixtures::{
@@ -661,14 +664,24 @@ fn an_ingestor_the_running_graph_lacks_has_no_place_in_a_moves_order() {
     );
     let running = scheduled(domain, models);
 
-    let order = EntityHoldOrder::plan_move(
-        &running,
-        &single_units(&[source, changed.clone()]),
-        &relays(&["aside", "input"]),
-        HeldRows::OnOneClusterNode,
-    );
+    for ingestors in [
+        MovedIngestorTurn::WithTheHold,
+        MovedIngestorTurn::BeforeAnyNodeFreezes,
+    ] {
+        let order = EntityHoldOrder::plan_move(
+            &running,
+            &single_units(&[source.clone(), changed.clone()]),
+            &relays(&["aside", "input"]),
+            HeldRows::OnOneClusterNode,
+            ingestors,
+        );
 
-    assert_eq!(order.phases(), [move_phase(&["input"], &[changed])]);
+        assert_eq!(
+            order.phases(),
+            [move_phase(&["input"], std::slice::from_ref(&changed))],
+            "{ingestors:?}"
+        );
+    }
 }
 
 #[test]
@@ -694,6 +707,7 @@ fn a_move_phase_drains_only_the_units_the_move_moves() {
         &moved,
         &relays(&["aside", "input"]),
         HeldRows::OnOneClusterNode,
+        MovedIngestorTurn::WithTheHold,
     );
 
     assert_eq!(
@@ -711,8 +725,8 @@ fn a_move_phase_drains_only_the_units_the_move_moves() {
 /// node reads has nothing to do with its name.
 const GENERATED_RELAYS: [&str; 6] = ["r0", "r1", "r2", "r3", "r4", "r5"];
 
-/// The cluster nodes a generated graph runs on.
-const GENERATED_CLUSTER: [&str; 3] = ["node-1", "node-2", "node-3"];
+/// The cluster nodes a generated graph's nodes run on.
+const GENERATED_CLUSTER_NODES: [&str; 3] = ["node-1", "node-2", "node-3"];
 
 /// A running graph without a loop, the nodes of it an alteration affects, or a planned move moves,
 /// and the nodes the change that moves them creates. Every node and relay of it runs on one node of
@@ -728,15 +742,25 @@ struct GeneratedAlteration {
     changed: ScheduledDomain,
 }
 
+/// Where a row of an ingestor can be while its acknowledgement is open: `holder` reads it from
+/// `relay`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct UnfinishedRow {
+    relay: RelayName,
+    holder: NodeRef,
+}
+
 impl GeneratedAlteration {
-    /// Up to seven nodes, each a junction of one or two inputs or an ingestor, with a route and
-    /// perhaps an error arm of its own, or a generator. The change may leave any of them alone,
-    /// affect it or create it. Any node of the cluster may run any of them, and any relay.
+    /// Up to seven nodes, each a junction of one or two inputs, `DETACHED` at times, or an
+    /// ingestor, with a route and perhaps an error arm of its own, or a generator. The change may
+    /// leave any of them alone, affect it or create it. Any node of the cluster may run any of
+    /// them, and any relay.
     fn draw(entropy: &mut Entropy<'_>) -> Self {
         let mut models = GENERATED_RELAYS.map(|name| relay(name, "rec")).to_vec();
         let mut changed_models = models.clone();
         let mut affected = Vec::new();
         let mut created = Vec::new();
+        let mut drawn = Vec::new();
         for index in 0..entropy.count(7) {
             let name = format!("n{index}");
             let [first, second] = [(); 2].map(|()| entropy.index(nonzero!(5_usize)));
@@ -776,8 +800,20 @@ impl GeneratedAlteration {
                     Model::Junction(model)
                 }
             };
+            drawn.push((model, entropy.byte() % 3));
+        }
+        // Drawn after every node, so an input that ends before them keeps its graph: attached
+        // junctions, every node on the first cluster node.
+        for (model, _) in &mut drawn {
+            if let Model::Junction(junction) = model
+                && entropy.byte() % 4 == 3
+            {
+                junction.mode = AckMode::Detached;
+            }
+        }
+        for (model, fate) in drawn {
             changed_models.push(model.clone());
-            match entropy.byte() % 3 {
+            match fate {
                 0 => models.push(model),
                 1 => {
                     affected.push(model.node_ref());
@@ -788,7 +824,7 @@ impl GeneratedAlteration {
         }
         let mut running = Vec::new();
         for model in models {
-            let runs_on = GENERATED_CLUSTER[entropy.index(nonzero!(3_usize))];
+            let runs_on = GENERATED_CLUSTER_NODES[entropy.index(nonzero!(3_usize))];
             let runs_on = named::<ClusterNodeName>(runs_on);
             let node = NodeSchedule::new(model, SchemaFingerprint::from_digest([0; 32]));
             running.push(node.placed_on(Some(runs_on.clone()), vec![runs_on]));
@@ -1010,6 +1046,68 @@ impl GeneratedAlteration {
         }
     }
 
+    /// The affected ingestors.
+    fn affected_ingestors(&self) -> BTreeSet<NodeRef> {
+        let mut ingestors = BTreeSet::new();
+        for node in &self.affected {
+            if node.kind == ModelKind::Ingestor {
+                ingestors.insert(node.clone());
+            }
+        }
+        ingestors
+    }
+
+    /// Where a row of the affected ingestors can be while its acknowledgement is open: in each
+    /// attached junction that reads a relay the row reaches. The ingestors' routes write the first
+    /// such relays, and each such junction's route writes one more.
+    fn unfinished_rows(&self) -> BTreeSet<UnfinishedRow> {
+        let mut written = BTreeSet::new();
+        for ingestor in self.affected_ingestors() {
+            written.extend(self.routes_of(&ingestor));
+        }
+        let mut held = BTreeSet::new();
+        loop {
+            let before = held.len();
+            for node in self.schedule.nodes.values() {
+                let Model::Junction(junction) = node.config.as_ref() else {
+                    continue;
+                };
+                if junction.mode == AckMode::Detached {
+                    continue;
+                }
+                let holder = node.identity();
+                for relay in self.intake(&holder) {
+                    if written.contains(&relay) {
+                        written.extend(self.routes_of(&holder));
+                        held.insert(UnfinishedRow {
+                            relay,
+                            holder: holder.clone(),
+                        });
+                    }
+                }
+            }
+            if held.len() == before {
+                return held;
+            }
+        }
+    }
+
+    /// The relays the routes of `node` write, its error arm's left out.
+    fn routes_of(&self, node: &NodeRef) -> BTreeSet<RelayName> {
+        let node = self.schedule.nodes.get(node);
+        let node = node.assured("the test asks only for generated nodes");
+        let routes = match node.config.as_ref() {
+            Model::Junction(junction) => &junction.output_routes,
+            Model::Ingestor(ingestor) => &ingestor.output_routes,
+            other => panic!("{:?} carries no row of an ingestor", other.kind()),
+        };
+        let mut written = BTreeSet::new();
+        for route in &routes.routes {
+            written.insert(route.relay.clone());
+        }
+        written
+    }
+
     /// The relays a planned move of the affected nodes has to hold: a moved node takes its work from
     /// each, and a node the move leaves alone writes into it, nothing does, its rows pass between
     /// cluster nodes, or a moved generator samples it. A relay only moved nodes write into, on the one
@@ -1059,7 +1157,7 @@ impl GeneratedAlteration {
 fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay() {
     bolero::check!()
         .with_iterations(512)
-        .with_max_len(64)
+        .with_max_len(96)
         .for_each(|bytes: &[u8]| {
             let alteration = GeneratedAlteration::draw(&mut Entropy::new(bytes));
             let affected = alteration.affected.clone();
@@ -1070,6 +1168,8 @@ fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay()
             );
             let held = plan.relays().iter().cloned().collect::<BTreeSet<_>>();
             assert_eq!(held, alteration.relays_to_hold());
+
+            check_who_is_asked_for_the_records(&alteration, &plan);
 
             let order = plan.hold_order(Some(&alteration.domain));
             assert_eq!(
@@ -1086,12 +1186,7 @@ fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay()
             let mut closed = BTreeSet::new();
             let mut drained = BTreeSet::new();
             let mut phases = order.phases().iter();
-            let mut ingestors = BTreeSet::new();
-            for node in &alteration.affected {
-                if node.kind == ModelKind::Ingestor {
-                    ingestors.insert(node.clone());
-                }
-            }
+            let ingestors = alteration.affected_ingestors();
             if !ingestors.is_empty() && !held.is_empty() {
                 let first = phases.next();
                 let first = first.assured("a hold of an ingestor drains it in a phase of its own");
@@ -1164,6 +1259,23 @@ fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay()
         });
 }
 
+/// A hold asks exactly the cluster nodes on which a record of an affected ingestor can wait to be
+/// finished, each for the nodes that can hold one there and the relays those read it from.
+fn check_who_is_asked_for_the_records(alteration: &GeneratedAlteration, plan: &EntityGatePlan) {
+    let mut expected = BTreeMap::<ClusterNodeName, BTreeSet<NodeRef>>::new();
+    for UnfinishedRow { relay, holder } in alteration.unfinished_rows() {
+        let asked = expected.entry(alteration.runs_on(&holder)).or_default();
+        asked.insert(holder);
+        asked.insert(NodeRef::new(ModelKind::Relay, &relay));
+    }
+    let carriers = plan.record_carriers(Some(&alteration.domain));
+    let mut asked = BTreeMap::new();
+    for (cluster_node, graph_nodes) in carriers.iter() {
+        asked.insert(cluster_node.clone(), graph_nodes.clone());
+    }
+    assert_eq!(asked, expected);
+}
+
 /// A planned move of the affected nodes, which the creation of the created ones sets off, empties
 /// every affected node without one ever waiting at a relay its hold has closed, and no phase holds
 /// more than the move does. The hold covers the whole placement group of the moved units, and
@@ -1172,13 +1284,15 @@ fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay()
 /// no relay closed so far; it closes only relays one of those nodes reads, and only their moved
 /// units. A phase that drains no node closes relays a staying node carries on into a held one, for
 /// the moved nodes that read them, and waits until they are empty. Once the phases are over no moved
-/// node is left whose rows reach a relay the whole hold
-/// closes. Every moved node that writes into a held relay drains in an earlier phase than every
-/// moved node that reads it, which therefore freezes only once nothing can reach it. Where a row can
-/// still come from another cluster node, every one of them hands on what it holds before any freezes
-/// what it runs; a move within one cluster node asks for no such step. A moved ingestor waits for its
-/// acknowledgements before the first relay closes exactly when a node the move leaves in place can
-/// hold its rows for a relay the move closes.
+/// node is left whose rows reach a relay the whole hold closes. Every moved node that writes into a
+/// held relay drains in an earlier phase than every moved node that reads it, which therefore
+/// freezes only once nothing can reach it. Where a row can still come from another cluster node,
+/// every one of them hands on what it holds before any freezes what it runs; a move within one
+/// cluster node asks for no such step. A moved ingestor drains in a phase of its own before any
+/// moved node on another cluster node that can hold one of its records, and otherwise only when
+/// its rows reach a held relay. It waits for its acknowledgements before the first relay closes
+/// exactly in the first case, or when a node the move leaves in place can hold its rows for a
+/// relay the move closes.
 fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
     let units = units_declared_in(&alteration.changed.schedule, &alteration.affected);
     let plan = EntityGatePlan::for_ownership_handoff(
@@ -1194,6 +1308,7 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
     );
     let held = plan.relays().iter().cloned().collect::<BTreeSet<_>>();
     assert_eq!(held, alteration.relays_a_move_holds());
+    check_who_is_asked_for_the_records(alteration, &plan);
 
     let order = plan.hold_order(Some(&alteration.domain));
     let rows = alteration.rows_a_hold_waits_for(&held);
@@ -1215,11 +1330,46 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
         &alteration.created,
     ));
     let with_created = with_created.into_iter().collect::<Vec<_>>();
+    let ingestors = alteration.affected_ingestors();
+    let mut moved_holders = BTreeSet::new();
+    for UnfinishedRow { relay: _, holder } in alteration.unfinished_rows() {
+        if alteration.affected.contains(&holder) {
+            moved_holders.insert(holder);
+        }
+    }
+    let mut part_of = BTreeSet::new();
+    for node in ingestors.union(&moved_holders) {
+        part_of.insert(alteration.runs_on(node));
+    }
+    let drains_before_any_freeze = !moved_holders.is_empty() && part_of.len() > 1;
+    let turn = if drains_before_any_freeze {
+        MovedIngestorTurn::BeforeAnyNodeFreezes
+    } else {
+        MovedIngestorTurn::WithTheHold
+    };
     assert_eq!(
-        EntityHoldOrder::plan_move(&alteration.schedule, &with_created, plan.relays(), rows),
+        EntityHoldOrder::plan_move(
+            &alteration.schedule,
+            &with_created,
+            plan.relays(),
+            rows,
+            turn,
+        ),
         order,
         "a node the running graph lacks has no place in the order"
     );
+    let mut drained_in_a_phase = BTreeSet::new();
+    for phase in order.phases() {
+        drained_in_a_phase.extend(phase.targets().entities());
+    }
+    for ingestor in &ingestors {
+        let reaches_the_hold = !alteration.reached_by(ingestor).is_disjoint(&held);
+        assert_eq!(
+            drained_in_a_phase.contains(ingestor),
+            drains_before_any_freeze || reaches_the_hold,
+            "{ingestor:?} in {order:?}"
+        );
+    }
     let drains_in = |node: &NodeRef| {
         let phase = order.phases().iter().position(|phase| {
             !phase.drain().empties_relays() && phase.targets().entities().contains(node)
@@ -1273,7 +1423,10 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
         }
         for node in &nodes {
             let drain = match node.kind {
-                ModelKind::Ingestor if alteration.rows_can_wait_in_a_staying_node(node, &held) => {
+                ModelKind::Ingestor
+                    if drains_before_any_freeze
+                        || alteration.rows_can_wait_in_a_staying_node(node, &held) =>
+                {
                     EntityHoldDrain::Acknowledged
                 }
                 ModelKind::Ingestor => EntityHoldDrain::HandedOn,

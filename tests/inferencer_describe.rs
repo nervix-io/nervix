@@ -147,6 +147,62 @@ async fn every_node_describes_inferencer(
     }
 }
 
+/// Waits until every node's `DESCRIBE INFERENCER` reports `sessions` loaded model sessions that
+/// together hold from `least` to `most` bytes of native memory.
+#[then(
+    expr = "within {string} every node describes inferencer {string} with {int} sessions holding \
+            from {int} to {int} bytes"
+)]
+async fn every_node_describes_inferencer_sessions(
+    world: &mut ScenarioWorld,
+    within: String,
+    inferencer: String,
+    sessions: u64,
+    least: u64,
+    most: u64,
+) {
+    let duration = nervix_models::parse_duration_text(&within)
+        .assured("the scenario declares a valid duration");
+    let inferencer = expand_placeholders(world, &inferencer);
+    let command = format!("DESCRIBE INFERENCER {inferencer};");
+    let nodes = world.cluster().node_ids();
+    for node in nodes {
+        let deadline = PhaseDeadline::after(duration);
+        let mut last = String::new();
+        let mut described = false;
+        while !described && !deadline.has_passed() {
+            consume_budget().await;
+            match run_plexus_commands_on_node(world, &node, &command).await {
+                Ok(output) => {
+                    let bytes = reported_count(&output, "session bytes: ");
+                    described = reported_count(&output, "sessions: ") == Some(sessions)
+                        && bytes.is_some_and(|bytes| (least..=most).contains(&bytes));
+                    last = output;
+                }
+                Err(error) => last = error,
+            }
+            if !described {
+                deadline.pause(Duration::from_millis(50)).await;
+            }
+        }
+        assert!(
+            described,
+            "node {node} did not describe inferencer {inferencer} with {sessions} sessions \
+             holding from {least} to {most} bytes: {last}"
+        );
+    }
+}
+
+/// The count `output` reports on its line that starts with `label`.
+fn reported_count(output: &str, label: &str) -> Option<u64> {
+    for line in output.lines() {
+        if let Some(value) = line.trim().strip_prefix(label) {
+            return value.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
 #[then("the inferencer summary reports published and persisted revisions")]
 fn inferencer_summary_has_progress(world: &mut ScenarioWorld) {
     let output = world

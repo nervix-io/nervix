@@ -1403,7 +1403,10 @@ impl RelayRuntimeFanIn {
     ) -> std::task::Poll<Option<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)>> {
         let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
         match self.poll_recv(cx) {
-            std::task::Poll::Ready(Some(batch)) => std::task::Poll::Ready(Some((batch, work))),
+            std::task::Poll::Ready(Some(batch)) => {
+                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
+                std::task::Poll::Ready(Some((batch, work)))
+            }
             std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
@@ -1416,7 +1419,10 @@ impl RelayRuntimeFanIn {
     ) -> RelayTryRecv<(RelayRecordBatch, Option<NodeQuiesceWorkGuard>)> {
         let work = counters.map(|counters| NodeQuiesceWorkGuard::begin(counters.clone()));
         match self.try_recv() {
-            RelayTryRecv::Batch(batch) => RelayTryRecv::Batch((batch, work)),
+            RelayTryRecv::Batch(batch) => {
+                let work = work.map(NodeQuiesceWorkGuard::for_taken_in_batch);
+                RelayTryRecv::Batch((batch, work))
+            }
             RelayTryRecv::Empty => RelayTryRecv::Empty,
             RelayTryRecv::Closed => RelayTryRecv::Closed,
         }

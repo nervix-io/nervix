@@ -276,6 +276,7 @@ impl SessionServiceImpl {
                     targets: plan.targets(),
                     purpose,
                     participants: EntityGateParticipants::EveryAvailableNode,
+                    carriers: &plan.record_carriers(Some(existing)),
                 },
                 &plan.hold_order(Some(existing)),
                 deadline,

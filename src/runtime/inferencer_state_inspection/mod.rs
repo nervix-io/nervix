@@ -1,5 +1,6 @@
 //! Layer: data plane.
-//! Owns: bounded Arrow pages over immutable inference tensor generations and captured progress.
+//! Owns: bounded Arrow pages over immutable generations of inference state records and captured
+//! progress.
 //! Depends on: installed plans, publication and replication handles, typed selections and bulk admission.
 //! Must not know: Models, Plexus, Row frames, sessions, rendering or mutable ONNX execution.
 
@@ -21,13 +22,13 @@
 
 use std::collections::BTreeSet;
 
-use arrow_array::builder::{Float32Builder, ListBuilder, StringBuilder, UInt64Builder};
+use arrow_array::builder::{Float32Builder, StringBuilder, UInt64Builder};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeName, ModelKind, NodeUnitRef, ProcessorStateSection,
-    StateInspectionBranchSelection, StateInspectionCounts, Unit,
+    BranchKeyFingerprint, ClusterNodeName, InferencerTensorDimension, ModelKind, NodeUnitRef,
+    ProcessorStateSection, StateInspectionBranchSelection, StateInspectionCounts, Unit,
 };
 use nervix_primitives::sync::StdArc;
 
@@ -67,8 +68,8 @@ struct CapturedBranch {
     replicas: u64,
 }
 
-/// A branch a page returns tensors from, read again with the publication the page retains while
-/// it copies them, so its identity and its tensors come from one cut.
+/// A branch a page returns the record of, read again with the publication the page retains while
+/// it copies the record, so its identity and its record come from one cut.
 #[derive(Clone)]
 struct RetainedBranch {
     branch: CapturedBranch,

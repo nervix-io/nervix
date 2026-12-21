@@ -443,7 +443,9 @@ appears as `kind=lookup` and a `RELAY` member as `kind=relay`.
 A relocation in a running domain that moves at least one execution unit is a planned ownership change
 and executes as one unit, one hold, one commit: the hold gates exactly the relays the plan lists,
 every moved execution unit drains its admitted work, one schedule write assigns the whole selection to the
-destination, and the gates open once the destination has activated the revision. The unit is
+destination, and the gates open once the destination has activated the revision. A moved ingestor
+has drained once every record it read is finished, so each cluster node that can hold one of them
+delivers it early, whatever its `COLLECT FOR` or `FLUSH EACH` cadence. The unit is
 atomic, because the plan is what you inspected and approved; a unit containing a runtime node that
 cannot drain is excluded with a narrower selection or `IGNORE PREFERENCES`, or the stall is
 resolved and the statement retried. See

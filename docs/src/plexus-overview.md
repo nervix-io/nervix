@@ -379,10 +379,10 @@ Every inferencer runs its model once for each admitted batch, before any route, 
 time or, when its tensors declare `BATCH`, one call per group of equally shaped messages; see
 [Execution](processors.md#execution). Every `CREATE INFERENCER` states its working memory right
 after `FILE`, `WORKING MEMORY RELEASED` or `WORKING MEMORY RETAINED`, with no default; see
-[Working memory](processors.md#working-memory). `CREATE INFERENCER` may declare model-carried
-`STATE` between `INPUTS` and `OUTPUT SCHEMA`. The [Inferencer](processors.md#state-tensors) section defines its
-port pairs, fixed tensor shapes, initial expressions, per-branch invocation order and reset
-behavior.
+[Working memory](processors.md#working-memory). `CREATE INFERENCER` may name model-carried
+state with `STATE SCHEMA` between `INPUTS` and `OUTPUT SCHEMA`. The
+[Inferencer](processors.md#carried-state) section defines its schema fields, `INITIALIZE` values,
+`state.<field>` inputs, `SAVE` outputs, per-branch invocation order and reset behavior.
 
 Named placement rules claim directed corridors or use `DOMAIN WIDE` to cover every eligible hop.
 Ordinary rank precedence selects each hop's policy, and validation checks that policy against its
@@ -1150,7 +1150,10 @@ an emitter buffered, retried or staged, rows a reorderer holds, records a correl
 partner, `REQUIRED WAIT` messages, payloads an ingestor retained, and messages a relay or a
 processor took in and had not passed on. The entity's share of each such message is released as
 done, as it is for a message that arrives after the drop: a source whose message the relay's other
-consumers delivered hears it acknowledged, and no error record is written. A processor's branch that
+consumers delivered hears it acknowledged, and no error record is written. That covers the batch an
+emitter or a reingestor is working on: its wait for required state, for one of its programs to run
+or for one of its error arms ends at the drop, and each message of the batch that has no outcome yet
+is released and counted like the rest. A processor's branch that
 is running a batch, a tick or a flush when the drop arrives throws that work away where it waits,
 without finishing it: whatever the work already passed on stays passed on, as does a window's
 confirmation of each row it already admitted, and the processor's share of each other message the

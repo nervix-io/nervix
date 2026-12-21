@@ -72,13 +72,26 @@ impl DrainCount {
         self.word.fetch_add(items.arch_into(), Ordering::AcqRel);
     }
 
-    /// Adds `items` that entered a buffer a force flush releases. While a drain observes the
-    /// count, the arrival also counts in `arrivals` and wakes the drain: a drain whose flush ran
-    /// before the work arrived tells the arrival by the change of `arrivals` and flushes again.
-    /// With no drain observing, the arrival costs what [`Self::add`] costs, and work that arrived
-    /// before a drain registered is in the work its first reading holds.
+    /// Adds `items` that entered a buffer a force flush releases, and announces the arrival. With no
+    /// drain observing, it costs what [`Self::add`] costs, and work that arrived before a drain
+    /// registered is in the work its first reading holds.
     pub(crate) fn add_announced(&self, items: usize, arrivals: &AtomicU64) {
         let previous = self.word.fetch_add(items.arch_into(), Ordering::AcqRel);
+        self.announce_arrival(previous, arrivals);
+    }
+
+    /// Subtracts `items` that leave their owner's hands for a place where a force flush finds them,
+    /// and announces the arrival there. With no drain observing, it costs what [`Self::subtract`]
+    /// costs, and what left before a drain registered is in place for the drain's first flush.
+    pub(crate) fn subtract_announced(&self, items: usize, arrivals: &AtomicU64) {
+        let previous = self.withdraw(items);
+        self.announce_arrival(previous, arrivals);
+    }
+
+    /// Counts an arrival in `arrivals` and wakes the drain when one observed the count at the update
+    /// that found `previous`. A drain whose flush ran before the work arrived tells the arrival by
+    /// the change of `arrivals`, and flushes again.
+    fn announce_arrival(&self, previous: u64, arrivals: &AtomicU64) {
         if previous & OBSERVED == 0 {
             return;
         }

@@ -175,8 +175,11 @@ payload through packing and retries.
 An inferencer's specification carries its execution mode, one message at a time or batched, which
 registry validation derived from the tensor declarations, and its optional state specification.
 Every inferencer lowers to one processor template and one branch operation, with or without state.
-The state specification records its validated port pairs, fixed element counts, initial
-expressions and static tensor bytes per branch. Node-local binding prepares each inferencer's
+The state specification records, in the state schema's field order, each field's name and
+sensitivity, the model input that reads it, the model output `SAVE` takes its next value from, its
+fixed shape and element count and its `INITIALIZE` value, and the static bytes per branch. The
+inputs it lists for the VM are the expression bindings only: a `state.<field>` binding is a port of
+the state specification and has no program. Node-local binding prepares each inferencer's
 shared definition before publishing the processor template, materializing the initial tensors of
 one that carries state. Each branch starts with that immutable initial generation and
 exclusively owns its successors. Admission runs the model once per admitted batch before
@@ -188,7 +191,8 @@ each admitted batch through the shared periodic branch-state owner. Its placemen
 schema fingerprint and the typed fingerprint of its resource, pinned version, file and state
 declarations. Restore selects the newest snapshot for that exact identity and branch incarnation;
 eviction publishes an empty final generation. Node-local binding retains the validated snapshot
-footprint and rejects a declaration exceeding the section bound before allocating INITIAL.
+footprint and rejects a declaration exceeding the section bound before preparing the `INITIALIZE`
+record.
 
 Emitter planning reads the destination's own publishing enum. Broker, MQTT and SQS
 alternatives lower into typed vocabulary and parsed policy values. Request-only and unconfirmed-only
@@ -483,9 +487,17 @@ stops only once it is closed, and so is a relay whose rows a node the move leave
 into another held one. The hold follows the same order, narrowed to the units it moves: a held relay
 closes in the phase that drains the first moved node that reads it, or in the one that empties it, so
 a phase fences a relay only for moved units. The moved ingestors go first when their rows reach a held
-relay. The order names only nodes the domain runs, since a node the change creates has delivered
-nothing ([Planned Ownership Handoffs And
+relay, or when a moved node that runs on another cluster node can still hold their records. The
+order names only nodes the domain runs, since a node the change creates has delivered nothing
+([Planned Ownership Handoffs And
 Failover](control-plane.md#planned-ownership-handoffs-and-failover)).
+
+The same answer also says what a node does with the acknowledgement of a row it reads. The relay
+answers for a row as it hands it to a `DETACHED` node, a terminal node answers for each row itself,
+and the rows a pass-through node writes carry the acknowledgement on, apart from a record an error
+arm sends. From it the registry decides which cluster nodes can hold a record of the ingestors an
+alteration or a planned move suspends, and those nodes are asked to deliver them while the hold waits
+for their acknowledgements.
 
 An entity swap stops the parts it replaces upstream first. Every part delivers what it holds as it
 stops, with no limit of its own, and the swap holds the input relays of every part it replaces

@@ -1647,6 +1647,9 @@ impl SessionServiceImpl {
         // A moved node that delivers into a relay the hold fences drains and freezes before that
         // relay closes.
         let hold_order = gate_plan.hold_order(Some(current));
+        // The hold waits until the records of every moved ingestor are finished, and a node that takes
+        // no other part in the move can hold them.
+        let carriers = gate_plan.record_carriers(Some(current));
         let mut gate = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
@@ -1659,6 +1662,7 @@ impl SessionServiceImpl {
                         targets,
                         purpose: EntityGatePurpose::OwnershipHandoff,
                         participants: EntityGateParticipants::AvailableAmong(&participants),
+                        carriers: &carriers,
                     },
                     &hold_order,
                     preparation_deadline,

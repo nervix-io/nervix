@@ -159,7 +159,11 @@ execution and every producer still attached.
 When a model alteration pauses an ingestor and gates a shared downstream relay, the coordinator
 first engages an ingestor-only admission hold on every node. It force-flushes the current graph
 and waits for those ingestors' route work and admitted ACK roots while the relay gates remain
-open. A partial branch batch can therefore reach its relay and acknowledging emitter.
+open. A partial branch batch can therefore reach its relay and acknowledging emitter. While it waits
+for those roots, every node that can hold one of the ingestors' records keeps delivering them,
+although its own part of the hold drained ([Planned Ownership Handoffs And
+Failover](control-plane.md#planned-ownership-handoffs-and-failover)). A record another node sends on
+therefore does not rest in the next graph node until that node's own cadence.
 
 A paused node that delivers into a gated relay drains before that gate closes as well. This is the
 case when a node outside the pause writes into the same relay. A phase gates the relays the paused
@@ -394,7 +398,9 @@ participant.
 Entity-gate and paused-domain drain replies follow work leaving the nodes they wait for: the
 coordinator asks every node at once, over the [drain exchange](./interconnect.md#drain-exchange).
 A node answers an entity gate once its part drained, and announces its part of a paused domain each
-time it changes, releasing what it holds, until every node's part drained. It announces nothing
+time it changes, releasing what it holds, until every node's part drained. A node that can hold the
+records an entity gate's ingestors wait for delivers them while a participant waits, and is asked for
+no reading. A node announces nothing of a paused domain
 before it applied the revision that paused the domain on the coordinator, and answering never
 installs runtime state. Participant exchanges use their remaining operation budget and the applicable
 transport deadline. Local retry cadence and recovery

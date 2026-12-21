@@ -955,18 +955,20 @@ Moved ingestors go first when their rows reach a fenced relay. They only have to
 read: their rows may still wait in a moved entity, which a later phase drains, and their
 acknowledgements settle under the whole hold. Where an entity the move leaves alone could hold their
 rows on the way to a fenced relay, nothing would let it deliver them once that relay is closed, so
-such an ingestor's phase lasts until everything it read is acknowledged. Every phase stays in force
-until the whole hold has drained, so what a phase froze stays frozen until the whole hold freezes it.
-A frozen unit holds nothing, so it answers each force flush at once, without releasing anything: a
-later step of the same hold can need the domain's next flush, which starts only once every
-participant answered the one before.
-A move whose moved entities deliver into no fenced relay closes everything at once.
+such an ingestor's phase lasts until everything it read is acknowledged. Moved ingestors also go
+first, until everything they read is acknowledged, when another node runs a moved entity that can
+still hold one of their records, so that entity cannot freeze while a record is on its way to it.
+Every phase stays in force until the whole hold has drained, so what a phase froze stays frozen until
+the whole hold freezes it. A frozen unit holds nothing, so it answers each force flush at once,
+without releasing anything: a later step of the same hold can need the domain's next flush, which
+starts only once every participant answered the one before.
+A move without such a relay or entity closes everything at once.
 
 The hold's participants are the live nodes on which the current or the target schedule runs a
 moved entity, a relay the hold fences, or an entity that writes rows into such a relay, in any of
 the ways above. An ingestor that
 runs on every node counts on each node it is assigned to. Only those nodes can admit work into the
-moved unit, hold work it must drain, or run the unit once the handoff activates. The coordinator
+moved unit, hold work of the unit itself, or run the unit once the handoff activates. The coordinator
 asks no other node to hold anything and waits for none of them, so a live node that runs none of
 the unit cannot spend the preparation deadline, however slowly the coordinator reaches it. A
 participant that leaves the cluster while the hold drains, as when every node stops at once, is no
@@ -989,6 +991,12 @@ asks every participant to drain twice:
    ingestors wait for their acknowledgements. The reading that finds nothing left freezes the units
    this node moves.
 
+In either step a participant requests another force flush whenever its part of the hold moved since
+the last one, also when work arrived in a graph node that had already flushed, as when an ingestor
+hands its route a batch it was still dispatching, or a record reaches a moved emitter from a relay on
+another node. Routes and processors can therefore finish the obligations that make their state ready
+to capture.
+
 A reading counts, in the order rows travel, the batches each relay of the moved units holds on that
 node, the batches queued for those units, and the work the units have in hand, a timer that is
 running included. It reads each relay's admission sequence before and after, so a batch that moves on
@@ -1002,8 +1010,31 @@ When one cluster node runs every moved unit, every fenced relay and everything t
 no row can arrive from elsewhere, so the coordinator asks the second question alone. The wait for the
 first answers ends the way the drain itself does, at the same preparation deadline, and adds no timer.
 
-A move drains the batches and the pending acknowledgements of its units this way. It carries none of
-them along with the state.
+A moved ingestor's part drains once every record the ingestor admitted is finished, and a node that
+runs nothing of the move can hold one of them: in an emitter that publishes every ten minutes, or in
+a junction that collects for an hour. So while a participant waits for acknowledgements, the
+coordinator asks every node that can hold those records to deliver them, and withdraws the request
+once no participant waits any more. Those are the nodes that run a graph node the records can reach
+while their acknowledgement is open. The acknowledgement ends at a `DETACHED` graph node, at a
+terminal one such as an emitter or a window, and at an error arm, so nothing behind one of those is
+asked ([Pass-through and terminal nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes)).
+Being asked gives a node no part in the move. It fences and freezes nothing for it, every other
+graph node on it keeps its cadence, and the drain ends with the participants' answers alone. A
+record can reach it after it delivered everything it held, sent on by another node, so it goes on
+delivering until the request is withdrawn. Delivering means flushing early, which a flush deadline
+always permits ([Plexus Overview](plexus-overview.md#statement-catalog)): a collecting input, a
+route and an emitter send on what they hold, and a WASM guest is [asked to
+flush](wasm-processor-guests.md#quiesce-flush). What a reorderer keeps until `MAX TIME` and what a
+correlator keeps until a partner arrives are not flushed, and a move waits for them within its
+deadline. An alteration or a change of a partition count that holds an ingestor asks the same nodes.
+This rule holds until a planned move carries pending acknowledgements and buffered batches with it
+instead of waiting for them ([Graceful Lifecycle 04](https://app.clickup.com/t/86bd1jrxw) and
+[23](https://app.clickup.com/t/86bd26317)), and the entity gate deadline bounds the whole hold until
+a move waits without a limit ([Graceful Lifecycle 32](https://app.clickup.com/t/86bd6m1yb)).
+
+Until [Graceful Lifecycle 22](https://app.clickup.com/t/86bd2630y) and
+[23](https://app.clickup.com/t/86bd26317) let a move carry them, a move drains the batches and the
+pending acknowledgements of its units this way. It carries none of them along with the state.
 
 A held handoff denotes that completed drain and the installed freeze; frozen owners retain their
 state until capture and activation finish. Preparation retains its original deadline, which bounds
