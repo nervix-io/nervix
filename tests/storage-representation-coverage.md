@@ -124,7 +124,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_a94c7b077f0ed4a3_` namespace and `ClusterState` encoding 106
+`raft_a94c7b077f0ed4a3_` namespace and `ClusterState` encoding 107
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
