@@ -310,6 +310,62 @@ class VerifierTest(unittest.TestCase):
         self.assertRegex(identity, r"^[A-Za-z0-9._-]+$")
 
 
+class OwnerTestsTest(unittest.TestCase):
+    """The proof packages' unit tests take their threads from the sizing owner, as `just test`'s do.
+
+    Before Build Parallelism 11 they ran with libtest's own default, one thread per CPU however busy
+    the runner was, and no decision of the owner was recorded for them."""
+
+    PACKAGES = ["first-package", "second-package"]
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        # A Cargo that reports the threads and CPUs it was started with instead of testing anything.
+        cargo = self.directory / "bin/cargo"
+        cargo.parent.mkdir()
+        cargo.write_text('#!/bin/sh\necho "cargo $*"\n'
+                         'echo "threads=${RUST_TEST_THREADS:-unset} cpus=${NERVIX_PARALLELISM_CPUS:-unset}"\n')
+        cargo.chmod(0o755)
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("NERVIX_PARALLELISM")
+                       and key != "RUST_TEST_THREADS"}
+        environment.update(PATH=f"{cargo.parent}:{os.environ['PATH']}", NERVIX_PARALLELISM="cautious")
+        for patcher in (mock.patch.dict(os.environ, environment, clear=True),
+                        mock.patch.object(kani_runner, "ROOT", self.directory)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_owner_tests(self) -> tuple[dict, str]:
+        record = {}
+        kani_runner.run_owner_tests(record, self.PACKAGES, self.directory)
+        return record, (self.directory / "owner-unit-tests.log").read_text()
+
+    def test_the_owner_starts_them_as_a_test_runner(self):
+        os.environ["NERVIX_PARALLELISM_PYTHON"] = "/run/python3"
+        self.assertEqual(kani_runner.owner_tests_command(self.PACKAGES), [
+            "/run/python3", str(REPOSITORY / "scripts/build_parallelism.py"), "runner", "unit tests (Kani proof packages)",
+            "--", "cargo", "test", "--lib", "-p", "first-package", "-p", "second-package",
+        ])
+        del os.environ["NERVIX_PARALLELISM_PYTHON"]
+        self.assertEqual(kani_runner.owner_tests_command(self.PACKAGES)[0], kani_runner.sys.executable)
+
+    def test_libtest_takes_one_thread_for_each_cpu_the_owner_grants(self):
+        record, log = self.run_owner_tests()
+        self.assertEqual(record["owner_tests"]["outcome"], "passed")
+        self.assertIn("cargo test --lib -p first-package -p second-package\n", log)
+        decision = re.search(r"^build parallelism .*step='unit tests \(Kani proof packages\)'.* "
+                             r"runner_cpus=([0-9]+) decision=start reason='cautious mode'$", log, re.MULTILINE)
+        self.assertIsNotNone(decision, log)
+        granted = decision.group(1)
+        self.assertIn(f"threads={granted} cpus={granted}\n", log)
+
+    def test_a_thread_count_the_caller_set_stays_an_explicit_override(self):
+        os.environ["RUST_TEST_THREADS"] = "3"
+        _, log = self.run_owner_tests()
+        self.assertRegex(log, r"threads=3 cpus=[0-9]+\n")
+
+
 class KaniJobTest(unittest.TestCase):
     """The `kani` CI job runs the complete inventory and judges it as `verify` does."""
 
@@ -334,8 +390,12 @@ class KaniJobTest(unittest.TestCase):
         judgment = step_section(self.job, "Judge the proofs' record")
         self.assertIn("if: success() || failure()\n", judgment)
         self.assertIn('run: just verify-kani-record target/kani/run.json "${GITHUB_SHA}"\n', judgment)
+        # The recipe runs the proofs in a run of the sizing owner, which sizes their builds.
+        self.assertIn(
+            'test-kani-inventory record: (run-with-jobs "test-kani-inventory-targets" "" record)\n', self.justfile,
+        )
         self.assertEqual(
-            recipe_body(self.justfile, "test-kani-inventory").strip(),
+            recipe_body(self.justfile, "test-kani-inventory-targets").strip(),
             "python3 scripts/kani_runner.py test --owner-tests --record {{ quote(record) }}",
         )
         self.assertEqual(
