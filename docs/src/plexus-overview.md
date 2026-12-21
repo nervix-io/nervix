@@ -379,10 +379,10 @@ Every inferencer runs its model once for each admitted batch, before any route, 
 time or, when its tensors declare `BATCH`, one call per group of equally shaped messages; see
 [Execution](processors.md#execution). Every `CREATE INFERENCER` states its working memory right
 after `FILE`, `WORKING MEMORY RELEASED` or `WORKING MEMORY RETAINED`, with no default; see
-[Working memory](processors.md#working-memory). `CREATE INFERENCER` may declare model-carried
-`STATE` between `INPUTS` and `OUTPUT SCHEMA`. The [Inferencer](processors.md#state-tensors) section defines its
-port pairs, fixed tensor shapes, initial expressions, per-branch invocation order and reset
-behavior.
+[Working memory](processors.md#working-memory). `CREATE INFERENCER` may name model-carried
+state with `STATE SCHEMA` between `INPUTS` and `OUTPUT SCHEMA`. The
+[Inferencer](processors.md#carried-state) section defines its schema fields, `INITIALIZE` values,
+`state.<field>` inputs, `SAVE` outputs, per-branch invocation order and reset behavior.
 
 Named placement rules claim directed corridors or use `DOMAIN WIDE` to cover every eligible hop.
 Ordinary rank precedence selects each hop's policy, and validation checks that policy against its
@@ -836,8 +836,9 @@ ON REJECTED ERROR LOG RETHROW
 The `error` scope holds `reference`, `class`, `node`, `node_kind`, `external_code`, `message`,
 `operation`, `operation_index`, `fields`, `occurred_at` and `payload`. `error.payload` is an
 optional `SENSITIVE` `BYTES` value: the bytes a transport payload's codec refused (the value that
-failed, for a payload read value by value) or of a payload its `RATE LIMIT` refused, which only an
-ingestor's own arms receive, and null otherwise.
+failed, for a payload read value by value), those of a payload its `RATE LIMIT` refused, or the body
+of an HTTP poll's answer its `ON RESPONSE` arms refuse or cannot read, which only an ingestor's own
+arms receive, and null otherwise.
 
 The `SET` of a `SEND TO` sets every required field of the error relay's schema, and a statement that
 leaves one unset is refused. The first arm, from top to bottom, whose class covers the error and
@@ -864,7 +865,10 @@ outcome, [errors before the routes](processors.md#errors-before-the-routes) and
 An ingestor's own arms also receive the decode rejection that replaces every payload its codec
 refuses, and the rejection of a payload its `RATE LIMIT` refuses. Such a payload is consumed
 whatever the arms do, rather than presented again; the arms keep only what they send. See
-[Errors Before The Routes](ingestors.md#errors-before-the-routes). A WASM processor's own arms
+[Errors Before The Routes](ingestors.md#errors-before-the-routes). The own arms of a polling
+`HTTP REQUEST` ingestor also receive the error of each answer its `ON RESPONSE` arms
+[refuse](ingestors.md#http-poll-responses) or [cannot read](ingestors.md#http-poll-response-bodies).
+A WASM processor's own arms
 receive its guest failures, once for each input the guest held; see
 [Guest Failures](wasm-processor-guests.md#guest-failures). A failure that names no row, such as an
 emitter's batch failure, reaches no arm: it is always reported, and the work it held is refused.

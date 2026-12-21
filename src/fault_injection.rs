@@ -140,6 +140,7 @@ mod shutdown_handoff;
 mod standalone_transaction;
 mod start_placement;
 mod state_count_answer;
+mod state_replica_offers;
 mod stop_delays;
 mod storage_keys;
 mod subscription_opening;
@@ -195,6 +196,7 @@ use runtime_installation::RuntimeInstallationRefusals;
 use session_backpressure::ArmedSessionBackpressure;
 pub use standalone_transaction::StandaloneTransactionBoundary;
 pub use start_placement::StartPlacementBoundary;
+use state_replica_offers::StateReplicaRefusals;
 use wasm_reset_publication::{WasmResetPublicationAuthorityLoss, WasmResetPublicationFailure};
 pub use wasm_state_page_reply::WasmStatePageFault;
 
@@ -528,16 +530,17 @@ struct FaultInjectionState {
     wasm_checkpoint_pauses: DashMap<WasmCheckpointPausePoint, Arc<TestPause>, RandomState>,
     /// Wall time already elapsed when the next newly supplied mapping for a domain starts.
     domain_clock_initial_elapsed: DashMap<DomainName, Duration, RandomState>,
-    state_replica_polling_paused: AtomicBool,
-    /// While set, every node drops every runtime-state checkpoint announcement it receives, as if
-    /// each was lost on the way.
-    state_checkpoint_announcements_lost: AtomicBool,
+    /// While set, every replica task that starts waits for its owner's first offer instead of
+    /// synchronizing at once.
+    state_replicas_skip_first_synchronization: AtomicBool,
+    /// The switches that make every node refuse the runtime-state checkpoints it replicates. While
+    /// either is set, every node answers every checkpoint offer it receives that it is not ready
+    /// for it, and once both are cleared it tells each owner it declined that it is ready again.
+    state_replica_refusals: watch::Sender<StateReplicaRefusals>,
     /// While set, every node's WASM guest-state checkpoint fails to reach its stable storage.
     wasm_checkpoint_storage_failing: AtomicBool,
     /// While set, every coordinated WASM reset fails while building its fresh guest instance.
     wasm_state_reset_fresh_initialization_failing: AtomicBool,
-    /// While set, every node refuses to install a runtime-state checkpoint it replicates.
-    state_replica_installation_failing: AtomicBool,
     /// While set, every node keeps the lists of branches it replicates of parametrizer partitions.
     replicated_branch_lists_kept: AtomicBool,
     /// While set, every node that starts skips draining its admitted work when it shuts down.
@@ -795,11 +798,10 @@ impl Default for FaultInjection {
                 clock_authority_proposal_probes: DashMap::default(),
                 wasm_checkpoint_pauses: DashMap::default(),
                 domain_clock_initial_elapsed: DashMap::default(),
-                state_replica_polling_paused: AtomicBool::new(false),
-                state_checkpoint_announcements_lost: AtomicBool::new(false),
+                state_replicas_skip_first_synchronization: AtomicBool::new(false),
+                state_replica_refusals: watch::Sender::new(StateReplicaRefusals::default()),
                 wasm_checkpoint_storage_failing: AtomicBool::new(false),
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
-                state_replica_installation_failing: AtomicBool::new(false),
                 replicated_branch_lists_kept: AtomicBool::new(false),
                 shutdown_drain_skipped: AtomicBool::new(false),
                 listener_bind_ips: DashMap::default(),
@@ -2123,20 +2125,6 @@ impl FaultInjection {
         }
     }
 
-    pub fn pause_state_replica_polling(&self) {
-        self.inner
-            .state_replica_polling_paused
-            .store(true, Ordering::Release);
-    }
-
-    /// Make every node drop every runtime-state checkpoint announcement it receives, so replicas
-    /// learn of new checkpoints only through their own catch-up rounds.
-    pub fn lose_state_checkpoint_announcements(&self) {
-        self.inner
-            .state_checkpoint_announcements_lost
-            .store(true, Ordering::Release);
-    }
-
     /// Make every node's WASM guest-state checkpoint fail to reach its stable storage, as a failing
     /// disk would, until [`Self::restore_wasm_checkpoint_storage`].
     pub fn fail_wasm_checkpoint_storage(&self) {
@@ -2165,17 +2153,20 @@ impl FaultInjection {
     }
 
     /// Make every node refuse to install the runtime-state checkpoints it replicates, until
-    /// [`Self::restore_state_replica_installation`].
+    /// [`Self::restore_state_replica_installation`]. A node that refuses one tells its owner it is
+    /// not ready for the placement's offers, as it does for a store that failed a write.
     pub fn fail_state_replica_installation(&self) {
         self.inner
-            .state_replica_installation_failing
-            .store(true, Ordering::Release);
+            .state_replica_refusals
+            .send_modify(|refusals| refusals.installation_failing = true);
     }
 
+    /// Let every node install the checkpoints it replicates again: each tells every owner it
+    /// declined that it is ready again.
     pub fn restore_state_replica_installation(&self) {
         self.inner
-            .state_replica_installation_failing
-            .store(false, Ordering::Release);
+            .state_replica_refusals
+            .send_modify(|refusals| refusals.installation_failing = false);
     }
 
     pub fn set_listener_bind_ip(&self, node_id: ClusterNodeName, host: IpAddr) {
@@ -2804,18 +2795,6 @@ impl FaultInjection {
         configured
     }
 
-    pub(crate) fn state_replica_polling_is_paused(&self) -> bool {
-        self.inner
-            .state_replica_polling_paused
-            .load(Ordering::Acquire)
-    }
-
-    pub(crate) fn state_checkpoint_announcements_are_lost(&self) -> bool {
-        self.inner
-            .state_checkpoint_announcements_lost
-            .load(Ordering::Acquire)
-    }
-
     pub(crate) fn wasm_checkpoint_storage_fails(&self) -> bool {
         self.inner
             .wasm_checkpoint_storage_failing
@@ -2830,8 +2809,9 @@ impl FaultInjection {
 
     pub(crate) fn state_replica_installation_fails(&self) -> bool {
         self.inner
-            .state_replica_installation_failing
-            .load(Ordering::Acquire)
+            .state_replica_refusals
+            .borrow()
+            .installation_failing
     }
 
     pub(crate) fn scheduler_mode(&self) -> SchedulerMode {

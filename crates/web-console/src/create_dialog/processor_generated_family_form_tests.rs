@@ -3,9 +3,9 @@
 //!
 //! Layer: test harness, outside product layer order.
 //! - **Owns.** Focused checks of the rendered generator, inferencer and WASM processor controls,
-//!   the typed questions their materialized-relay, binding and field pickers ask, the references
-//!   those pickers insert, their canonical submissions, and their invalidation by a changed
-//!   domain.
+//!   the typed questions their materialized-relay, binding, state schema and field pickers ask,
+//!   the references those pickers insert or select, their canonical submissions, and their
+//!   invalidation by a changed domain.
 //! - **Depends on.** Processor drafts, typed choices and the create dialog component.
 //! - **Must not know.** Browser transport, registry validation or runtime processing.
 
@@ -27,7 +27,7 @@ use super::{
     ChoiceControl, CreateDialog, CreateDialogProps, CreateDispatch, CreateKind, CreateSignals,
     ingestor_route_draft::FlushDraft,
     processor_draft::ProcessorDraftError,
-    processor_inferencer_draft::{DimensionDraft, StateInitialDraft},
+    processor_inferencer_draft::{EditedShape, InputSourceKind, StateInitialDraft},
     resource_pin_draft::ResourcePinError,
     select_choice, selected_choice,
 };
@@ -144,19 +144,13 @@ fn generated_family_forms_render_their_own_sections_and_omit_what_they_do_not_de
             Some(models()),
             "global-create-button",
         );
-        signals.inferencer.update(|draft| {
-            draft.choose_unparametrized();
-            if let Some(inferencer) = draft.inferencer_mut() {
-                inferencer.state.add();
-                if let Some(binding) = inferencer.state.active_mut() {
-                    binding.initial = StateInitialDraft::Constant(String::new());
-                }
-            }
-        });
-        let inferencer = render(signals);
+        signals
+            .inferencer
+            .update(|draft| draft.choose_unparametrized());
+        let stateless = render(signals);
         assert_renders(
-            &inferencer,
-            "inferencer",
+            &stateless,
+            "stateless inferencer",
             &[
                 "create-processor-input-list",
                 "create-processor-mode",
@@ -173,16 +167,16 @@ fn generated_family_forms_render_their_own_sections_and_omit_what_they_do_not_de
                 "create-inferencer-tensors",
                 "create-inferencer-execution-mode",
                 "create-inferencer-input-name",
+                "create-inferencer-input-source",
+                "data-source=\"expression\"",
+                "data-source=\"state\"",
                 "create-inferencer-input-shape",
                 "create-tensor-dimension-size",
                 "create-tensor-add-dimension",
                 "create-inferencer-input-expression",
                 "create-inferencer-input-fields",
-                "create-inferencer-state-input",
-                "create-inferencer-state-output",
-                "create-inferencer-state-shape",
-                "create-inferencer-state-initial",
-                "create-inferencer-state-constant",
+                "create-inferencer-state",
+                "create-inferencer-add-state",
                 "create-inferencer-output-name",
                 "create-inferencer-output-shape",
                 "create-processor-state-list",
@@ -195,6 +189,69 @@ fn generated_family_forms_render_their_own_sections_and_omit_what_they_do_not_de
                 "create-generator-relay",
                 "create-wasm-max-fuel",
                 "create-processor-branch-key-fields",
+                "create-inferencer-remove-state",
+                "create-inferencer-state-schema",
+                "create-inferencer-state-fields",
+                "create-inferencer-input-state-field",
+            ],
+        );
+
+        // Carried state offers its schema, the schema's fields and, for the field being edited,
+        // its INITIALIZE value, SAVE output and tensor.
+        signals.inferencer.update(|draft| {
+            if let Some(inferencer) = draft.inferencer_mut() {
+                inferencer.carry_state();
+                inferencer.select_state_schema(&node(ModelKind::Schema, "running_state"));
+                inferencer.select_state_field(field("total"));
+                if let Some(listed) = inferencer.active_state_field_mut() {
+                    listed.initial = StateInitialDraft::Constant(String::new());
+                }
+            }
+        });
+        let stateful = render(signals);
+        assert_renders(
+            &stateful,
+            "stateful inferencer",
+            &[
+                "create-inferencer-remove-state",
+                "create-inferencer-state-schema",
+                "create-inferencer-state-fields",
+                "create-inferencer-state-field-list",
+                "data-state-field=\"total\"",
+                "create-inferencer-state-initialize",
+                "data-initialize=\"zeros\"",
+                "data-initialize=\"constant\"",
+                "create-inferencer-state-constant",
+                "create-inferencer-state-save",
+                "create-inferencer-state-shape",
+                "create-inferencer-state-type",
+                "create-inferencer-input-expression",
+            ],
+            &[
+                "create-inferencer-add-state",
+                "create-inferencer-input-state-field",
+            ],
+        );
+
+        // A mapping that reads a state field offers the state schema's fields instead of the live
+        // input's, and declares no shape of its own.
+        signals.inferencer.update(|draft| {
+            if let Some(inferencer) = draft.inferencer_mut() {
+                inferencer.read_active_input_from(InputSourceKind::State);
+            }
+        });
+        let reading_state = render(signals);
+        assert_renders(
+            &reading_state,
+            "inferencer reading a state field",
+            &[
+                "create-inferencer-input-state-field",
+                "create-inferencer-input-state-tensor",
+            ],
+            &[
+                "create-inferencer-input-expression",
+                "create-inferencer-input-fields",
+                "create-inferencer-input-shape",
             ],
         );
 
@@ -507,12 +564,133 @@ fn inferencer_and_wasm_pickers_ask_for_their_binding_and_the_fields_their_routes
                 .inputs
                 .active()
                 .assured("one input exists")
-                .expression,
-            "input.vector"
+                .expression(),
+            Some("input.vector")
         );
         assert_eq!(
             draft.active_route().assured("the route exists").assignments[0].expression,
             "score"
+        );
+
+        // Carried state names an internal schema of the domain and lists the fields of it.
+        assert_eq!(
+            missing(signals, ChoiceControl::InferencerStateSchema),
+            "Carry state before choosing its schema"
+        );
+        signals.inferencer.update(|draft| {
+            if let Some(inferencer) = draft.inferencer_mut() {
+                inferencer.carry_state();
+            }
+        });
+        assert_eq!(
+            question(signals, ChoiceControl::InferencerStateSchema),
+            (ChoiceTarget::Schema, vec![ChoiceValue::Domain(models())])
+        );
+        assert_eq!(
+            missing(signals, ChoiceControl::InferencerStateField),
+            "Choose the state schema before its fields"
+        );
+        let running_state = ChoiceValue::Model(node(ModelKind::Schema, "running_state"));
+        select_choice(
+            signals,
+            ChoiceControl::InferencerStateSchema,
+            running_state.clone(),
+        );
+        assert!(selected_choice(
+            signals,
+            ChoiceControl::InferencerStateSchema,
+            &running_state
+        ));
+        assert!(!selected_choice(
+            signals,
+            ChoiceControl::InferencerStateSchema,
+            &ChoiceValue::Model(node(ModelKind::Schema, "other_state"))
+        ));
+        assert_eq!(
+            question(signals, ChoiceControl::InferencerStateField),
+            (
+                ChoiceTarget::SchemaField,
+                vec![ChoiceValue::Domain(models()), running_state.clone()]
+            )
+        );
+        let total = ChoiceValue::Field(field("total"));
+        assert!(!selected_choice(
+            signals,
+            ChoiceControl::InferencerStateField,
+            &total
+        ));
+        select_choice(signals, ChoiceControl::InferencerStateField, total.clone());
+        assert!(selected_choice(
+            signals,
+            ChoiceControl::InferencerStateField,
+            &total
+        ));
+        let controls = signals.processor_open_controls();
+        assert!(controls.contains(&ChoiceControl::InferencerStateSchema));
+        assert!(controls.contains(&ChoiceControl::InferencerStateField));
+        assert!(controls.contains(&ChoiceControl::InferencerInputField));
+        assert!(!controls.contains(&ChoiceControl::InferencerInputStateField));
+
+        // A second mapping reads a field of that schema whole instead of the live input.
+        signals.inferencer.update(|draft| {
+            if let Some(inferencer) = draft.inferencer_mut() {
+                inferencer.inputs.add();
+            }
+        });
+        assert_eq!(
+            missing(signals, ChoiceControl::InferencerInputStateField),
+            "Make the INPUTS tensor read a state field before choosing it"
+        );
+        signals.inferencer.update(|draft| {
+            if let Some(inferencer) = draft.inferencer_mut() {
+                inferencer.read_active_input_from(InputSourceKind::State);
+            }
+        });
+        assert_eq!(
+            missing(signals, ChoiceControl::InferencerInputField),
+            "This INPUTS tensor reads a state field, not the live input"
+        );
+        assert_eq!(
+            question(signals, ChoiceControl::InferencerInputStateField),
+            (
+                ChoiceTarget::SchemaField,
+                vec![ChoiceValue::Domain(models()), running_state]
+            )
+        );
+        let controls = signals.processor_open_controls();
+        assert!(controls.contains(&ChoiceControl::InferencerInputStateField));
+        assert!(!controls.contains(&ChoiceControl::InferencerInputField));
+        assert!(!selected_choice(
+            signals,
+            ChoiceControl::InferencerInputStateField,
+            &total
+        ));
+        select_choice(
+            signals,
+            ChoiceControl::InferencerInputStateField,
+            total.clone(),
+        );
+        assert!(selected_choice(
+            signals,
+            ChoiceControl::InferencerInputStateField,
+            &total
+        ));
+        let draft = signals.inferencer.get_untracked();
+        let inferencer = draft
+            .inferencer()
+            .assured("an inferencer draft holds its model");
+        assert_eq!(
+            inferencer
+                .inputs
+                .active()
+                .and_then(|mapping| mapping.state_field())
+                .map(|bound| bound.name().as_str()),
+            Some("total")
+        );
+        // The first mapping keeps its expression.
+        assert_eq!(
+            inferencer.inputs.items[0].expression(),
+            Some("input.vector")
         );
 
         signals.open(
@@ -636,19 +814,30 @@ fn generated_family_submissions_render_their_canonical_statements() {
                 inferencer.working_memory = Some(InferencerWorkingMemory::Retained);
                 if let Some(mapping) = inferencer.inputs.active_mut() {
                     mapping.tensor = "features".into();
-                    mapping.shape.dimensions = vec![DimensionDraft::Size("2".into())];
-                    mapping.expression = "input.vector".into();
+                    mapping.set_expression("input.vector".into());
                 }
-                inferencer.state.add();
-                if let Some(binding) = inferencer.state.active_mut() {
-                    binding.input = "state_in".into();
-                    binding.output = "state_out".into();
-                    binding.shape.dimensions = vec![DimensionDraft::Size("2".into())];
-                    binding.initial = StateInitialDraft::Zeros;
+                if let Some(shape) = inferencer.edited_shape_mut(EditedShape::Input) {
+                    shape.set_size(0, "2".into());
+                }
+                inferencer.carry_state();
+                inferencer.select_state_schema(&node(ModelKind::Schema, "running_state"));
+                inferencer.select_state_field(field("total"));
+                if let Some(listed) = inferencer.active_state_field_mut() {
+                    listed.shape.set_size(0, "2".into());
+                    listed.initial = StateInitialDraft::Zeros;
+                    listed.save = "state_out".into();
+                }
+                inferencer.inputs.add();
+                if let Some(mapping) = inferencer.inputs.active_mut() {
+                    mapping.tensor = "state_in".into();
+                }
+                inferencer.read_active_input_from(InputSourceKind::State);
+                inferencer.bind_active_input(field("total"));
+                if let Some(shape) = inferencer.edited_shape_mut(EditedShape::Output) {
+                    shape.set_size(0, "1".into());
                 }
                 if let Some(declaration) = inferencer.outputs.active_mut() {
                     declaration.tensor = "score".into();
-                    declaration.shape.dimensions = vec![DimensionDraft::Size("1".into())];
                 }
             }
             if let Some(route) = draft.active_route_mut() {
@@ -663,9 +852,12 @@ fn generated_family_submissions_render_their_canonical_statements() {
             "USING RESOURCE scoring VERSION LATEST",
             "FILE 'models/running_sum.onnx'",
             "WORKING MEMORY RETAINED",
-            "'features' DENSE TENSOR<F32>[2] = input.vector",
-            "'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS",
-            "'score' DENSE TENSOR<F32>[1]",
+            // The state field's binding and its SAVE output declare the one tensor the carried
+            // state gives the field, each entry on its own line.
+            "  INPUTS {\n    'features' DENSE TENSOR<F32>[2] = input.vector,\n    'state_in' \
+             DENSE TENSOR<F32>[2] = state.total\n  }\n  STATE SCHEMA running_state\n    \
+             INITIALIZE {\n      total = ZEROS\n    }\n    SAVE {\n      total = 'state_out' \
+             DENSE TENSOR<F32>[2]\n    }\n  OUTPUT SCHEMA {\n    'score' DENSE TENSOR<F32>[1]\n  }",
         ] {
             assert!(inferencer.contains(clause), "{clause}: {inferencer}");
         }
@@ -768,6 +960,15 @@ fn a_changed_domain_requires_the_materialized_relay_and_the_binding_again() {
                 binding.file = "models/simple_score.onnx".into();
             }
         });
+        signals.inferencer.update(|draft| {
+            if let Some(inferencer) = draft.inferencer_mut() {
+                inferencer.carry_state();
+                inferencer.select_state_schema(&node(ModelKind::Schema, "running_state"));
+                inferencer.select_state_field(field("total"));
+                inferencer.read_active_input_from(InputSourceKind::State);
+                inferencer.bind_active_input(field("total"));
+            }
+        });
         signals.change_scope(Some(DomainName::parse("other").assured("valid domain")));
         signals.inferencer.update(|draft| {
             draft.select_input(&node(ModelKind::Relay, "features"));
@@ -784,5 +985,15 @@ fn a_changed_domain_requires_the_materialized_relay_and_the_binding_again() {
                 .file,
             "models/simple_score.onnx"
         );
+        // The state schema, the field the state lists and the field the mapping reads were all
+        // chosen in the domain the draft left, so each stays visible but must be chosen again.
+        let inferencer = draft
+            .inferencer()
+            .assured("an inferencer draft holds its model");
+        let state = inferencer.state.as_ref().assured("the draft carries state");
+        assert_eq!(state.current_schema(), None);
+        assert!(state.fields.contains_key(&field("total")));
+        assert!(!state.lists_current(&field("total")));
+        assert!(!inferencer.active_input_reads(&field("total")));
     });
 }

@@ -96,6 +96,57 @@ Feature: Connector buffers contribute to the node's held memory
       | 1     |
       | 3     |
 
+  Scenario Outline: An HTTP answer's body is counted while the arms that test it wait for its next part on <nodes> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 200; part bytes 16384; hold body; part done
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (event_id STRING);
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR input
+        FROM SCHEMA event MODE ACK SEQUENTIAL ACK TIMEOUT 1m
+        RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER output FROM events TO api METHOD 'POST' PATH '/events'
+        RESPONSE FORMAT RAW MAX RESPONSE SIZE 32KiB
+        ON RESPONSE 200 WHERE JAQ 'endswith("done")' OK
+        ON RESPONSE ANY REFUSED
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY FLUSH IMMEDIATE;
+      START;
+      RELOCATE EMITTER output ONTO NODE node-1 IGNORE PREFERENCES;
+      """
+    Given client "app" is connected to node "node-1"
+    When client "app" opens producer "input" on ingestor "input" expecting fields "event_id STRING"
+    And producer "input" submits batch "judged" with rows
+      | event_id |
+      | one      |
+    Then HTTP receiver "api" eventually receives at least 1 request
+    # The emitter holds the part that arrived, in an allocation that never passes MAX RESPONSE SIZE.
+    And node "node-1" eventually reports held memory "emitters" between 16384 and 36864 bytes
+    When HTTP receiver "api" continues its held bodies
+    Then batch "judged" completes
+    And node "node-1" eventually reports held memory "emitters" between 0 and 4096 bytes
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then every node eventually reports held memory "total" between 0 and 0 bytes
+
+    Examples:
+      | nodes |
+      | 1     |
+      | 3     |
+
   Scenario Outline: A pending OTLP export counts both owned copies of its request on <nodes> nodes
     Given OTLP receiver "collector" is running for "http/protobuf"
     And HTTP receiver "collector" answers with
