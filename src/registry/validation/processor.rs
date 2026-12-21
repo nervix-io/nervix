@@ -1475,11 +1475,24 @@ pub(in crate::registry) fn ensure_inferencer_input_mappings(
             reason: "inferencer requires at least one input relay".to_string(),
         }));
     };
-    let mut sensitive = false;
+    // A model output derives from every value the model reads, a carried state field declared
+    // sensitive included.
+    let mut sensitive = match &processor.state {
+        Some(state) => {
+            let schema =
+                super::schema::expect_schema_model(domain, identifier, models, &state.schema)?;
+            schema.fields.iter().any(|field| field.sensitive)
+        }
+        None => false,
+    };
     for mapping in &processor.inputs {
+        // A state field reaches the model whole and is validated with the state declaration.
+        let Some(expression) = mapping.expression() else {
+            continue;
+        };
         let expected_type = mapping.schema.message_type().arrow_data_type();
         let value = lower_assignment_value(
-            &mapping.expression,
+            expression,
             SemanticScopePolicy::read_write("input", "input"),
             DeclaredResult::Type(&expected_type),
         )

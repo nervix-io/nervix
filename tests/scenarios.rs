@@ -12749,7 +12749,7 @@ async fn given_node_has_large_resource_file(
 }
 
 /// The generated ONNX models a fixture resource directory carries under `models/`.
-const ONNX_FIXTURE_MODELS: [&str; 10] = [
+const ONNX_FIXTURE_MODELS: [&str; 11] = [
     "simple_score.onnx",
     "alternate_score.onnx",
     "batch_score.onnx",
@@ -12759,6 +12759,7 @@ const ONNX_FIXTURE_MODELS: [&str; 10] = [
     "f64_score.onnx",
     "running_sum.onnx",
     "checked_running_sum.onnx",
+    "paired_running_sum.onnx",
     "wide_running_sum.onnx",
 ];
 

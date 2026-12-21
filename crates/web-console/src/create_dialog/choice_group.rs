@@ -383,7 +383,10 @@ pub(super) fn selected_choice(
         (
             ChoiceControl::GeneratorRelay
             | ChoiceControl::ProcessorResource
-            | ChoiceControl::ProcessorResourceVersion,
+            | ChoiceControl::ProcessorResourceVersion
+            | ChoiceControl::InferencerStateSchema
+            | ChoiceControl::InferencerStateField
+            | ChoiceControl::InferencerInputStateField,
             value,
         ) => signals.generated_family_selected(control, value),
         (ChoiceControl::ProcessorErrorRelay, ChoiceValue::Model(node)) => {
@@ -712,6 +715,9 @@ pub(super) fn select_choice(signals: CreateSignals, control: ChoiceControl, valu
             | ChoiceControl::ProcessorResource
             | ChoiceControl::ProcessorResourceVersion
             | ChoiceControl::InferencerInputField
+            | ChoiceControl::InferencerStateSchema
+            | ChoiceControl::InferencerStateField
+            | ChoiceControl::InferencerInputStateField
             | ChoiceControl::ProcessorBranchKeyField
             | ChoiceControl::WasmGuestField,
             value,

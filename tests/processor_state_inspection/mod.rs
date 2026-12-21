@@ -62,7 +62,7 @@ fn statement_kind(kind: &str) -> &'static str {
 
 fn primary_table(kind: &str) -> &'static str {
     match kind {
-        "inferencer" => "tensor_1",
+        "inferencer" => "state",
         "reorderer" => "pending",
         "correlator" => "left",
         "deduplicator" => "keys",

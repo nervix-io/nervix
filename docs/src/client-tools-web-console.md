@@ -501,18 +501,26 @@ have; the registry reports such a scope inline while the draft stays editable.
 An inferencer form follows the junction form's parametrization, input, filter, acknowledgement,
 state and relay rules. It selects a resource and one of its completed versions or `LATEST`, which
 stays the requested version until the statement is applied, and the model `FILE` inside that
-version. Its tensor section edits the ordered `INPUTS`, the optional `STATE` and the ordered `OUTPUT
-SCHEMA`. Each tensor names its model port and declares its dense `F32` shape axis by axis: a
-positive fixed size, `DYNAMIC`, or `BATCH`. An `INPUTS` mapping holds an expression over the live
-input, into which a picker inserts `input.<field>`; a `STATE` binding names its input and the output
-it comes `FROM` and requires `INITIAL ZEROS` or an `INITIAL` constant. The form shows the execution
-mode the shapes imply, per message or batched, and the refusal of shapes that mix the two or
-give state a `BATCH` axis, by the inferencer Model's own rule; the registry applies it when the
-statement is created. Routes are set-only with an explicit flush policy: they insert each output
-tensor whose name is a field name as that generated field and, when parametrized, the branch key's
-fields, and never offer the live input. The model file is read when the inferencer is created, so
-a missing or unreadable file, like a mapping the model rejects, is reported inline while the
-draft, its tensors included, stays editable.
+version. Its tensor section edits the ordered `INPUTS`, the optional carried state and the ordered
+`OUTPUT SCHEMA`. Each tensor names its model port and declares its dense `F32` shape axis by axis: a
+positive fixed size, `DYNAMIC`, or `BATCH`. An `INPUTS` mapping holds either an expression over the
+live input, into which a picker inserts `input.<field>`, or one field of the state schema, which
+the model receives whole as `state.<field>`. The state section selects the internal schema
+`STATE SCHEMA` names and offers its fields in schema order. Each field it lists, once, takes
+`INITIALIZE` as `ZEROS` or a constant, the model output port `SAVE` takes its next value from, and
+the dense tensor the field is carried as, which the field's type implies: `F32` has no axis and
+`ARRAY<F32, 2>` one axis of 2. The form shows the field type that tensor carries and writes the
+tensor for the field's `INPUTS` binding and its `SAVE` output alike, so a mapping that reads a state
+field declares no shape of its own. `INITIALIZE` and `SAVE` list the fields in the order the section
+lists them, and the registry requires every field of the schema to be initialized and saved exactly
+once, at the tensor its type implies. The form shows the execution mode the shapes imply, per
+message or batched, and the refusal of shapes that mix the two or give state a `BATCH` axis, by the
+inferencer Model's own rule; the registry applies it when the statement is created. Routes are
+set-only with an explicit flush policy: they insert each output tensor whose name is a field name
+as that generated field and, when parametrized, the branch key's fields, and never offer the live
+input. The model file is read when the inferencer is created, so a missing or unreadable file, like
+a mapping the model rejects, is reported inline while the draft, its tensors and state included,
+stays editable.
 
 A WASM processor form follows the same parametrization, input, filter, acknowledgement, state and
 relay rules, and the same resource, version and `FILE` choices for its guest module. `MAX FUEL` is a

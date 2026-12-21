@@ -448,6 +448,8 @@ pub(crate) enum RegistryError {
         node: ModelName,
         port: String,
     },
+    #[error("inferencer '{node}' declares invalid state in domain '{domain}'")]
+    InferencerStateDeclaration { domain: DomainName, node: ModelName },
     #[error("ingestor '{ingestor}' has invalid instancing in domain '{domain}'")]
     IngestorInstancing {
         domain: DomainName,

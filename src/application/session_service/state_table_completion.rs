@@ -23,22 +23,6 @@ use nervix_models::{
 use super::CompletionSnapshot;
 
 impl CompletionSnapshot<'_> {
-    /// Tensor state table names (`tensor_1` .. `tensor_N`) for a configured inferencer.
-    pub(super) fn inferencer_state_table_candidates(
-        &self,
-        name: &nervix_models::InferencerName,
-        prefix: &str,
-    ) -> Vec<String> {
-        let node = NodeRef::new(ModelKind::Inferencer, name);
-        let Some(Model::Inferencer(inferencer)) = self.models.get(&node) else {
-            return Vec::new();
-        };
-        (1..=inferencer.state.len())
-            .map(|position| format!("tensor_{position}"))
-            .filter(|table| table.starts_with(prefix))
-            .collect()
-    }
-
     /// Branch key fields for a `SHOW … STATE … WHERE branch.<field>` target.
     pub(super) fn state_table_branch_field_candidates(
         &self,
@@ -180,7 +164,7 @@ impl CompletionSnapshot<'_> {
         table: &FieldName,
     ) -> Option<Vec<String>> {
         let ProcessorStateSection::Keys =
-            ProcessorStateSection::from_table_name(ModelKind::Deduplicator, table.as_str(), 0)?
+            ProcessorStateSection::from_table_name(ModelKind::Deduplicator, table.as_str())?
         else {
             return None;
         };
@@ -201,7 +185,7 @@ impl CompletionSnapshot<'_> {
         table: &FieldName,
     ) -> Option<Vec<String>> {
         let ProcessorStateSection::Pending =
-            ProcessorStateSection::from_table_name(ModelKind::Reorderer, table.as_str(), 0)?
+            ProcessorStateSection::from_table_name(ModelKind::Reorderer, table.as_str())?
         else {
             return None;
         };
@@ -246,7 +230,7 @@ impl CompletionSnapshot<'_> {
         table: &FieldName,
     ) -> Option<Vec<String>> {
         let section =
-            ProcessorStateSection::from_table_name(ModelKind::Correlator, table.as_str(), 0)?;
+            ProcessorStateSection::from_table_name(ModelKind::Correlator, table.as_str())?;
         let Model::Correlator(correlator) = self
             .models
             .get(&NodeRef::new(ModelKind::Correlator, name))?
@@ -270,7 +254,7 @@ impl CompletionSnapshot<'_> {
         table: &FieldName,
     ) -> Option<Vec<String>> {
         let section =
-            ProcessorStateSection::from_table_name(ModelKind::WindowProcessor, table.as_str(), 0)?;
+            ProcessorStateSection::from_table_name(ModelKind::WindowProcessor, table.as_str())?;
         let Model::WindowProcessor(window) = self
             .models
             .get(&NodeRef::new(ModelKind::WindowProcessor, name))?
@@ -309,12 +293,16 @@ impl CompletionSnapshot<'_> {
         else {
             return None;
         };
-        let section = ProcessorStateSection::from_table_name(
-            ModelKind::Inferencer,
-            table.as_str(),
-            inferencer.state.len(),
-        )?;
-        Some(field_name_strings(&section.inferencer_fields(false)))
+        match ProcessorStateSection::from_table_name(ModelKind::Inferencer, table.as_str())? {
+            ProcessorStateSection::Header => Some(field_name_strings(
+                &ProcessorStateSection::Header.inferencer_fields(&[], false),
+            )),
+            ProcessorStateSection::State => {
+                let declaration = inferencer.state.as_ref()?;
+                Some(field_name_strings(self.schema_fields(&declaration.schema)?))
+            }
+            _ => None,
+        }
     }
 
     fn window_aggregate_argument_count(

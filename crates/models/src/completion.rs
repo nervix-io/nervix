@@ -14,9 +14,9 @@
 
 use crate::{
     BuiltinFunctionName, CodecWireFormat, CreateRelay, EmitterEntityKind, FieldName,
-    InferencerName, IngestorEntityKind, IngestorReferenceKind, ModelKind, NodeRef,
-    ParametrizerName, RelayName, RelayParametrization, ReordererName, SchemaName,
-    StateInspectedProcessor, WindowBound, WindowStateLimit, WireSchemaName,
+    IngestorEntityKind, IngestorReferenceKind, ModelKind, NodeRef, ParametrizerName, RelayName,
+    RelayParametrization, ReordererName, SchemaName, StateInspectedProcessor, WindowBound,
+    WindowStateLimit, WireSchemaName,
 };
 
 /// The graph node named by a `SHOW <kind> <name> [MATERIALIZED] STATE` statement.
@@ -82,8 +82,6 @@ pub enum SemanticReference {
     /// Fields of the first (schema-equivalent) input of an existing processor, which the key its
     /// `ALTER` constructs reads as `input`.
     KeyInputField(KeyedProcessor),
-    /// Dynamic `tensor_<n>` state tables declared by an inferencer.
-    InferencerStateTable(InferencerName),
     /// Branch key fields of the graph node a state-table `WHERE` filters.
     StateTableBranchField(StateTableTarget),
     /// Columns of the named state table in a state-table `WHERE`.

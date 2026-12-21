@@ -31,7 +31,7 @@ pub const fn fixed_state_tables(kind: ModelKind) -> &'static [&'static str] {
         ModelKind::Reorderer => &["pending"],
         ModelKind::Correlator => &["left", "right"],
         ModelKind::WindowProcessor => &["rows", "header", "accumulators"],
-        ModelKind::Inferencer => &["header"],
+        ModelKind::Inferencer => &["header", "state"],
         _ => &[],
     }
 }
@@ -341,7 +341,8 @@ pub enum StateInspectionRejection {
     ReplyTooLarge,
 }
 
-/// Typed sections of the current stateful processor kinds, including metadata and inference tensors.
+/// Typed sections of the current stateful processor kinds, including metadata and an inferencer's
+/// carried state.
 #[derive(
     Debug,
     Clone,
@@ -365,8 +366,8 @@ pub enum ProcessorStateSection {
     Rows,
     Header,
     Accumulators,
-    /// One declared inferencer STATE entry, in declaration order from zero.
-    Tensor(u32),
+    /// The record an inferencer carries for each branch: one column per field of its state schema.
+    State,
 }
 
 impl ProcessorStateSection {
@@ -380,81 +381,33 @@ impl ProcessorStateSection {
         )
     )]
     pub const FIXED_SECTION_COUNT: usize = 3;
-    /// Stable section names do not collide with arbitrary model port names.
+    /// The section's stable name.
     pub fn name(self) -> String {
-        use meticulous::OptionExt as _;
-        match self {
-            Self::Tensor(index) => {
-                let ordinal = u64::from(index)
-                    .checked_add(1)
-                    .assured("a u32 tensor index plus one fits u64");
-                format!("tensor_{ordinal}")
-            }
-            _ => self.as_ref().to_string(),
-        }
+        self.as_ref().to_string()
     }
 
-    /// Resolves `table` to the section of `kind` (with `inferencer_tensors` declared `STATE`
-    /// entries for an inferencer), or `None` when `kind` offers no such table.
-    pub fn from_table_name(
-        kind: ModelKind,
-        table: &str,
-        inferencer_tensors: usize,
-    ) -> Option<Self> {
+    /// Resolves `table` to the section of `kind`, or `None` when `kind` offers no such table.
+    pub fn from_table_name(kind: ModelKind, table: &str) -> Option<Self> {
         match (kind, table) {
             (ModelKind::Deduplicator, "keys") => Some(Self::Keys),
             (ModelKind::Reorderer, "pending") => Some(Self::Pending),
             (ModelKind::Correlator, "left") => Some(Self::Left),
             (ModelKind::Correlator, "right") => Some(Self::Right),
             (ModelKind::WindowProcessor, "rows") => Some(Self::Rows),
-            (ModelKind::WindowProcessor, "header") => Some(Self::Header),
+            (ModelKind::WindowProcessor | ModelKind::Inferencer, "header") => Some(Self::Header),
             (ModelKind::WindowProcessor, "accumulators") => Some(Self::Accumulators),
-            (ModelKind::Inferencer, "header") => Some(Self::Header),
-            (ModelKind::Inferencer, name) => {
-                let suffix = name.strip_prefix("tensor_")?;
-                if suffix.is_empty()
-                    || suffix.starts_with('0')
-                    || !suffix.bytes().all(|byte| byte.is_ascii_digit())
-                {
-                    return None;
-                }
-                let ordinal = suffix.parse::<usize>().ok()?;
-                let index = ordinal.checked_sub(1)?;
-                if index < inferencer_tensors {
-                    u32::try_from(index).ok().map(Self::Tensor)
-                } else {
-                    None
-                }
-            }
+            (ModelKind::Inferencer, "state") => Some(Self::State),
             _ => None,
         }
     }
 
-    /// All table names `kind` offers, in declaration order.
-    pub fn offered_tables(kind: ModelKind, inferencer_tensors: usize) -> Vec<String> {
-        let mut tables: Vec<String> = fixed_state_tables(kind)
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect();
-        if kind == ModelKind::Inferencer {
-            for index in 0..inferencer_tensors {
-                if let Ok(index) = u32::try_from(index) {
-                    tables.push(Self::Tensor(index).name());
-                }
-            }
-        }
-        tables
-    }
-
-    /// Fixed processor layouts have at most three sections. Tensor layouts have their header
-    /// first and one section per declared entry, so their index is addressed directly even for
-    /// a large model. The identity check also rejects malformed peer section identifiers.
+    /// Every processor layout has at most three sections, so a section is found among the first
+    /// three. The identity check also rejects malformed peer section identifiers.
     pub fn index_in<T>(self, sections: &[T], identity: impl Fn(&T) -> Self) -> Option<usize> {
         if sections.len() == 1 {
             return (identity(&sections[0]) == self).then_some(0);
         }
         let index = match self {
-            Self::Tensor(index) => usize::try_from(index).ok()?.checked_add(1)?,
             Self::Header
                 if sections
                     .first()
@@ -475,9 +428,14 @@ impl ProcessorStateSection {
         }
     }
 
-    /// The schemas of native inference observations; tensor values inherit the sensitivity of
-    /// every input and branch-key field, while shape, port names and lifecycle facts are public.
-    pub fn inferencer_fields(self, sensitive: bool) -> Vec<crate::SchemaField> {
+    /// The schemas of native inference observations. The `state` section has the fields of the
+    /// inferencer's state schema, `state_fields`; each is sensitive when the schema declares it so
+    /// or when any input or branch-key field is, `sensitive`. Lifecycle facts are public.
+    pub fn inferencer_fields(
+        self,
+        state_fields: &[crate::SchemaField],
+        sensitive: bool,
+    ) -> Vec<crate::SchemaField> {
         use crate::ParseAsType;
         match self {
             Self::Header => vec![
@@ -490,28 +448,15 @@ impl ProcessorStateSection {
                 metadata_field("replica_count", ParseAsType::U64, false),
                 metadata_field("stage", ParseAsType::String, false),
             ],
-            Self::Tensor(_) => {
-                let mut values = metadata_field(
-                    "values",
-                    ParseAsType::Vec {
-                        element: Box::new(ParseAsType::F32),
-                    },
-                    false,
-                );
-                values.sensitive = sensitive;
-                vec![
-                    metadata_field("input", ParseAsType::String, false),
-                    metadata_field("output", ParseAsType::String, false),
-                    metadata_field(
-                        "shape",
-                        ParseAsType::Vec {
-                            element: Box::new(ParseAsType::U64),
-                        },
-                        false,
-                    ),
-                    values,
-                ]
-            }
+            Self::State => state_fields
+                .iter()
+                .map(|field| crate::SchemaField {
+                    name: field.name.clone(),
+                    ty: field.ty.clone(),
+                    optional: false,
+                    sensitive: field.sensitive || sensitive,
+                })
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -539,12 +484,9 @@ impl ProcessorStateSection {
                 metadata_field("kind", ParseAsType::String, false),
                 metadata_field("count", ParseAsType::U64, false),
             ],
-            Self::Pending
-            | Self::Left
-            | Self::Right
-            | Self::Keys
-            | Self::Rows
-            | Self::Tensor(_) => Vec::new(),
+            Self::Pending | Self::Left | Self::Right | Self::Keys | Self::Rows | Self::State => {
+                Vec::new()
+            }
         }
     }
 }
@@ -608,37 +550,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn single_table_tensor_section_resolves_to_slot_zero() {
-        let single_tensor_0 = [ProcessorStateSection::Tensor(0)];
+    fn an_inferencer_offers_its_header_and_state_tables() {
         assert_eq!(
-            ProcessorStateSection::Tensor(0).index_in(&single_tensor_0, |s| *s),
+            fixed_state_tables(ModelKind::Inferencer),
+            ["header", "state"].as_slice()
+        );
+        for (table, section) in [
+            ("header", ProcessorStateSection::Header),
+            ("state", ProcessorStateSection::State),
+        ] {
+            assert_eq!(
+                ProcessorStateSection::from_table_name(ModelKind::Inferencer, table),
+                Some(section)
+            );
+            assert_eq!(section.name(), table);
+        }
+    }
+
+    #[test]
+    fn a_single_table_section_resolves_to_slot_zero() {
+        let single_state = [ProcessorStateSection::State];
+        assert_eq!(
+            ProcessorStateSection::State.index_in(&single_state, |s| *s),
             Some(0)
         );
         assert_eq!(
-            ProcessorStateSection::Tensor(1).index_in(&single_tensor_0, |s| *s),
+            ProcessorStateSection::Header.index_in(&single_state, |s| *s),
             None
         );
-        let single_tensor_3 = [ProcessorStateSection::Tensor(3)];
+        let both = [ProcessorStateSection::Header, ProcessorStateSection::State];
         assert_eq!(
-            ProcessorStateSection::Tensor(3).index_in(&single_tensor_3, |s| *s),
-            Some(0)
-        );
-        let multi = [
-            ProcessorStateSection::Header,
-            ProcessorStateSection::Tensor(0),
-            ProcessorStateSection::Tensor(1),
-        ];
-        assert_eq!(
-            ProcessorStateSection::Header.index_in(&multi, |s| *s),
+            ProcessorStateSection::Header.index_in(&both, |s| *s),
             Some(0)
         );
         assert_eq!(
-            ProcessorStateSection::Tensor(0).index_in(&multi, |s| *s),
+            ProcessorStateSection::State.index_in(&both, |s| *s),
             Some(1)
-        );
-        assert_eq!(
-            ProcessorStateSection::Tensor(1).index_in(&multi, |s| *s),
-            Some(2)
         );
     }
 }

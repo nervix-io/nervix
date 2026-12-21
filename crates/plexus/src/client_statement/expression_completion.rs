@@ -101,7 +101,7 @@ impl<'a> ExpressionCompletion<'a> {
         else {
             return None;
         };
-        match ProcessorStateSection::from_table_name(ModelKind::Reorderer, table.as_str(), 0) {
+        match ProcessorStateSection::from_table_name(ModelKind::Reorderer, table.as_str()) {
             Some(ProcessorStateSection::Pending) => Some(reorderer),
             _ => None,
         }
@@ -111,16 +111,10 @@ impl<'a> ExpressionCompletion<'a> {
         let Some((target, _)) = &self.state_table else {
             return Vec::new();
         };
-        let mut offers: Vec<CompletionExpectation> = fixed_state_tables(target.model_kind())
+        fixed_state_tables(target.model_kind())
             .iter()
             .map(|name| CompletionExpectation::Literal((*name).to_string()))
-            .collect();
-        if let StateTableTarget::Processor(StateInspectedProcessor::Inferencer(name)) = target {
-            offers.push(CompletionExpectation::Semantic(
-                SemanticReference::InferencerStateTable(name.clone()),
-            ));
-        }
-        offers
+            .collect()
     }
 
     fn functions(&self) -> Vec<CompletionExpectation> {
