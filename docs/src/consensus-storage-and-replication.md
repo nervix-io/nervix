@@ -899,6 +899,13 @@ move of its units that it was not planned for, so what a move prepared stays goo
 commit plan keeps what each of its steps depends on, each derived from what the steps before it
 write, and a resumed commit is refused only when one of those inputs changed.
 
+An observed partition topology changes the generation of the Models. Consensus therefore defers
+that publication while an admitted transaction for the same domain has an uncommitted step.
+Raft orders the topology proposal and the transaction's commit progress, so this rule also holds
+when the two race. The watcher retries on committed transaction progress after releasing any
+holds from a deferred proposal. The last step releases the publication when its effect is
+committed, before the servers finish applying it.
+
 ### Keyspace Names And The Stored-Shape Marker
 
 Each keyspace of the consensus database is named `raft_`, then the stored-shape marker, then the

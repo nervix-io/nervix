@@ -113,6 +113,47 @@ async fn then_observed_partitions_are_committed(
     }
 }
 
+#[then(
+    expr = "the committed partition topology for ingestor {string} stays at epoch {int} \
+            throughout {string}"
+)]
+async fn then_committed_partition_epoch_stays_fixed(
+    world: &mut ScenarioWorld,
+    ingestor: String,
+    epoch: u64,
+    duration: String,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let domain = scenario_domain(world, &world.domain);
+    let ingestor = IngestorName::try_from(expand_placeholders(world, &ingestor).as_str())
+        .expect("the scenario names a valid ingestor");
+    let leader = running_leader_node(world).await;
+    let observer = world
+        .fault_injection
+        .consensus_observer(&node_name(&leader));
+    let mut schedule_changes = observer.subscribe_schedule();
+    let window = async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            schedule_changes.mark_unchanged();
+            let schedule = observer.current_schedule().await;
+            let committed = schedule
+                .domain(&domain)
+                .and_then(|scheduled| scheduled.schedule.partition_topology.sources.get(&ingestor));
+            assert_eq!(
+                committed.map(|observation| observation.epoch),
+                Some(epoch),
+                "the committed topology for '{ingestor}' changed while a transaction was paused"
+            );
+            schedule_changes
+                .changed()
+                .await
+                .expect("the scenario leader keeps publishing schedule revisions");
+        }
+    };
+    let _elapsed = nervix_primitives::time::timeout(duration, window).await;
+}
+
 /// Reads, on every node, the samples the step's labels select throughout `duration`, from now: each
 /// read must find at least one such series, and together they must total exactly `expected`. A count
 /// that must not grow while a unit waits is read this way, from the moment the wait began, for a

@@ -1043,8 +1043,8 @@ release that fails leaves the key's branch where it was. While a step runs, the 
 - It wakes only for maintenance it can do now. A due wake comes before the unit's input, so a
   deadline whose work waits for a step would keep the unit from taking any input until that step
   ended. A WASM reset offers and confirms the branch lifecycle it changes itself, so from its
-  preparation until it is complete the unit's lifecycle snapshot sets no wake, and the reset's end
-  wakes the unit to take the snapshot it skipped. The owner test
+  preparation until it is complete the unit's lifecycle snapshot and offers set no wake, and the
+  reset's end wakes the unit to take the snapshot it skipped. The owner test
   `a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input` holds a
   reset's preparation for several snapshot intervals while a sibling branch's batch arrives.
 
@@ -1909,6 +1909,45 @@ retains. Cold assignment cleanup also discards superseded passive revisions. Col
 consumes the passive revision and reads the copy from the store under one `restore_metadata`
 charge of its exact length; non-branch handoff snapshots keep their revision and length in a cold
 recovery registry the same way.
+
+### Naming a new branch to its replicas
+
+A branch's state reaches a replica only after a lifecycle names the branch, and a promoted replica
+continues only the branches its lifecycles name: the registry of the branch's parametrizer partition
+decides which branches live, and every unit removes the others with their state. So two owners name
+a new branch to their replicas as it appears, rather than leaving it to their next lifecycle
+snapshot: the owner of the processor unit whose branches publish state, with the unit's lifecycle,
+and the owner of the parametrizer partition, with the partition's registry. Each offers its newest
+lifecycle at once for the first branch that appears, and at most once every publication interval
+after that: the branches that appear within an interval of an offer share the next one. A replica
+therefore holds a new branch's state, and a registry that keeps the branch alive, within about one
+publication interval of the branch's first change, and a failover loses no more of a new branch than
+of an established one.
+
+The unit's loop owns the unit's offers. The partition owner offers from a task of its own, which its
+maintenance task starts and ends with itself. That task waits for the count of the branches the
+partition's table has created, which the owner advances as it publishes each creation, a claimed
+key's included, and takes the owner's lock only when an offer is due.
+
+An owner stores each lifecycle before it offers it, as its lifecycle snapshot does, so a revision a
+replica holds is never one the owner could reuse with other contents after a restart. An offer
+carries the owner's whole lifecycle, which names every branch it holds, so its size, and that of the
+write before it, grows with the owner's branches and not with how many appeared. That is why
+branches share an offer: while branches keep appearing, an owner writes its lifecycle at most once
+every publication interval. Each owner still saves its lifecycle on its own cadence as well, and an
+offer that finds its newest lifecycle already saved does not write it again. A branch whose state a
+claim brought from another partition appears in its new unit the same way.
+
+An owner that owes no offer holds no timer, so an established branch's input arms none. An owner
+without a replica forms no lifecycle for its new branches and offers them once a state assignment
+gives it its first replica. One task for the owner waits for that assignment and reports it through
+a channel only the owner reads, because the unit's loop would otherwise register with the node's
+one announcement channel for every batch it takes. The task registers for the next assignment
+before it reads the current one, so it never misses the one that brings a replica. The Shuttle check
+`shuttle_an_assignment_racing_the_wait_for_a_first_replica_is_never_missed` holds that order.
+
+A WASM processor and an unparametrized processor offer their lifecycle as each branch is installed
+instead, as described above, and their units make no offers of their own.
 
 ### Replica catch-up
 

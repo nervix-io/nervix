@@ -1256,7 +1256,7 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
 | `--runtime-replication-poll` | 1s | Cadence of the `REQUIRED WAIT` rechecks of held batches |
 | `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
-| `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state and a node's metric totals are offered |
+| `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state, a processor or parametrizer partition offers the lifecycle that names its new branches and a node's metric totals are offered |
 | `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
 | `--state-replica-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
 | `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round |
@@ -1274,9 +1274,10 @@ Each recheck, retry delay and interval is positive and at most `u32::MAX` second
 checks at the earlier of its next recheck and the delivery's admission deadline. A checkpoint offer
 is sent once to each replica that takes offers, and a replica report or a changed assignment wakes
 a waiting WASM checkpoint or reset. The publication interval is a declared pacing: after a change,
-a branch's next publication, an entity's next offer of its changed branches and the next offer of a
-node's changed metric totals follow no sooner than one interval after the previous one, and a state
-that is not changing holds no timer. The replication poll paces only the `REQUIRED WAIT` rechecks
+a branch's next publication, an entity's next offer of its changed branches, a processor's or
+parametrizer partition's next offer of the lifecycle that names its new branches and the next offer
+of a node's changed metric totals follow no sooner than one interval after the previous one, and a
+state that is not changing holds no timer. The replication poll paces only the `REQUIRED WAIT` rechecks
 of held batches, until their own event-driven waits replace them.
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive

@@ -302,6 +302,7 @@ mod internal_batch_payloads;
 mod kafka_offset_state;
 mod kafka_offset_transfer;
 mod kafka_start;
+mod lifecycle_offers;
 mod local_drain;
 mod local_save;
 mod lookup_hash_map;

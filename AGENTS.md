@@ -638,6 +638,10 @@ own contract.
 - Coverage producers and exports, source mapping and exclusions, ordinary report ownership, merge
   records and integrity verdicts, patch coverage, advisory CRAP, workspace union and mandatory
   complexity count. [Coverage Reports And The Complexity Gate](docs/src/coverage-reports.md)
+- Build, lint and test parallelism, local and CI: the sizing owner's readings, modes, overrides,
+  start gate, memory shares and decision record, each test runner's count, where each run takes its
+  count, the contract register and its validator, and the evidence behind each value.
+  [Build And Test Parallelism](docs/src/build-and-test-parallelism.md)
 - Bolero target registry and documentation-only CI selection.
   [Property Testing And Fuzzing](docs/src/property-testing-and-fuzzing.md)
 - When a decision needs a Kani proof, proof domains and assumptions, full-width and bounded-sequence
@@ -2201,18 +2205,23 @@ and restarts a running Check, so set labels before the run you mean to keep.
   explicit approval for that change, never inside a feature or a fix.
 - How much work runs at once is policy that only the human directing the session decides, for
   every local and CI run: the recipe bodies started together, Cargo compiler jobs, test, scenario
-  and runner concurrency, the typed ratchet's configurations and the compiler cache's scheduler
-  settings. An agent never changes or adds a parallelism value or derivation in a workflow, action,
-  Dockerfile, recipe, script, harness default or cache setting on its own initiative, and never
-  inside a change for another purpose. When a run appears to need different parallelism, it stops,
-  reports the evidence (durations, memory peaks, runner-load records, the out-of-memory kill or
-  timeout) to the human and proposes a change to the policy for every run. It proceeds only once the
-  human agrees to that global adjustment; agreement to a temporary, per-job or per-change alignment
-  does not count and is not sought. A concurrency a test's own contract fixes, such as a model
-  checker's serial run, a Turmoil simulation, a Deloxide inventory's declared load or a benchmark's
-  measurement settings, is part of that test, not parallelism policy. `just validate-parallelism`
-  enforces the rule and checks the declarations in `tests/parallelism-contracts.toml`.
-  [How much runs at once](docs/src/developing-nervix.md#how-much-runs-at-once) lists what each place sets today.
+  and runner concurrency, the typed ratchet's configurations, the memory shares of server compiles
+  and the compiler cache's scheduler settings. The sizing owner, `scripts/build_parallelism.py`,
+  applies the policy: right before a step, Cargo invocation or test run starts, it measures the
+  machine and sizes the work in the mode `NERVIX_PARALLELISM` selects, `measured` by default,
+  `full` or `cautious`. An agent never changes or adds a parallelism value or derivation, in the
+  owner or in a workflow, action, Dockerfile, recipe, script, harness default or cache setting, on
+  its own initiative, and never inside a change for another purpose. When a run appears to need
+  different parallelism, it stops, reports the evidence (durations, memory peaks, runner-load
+  records with the owner's decisions, the out-of-memory kill or timeout) to the human and proposes
+  a change to the policy for every run. It proceeds only once the human agrees to that global
+  adjustment; agreement to a temporary, per-job or per-change alignment does not count and is not
+  sought. A concurrency a test's own contract fixes, such as a model checker's serial run, a
+  Turmoil simulation, a Deloxide inventory's declared load or a benchmark's measurement settings,
+  is part of that test, not parallelism policy, and `tests/parallelism-contracts.toml` declares it
+  with its reason. `just validate-parallelism` refuses every undeclared count in the files it
+  reads. [Build And Test Parallelism](docs/src/build-and-test-parallelism.md) describes the owner,
+  its modes, the register and the validator, and how to propose a change.
 
 ### Finishing a change
 

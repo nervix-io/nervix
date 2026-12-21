@@ -1152,15 +1152,21 @@ describes.
 
 Network control calls wait for a connector permit in arrival order. A broker that does not answer
 cannot take the protected consensus capacity or every shared I/O thread. Kafka metadata, watermark,
-timestamp and seek operations take their control-call
-budget from the effective native `socket.timeout.ms`, including its driver default. The budget
-includes admission and the consumer's serialized control-operation turn. A cancelled running call
-keeps its permit and that turn until the driver returns, so a later assignment or seek cannot
-overtake it. Group commits have their separate one-in-flight owner; a failed commit does not
-prevent attempting unsubscribe.
-Consumer-group commits retain one admitted job per ingestor instance until the coordinator answers,
-including when the waiting caller is cancelled or its thirty-second deadline expires. Admission
-refusals remain transient ingestor failures; they never reject a record as invalid.
+timestamp and seek operations take their control-call budget from the effective native
+`socket.timeout.ms`, including its driver default. The budget includes admission and the consumer's
+serialized control-operation turn. A cancelled running call keeps its permit and that turn until the
+driver returns, so a later assignment or seek cannot overtake it. Group commits have their separate
+one-in-flight owner; a failed commit does not prevent attempting unsubscribe. Consumer-group commits
+retain one admitted job per ingestor instance until librdkafka ends the native call, including when
+the waiting caller is cancelled or its thirty-second deadline expires. librdkafka sends a commit at
+most three times and gives each of them `socket.timeout.ms` to be sent and answered. When it loses
+the connection to the group's coordinator before it sent the commit, the commit waits for a
+coordinator for at most `session.timeout.ms` and is sent as soon as there is one. A broker restart
+therefore costs the commits it catches on their way one coordinator lookup, and a broker that is
+gone for good gets every commit given up. Nervix's fork of librdkafka keeps that rule. The release
+it is based on tried a commit it could not send again without end, and took it for a failure of the
+coordinator it had just found, so that it looked the coordinator up again, round after round.
+Admission refusals remain transient ingestor failures; they never reject a record as invalid.
 
 librdkafka's producer flush parks its thread until every record was answered, so the producer's own
 polling thread makes it, as [Finishing an emitter](#finishing-an-emitter) describes: a finish takes
@@ -1185,13 +1191,15 @@ Destroying a librdkafka client is native work that waits, so Nervix never destro
 or producer on the thread that lets it go.
 
 Every consumer Nervix creates has a group, a partition inspector's included, and rust-rdkafka closes
-such a consumer by polling it in steps of 100 milliseconds until librdkafka reports it closed. A
-consumer that joined its group waits there for the coordinator to answer its LeaveGroup request,
-which librdkafka gives five seconds whatever `socket.timeout.ms` says, and librdkafka then joins its
-threads. Destroying a producer first stops its polling thread, which finishes its current poll of up
-to 100 milliseconds and any delivery report it is serving. rust-rdkafka then purges the records the
-producer still queues or has in flight, flushes for up to 500 milliseconds so that their reports
-are served, and librdkafka joins its threads, a broker thread still resolving a name included.
+such a consumer by polling it in steps of 100 milliseconds until librdkafka reports it closed. Under
+`OFFSET BY CONSUMER GROUP` in `MODE NO ACK`, librdkafka first commits what it delivered once more,
+and waits for that commit as long as for any other. A consumer that joined its group then waits for
+the coordinator to answer its LeaveGroup request, which librdkafka gives five seconds whatever
+`socket.timeout.ms` says, and librdkafka joins its threads. Destroying a producer first stops its
+polling thread, which finishes its current poll of up to 100 milliseconds and any delivery report it
+is serving. rust-rdkafka then purges the records the producer still queues or has in flight, flushes
+for up to 500 milliseconds so that their reports are served, and librdkafka joins its threads, a
+broker thread still resolving a name included.
 
 An ingestor or partition inspector shares its consumer with the driver jobs it admits, an emitter
 shares its producer with the partition lookups it admits, and any of them can hold the last handle.
@@ -1223,13 +1231,13 @@ update, using the current admitted state. An emitter initialization failure insi
 running host remains owned by that host's declared retry policy. Neither path requires a fresh
 configuration command.
 
-A joined consumer whose coordinator does not answer holds a connector permit for those five
-seconds, and a producer holds one for its polling thread's last poll and up to half a second of
-flushing. A broker that stops answering while its clients retire therefore delays the node's other
-Kafka control calls only once all connector permits are occupied. Node shutdown does not wait for
-a retirement. The process's runtime finishes or
-performs it as it stops after terminal teardown, as
-[Terminal Teardown](./shutdown.md#terminal-teardown) describes.
+A joined consumer whose coordinator does not answer holds a connector permit for those five seconds,
+once its last commit in `MODE NO ACK` has ended, and a producer holds one for its polling thread's
+last poll and up to half a second of flushing. A broker that stops answering while its clients
+retire therefore delays the node's other Kafka control calls only once all connector permits are
+occupied. Node shutdown does not wait for a retirement. The process's runtime finishes or performs
+it as it stops after terminal teardown, as [Terminal Teardown](./shutdown.md#terminal-teardown)
+describes.
 
 ### Bounds and deadlines
 
@@ -1405,9 +1413,13 @@ the bound closes that peer's connection, and the scenario observes the connectio
 the bound while the listener goes on reading its other peers. A silent endpoint accepts connections
 and never answers or reads, a stallable endpoint in front of a dependency stops carrying bytes in
 both directions while its connections stay open, or, armed with a count, cuts the connection that
-carries a client's byte past it as a transfer that breaks partway, the NATS endpoint a scenario controls can go down
-and refuse every reconnection, so a Core NATS client cannot flush, and the HTTP and gRPC receivers
-can hold a response; scenarios stand them where the stall belongs.
+carries a client's byte past it as a transfer that breaks partway, the NATS endpoint a scenario
+controls can go down and refuse every reconnection, so a Core NATS client cannot flush, and the HTTP
+and gRPC receivers can hold a response; scenarios stand them where the stall belongs. A cut resets
+the client and ends the dependency's stream right behind the last forwarded byte, or leaves the
+dependency's side open until the scenario ends, as a client that vanishes does. A scenario that
+expects the forwarded messages at a broker takes the second form: RabbitMQ drops a publish it has
+read but not handled yet when its connection ends.
 
 #### Review checklist
 
@@ -3712,9 +3724,10 @@ cut-off attempt prepared included, and the rows an emitter that commits on its o
 reaches staged rows through the lifecycle's `release_staged_as_done`, which an emitter that retains
 acknowledgements implements: it acknowledges what it retained, forgets the staged rows without
 publishing them and answers how many they were, so nothing it does afterwards, its own end included,
-resolves those acknowledgements again. Iceberg forgets its staged batches, and its staging directory
-goes with the emitter. The host then closes the transport without finishing it and reports the
-released records as the drop's undelivered records.
+resolves those acknowledgements again. This also counts and acknowledges Iceberg rows whose staging
+files were being removed after `GIVE UP AFTER` expired. The drop ends that wait and lets the staging
+directory go with the emitter. The host then closes the transport without finishing it and reports
+the released records as the drop's undelivered records.
 
 librdkafka sends lingering records at once only while a call to its flush is waiting: each broker
 thread checks that state when it next serves its partitions. rust-rdkafka's `flush` calls
@@ -4327,10 +4340,13 @@ reports sent metrics only after the commit reports publication. A failed commit 
 emitter's declared backoff until it succeeds, the stop deadline ends the attempt, or the emitter's
 `GIVE UP AFTER`, counted from the first failed commit attempt, passes. Then the host calls
 `EmitterLifecycle::abandon_staged`, which drops what the emitter staged, with its staging state, and
-returns the staged rows' acknowledgements; the host reports a batch failure with the class
-`unavailable` and refuses those acknowledgements. Giving up undoes nothing the destination applied,
-such as a commit it applied without its answer reaching the emitter. A connector that stages nothing
-keeps the default, which returns nothing. See [ACK Semantics And Effective
+returns the staged rows' acknowledgements. While cleanup waits, the emitter retains the rows' count
+and acknowledgements for a drop. If a stop deadline interrupts cleanup, the host answers the stop
+and resumes cleanup before staging or committing more rows. Once the emitter returns the
+acknowledgements, the host reports a batch failure with the class `unavailable` and refuses them.
+Giving up undoes nothing the destination applied, such as a commit it applied without its answer
+reaching the emitter. A connector that stages nothing keeps the default, which returns nothing.
+See [ACK Semantics And Effective
 Delivery](./emitters.md#ack-semantics-and-effective-delivery) for the user-visible delivery
 consequences.
 
@@ -4518,18 +4534,20 @@ scheduled, so a capped hint reads shorter there.
   producer on its polling thread while a `BackgroundFlush` lives, which the Kafka emitter's finish
   asks for; the released crate's `flush` parks its caller. It gives every failed HTTP request of
   librdkafka's OAUTHBEARER OIDC token refresh an error message: libcurl's name for its result when
-  libcurl described nothing, or the absence of a reason when a refusal's body has no text. librdkafka
-  records a failed token request, reports it as an authentication failure and asks again ten seconds
-  later only when the failure has a message, so without one a client would stay without a token,
-  reporting nothing. Its
-  `aws-lc` feature compiles librdkafka with CMake against the libcrypto and libssl that
-  `aws-lc-sys` builds with its `ssl` feature: the same `aws-lc-sys` `aws-lc-rs` links, so Kafka
-  TLS, SASL SCRAM and OAUTHBEARER share the product's one AWS-LC. The fork's build reads the
-  `links` metadata of the AWS-LC crate its backend selects under that crate's versioned key, so a
-  new `aws-lc-sys` release changes only the version the fork requires. An upgrade of `aws-lc-rs`
-  that moves to another `aws-lc-sys` moves the fork in the same change, because `just ratchet`
-  refuses a product that links two; [Cryptography](cryptography.md) owns that rule and lists what
-  librdkafka and the libcurl of its OAUTHBEARER token requests implement themselves.
+  libcurl described nothing, or the absence of a reason when a refusal's body has no text.
+  librdkafka records a failed token request, reports it as an authentication failure and asks again
+  ten seconds later only when the failure has a message, so without one a client would stay without
+  a token, reporting nothing. It lets an offset commit that was never sent wait for its group's
+  coordinator, as [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor)
+  describes; the released librdkafka looks the coordinator up again and again instead. Its `aws-lc`
+  feature compiles librdkafka with CMake against the libcrypto and libssl that `aws-lc-sys` builds
+  with its `ssl` feature: the same `aws-lc-sys` `aws-lc-rs` links, so Kafka TLS, SASL SCRAM and
+  OAUTHBEARER share the product's one AWS-LC. The fork's build reads the `links` metadata of the
+  AWS-LC crate its backend selects under that crate's versioned key, so a new `aws-lc-sys` release
+  changes only the version the fork requires. An upgrade of `aws-lc-rs` that moves to another
+  `aws-lc-sys` moves the fork in the same change, because `just ratchet` refuses a product that
+  links two; [Cryptography](cryptography.md) owns that rule and lists what librdkafka and the
+  libcurl of its OAUTHBEARER token requests implement themselves.
 
 - **Pulsar client.** The Pulsar ingestor and emitter build on Nervix's fork of `pulsar-rs`,
   `nervix-io/pulsar-rs`, because the released crate discards delivered redelivery counts and
@@ -5511,8 +5529,10 @@ scheduled, so a capped hint reads shorter there.
 ## Failure and observation
 
 A connector keeps the typed cause of a failed external answer and classifies it once into one of
-three outcomes. For example, an HTTP service's `403 Forbidden` refusal means the operator needs
-to fix access. It belongs to misconfiguration and leaves the emitter's unresolved work pending.
+three outcomes. For example, a Sentry or OTLP/HTTP service's `403 Forbidden` refusal means the
+operator needs to fix access. Both entities declare it a misconfiguration, which leaves the
+emitter's unresolved work pending. An `HTTP REQUEST` entity declares no outcome of its own: the
+statement's `ON RESPONSE` arms give every answer, a `403` included, the outcome they name.
 
 - A record rejection identifies the record that cannot be accepted. The host resolves that
   record through its error arms and keeps the outcomes of the other records independent.
