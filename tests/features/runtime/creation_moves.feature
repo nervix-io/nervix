@@ -162,10 +162,9 @@ Feature: Creating a graph node that brings running ones together moves them and 
   # The default scheduler of a three-node test cluster deals the pairs of partition and instance over
   # every cluster node, wherever the partitions run already. Every partition of orders runs on one
   # cluster node at first, so creating the Kafka reader, which writes orders alone, moves at least two
-  # of them. The Pulsar reader then brings both relays together, and they run apart. The leader
-  # commits what it observes of the Kafka topic about a second after the reader is created. The next
-  # creation waits for that, because it is refused if the topology it planned its moves from changes
-  # before it commits.
+  # of them. The Pulsar reader then brings both relays together, and they run apart. Its creation
+  # can run as the leader observes the first reader's topic. The admitted creation keeps the plan
+  # it is already committing.
   @creation_moves_default_scheduler
   Scenario Outline: The default scheduler answers the creation of Kafka and Pulsar ingestors with an instance for each partition in a <domain> domain on <nodes> nodes with <replicas> replicas
     Given Kafka is running
@@ -200,7 +199,6 @@ Feature: Creating a graph node that brings running ones together moves them and 
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       """
-    And within "30s" the partitions the leader observed for ingestor "kafka_reader" are committed as epoch 0
     And within "60s" these Plexus commands complete on the leader node
       """
       CREATE PULSAR TOPIC INGESTOR pulsar_reader
