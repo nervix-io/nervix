@@ -289,6 +289,7 @@ mod nats_authentication;
 mod nats_delivery;
 mod nats_stream_consumers;
 mod node_capabilities;
+mod node_file_reload;
 mod node_loss;
 mod node_memory;
 mod node_record;
@@ -297,6 +298,7 @@ mod paced_replication;
 mod paced_simulation;
 mod parametrizer_repartition;
 mod password_credentials;
+mod planned_move_hold_request;
 mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;
@@ -337,6 +339,7 @@ mod wasm_state_inspection;
 mod web_console_command_retry;
 mod web_console_connections;
 mod web_console_event_waits;
+mod web_console_page;
 mod web_console_request_window;
 mod web_console_restore_faults;
 mod web_console_unreadable;
@@ -913,6 +916,8 @@ struct ScenarioWorld {
     silent_interconnect_peers: Vec<nervix_primitives::net::TcpStream>,
     last_interconnect_attempt_error: Option<String>,
     server_process: Option<ServerProcess>,
+    /// What the node file reload scenarios keep between steps.
+    node_file_reload: node_file_reload::ReloadScenario,
     /// The native libraries of the scenario's server process: the ONNX Runtime library it was
     /// configured with and its dynamic loader's record.
     native_libraries: native_libraries::NativeLibraryWorld,
@@ -5195,9 +5200,10 @@ async fn start_ready_server_process_with_launch(
     world.server_process = Some(process);
 }
 
-/// Replaces the server process's interconnect private key with a FIFO that nothing writes to, and
-/// waits until the node's next reread of its interconnect TLS files waits to open it. That read
-/// never returns while the process lives, as a read from storage that stopped answering would.
+/// Replaces the server process's interconnect private key with a FIFO that nothing writes to, asks
+/// the node to reload its files, and waits until that reload's read of its interconnect TLS files
+/// waits to open the FIFO. That read never returns while the process lives, as a read from storage
+/// that stopped answering would.
 #[when("a read of the server process's interconnect TLS files never returns")]
 async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
     let process = world
@@ -5207,6 +5213,9 @@ async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
     process
         .replace_interconnect_private_key_with_fifo()
         .unwrap_or_else(|error| panic!("the private key could not become a FIFO: {error}"));
+    process
+        .send_signal(nix::sys::signal::Signal::SIGHUP)
+        .unwrap_or_else(|error| panic!("{error}"));
     process
         .wait_for_a_thread_opening_a_fifo()
         .await
@@ -23251,12 +23260,23 @@ async fn open_recorded_web_console_page(
     url: &str,
     initial_session: web_console_connections::InitialSession,
 ) -> Result<(), String> {
+    open_web_console_in_browser(world, url, initial_session, chromium_launch_options()).await
+}
+
+/// Opens the console at `url` in a browser of its own, started with `launch`, and waits until the
+/// console runs.
+async fn open_web_console_in_browser(
+    world: &mut ScenarioWorld,
+    url: &str,
+    initial_session: web_console_connections::InitialSession,
+    launch: LaunchOptions,
+) -> Result<(), String> {
     let playwright = Playwright::launch()
         .await
         .map_err(|error| error.to_string())?;
     let browser = playwright
         .chromium()
-        .launch_with_options(chromium_launch_options())
+        .launch_with_options(launch)
         .await
         .map_err(|error| error.to_string())?;
     let context = browser
@@ -23271,14 +23291,13 @@ async fn open_recorded_web_console_page(
     web_console_connections::record_console_connections(&page, initial_session)
         .await
         .map_err(|error| error.to_string())?;
-    page.goto(url, None)
-        .await
-        .map_err(|error| error.to_string())?;
-    world.browser_page = Some(page);
+    // The world holds the page before it loads, so a page that fails to is read as evidence and its
+    // browser is closed.
+    world.browser_page = Some(page.clone());
     world.browser_context = Some(context);
     world.browser = Some(browser);
     world.playwright = Some(playwright);
-    Ok(())
+    web_console_page::load_console(world, &page, url).await
 }
 
 async fn close_browser(world: &mut ScenarioWorld) {
@@ -34507,15 +34526,15 @@ async fn when_observed_nats_request_is_answered(
 }
 
 /// Another socket listens on the port the scenario drew for its ZeroMQ ingest address before any
-/// statement names it, as a port Docker publishes for a container, or a server bound to that port
-/// explicitly, would: a listener with `SO_REUSEADDR` on every address, which the port's hold does
-/// not keep out.
+/// statement names it, as a server bound to that address and port explicitly would. The port's hold
+/// keeps out a listener on every address, such as the one Docker publishes a container's port on,
+/// but not this one.
 #[given("another socket listens on the port the scenario drew for its ZeroMQ ingest address")]
 async fn given_another_socket_listens_on_the_zeromq_ingest_port(world: &mut ScenarioWorld) {
     let port = world
         .zeromq_ingest
         .drawn_port(NodeBoundListener::ZeroMqPull);
-    let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let socket = match nervix_primitives::net::TcpListener::bind(address).await {
         Ok(socket) => socket,
         Err(error) => panic!("another listener could not take {address}: {error}"),
@@ -34525,12 +34544,13 @@ async fn given_another_socket_listens_on_the_zeromq_ingest_port(world: &mut Scen
         .push(PortTaker::Listener { _socket: socket });
 }
 
-/// Another UDP socket binds the port the scenario drew for its syslog ingest address on every
-/// address before any statement names it. No hold keeps a UDP socket out.
+/// Another UDP socket binds the port the scenario drew for its syslog ingest address before any
+/// statement names it, on the address the scenario's first node binds. The port's hold keeps out a
+/// UDP socket on every address, but not this one.
 #[given("another socket binds UDP on the port the scenario drew for its syslog ingest address")]
 async fn given_another_socket_binds_udp_on_the_syslog_ingest_port(world: &mut ScenarioWorld) {
     let port = world.syslog_ingest.drawn_port(NodeBoundListener::Syslog);
-    let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let socket = match nervix_primitives::net::UdpSocket::bind(address).await {
         Ok(socket) => socket,
         Err(error) => panic!("another UDP socket could not take {address}: {error}"),

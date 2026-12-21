@@ -113,7 +113,7 @@ kind its annotation does not accept fails as `nervix::invalid_contract`.
 | `dispatch` | callable | The external driver or callback boundary that recurring execution enters through generic, dynamic-trait or function-pointer dispatch | [Source contracts](data-plane-concurrency.md#source-contracts) |
 | `layer(primitives\|vocabulary\|language\|engine\|decisions\|data_plane\|control_plane\|edge\|harness)` | crate, module, type, trait, impl or callable | The layer that owns the code | [Resolved architecture boundaries](data-plane-concurrency.md#resolved-architecture-boundaries) |
 | `input(plans)` | crate, module, type, trait or callable | An engine that receives validated plans, which its layer alone does not grant | [Resolved architecture boundaries](data-plane-concurrency.md#resolved-architecture-boundaries) |
-| `connector(implementation)` | connector crate | A concrete implementation that receives validated plans and is named by the composition root | [Implementation declarations and composition](connector-contract.md#implementation-declarations-and-composition) |
+| `connector(implementation)` | connector crate | A concrete implementation that receives validated plans and is named by the composition root | [Plans and the composition root](connector-contract.md#plans-and-the-composition-root) |
 | `value(model\|name\|cluster_access\|host_handle)` | type or trait | The configuration Model union, the shared name vocabulary, the cluster observation capability and a connector's host handle | [Resolved architecture boundaries](data-plane-concurrency.md#resolved-architecture-boundaries); a host handle: [Host handles and declared services](connector-contract.md#host-handles-and-declared-services) |
 | `host_service(<service>)` | callable | The one host service this method of a host handle hands to its caller | [Host handles and declared services](connector-contract.md#host-handles-and-declared-services) |
 | `host_services(<service>, ...)` | crate, module, type, trait, impl or callable | The host services the owner's code reaches through a host handle | [Host handles and declared services](connector-contract.md#host-handles-and-declared-services) |
@@ -472,10 +472,12 @@ would find the compilation fresh and the next run would measure nothing. The com
 keeps the measurements, and the runner prints each configuration's largest compilation and every
 admission that waited or did not fit.
 
-Admission covers the declared analysis compilations only. Clippy's compilations go through kache's
-own scheduler, and tests, scenario clusters and other work on the host are admitted by nothing; each
-decision sees the memory they use, not the memory they will use. The queue belongs to one user on
-one host, so separate users, containers and machines have queues of their own.
+Admission covers the declared analysis compilations only. Clippy's compilations are steps of the
+[sizing owner](build-and-test-parallelism.md), which holds a memory share for each step that
+compiles the server, and kache's own scheduler weighs each compile. The owner sizes each test run as
+it starts. None of that work waits in this queue, so each decision sees the memory it uses, not the
+memory it will use. The queue belongs to one user on one host, so separate users, containers and
+machines have queues of their own.
 
 The Rust queue uses the existing lease directory, lease fields, exclusive advisory locks and
 decision semantics, so every worktree of this user shares one admission protocol. Its decision
@@ -611,7 +613,7 @@ The [concurrency](data-plane-concurrency.md), [error](errors-and-diagnostics.md)
 
 CI runs the complete gate for every pull request: the `checks` job's two shards run
 `just validate-ci 1/2` and `just validate-ci 2/2` on runners of their own, through kache, each step
-sized by the [build sizing owner](developing-nervix.md#how-much-runs-at-once) from its runner.
+sized by the [build sizing owner](build-and-test-parallelism.md) from its runner.
 The second lints the Shuttle and Loom modes and the compiler tooling and runs
 `just ratchet` after its lints, and the first runs every other source and lint check.
 `ValidationEntrypointTests` in `scripts/tests/test_validation_entrypoint.py`, part of `just test-ratchet-units`,

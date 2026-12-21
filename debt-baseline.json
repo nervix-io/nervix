@@ -5,7 +5,7 @@
   "functions_over_complexity_30": 105,
   "non_aws_lc_crypto": 60,
   "testing_feature_struct_fields": 0,
-  "timer_expectations": 38,
+  "timer_expectations": 37,
   "branch_inversion_sites": [
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
@@ -171,7 +171,6 @@
     "src/application/scheduling.rs | nervix_server::application::scheduling::{impl}::shutdown_drain_route | async::sleep | Stopping node polls for an observed leader. https://app.clickup.com/t/86bd72dnh",
     "src/application/scheduling.rs | nervix_server::application::scheduling::{impl}::wait_for_shutdown_drain_leader | async::sleep | Stopping node polls for a leader before releasing its cordon. https://app.clickup.com/t/86bd72dnh",
     "src/application/start_placement.rs | nervix_server::application::start_placement::{impl}::wait_for_start_placement | async::sleep | START waits \"for the cluster to change\" by sleeping one scheduling interval. https://app.clickup.com/t/86bd72dxj",
-    "src/application/tls.rs | nervix_server::application::tls::reload_interconnect_tls | async::interval | Re-reads and hashes the three interconnect TLS files each second to find replacements. https://app.clickup.com/t/86bd9gvm9",
     "src/cluster.rs | nervix_server::cluster::{impl}::let_terminating_advertisement_propagate | async::sleep | Stopping node keeps gossiping two rounds so peers hear terminating. https://app.clickup.com/t/86bd72dnh",
     "src/runtime/materialized_read.rs | nervix_server::runtime::materialized_read::{impl}::resolve_materialized_dependencies_for_batch | async::sleep | REQUIRED WAIT recheck for a held batch (hybrid). https://app.clickup.com/t/86bd9guq8",
     "src/runtime/processor_branch_task.rs | nervix_server::runtime::processor_branch_task::run_processor_branch_task | async::sleep | REQUIRED WAIT recheck in a branch task (hybrid). https://app.clickup.com/t/86bd9guq8",

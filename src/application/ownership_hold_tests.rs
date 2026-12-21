@@ -2,9 +2,10 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Coverage of which coordinator may keep a hold here, of a release that waits for its
-//!   settled revision and for the committed placement, of the reconciliation that ends the holds of
-//!   former coordinators, and of a dropped coordinator that settles its proposed move first.
+//! - **Owns.** Coverage of which coordinator may keep a hold here and how long another waits for it,
+//!   of a release that waits for its settled revision and for the committed placement, of the
+//!   reconciliation that ends the holds of former coordinators, of a dropped coordinator that settles
+//!   its proposed move first, and of the end of the leadership a move is coordinated under.
 //! - **Depends on.** The hold's control plane, the entity gate of a running domain and the server
 //!   test fixture.
 //! - **Must not know.** Connector implementations or how a move's state travels.
@@ -18,6 +19,7 @@ use std::{path::PathBuf, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::CommandRequest;
+use nervix_consensus::LeaderTenure;
 use nervix_interconnect::{
     EntityGatePurpose, EntityGateRequest, ReconcileOwnershipHandoffPreparationsRequest,
     RemoteOperationFailure,
@@ -441,15 +443,22 @@ async fn only_the_leader_engages_and_takes_up_the_hold_of_a_planned_move() {
         deadline_millis: 60_000,
         reason: "a planned move of a node that does not lead".to_string(),
     };
-    let lease = || EntityGateLease {
-        deadline: Instant::now() + SERVICE_STEP,
+    let lease = |lasting: Duration| EntityGateLease {
+        deadline: Instant::now() + lasting,
         reason: "a planned move of a node that does not lead",
     };
+    // The asking node may lead without this node having learned of it, so the request waits for as
+    // long as the hold could last. It is refused then, and nothing was held meanwhile.
+    let asked = Instant::now();
     let refused = fixture
         .service
-        .engage_requested_entity_gate(&request, lease())
+        .engage_requested_entity_gate(&request, lease(STILL_WAITING))
         .await
         .expect_err("a node that does not lead coordinates no planned move");
+    assert!(
+        asked.elapsed() >= STILL_WAITING,
+        "the request of a node this node does not see leading waits before it is refused"
+    );
     assert!(
         refused
             .to_string()
@@ -480,7 +489,7 @@ async fn only_the_leader_engages_and_takes_up_the_hold_of_a_planned_move() {
                 purpose: EntityGatePurpose::ModelAlteration,
                 ..request
             },
-            lease(),
+            lease(SERVICE_STEP),
         )
         .await
         .assured("an alteration's hold does not depend on who this node sees leading");
@@ -593,6 +602,79 @@ async fn a_gate_whose_move_may_be_recorded_is_released_only_once_that_is_settled
     assert!(
         fixture.service.inner.consensus.current_revision().await > before,
         "the coordinator recorded a barrier after what it may have proposed"
+    );
+    fixture.remove();
+}
+
+/// A preparation for the leader's move waits while a hold that a former process of a coordinator
+/// keeps owns its unit here, and goes on once that hold ends. The leader's own hold never holds it
+/// up, and nothing does when no hold owns the unit.
+#[nervix_primitives::test]
+async fn a_preparation_waits_only_for_the_hold_a_former_coordinator_left_over_its_unit() {
+    let fixture = HeldJunction::build().await;
+    let current = fixture.local_coordination();
+    let former = fixture.former_coordination(1);
+    let member = NodeUnitRef::new(
+        NodeRef::new(ModelKind::Junction, named::<ModelName>("moving_route")),
+        Unit::SINGLE,
+    );
+    let runtime = &fixture.service.inner.runtime;
+    let preparation =
+        || runtime.wait_for_other_ownership_holds_to_end(&current, &fixture.domain, &member);
+    timeout(SERVICE_STEP, preparation())
+        .await
+        .assured("no hold owns the unit, so nothing holds the preparation up");
+
+    fixture.engage(&current).await;
+    fixture
+        .take_up(&current)
+        .assured("the leader reads the drain of its own hold");
+    timeout(SERVICE_STEP, preparation())
+        .await
+        .assured("the leader's own hold does not hold its preparation up");
+
+    fixture.engage(&former).await;
+    fixture
+        .take_up(&former)
+        .assured("the former process of this node took its hold up while it led");
+    assert!(
+        timeout(STILL_WAITING, preparation()).await.is_err(),
+        "a hold a former coordinator left over the unit holds the preparation up"
+    );
+    runtime
+        .release_entity_gate_operation(&former, &fixture.domain)
+        .await
+        .assured("this node ends the former coordinator's hold");
+    timeout(SERVICE_STEP, preparation())
+        .await
+        .assured("the end of the former coordinator's hold lets the preparation go on");
+    fixture.remove();
+}
+
+/// The leadership a planned move is coordinated under ends once another follows it, also when the
+/// same node leads again, and lasts while this node leads under it.
+#[nervix_primitives::test]
+async fn a_coordinators_leadership_ends_with_its_own_term() {
+    let fixture = HeldJunction::build().await;
+    let service = &fixture.service;
+    let leading = service
+        .inner
+        .consensus
+        .current_leader_tenure()
+        .verified("the fixture's node leads");
+    let preceding_term = leading
+        .term()
+        .checked_sub(1)
+        .assured("the fixture's node was elected, so it leads a term after the initial one");
+    let preceding = LeaderTenure::new(leading.leader_id().clone(), preceding_term);
+    timeout(SERVICE_STEP, service.leadership_ended(&preceding))
+        .await
+        .assured("an earlier term of this node has ended");
+    assert!(
+        timeout(STILL_WAITING, service.leadership_ended(&leading))
+            .await
+            .is_err(),
+        "the term this node leads under has not ended"
     );
     fixture.remove();
 }

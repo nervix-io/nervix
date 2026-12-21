@@ -313,6 +313,19 @@ impl EntityGateOperation {
         matches!(*self.lease.lock(), EntityGateLeaseState::Ended)
     }
 
+    /// Waits until the hold ended.
+    async fn wait_until_ended(&self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Registered before the read, so an end after the read wakes this wait.
+            let changed = self.lease_changed.notified();
+            if self.has_ended() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     /// Whether the lease runs at `now`.
     fn lease_runs_at(&self, now: Instant) -> bool {
         match *self.lease.lock() {
@@ -1878,6 +1891,69 @@ impl Runtime {
         })
     }
 
+    /// Resolves once no hold of a planned move that another coordinator process than
+    /// `coordination`'s keeps owns `member` of `domain` on this node, or once this runtime stops.
+    ///
+    /// The node that leads prepares a move again after the move of a coordinator that no longer
+    /// leads left this node holding the same unit. The leader's reconciliation ends such a hold
+    /// once this node has applied its barrier, so a preparation waits for that end instead of
+    /// being refused for the hold.
+    pub(crate) async fn wait_for_other_ownership_holds_to_end(
+        &self,
+        coordination: &CoordinationIdentity,
+        domain: &DomainName,
+        member: &NodeUnitRef,
+    ) {
+        let stopping = self.inner.entity_gate_tasks.stopping();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let Some(other) = self.other_ownership_hold_over(coordination, domain, member) else {
+                return;
+            };
+            nervix_primitives::select! {
+                _ = stopping.cancelled() => return,
+                () = other.wait_until_ended() => {}
+            }
+        }
+    }
+
+    /// The hold of a planned move that another coordinator process than `coordination`'s keeps
+    /// over `member` of `domain` on this node, if one does. A node keeps one such hold for each
+    /// planned move in flight that it takes part in, and this read runs once per preparation.
+    fn other_ownership_hold_over(
+        &self,
+        coordination: &CoordinationIdentity,
+        domain: &DomainName,
+        member: &NodeUnitRef,
+    ) -> Option<Arc<EntityGateOperation>> {
+        for hold in self.ownership_holds() {
+            if hold.coordination.same_process_as(coordination)
+                || &hold.domain != domain
+                || !self.entity_gate_operation_owns_unit(
+                    &hold.coordination,
+                    domain,
+                    member,
+                    EntityGatePurpose::OwnershipHandoff,
+                )
+            {
+                continue;
+            }
+            let Some(operation) = self
+                .inner
+                .entity_gate_holds
+                .get(&hold.coordination)
+                .map(|entry| entry.value().clone())
+            else {
+                continue;
+            };
+            // A hold whose lease ended is on its way out of the registry and holds nothing up.
+            if !operation.has_ended() {
+                return Some(operation);
+            }
+        }
+        None
+    }
+
     /// Asks for the end of the hold `coordination` keeps on this node, which lasts until
     /// [`Self::release_entity_gate_operation`]. Answers whether this call asked for it, rather than
     /// one before it.
@@ -1926,42 +2002,6 @@ impl Runtime {
                         member.unit,
                     ))
                     .is_some_and(|freeze| freeze.contains(coordination)))
-    }
-
-    /// Waits until one of `holds` no longer holds its unit for a planned move: its hold was released,
-    /// or it ended.
-    pub(crate) async fn wait_until_ownership_hold_ends(
-        &self,
-        domain: &DomainName,
-        holds: [(&CoordinationIdentity, &NodeUnitRef); 2],
-    ) {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let mut operations = Vec::with_capacity(holds.len());
-            for (coordination, _) in holds {
-                match self.inner.entity_gate_holds.get(coordination) {
-                    Some(operation) => operations.push(operation.value().clone()),
-                    None => return,
-                }
-            }
-            // Registered before the holds are read, so an end that lands in between still wakes
-            // this wait. A release removes the hold before it ends the lease.
-            let mut changes = operations
-                .iter()
-                .map(|operation| operation.lease_changed.notified())
-                .collect::<FuturesUnordered<_>>();
-            for (coordination, member) in holds {
-                if !self.entity_gate_operation_owns_unit(
-                    coordination,
-                    domain,
-                    member,
-                    EntityGatePurpose::OwnershipHandoff,
-                ) {
-                    return;
-                }
-            }
-            changes.next().await;
-        }
     }
 
     fn entity_gate_units(

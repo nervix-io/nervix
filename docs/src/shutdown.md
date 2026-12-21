@@ -51,14 +51,24 @@ There is no Plexus statement, API call, or cluster command that stops a node. `C
 `DRAIN NODE`, `RELOCATE`, and `DROP NODE` move work and change eligibility; none of them ends a
 process. Stopping a process is an operator or supervisor action delivered as a signal.
 
-Both signals are registered before the node starts any other work, and they stay registered until
-the process exits. A node that cannot register them refuses to start, reporting
-`failed to register termination signal handlers` and exiting with status `1`. A diagnostic node,
-the server built in the `deloxide` mode, then installs its deadlock detector before it starts a
-runtime worker, so the detector's threads exist only once neither signal can end the process by its
-default action; a diagnostic node whose deadlock diagnostics cannot start refuses to start,
-reporting `failed to start the diagnostic node's deadlock diagnostics` and exiting with status `1`. A signal that arrives
-while the node is still starting is held rather than lost: it takes effect once startup completes.
+Both signals, and SIGHUP, are registered before the node starts any other work, and they stay
+registered until the process exits. A node that cannot register them refuses to start, reporting
+`failed to register process signal handlers` and exiting with status `1`. A diagnostic node, the
+server built in the `deloxide` mode, then installs its deadlock detector before it starts a runtime
+worker, so the detector's threads exist only once no signal can end the process by its default
+action; a diagnostic node whose deadlock diagnostics cannot start refuses to start, reporting
+`failed to start the diagnostic node's deadlock diagnostics` and exiting with status `1`. A signal
+that arrives while the node is still starting is held rather than lost: it takes effect once startup
+completes.
+
+SIGHUP never stops a node. It asks the node to [reload its files](node-settings.md#reloading-node-files)
+and logs `file reload signal received; reloading the node's files`. The signal thread only hands the
+request to the node's reload owner, so a reload whose file read never returns holds up neither a
+termination signal nor the forced exit a repeated one asks for. Once the node's stop was requested,
+SIGHUP reloads nothing and logs `file reload signal received while the node is stopping; reloading
+nothing`, and a reload still reading its files is abandoned with
+`node file reload abandoned because the node is stopping`; a reload that has started to apply what
+it read finishes first, so a stop never leaves a set of files half applied.
 
 Repeated requests are idempotent. A later stop request never restarts, extends, or replaces the
 first one; it can only end the process sooner.
@@ -1135,13 +1145,14 @@ group in `MODE NO ACK` acknowledges nothing: when intake stops, its ingestor com
 driver delivered since the driver's last commit, and waits for the answer before the consumer
 leaves the group, and a Pulsar subscription in `MODE NO ACK` only queues its acknowledgements.
 
-For Kafka consumer groups, each acknowledged batch's commit has a thirty-second caller deadline.
-An unanswered commit fails the acknowledgement and remains the instance's one native commit until
-its coordinator answers; a later commit waits for that same answer first. Cancelling the caller
-does not cancel or replace that native job. An ingestor whose process ends while its commit is
-unanswered, as a forced exit ends it, can leave the commit's outcome uncertain. `OFFSET BY DOMAIN` instead waits for Nervix's
-assigned state replicas; it commits no consumer-group offset on Kafka. Neither mode's commit
-confirmation waits for native client destruction, which runs separately under the executor's connector semaphore.
+For Kafka consumer groups, each acknowledged batch's commit has a thirty-second caller deadline. An
+unanswered commit fails the acknowledgement and remains the instance's one native commit until its
+coordinator answers or its client gives it up; a later commit waits for that same outcome first.
+Cancelling the caller does not cancel or replace that native job. An ingestor whose process ends
+while its commit is unanswered, as a forced exit ends it, can leave the commit's outcome uncertain.
+`OFFSET BY DOMAIN` instead waits for Nervix's assigned state replicas; it commits no consumer-group
+offset on Kafka. Neither mode's commit confirmation waits for native client destruction, which runs
+separately under the executor's connector semaphore.
 
 RabbitMQ `ACK PARALLEL` retains a separate admitted acknowledgement root for each delivery through
 its own transport operation. A failed transport keeps the remaining admitted graph waits owned
@@ -1201,7 +1212,8 @@ attached upstream ingestor may replay after restart, including a batch whose app
 happened but whose ACK was lost. No durable consumer cursor is restored.
 
 An HTTP emitter force-flushes its collected records into one request per eligible record, then
-waits for complete successful final response headers. A request on the wire runs to its outcome,
+waits for each request's answer: its complete final response headers, or its whole body where an
+`ON RESPONSE` arm tests it, judged by those arms. A request on the wire runs to its outcome,
 bounded by its client's request timeout, even in a paced domain, and a record whose request failed
 waits for a retry, which the save cuts. A request still unanswered when its emitter's task ends is
 not marked delivered. Its prepared bytes, selected destination, headers, and
@@ -1509,13 +1521,14 @@ when a process crashes.
 
 Runtime teardown stops a Kafka ingestor's instances like any other ingestor's, and a Kafka emitter
 like any other emitter, and each stopped instance hands its consumer, and each emitter its producer,
-to its retirement under the executor's connector semaphore; see
-[Kafka client retirement](./connector-contract.md#kafka-client-retirement). Teardown does not wait
-for those retirements. The process's runtime does, as it stops once the application has returned: a
-retirement already running finishes, within the five seconds a joined consumer's coordinator has to
-answer its LeaveGroup request, or the half second a producer flushes after its purge, and a client
-still waiting for a worker is destroyed by the runtime's stop, once the runtime runs no async work.
-Their own bounds end both, and a forced ending skips them as it skips every other destructor.
+to its retirement under the executor's connector semaphore; see [Kafka client
+retirement](./connector-contract.md#kafka-client-retirement). Teardown does not wait for those
+retirements. The process's runtime does, as it stops once the application has returned: a retirement
+already running goes on, and a client still waiting for a worker is destroyed by the runtime's stop,
+once the runtime runs no async work. A consumer group's consumer waits up to five seconds for its
+coordinator to answer its LeaveGroup request, in `MODE NO ACK` after its last commit, and a producer
+flushes for half a second after its purge. The process waits for none of them past its [exit
+bound](#process-exit), and a forced ending skips them as it skips every other destructor.
 
 The node's own OTLP trace exporter is a process service. After the application returns, its tracing
 guard closes resolver installation and asks the SDK to flush before the process drops its Tokio

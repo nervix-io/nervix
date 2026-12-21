@@ -39,7 +39,7 @@ use tokio_util::codec::Framed;
 
 use crate::{
     port_pool::{PortPoolError, next_port, release_test_ports, reserve},
-    stallable_tcp_proxy::{AcceptedConnection, StallableTcpProxy},
+    stallable_tcp_proxy::{AcceptedConnection, DependencySide, StallableTcpProxy},
 };
 
 /// How long a test waits for an outcome the proxy must produce. Generous, because each wait ends
@@ -882,7 +882,7 @@ async fn an_armed_cut_forwards_its_bytes_then_resets_one_connection() {
     let proxy = StallableTcpProxy::start(address.ip().to_string(), address.port())
         .await
         .assured("loopback has a free ephemeral port for the proxy");
-    proxy.cut_after(5);
+    proxy.cut_after(5, DependencySide::Ends);
     let mut client = connect(&proxy).await;
 
     // However the proxy's reads split them, the cut lets exactly five of these bytes through.
@@ -906,6 +906,109 @@ async fn an_armed_cut_forwards_its_bytes_then_resets_one_connection() {
         .await
         .assured("the dependency finishes within the bound")
         .assured("the dependency task does not panic");
+}
+
+/// What the dependency of
+/// [`an_armed_cut_can_spare_the_dependency_whose_stream_then_ends_with_the_proxy`] saw, in order.
+#[derive(Debug, PartialEq, Eq)]
+enum SparedDependency {
+    /// It read these bytes on the connection the proxy cut.
+    Read(Vec<u8>),
+    /// It answered a client that connected after the cut.
+    AnsweredLaterClient,
+    /// The connection the proxy cut ended on its side.
+    Ended,
+}
+
+/// An armed cut that spares the dependency resets the client in the same way, but the dependency
+/// sees no end of its stream before the proxy stops: it keeps its connection while a client that
+/// connected after the cut is served.
+#[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_armed_cut_can_spare_the_dependency_whose_stream_then_ends_with_the_proxy() {
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .assured("loopback has a free ephemeral port");
+    let address = listener
+        .local_addr()
+        .assured("a bound listener knows its address");
+    let (seen, mut sightings) = mpsc::unbounded_channel();
+    let dependency = nervix_primitives::task::spawn(async move {
+        let (mut spared, _) = listener
+            .accept()
+            .await
+            .assured("the proxy forwards the first connection");
+        let mut bytes = vec![0_u8; 5];
+        spared
+            .read_exact(&mut bytes)
+            .await
+            .assured("the proxy forwards the bytes before the cut");
+        let later_seen = seen.clone();
+        let ending = nervix_primitives::task::spawn(async move {
+            seen.send(SparedDependency::Read(bytes))
+                .assured("the test collects what the dependency saw");
+            let past_the_cut = spared
+                .read(&mut [0_u8; 1])
+                .await
+                .assured("the proxy ends the spared side in order");
+            assert_eq!(past_the_cut, 0, "the proxy forwards no byte past the cut");
+            seen.send(SparedDependency::Ended)
+                .assured("the test collects what the dependency saw");
+        });
+        let (mut later, _) = listener
+            .accept()
+            .await
+            .assured("the proxy forwards a connection opened after the cut");
+        let mut chunk = [0_u8; 5];
+        later
+            .read_exact(&mut chunk)
+            .await
+            .assured("the later client writes five bytes");
+        later_seen
+            .send(SparedDependency::AnsweredLaterClient)
+            .assured("the test collects what the dependency saw");
+        later
+            .write_all(&chunk)
+            .await
+            .assured("the later client reads its echo");
+        ending
+            .await
+            .assured("the spared connection's task does not panic");
+    });
+    let proxy = StallableTcpProxy::start(address.ip().to_string(), address.port())
+        .await
+        .assured("loopback has a free ephemeral port for the proxy");
+    proxy.cut_after(5, DependencySide::StaysOpen);
+    let mut client = connect(&proxy).await;
+
+    write(&mut client, b"abc").await;
+    write(&mut client, b"defg").await;
+
+    proxy
+        .cut_fired(OUTCOME_BOUND)
+        .await
+        .assured("the client wrote past the armed cut");
+    read_closed(&mut client).await;
+    let mut later = connect(&proxy).await;
+    write(&mut later, b"after").await;
+    read_echo(&mut later, b"after").await;
+    drop(proxy);
+    timeout(OUTCOME_BOUND, dependency)
+        .await
+        .assured("the dependency finishes within the bound once the proxy stopped")
+        .assured("the dependency task does not panic");
+    let mut seen_in_order = Vec::new();
+    while let Some(sighting) = sightings.recv().await {
+        nervix_primitives::task::consume_budget().await;
+        seen_in_order.push(sighting);
+    }
+    assert_eq!(
+        seen_in_order,
+        [
+            SparedDependency::Read(b"abcde".to_vec()),
+            SparedDependency::AnsweredLaterClient,
+            SparedDependency::Ended,
+        ]
+    );
 }
 
 /// A proxy that waits for its dependency holds a client it accepted while the dependency refused

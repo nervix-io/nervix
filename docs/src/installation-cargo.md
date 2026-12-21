@@ -68,8 +68,10 @@ nervix-server \
 The corresponding variables are `NERVIX_CLIENT_SESSION_GRPC_SERVER_TRANSPORT_MODE`, `NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_LISTEN_ADDR`,
 `NERVIX_CLIENT_SESSION_GRPC_SERVER_HTTPS_ADVERTISE_ADDR`, `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT`, and `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY`. The server
 requires explicit material for HTTPS and refuses TLS files in HTTP mode. Unreadable, malformed or
-mismatched material fails startup. To rotate the certificate, replace its files and restart the
-node; neither the native listener nor the console watches certificate files.
+mismatched material fails startup. To rotate the certificate, replace its files and send the node
+SIGHUP: it [reloads its files](node-settings.md#reloading-node-files), checks the new pair, and
+presents it to every later handshake without a restart. The node watches no file; a replaced file
+stays unread until SIGHUP asks for it.
 
 Connect with the [CLI](client-tools-cli.md#connecting):
 
