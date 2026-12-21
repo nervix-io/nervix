@@ -42,7 +42,9 @@ use super::{
 };
 use crate::runtime::{
     DomainRoutingSnapshot,
-    test_fixtures::{install_test_domain_execution, quiesce_test_batch, test_junction},
+    test_fixtures::{
+        install_test_domain_execution, quiesce_test_batch, test_event_relays, test_junction,
+    },
 };
 
 const RANDOM_ITERATIONS: usize = 1_000;
@@ -1118,15 +1120,10 @@ impl MovedPair {
             )
         });
         let relay = RelayName::parse("between").assured("valid relay");
-        install_test_domain_execution(
-            &runtime,
-            &domain,
-            vec![
-                test_junction("first", "incoming", "between"),
-                test_junction("second", "between", "result"),
-            ],
-            DomainRoutingSnapshot::default(),
-        );
+        let mut nodes = test_event_relays(&["incoming", "between", "result"]);
+        nodes.push(test_junction("first", "incoming", "between"));
+        nodes.push(test_junction("second", "between", "result"));
+        install_test_domain_execution(&runtime, &domain, nodes, DomainRoutingSnapshot::default());
         let between = RelayBoundaryFanout::direct_with_capacity(nonzero!(1_usize));
         runtime.inner.relay_boundary_fanouts.insert(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),

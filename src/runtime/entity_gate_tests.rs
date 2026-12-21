@@ -1421,15 +1421,10 @@ impl MovedPair {
     async fn held() -> Self {
         let runtime = Runtime::default();
         let domain = domain("default");
-        install_test_domain_execution(
-            &runtime,
-            &domain,
-            vec![
-                test_junction("first", "incoming", "between"),
-                test_junction("second", "between", "result"),
-            ],
-            DomainRoutingSnapshot::default(),
-        );
+        let mut nodes = test_event_relays(&["incoming", "between", "result"]);
+        nodes.push(test_junction("first", "incoming", "between"));
+        nodes.push(test_junction("second", "between", "result"));
+        install_test_domain_execution(&runtime, &domain, nodes, DomainRoutingSnapshot::default());
         let [incoming, between] = ["incoming", "between"].map(|relay| {
             let fanout = RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(2));
             runtime.inner.relay_boundary_fanouts.insert(

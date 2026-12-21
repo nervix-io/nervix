@@ -1014,7 +1014,7 @@ impl OwnershipHandoffFreezeState {
         }
     }
 
-    fn remove(&self, coordination: &CoordinationIdentity) {
+    pub(in crate::runtime) fn remove(&self, coordination: &CoordinationIdentity) {
         if !self.published.load().contains(coordination) {
             return;
         }

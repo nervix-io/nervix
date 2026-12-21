@@ -1454,6 +1454,13 @@ async fn run_processor_branch_task(
         };
         let has_buffer_deadlines = !buffer_deadlines.is_empty();
         let has_pending_materialized = branch.processor_has_pending_materialized(&processor);
+        // A planned move freezes a unit only once it holds nothing, and a frozen unit takes nothing
+        // in, so a force flush finds nothing here to release: the branch answers it at once. A later
+        // step of the same move can need the domain's next flush, which starts only once every
+        // participant answered this one. A frozen branch that still holds output is about to thaw
+        // and answers once it has.
+        let answers_flush_frozen =
+            ownership_frozen && !branch.processor_holds_unpublished_output(&processor);
         nervix_primitives::select! {
             biased;
             command = commands.recv() => {
@@ -1532,11 +1539,16 @@ async fn run_processor_branch_task(
                 quiesce_gauges.observe(&branch, &processor);
                 drop(work);
             }
-            completion = force_flush.changed(), if !ownership_frozen => {
+            completion = force_flush.changed(), if !ownership_frozen || answers_flush_frozen => {
                 let Ok(completion) = completion else {
                     stop_mode = Some(ProcessorBranchStopMode::Detach);
                     break;
                 };
+                // Its parked messages stay parked, as the retry arm above leaves them.
+                if ownership_frozen {
+                    completion.complete();
+                    continue;
+                }
                 let flush_snapshot = match domain_clock.snapshot() {
                     Ok(snapshot) => snapshot,
                     Err(error) => {

@@ -472,7 +472,9 @@ reach another. Once the second one is closed it takes nothing more in, so the fi
 empty. The second one therefore closes in a later phase, once the first has emptied. When neither an
 affected node nor such a relay delivers into what the hold closes, the hold closes everything at once.
 Either way, the ingestors it suspends drain before any relay closes ([Transaction
-Quiescence](transaction-quiescence.md)).
+Quiescence](transaction-quiescence.md)). When what the hold covers runs on more than one cluster node,
+a phase ends only once every one of them has handed on what it held and then found nothing left, since
+a node can hand a row on to another after the other found itself drained.
 
 A planned move holds the input relays of the units it moves, except a relay that only moved units
 write into, whichever way they write it, when those units, the relay and the moved units that read it

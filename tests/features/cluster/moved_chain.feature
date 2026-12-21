@@ -149,7 +149,8 @@ Feature: A planned move keeps every row that is on its way to a graph node it mo
       {"tenant":"acme","k":"a-3","v":4}
       {"tenant":"globex","k":"g-3","v":400}
       """
-    Then within "90s" node "<junction>" observability metric "nervix_messages_total" with labels eventually equals 6
+    # A partitioned junction counts what each partition received apart.
+    Then cluster observability metric "nervix_messages_total" with labels eventually totals 6
       """
       domain="{{domain}}"
       target_kind="JUNCTION"

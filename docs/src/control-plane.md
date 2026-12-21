@@ -957,6 +957,9 @@ acknowledgements settle under the whole hold. Where an entity the move leaves al
 rows on the way to a fenced relay, nothing would let it deliver them once that relay is closed, so
 such an ingestor's phase lasts until everything it read is acknowledged. Every phase stays in force
 until the whole hold has drained, so what a phase froze stays frozen until the whole hold freezes it.
+A frozen unit holds nothing, so it answers each force flush at once, without releasing anything: a
+later step of the same hold can need the domain's next flush, which starts only once every
+participant answered the one before.
 A move whose moved entities deliver into no fenced relay closes everything at once.
 
 The hold's participants are the live nodes on which the current or the target schedule runs a

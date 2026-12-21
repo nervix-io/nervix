@@ -91,10 +91,7 @@ fn phase(closes: &[&str], drains: &[NodeRef]) -> EntityHoldPhase {
     EntityHoldPhase {
         relays: relays(closes),
         targets: EntityGateTargets::Entities(drains.to_vec()),
-        drain: match drain_of(drains) {
-            EntityHoldDrain::Emptied => EntityHoldDrain::EmptiedOnceHandedOn,
-            acknowledged => acknowledged,
-        },
+        drain: drain_of(drains),
     }
 }
 
@@ -894,12 +891,19 @@ impl GeneratedAlteration {
         writers
     }
 
-    /// The cluster node `node` runs on.
-    fn runs_on(&self, node: &NodeRef) -> &ClusterNodeName {
+    /// The cluster node `node` runs on. A generated graph runs every unit of a node there, whatever
+    /// units the node declares: the generated ingestor's is an instance.
+    fn runs_on(&self, node: &NodeRef) -> ClusterNodeName {
         let placed = self.domain.node(node);
         let placed = placed.assured("the test asks only for generated nodes");
-        let runs_on = placed.unit_execution_node(Unit::SINGLE);
-        runs_on.assured("a generated graph places every node it runs")
+        let mut runs_on = placed.execution_nodes().into_iter();
+        let first = runs_on.next();
+        let first = first.assured("a generated graph places every node it runs");
+        assert!(
+            runs_on.next().is_none(),
+            "a generated graph runs {node:?} on one cluster node"
+        );
+        first
     }
 
     /// Whether a row passes between cluster nodes on its way from the moved nodes that write into
@@ -915,9 +919,10 @@ impl GeneratedAlteration {
         passed.len() > 1
     }
 
-    /// Where the rows are that a planned move of the affected nodes waits for when it holds `held`:
-    /// in those nodes, in the relays it holds and in every node that writes into one of them.
-    fn rows_a_move_waits_for(&self, held: &BTreeSet<RelayName>) -> HeldRows {
+    /// Where the rows are that a hold of the affected nodes, an alteration's or a planned move's,
+    /// waits for when it holds `held`: in those nodes, in the relays it holds and in every node that
+    /// writes into one of them.
+    fn rows_a_hold_waits_for(&self, held: &BTreeSet<RelayName>) -> HeldRows {
         let mut cluster_nodes = BTreeSet::new();
         for node in &self.affected {
             cluster_nodes.insert(self.runs_on(node));
@@ -1057,6 +1062,12 @@ fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay()
                 EntityHoldDrain::Emptied,
                 "an alteration copies no state, so each cluster node decides for itself"
             );
+            // A row can pass from one cluster node to another only when two of them run what the hold
+            // covers. Then every one of them hands on what it holds before a later phase closes more.
+            let emptied = match alteration.rows_a_hold_waits_for(&held) {
+                HeldRows::OnOneClusterNode => EntityHoldDrain::Emptied,
+                HeldRows::AcrossClusterNodes => EntityHoldDrain::EmptiedOnceHandedOn,
+            };
             let mut closed = BTreeSet::new();
             let mut drained = BTreeSet::new();
             let mut phases = order.phases().iter();
@@ -1087,7 +1098,7 @@ fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay()
                 assert!(!phase.relays().is_empty(), "{order:?} closes nothing once");
                 assert_eq!(
                     phase.drain(),
-                    EntityHoldDrain::EmptiedOnceHandedOn,
+                    emptied,
                     "a later phase of {order:?} relies on this one having drained everywhere"
                 );
                 for relay in phase.relays() {
@@ -1170,10 +1181,13 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
     assert_eq!(held, alteration.relays_a_move_holds());
 
     let order = plan.hold_order(Some(&alteration.domain));
-    let rows = alteration.rows_a_move_waits_for(&held);
-    let emptied = match rows {
-        HeldRows::OnOneClusterNode => EntityHoldDrain::Emptied,
-        HeldRows::AcrossClusterNodes => EntityHoldDrain::EmptiedOnceHandedOn,
+    let rows = alteration.rows_a_hold_waits_for(&held);
+    let (emptied, relays_emptied) = match rows {
+        HeldRows::OnOneClusterNode => (EntityHoldDrain::Emptied, EntityHoldDrain::RelaysEmptied),
+        HeldRows::AcrossClusterNodes => (
+            EntityHoldDrain::EmptiedOnceHandedOn,
+            EntityHoldDrain::RelaysEmptiedEverywhere,
+        ),
     };
     if held.is_empty() {
         assert_eq!(order, EntityHoldOrder::default());
@@ -1190,8 +1204,7 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
     );
     let drains_in = |node: &NodeRef| {
         let phase = order.phases().iter().position(|phase| {
-            phase.drain() != EntityHoldDrain::RelaysEmptied
-                && phase.targets().entities().contains(node)
+            !phase.drain().empties_relays() && phase.targets().entities().contains(node)
         });
         // What no phase drains, the whole hold does, after every phase.
         phase.unwrap_or(order.phases().len())
@@ -1216,7 +1229,8 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
             panic!("{order:?} holds whole nodes in a move of units");
         };
         let mut nodes = phase.targets().entities();
-        if phase.drain() == EntityHoldDrain::RelaysEmptied {
+        if phase.drain().empties_relays() {
+            assert_eq!(phase.drain(), relays_emptied, "{order:?}");
             let mut readers = BTreeSet::new();
             for relay in phase.relays() {
                 assert!(held.contains(relay), "{order:?} closes {relay:?} unplanned");
@@ -1262,7 +1276,7 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
             );
         }
         for relay in phase.relays() {
-            if phase.drain() == EntityHoldDrain::RelaysEmptied {
+            if phase.drain().empties_relays() {
                 continue;
             }
             assert!(held.contains(relay), "{order:?} closes {relay:?} unplanned");

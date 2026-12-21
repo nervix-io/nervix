@@ -73,6 +73,22 @@ pub(crate) enum EntityHoldDrain {
     /// The relays the phase closed have handed on everything they accepted. The targets only say for
     /// which units a planned move closed them.
     RelaysEmptied,
+    /// The relays the phase closed have handed on everything they accepted, on every cluster node, also
+    /// what one cluster node handed on to another meanwhile.
+    RelaysEmptiedEverywhere,
+}
+
+#[cfg(test)]
+impl EntityHoldDrain {
+    /// Whether the phase waits only for the relays it closed to empty.
+    pub(crate) fn empties_relays(self) -> bool {
+        match self {
+            Self::RelaysEmptied | Self::RelaysEmptiedEverywhere => true,
+            Self::Emptied | Self::EmptiedOnceHandedOn | Self::Acknowledged | Self::HandedOn => {
+                false
+            }
+        }
+    }
 }
 
 impl EntityHoldPhase {
@@ -95,14 +111,32 @@ impl EntityHoldPhase {
     }
 }
 
-/// Where the rows a planned move's hold waits for are.
+/// Where the rows a hold waits for are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeldRows {
-    /// One cluster node runs every unit the move moves, every relay it holds and every node that
-    /// writes into one of them.
+    /// One cluster node runs every graph node or unit the hold covers, every relay it holds and every
+    /// node that writes into one of them.
     OnOneClusterNode,
-    /// A row can still pass from one cluster node to another on its way to a moved unit.
+    /// A row can still pass from one cluster node to another on its way to what the hold covers.
     AcrossClusterNodes,
+}
+
+impl HeldRows {
+    /// When the graph nodes or units of a phase that a later phase relies on have drained.
+    fn emptied(self) -> EntityHoldDrain {
+        match self {
+            Self::OnOneClusterNode => EntityHoldDrain::Emptied,
+            Self::AcrossClusterNodes => EntityHoldDrain::EmptiedOnceHandedOn,
+        }
+    }
+
+    /// When the relays a phase closes for a later one have emptied.
+    fn relays_emptied(self) -> EntityHoldDrain {
+        match self {
+            Self::OnOneClusterNode => EntityHoldDrain::RelaysEmptied,
+            Self::AcrossClusterNodes => EntityHoldDrain::RelaysEmptiedEverywhere,
+        }
+    }
 }
 
 impl Default for EntityHoldOrder {
@@ -134,11 +168,12 @@ struct MovePhase {
 
 impl EntityHoldOrder {
     /// Decides the order for a hold of the nodes `affected` names that closes `held`, in a domain
-    /// that runs `existing`.
+    /// that runs `existing` and has the rows the hold waits for where `rows` says.
     pub(crate) fn plan(
         existing: &DomainSchedule,
         affected: &[NodeRef],
         held: &[RelayName],
+        rows: HeldRows,
     ) -> Self {
         if held.is_empty() {
             return Self::default();
@@ -163,11 +198,14 @@ impl EntityHoldOrder {
                 drain: EntityHoldDrain::Acknowledged,
             });
         }
+        // A later phase closes what the nodes of a phase deliver into, or what the relays it closes
+        // feed. An alteration counts everything such a relay holds for any of its readers, so both
+        // kinds of phase wait alike.
         for step in Self::upstream_first(&RecordFlow::of(existing), &nodes, held) {
             phases.push(EntityHoldPhase {
                 relays: step.relays,
                 targets: EntityGateTargets::Entities(step.drained),
-                drain: EntityHoldDrain::EmptiedOnceHandedOn,
+                drain: rows.emptied(),
             });
         }
         Self {
@@ -207,10 +245,7 @@ impl EntityHoldOrder {
         if held.is_empty() {
             return Self::default();
         }
-        let emptied = match rows {
-            HeldRows::OnOneClusterNode => EntityHoldDrain::Emptied,
-            HeldRows::AcrossClusterNodes => EntityHoldDrain::EmptiedOnceHandedOn,
-        };
+        let emptied = rows.emptied();
         let flow = RecordFlow::of(existing);
         let leading = flow.relays_leading_into(held);
         let mut moved_ingestors = BTreeSet::new();
@@ -264,7 +299,7 @@ impl EntityHoldOrder {
                 waits.push(MovePhase {
                     nodes: BTreeSet::new(),
                     emptied: step.emptied,
-                    drain: EntityHoldDrain::RelaysEmptied,
+                    drain: rows.relays_emptied(),
                 });
             }
             if !step.drained.is_empty() {

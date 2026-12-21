@@ -391,8 +391,9 @@ fn phase_requirement(
 /// one before.
 fn drain_steps(drain: EntityHoldDrain) -> &'static [EntityDrainStep] {
     match drain {
+        EntityHoldDrain::RelaysEmptied => &[EntityDrainStep::EmptyRelays],
         // A batch one participant handed on can still be in transit on the next one.
-        EntityHoldDrain::RelaysEmptied => {
+        EntityHoldDrain::RelaysEmptiedEverywhere => {
             &[EntityDrainStep::EmptyRelays, EntityDrainStep::EmptyRelays]
         }
         EntityHoldDrain::HandedOn => &[EntityDrainStep::HandOn],

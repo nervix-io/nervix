@@ -151,24 +151,24 @@ impl EntityGatePlan {
         let Some(running) = running else {
             return EntityHoldOrder::default();
         };
+        // The cluster nodes that hold what the hold waits for, of those the domain runs on now. A node
+        // that only takes a unit over has no row to hand on.
+        let holders = ownership_handoff_gate_participants(
+            running,
+            running,
+            &self.affected_entities(),
+            &self.relays,
+        );
+        let rows = if holders.len() > 1 {
+            HeldRows::AcrossClusterNodes
+        } else {
+            HeldRows::OnOneClusterNode
+        };
         match &self.targets {
             EntityGateTargets::Entities(affected) => {
-                EntityHoldOrder::plan(&running.schedule, affected, &self.relays)
+                EntityHoldOrder::plan(&running.schedule, affected, &self.relays, rows)
             }
             EntityGateTargets::Units(moved) => {
-                // The cluster nodes the hold engages of those the domain runs on now. A node that
-                // only takes a unit over has no row to hand on.
-                let holders = ownership_handoff_gate_participants(
-                    running,
-                    running,
-                    &self.affected_entities(),
-                    &self.relays,
-                );
-                let rows = if holders.len() > 1 {
-                    HeldRows::AcrossClusterNodes
-                } else {
-                    HeldRows::OnOneClusterNode
-                };
                 EntityHoldOrder::plan_move(&running.schedule, moved, &self.relays, rows)
             }
         }
@@ -1032,7 +1032,8 @@ mod tests {
 
     /// The created node joins the placement group of the unit its creation moves. It runs nothing
     /// yet, so the move holds the group's running members alone, closes everything at once and
-    /// asks the nodes that run them.
+    /// asks the nodes that run them. Those are two cluster nodes, so each hands on what it holds
+    /// before any of them settles.
     #[test]
     fn a_move_holds_nothing_of_a_node_the_running_graph_lacks() {
         for created in [
@@ -1062,7 +1063,7 @@ mod tests {
             );
             assert_eq!(
                 gate.hold_order(Some(&base)),
-                EntityHoldOrder::default(),
+                EntityHoldOrder::of_phases(Vec::new(), EntityHoldDrain::EmptiedOnceHandedOn),
                 "{kind}: no running node has to drain before a relay closes"
             );
             let participants = ownership_handoff_gate_participants(

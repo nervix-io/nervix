@@ -1190,8 +1190,9 @@ it:
   its ingestors is outstanding, and then freezes what a planned move moves. A planned move asks for
   the steps each phase of its hold needs, the next one once every participant answered, as
   [Planned Ownership Handoffs](./control-plane.md#planned-ownership-handoffs-and-failover) explains.
-  The gate of a model change asks the settle step alone, and a phase of its hold the hand-on step
-  before it, because the next phase relies on it.
+  The gate of a model change asks the settle step alone. A phase of its hold asks the hand-on step
+  before it when rows can pass between the cluster nodes the hold covers, because the next phase
+  relies on what every one of them handed on.
 - **Paused domain.** Stands. The node announces its part of a paused domain: whether an ingestor
   admits, a generator produces, an acknowledgement root is unresolved or an emitter holds a message.
   The coordinator finishes once every node's newest reading shows none of them. The question names

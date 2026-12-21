@@ -2484,7 +2484,19 @@ The ingestor route task, ingestor branch maintenance loop, and processor branch 
 observation before deciding which force-flush and deadline arms to enable. Their wake contract is
 therefore the watch owner's registration order, checked by
 `shuttle_an_ownership_handoff_freeze_observation_registers_before_its_read` against the production
-release path. Other data-plane waits on `watch` subscribe before their deciding read, or use an
+release path.
+
+A planned move freezes a unit once it holds nothing and keeps it frozen until the whole hold has
+drained, while later steps of the same hold still drain on the same node. A force-flush generation
+ends only once every participant answered it, and a drain starts the next one only after that, so a
+frozen participant that kept its obligation would hold back every later flush of the domain. A
+frozen ingestor route or processor branch that holds nothing therefore answers a generation at once,
+releasing nothing and leaving its parked messages parked; the route also needs an empty input
+channel, since a flush takes in what the channel holds first. One that still holds output publishes
+nothing into a state that may be captured and keeps its obligation until it thaws.
+`a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothing` and
+`a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_holds_nothing` hold both
+cases. Other data-plane waits on `watch` subscribe before their deciding read, or use an
 existing receiver whose `borrow` leaves a subsequent `changed` able to see an intervening send.
 
 ### Partition transitions and key claims

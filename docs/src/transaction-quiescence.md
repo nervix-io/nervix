@@ -169,7 +169,9 @@ Plans](execution-plans.md#incremental-changes-and-rebuilds) describes.
 
 A node outside the pause can also read one gated relay and deliver into another. It takes nothing
 more in once the second relay is gated, so a phase gates the first one and waits until that relay is
-empty, and a later phase gates the second one. Such a phase pauses no node.
+empty, and a later phase gates the second one. Such a phase pauses no node. When the pause covers more
+than one cluster node, each phase waits until every one of them handed on what it held before it asks
+whether they drained, so a row one node hands on to another cannot slip past the next phase.
 
 Every phase stays engaged until the full subgraph hold is, so neither admission nor a gate reopens
 between the phases. They share the alteration's physical deadline and retain separate exact
