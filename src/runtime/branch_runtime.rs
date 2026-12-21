@@ -1233,33 +1233,58 @@ impl BranchRuntime {
 mod entrypoint;
 
 impl BranchExecutionRuntime {
+    /// Ends every branch whose partition's owner no longer holds it in the lifetime this entry
+    /// point runs, as the parametrizer's limit, its TTL or a claim retires it, unless a dispatch
+    /// still delivers it. Ending a branch whose delivery is in hand would refuse that batch and
+    /// the batches queued behind it, and an acknowledging source would send them all again. Such a
+    /// branch ends when its last dispatch completes (`finish_dispatch`), or a batch for its key
+    /// replaces it then.
     async fn remove_branches_absent_from_owner(
         runtime: &Runtime,
         domain: &DomainName,
         template: &BranchTemplate,
         instances: &mut EntrypointBranches,
-        lanes: &mut BranchDispatchLanes,
     ) {
         let Some(parametrizer) = template.parametrizer.as_ref() else {
             return;
         };
         loop {
-            let stale = instances.branches().find_map(|(key, _)| {
-                let branch_key = key.as_ref()?;
-                let owner = runtime
-                    .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
-                    .ok()?;
-                (owner != instances.incarnation_of(key)).then(|| key.clone())
+            let stale = instances.branches().find_map(|(key, state)| {
+                (Self::absent_from_owner(runtime, domain, parametrizer, instances, key)
+                    && !state.delivers())
+                .then(|| key.clone())
             });
             let Some(key) = stale else { break };
-            let Some(state) = instances.remove(&key) else {
-                break;
-            };
-            lanes.reject_queued(&key, "the parametrizer partition removed this branch");
-            state.delivery_lifetime.cancel();
-            let mut branch = state.lock().await;
-            branch.evict().await;
+            Self::end_branch(instances, &key).await;
         }
+    }
+
+    /// Whether the partition's owner holds `key`'s branch in another lifetime than the one this
+    /// entry point runs, or in none. A view this node cannot read decides nothing.
+    fn absent_from_owner(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        instances: &EntrypointBranches,
+        key: &Option<BranchKey>,
+    ) -> bool {
+        let Some(branch_key) = key.as_ref() else {
+            return false;
+        };
+        runtime
+            .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
+            .is_ok_and(|owner| owner != instances.incarnation_of(key))
+    }
+
+    /// Removes `key`'s branch from the route and ends it: its delivery lifetime, then its state.
+    /// No dispatch holds it, so nothing it took is refused.
+    async fn end_branch(instances: &mut EntrypointBranches, key: &Option<BranchKey>) {
+        let Some(state) = instances.remove(key) else {
+            return;
+        };
+        state.delivery_lifetime.cancel();
+        let mut branch = state.lock().await;
+        branch.evict().await;
     }
 
     #[cfg_attr(
@@ -1426,17 +1451,18 @@ impl BranchExecutionRuntime {
                 }
                 _ => None,
             };
+            // A branch of a lifetime the partition's owner replaced ends before the new lifetime's
+            // branch takes this batch, and the batches queued for the key follow it there in their
+            // order. While a dispatch still delivers the old branch, this batch waits behind that
+            // dispatch on the key's lane instead and comes here again in its turn, so nothing the
+            // old branch took is refused.
             if let Some(incarnation) = owned_incarnation
                 && instances
                     .incarnation_of(&key)
                     .is_some_and(|stored| stored != incarnation)
+                && !instances.get(&key).is_some_and(|state| state.delivers())
             {
-                if let Some(state) = instances.remove(&key) {
-                    state.delivery_lifetime.cancel();
-                    let mut branch = state.lock().await;
-                    branch.evict().await;
-                }
-                lanes.reject_queued(&key, "the partition owner replaced this branch lifetime");
+                Self::end_branch(instances, &key).await;
             }
             if (key
                 .as_ref()
@@ -1606,6 +1632,13 @@ impl BranchExecutionRuntime {
         let was_active = lanes.active.remove(&key);
         debug_assert!(was_active, "completed branch dispatch must own its lane");
         let Some(next) = lanes.take_next(&key) else {
+            // Nothing waits for the branch any more: the removal its delivery held back ends it
+            // now.
+            if let Some(parametrizer) = template.parametrizer.as_ref()
+                && Self::absent_from_owner(runtime_handle, domain, parametrizer, instances, &key)
+            {
+                Self::end_branch(instances, &key).await;
+            }
             return;
         };
         Self::enqueue_prepared_inputs(
@@ -2071,7 +2104,7 @@ impl BranchExecutionRuntime {
                     biased;
                     () = wait_for_entrypoint_branch_table_change(&mut branch_changes) => {
                         Self::remove_branches_absent_from_owner(
-                            &runtime_handle, &domain, &template, &mut instances, &mut lanes,
+                            &runtime_handle, &domain, &template, &mut instances,
                         ).await;
                     }
                     checkpoint = checkpoint_requests.recv(), if checkpoint_requests_open && !lanes.holds_checkpoint() => {
@@ -2346,6 +2379,22 @@ impl BranchLaneRuntime {
     )]
     pub(super) async fn lock(&self) -> nervix_primitives::sync::MutexGuard<'_, BranchRuntime> {
         self.state.lock().await
+    }
+
+    /// Whether a dispatch holds the branch now, with its delivery in hand. Only the route's
+    /// supervisor and the dispatches it starts take this lock, and the supervisor asks between its
+    /// own steps, so a lock it cannot take is a dispatch that has not completed.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained branch serializes access to its own execution state",
+            key = "one branch",
+            bound = "one look at whether a dispatch holds the branch state"
+        )
+    )]
+    pub(super) fn delivers(&self) -> bool {
+        self.state.try_lock().is_err()
     }
 
     pub(super) fn into_inner(self) -> BranchRuntime {

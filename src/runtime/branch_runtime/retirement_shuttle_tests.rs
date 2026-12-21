@@ -16,7 +16,6 @@
 
 use std::time::Duration;
 
-use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::BranchDecisionKind;
 use nervix_model_harness::shuttle::check_spinning_interleavings;
 use nervix_models::{
@@ -68,6 +67,10 @@ async fn send_keyed_row(
 /// the queued rows' turns and a row of acme's new lifetime. The route ends acme's first branch only
 /// once no dispatch holds it, so every row reaches the relay once, in order, and no acknowledgement
 /// fails. An acknowledging source would send a refused row's whole batch again.
+///
+/// A refused delivery reports an error to the runtime's events, and Shuttle does not model their
+/// broadcast, so such a refusal ends the execution where it reports. A queued batch the route
+/// refuses fails the acknowledgement assertions below.
 #[test]
 fn shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no_batch() {
     check_spinning_interleavings(|| {
