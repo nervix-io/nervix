@@ -19,9 +19,10 @@ use ahash::HashSet;
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
     Assignment, CreateSchema, DomainName, ErrorArmAction, ErrorArmPosition, ErrorArms, Expression,
-    FieldName, FieldScope, IngestorMetadataDeclaration, MessageErrorClass, Model, ModelIndex,
-    ModelKind, ModelName, NodeParametrization, ParametrizerName, ProcessorOutputs,
-    RateLimitHandling, RelayName, RouteConstruction, SchemaName, StructuredMessageError,
+    FieldName, FieldScope, HttpResponseOutcome, IngestorMetadataDeclaration, MessageErrorClass,
+    Model, ModelIndex, ModelKind, ModelName, NodeParametrization, ParametrizerName,
+    ProcessorOutputs, RateLimitHandling, RelayName, RouteConstruction, SchemaName,
+    StructuredMessageError,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -416,9 +417,15 @@ impl<'a> ModelArmsValidation<'a> {
 
 /// The classes of error an ingestor's own arms can receive with no row: a payload its codec
 /// refuses, a payload over the burst of a `RATE LIMIT` clause it writes, one the measure of such
-/// a clause fails on, and a throttled payload. Every other error names the row it failed on.
+/// a clause fails on, a throttled payload, and a poll's answer its `ON RESPONSE` arms refuse or
+/// cannot read. Every other error names the row it failed on.
 fn ingestor_rowless_classes(input: &nervix_models::IngestorInput) -> Vec<MessageErrorClass> {
     let mut classes = vec![MessageErrorClass::CODEC];
+    if let Some(nervix_models::IngestorEntity::Http(nervix_models::HttpIngestor::Request(polled))) =
+        input.transport_entity()
+    {
+        classes.extend(refused_poll_classes(&polled.responses));
+    }
     let clauses = input.rate_limits().clauses();
     // A payload costing more than a clause's burst is refused before it becomes rows.
     if !clauses.is_empty() {
@@ -436,6 +443,33 @@ fn ingestor_rowless_classes(input: &nervix_models::IngestorInput) -> Vec<Message
     let measured = clauses.iter().any(|clause| clause.measure.is_some());
     if measured {
         classes.push(MessageErrorClass::EVALUATION);
+    }
+    classes
+}
+
+/// The classes of error a poll raises for an answer it takes nothing from: those `responses` refuse
+/// an answer as, and, where they test bodies, `limit` for one larger than the ingestor reads. One
+/// not in the format they read is a `codec` error, as a payload its codec refuses is.
+fn refused_poll_classes(responses: &nervix_models::HttpResponseRules) -> Vec<MessageErrorClass> {
+    let mut classes = Vec::new();
+    if responses.read_bodies() {
+        classes.push(MessageErrorClass::LIMIT);
+    }
+    let outcomes = responses
+        .arms
+        .iter()
+        .map(|arm| arm.outcome)
+        .chain(std::iter::once(responses.any));
+    for outcome in outcomes {
+        match outcome {
+            HttpResponseOutcome::Refused => classes.push(MessageErrorClass::REFUSED),
+            HttpResponseOutcome::RefusedAsDestinationLimit => {
+                classes.push(MessageErrorClass::DESTINATION_LIMIT);
+            }
+            HttpResponseOutcome::Ok
+            | HttpResponseOutcome::Retry
+            | HttpResponseOutcome::Misconfigured => {}
+        }
     }
     classes
 }
@@ -895,6 +929,44 @@ mod tests {
             .expect_err("correlator error construction must not expose input");
         assert!(format!("{error:?}").contains("input"));
         let _ = fs::remove_dir_all(invalid_path);
+    }
+
+    /// A poll takes in nothing of an answer its arms refuse or cannot read, so the error has no row:
+    /// an arm of the ingestor's own that can receive it cannot read `input`. Which classes those are
+    /// follows from what the arms refuse an answer as and whether they read bodies.
+    #[test]
+    fn an_arm_a_refused_poll_reaches_cannot_read_a_row() {
+        let rowless = |arms: &str| {
+            let Model::Ingestor(ingestor) = parsed(&format!(
+                "CREATE HTTP REQUEST INGESTOR poll FROM api METHOD 'GET' {arms} EVERY 1s MODE NO \
+                 ACK ON QUIESCE SUSPEND DECODE USING codec TO events UNPARAMETRIZED FLUSH \
+                 IMMEDIATE;"
+            )) else {
+                panic!("the statement creates an ingestor");
+            };
+            ingestor_rowless_classes(&ingestor.input)
+        };
+        assert_eq!(
+            rowless("ON RESPONSE 2xx OK ON RESPONSE ANY RETRY"),
+            [MessageErrorClass::CODEC]
+        );
+        assert_eq!(
+            rowless("ON RESPONSE 404 REFUSED ON RESPONSE ANY OK"),
+            [MessageErrorClass::CODEC, MessageErrorClass::REFUSED]
+        );
+        assert_eq!(
+            rowless("ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED AS DESTINATION LIMIT"),
+            [
+                MessageErrorClass::CODEC,
+                MessageErrorClass::DESTINATION_LIMIT
+            ]
+        );
+        assert_eq!(
+            rowless(
+                "RESPONSE FORMAT JSON ON RESPONSE 200 WHERE JAQ '.busy' RETRY ON RESPONSE ANY OK"
+            ),
+            [MessageErrorClass::CODEC, MessageErrorClass::LIMIT]
+        );
     }
 
     fn parsed(source: &str) -> Model {

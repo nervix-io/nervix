@@ -169,8 +169,9 @@ fn ingest_payload_scope_does_not_leak_into_processor_filters() {
     );
 }
 
-/// The input of an HTTP REQUEST ingestor that decodes with `codec`.
-fn polling_ingestor(codec: &str) -> IngestorInput {
+/// The input of an HTTP REQUEST ingestor that decodes with `codec` and judges answers by
+/// `responses`.
+fn polling_ingestor(codec: &str, responses: nervix_models::HttpResponseRules) -> IngestorInput {
     let bytes = vec![3; 2048];
     let kind = IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Request);
     let mut ingestor = Arbitrary::new(&bytes, Domain::Plexus).create_ingestor_from(kind);
@@ -178,7 +179,37 @@ fn polling_ingestor(codec: &str) -> IngestorInput {
         panic!("an HTTP REQUEST ingestor decodes its transport's payloads");
     };
     transport.codec = named(codec);
+    let nervix_models::IngestorEntity::Http(nervix_models::HttpIngestor::Request(polled)) =
+        &mut transport.source
+    else {
+        panic!("the generator builds the requested entity");
+    };
+    polled.responses = responses;
     ingestor.input
+}
+
+/// Arms that judge every answer by its status.
+fn status_arms() -> nervix_models::HttpResponseRules {
+    nervix_models::HttpResponseRules::every_status(nervix_models::HttpResponseOutcome::Ok)
+}
+
+/// Arms that test the body of a 200 answer.
+fn body_arms() -> nervix_models::HttpResponseRules {
+    nervix_models::HttpResponseRules {
+        body: Some(nervix_models::HttpJudgedBody {
+            format: nervix_models::HttpResponseFormat::Json,
+            max_size: None,
+        }),
+        arms: vec![nervix_models::HttpResponseArm {
+            statuses: vec![nervix_models::HttpStatusPattern::Status(200)],
+            condition: Some(nervix_models::HttpBodyCondition {
+                matcher: ".error".to_string(),
+                code: None,
+            }),
+            outcome: nervix_models::HttpResponseOutcome::Refused,
+        }],
+        ..status_arms()
+    }
 }
 
 /// A JAQ JSON codec, which reads each payload value by value when `transforms` gives it an
@@ -220,7 +251,7 @@ fn payload_bytes_is_withheld_from_a_poll_whose_codec_reads_value_by_value() {
         &domain,
         &identifier,
         &models,
-        &polling_ingestor("streaming_codec"),
+        &polling_ingestor("streaming_codec", status_arms()),
         IngestorPayloadReadSite::Route(named("sized_events")),
         &parsed.inner,
     )
@@ -240,13 +271,19 @@ fn payload_bytes_is_withheld_from_a_poll_whose_codec_reads_value_by_value() {
         "{text}"
     );
 
-    refuse_undeclared_payload_reads(
-        &domain,
-        &identifier,
-        &models,
-        &polling_ingestor("whole_codec"),
-        IngestorPayloadReadSite::FilterWhere,
-        &parsed.inner,
-    )
-    .assured("a codec that reads the answer whole knows its size");
+    for (codec, responses) in [
+        ("whole_codec", status_arms()),
+        ("whole_codec", body_arms()),
+        ("streaming_codec", body_arms()),
+    ] {
+        refuse_undeclared_payload_reads(
+            &domain,
+            &identifier,
+            &models,
+            &polling_ingestor(codec, responses),
+            IngestorPayloadReadSite::FilterWhere,
+            &parsed.inner,
+        )
+        .assured("an answer read whole, for its codec or its arms, has a size");
+    }
 }

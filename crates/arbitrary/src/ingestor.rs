@@ -27,6 +27,22 @@ use crate::{
     route::{ParametrizationScope, RouteFlush, RouteShape},
 };
 
+/// JAQ programs an arm tests a body with, or takes a code from one with. Each compiles; among them
+/// are ones that accept a body, refuse it, yield nothing and fail, and ones whose text holds each
+/// quote, both, and a line break, which a statement has to carry.
+const BODY_PROGRAMS: [&str; 10] = [
+    ".ok == false",
+    ".ok == false and .error == \"ratelimited\"",
+    ".error",
+    ".items | length > 1",
+    "if type == \"object\" then .error // \"it's unnamed\" else . end",
+    "# the service's own \"code\"\n.error",
+    "true, false",
+    "null",
+    "empty",
+    "error(\"not a 'body'\")",
+];
+
 impl Arbitrary<'_> {
     /// An ingestor over a source of any connector and entity, whose every route constructs its
     /// own outgoing branch.
@@ -178,12 +194,21 @@ impl Arbitrary<'_> {
         headers
     }
 
-    /// A complete list of `ON RESPONSE` arms: up to four arms of one to three patterns each,
-    /// statuses and hundreds at their edges included, with no pattern an earlier one names, and the
-    /// final `ANY` arm.
-    pub fn http_response_rules(&mut self) -> nervix_models::HttpResponseRules {
-        use nervix_models::{HttpResponseArm, HttpResponseOutcome, HttpStatusPattern};
-        let mut written: Vec<HttpStatusPattern> = Vec::new();
+    /// A complete list of `ON RESPONSE` arms of the statement `reader` describes: up to four arms
+    /// of one to three patterns each, statuses and hundreds at their edges included, with no
+    /// pattern an earlier arm already decides, and the final `ANY` arm. About half of the lists test
+    /// bodies: some of their arms, at least one, have a condition, some of those take a code from
+    /// the body, and the list says how a body is read.
+    pub fn http_response_rules(
+        &mut self,
+        reader: nervix_models::HttpResponseReader,
+    ) -> nervix_models::HttpResponseRules {
+        use nervix_models::{
+            HttpJudgedBody, HttpResponseArm, HttpResponseFormat, HttpResponseOutcome,
+            HttpResponseReader, HttpStatusPattern,
+        };
+        let tests_bodies = self.entropy().flag();
+        let mut decided: Vec<HttpStatusPattern> = Vec::new();
         let mut arms = Vec::new();
         for _ in 0..self.entropy().count(4) {
             let mut patterns = Vec::new();
@@ -202,23 +227,59 @@ impl Arbitrary<'_> {
                         u8::try_from(digit).verified("the range above ends at 5"),
                     )
                 };
-                let reachable = !written.iter().any(|earlier| earlier.covers(pattern));
+                let reachable = !decided
+                    .iter()
+                    .chain(&patterns)
+                    .any(|earlier: &HttpStatusPattern| earlier.covers(pattern));
                 if reachable {
-                    written.push(pattern);
                     patterns.push(pattern);
                 }
             }
             if patterns.is_empty() {
                 continue;
             }
+            let outcome = self.entropy().pick(HttpResponseOutcome::ALL);
+            let condition = if tests_bodies && self.entropy().flag() {
+                Some(self.http_body_condition(outcome))
+            } else {
+                // Without a condition the arm decides every answer its patterns cover.
+                decided.extend(&patterns);
+                None
+            };
             arms.push(HttpResponseArm {
                 statuses: patterns,
-                outcome: self.entropy().pick(HttpResponseOutcome::ALL),
+                condition,
+                outcome,
             });
         }
+        let body = if arms.iter().any(|arm| arm.condition.is_some()) {
+            Some(HttpJudgedBody {
+                format: self.entropy().pick(HttpResponseFormat::ALL),
+                max_size: match reader {
+                    HttpResponseReader::Emitter => Some(self.payload_size_limit()),
+                    HttpResponseReader::PollingIngestor => None,
+                },
+            })
+        } else {
+            None
+        };
         nervix_models::HttpResponseRules {
+            body,
             arms,
             any: self.entropy().pick(HttpResponseOutcome::ALL),
+        }
+    }
+
+    /// The test an arm of `outcome` puts a body to, with a code program on about half of the arms
+    /// whose answers are errors.
+    fn http_body_condition(
+        &mut self,
+        outcome: nervix_models::HttpResponseOutcome,
+    ) -> nervix_models::HttpBodyCondition {
+        let takes_code = outcome != nervix_models::HttpResponseOutcome::Ok && self.entropy().flag();
+        nervix_models::HttpBodyCondition {
+            matcher: self.entropy().pick(BODY_PROGRAMS).to_owned(),
+            code: takes_code.then(|| self.entropy().pick(BODY_PROGRAMS).to_owned()),
         }
     }
 
@@ -237,7 +298,7 @@ impl Arbitrary<'_> {
             method,
             headers,
             max_body_size,
-            responses: self.http_response_rules(),
+            responses: self.http_response_rules(nervix_models::HttpResponseReader::PollingIngestor),
             every: self.clock_period(),
             mode: HttpRequestIngestMode::NoAck,
             quiesce: IngestQuiesceMode::Suspend,
