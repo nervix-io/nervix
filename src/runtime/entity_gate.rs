@@ -587,8 +587,8 @@ pub(super) struct NodeQuiesceCounters {
     /// Rows or records the node's processors hold until their time or their partner, which no
     /// drain or handoff waits for and a stop cuts.
     held: AtomicUsize,
-    /// How often work entered a buffer of this node that a force flush releases while a drain
-    /// observed this node's work: a route's flush buffer, or what a processor collects or
+    /// Rises whenever work enters a buffer of this node that a force flush releases while a drain
+    /// observes this node's work: a route's flush buffer, or what a processor collects or
     /// buffers for its routes. It only rises, and a drain that releases work with force flushes
     /// compares it across its flushes: work that arrived after its flush ran waits for another
     /// one, even when its arrival left every count of work where it was, as a batch an ingestor
@@ -656,8 +656,8 @@ impl NodeQuiesceCounters {
         self.force_flushes.load(Ordering::Acquire)
     }
 
-    /// How often work entered a buffer of this node that a force flush releases while a drain
-    /// observed this node's work.
+    /// Rises whenever work enters a buffer of this node that a force flush releases while a drain
+    /// observes this node's work.
     pub(super) fn buffered_admissions(&self) -> u64 {
         self.buffered_admissions.load(Ordering::Relaxed)
     }
