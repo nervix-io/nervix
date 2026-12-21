@@ -186,6 +186,35 @@ concurrency = 1
             self.assertEqual(check_parallelism.main(), 1)
         self.assertIn("scripts/build.sh:1: script: fixed parallelism setting -j='2'", stderr.getvalue())
 
+    def tools_checkout(self, installer):
+        """A checkout with the Kani verifier's installer under tools/ and a count in a test fixture."""
+        subprocess.run(["git", "init", "--quiet"], cwd=self.root, check=True)
+        register = self.root / check_parallelism.REGISTER
+        register.parent.mkdir()
+        register.write_text("contract = []\n", encoding="utf-8")
+        for path, source in (("tools/kani/install.sh", installer),
+                             ("tools/nervix-lint/ratchet/tests/fixtures/cargo-crap.sh", "make -j2\n")):
+            (self.root / path).parent.mkdir(parents=True)
+            (self.root / path).write_text(source, encoding="utf-8")
+
+    def test_command_reads_the_scripts_under_tools_and_accepts_a_build_the_owner_sizes(self):
+        self.tools_checkout("set -euo pipefail\n(cd \"$source_dir\" && cargo build-dev -- --release)\n")
+        stdout = io.StringIO()
+        with mock.patch.object(check_parallelism, "ROOT", self.root), contextlib.redirect_stdout(stdout):
+            self.assertEqual(check_parallelism.main(), 0)
+        # The installer is the one file read: a test's fixture stays outside the check.
+        self.assertEqual(stdout.getvalue(), "parallelism settings verified in 1 files\n")
+
+    def test_command_refuses_a_count_added_to_a_script_under_tools(self):
+        self.tools_checkout("set -euo pipefail\ncargo install --locked --jobs 4 kani-verifier --version 0.68.0\n")
+        stderr = io.StringIO()
+        with mock.patch.object(check_parallelism, "ROOT", self.root), contextlib.redirect_stderr(stderr):
+            self.assertEqual(check_parallelism.main(), 1)
+        self.assertEqual(stderr.getvalue().splitlines(), [
+            "tools/kani/install.sh:2: script: fixed parallelism setting --jobs='4'. "
+            f"See {check_parallelism.RULE}.",
+        ])
+
 
 class ContractTests(unittest.TestCase):
     CONTRACT = """\

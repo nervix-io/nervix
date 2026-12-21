@@ -3051,6 +3051,10 @@ jobs:
   # the proof packages' unit tests; the judgment then refuses the run unless its record shows every
   # registered proof verified on this revision with its witnesses reached. The job needs no other
   # job, so a rerun of it alone is complete. It produces no coverage.
+  # How many compilers its builds start at once, and how many threads the unit tests run, comes from
+  # the sizing owner, scripts/build_parallelism.py, which measures this runner right before each
+  # build or test run starts, and never from this job: a count here is a global decision for the
+  # human under AGENTS.md. The proofs run one at a time, as the proof runner requires.
   kani:
     name: kani
     if: contains(github.event.pull_request.labels.*.name, 'kani')
