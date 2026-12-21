@@ -129,17 +129,9 @@ impl HeldRowsKind {
                 let mut columns = memory::payload_row(&row.row, first)?;
                 columns = memory::add(columns, memory::fixed_columns(metadata, 3, first)?)?;
                 columns = memory::add(columns, memory::slots::<&HeldReordererRow>(1)?)?;
-                if key_fields.len() != row.key.len() {
-                    return Err(Report::new(ProcessorStatePageError::Columns));
-                }
-                for (field, part) in key_fields.iter().zip(&row.key) {
-                    if remote {
-                        let values = memory::add(memory::slots::<u64>(1)?, part.value_bytes())?;
-                        body = memory::add(body, values)?;
-                    }
-                    columns =
-                        memory::add(columns, memory::key_part(part, field.data_type(), first)?)?;
-                }
+                let key = KeyCost::of(&row.key, key_fields, first, remote)?;
+                body = memory::add(body, key.body)?;
+                columns = memory::add(columns, key.columns)?;
                 Ok(HeldRowCost {
                     section: ProcessorStateSection::Pending,
                     columns,
@@ -163,18 +155,9 @@ impl HeldRowsKind {
                 let mut columns = memory::payload_row(&row.row, first)?;
                 columns = memory::add(columns, memory::fixed_columns(timing, 2, first)?)?;
                 columns = memory::add(columns, memory::slots::<&HeldCorrelatorRow>(1)?)?;
-                let parts = row.key.parts();
-                if key_fields.len() != parts.len() {
-                    return Err(Report::new(ProcessorStatePageError::Columns));
-                }
-                for (field, part) in key_fields.iter().zip(parts) {
-                    if remote {
-                        let values = memory::add(memory::slots::<u64>(1)?, part.value_bytes())?;
-                        body = memory::add(body, values)?;
-                    }
-                    columns =
-                        memory::add(columns, memory::key_part(part, field.data_type(), first)?)?;
-                }
+                let key = KeyCost::of(row.key.parts(), key_fields, first, remote)?;
+                body = memory::add(body, key.body)?;
+                columns = memory::add(columns, key.columns)?;
                 Ok(HeldRowCost {
                     section,
                     columns,
@@ -191,6 +174,43 @@ impl HeldRowsKind {
             Self::Reorderer { rows: held, .. } => held.truncate(rows),
             Self::Correlator { rows: held, .. } => held.truncate(rows),
         }
+    }
+}
+
+/// What a held row's key adds to a page: its gathered columns, and its parts in the body that
+/// carries the row to another node when the read is remote.
+struct KeyCost {
+    columns: u64,
+    body: u64,
+}
+
+impl KeyCost {
+    /// The cost of `parts`, typed as `fields` declare, or a refusal when the two disagree in
+    /// length.
+    fn of(
+        parts: &[ReorderKeyPart],
+        fields: &[FieldRef],
+        first: bool,
+        remote: bool,
+    ) -> error_stack::Result<Self, ProcessorStatePageError> {
+        if fields.len() != parts.len() {
+            return Err(Report::new(ProcessorStatePageError::Columns));
+        }
+        let mut cost = Self {
+            columns: 0,
+            body: 0,
+        };
+        for (field, part) in fields.iter().zip(parts) {
+            if remote {
+                let values = memory::add(memory::slots::<u64>(1)?, part.value_bytes())?;
+                cost.body = memory::add(cost.body, values)?;
+            }
+            cost.columns = memory::add(
+                cost.columns,
+                memory::key_part(part, field.data_type(), first)?,
+            )?;
+        }
+        Ok(cost)
     }
 }
 

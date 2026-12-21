@@ -51,6 +51,16 @@ pub(in crate::registry) fn visit_model_expressions(
             visitor(&source_filter.where_clause);
         }
     }
+    fn visit_correlation_key(
+        key: &nervix_models::CorrelationKey,
+        visitor: &mut impl FnMut(&Expression),
+    ) {
+        for side in nervix_models::CorrelatorSide::BOTH {
+            for assignment in &key.construction(side).assignments {
+                visitor(&assignment.value);
+            }
+        }
+    }
     fn visit_error_arms(arms: &ErrorArms, visitor: &mut impl FnMut(&Expression)) {
         for arm in arms {
             if let Some(condition) = &arm.where_clause {
@@ -146,11 +156,7 @@ pub(in crate::registry) fn visit_model_expressions(
         Model::Correlator(model) => {
             visit_inputs(&model.left, visitor);
             visit_inputs(&model.right, visitor);
-            for side in nervix_models::CorrelatorSide::BOTH {
-                for assignment in &model.correlate_by.construction(side).assignments {
-                    visitor(&assignment.value);
-                }
-            }
+            visit_correlation_key(&model.correlate_by, visitor);
             visit_outputs(&model.output_routes, visitor);
         }
         Model::Reorderer(model) => {
