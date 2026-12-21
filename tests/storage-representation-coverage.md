@@ -34,41 +34,40 @@ the two states it was made from.
 independent generations and full-width counts in each unit's checkpoint and recovery facts.
 
 Sentry event generators retain the optional authored platform, including empty and Unicode
-strings. The Model/archive, registry, consensus and canonical Plexus properties preserve that
+strings. The Model/archive, consensus and canonical Plexus properties preserve that
 complete field; entity presentation distinguishes omission from an explicitly written default.
-The registry's current archive signature and consensus keyspace namespace fence this shape before
-decoding; existing current-header corruption and namespace validation tests qualify those owners.
+The consensus keyspace namespace fences this shape before decoding; existing namespace validation
+tests qualify that owner.
 
 SQS QUEUE emitter generators draw both `SEND` request shapes beside the `MODE ACK` retry policy and
-the optional FIFO group. The Model/archive, registry, consensus and canonical Plexus properties
-preserve the request shape, and the archive signature and consensus keyspace namespace fence the
-current SQS emitter shape before decoding.
+the optional FIFO group. The Model/archive, consensus and canonical Plexus properties preserve the
+request shape, and the consensus keyspace namespace fences the current SQS emitter shape before
+decoding.
 
 `REDIS PUBSUB` ingestor generators draw both subscriptions, a `CHANNEL` and a `PATTERN`, each from
 any text within its byte bound and the pattern from glob characters too. The Model/archive,
-registry, consensus and canonical Plexus properties preserve which subscription an ingestor holds
-and its exact text, and the archive signature and consensus keyspace namespace fence that shape
-before decoding.
+consensus and canonical Plexus properties preserve which subscription an ingestor holds and its
+exact text, and the consensus keyspace namespace fences that shape before decoding.
 
 Ingestor generators draw every timestamp source, `TIMESTAMP AT metadata.<field>` included, in
-`CREATE` and in `ALTER ... SET TIMESTAMP`. The Model/archive, registry, consensus and canonical
-Plexus properties preserve the metadata source distinctly from a payload field of the same name,
-and the same signature and namespace fence that shape.
+`CREATE` and in `ALTER ... SET TIMESTAMP`. The Model/archive, consensus and canonical Plexus
+properties preserve the metadata source distinctly from a payload field of the same name, and the
+same namespace fences that shape.
 
 NATS ingestor generators draw both entities, `NATS SUBJECT` and `NATS STREAM`, the stream source
 with its stream and consumer names, both acknowledged modes and every quiesce mode it declares. The
-Model/archive, registry, consensus, canonical Plexus, presentation and console-draft properties
-preserve the complete stream source, and the advanced archive signature and keyspace namespace
-fence the archived union that holds it.
+Model/archive, consensus, canonical Plexus, presentation and console-draft properties preserve the
+complete stream source, and the advanced keyspace namespace fences the archived union that holds
+it.
 
 Pulsar subscription generators draw both required owned creation positions, `EARLIEST` and
 `LATEST`, provisioned subscriptions without a position, and all four subscription types, with one
-instance for a type that reads through one consumer. The Model, registry and consensus properties
-preserve those complete values.
+instance for a type that reads through one consumer. The Model and consensus properties preserve
+those complete values.
 
 KAFKA TOPIC ingestor generators draw domain-owned offsets, with no position, and a consumer group
 with either required `START AT` position. Statement generators mix typed `SET START AT` with shared
-ingestor operations. The Model, registry and consensus properties preserve those complete values.
+ingestor operations. The Model and consensus properties preserve those complete values.
 
 Wire-schema generators carry each format's declared types, and codec generators carry explicit
 `BASE64` byte-text rules alongside `RFC3339` datetime-text rules, on scalar fields and on lists of
@@ -97,13 +96,13 @@ arms of each route, of each node with routes but a generator, and of each emitte
 their rounding words.
 
 RabbitMQ QUEUE and EXCHANGE emitters in `MODE NO ACK` generate one of the three explicit
-`ON LOST IN FLIGHT` actions. The same action survives canonical Plexus, registry storage and the
-complete Model and statement records in schedule and consensus properties.
+`ON LOST IN FLIGHT` actions. The same action survives canonical Plexus and the complete Model and
+statement records in schedule and consensus properties.
 
 Placement generators draw colocation rules, domain-wide or over corridors, and node rules for
 `FOR` members or `DOMAIN WIDE` with `REQUIRE NODES WHERE`, `PREFER NODES WHERE` and `ANY NODE`,
 their selectors drawn from the node scope, and every `ALTER PLACEMENT` operation of both forms. The
-Model/archive, registry, consensus and canonical Plexus properties preserve them complete, and a
+Model/archive, consensus and canonical Plexus properties preserve them complete, and a
 placement stored in the previous shape fails to load and is recreated.
 
 `ALTER INGESTOR` and `ALTER EMITTER` statement generators draw, for every entity, each change its
@@ -157,23 +156,23 @@ versions convert the complete identity both ways.
 
 MQTT TOPIC ingestor generators draw either session at QoS 0, 1 or 2 beside `NO ACK`, and the
 persistent session at QoS 1 or 2 beside an acknowledged mode, so every pairing the declaration
-admits is generated and none it refuses. The Model/archive, registry, consensus and canonical
-Plexus properties preserve the session, quality of service and mode as separate written values,
-and the archive signature and consensus keyspace namespace fence this shape before decoding.
+admits is generated and none it refuses. The Model/archive, consensus and canonical Plexus
+properties preserve the session, quality of service and mode as separate written values, and the
+consensus keyspace namespace fences this shape before decoding.
 
 MQTT TOPIC emitter generators draw `NO ACK` at QoS 0 and `ACK`, with either window, at QoS 1 or 2,
 so every pairing the declaration admits is generated and none it refuses. The same properties
 preserve the quality of service and the mode as separate written values under the same fence.
 
 NATS emitter generators draw the Core subject and JetStream stream entities, including the stream
-name, publication subject, acknowledged window, and optional message ID. Model/archive, registry,
-consensus, canonical Plexus and presentation properties preserve the complete destination. The
-current archive signature and consensus keyspaces fence this expanded emitter union.
+name, publication subject, acknowledged window, and optional message ID. Model/archive, consensus,
+canonical Plexus and presentation properties preserve the complete destination. The current
+consensus keyspaces fence this expanded emitter union.
 
 Every target is registered in `tests/bolero-targets.toml` for ordinary randomized/corpus checks and
 sanitizer libFuzzer. The same bounded generators, production storage paths and complete assertions
 run in both modes. A target writes through the storage engine its boundary owns when it has one:
-consensus state, the registry and the runtime-state store use a temporary database, and the
+consensus state and the runtime-state store use a temporary database, and the
 resource store a temporary directory. Codecs without an engine run in memory. All retained inputs
 contain synthetic data and describe the current shapes.
 
@@ -253,7 +252,7 @@ allocation checks.
   fails with `BranchKeyError::NonFiniteFloat`, and one holding a datetime that is not RFC 3339 text
   with `BranchKeyError::RemoteFieldValue`. Generated keys hold finite floats of every bit pattern,
   signed zeros and subnormals included, and datetimes with whole-minute offsets.
-- A registry key and a runtime-state key are read only in the exact spelling the writer produces:
+- A runtime-state key is read only in the exact spelling the writer produces:
   canonical lower-case names, separators where the layout puts them, and no trailing bytes.
 - A consensus state record whose value names its own identity is accepted only under that key, and
   the state keyspace holds no record that recovery does not read. A log record is accepted only
@@ -351,7 +350,7 @@ envelopes connector entities declare, including Kafka/Pulsar `KEY` and `PARTITIO
 The current emitter envelope domains include explicit STRING/BYTES `KEY` expressions and
 `PARTITION FROM BRANCH`. SQS FIFO groups are expressions. Complete Model and statement
 round trips cover these fields, their SET/DROP operations, and each connector declaration.
-The registry and consensus current-shape signatures and the interconnect fingerprint advance
+The consensus current-shape signature and the interconnect fingerprint advance
 with this archived Model layout. Textual backup documents continue to use the current Plexus
 reader under the existing archive-format contract.
 
