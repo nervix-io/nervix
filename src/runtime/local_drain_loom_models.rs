@@ -6,8 +6,9 @@
 //! - **Owns.** The invariants that a drain observation acquires what moving work released: a batch
 //!   a node publishes into a relay, a batch a consumer takes from a relay, and a batch a relay's
 //!   owner hands on to its consumer are each visible to an observation that saw the move's source
-//!   let the batch go, and a message a force flush resumed is visible to an observation that saw
-//!   the flush complete.
+//!   let the batch go, a message a force flush resumed is visible to an observation that saw the
+//!   flush complete, and a batch that reached what a node keeps until a flush is counted for an
+//!   observation made after it did.
 //! - **Depends on.** The production observation order, relay fan-out and transit, node quiesce
 //!   counters, and the Loom runner of `nervix-model-harness`.
 //! - **Must not know.** What the work is, which relay or node holds it, or why the node drains.
@@ -47,6 +48,7 @@ const HANDOFF_FLUSH_COMPLETION: InvariantId =
     InvariantId::new("runtime.ownership-handoff.flush-completion");
 const FLUSH_COMPLETION: InvariantId = InvariantId::new("runtime.local-drain.flush-completion");
 const BUFFERED_ARRIVAL: InvariantId = InvariantId::new("runtime.local-drain.buffered-arrival");
+const KEPT_ARRIVAL: InvariantId = InvariantId::new("runtime.local-drain.kept-arrival");
 
 #[test]
 fn loom_a_batch_published_while_a_drain_observes_is_never_missing_from_it() {
@@ -226,5 +228,52 @@ fn loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it() {
         );
         drop(transit_woken);
         output.remove_batches(1);
+    });
+}
+
+/// A batch a node took in from a relay leaves the node's hands while a drain observes the node's
+/// admitted work, for a place whose content no count may show, and has left them before the drain
+/// arms its next wake. The drain's synchronized reading then holds the batch no more, and when the
+/// leaving saw the registration, it reads the arrival's count: the arrival counts itself before it
+/// publishes itself with a second update of the work-count word, which the drain's synchronization
+/// acquires. A batch that left before the drain registered is in place for the drain's first flush.
+/// The model holds the leaving in the window between two passes for the reason the buffered arrival
+/// above is held there.
+#[test]
+fn loom_a_batch_that_left_a_nodes_hands_is_counted_for_the_drain_that_reads_after_it() {
+    explore(KEPT_ARRIVAL, || {
+        let sources = spawn(|| Arc::new(OneRelayAndNode::new()))
+            .join()
+            .assured("building one relay and one node's counts only allocates them");
+        let kept = Arc::new(AtomicBool::new(false));
+        let in_hand = NodeQuiesceWorkGuard::begin(sources.counters.clone()).for_taken_in_batch();
+        let leaving_ended = Arc::clone(&kept);
+        let keeping = spawn(move || {
+            drop(in_hand);
+            // Orders nothing: it only lets the drain arm its next wake once the batch left.
+            leaving_ended.store(true, Ordering::Relaxed);
+        });
+        let admitted = sources.counters.admitted_count().observe();
+        while !kept.load(Ordering::Relaxed) {
+            yield_now();
+        }
+        let woken = admitted.signal().notified();
+        let mut woken = std::pin::pin!(woken);
+        admitted.synchronize();
+        let held = sources.counters.admitted_work() != 0;
+        let counted = sources.counters.buffered_admissions() != 0;
+        keeping
+            .join()
+            .assured("the keeping side only lets one batch go");
+        let waker = std::task::Waker::noop();
+        let announced = woken
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker))
+            .is_ready();
+        let observed_arrival = sources.counters.buffered_admissions() != 0;
+        assert!(
+            !observed_arrival || counted || held || announced,
+            "a drain read past a batch that left its node's hands without its arrival"
+        );
     });
 }
