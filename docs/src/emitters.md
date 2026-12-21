@@ -647,7 +647,7 @@ CREATE HTTP REQUEST EMITTER <name>
   (METHOD 'POST')
   (PATH '/events')
   [HEADERS { 'content-type' = 'application/json' }]
-  (ON RESPONSE 2xx OK ON RESPONSE ANY RETRY)
+  (ON RESPONSE 2xx OK ON RESPONSE ANY RETRY | RESPONSE FORMAT JSON MAX RESPONSE SIZE 64KiB ON RESPONSE 200 WHERE JAQ '.ok == false' REFUSED CODE JAQ '.error' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY)
     MODE <mode>
     ENCODE USING <codec> | WITHOUT BODY
   <construction>
@@ -661,7 +661,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Reference | HTTP client |
 | Locator and validation rule | Not offered: The client's endpoint names the origin, and the statement's PATH names the target of every request beneath it; PATH is a request option rather than an external-name locator. |
 | Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |
-| Options in statement order | `METHOD 'POST'` (string literal); required<br>`PATH '/events'` (string literal); required<br>`HEADERS { 'content-type' = 'application/json' }` (named string literals or client secrets); optional; omitted when unset<br>`ON RESPONSE 2xx OK ON RESPONSE ANY RETRY` (ordered status arms ending with ANY); required |
+| Options in statement order | `METHOD 'POST'` (string literal); required<br>`PATH '/events'` (string literal); required<br>`HEADERS { 'content-type' = 'application/json' }` (named string literals or client secrets); optional; omitted when unset<br>`ON RESPONSE 2xx OK ON RESPONSE ANY RETRY` (ordered status arms ending with ANY); `RESPONSE FORMAT JSON MAX RESPONSE SIZE 64KiB ON RESPONSE 200 WHERE JAQ '.ok == false' REFUSED CODE JAQ '.error' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY` (how a body is read, then ordered arms ending with ANY, some testing the body); required |
 | Headers | Not offered: The statement's HEADERS, literals or client secrets, are the fields of every request the emitter sends, so no record writes a header with write_header. |
 | Connector events | None declared. |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
@@ -671,13 +671,13 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads and declared headers; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
-| External code (`error.external_code`) | HTTP status code: three decimal digits; for example `422` |
+| External code (`error.external_code`) | the HTTP status, or the service's own code where an arm takes it from the body: three decimal digits, or the service's own text of at most 128 bytes; for example `422` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | statement: the statement's arms name the outcome of every answer, in written order, the last arm every answer the others do not name; the entity declares no outcome of its own |
-| Buffers | the request of one record, held whole while it is sent: at most 1 record's request per attempt; when full, holds back what fills it<br>response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it |
-| Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>a request and the redirects it follows: for each, name resolution within half of what is left, each address's connection within an equal share of what is left after it, the proxy's TLS and tunnel, TLS, writing it and its final response headers: `timeout_ms`; required |
+| Buffers | the request of one record, held whole while it is sent: at most 1 record's request per attempt; when full, holds back what fills it<br>response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>the body of one answer the ON RESPONSE arms test with WHERE JAQ, held whole until they judge it, per instance: set by MAX RESPONSE SIZE; when exceeded, refuses the record or the poll it answers with a limit error |
+| Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>a request and the redirects it follows: for each, name resolution within half of what is left, each address's connection within an equal share of what is left after it, the proxy's TLS and tunnel, TLS, writing it, its final response headers, and the body of an answer the ON RESPONSE arms test: `timeout_ms`; required<br>each next bytes of the body of an answer the ON RESPONSE arms test: `idle_timeout_ms`; when omitted, what is left of timeout_ms bounds it |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused.<br>Redirects and proxies require the client's explicit opt-in. |
-| Stalled-peer checks | `STALLED PEER timeout_ms` |
+| Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER idle_timeout_ms` |
 
 See the [HTTP REQUEST capability and mirror reference](connector-capabilities.md#http-request-emit).
 <!-- connector-matrix:emit-http-request:end -->
@@ -813,18 +813,19 @@ for byte with the emitter's head: the codec does not run again, and a volatile c
 construction makes, such as `uuid_v4()`, keeps its value. Retained bodies occupy node memory,
 which memory pressure accounts for, until their requests complete.
 
-One active emitter execution has at most one request awaiting final response headers, across all
+One active emitter execution has at most one request awaiting its answer, across all
 source relays and branches it serves. It sends the requests a flush releases in publication order.
 Independent executions have no total order, and an endpoint can apply a request after Nervix loses
 its response, so this order does not settle ambiguous remote effects.
 
 The HTTP emitter sends each request through hyper, which speaks HTTP/2 when the endpoint's TLS
 negotiates it and HTTP/1.1 otherwise. It creates a connection for each request and closes it after
-final headers, so an unread or stalled body cannot be reused as the next response. DNS resolution,
-connection acquisition, TLS negotiation, the complete request send, interim responses and
-complete final headers share the client's physical `timeout_ms`, and so do the requests of every
-redirect the client follows within one attempt; queueing behind an earlier request and host retry
-backoff do not consume the next attempt's timeout. Resolving the endpoint's host takes at most half
+final headers, or after the body where the statement's arms test it, so an unread or stalled body
+cannot be reused as the next response. DNS resolution, connection acquisition, TLS negotiation, the
+complete request send, interim responses, complete final headers and the body of an answer the arms
+test share the client's physical `timeout_ms`, and so do the requests of every redirect the client
+follows within one attempt; queueing behind an earlier request and host retry backoff do not consume
+the next attempt's timeout. Resolving the endpoint's host takes at most half
 of what is left of `timeout_ms` when a request starts, whatever the name servers do, and each
 address it resolves to is tried in turn within an equal share of what is left, so an address that
 never answers leaves the next one time to connect and the request time to be sent and answered. HTTPS validates trust and
@@ -849,12 +850,14 @@ final framing, a status above `599` and any exceeded bound fail the attempt, eve
 status line says `200`. Complete valid final headers are judged by the statement's `ON RESPONSE`
 arms, as [HTTP response arms](#http-response-arms) describes, every `2xx` included: a status the
 arms call `OK`, such as `202` or `204` under `ON RESPONSE 2xx OK`, delivers the record, and a
-stalled or failed body after those headers does not reverse delivery. The emitter never waits for a
-body or uses bodies and trailers as graph data. DNS, connection, TLS, send, timeout,
-malformed response and loss before complete final headers are infrastructure failures, retried like
-an answer the arms call `RETRY`, and so are a declared proxy that cannot be reached and a tunnel
-the proxy refuses. A redirect the client does not follow is judged by its own status. Diagnostics
-include the numeric status but no target, header value, request body or response body.
+stalled or failed body after those headers does not reverse delivery. The emitter waits for a body
+only where an arm [tests it](#http-response-bodies), and uses no body or trailer as graph data. DNS,
+connection, TLS, send, timeout, malformed response and loss before complete final headers, or before
+the whole body of an answer the arms test, are infrastructure failures, retried like an answer the
+arms call `RETRY`, and so are a declared proxy that cannot be reached and a tunnel the proxy refuses.
+A redirect the client does not follow is judged like any other answer. Diagnostics include the
+numeric status, and the code an arm takes from the body, but no target, header value, request body or
+other part of the response body.
 
 #### HTTP response arms
 
@@ -873,13 +876,14 @@ arms are tried in written order and the first one that names the final status de
 arm names `ANY`, every status the arms above it leave, and no other arm can. `CREATE` and `ALTER`
 refuse a status outside that range and a status an earlier arm already names, which could never
 decide, naming the arm: write `409` before `4xx`, never after it. `SHOW CREATE` and
-`DESCRIBE EMITTER` print the arms as written.
+`DESCRIBE EMITTER` print the arms as written. An arm can also
+[test the answer's body](#http-response-bodies).
 
 | Outcome | What the emitter does with the record |
 | --- | --- |
 | `OK` | Delivers it. Its acknowledgement completes and the next request is sent. |
 | `RETRY` | Keeps it and every later record, and sends it again under the `RETRY POLICY`, waiting at least one valid `Retry-After` the answer states, up to `MAX`. It becomes an `unavailable` error only when [`GIVE UP AFTER`](#giving-up) passes. |
-| `MISCONFIGURED` | Keeps it and every later record, shows the emitter on the `misconfigured:` line of `DESCRIBE EMITTER`, and sends it again after the retry policy's `MAX`, whatever `Retry-After` asks, until the endpoint accepts it or `GIVE UP AFTER` passes. |
+| `MISCONFIGURED` | Keeps it and every later record, shows the emitter on the `misconfigured:` line of `DESCRIBE EMITTER`, and sends it again on the retry policy, from `BACKOFF` up to `MAX`, whatever `Retry-After` asks, until the endpoint accepts it or `GIVE UP AFTER` passes. |
 | `REFUSED` | Refuses it at once with a `refused` error, of the operation `publish`, for the emitter's error arms; the next record is sent. |
 | `REFUSED AS DESTINATION LIMIT` | Refuses it at once as larger than the endpoint takes, with a `destination_limit` error, such as for `413 Content Too Large`. |
 
@@ -903,8 +907,98 @@ ON RESPONSE ANY REFUSED
 ```
 
 A `304`, a `101` and a redirect the client does not follow mean nothing special: they take whatever
-outcome the arms give them, and `409` implies an earlier delivery only where an arm says so. The
-emitter judges the status alone and never reads a response body.
+outcome the arms give them, and `409` implies an earlier delivery only where an arm says so.
+
+#### HTTP response bodies
+
+Some services answer `200` to every request and say in the body whether it worked: one answers
+`200 {"ok": false, "error": "channel_not_found"}` when it cannot post a message. An arm can test the
+body with a JAQ program, and take the service's own error code from it:
+
+```plexus
+CREATE SCHEMA chat_message ( channel STRING, text STRING );
+CREATE RELAY chat_messages SCHEMA chat_message UNPARAMETRIZED;
+CREATE WIRE JSON SCHEMA chat_message_wire MODE STRICT ( channel string, text string );
+CREATE WIRE JSON CODEC chat_message_codec
+  FROM WIRE SCHEMA chat_message_wire TO SCHEMA chat_message;
+
+CREATE HTTP CLIENT chat CONFIG {
+  'endpoint' = 'https://chat.example.com',
+  'timeout_ms' = 5000,
+  'secret.bot_token' = 'Bearer example-token'
+};
+
+CREATE HTTP REQUEST EMITTER post_messages
+  FROM chat_messages
+  TO chat
+    METHOD 'POST'
+    PATH '/api/chat.postMessage'
+    HEADERS {
+      'authorization' = CLIENT SECRET 'secret.bot_token',
+      'content-type' = 'application/json'
+    }
+    RESPONSE FORMAT JSON
+    MAX RESPONSE SIZE 64KiB
+    ON RESPONSE 502, 503 RETRY
+    ON RESPONSE 200 WHERE JAQ '.ok == false and .error == "ratelimited"' RETRY
+    ON RESPONSE 200 WHERE JAQ '.ok == false' REFUSED CODE JAQ '.error'
+    ON RESPONSE 2xx OK
+    ON RESPONSE ANY REFUSED
+    MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
+    ENCODE USING chat_message_codec INHERIT ALL
+  FLUSH IMMEDIATE
+  ON REFUSED ERROR WHERE error.external_code = 'channel_not_found' DROP;
+```
+
+- `RESPONSE FORMAT JSON`, `YAML`, `TOML`, `XML`, `CBOR` or `RAW` is written once, before the arms, and
+  says how every arm that tests a body reads it. `RAW` gives the programs the whole body as one
+  string. The clause is required when an arm has a condition and refused when none has.
+- `MAX RESPONSE SIZE <bytes>` follows the format and is the most of a body the arms read: a whole
+  number greater than zero and its unit, as `MAX SIZE` writes it. It has no default.
+- `WHERE JAQ '<matcher>'` follows an arm's statuses. The arm decides an answer when its statuses name
+  the answer's and the first value the matcher yields is neither `null` nor `false`, the rule a
+  signaling protocol's matchers follow. A matcher that yields nothing, or that fails on a body it was
+  not written for, does not match. An answer the matcher does not accept goes on to the arms below,
+  which may name the same status again. The `ANY` arm takes every answer that is left and has no
+  condition.
+- `CODE JAQ '<program>'` ends an arm that has a condition and whose outcome is not `OK`. The first
+  value the program yields from the same body, a string or a number of at most 128 bytes, becomes
+  `error.external_code` in place of the status. A program that yields anything else, nothing, or an
+  error leaves the status. For `RETRY` and `MISCONFIGURED`, the code is shown with the status in
+  `DESCRIBE EMITTER`, such as `HTTP endpoint answered with misconfigured status 200 and code
+  'invalid_auth'`, and the error of a record the emitter [gives up on](#giving-up) carries it.
+
+`CREATE` and `ALTER` compile every program and refuse one that does not compile, naming the arm.
+`ALTER HTTP REQUEST EMITTER … SET RESPONSE FORMAT … MAX RESPONSE SIZE … ON RESPONSE …` restates the
+format, the size and the whole list of arms together.
+
+The emitter reads a body only when the first arm that names the final status has a condition; every
+other answer is final with its headers. It then reads the whole body, exactly as the endpoint sent it
+and without undoing a compression, before any arm decides, within the attempt's `timeout_ms`. The
+client's `idle_timeout_ms`, where it sets one, also bounds how long the body may send nothing. Each
+active emitter execution holds at most one such body, which counts as emitter memory, and runs the
+programs behind the node's [data-path semaphore](execution-primitives.md#where-cpu-work-runs), as it
+runs a codec's.
+
+| The answer carries | What the emitter does |
+| --- | --- |
+| A body larger than `MAX RESPONSE SIZE` | Refuses the record with a `limit` error. |
+| A body that is not one value of `RESPONSE FORMAT`, such as an HTML page where JSON is declared | Refuses the record with a `codec` error that names the format and never quotes the body. `RAW` reads every body. |
+| No body at all, as a `204` does | Gives the programs `null`, or with `RAW` an empty string. |
+| A body that breaks off, or outlasts `timeout_ms` or `idle_timeout_ms` | Keeps the record and sends it again, like any failed attempt. |
+
+Both errors have the operation `publish` and the status as `error.external_code`. The endpoint did
+answer, but nothing says whether it took the record, and sending it again could deliver it twice. So
+the emitter refuses the record instead of retrying it, and an error arm decides what becomes of it:
+
+```plexus,ignore
+ON LIMIT ERROR SEND TO unanswered_messages SET status = error.external_code
+ON CODEC ERROR SEND TO unanswered_messages SET status = error.external_code
+```
+
+The emitter's error arms cannot read the body itself, and `error.message` quotes none of it.
+`error.external_code` is not sensitive, so a `CODE JAQ` program must take the service's code and
+never a value of the record that the service sends back.
 
 #### HTTP client transport
 
@@ -921,7 +1015,9 @@ HTTP/2 when the endpoint's TLS negotiates it and HTTP/1.1 otherwise, and:
   the client identity. An empty or unreadable native store leaves the bundled roots available.
 - `timeout_ms` is the one deadline of a request and every redirect it follows. A poll's request
   runs within it until the whole response body has been read, and an emitted request until its
-  final response headers are complete, as [HTTP requests](#http-requests) describes.
+  final response headers are complete, or the body of an answer its arms test, as
+  [HTTP requests](#http-requests) describes. `idle_timeout_ms` bounds how long a response body may
+  send nothing while either side waits for it.
 - Without `follow_redirects`, or with `follow_redirects = false`, a redirect answer is the
   response: an emitted record is rejected with its status, and a poll fails with it.
 - With `follow_redirects = true`, a `301`, `302`, `307` or `308` answer, and a `303` answer to a
@@ -965,8 +1061,8 @@ neither is sent again, even when its flush held other records that are retried o
 rest of it. The retry resends the unresolved requests exactly as they were first sent, ahead of any
 request prepared later.
 
-Transient retries start at `BACKOFF` and grow up to `MAX`, and an answer the arms call
-`MISCONFIGURED` waits `MAX`. A completed flush resets the backoff. The emitter retains unresolved
+Retries start at `BACKOFF` and grow up to `MAX`, after a transient failure and after an answer the
+arms call `MISCONFIGURED` alike. A completed flush resets the backoff. The emitter retains unresolved
 work until it resolves, the emitter stops or `GIVE UP AFTER` applies. An answer the arms call
 `RETRY` whose final headers carry exactly one valid `Retry-After` field asks for a delay of its
 own: whole seconds, or an HTTP date in
@@ -999,7 +1095,8 @@ retries but not across an upstream redelivery.
 `ALTER HTTP REQUEST EMITTER ... SET TO` restates the complete method, path, headers, response
 arms, mode and body selection. `SET CLIENT` changes the referenced client, `SET METHOD`, `SET PATH`, `SET HEADERS` and
 `DROP HEADERS` change the head of every request, `SET ON RESPONSE … ON RESPONSE ANY …` restates
-the whole list of arms, `SET MODE` changes the retry policy, and
+the whole list of arms, with `RESPONSE FORMAT` and `MAX RESPONSE SIZE` before it where an arm tests
+the body, `SET MODE` changes the retry policy, and
 `SET ENCODE USING` selects a codec body. `ALTER` checks each change as `CREATE` checks the head.
 `DROP ENCODE` is invalid for HTTP; use a complete `SET TO <client> METHOD ... WITHOUT BODY`
 replacement. The retained construction and error scopes must be valid for the new selection.
@@ -1041,7 +1138,7 @@ the `deliver_event` example above in these lines:
 
 ```text
 to: HTTP REQUEST api
-options: METHOD 'POST' PATH '/v1/events?source=nervix' HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
+options: METHOD 'POST' PATH '/v1/events?source=nervix' HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' } ON RESPONSE 2xx OK ON RESPONSE 409 OK ON RESPONSE 401, 403 MISCONFIGURED ON RESPONSE 408, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED
 mode: ACK RETRY POLICY BACKOFF 250ms MAX 30s
 quiesce: none
 envelope: none

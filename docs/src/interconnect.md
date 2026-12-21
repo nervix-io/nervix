@@ -697,7 +697,9 @@ layout, including the structured conversion function and its optional written re
 inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
 codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
 typed `payload` expression scope, the `list_range` call that selects consecutive list items,
-the ordered `ON RESPONSE` arms and required `ANY` action of HTTP poll ingestors and emitters,
+the ordered `ON RESPONSE` arms of HTTP poll ingestors and emitters, with the body condition and code
+program of each, the `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in and the required
+`ANY` action,
 typed materialized relay inspection, ingestor read interactions,
 corridor/domain-wide placement coverage, pace-only domain configuration, exact partition/instance
 relocation selections, ingestor acknowledgement and connector lifecycle observations, and the current

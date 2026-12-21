@@ -19,22 +19,22 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
     ChoiceRequirement, ClientIngestorEntity, ClientName, DomainClockPeriod, EndpointIngestMode,
-    EndpointName, HttpEndpointIngestor, HttpIngestorEntity, HttpRequestHeader,
-    HttpRequestHeaderValue, HttpRequestIngestMode, HttpRequestIngestor, HttpResponseRules,
-    IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceMode, IngestQuiesceOverflow,
-    IngestStartPosition, IngestorEntity, IngestorEntityKind, KafkaConsumerGroupName,
-    KafkaIngestMode, KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicIngestor, KafkaTopicName,
-    ModelName, MqttIngestMode, MqttIngestorEntity, MqttQos, MqttSession, MqttTopicFilter,
-    MqttTopicIngestor, NatsConsumerName, NatsIngestMode, NatsIngestorEntity, NatsQueueGroupName,
-    NatsStreamIngestMode, NatsStreamIngestor, NatsStreamName, NatsSubjectIngestor, NatsSubjectName,
-    NodeRef, PayloadSizeLimit, PrometheusIngestMode, PrometheusIngestorEntity,
-    PrometheusQueryIngestor, PulsarIngestMode, PulsarIngestorEntity, PulsarSubscription,
-    PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarSubscriptionType,
-    PulsarTopicIngestor, PulsarTopicName, RabbitMqIngestMode, RabbitMqIngestorEntity,
-    RabbitMqQueueIngestor, RabbitMqQueueName, RateLimit, RateLimitRefusal, RateLimits,
-    RateQuantity, RedisChannelName, RedisChannelPattern, RedisIngestorEntity,
-    RedisPubSubIngestMode, RedisPubSubIngestor, RedisSubscriptionTarget, RetryPolicy,
-    SqsIngestMode, SqsIngestorEntity, SqsQueueIngestor, SqsQueueName, SqsReceiveMax,
+    EndpointName, HTTP_RESPONSE_ARM_CLAUSE, HttpEndpointIngestor, HttpIngestorEntity,
+    HttpRequestHeader, HttpRequestHeaderValue, HttpRequestIngestMode, HttpRequestIngestor,
+    HttpResponseReader, HttpResponseRules, IngestDeliveryKind, IngestQuiesceKind,
+    IngestQuiesceMode, IngestQuiesceOverflow, IngestStartPosition, IngestorEntity,
+    IngestorEntityKind, KafkaConsumerGroupName, KafkaIngestMode, KafkaIngestorEntity,
+    KafkaOffsetMode, KafkaTopicIngestor, KafkaTopicName, ModelName, MqttIngestMode,
+    MqttIngestorEntity, MqttQos, MqttSession, MqttTopicFilter, MqttTopicIngestor, NatsConsumerName,
+    NatsIngestMode, NatsIngestorEntity, NatsQueueGroupName, NatsStreamIngestMode,
+    NatsStreamIngestor, NatsStreamName, NatsSubjectIngestor, NatsSubjectName, NodeRef,
+    PayloadSizeLimit, PrometheusIngestMode, PrometheusIngestorEntity, PrometheusQueryIngestor,
+    PulsarIngestMode, PulsarIngestorEntity, PulsarSubscription, PulsarSubscriptionName,
+    PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicIngestor, PulsarTopicName,
+    RabbitMqIngestMode, RabbitMqIngestorEntity, RabbitMqQueueIngestor, RabbitMqQueueName,
+    RateLimit, RateLimitRefusal, RateLimits, RateQuantity, RedisChannelName, RedisChannelPattern,
+    RedisIngestorEntity, RedisPubSubIngestMode, RedisPubSubIngestor, RedisSubscriptionTarget,
+    RetryPolicy, SqsIngestMode, SqsIngestorEntity, SqsQueueIngestor, SqsQueueName, SqsReceiveMax,
     SyslogIngestMode, SyslogIngestorEntity, SyslogListenerIngestor, WebsocketsConnectionIngestor,
     WebsocketsEndpointIngestor, WebsocketsIngestMode, WebsocketsIngestorEntity,
     WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders, ZeroMqIngestMode, ZeroMqIngestorEntity,
@@ -353,6 +353,7 @@ impl IngestorEntityDraft {
                 .map(|ownership| ownership.keywords()),
             "TYPE" => self.subscription_type.map(PulsarSubscriptionType::keyword),
             "OFFSET BY" => self.offset.map(OffsetChoice::name),
+            HTTP_RESPONSE_ARM_CLAUSE => Some(self.responses.choice()),
             _ => None,
         };
         selected.or_else(|| self.option_default(keywords))
@@ -392,6 +393,7 @@ impl IngestorEntityDraft {
                     .into_iter()
                     .find(|offset| offset.name() == choice)
             }
+            HTTP_RESPONSE_ARM_CLAUSE => self.responses.choose(choice),
             _ => {}
         }
     }
@@ -683,7 +685,10 @@ impl IngestorEntityDraft {
 
     /// The `ON RESPONSE` arms of an HTTP request ingestor, refused by the arm that is wrong.
     fn responses(&self) -> error_stack::Result<HttpResponseRules, IngestorEntityDraftError> {
-        self.responses.build(IngestorEntityDraftError::ResponseArms)
+        self.responses.build(
+            HttpResponseReader::PollingIngestor,
+            IngestorEntityDraftError::ResponseArms,
+        )
     }
 
     fn required(
