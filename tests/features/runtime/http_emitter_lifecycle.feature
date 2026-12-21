@@ -39,6 +39,11 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO first_api METHOD 'POST' PATH '/first'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -54,6 +59,11 @@ Feature: HTTP REQUEST emitter lifecycle
       """
       ALTER HTTP REQUEST EMITTER published SET TO second_api
         METHOD 'PUT' PATH '/second'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 403 MISCONFIGURED
+        ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
     Then the entity drain waiting for an emitter in domain "{{domain}}" is observed
@@ -120,6 +130,11 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO first_api METHOD 'POST' PATH '/first'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -134,6 +149,11 @@ Feature: HTTP REQUEST emitter lifecycle
       """
       ALTER HTTP REQUEST EMITTER published SET TO second_api
         METHOD 'PUT' PATH '/second'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 403 MISCONFIGURED
+        ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
     Then the last command error contains
@@ -205,16 +225,31 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO api_client METHOD 'POST' PATH '/coded' HEADERS { 'x-mode' = 'coded' }
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING required_codec
         INHERIT id
         FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER set_body FROM spare
         TO api_client METHOD 'POST' PATH '/set'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING required_codec
         SET id = input.id
         FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER scoped FROM spare
         TO api_client METHOD 'POST' PATH '/scoped'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING optional_codec
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
@@ -237,6 +272,11 @@ Feature: HTTP REQUEST emitter lifecycle
       """
       ALTER HTTP REQUEST EMITTER published SET TO api_client
         METHOD 'DELETE' PATH '/empty'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 403 MISCONFIGURED
+        ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
     And these Plexus commands are executed on the leader node
@@ -255,12 +295,22 @@ Feature: HTTP REQUEST emitter lifecycle
       """
       ALTER HTTP REQUEST EMITTER set_body SET TO api_client
         METHOD 'DELETE' PATH '/empty'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 403 MISCONFIGURED
+        ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
     When these Plexus commands fail with "partial_output"
       """
       ALTER HTTP REQUEST EMITTER scoped SET TO api_client
         METHOD 'DELETE' PATH '/empty'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 403 MISCONFIGURED
+        ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
     Then SHOW CREATE EMITTER on the leader node renders these clauses
@@ -278,6 +328,11 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO api_client METHOD 'GET' PATH '/refused'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING required_codec
         INHERIT id
         FLUSH IMMEDIATE;
@@ -296,6 +351,11 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO api_client METHOD 'DELETE' PATH '/refused'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING required_codec
         FLUSH IMMEDIATE;
       """
@@ -325,6 +385,11 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO api_client METHOD 'DELETE' PATH '/empty' HEADERS { 'x-mode' = 'replacement' }
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING optional_codec
         FLUSH IMMEDIATE;
       """
@@ -344,6 +409,11 @@ Feature: HTTP REQUEST emitter lifecycle
       """
       ALTER HTTP REQUEST EMITTER published SET TO api_client
         METHOD 'DELETE' PATH '/empty' HEADERS { 'x-mode' = 'replacement' }
+        ON RESPONSE 2xx OK
+        ON RESPONSE 403 MISCONFIGURED
+        ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
     Then the last command output contains
@@ -397,6 +467,11 @@ Feature: HTTP REQUEST emitter lifecycle
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO first_api METHOD 'POST' PATH '/first'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
         FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
@@ -508,6 +583,11 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO api_client METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1h WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -568,6 +648,11 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO api_client METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
         FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
@@ -629,6 +714,11 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO first_api METHOD 'POST' PATH '/first'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -645,6 +735,11 @@ Feature: HTTP REQUEST emitter lifecycle
       """
       ALTER HTTP REQUEST EMITTER published SET TO second_api
         METHOD 'PUT' PATH '/second'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 403 MISCONFIGURED
+        ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       """
     # A graceful stop would wait for the request on the wire, so the stop is enforced: the request
@@ -669,6 +764,11 @@ Feature: HTTP REQUEST emitter lifecycle
       """
       ALTER HTTP REQUEST EMITTER published SET TO second_api
         METHOD 'PUT' PATH '/second'
+        ON RESPONSE 2xx OK
+        ON RESPONSE 403 MISCONFIGURED
+        ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+        ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+        ON RESPONSE ANY REFUSED
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY;
       START;
       """

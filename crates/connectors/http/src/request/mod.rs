@@ -50,14 +50,16 @@ use nervix_connector::{
     ClientConfigError, ClientConfigResult, ConfiguredDeadline, HeldLine, HttpClientConfig,
     IngestorConnector, IngestorError, IngestorHost, IngestorPoll, IngestorPollAnswer,
     IngestorPollBody, IngestorPollMessage, IngestorResult, PacedIngestorConnector,
-    RetainedIngestHeaders, RetainedIngestMetadata, RetainedIngestMetadataValue,
+    RefusedPollAnswer, RetainedIngestHeaders, RetainedIngestMetadata, RetainedIngestMetadataValue,
     client_config_value, physical_time::actual_utc_now,
 };
 use nervix_dns::{LookupShare, OperationBudget};
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, HttpRequestHeader, PayloadSizeLimit, Timestamp,
+    ClientConfigEntry, ConnectorKind, ExternalErrorCode, HttpRequestHeader, HttpResponseOutcome,
+    HttpResponseRules, PayloadSizeLimit, RejectedErrorClass, Timestamp,
 };
 use nervix_primitives::time::Instant;
+use nervix_recovery::Reported as _;
 use reqwest::{
     Client as HttpClient, Method, StatusCode,
     header::{HeaderMap, LOCATION},
@@ -82,6 +84,8 @@ pub struct HttpRequestIngestorPlan {
     pub headers: Vec<HttpRequestHeader>,
     pub header_limits: nervix_models::HttpHeaderLimits,
     pub response: HttpPollResponse,
+    /// The statement's `ON RESPONSE` arms, which give every final status its outcome.
+    pub responses: HttpResponseRules,
 }
 
 /// How a poll reads its response body, as the ingestor's codec reads it.
@@ -93,7 +97,19 @@ pub enum HttpPollResponse {
     /// The codec reads the body value by value as it arrives: the poll answers with the body as
     /// soon as the final response head arrived within `timeout_ms`, and the host reads the body
     /// to its end, each wait for its next bytes bounded by the client's `idle_timeout_ms`.
-    ValueByValue,
+    /// `max_value_size` bounds each value, and the whole body of an answer the arms refuse.
+    ValueByValue { max_value_size: PayloadSizeLimit },
+}
+
+impl HttpPollResponse {
+    /// The most of an answer's body the poll reads whole: the whole response's bound, or, for a
+    /// body read value by value, the bound of one value.
+    fn whole_body_limit(self) -> PayloadSizeLimit {
+        match self {
+            Self::Whole { max_body_size } => max_body_size,
+            Self::ValueByValue { max_value_size } => max_value_size,
+        }
+    }
 }
 
 /// How an opened ingestor reads each response, with the deadlines that reading takes.
@@ -116,6 +132,10 @@ pub struct HttpRequestIngestor {
     method: Method,
     headers: HeaderMap,
     reading: ResponseReading,
+    /// What each final status means, as the statement's arms say.
+    responses: HttpResponseRules,
+    /// The most of an answer the arms refuse that the poll keeps as its error's payload.
+    refused_body_limit: PayloadSizeLimit,
     /// The one deadline of a poll's request and the redirects it follows.
     timeout: Duration,
     redirects: Redirects,
@@ -170,6 +190,7 @@ impl IngestorConnector for HttpRequestIngestor {
             .change_context(IngestorError::Open { connector: HTTP })?;
         let reading = Self::reading(&plan.config, plan.response)
             .change_context(IngestorError::Open { connector: HTTP })?;
+        let refused_body_limit = plan.response.whole_body_limit();
         let dns = host
             .dns()
             .change_context(IngestorError::Open { connector: HTTP })?;
@@ -194,6 +215,8 @@ impl IngestorConnector for HttpRequestIngestor {
             method,
             headers,
             reading,
+            responses: plan.responses,
+            refused_body_limit,
             timeout: transport.timeout,
             redirects: transport.redirects,
         })
@@ -211,26 +234,47 @@ impl PacedIngestorConnector for HttpRequestIngestor {
             .send()
             .await
             .change_context(IngestorError::Read { connector: HTTP })?;
-        if response.status() == StatusCode::NO_CONTENT {
-            return Ok(IngestorPoll {
-                answer: IngestorPollAnswer::Messages(Vec::new()),
-                undecodable: Vec::new(),
-                dropped_header_values: 0,
-                observed_at: actual_utc_now(),
-            });
-        }
         let status = response.status();
-        if !status.is_success() {
-            let failure = Report::new(HttpRequestIngestorError::ResponseStatus { status })
-                .change_context(IngestorError::Read { connector: HTTP });
-            // An endpoint asking to slow down states how long in its Retry-After; the host
-            // decides when the next poll runs.
-            return Err(
-                match BackoffHint::slow_down(status, response.headers(), actual_utc_now()) {
-                    Some(hint) => failure.attach(hint),
-                    None => failure,
-                },
-            );
+        match self.responses.outcome_of(status.as_u16()) {
+            // A 204 answer has no content, so it delivers nothing.
+            HttpResponseOutcome::Ok if status == StatusCode::NO_CONTENT => {
+                return Ok(IngestorPoll {
+                    answer: IngestorPollAnswer::Messages(Vec::new()),
+                    undecodable: Vec::new(),
+                    dropped_header_values: 0,
+                    observed_at: actual_utc_now(),
+                });
+            }
+            HttpResponseOutcome::Ok => {}
+            HttpResponseOutcome::Retry => {
+                let failure = Report::new(HttpRequestIngestorError::ResponseStatus { status })
+                    .change_context(IngestorError::Read { connector: HTTP });
+                // An endpoint asking for a wait states how long in its Retry-After; the host
+                // decides when the next poll runs.
+                return Err(
+                    match BackoffHint::retry_after(response.headers(), actual_utc_now()) {
+                        Some(hint) => failure.attach(hint),
+                        None => failure,
+                    },
+                );
+            }
+            HttpResponseOutcome::Misconfigured => {
+                // A wrong setup polls at its slowest cadence, whatever the endpoint asks.
+                return Err(
+                    Report::new(HttpRequestIngestorError::ResponseStatus { status })
+                        .change_context(IngestorError::Misconfigured { connector: HTTP }),
+                );
+            }
+            HttpResponseOutcome::Refused => {
+                return Ok(self
+                    .refused(response, RejectedErrorClass::Refused, scheduled_at)
+                    .await);
+            }
+            HttpResponseOutcome::RefusedAsDestinationLimit => {
+                return Ok(self
+                    .refused(response, RejectedErrorClass::DestinationLimit, scheduled_at)
+                    .await);
+            }
         }
 
         let (headers, dropped_header_values) = Self::retained_response_headers(response.headers());
@@ -272,6 +316,53 @@ impl PacedIngestorConnector for HttpRequestIngestor {
 }
 
 impl HttpRequestIngestor {
+    /// The poll `response` answered with a status the statement's arms refuse as `class`: an error
+    /// for the ingestor's own arms with the status as its code and the body, read whole within the
+    /// ingestor's bound, as its payload. A body the bound or the transport keeps from being read
+    /// whole leaves the error without a payload; the error itself still reaches the arms.
+    async fn refused(
+        &self,
+        response: reqwest::Response,
+        class: RejectedErrorClass,
+        scheduled_at: Timestamp,
+    ) -> IngestorPoll {
+        let status = response.status();
+        let (headers, dropped_header_values) = Self::retained_response_headers(response.headers());
+        let values = Self::poll_metadata_values(status.as_u16(), scheduled_at);
+        let payload = match Self::bounded_body(
+            response,
+            self.refused_body_limit,
+            self.buffer_memory.as_ref(),
+        )
+        .await
+        {
+            Ok(body) => Some(body.into_read().bytes),
+            Err(error) => {
+                // The error still reaches the arms, without the body the poll could not keep.
+                Err::<(), _>(error).reported("keeping a refused HTTP poll's body as its payload");
+                None
+            }
+        };
+        let bytes = match &payload {
+            Some(body) => body.len(),
+            None => 0,
+        };
+        IngestorPoll {
+            answer: IngestorPollAnswer::Refused(RefusedPollAnswer {
+                class,
+                cause: Report::new(HttpRequestIngestorError::ResponseStatus { status })
+                    .change_context(IngestorError::Refused { connector: HTTP }),
+                external_code: ExternalErrorCode::new(status.as_str()),
+                payload,
+                headers,
+                metadata: RetainedIngestMetadata::from_values(bytes, values),
+            }),
+            undecodable: Vec::new(),
+            dropped_header_values,
+            observed_at: actual_utc_now(),
+        }
+    }
+
     /// Retains valid UTF-8 response headers in their transport order and counts only invalid
     /// values. A bad value never discards the response or its other headers.
     fn retained_response_headers(headers: &HeaderMap) -> (RetainedIngestHeaders, usize) {
@@ -309,7 +400,7 @@ impl HttpRequestIngestor {
             HttpPollResponse::Whole { max_body_size } => {
                 Ok(ResponseReading::Whole { max_body_size })
             }
-            HttpPollResponse::ValueByValue => {
+            HttpPollResponse::ValueByValue { .. } => {
                 let head = ConfiguredDeadline::timeout(config)?.ok_or_else(|| {
                     Report::new(ClientConfigError::MissingRequired {
                         connector: ConnectorKind::Http,
@@ -779,6 +870,13 @@ mod tests {
             response: HttpPollResponse::Whole {
                 max_body_size: "1KiB".parse().expect("a byte size"),
             },
+            responses: HttpResponseRules {
+                arms: vec![nervix_models::HttpResponseArm {
+                    statuses: vec![nervix_models::HttpStatusPattern::Hundred(2)],
+                    outcome: HttpResponseOutcome::Ok,
+                }],
+                any: HttpResponseOutcome::Retry,
+            },
         }
     }
 
@@ -796,7 +894,9 @@ mod tests {
             key: "idle_timeout_ms".to_string(),
             value: idle_timeout_ms.to_string(),
         });
-        plan.response = HttpPollResponse::ValueByValue;
+        plan.response = HttpPollResponse::ValueByValue {
+            max_value_size: "1MiB".parse().assured("a valid size"),
+        };
         plan
     }
 
@@ -1066,7 +1166,9 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_poll_read_value_by_value_needs_its_clients_idle_timeout_ms() {
         let mut plan = polling_plan("http://127.0.0.1:9/events".to_string(), "false");
-        plan.response = HttpPollResponse::ValueByValue;
+        plan.response = HttpPollResponse::ValueByValue {
+            max_value_size: "1MiB".parse().assured("a valid size"),
+        };
         let dns = nervix_dns::DnsResolver::load(
             nervix_dns::DnsConfiguration::system(),
             nervix_dns::DnsSettings::default(),

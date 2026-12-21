@@ -561,7 +561,7 @@ impl Arbitrary<'_> {
             architecture: self.property_text(),
             cpu_model: self.detected(|arbitrary| arbitrary.property_text()),
             gpus: self.gpu_inventory(),
-            onnx: self.onnx_runtime_detection(),
+            onnx: self.onnx_runtime(),
         }
     }
 
@@ -590,10 +590,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    fn onnx_runtime_detection(&mut self) -> nervix_models::OnnxRuntimeDetection {
-        if self.entropy.flag() {
-            return nervix_models::OnnxRuntimeDetection::Undetected(self.undetected_reason());
-        }
+    fn onnx_runtime(&mut self) -> nervix_models::OnnxRuntime {
         let providers = self.detected(|arbitrary| {
             let count = arbitrary
                 .entropy
@@ -605,7 +602,7 @@ impl Arbitrary<'_> {
             nervix_models::ExecutionProviders::try_from(providers)
                 .verified("at most the list bound of providers")
         });
-        nervix_models::OnnxRuntimeDetection::Loaded(nervix_models::OnnxRuntime {
+        nervix_models::OnnxRuntime {
             version: self.detected(|arbitrary| arbitrary.property_text()),
             providers,
             cuda: self.entropy.pick([
@@ -613,7 +610,7 @@ impl Arbitrary<'_> {
                 nervix_models::CudaProviderRegistration::NotInLibrary,
                 nervix_models::CudaProviderRegistration::RegistrationFailed,
             ]),
-        })
+        }
     }
 
     fn detected<T>(&mut self, value: impl FnOnce(&mut Self) -> T) -> nervix_models::Detected<T> {

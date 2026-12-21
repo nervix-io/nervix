@@ -3857,6 +3857,18 @@ breaks the interconnect's framing therefore loses its connection at the first fr
 frames carry no bytes, so flow control does not bound how many a peer sends, and the limit is never
 switched off.
 
+The builders set every other limit h2 would otherwise choose itself to h2's own default at the
+release Nervix pins (0.4.21), adopted as Nervix's: nothing about the interconnect calls for another
+value, and declaring each one means an h2 upgrade that moves a default revises it here rather than
+changing the interconnect unnoticed. A node remembers a stream it reset for five seconds, so that frames its peer
+sent before it learned of the reset are dropped, and answers a frame for a stream it no longer
+remembers with `RST_STREAM(STREAM_CLOSED)`, which counts toward the connection's reset limit. A
+connection remembers at most twice the streams its peer may open at once, and at least 50, and
+beyond that forgets the stream it reset longest ago: 128 on a management or relay connection and on
+every connection a node accepts, 66 on a commands connection and 50 on a replication or bulk
+connection. Each end announces a 4,096-byte HPACK header table, the size RFC 7541 gives every HTTP/2
+connection.
+
 Liveness uses the running committed unavailability policy. Existing connections receive an
 update through the primitive watch channel; an outstanding ping stays outstanding while its
 remaining deadline changes. Relay retention derives from the total admission budget each delivery
