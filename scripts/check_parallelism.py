@@ -491,7 +491,10 @@ def in_scope(path: str) -> bool:
         return True
     if file.parts[:2] in {(".github", "workflows"), (".github", "actions")}:
         return file.suffix in {".yaml", ".yml", ".sh", ".bash", ".py"}
-    return file.parts[0] == "scripts" and file.suffix in {".sh", ".bash", ".py"} and "tests" not in file.parts
+    # The scripts recipes and CI run, such as the Kani verifier's installer under tools/, apart from
+    # their tests and the fixtures those tests read.
+    return (file.parts[0] in {"scripts", "tools"} and file.suffix in {".sh", ".bash", ".py"}
+            and "tests" not in file.parts)
 
 
 def exact_name(value: object) -> bool:
