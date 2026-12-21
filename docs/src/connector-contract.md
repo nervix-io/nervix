@@ -3724,9 +3724,10 @@ cut-off attempt prepared included, and the rows an emitter that commits on its o
 reaches staged rows through the lifecycle's `release_staged_as_done`, which an emitter that retains
 acknowledgements implements: it acknowledges what it retained, forgets the staged rows without
 publishing them and answers how many they were, so nothing it does afterwards, its own end included,
-resolves those acknowledgements again. Iceberg forgets its staged batches, and its staging directory
-goes with the emitter. The host then closes the transport without finishing it and reports the
-released records as the drop's undelivered records.
+resolves those acknowledgements again. This also counts and acknowledges Iceberg rows whose staging
+files were being removed after `GIVE UP AFTER` expired. The drop ends that wait and lets the staging
+directory go with the emitter. The host then closes the transport without finishing it and reports
+the released records as the drop's undelivered records.
 
 librdkafka sends lingering records at once only while a call to its flush is waiting: each broker
 thread checks that state when it next serves its partitions. rust-rdkafka's `flush` calls
@@ -4339,10 +4340,13 @@ reports sent metrics only after the commit reports publication. A failed commit 
 emitter's declared backoff until it succeeds, the stop deadline ends the attempt, or the emitter's
 `GIVE UP AFTER`, counted from the first failed commit attempt, passes. Then the host calls
 `EmitterLifecycle::abandon_staged`, which drops what the emitter staged, with its staging state, and
-returns the staged rows' acknowledgements; the host reports a batch failure with the class
-`unavailable` and refuses those acknowledgements. Giving up undoes nothing the destination applied,
-such as a commit it applied without its answer reaching the emitter. A connector that stages nothing
-keeps the default, which returns nothing. See [ACK Semantics And Effective
+returns the staged rows' acknowledgements. While cleanup waits, the emitter retains the rows' count
+and acknowledgements for a drop. If a stop deadline interrupts cleanup, the host answers the stop
+and resumes cleanup before staging or committing more rows. Once the emitter returns the
+acknowledgements, the host reports a batch failure with the class `unavailable` and refuses them.
+Giving up undoes nothing the destination applied, such as a commit it applied without its answer
+reaching the emitter. A connector that stages nothing keeps the default, which returns nothing.
+See [ACK Semantics And Effective
 Delivery](./emitters.md#ack-semantics-and-effective-delivery) for the user-visible delivery
 consequences.
 
