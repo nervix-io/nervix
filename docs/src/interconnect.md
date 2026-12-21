@@ -3772,10 +3772,15 @@ these totals unchanged.
 
 `read_materialized_state_page` is a process-targeted Bulk stream request using the Snapshot
 subquota. It names domain, relay, execution unit, committed control revision, schema fingerprint,
-resolved branch selector, optional branch/offset position, row/byte limits and exact owner process.
+resolved branch selector, optional `WHERE` condition (`Expression`), optional branch/offset
+position, row/byte limits and exact owner process.
 The handler verifies the current control cut, schema, unit owner and target incarnation before
-capturing shared Arrow views. Selection and row/byte bounds run on the bounded Bulk executor before
-transport; source metadata and stored-column lifetimes retain their memory admission. The owner
+capturing shared Arrow views. When `where_clause` is present, the owner projects only referenced
+columns, evaluates the compiled predicate over bounded Arrow chunks behind `CpuSemaphore::DataPath`,
+applies `LIMIT` to matching rows, and records `examined_offsets` on the descriptor so the
+coordinator advances continuation cursors by examined rows. Selection, filtering and row/byte bounds
+run on the bounded Bulk executor before transport; source metadata and stored-column lifetimes
+retain their memory admission. The owner
 captures the page and encodes its stream as one attempt within allowances of the state-read,
 restore metadata and bulk classes, starting the bulk share from the room the class has free, up to
 the most the page can take: a charge the page requires and its share has no room for runs the
@@ -3892,8 +3897,12 @@ ordering retain their existing owners and guarantees.
 `read_processor_state_page` is the process-targeted Bulk stream request, on the Snapshot subquota,
 that reads one execution unit of a stateful processor from the
 unit's owner. It names the domain, the processor's kind and name, the execution unit, the committed
-control revision, the schema fingerprint, the resolved branch selector, the optional branch/offset
-position, the row and byte limits and the exact owner process. The handler verifies the control
+control revision, the schema fingerprint, the resolved branch selector, optional target `table`
+(`ProcessorStateSection`), optional `WHERE` condition (`Expression`), the optional branch/offset
+position, the row and byte limits and the exact owner process. When `table` and `where_clause` are
+present, the owner projects only the requested table's referenced columns, evaluates the predicate
+behind `CpuSemaphore::DataPath`, counts `LIMIT` against matching rows, and reports
+`examined_offsets` on the descriptor. The handler verifies the control
 cut, the kind, the schema, the unit owner and the target incarnation, then asks the unit's branch
 tasks for bounded copies, as [Data-Plane
 Concurrency](data-plane-concurrency.md#processor-state-inspection-requests) describes, and gathers

@@ -143,11 +143,15 @@ fn another_node(world: &mut ScenarioWorld, excluded: String, placeholder: String
 
 #[then("the last typed inspection carries no continuation")]
 fn carries_no_continuation(world: &mut ScenarioWorld) {
-    let StateInspectionResult::Page(page) = &last_state(world).result else {
-        panic!("the last read returned a page");
-    };
-    assert!(
-        page.continuation.is_none(),
-        "the last page of a read carries no continuation"
-    );
+    match &last_state(world).result {
+        StateInspectionResult::Table(table) => assert!(
+            table.continuation.is_none(),
+            "the last table page of a read carries no continuation"
+        ),
+        StateInspectionResult::Page(page) => assert!(
+            page.continuation.is_none(),
+            "the last page of a read carries no continuation"
+        ),
+        other => panic!("the last read returned neither a table nor a page: {other:?}"),
+    }
 }

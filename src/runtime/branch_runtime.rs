@@ -163,27 +163,9 @@ pub(super) struct MaterializedDomainHandles<'a> {
     pub(super) domain: &'a DomainName,
 }
 
-/// A message taken from its processor's `REQUIRED WAIT` queue to be re-evaluated, still holding
-/// the park that keeps its acknowledgement out of drains and ownership handoffs.
-pub(super) struct ParkedMaterializedBatch {
-    pub(super) input_relay: RelayName,
-    pub(super) batch: RelayRecordBatch,
-    pub(super) required_wait: AckParkGuard,
-}
-
 impl PendingMaterializedBatch {
     pub(super) fn new(input_relay: RelayName, batch: RelayRecordBatch) -> Self {
         let required_wait = AckParkGuard::new(batch.acks.iter());
-        Self::parked_again(input_relay, batch, required_wait)
-    }
-
-    /// Queues `batch` with `required_wait`, the park it already holds, so a message that waits
-    /// again keeps its acknowledgement parked from one wait to the next.
-    pub(super) fn parked_again(
-        input_relay: RelayName,
-        batch: RelayRecordBatch,
-        required_wait: AckParkGuard,
-    ) -> Self {
         Self {
             input_relay,
             batch: Some(batch),
@@ -191,21 +173,22 @@ impl PendingMaterializedBatch {
         }
     }
 
-    /// Takes the message out of the queue to be re-evaluated, keeping its park.
-    pub(super) fn into_parked(mut self) -> ParkedMaterializedBatch {
+    /// The branch whose state the message waits for.
+    pub(super) fn branch_key(&self) -> &Option<BranchKey> {
         let batch = self
             .batch
+            .as_ref()
+            .assured("the pending entry holds its batch until its wait ends");
+        &batch.key
+    }
+
+    /// Ends the message's wait. Its shares are active again, as whatever acknowledges, fails or
+    /// forwards it next requires.
+    pub(super) fn unpark(mut self) -> RelayRecordBatch {
+        drop(self.required_wait.take());
+        self.batch
             .take()
-            .assured("the pending entry holds its batch from construction until this take");
-        let required_wait = self
-            .required_wait
-            .take()
-            .assured("the pending entry holds its park from construction until this take");
-        ParkedMaterializedBatch {
-            input_relay: self.input_relay.clone(),
-            batch,
-            required_wait,
-        }
+            .assured("the pending entry holds its batch until its wait ends")
     }
 }
 

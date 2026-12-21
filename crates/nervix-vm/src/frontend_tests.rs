@@ -833,3 +833,84 @@ fn datetime_literal_argument_failures_name_what_the_call_accepts() {
         assert_eq!(kind.to_string(), message);
     }
 }
+
+#[test]
+fn state_table_scope_policy_lowers_three_scopes_and_rejects_disallowed_ones() {
+    let expr = expression("partition = 3 AND branch.tenant = 'acme' AND state.txn_id = 21234");
+    let lowered = lower_expression(&expr, SemanticScopePolicy::state_table(true))
+        .expect("parametrized state table condition must lower");
+    let mut refs = Vec::new();
+    fn collect(expr: &SpannedExpr, out: &mut Vec<(String, String)>) {
+        match &expr.inner {
+            Expr::FieldRef(field) => out.push((field.relay.clone(), field.field.clone())),
+            Expr::Binary { left, right, .. } => {
+                collect(left, out);
+                collect(right, out);
+            }
+            _ => {}
+        }
+    }
+    collect(&lowered, &mut refs);
+    assert_eq!(
+        refs,
+        vec![
+            ("partition".to_string(), "partition".to_string()),
+            ("branch".to_string(), "tenant".to_string()),
+            ("state".to_string(), "txn_id".to_string()),
+        ]
+    );
+
+    let unparam_ok = lower_expression(
+        &expression("state.txn_id = 21234"),
+        SemanticScopePolicy::state_table(false),
+    )
+    .expect("unparametrized state table allows state scope");
+    let mut unparam_refs = Vec::new();
+    collect(&unparam_ok, &mut unparam_refs);
+    assert_eq!(
+        unparam_refs,
+        vec![("state".to_string(), "txn_id".to_string())]
+    );
+
+    assert_frontend_error(
+        lower_expression(
+            &expression("partition = 0"),
+            SemanticScopePolicy::state_table(false),
+        ),
+        FrontendErrorKind::UnparametrizedStateTableScope { found: "partition" },
+    );
+    assert_frontend_error(
+        lower_expression(
+            &expression("branch.tenant = 'acme'"),
+            SemanticScopePolicy::state_table(false),
+        ),
+        FrontendErrorKind::UnparametrizedStateTableScope { found: "branch" },
+    );
+    assert_frontend_error(
+        lower_expression(
+            &expression("txn_id = 1"),
+            SemanticScopePolicy::state_table(true),
+        ),
+        FrontendErrorKind::BareFieldUnavailableInStateTable {
+            field: FieldName::parse("txn_id").assured("valid field name"),
+            parametrized: true,
+        },
+    );
+    assert_frontend_error(
+        lower_expression(
+            &expression("input.txn_id = 1"),
+            SemanticScopePolicy::state_table(true),
+        ),
+        FrontendErrorKind::ScopeUnavailableInStateTable {
+            found: FieldScope::Input,
+            parametrized: true,
+        },
+    );
+    assert_frontend_error(
+        lower_expression(
+            &expression("state.txn_id = 1"),
+            SemanticScopePolicy::read_only("input"),
+        ),
+        FrontendErrorKind::StateScopeOutsideStateTable,
+    );
+}
