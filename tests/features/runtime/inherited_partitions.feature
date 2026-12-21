@@ -136,6 +136,128 @@ Feature: Parametrizers inherit their external producers' partitions
       | 1            | 16 INHERITED | 16        | 1      | 7               | 12, 13, 14, 15 |
       | 3            | 16 INHERITED | 16        | 3      | 7               | 12, 13, 14, 15 |
 
+  # A hop's class follows the declarations, so the rule accepted while the parametrizer awaits its
+  # topic stays valid once the topic is observed, and no rule covers a route from error arms.
+  Scenario Outline: A domain-wide colocation rule accepted before the topic is observed keeps every unit together after it on <cluster_size> nodes
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "colocated_input_{{test_id}}" exists with 4 partitions
+    And Kafka topic "colocated_audit_{{test_id}}" exists with 1 partitions
+    And Kafka topic "colocated_output_{{test_id}}" exists with 4 partitions
+    And Kafka topic "colocated_output_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY failed_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker
+        CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR colocated_reader
+        FROM broker TOPIC 'colocated_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER colocated_audit FROM events
+        TO broker TOPIC 'colocated_audit_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec INHERIT ALL
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO failed_events SET tenant = input.tenant, seq = input.seq;
+      CREATE KAFKA TOPIC EMITTER colocated_writer FROM events INSTANCES PER PARTITION
+        TO broker TOPIC 'colocated_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE
+        ON ANY ERROR SEND TO failed_events SET tenant = input.tenant, seq = input.seq;
+      CREATE PLACEMENT local DOMAIN WIDE REQUIRE COLOCATION;
+      SHOW PLACEMENTS;
+      """
+    Then the last command output contains
+      """
+      class=fiber
+      """
+    And the last command output does not contain
+      """
+      failed_events
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    Then within "60s" every instance of ingestor "colocated_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of emitter "colocated_writer" reports running on its scheduled owner
+    And within "30s" DESCRIBE EMITTER "colocated_audit" on the leader node contains
+      """
+      owner:
+      """
+    And the last command output owner is saved as placeholder "audit_owner"
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status places 4 partitions of relay "events" on node "{{audit_owner}}"
+    And the last cluster status colocates every instance of ingestor "colocated_reader" with the corresponding partition of relay "events"
+    And the last cluster status colocates every instance of emitter "colocated_writer" with the corresponding partition of relay "events"
+    When Kafka message is published to topic "colocated_input_{{test_id}}" partition 0
+      """
+      {"tenant":"alpha","seq":1}
+      """
+    And Kafka message is published to topic "colocated_input_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And Kafka message is published to topic "colocated_input_{{test_id}}" partition 0
+      """
+      {"tenant":"alpha","seq":3}
+      """
+    And Kafka message is published to topic "colocated_input_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","seq":4}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"alpha","seq":1} | none       | 0         |
+      | {"tenant":"beta","seq":2}  | none       | 1         |
+      | {"tenant":"alpha","seq":3} | none       | 0         |
+      | {"tenant":"beta","seq":4}  | none       | 1         |
+    Given Kafka topic "colocated_audit_{{test_id}}" is observed
+    Then within "30s" the observed broker receives payloads keeping the order of each key
+      """
+      "tenant":"alpha" | "seq":1
+      "tenant":"beta" | "seq":2
+      "tenant":"alpha" | "seq":3
+      "tenant":"beta" | "seq":4
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW PLACEMENTS;
+      """
+    Then the last command output contains
+      """
+      coverage=effective
+      """
+    And the last command output does not contain
+      """
+      failed_events
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # Relocation is topology-specific: a unit moves onto another node.
   Scenario: RELOCATE moves the published partitions of an inherited parametrizer with their reader instances
     Given Kafka is running

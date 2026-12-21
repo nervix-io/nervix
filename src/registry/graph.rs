@@ -736,6 +736,9 @@ pub(crate) struct ActiveNode {
     pub(crate) resolved_parametrization: Option<ResolvedParametrization>,
     pub(in crate::registry) ingestor_units: Option<super::ingestor_units::IngestorUnits>,
     pub(in crate::registry) emitter_units: Option<super::emitter_units::EmitterUnits>,
+    /// The units the node's declarations give it under every count they allow, which its hop
+    /// classes follow. Resolving an observed topology leaves it unchanged.
+    pub(in crate::registry) declared_units: super::unit_placement::DeclaredUnits,
 }
 
 impl ActiveNode {
@@ -1165,6 +1168,17 @@ impl EdgeKind {
         match self {
             Self::RequiredBy | Self::MaterializedState => false,
             Self::SendsTo | Self::CorrelationTimeout | Self::MessageError => true,
+        }
+    }
+
+    /// Whether placement rules follow this edge: a route or a correlation timeout that delivers
+    /// rows to the node it names. A route from error arms to their error relay is no placement
+    /// hop, so no rule covers it and no corridor runs through it. A materialized-state read is a
+    /// placement hop of its own, which placement adds from the reader's declaration.
+    pub(in crate::registry) const fn is_placement_hop_edge(self) -> bool {
+        match self {
+            Self::SendsTo | Self::CorrelationTimeout => true,
+            Self::RequiredBy | Self::MessageError | Self::MaterializedState => false,
         }
     }
 
