@@ -130,6 +130,12 @@ impl ReplicatedBranchLifecycle {
         !self.offers_started.swap(true, Ordering::AcqRel)
     }
 
+    /// Whether the task offering the entity's changed branches started, which the first branch of
+    /// the entity that publishes state on this node starts.
+    pub(super) fn offers_changed_branches(&self) -> bool {
+        self.offers_started.load(Ordering::Acquire)
+    }
+
     /// What ends the task offering the entity's changed branches: this node letting go of the
     /// lifecycle.
     pub(super) fn offers_ended(&self) -> CancellationToken {

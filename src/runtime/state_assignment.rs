@@ -44,6 +44,25 @@ impl ScheduledStateAssignment {
         self.identity.names(placement.state, branch.as_ref())
     }
 
+    /// The replicas this assignment gives `placement` while it names the placement and makes
+    /// `local` the placement's owner: its primary, or one of its executors when it names no primary.
+    pub(in crate::runtime) fn owned_replicas(
+        &self,
+        placement: &RuntimeStatePlacement,
+        local: &ClusterNodeName,
+    ) -> Option<&BTreeSet<ClusterNodeName>> {
+        if !self.names(placement) {
+            return None;
+        }
+        let owners = self.checkpoint_owners.as_ref()?;
+        match owners.primary.as_ref() {
+            Some(primary) if primary != local => return None,
+            None if !owners.executors.contains(local) => return None,
+            _ => {}
+        }
+        Some(&owners.replicas)
+    }
+
     pub(in crate::runtime) fn assigned_to(&self, local: &ClusterNodeName) -> bool {
         let Some(owners) = self.checkpoint_owners.as_ref() else {
             return false;
@@ -73,6 +92,76 @@ mod tests {
 
     use super::*;
     use crate::runtime::{state_replication::StateReplicationError, *};
+
+    /// An assignment of a deduplicator's state of `schema`, whose checkpoints `primary` owns, or,
+    /// without one, both of its executors `node-1` and `node-2`, and `node-3` replicates.
+    fn deduplicator_assignment(
+        schema: SchemaFingerprint,
+        primary: Option<ClusterNodeName>,
+    ) -> ScheduledStateAssignment {
+        ScheduledStateAssignment {
+            identity: ScheduledStateIdentity {
+                inferencer_model: None,
+                schema_fingerprint: schema,
+                wasm_state_generations: None,
+            },
+            checkpoint_owners: Some(CheckpointOwners {
+                primary,
+                executors: BTreeSet::from([named("node-1"), named("node-2")]),
+                replicas: BTreeSet::from([named("node-3")]),
+            }),
+        }
+    }
+
+    /// An assignment gives the replicas of a placement it names to the placement's owner alone:
+    /// its primary, or any of its executors while it names no primary.
+    #[test]
+    fn an_assignment_gives_the_replicas_of_a_placement_it_names_to_its_owner_alone() {
+        let schema = SchemaFingerprint::from_digest([1; 32]);
+        let placement = RuntimeStatePlacement {
+            domain: domain("owned_replicas"),
+            kind: ModelKind::Deduplicator,
+            identifier: named("dedup"),
+            unit: nervix_models::Unit::SINGLE,
+            branch_key: None,
+            state: RuntimeState::Deduplicator { schema },
+        };
+        let replicas = BTreeSet::from([named::<ClusterNodeName>("node-3")]);
+
+        let with_primary = deduplicator_assignment(schema, Some(named("node-1")));
+        assert_eq!(
+            with_primary.owned_replicas(&placement, &named("node-1")),
+            Some(&replicas)
+        );
+        assert_eq!(
+            with_primary.owned_replicas(&placement, &named("node-2")),
+            None,
+            "an executor beside the primary owns nothing"
+        );
+
+        let without_primary = deduplicator_assignment(schema, None);
+        assert_eq!(
+            without_primary.owned_replicas(&placement, &named("node-2")),
+            Some(&replicas)
+        );
+        assert_eq!(
+            without_primary.owned_replicas(&placement, &named("node-3")),
+            None,
+            "a replica that executes nothing owns nothing"
+        );
+
+        let replaced = deduplicator_assignment(SchemaFingerprint::from_digest([2; 32]), None);
+        assert_eq!(
+            replaced.owned_replicas(&placement, &named("node-1")),
+            None,
+            "an assignment of another state gives this placement nothing"
+        );
+        let unowned = ScheduledStateAssignment {
+            checkpoint_owners: None,
+            ..without_primary
+        };
+        assert_eq!(unowned.owned_replicas(&placement, &named("node-1")), None);
+    }
 
     #[test]
     fn retained_checkpoint_assignment_fences_replaced_identity_and_entity_removal() {
