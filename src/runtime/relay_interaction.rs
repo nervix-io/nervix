@@ -287,7 +287,9 @@ struct RelayInputCollection {
 enum RelayInputGathering {
     /// Each relay batch runs as it arrives.
     Immediate,
-    Collect(RelayCollect),
+    /// Boxed once when the input is bound, so an immediate input does not carry the collection's
+    /// size.
+    Collect(Box<RelayCollect>),
 }
 
 /// The collection of one relay's input at a reingestor or emitter. These edges of a branch's
@@ -430,12 +432,12 @@ impl RelayInputCollection {
                 policy,
                 domain_clock,
                 held,
-            } => RelayInputGathering::Collect(RelayCollect {
+            } => RelayInputGathering::Collect(Box::new(RelayCollect {
                 domain_clock,
                 collector: RuntimeInputCollector::new(policy, &held),
                 released: VecDeque::new(),
                 released_held: held.hold_shared(0),
-            }),
+            })),
         };
         Self {
             gathering,
