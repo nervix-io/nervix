@@ -3165,12 +3165,13 @@ preserves every section through the generic inspection contract.
 
 Stateful processor reads use `StateTablePage` on the same envelope. Deduplicators offer `keys`;
 reorderers offer `pending`; correlators offer `left` and `right`; windows offer `rows`, `header`
-and `accumulators`; inferencers offer `header` and `tensor_1` onwards in `STATE` declaration order.
-Each statement names one table and optional `WHERE` condition. For inferencers, any sensitive input
-or key makes the complete `values` cell redacted while float bits survive without numeric
-conversion. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
-each table's columns. All clients preserve both `StateTablePage` and `StateInspectionPage` through
-their typed inspection surface.
+and `accumulators`; inferencers offer `header` and `state`. Each statement names one table and
+optional `WHERE` condition. An inferencer's `state` table has one row per branch with one column
+per state schema field, typed as the schema declares it, with bit-exact `F32` values. A field
+declared sensitive is a redacted cell, and any sensitive input or key redacts every field's
+cell. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
+each table's columns. All clients preserve both `StateTablePage` and `StateInspectionPage`
+through their typed inspection surface.
 
 A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
 relay delivers typed `DescribeRecord` responses under the command's request ID before its one
