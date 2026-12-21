@@ -601,29 +601,36 @@ fn assert_whole_reversed_batches(copy: BranchStateCopy) {
     }
 }
 
-/// Asserts what an inspection of a branch whose key may end answers. While the key continues, a
-/// copy holds the whole batches the branch had handled, in arrival order. A branch releases what it
-/// holds only once it sees the end, all at once, so a copy without rows can follow the end only:
-/// `key_ended` is the unit's signal as the inspector read it after the answer arrived, which the
-/// end the branch saw had changed before the branch answered.
+/// Asserts what an inspection of a branch whose key may end answers. A copy holds the whole batches
+/// the branch had handled, in arrival order, until the branch sees the end of the key; then it
+/// releases them all at once, and every batch it takes afterwards with that batch.
+///
+/// The branch sees the end at its next turn, so a batch it took in the turn the end arrived waits
+/// for that turn: with the key ended before any row, a copy holds nothing or that first batch
+/// alone, because the source sends the second only once the branch holds the first. With the key
+/// ended before the handoff, the end follows every batch, so a copy taken after the release has
+/// handled every batch and holds nothing. `key_ended` is the unit's signal as the inspector read it
+/// after the answer arrived: the end the branch saw had changed it before the branch answered, so
+/// a copy that lost its rows while the signal still continued fails.
 fn assert_copy_under_key(copy: BranchStateCopy, key_ends: KeyEnds, key_ended: bool) {
     let HeldRowsKind::Reorderer { rows, .. } = &copy.held.kind else {
         panic!("a reorderer answers with reorderer rows");
     };
     match key_ends {
         KeyEnds::Never => assert_whole_reversed_batches(copy),
-        KeyEnds::BeforeRows => assert!(
-            rows.is_empty(),
-            "a row that arrives under an ended key leaves with its own batch, so the branch never \
-             holds one"
-        ),
-        KeyEnds::BeforeHandoff => {
-            if key_ended && rows.is_empty() {
+        KeyEnds::BeforeRows => {
+            if !rows.is_empty() {
                 assert_eq!(
-                    copy.events, BATCHES,
-                    "a branch releases its rows at the end, which follows every batch"
+                    copy.events, 1,
+                    "only the first batch can reach the branch before it sees a key that ended \
+                     before any row"
                 );
-            } else {
+                assert_whole_reversed_batches(copy);
+            }
+        }
+        KeyEnds::BeforeHandoff => {
+            let released = key_ended && rows.is_empty() && copy.events == BATCHES;
+            if !released {
                 assert_whole_reversed_batches(copy);
             }
         }
