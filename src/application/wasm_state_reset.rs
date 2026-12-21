@@ -45,7 +45,10 @@ use super::{
     entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants},
     session_service::SessionServiceImpl,
 };
-use crate::runtime::{GuestWasmStateResetRequest, Runtime, WasmStateResetPreparation};
+use crate::{
+    registry::RecordCarriers,
+    runtime::{GuestWasmStateResetRequest, Runtime, WasmStateResetPreparation},
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::application) enum WasmStateResetError {
@@ -457,6 +460,8 @@ impl SessionServiceImpl {
                     targets: &nervix_models::EntityGateTargets::Entities(vec![plan.entity.clone()]),
                     purpose,
                     participants: EntityGateParticipants::EveryAvailableNode,
+                    // The gate fences dispatch only and waits for no ingestor's records.
+                    carriers: &RecordCarriers::default(),
                 },
                 deadline,
                 None,

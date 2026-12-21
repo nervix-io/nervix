@@ -322,7 +322,7 @@ pub(super) struct EmitterGiveUp {
     limit: Option<Duration>,
     last_failure: Option<EmitterGiveUpCause>,
     given_up: Vec<EmitterPublishBatch>,
-    given_up_staged: Vec<EmitterRecordAcknowledgements>,
+    given_up_staged: Vec<GivenUpStagedRows>,
 }
 
 /// Why the emitter's latest attempt failed, as the message errors of the rows it gives up name it.
@@ -355,13 +355,39 @@ pub(super) fn emitter_external_code(
     None
 }
 
+/// The rows a connector staged for one commit the emitter gave up. The host no longer holds those
+/// rows, so it knows how many they are and keeps the acknowledgements they all share.
+pub(super) struct GivenUpStagedRows {
+    acks: EmitterRecordAcknowledgements,
+    rows: u64,
+}
+
+impl GivenUpStagedRows {
+    /// The `rows` rows of one given-up commit, whose acknowledgements `acks` holds.
+    pub(super) fn new(acks: EmitterRecordAcknowledgements, rows: u64) -> Self {
+        Self { acks, rows }
+    }
+
+    /// Fails every row with `reason`.
+    pub(super) fn reject(&self, reason: String) {
+        self.acks.reject(reason);
+    }
+
+    /// Releases every row as done, as the drop that destroys the emitter does, and answers how many
+    /// they were.
+    pub(super) fn release_as_done(&self) -> u64 {
+        self.acks.acknowledge();
+        self.rows
+    }
+}
+
 /// Everything an emitter gave up at once, and what the failure of each of its rows says.
 pub(super) struct GivenUpWork {
     /// The buffered batches whose unresolved rows fail, each with an `unavailable` error.
     pub(super) batches: Vec<EmitterPublishBatch>,
-    /// The acknowledgements of the rows a connector staged for a commit the emitter gave up. The
-    /// host no longer holds those rows, so the commit's failure names no row of them.
-    pub(super) staged: Vec<EmitterRecordAcknowledgements>,
+    /// The rows a connector staged for each commit the emitter gave up, whose failure names no row
+    /// of them.
+    pub(super) staged: Vec<GivenUpStagedRows>,
     /// The message every failure of this work carries.
     pub(super) message: String,
     /// The outside system's code for the latest failed attempt, when its connector gave one.
@@ -438,12 +464,34 @@ impl EmitterGiveUp {
         self.given_up.extend(given_up);
     }
 
-    /// Records the acknowledgements of the staged rows a connector dropped because the emitter gave
-    /// their commit up.
-    pub(super) fn collect_staged(&mut self, acks: Option<EmitterRecordAcknowledgements>) {
+    /// Records the acknowledgements of the `rows` staged rows a connector dropped because the
+    /// emitter gave their commit up.
+    pub(super) fn collect_staged(
+        &mut self,
+        acks: Option<EmitterRecordAcknowledgements>,
+        rows: u64,
+    ) {
         if let Some(acks) = acks {
-            self.given_up_staged.push(acks);
+            self.given_up_staged
+                .push(GivenUpStagedRows::new(acks, rows));
         }
+    }
+
+    /// Releases as done everything the emitter gave up and has not offered to its error arms, as the
+    /// drop that destroys the emitter does, and answers how many rows that was.
+    pub(super) fn release_as_done(&mut self) -> u64 {
+        let mut released = 0_u64;
+        for batch in std::mem::take(&mut self.given_up) {
+            released = released
+                .checked_add(batch.release_unresolved_as_done())
+                .assured("the rows one emitter gives up are fewer than u64::MAX");
+        }
+        for staged in std::mem::take(&mut self.given_up_staged) {
+            released = released
+                .checked_add(staged.release_as_done())
+                .assured("the rows one emitter gives up are fewer than u64::MAX");
+        }
+        released
     }
 
     /// The physical deadline at which `buffer` gives its next batch up.
@@ -631,6 +679,41 @@ mod tests {
         assert!(
             give_up.take_given_up().is_none(),
             "given-up work is handed over once"
+        );
+    }
+
+    /// What an emitter gave up and has not offered to its error arms is in neither its buffer nor
+    /// its connector. The drop that destroys the emitter releases it here, each record of a
+    /// given-up batch and every record of a given-up commit, and counts them all.
+    #[nervix_primitives::test]
+    async fn given_up_work_a_drop_finds_is_released_as_done_and_counted() {
+        let (batch_acks, batch_heard) = AckSet::root();
+        let (commit_acks, commit_heard) = AckSet::root();
+        let mut buffer = give_up_buffer(0);
+        buffer
+            .retain_without_cadence(EmitterPublishBatch::from_batch(
+                input_batch_with(1, 0, batch_acks),
+                Timestamp::from_unix_nanos(0),
+            ))
+            .assured("the test buffer has a flush policy");
+        let mut give_up = EmitterGiveUp::new(Some(Duration::ZERO));
+        give_up.record_failure(&mut buffer, &destination_failure());
+        give_up.collect(&mut buffer).await;
+        give_up.collect_staged(Some(EmitterRecordAcknowledgements::new(commit_acks)), 4);
+
+        assert_eq!(give_up.release_as_done(), 5);
+
+        assert_eq!(
+            batch_heard.wait().await,
+            crate::runtime_ack::AckOutcome::Ack
+        );
+        assert_eq!(
+            commit_heard.wait().await,
+            crate::runtime_ack::AckOutcome::Ack
+        );
+        assert!(
+            give_up.take_given_up().is_none(),
+            "released work is not handed over afterwards"
         );
     }
 

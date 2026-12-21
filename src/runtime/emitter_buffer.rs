@@ -43,9 +43,15 @@ use crate::{
 #[derive(Debug, Default)]
 pub(in crate::runtime) struct EmitterHeldMessages {
     /// The total of what the unit's buffers publish, which wakes a drain registered with it when it
-    /// falls.
+    /// falls, and when a buffer takes messages a force flush releases.
     held: DrainCount,
     undelivered: AtomicUsize,
+    /// How often a buffer of the unit took messages while a drain observed `held`, which only
+    /// rises. A drain that releases work with force flushes compares it across its flushes:
+    /// messages a buffer took after the emitter ran the flush wait for another one, even when
+    /// every count stayed where it was. Messages a buffer took before the drain registered are in
+    /// what its first reading holds.
+    admissions: AtomicU64,
 }
 
 impl EmitterHeldMessages {
@@ -61,9 +67,15 @@ impl EmitterHeldMessages {
         self.held.load(Ordering::Acquire)
     }
 
-    /// The count of `held`, which a drain registers with to wake when the emitter lets messages go.
+    /// The count of `held`, which a drain registers with to wake when the emitter lets messages go
+    /// or a buffer takes messages.
     pub(in crate::runtime) fn drain_count(&self) -> &DrainCount {
         &self.held
+    }
+
+    /// How often a buffer of the unit took messages while a drain observed `held`.
+    pub(in crate::runtime) fn admissions(&self) -> u64 {
+        self.admissions.load(Ordering::Relaxed)
     }
 
     /// What a stop reports: the messages the emitter holds that are neither delivered nor
@@ -81,6 +93,7 @@ impl EmitterHeldMessages {
         let counts = Self {
             held: DrainCount::default(),
             undelivered: AtomicUsize::new(undelivered),
+            admissions: AtomicU64::new(0),
         };
         counts.held.add(held);
         counts
@@ -214,7 +227,9 @@ impl EmitterBufferedMessages {
         let previous = self.contribution.load(Ordering::Relaxed);
         self.contribution.store(held, Ordering::Relaxed);
         if held > previous {
-            self.published.held.add(held - previous);
+            self.published
+                .held
+                .add_announced(held - previous, &self.published.admissions);
         } else if previous > held {
             self.published.held.subtract(previous - held);
         }
@@ -675,35 +690,24 @@ impl EmitterPublishBatch {
         Ok(self)
     }
 
-    /// This batch with the envelope `envelope` evaluates for each of its rows, reading `input` as
+    /// Gives each row of this batch the envelope `envelope` evaluates for it, reading `input` as
     /// the source records of its rows.
     ///
     /// Fails only when the envelope cannot be evaluated over the batch at all. A row whose own
     /// envelope cannot be evaluated keeps its reason, and the emitter rejects it when it publishes.
-    pub(super) async fn with_evaluated_envelopes(
-        mut self,
+    /// The batch keeps every acknowledgement it holds, whatever the evaluation ends with.
+    pub(super) async fn evaluate_envelopes(
+        &mut self,
         envelope: &CompiledEnvelope,
-        executor: &Executor,
-        ack_timing: &SharedRemoteAckTiming,
+        run: ProgramRun<'_>,
         input: EnvelopeInput<'_>,
         side_inputs: &HashMap<String, RuntimeValue>,
-        execution_now: Timestamp,
-    ) -> Result<Self, PlannedGeneralFailure> {
+    ) -> PlannedGeneralResult<()> {
         let envelopes = envelope
-            .evaluate(
-                ProgramRun {
-                    executor,
-                    now: execution_now,
-                    ack_timing,
-                },
-                &self.source_relay,
-                &mut self.batch,
-                input,
-                side_inputs,
-            )
+            .evaluate(run, &self.source_relay, &self.batch, input, side_inputs)
             .await?;
         self.envelopes = Some(envelopes);
-        Ok(self)
+        Ok(())
     }
 
     /// This batch with `envelopes` as the envelope of each of its rows.
@@ -1035,7 +1039,7 @@ impl EmitterPublishBatch {
     /// Releases every row the emitter has not resolved as done, as the drop that destroys the
     /// emitter does, and answers how many they were. Staged rows belong to the connector, which
     /// releases them itself.
-    fn release_unresolved_as_done(&self) -> u64 {
+    pub(super) fn release_unresolved_as_done(&self) -> u64 {
         let mut released = 0_u64;
         for (row, state) in self.rows.iter().enumerate() {
             if state.is_resolved() {

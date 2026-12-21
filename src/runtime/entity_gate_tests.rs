@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use nervix_interconnect::EntityGatePurpose;
+use nervix_interconnect::{EntityDrainRequest, EntityGatePurpose};
 use nervix_models::{
     AckMode, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateJunction, CreateRelay,
     EmitterEntity, EmitterName, IngestQuiesceMode, IngestorName, ModelKind, ModelName,
@@ -1478,4 +1478,147 @@ async fn ownership_handoff_expiry_reopens_gates_after_an_unfinished_local_flush(
     assert_eq!(counters.force_flush_obligations(), 1);
     drop(participant);
     assert_eq!(counters.force_flush_obligations(), 0);
+}
+
+/// A batch an ingestor was still dispatching when its node engaged the hold reaches its route only
+/// after the engagement's flush ran. It moves from what the ingestor counted to what the route
+/// counts and leaves every count where it was, yet it earns another flush, so it does not rest in
+/// the route for as long as the route flushes.
+#[nervix_primitives::test]
+async fn a_held_gate_flushes_a_batch_its_ingestor_hands_on_after_the_flush() {
+    for purpose in [
+        EntityGatePurpose::OwnershipHandoff,
+        EntityGatePurpose::ModelAlteration,
+    ] {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        let source = NodeRef::new(ModelKind::Ingestor, named::<IngestorName>("source"));
+        let coordination = coordination("coordinator-a", 7, 42);
+        let counters = runtime.node_quiesce_counters(&domain, source.clone());
+        let mut route_flushes = runtime.force_flush_participant(&domain, counters.clone());
+        let mut route = OutputBufferQuiesceGauge::new(counters.clone());
+        let dispatching = NodeQuiesceWorkGuard::begin(counters.clone());
+        runtime
+            .engage_entity_gate_operation(
+                &coordination,
+                &domain,
+                &[],
+                &EntityGateTargets::Entities(vec![source]),
+                purpose,
+                EntityGateLease {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    reason: "a batch on its way into its route",
+                },
+            )
+            .await
+            .assured("the hold of one ingestor engages");
+        let held = runtime
+            .entity_drain(&EntityDrainRequest {
+                coordination,
+                domain,
+            })
+            .assured("the question names the hold engaged above");
+        let mut draining =
+            std::pin::pin!(runtime.drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {}));
+        // The engagement's flush and the one the drain requests on its first reading find the
+        // route empty.
+        for _ in 0..2 {
+            let flush = route_flushes
+                .pending_completion()
+                .assured("the domain's flush coordinator stays open while the test runs")
+                .assured("the engagement and the first reading each ask for a flush");
+            assert!(flush.complete());
+            assert!(futures_util::poll!(draining.as_mut()).is_pending());
+        }
+
+        route.add_batch();
+        drop(dispatching);
+        assert!(futures_util::poll!(draining.as_mut()).is_pending());
+
+        let flush = route_flushes
+            .pending_completion()
+            .assured("the domain's flush coordinator stays open while the test runs")
+            .assured("the batch the route took in earns another flush");
+        route.remove_batches(1);
+        assert!(flush.complete());
+        let drained = draining.await;
+        let drained = drained.assured("nothing ends the hold while the test runs");
+        assert!(drained.is_drained(), "{purpose:?}");
+    }
+}
+
+/// A WASM guest keeps a row where no count of its node shows it, and an emitter or a collecting
+/// reingestor counts what it took in without saying that it arrived. A record that reaches such a
+/// node after the engagement's flush ran still earns another flush, so a moved ingestor that waits
+/// for the record's acknowledgement does not wait for the node's own cadence.
+#[nervix_primitives::test]
+async fn a_held_gate_flushes_a_record_its_graph_node_took_in_after_the_flush() {
+    for purpose in [
+        EntityGatePurpose::OwnershipHandoff,
+        EntityGatePurpose::ModelAlteration,
+    ] {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        let source = NodeRef::new(ModelKind::Ingestor, named::<IngestorName>("source"));
+        let guest = NodeRef::new(ModelKind::WasmProcessor, named::<ModelName>("guest"));
+        let coordination = coordination("coordinator-a", 7, 42);
+        let roots = Arc::new(AckRootTracker::default());
+        runtime.inner.in_flight_by_ingestor.insert(
+            DomainNodeUnitRef::new(source.in_domain(&domain), Unit::SINGLE),
+            roots.clone(),
+        );
+        let (record, _completion) = AckSet::tracked_root(roots);
+        let counters = runtime.node_quiesce_counters(&domain, guest.clone());
+        let mut guest_flushes = runtime.force_flush_participant(&domain, counters.clone());
+        runtime
+            .engage_entity_gate_operation(
+                &coordination,
+                &domain,
+                &[],
+                &EntityGateTargets::Entities(vec![source, guest]),
+                purpose,
+                EntityGateLease {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    reason: "a record on its way into a guest",
+                },
+            )
+            .await
+            .assured("the hold of an ingestor and the guest behind it engages");
+        let held = runtime
+            .entity_drain(&EntityDrainRequest {
+                coordination,
+                domain,
+            })
+            .assured("the question names the hold engaged above");
+        let mut draining =
+            std::pin::pin!(runtime.drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {}));
+        let mut owed = || {
+            guest_flushes
+                .pending_completion()
+                .assured("the domain's flush coordinator stays open while the test runs")
+        };
+        // The engagement's flush and the one the drain requests on its first reading find the
+        // guest empty.
+        for _ in 0..2 {
+            let flush = owed().assured("the engagement and the first reading each ask for a flush");
+            assert!(flush.complete());
+            assert!(futures_util::poll!(draining.as_mut()).is_pending());
+        }
+
+        let in_hand = NodeQuiesceWorkGuard::begin(counters.clone()).for_taken_in_batch();
+        assert!(futures_util::poll!(draining.as_mut()).is_pending());
+        assert!(
+            owed().is_none(),
+            "a flush would pass the record by while it is on its way into the guest"
+        );
+        drop(in_hand);
+        assert!(futures_util::poll!(draining.as_mut()).is_pending());
+
+        let flush = owed().assured("the record the guest keeps earns another flush");
+        record.ack_success();
+        assert!(flush.complete());
+        let drained = draining.await;
+        let drained = drained.assured("nothing ends the hold while the test runs");
+        assert!(drained.is_drained(), "{purpose:?}");
+    }
 }

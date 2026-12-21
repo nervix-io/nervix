@@ -143,11 +143,15 @@ impl Runtime {
         else {
             return Ok(());
         };
+        let mut assignments = Some(self.state_assignment_publications());
         loop {
             nervix_primitives::task::consume_budget().await;
             let progressed = replication.progress_signal().notified();
             tokio::pin!(progressed);
             progressed.as_mut().enable();
+            if let Some(assignments) = assignments.as_mut() {
+                assignments.borrow_and_update();
+            }
             let assigned = route
                 .owned_replicas(dispatcher.local_node_id())
                 .ok_or_else(superseded)?;
@@ -166,14 +170,28 @@ impl Runtime {
             if awaiting.is_empty() {
                 return Ok(());
             }
-            // A replica that is slow to confirm, while it lives, costs the reset latency: the
-            // recheck follows a replaced replica, and only a shrunk plan or a superseded route
+            // A replica that is slow to confirm, while it lives, costs the reset latency: a changed
+            // assignment follows a replaced replica, and only a shrunk plan or a superseded route
             // ends the wait.
-            let recheck = *self.inner.replica_confirmation_recheck.value();
             nervix_primitives::select! {
                 _ = &mut progressed => {}
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Wait for replicas to hold a branch lifecycle (hybrid). https://app.clickup.com/t/86bd9gucu", sleep(recheck)) => {}
+                published = Self::next_assignment_publication(&mut assignments) => {
+                    if !published {
+                        assignments = None;
+                    }
+                }
             }
+        }
+    }
+
+    /// Wait for the next change of a state assignment this node publishes, which may replace a
+    /// replica a checkpoint waits for, through `assignments`, the subscription a waiter took before
+    /// it read the assignment. Returns `false` once the announcements end, and never returns
+    /// without a subscription.
+    async fn next_assignment_publication(assignments: &mut Option<watch::Receiver<u64>>) -> bool {
+        match assignments.as_mut() {
+            Some(assignments) => assignments.changed().await.is_ok(),
+            None => std::future::pending().await,
         }
     }
 
@@ -413,11 +431,15 @@ impl Runtime {
             return Ok(durable.completed());
         };
         let mut replicas = captured_replicas;
+        let mut assignments = Some(self.state_assignment_publications());
         loop {
             nervix_primitives::task::consume_budget().await;
             let progressed = state.replication().progress_signal().notified();
             tokio::pin!(progressed);
             progressed.as_mut().enable();
+            if let Some(assignments) = assignments.as_mut() {
+                assignments.borrow_and_update();
+            }
             let assigned = self.wasm_checkpoint_boundary(state)?;
             replicas = replicas.followed(assigned).map_err(|shrunk| {
                 Report::new(StateReplicationError::ReplicaPlanShrunk {
@@ -431,10 +453,13 @@ impl Runtime {
             if awaiting.is_empty() {
                 return Ok(durable.completed());
             }
-            let recheck = *self.inner.replica_confirmation_recheck.value();
             nervix_primitives::select! {
                 _ = &mut progressed => {}
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Wait for replicas to hold a WASM checkpoint (hybrid). https://app.clickup.com/t/86bd9gucu", sleep(recheck)) => {}
+                published = Self::next_assignment_publication(&mut assignments) => {
+                    if !published {
+                        assignments = None;
+                    }
+                }
             }
         }
     }

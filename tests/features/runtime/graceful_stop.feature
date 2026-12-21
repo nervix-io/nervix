@@ -1161,3 +1161,136 @@ Feature: A domain STOP lets the work already inside the domain finish
       | cluster_size |
       | 1            |
       | 3            |
+
+  # Each node answers the stop's drain once its part has come to rest, and its report once its
+  # teardown has ended, so the STOP answers within moments of the publish it waited for, whatever
+  # the cluster commits meanwhile.
+  @graceful_stop_answers_on_events
+  Scenario Outline: A STOP answers as soon as the publish its drain waits for completes on <cluster_size> nodes
+    Given HTTP receiver "slow" is running
+    And HTTP receiver "slow" answers unscripted requests with "hold response until released"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( event_id STRING );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge stop-events-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT slow_api CONFIG {
+        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 120000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM outgoing
+        ATTACHED
+        TO slow_api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And http payload is posted to host "stop-events-{{test_id}}.example.com" path "/events"
+      """
+      [{"event_id":"1"}]
+      """
+    Then HTTP receiver "slow" eventually receives at least 1 request
+    When these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then the background Plexus execution is still running after "3s"
+    When HTTP receiver "slow" releases its held responses with "respond 204"
+    Then within "10s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      stopped domain '{{domain}}': every message in motion finished
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # While the stop waits for a publish on the wire, the cluster commits changes to another domain.
+  # The stop's owner asks each node once per round, so none of those changes asks a node again.
+  @graceful_stop_unrelated_commands
+  Scenario Outline: Commands about another domain ask a stopping domain's nodes nothing on <cluster_size> nodes
+    Given HTTP receiver "slow" is running
+    And HTTP receiver "slow" answers unscripted requests with "hold response until released"
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the active domain is saved as placeholder "stopping_domain"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{stopping_domain}};
+      CREATE UNPACED DOMAIN {{stopping_domain}}_other;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( event_id STRING );
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge stop-unrelated-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT slow_api CONFIG {
+        'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 120000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM outgoing
+        ATTACHED
+        TO slow_api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And http payload is posted to host "stop-unrelated-{{test_id}}.example.com" path "/events"
+      """
+      [{"event_id":"1"}]
+      """
+    Then HTTP receiver "slow" eventually receives at least 1 request
+    When these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then the background Plexus execution is still running after "3s"
+    When the questions the stop of domain "{{stopping_domain}}" asked are counted
+    Given the active domain is "{{stopping_domain}}_other"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA first_unrelated ( id I64 );
+      CREATE SCHEMA second_unrelated ( id I64 );
+      CREATE RELAY first_unrelated_events SCHEMA first_unrelated UNPARAMETRIZED;
+      CREATE RELAY second_unrelated_events SCHEMA second_unrelated UNPARAMETRIZED;
+      """
+    Then the stop of domain "{{stopping_domain}}" asks no further question within "2s"
+    Given the active domain is "{{stopping_domain}}"
+    When HTTP receiver "slow" releases its held responses with "respond 204"
+    Then within "30s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      stopped domain '{{stopping_domain}}': every message in motion finished
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

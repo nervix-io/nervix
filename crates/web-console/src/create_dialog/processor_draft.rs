@@ -5,8 +5,9 @@
 //!
 //! - **Owns.** Browser drafts for processor keys, node parametrizations, state
 //!   dependencies, routes, and parametrization choices, composed with their ordered input lists and
-//!   family stages, the scoped references their pickers insert, and their conversion to current
-//!   semantic Models.
+//!   family stages, the scoped references their pickers insert, every reference they require again
+//!   after a changed domain, an inferencer's state schema and fields included, the refusals that
+//!   name what a family's draft still lacks, and their conversion to current semantic Models.
 //! - **Depends on.** Typed vocabulary, expression parsing, and the shared input list, window,
 //!   correlator, generator, inferencer, WASM processor and route drafts.
 //! - **Must not know.** Registry state, runtime execution, or session transport.
@@ -1010,8 +1011,9 @@ impl ProcessorDraft {
         }
     }
 
-    /// Requires every reference the draft selected again: the parametrizer, the relays, and the
-    /// resource and version an inferencer or WASM processor binds.
+    /// Requires every reference the draft selected again: the parametrizer, the relays, the
+    /// resource and version an inferencer or WASM processor binds, and the state schema an
+    /// inferencer carries with the fields it lists and its inputs read.
     pub(super) fn invalidate_references(&mut self) {
         self.parametrization.invalidate();
         self.invalidate_relays();
@@ -1020,6 +1022,9 @@ impl ProcessorDraft {
         }
         if let Some(binding) = self.binding_mut() {
             binding.invalidate();
+        }
+        if let Some(inferencer) = self.inferencer_mut() {
+            inferencer.invalidate_state_references();
         }
     }
 
@@ -1574,14 +1579,31 @@ pub(super) enum ProcessorDraftError {
     TensorDimension { tensor: TensorPosition, axis: usize },
     #[error("{tensor}: enter a valid mapping expression")]
     TensorExpression { tensor: TensorPosition },
-    #[error("{tensor}: enter the model's state input name")]
-    StateInput { tensor: TensorPosition },
-    #[error("{tensor}: enter the model's state output name it comes FROM")]
-    StateOutput { tensor: TensorPosition },
-    #[error("{tensor}: choose INITIAL ZEROS or an INITIAL constant")]
-    StateInitial { tensor: TensorPosition },
-    #[error("{tensor}: enter a valid INITIAL constant expression")]
-    StateConstant { tensor: TensorPosition },
+    #[error("{tensor}: choose the state field it reads")]
+    InputStateField { tensor: TensorPosition },
+    #[error("{tensor}: the state field belongs to a changed state schema; select it again")]
+    InputStateFieldChanged { tensor: TensorPosition },
+    #[error("{tensor} reads state field {field}, which the carried state does not list")]
+    InputStateFieldUnlisted {
+        tensor: TensorPosition,
+        field: FieldName,
+    },
+    #[error("Choose the internal schema STATE SCHEMA names")]
+    StateSchema,
+    #[error("The state schema belongs to a changed context; select it again")]
+    StateSchemaChanged,
+    #[error("List at least one field of the state schema")]
+    StateFields,
+    #[error("State field {field} belongs to a changed state schema; remove it or select it again")]
+    StateFieldChanged { field: FieldName },
+    #[error("State field {field}: choose INITIALIZE ZEROS or a constant")]
+    StateInitial { field: FieldName },
+    #[error("State field {field}: enter a valid INITIALIZE constant expression")]
+    StateConstant { field: FieldName },
+    #[error("State field {field}: enter the model output port SAVE takes its next value from")]
+    StateSave { field: FieldName },
+    #[error("State field {field} axis {axis}: enter a positive whole size")]
+    StateFieldDimension { field: FieldName, axis: usize },
     #[error("Enter MAX FUEL as a whole number greater than zero")]
     MaxFuel,
     #[error("Enter MAX MEMORY as a byte size such as 64MiB")]

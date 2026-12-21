@@ -159,12 +159,7 @@ pub(super) fn emitter_discard_channel() -> (EmitterDiscardHandle, EmitterDiscard
 }
 
 impl EmitterDiscardSignal {
-    /// Resolves once a drop asks to destroy the emitter.
-    pub(super) async fn requested(&self) {
-        self.signal.cancelled().await;
-    }
-
-    /// The signal itself, for a task that ends the emitter's other waits at the drop.
+    /// The signal itself, which every wait of the emitter's task ends at.
     pub(super) fn cancellation(&self) -> CancellationToken {
         self.signal.clone()
     }
