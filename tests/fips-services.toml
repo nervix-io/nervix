@@ -323,6 +323,18 @@ sources = [
 ]
 
 [[operation]]
+id = "storage-metadata-aws-kms"
+outcome = "customer-managed"
+owner = "Customer AWS KMS deployment"
+reason = "The customer's AWS KMS key wraps and opens the metadata secret inside AWS KMS. The provider's endpoint, account, key and credentials select that service and its endpoint, and the AWS SDK signs each request outside AWS-LC, as the SQS connector's requests are signed."
+scope = "The offline storage-keys metadata commands of nervix-cli with an aws_kms provider: GenerateDataKey, Encrypt and Decrypt in AWS KMS, SigV4 request signing, the SDK's default credentials chain and its connections, whose TLS configuration the SDK owns."
+sources = [
+  "crates/storage-keys/src/provisioning/aws_kms",
+  "crates/nervix-cli/src/storage_keys.rs",
+  "Cargo.lock",
+]
+
+[[operation]]
 id = "azure-metadata-provisioning-tls"
 indicator_unavailable = "Use the executed vault and Entra handshakes and the applicable module-level operation evidence."
 outcome = "approved"
@@ -345,6 +357,39 @@ sources = [
 ]
 
 [[operation]]
+id = "google-cloud-kms-metadata-provisioning-tls"
+indicator_unavailable = "Use the executed Cloud KMS handshakes and the applicable module-level operation evidence."
+outcome = "approved"
+owner = "Nervix offline metadata provisioning"
+parameters = [
+  "protocol",
+  "signature_scheme",
+  "negotiated_group",
+  "cipher_suite",
+  "endpoint_coverage",
+]
+reason = "Cloud KMS requests need TLS to authenticate the endpoint and protect the access token and the secret material."
+scope = "The offline CLI's Cloud KMS gRPC exchanges over HTTPS. The metadata server's token endpoint is the workload's link-local plain HTTP service and carries no key material."
+service = "TLS authentication, key establishment and record protection"
+sources = [
+  "crates/storage-keys/src/provisioning/google_cloud_kms/service.rs",
+  "crates/storage-keys/src/provisioning/outward.rs",
+  "crates/tls/src",
+  "Cargo.lock",
+]
+
+[[operation]]
+id = "google-cloud-kms-encrypt"
+outcome = "customer-managed"
+owner = "Customer Google Cloud KMS deployment"
+reason = "The operator chooses the project, the provisioned CryptoKey and its protection level, and the credentials. The service applies GOOGLE_SYMMETRIC_ENCRYPTION under that key."
+scope = "Cloud KMS Encrypt and Decrypt for offline metadata provisioning."
+sources = [
+  "crates/storage-keys/src/provisioning/google_cloud_kms.rs",
+  "docs/src/storage-keys.md",
+]
+
+[[operation]]
 id = "azure-key-vault-wrap"
 outcome = "customer-managed"
 owner = "Customer Azure Key Vault deployment"
@@ -352,6 +397,40 @@ reason = "The operator chooses the vault, tenant, identity and provisioned key. 
 scope = "The Azure vault's wrapKey and unwrapKey operations for offline metadata provisioning."
 sources = [
   "crates/storage-keys/src/provisioning/azure.rs",
+  "docs/src/storage-keys.md",
+]
+
+[[operation]]
+id = "vault-metadata-provisioning-tls"
+indicator_unavailable = "Use the executed Vault handshakes and the applicable module-level operation evidence."
+outcome = "approved"
+owner = "Nervix offline metadata provisioning"
+parameters = [
+  "protocol",
+  "signature_scheme",
+  "negotiated_group",
+  "cipher_suite",
+  "endpoint_coverage",
+]
+reason = "Transit requests carry the metadata secret and the Vault token, so TLS must authenticate the declared server and protect both."
+scope = "The offline CLI's HTTPS exchanges with the declared Vault server for HashiCorp Vault Transit."
+service = "TLS authentication, key establishment and record protection"
+sources = [
+  "crates/storage-keys/src/provisioning/vault.rs",
+  "crates/storage-keys/src/provisioning/vault/transit.rs",
+  "crates/storage-keys/src/provisioning/outward.rs",
+  "crates/tls/src",
+  "Cargo.lock",
+]
+
+[[operation]]
+id = "vault-transit-wrap"
+outcome = "customer-managed"
+owner = "Customer HashiCorp Vault deployment"
+reason = "The operator chooses the Vault server, namespace, mount, token and provisioned key. The service applies aes256-gcm96 under that key."
+scope = "The Vault Transit datakey/plaintext, encrypt and decrypt operations for offline metadata provisioning."
+sources = [
+  "crates/storage-keys/src/provisioning/vault/transit.rs",
   "docs/src/storage-keys.md",
 ]
 
@@ -366,6 +445,7 @@ sources = [
   "crates/nervix-vm/src/bytes.rs",
   "crates/backup",
   "crates/nervix-wasm",
+  "crates/storage-keys/src/provisioning/google_cloud_kms/answer.rs",
 ]
 
 [[operation]]

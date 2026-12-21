@@ -223,15 +223,21 @@ The maintained rustls connection-resolution seam and Tonic prebuilt-configuratio
 preserve the dependencies' handshake, protocol and connection machinery. The interconnect retains
 its independent fixed provider and TLS 1.3 mutual authentication under every outward policy.
 Client tools, client-core and native bindings use the boundary's explicit `fips` provider, independent
-of a provider an embedding host installed. Rustls's process default remains AWS-LC's default
-provider for SDKs that construct their own configurations; its first-installation ownership stays
-unchanged.
+of a provider an embedding host installed; the AWS KMS client of `nervix-cli`'s offline
+`storage-keys metadata` commands is the driver-owned gap listed below. The storage keys' Google
+Cloud KMS client takes its algorithms from the outward policy its caller supplies, through Tonic's
+explicit provider; the command line supplies the default policy, whose algorithms are the `fips`
+provider's. Rustls's process default remains AWS-LC's default provider for SDKs that construct their
+own configurations; its first-installation ownership stays unchanged.
 
 The governed shared-provider paths are HTTP requests, ClickHouse, Iceberg catalog/object storage,
 Pulsar, Redis subscriptions and command pools, WebSocket connections, Syslog, Prometheus, Sentry and
 OTEL HTTP. Driver-owned TLS configurations are known gaps: Kafka/librdkafka, MQTT, NATS, RabbitMQ,
-Postgres/MySQL pools, MongoDB, SQS/Smithy and OTEL gRPC. Their existing AWS-LC/provider and driver
-filtering contracts remain in place; the cluster policy does not claim to govern them. A new outward
+Postgres/MySQL pools, MongoDB, SQS/Smithy, the storage keys' AWS KMS client in `nervix-cli`
+(Smithy) and OTEL gRPC. Their existing AWS-LC/provider and driver filtering contracts remain in
+place; the cluster policy does not claim to govern them. The AWS KMS client, like SQS, projects the
+boundary's typed outward choice into Smithy's mode and keeps the SDK's cipher filtering, and it
+trusts the platform's roots or the provider's CA file alone. A new outward
 TLS listener or client takes the committed policy through `nervix-tls`, or, when its driver owns
 the configuration, joins this list of gaps in the same change.
 
@@ -258,9 +264,11 @@ facts; private cluster keys never enter its Row sections.
 does not depend on which digest byte differs; the width is public.
 
 The boundary's random fill returns only a complete value. AWS-LC's `RAND_bytes` contract aborts
-if sufficient entropy cannot be obtained, and otherwise returns success; it provides no partial,
-default or deterministic substitute. The transport still accepts an environment-owned entropy
-callback for deterministic simulation, without changing the production cryptographic generator.
+if sufficient entropy cannot be obtained and otherwise returns success. An unexpected error
+returned to Rust takes the immediate process exit path. A controlled exit uses status `1`,
+including before the runtime starts. An abort in the provider keeps the operating system's
+termination signal. The transport's deterministic simulation callback belongs to the simulation
+and production draws from AWS-LC. [AWS-LC random generator contract](https://aws.github.io/aws-lc/rand.h.html)
 
 ## Password Credentials
 
@@ -491,11 +499,38 @@ owns the document, its binding and the authorities' contract; an authority that 
 provides wraps through its own service, and the binding authenticates the scope and the authority
 whatever the service binds itself.
 
+An AWS KMS key wraps inside AWS KMS: `GenerateDataKey` draws a fresh secret there, and `Encrypt` and
+`Decrypt` wrap and open it under the key the document records. The encryption context each request
+carries is the boundary's SHA-256 of the association, so AWS KMS binds the ciphertext to the scope
+and the authority too. The AWS SDK signs each request with SigV4 through `aws-sigv4`, whose
+HMAC-SHA-256 and SHA-256 run outside AWS-LC ([Inventory Outside AWS-LC](#inventory-outside-aws-lc)),
+and sends it over TLS on AWS-LC through its Smithy client, a driver-owned configuration ([Outward TLS
+Policy](#outward-tls-policy)). Which service performs the wrapping, a FIPS endpoint or another, is the
+provider's `endpoint` and region, the customer's choice ([Customer connector
+uses](#customer-connector-uses)).
+
 Azure Key Vault wrapping uses RSA-OAEP-256 at that service. Nervix generates the metadata secret
 through AWS-LC and sends it to the trusted vault over TLS. The Azure Identity SDK obtains the
 credential, and its transport and the vault connection use the Nervix outbound TLS policy.
 The wrapped document's binding authenticates the exact vault key version and tenant. The
 offline CLI never uses the key identifier in a document as a network destination.
+
+HashiCorp Vault Transit wrapping uses the provisioned `aes256-gcm96` key at that service: Transit's
+`datakey/plaintext` operation generates a fresh metadata secret, and `encrypt` and `decrypt` wrap and
+open an existing one, so the secret travels to the configured Vault address over TLS. That HTTPS
+client takes the Nervix outbound TLS policy and trusts only the certificate authorities of the
+provider's declared CA file. The request body and answer that carry the secret, and the token, are
+held in buffers that never grow and are cleared when dropped; the copies the HTTP and TLS stack makes
+are outside that reach. The wrapped document's binding authenticates the key's mount and namespace,
+and a document never names a network destination.
+
+Google Cloud KMS wrapping uses `GOOGLE_SYMMETRIC_ENCRYPTION` at that service. Nervix generates the
+metadata secret through AWS-LC and sends it to the configured Cloud KMS endpoint over TLS within the
+outward policy. The workload's token comes from its metadata server over that server's link-local
+plain HTTP endpoint, or the operator supplies a short-lived token; neither carries key material.
+Encrypt and Decrypt bind the document's scope and authority as additional authenticated data, and
+the wrapped document's binding authenticates the CryptoKeyVersion Encrypt reported. The offline CLI
+reaches only the endpoint its configuration names.
 
 ## Classification Register
 
@@ -581,6 +616,16 @@ The maintained format-only [NKey fork](https://github.com/nervix-io/nkeys), call
 errors in a seed or public-key encoding, as the [NATS nkeys format](https://github.com/nats-io/nkeys/blob/main/strkey.go)
 requires. It makes no authenticity decision from the checksum; AWS-LC signs the server nonce.
 
+The storage keys' Google Cloud KMS authority, in
+`crates/storage-keys/src/provisioning/google_cloud_kms/answer.rs`, computes CRC-32C (Castagnoli)
+through the maintained `crc` crate over the data each Encrypt and Decrypt request sends and each
+answer returns, as [Cloud KMS's data integrity
+guidelines](https://cloud.google.com/kms/docs/data-integrity-guidelines) ask. Its purpose is
+non-security: it detects data damaged between the client and Cloud KMS, and a mismatch is tried
+again or refused. Cloud KMS's authenticated encryption, bound to the document's scope and authority
+as additional authenticated data, and the wrapped document's binding, an AWS-LC HMAC-SHA-256
+derivation, authenticate. The site records this purpose.
+
 `tests/web_console_restore_faults/unrecorded_failure.rs` uses BLAKE3 only to check that its controlled
 test-generated archive bytes match the captured restore start. The fixture owns both inputs and
 makes no authenticity or authorization decision. This test site is outside the authored product-use
@@ -612,8 +657,8 @@ Libraries bring:
 | `hkdf`, with `hmac` | `sqlx` → `sqlx-postgres` | Advisory-lock keys derived from lock names | Non-security |
 | `sha2` | `sqlx` → `sqlx-core` | Migration checksums | Non-security |
 | `sha1`, `sha2` | `nervix-connector-mysql` → `mysql_async` → `mysql_common` | `mysql_native_password` and `caching_sha2_password` authentication | Security |
-| `sha2`, `hmac` | `nervix-connector-sqs` → `aws-config` → `aws-runtime` → `aws-sigv4` | SigV4 request signing | Security |
-| `sha1` | `nervix-connector-sqs` → `aws-config` | SSO token cache file names | Non-security |
+| `sha2`, `hmac` | `nervix-connector-sqs` → `aws-config` → `aws-runtime` → `aws-sigv4`; `nervix-storage-keys` → `aws-sdk-kms` → `aws-runtime` → `aws-sigv4` | SigV4 request signing: SQS requests, and the AWS KMS requests of `nervix-cli`'s offline `storage-keys metadata` commands | Security |
+| `sha1` | `nervix-connector-sqs`, `nervix-storage-keys` → `aws-config` | SSO token cache file names | Non-security |
 | `sha1`, `sha2`, `hmac`, `rsa` | `nervix-connector-iceberg` → `opendal` → `reqsign-core`, `reqsign-azure-storage`, `reqsign-google` | Object-storage request signing: S3 SigV4, Azure Shared Key and client certificates, and GCS service-account keys | Security |
 | `sha1` | `opendal` → `reqsign-aws-v4` → `reqsign-aws-core` | SSO token cache file names | Non-security |
 | `sha2`, `aes`, `cbc`, `pbkdf2`, `scrypt`, with `hmac` and `salsa20` | `reqsign-core` → `rsa` → `pkcs8` → `pkcs5` | Encrypted PKCS#8 private keys, and RSA's own digests | Security |
@@ -963,11 +1008,12 @@ stopped the operation before its effect. For a non-security or unreachable opera
 call path or build and configuration evidence that justifies the classification. A checksum
 with a documented non-security purpose needs no approved-service indication.
 
-For the optional ONNX engine, exercise the CPU provider and the CUDA provider where the image
-ships it. Observe the native dependencies the providers load as well as the main model library.
-The FIPS server refuses a configured replacement path before it opens the library. A successful
-run must still identify the actual packaged bytes and the provider libraries from the image
-identified by its digest. Mounted replacements for image files fall outside the reviewed
+For the ONNX engine, which every server loads at startup whether or not it runs an inferencer,
+exercise the CPU provider and the CUDA provider where the image ships it. Observe the native
+dependencies the providers load as well as the main model library; the server loads all of them
+before it serves, and none afterwards. The FIPS server refuses a configured replacement path before
+it opens the library, and so refuses to start. A successful run must still identify the actual
+packaged bytes and the provider libraries from the image identified by its digest. Mounted replacements for image files fall outside the reviewed
 deployment. See [Detected node properties](node-settings.md#detected-properties).
 
 The official engine also carries its own HTTPS client, a static libcurl with mbedTLS, for its
@@ -988,6 +1034,20 @@ an approved service or an exercised refusal before it can take effect.
 For offline Azure metadata provisioning, exercise the vault and Microsoft Entra HTTPS
 connections from the packaged CLI and record the negotiated TLS parameters. The deployment
 qualifies the configured Azure Key Vault service and key for its RSA-OAEP-256 operations.
+
+For offline Vault metadata provisioning, exercise the Vault HTTPS connection from the packaged CLI
+and record the negotiated TLS parameters. The deployment qualifies the configured Vault server and
+its Transit key for its `aes256-gcm96` operations.
+
+For offline AWS KMS metadata provisioning, the deployment qualifies the configured AWS KMS endpoint
+and key, the credential sources the SDK's default chain reaches and the SDK's request signing, as
+the `storage-metadata-aws-kms` customer-managed row records; the SDK owns the TLS configuration of
+those connections ([Outward TLS Policy](#outward-tls-policy)).
+
+For offline Google Cloud KMS metadata provisioning, exercise the Cloud KMS HTTPS connection from the
+packaged CLI and record the negotiated TLS parameters. The deployment qualifies the configured Cloud
+KMS service and CryptoKey, whose protection level it chooses, for its `GOOGLE_SYMMETRIC_ENCRYPTION`
+operations.
 
 For state inspection continuations, follow a paged `SHOW ... STATE` read through the continuation
 key's derivation and its sealing, an opening on another node, and `ROTATE CONTINUATION SECRET`. The
@@ -1134,6 +1194,7 @@ Its evidence:
 | AES-256-GCM, key wrapping, HMAC-SHA-256 and SP 800-108 derivation | `just test-crypto symmetric`: GCM test cases 13 to 16 of McGrew and Viega, RFC 3394 section 4.6, RFC 4231 cases 1 and 2, and NIST ACVP KDF-1.0 counter-mode HMAC-SHA2-256 cases 1283 and 1291, which a random-nonce sealer's opening also reads; the `crypto-aes256-gcm`, `crypto-aes256-gcm-random-nonce`, `crypto-aes256-key-wrap` and `crypto-kbkdf-hmac` properties |
 | Sealed state inspection continuations | The continuation codec's owner tests, the `state-inspection-sealed-continuation` and `state-inspection-sealed-continuation-malformed` properties, the Shuttle check of a rotation while tokens are sealed and opened, and `tests/features/runtime/state_inspection_continuations.feature` on one and three nodes, which also finds the secret in no command output, metric or backup archive |
 | The storage key provider | `just test-storage-keys`, the `storage-keys-*` properties, the Shuttle check `just test-shuttle-package nervix-storage-keys` runs, and `tests/features/cluster/storage_keys.feature` on one and three nodes |
+| The offline metadata commands | The provisioning owner tests, the AWS KMS authority's conformance run against the AWS KMS emulator, the `storage-keys-wrapped-metadata*`, `storage-keys-providers-config*`, `storage-keys-association-encoding` and `storage-keys-aws-kms-*` properties, and `tests/features/tools/storage_keys_metadata.feature` for the local and AWS KMS kinds, which also finds no AWS credential in any output |
 | The algorithm catalog, aliases and typed selections | `just test-crypto-policy` and the `tls-algorithm-selections` and `tls-algorithm-unknown-names` properties |
 | Outward policy publication and capture | `just test-tls-policy` and the production-owner Shuttle check `just test-outward-tls-publication` runs ([Data-Plane Concurrency](data-plane-concurrency.md#outward-tls-snapshot-capture)) |
 | Public behavior | `just test-outward-tls-policy`, the outward TLS policy scenarios on one and three nodes; `just test-crypto-scenarios`, the hashing, authentication and internal TLS scenarios; `tests/features/cluster/password_credentials.feature` |

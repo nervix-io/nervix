@@ -485,6 +485,15 @@ test-node-record *args: build-deps build-test-cli
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/node_record.feature {{ quote(args) }}
 
+# The native libraries a node loads before it serves: a node without ONNX Runtime refuses to start,
+# a FIPS server refuses a replacement library, and a ready server process's dynamic loader opens
+# no library while the node runs an inferencer.
+test-native-libraries *args: build-deps build-test-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/native_libraries.feature {{ quote(args) }}
+
 # Payloads that wait for a data-path permit instead of being refused: every ingestor
 # family, the transports kept connected meanwhile, and the planned stop that waits for them.
 test-unfolding-backpressure *args: build-deps build-plexus-format build-test-cli build-deadlock-report
@@ -6074,6 +6083,11 @@ test-chaos-key-failures:
 # verdict without the other external harness checks.
 test-chaos-window-terminal:
     exec bash scripts/chaos/tests/window-terminal-self-test.sh
+
+# Run the returning-branch option checks, its record generator, its expected results and its strict
+# verdict without the other external harness checks.
+test-chaos-returning-branch:
+    exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:

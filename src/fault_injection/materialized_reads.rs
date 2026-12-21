@@ -3,7 +3,8 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** The relay processors whose dependency reads a scenario slowed, the wait before each
-//!   of their reads, and the count of messages each first parked on `REQUIRED WAIT`.
+//!   of their reads, the count of reads that wait now, and the count of messages each first parked
+//!   on `REQUIRED WAIT`.
 //! - **Depends on.** Vocabulary identities and execution-sensitive timers and watch channels.
 //! - **Must not know.** Materialized state formats, how a processor resolves its dependencies or
 //!   how a drain treats a parked message.
@@ -20,7 +21,7 @@ use std::time::Duration;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{DomainName, DomainNodeRef, ModelKind, ModelName};
-use nervix_primitives::sync::watch;
+use nervix_primitives::sync::{Arc, watch};
 
 use super::FaultInjection;
 
@@ -32,33 +33,91 @@ pub(super) struct DelayedMaterializedReads {
     delay: Duration,
     /// The messages the processor has parked on `REQUIRED WAIT`, each counted when it first parks.
     parked: watch::Sender<u64>,
+    /// The reads that wait the delay now.
+    waiting: watch::Sender<u64>,
+}
+
+/// One read that waits the delay a scenario gave its processor, counted for as long as it waits. A
+/// read its processor gives up, as the drop that destroys the processor does, leaves the count as
+/// one that waited its delay out does.
+struct WaitingMaterializedRead(Arc<DelayedMaterializedReads>);
+
+impl WaitingMaterializedRead {
+    fn begin(reads: Arc<DelayedMaterializedReads>) -> Self {
+        reads.waiting.send_modify(|waiting| {
+            *waiting = waiting
+                .checked_add(1)
+                .assured("a scenario's processors run far fewer than 2^64 reads at once");
+        });
+        Self(reads)
+    }
+}
+
+impl Drop for WaitingMaterializedRead {
+    fn drop(&mut self) {
+        self.0.waiting.send_modify(|waiting| {
+            *waiting = waiting
+                .checked_sub(1)
+                .assured("every read that ends its wait counted itself as it began it");
+        });
+    }
 }
 
 impl FaultInjection {
     /// Makes `processor`, a relay processor, wait `delay` before each read of its materialized
     /// dependencies, as a read slow to reach the node that holds the state would. Every read waits,
     /// including each re-evaluation of a message the processor parked on `REQUIRED WAIT`.
+    ///
+    /// Slowing the processor's reads again replaces the delay and starts both counts at zero. A read
+    /// that already waits keeps the delay it began with and stays in the count it joined.
     pub fn delay_materialized_dependency_reads(&self, processor: DomainNodeRef, delay: Duration) {
         let (parked, _) = watch::channel(0);
-        self.inner
-            .delayed_materialized_dependency_reads
-            .insert(processor, DelayedMaterializedReads { delay, parked });
+        let (waiting, _) = watch::channel(0);
+        self.inner.delayed_materialized_dependency_reads.insert(
+            processor,
+            Arc::new(DelayedMaterializedReads {
+                delay,
+                parked,
+                waiting,
+            }),
+        );
     }
 
-    /// Waits until `processor`, whose reads the scenario slowed, has parked a message on `REQUIRED
-    /// WAIT`, so a step that follows meets the message parked rather than still being read.
-    pub async fn wait_for_materialized_wait(&self, processor: &DomainNodeRef) {
+    /// Waits until `processor`, whose reads the scenario slowed, has parked `messages` messages on
+    /// `REQUIRED WAIT`, so a step that follows meets them parked rather than still being read.
+    pub async fn wait_for_materialized_waits(&self, processor: &DomainNodeRef, messages: u64) {
         let mut parked = self
-            .inner
-            .delayed_materialized_dependency_reads
-            .get(processor)
-            .assured("the scenario slowed this processor's reads before waiting for its park")
+            .delayed_materialized_reads(processor)
             .parked
             .subscribe();
         parked
-            .wait_for(|parked| *parked != 0)
+            .wait_for(|parked| *parked >= messages)
             .await
             .assured("the seam keeps the count's sender for as long as the scenario runs");
+    }
+
+    /// Waits until `reads` reads of `processor`, whose reads the scenario slowed, wait their delay at
+    /// once, so a step that follows meets the processor while it reads.
+    pub async fn wait_for_materialized_reads(&self, processor: &DomainNodeRef, reads: u64) {
+        let mut waiting = self
+            .delayed_materialized_reads(processor)
+            .waiting
+            .subscribe();
+        waiting
+            .wait_for(|waiting| *waiting >= reads)
+            .await
+            .assured("the seam keeps the count's sender for as long as the scenario runs");
+    }
+
+    fn delayed_materialized_reads(
+        &self,
+        processor: &DomainNodeRef,
+    ) -> Arc<DelayedMaterializedReads> {
+        self.inner
+            .delayed_materialized_dependency_reads
+            .get(processor)
+            .assured("the scenario slowed this processor's reads before observing them")
+            .clone()
     }
 
     #[cfg_attr(
@@ -78,12 +137,14 @@ impl FaultInjection {
         processor: &ModelName,
     ) {
         let processor = DomainNodeRef::node_in(domain.clone(), kind, processor.clone());
-        let delay = self
+        let reads = self
             .inner
             .delayed_materialized_dependency_reads
             .get(&processor)
-            .map(|reads| reads.delay);
-        if let Some(delay) = delay {
+            .map(|reads| reads.clone());
+        if let Some(reads) = reads {
+            let delay = reads.delay;
+            let _waiting = WaitingMaterializedRead::begin(reads);
             nervix_primitives::declare_timer!(
                 pacing,
                 "Makes the injected delay last for the duration supplied by the test",

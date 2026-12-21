@@ -115,8 +115,9 @@ pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOp
 pub use partition_transition::{
     PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
     PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
-    PartitionTransitionRequest, PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint,
-    ReleasedKey, ReleasedRow, UnitPartitionHoldings,
+    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
+    PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
@@ -983,6 +984,13 @@ pub enum DrainWatch {
     BackupCut(backup::BackupCutDrainRequest),
     /// Settles once the node applied a drop, with what it discarded.
     DropReport(entity_drop::DropReportRequest),
+    /// One step of a stopping domain's drain, which stands or settles as the step says.
+    StopDrain(domain_stop::StopDrainRequest),
+    /// Settles once the node's teardown of a stopped domain ended, with what it cut.
+    StopReport(domain_stop::StopReportRequest),
+    /// Settles once the node's units of a parametrizer's partition transition hold, claim and park
+    /// nothing outside their partition, with their holdings.
+    PartitionTransition(partition_transition::PartitionTransitionDrainRequest),
 }
 
 impl DrainWatch {
@@ -992,6 +1000,9 @@ impl DrainWatch {
             Self::PausedDomain(request) => &request.coordination,
             Self::BackupCut(request) => &request.coordination,
             Self::DropReport(request) => &request.coordination,
+            Self::StopDrain(request) => &request.coordination,
+            Self::StopReport(request) => &request.coordination,
+            Self::PartitionTransition(request) => &request.coordination,
         }
     }
 
@@ -1001,6 +1012,9 @@ impl DrainWatch {
             Self::PausedDomain(request) => &request.domain,
             Self::BackupCut(request) => &request.domain,
             Self::DropReport(request) => &request.domain,
+            Self::StopDrain(request) => &request.domain,
+            Self::StopReport(request) => &request.domain,
+            Self::PartitionTransition(request) => &request.domain,
         }
     }
 }
@@ -1019,6 +1033,9 @@ pub enum DrainStatus {
     PausedDomain(DomainDrainStatusEnvelope),
     BackupCut(backup::BackupDrainStatus),
     DropReport(entity_drop::DropReportAnswer),
+    StopDrain(domain_stop::StopDrainStatus),
+    StopReport(domain_stop::StopReportAnswer),
+    PartitionTransition(partition_transition::PartitionTransitionDrainStatus),
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]

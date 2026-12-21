@@ -27,9 +27,14 @@ use crate::{
     DrainQuestion, DrainStatus, DrainUpdate, DrainWatch, DuplexCodec,
     EmitterPublishingDrainStateEnvelope, EmitterPublishingDrainStatusEnvelope, EntityDrainRequest,
     EntityDrainStatusEnvelope, EntityGatePurpose, EntityGateReleaseRequest, EntityGateRequest,
-    OwnershipHandoffFailure, OwnershipHandoffResponse, PausedDomainDrainRequest,
-    PrepareOwnershipHandoffStateRequest, RemoteOperationSubject, TransportError,
+    OwnershipHandoffFailure, OwnershipHandoffResponse, PartitionTransitionDrainRequest,
+    PartitionTransitionDrainStatus, PausedDomainDrainRequest, PrepareOwnershipHandoffStateRequest,
+    RemoteOperationSubject, TransportError, UnitPartitionHoldings,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
+    domain_stop::{
+        StopDrainRequest, StopDrainStatus, StopDrainStep, StopReportAnswer, StopReportRequest,
+        StopWaitEntry, StopWaitKind,
+    },
     entity_drop::{DropReportAnswer, DropReportRequest},
     request::RkyvMessage,
 };
@@ -55,6 +60,7 @@ enum Message {
     CaptureResponse(OwnershipHandoffResponse<Vec<OwnershipHandoffCheckpoint>>),
     Confirm(ConfirmOwnershipHandoffStateRequest),
     ForcedPrepare(crate::PrepareForcedOwnershipRecoveryRequest),
+    ForcedPrepared(OwnershipHandoffResponse<crate::ForcedOwnershipRecoveryPreparation>),
     ForcedDiscard(crate::DiscardForcedOwnershipRecoveryRequest),
     KafkaStart(crate::KafkaStartRequest),
     KafkaStartResponse(Result<crate::KafkaStartResponse, RemoteOperationFailure>),
@@ -527,6 +533,26 @@ impl<'a> Messages<'a> {
                 };
                 Message::KafkaStartResponse(result)
             }
+            16 => {
+                let response = if self.arbitrary.entropy().flag() {
+                    let state_recovery = self.arbitrary.entropy().pick([
+                        nervix_models::OwnershipStateRecoveryOutcome::Complete,
+                        nervix_models::OwnershipStateRecoveryOutcome::Unverified,
+                        nervix_models::OwnershipStateRecoveryOutcome::Reset,
+                    ]);
+                    let count = self.arbitrary.entropy().count(4);
+                    let resets = (0..count)
+                        .map(|_| self.arbitrary.ownership_state_reset())
+                        .collect();
+                    Ok(crate::ForcedOwnershipRecoveryPreparation {
+                        state_recovery,
+                        resets,
+                    })
+                } else {
+                    Err(self.handoff_failure())
+                };
+                Message::ForcedPrepared(response)
+            }
             _ => {
                 let nanos = self
                     .arbitrary
@@ -682,6 +708,16 @@ impl Message {
                 )
                 .await;
             }
+            Self::ForcedPrepared(m) => {
+                drop(
+                    round_trip(
+                        executor,
+                        crate::PrepareForcedOwnershipRecoveryRequest::CLASS,
+                        m,
+                    )
+                    .await,
+                );
+            }
             Self::ForcedDiscard(m) => {
                 round_trip(
                     executor,
@@ -725,6 +761,9 @@ impl Message {
             Self::Prepare(m) => damaged!(m, PrepareOwnershipHandoffStateRequest::CLASS),
             Self::Capture(m) => damaged!(m, CaptureOwnershipHandoffStateRequest::CLASS),
             Self::ForcedPrepare(m) => {
+                damaged!(m, crate::PrepareForcedOwnershipRecoveryRequest::CLASS)
+            }
+            Self::ForcedPrepared(m) => {
                 damaged!(m, crate::PrepareForcedOwnershipRecoveryRequest::CLASS)
             }
             Self::ForcedDiscard(m) => {
@@ -1077,6 +1116,44 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     None
                 },
             });
+            let stop_step = match messages.arbitrary.entropy().byte() % 3 {
+                0 => StopDrainStep::Release,
+                1 => StopDrainStep::Confirm,
+                _ => StopDrainStep::Settle,
+            };
+            let stop_drain = DrainWatch::StopDrain(StopDrainRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                step: stop_step,
+            });
+            let stop_report = DrainWatch::StopReport(StopReportRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                start_version: messages.number(),
+            });
+            let transition_units = (0..messages.arbitrary.entropy().byte() % 4)
+                .map(|_| {
+                    nervix_models::NodeUnitRef::new(
+                        NodeRef::new(
+                            messages.arbitrary.model_kind(),
+                            messages.arbitrary.rule_name::<ModelName>(),
+                        ),
+                        nervix_models::Unit::partition(u32::from(
+                            messages.arbitrary.entropy().byte(),
+                        )),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let transition = DrainWatch::PartitionTransition(PartitionTransitionDrainRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                parametrizer: messages.arbitrary.rule_name(),
+                epoch: nervix_models::PartitionEpochNumber::new(
+                    std::num::NonZeroU64::new(messages.number().max(1))
+                        .assured("the epoch is at least one"),
+                ),
+                units: transition_units.clone(),
+            });
             let cancel = DrainQuestion::Cancel(coordination.clone());
             let publishing = EmitterPublishingDrainStatusEnvelope {
                 emitter: messages.arbitrary.rule_name(),
@@ -1117,12 +1194,51 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 parked_required_waits: messages.number(),
                 force_flush_obligations: messages.number(),
             };
+            let publishing_emitter: nervix_models::ModelName = messages.arbitrary.rule_name();
+            let stop_status = StopDrainStatus {
+                entries: vec![
+                    StopWaitEntry {
+                        entity: None,
+                        kind: StopWaitKind::ActiveGenerator,
+                        items: messages.number(),
+                    },
+                    StopWaitEntry {
+                        entity: Some(nervix_models::NodeRef::new(
+                            nervix_models::ModelKind::Emitter,
+                            publishing_emitter,
+                        )),
+                        kind: StopWaitKind::PublishOnTheWire,
+                        items: messages.number(),
+                    },
+                ],
+                flush_obligations: messages.number(),
+                motion: messages.number(),
+            };
+            let transition_status = PartitionTransitionDrainStatus {
+                units: transition_units
+                    .iter()
+                    .map(|unit| UnitPartitionHoldings {
+                        entity: unit.node.clone(),
+                        unit: unit.unit,
+                        counts: nervix_models::UnitPartitionCounts {
+                            held: messages.number(),
+                            claiming: messages.number(),
+                            waiting: messages.number(),
+                            claimed: messages.number(),
+                        },
+                    })
+                    .collect(),
+            };
             let statuses = [
                 DrainStatus::Entity(pending),
                 DrainStatus::Entity(drained),
                 DrainStatus::PausedDomain(paused_status),
                 DrainStatus::BackupCut(cut_status),
                 DrainStatus::DropReport(DropReportAnswer::Unknown),
+                DrainStatus::StopDrain(stop_status),
+                DrainStatus::StopReport(StopReportAnswer::Unknown),
+                DrainStatus::PartitionTransition(transition_status),
+                DrainStatus::PartitionTransition(PartitionTransitionDrainStatus::default()),
             ];
             let failed = messages.failure();
             let release = EntityGateReleaseRequest {
@@ -1151,7 +1267,15 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 round_trip(&executor, EntityGateRequest::CLASS, &gate).await;
                 let codec = DuplexCodec::of::<DrainExchange>(&executor);
                 round_trip_drain_frame(&codec, DrainExchange).await;
-                for watch in [entity, paused, cut, drop_report] {
+                for watch in [
+                    entity,
+                    paused,
+                    cut,
+                    drop_report,
+                    stop_drain,
+                    stop_report,
+                    transition,
+                ] {
                     round_trip_drain_frame(&codec, DrainQuestion::Watch(watch)).await;
                 }
                 round_trip_drain_frame(&codec, cancel).await;

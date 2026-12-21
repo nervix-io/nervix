@@ -37,6 +37,7 @@ use crate::{
     program::{BinaryOp, CastFailure, DatetimeFunction, Expr, FunctionName, SpannedExpr, UnaryOp},
     regexp::{RegexpCall, RegexpFunction},
     text_search::ContainsAnyCall,
+    total::{TotalFunction, require_total_result},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -358,14 +359,16 @@ pub enum BuiltinLowering {
     VecConstruct,
     EmptyVec(DataType),
     Overlap,
-    Slice,
+    ListRange,
     ListMin,
     ListMax,
-    Mean,
+    /// `mean` over one list, returning the type its call settled on.
+    Mean(DataType),
     ListArithmetic(ListArithmetic),
     Dot,
     Distance,
-    Sum,
+    /// `sum` over one list, returning the type its call settled on.
+    Sum(DataType),
     Last,
     First,
     Count,
@@ -937,14 +940,14 @@ pub const fn builtin_arm_execution(lowering: &BuiltinLowering) -> ArmExecution {
         | BuiltinLowering::VecConstruct
         | BuiltinLowering::EmptyVec(_)
         | BuiltinLowering::Overlap
-        | BuiltinLowering::Slice
+        | BuiltinLowering::ListRange
         | BuiltinLowering::ListMin
         | BuiltinLowering::ListMax
-        | BuiltinLowering::Mean
+        | BuiltinLowering::Mean(_)
         | BuiltinLowering::ListArithmetic(_)
         | BuiltinLowering::Dot
         | BuiltinLowering::Distance
-        | BuiltinLowering::Sum
+        | BuiltinLowering::Sum(_)
         | BuiltinLowering::Last
         | BuiltinLowering::First
         | BuiltinLowering::Count
@@ -1100,7 +1103,7 @@ pub const fn builtin_semantics_for_lowering(lowering: &BuiltinLowering) -> Opera
         | BuiltinLowering::VecConstruct
         | BuiltinLowering::EmptyVec(_)
         | BuiltinLowering::Overlap
-        | BuiltinLowering::Slice
+        | BuiltinLowering::ListRange
         | BuiltinLowering::ListMin
         | BuiltinLowering::ListMax
         | BuiltinLowering::First
@@ -1177,8 +1180,8 @@ pub const fn builtin_semantics_for_lowering(lowering: &BuiltinLowering) -> Opera
         | BuiltinLowering::NormalizeNfc
         | BuiltinLowering::Round
         | BuiltinLowering::Sqrt
-        | BuiltinLowering::Sum
-        | BuiltinLowering::Mean
+        | BuiltinLowering::Sum(_)
+        | BuiltinLowering::Mean(_)
         | BuiltinLowering::ListArithmetic(_)
         | BuiltinLowering::Dot
         | BuiltinLowering::Distance
@@ -1781,7 +1784,7 @@ fn builtin_output_type(
                 Ok(DataType::Float64)
             }
         }
-        BuiltinLowering::Slice => {
+        BuiltinLowering::ListRange => {
             require_builtin_arity_exact(function, arg_types, 3, span.clone())?;
             let element =
                 list_element_type(function, &arg_types[0], ListElements::Any, span.clone())?;
@@ -1793,18 +1796,28 @@ fn builtin_output_type(
                 "item", element, false,
             ))))
         }
-        BuiltinLowering::ListMin | BuiltinLowering::ListMax | BuiltinLowering::Mean => {
+        BuiltinLowering::ListMin | BuiltinLowering::ListMax => {
             require_builtin_arity_exact(function, arg_types, 1, span.clone())?;
             let element =
                 list_element_type(function, &arg_types[0], ListElements::Scalar, span.clone())?;
             let input = require_supported_register_type(function, &element, span.clone())?;
-            if let BuiltinLowering::Mean = lowering {
-                require_numeric_arg(function, input, span)?;
-                Ok(DataType::Float64)
-            } else {
-                list_statistics::require_ordered_elements(function, &element, input, span)?;
-                Ok(element)
-            }
+            list_statistics::require_ordered_elements(function, &element, input, span)?;
+            Ok(element)
+        }
+        BuiltinLowering::Mean(result) => {
+            require_builtin_arity_exact(function, arg_types, 1, span.clone())?;
+            let element =
+                list_element_type(function, &arg_types[0], ListElements::Scalar, span.clone())?;
+            let input = require_supported_register_type(function, &element, span.clone())?;
+            require_numeric_arg(function, input, span.clone())?;
+            require_total_result(
+                TotalFunction::Mean,
+                function.as_str(),
+                &element,
+                result,
+                span.into(),
+            )?;
+            Ok(result.clone())
         }
         BuiltinLowering::Count => {
             require_builtin_arity_exact(function, arg_types, 1, span.clone())?;
@@ -1822,13 +1835,20 @@ fn builtin_output_type(
             list_element_type(function, &arg_types[0], ListElements::Any, span)
         }
         BuiltinLowering::ListShape(function) => function.output_type(arg_types, span.into()),
-        BuiltinLowering::Sum => {
+        BuiltinLowering::Sum(result) => {
             require_builtin_arity_exact(function, arg_types, 1, span.clone())?;
             let element =
                 list_element_type(function, &arg_types[0], ListElements::Any, span.clone())?;
             let input = require_supported_register_type(function, &element, span.clone())?;
-            require_numeric_arg(function, input, span)?;
-            Ok(element)
+            require_numeric_arg(function, input, span.clone())?;
+            require_total_result(
+                TotalFunction::Sum,
+                function.as_str(),
+                &element,
+                result,
+                span.into(),
+            )?;
+            Ok(result.clone())
         }
         BuiltinLowering::Regexp(call) => {
             require_builtin_arity_exact(function, arg_types, call.function.arity(), span.clone())?;

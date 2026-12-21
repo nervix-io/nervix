@@ -21,7 +21,7 @@ use super::{
     operation::{Provisioner, ProvisioningError},
     output::{Existing, Output, OutputError},
     wrapped::{
-        Association, AuthorityRecord, Binding, LocalAlgorithm, MAX_DOCUMENT_BYTES,
+        Association, AuthorityKind, AuthorityRecord, Binding, LocalAlgorithm, MAX_DOCUMENT_BYTES,
         MAX_WRAPPED_SECRET_BYTES, Member, WrappedMetadata, WrappedMetadataError, WrappedSecret,
     },
 };
@@ -166,9 +166,9 @@ async fn each_malformed_document_is_refused_with_its_class() {
             },
         ),
         edit(
-            |value| value["authority"]["kind"] = serde_json::json!("vault"),
+            |value| value["authority"]["kind"] = serde_json::json!("pkcs11"),
             WrappedMetadataError::UnsupportedKind {
-                kind: "vault".to_owned(),
+                kind: "pkcs11".to_owned(),
             },
         ),
         edit(
@@ -676,11 +676,11 @@ async fn a_configuration_declares_local_keys_by_name_and_refuses_what_it_cannot_
 
     assert_eq!(
         parse(
-            r#"{"scope": "s", "providers": {"vault-site": {"kind": "vault", "address": "https://vault"}}}"#
+            r#"{"scope": "s", "providers": {"hsm-site": {"kind": "pkcs11", "module": "/usr/lib/hsm.so"}}}"#
         ),
         Some(ProvidersConfigError::UnsupportedKind {
-            provider: "vault-site".to_owned(),
-            kind: "vault".to_owned(),
+            provider: "hsm-site".to_owned(),
+            kind: "pkcs11".to_owned(),
         })
     );
     let refusals = [
@@ -697,6 +697,7 @@ async fn a_configuration_declares_local_keys_by_name_and_refuses_what_it_cannot_
         (
             r#"{"scope": "s", "providers": {"p": {"kind": "local", "keys": {}}}}"#,
             Some(ProvidersConfigError::NoKeys {
+                kind: AuthorityKind::Local,
                 location: ConfigLocation::Provider {
                     name: "p".to_owned(),
                 },
@@ -1190,6 +1191,7 @@ fn a_configuration_refuses_an_invalid_provider_or_key_name_and_says_where() {
     );
     assert_eq!(
         ProvidersConfigError::NoKeys {
+            kind: AuthorityKind::Local,
             location: ConfigLocation::Provider {
                 name: "p".to_owned()
             }

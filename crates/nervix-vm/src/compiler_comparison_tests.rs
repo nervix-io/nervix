@@ -176,7 +176,7 @@ fn nullability_follows_each_test_and_extremum() {
 fn operands_outside_each_signature_are_rejected_when_the_program_is_compiled() {
     let cases = [
         (
-            "input.priority IN (1, 2)",
+            "input.priority IN (CAST::<I64>(1), CAST::<I64>(2))",
             "type_mismatch",
             "IN set element 1 has type Int64, but the operand has type Int32",
         ),
@@ -193,7 +193,7 @@ fn operands_outside_each_signature_are_rejected_when_the_program_is_compiled() {
         (
             "input.small IN (CAST::<U8>(255), CAST::<U8>(300))",
             "invalid_set_element",
-            "IN set element 2 cannot be evaluated: cannot cast value to UInt8",
+            "IN set element 2 cannot be evaluated: CAST number 300 does not fit U8",
         ),
         (
             "input.status IN (PARSE::<I64>('x'))",

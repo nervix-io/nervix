@@ -322,7 +322,7 @@ Feature: Conditional expressions
       "id":"matched" | "result":1
       "id":"unmatched" | "result":-1
       "id":"other" | "result":0
-      "source_id":"unparsable" | cannot cast value to Int64
+      "source_id":"unparsable" | PARSE text 'x' is not an integer
       "source_id":"broken" | invalid regular expression | unclosed group
       """
     And the relay subscription does not receive a payload within "1s"

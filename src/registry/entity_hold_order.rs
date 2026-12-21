@@ -1,14 +1,14 @@
-//! The order in which an alteration's hold closes the relays it holds.
+//! The order in which a hold closes the relays it holds: an alteration's, or a planned move's.
 //!
 //! Layer: decisions.
 //!
-//! - **Owns.** Which relays a hold closes, and which nodes have to drain, before it closes the rest,
-//!   decided from the schedule the domain runs.
-//! - **Depends on.** The vocabulary's schedules, how rows travel through one, and the nodes and
-//!   relays the hold covers.
+//! - **Owns.** Which relays a hold closes, and which nodes or moved units have to drain, before it
+//!   closes the rest, decided from the schedule the domain runs.
+//! - **Depends on.** The vocabulary's schedules, how rows travel through one, and the nodes, units
+//!   and relays the hold covers.
 //! - **Must not know.** How a relay is closed, how a node drains, or which cluster node runs what.
 //!
-//! An alteration holds relays until the nodes it affects hold nothing, and a node empties itself by
+//! A hold keeps relays closed until the nodes it affects hold nothing, and a node empties itself by
 //! delivering what it holds. A node whose rows reach a relay the hold has already closed would wait
 //! for the hold while the hold waits for the node. So the hold closes relays upstream first: each one
 //! after every affected node whose rows reach it has drained. A domain's graph has no loops, so that
@@ -22,12 +22,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use meticulous::OptionExt as _;
-use nervix_models::{DomainSchedule, EntityGateTargets, ModelKind, NodeRef, RelayName};
+use nervix_models::{
+    DomainSchedule, EntityGateTargets, ModelKind, NodeRef, NodeUnitRef, RelayName,
+};
 
 use super::swap_stop_order::RecordFlow;
 
-/// The phases an alteration's hold goes through before it closes everything it holds, first to
-/// last. It has none when no affected node can still deliver into a relay the hold closes.
+/// The phases a hold goes through before it closes everything it holds, first to last. It has
+/// none when no affected node can still deliver into a relay the hold closes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct EntityHoldOrder {
     phases: Vec<EntityHoldPhase>,
@@ -47,7 +49,7 @@ impl EntityHoldPhase {
     }
 
     /// The ingestors this phase suspends, or the nodes whose intake is closed by now, which have to
-    /// drain before the next phase.
+    /// drain before the next phase. A planned move's phase names the units it moves of them.
     pub(crate) fn targets(&self) -> &EntityGateTargets {
         &self.targets
     }
@@ -88,6 +90,89 @@ impl EntityHoldOrder {
             &nodes,
             held,
         ));
+        Self { phases }
+    }
+
+    /// Decides the order for a planned move's hold of the units `moved` names that closes `held`,
+    /// in a domain that runs `existing`.
+    ///
+    /// It drains the nodes `plan` drains for the moved nodes, in the same phases, each narrowed to
+    /// the units the move moves. Two rules keep each phase as narrow as the move's own hold, which
+    /// fences a relay only for the units it moves:
+    ///
+    /// - A relay closes in the phase that drains the first moved node that reads it, never earlier,
+    ///   so a phase closes only relays its own units read, and a relay no phase's node reads closes
+    ///   with the whole hold. Every moved node whose rows reach the relay drains in an earlier phase,
+    ///   since a node drains no sooner than the relays it reads close in `plan`'s order, and no reader
+    ///   of it drains before it closes.
+    /// - The moved ingestors drain first only when their rows reach a relay the move holds. Every
+    ///   other one drains under the whole hold.
+    ///
+    /// The order names only nodes `existing` runs: a node it lacks has delivered nothing, so no
+    /// phase waits for it.
+    pub(crate) fn plan_move(
+        existing: &DomainSchedule,
+        moved: &[NodeUnitRef],
+        held: &[RelayName],
+    ) -> Self {
+        if held.is_empty() {
+            return Self::default();
+        }
+        let flow = RecordFlow::of(existing);
+        let leading = flow.relays_leading_into(held);
+        let mut moved_ingestors = BTreeSet::new();
+        let mut nodes = BTreeSet::new();
+        for unit in moved {
+            if unit.node.kind == ModelKind::Ingestor {
+                moved_ingestors.insert(&unit.node);
+            } else {
+                nodes.insert(&unit.node);
+            }
+        }
+        let mut ingestors = BTreeSet::new();
+        for writer in flow.writers_into(&leading) {
+            if moved_ingestors.contains(writer) {
+                ingestors.insert(writer.clone());
+            }
+        }
+        let mut drained = Vec::new();
+        if !ingestors.is_empty() {
+            drained.push(ingestors);
+        }
+        for phase in Self::upstream_first(&flow, &nodes, held) {
+            drained.push(phase.targets.entities().into_iter().collect());
+        }
+        // Each relay the move holds closes in the first phase that drains a node reading it.
+        let held = held.iter().collect::<BTreeSet<_>>();
+        let mut closes_in = BTreeMap::<&RelayName, usize>::new();
+        for (phase, drains) in drained.iter().enumerate() {
+            for node in drains {
+                for relay in flow.access(node).intake() {
+                    if held.contains(relay) {
+                        closes_in.entry(relay).or_insert(phase);
+                    }
+                }
+            }
+        }
+        let mut phases = Vec::with_capacity(drained.len());
+        for (phase, drains) in drained.iter().enumerate() {
+            let mut relays = Vec::new();
+            for relay in &held {
+                if closes_in.get(*relay) == Some(&phase) {
+                    relays.push((*relay).clone());
+                }
+            }
+            let mut units = Vec::new();
+            for unit in moved {
+                if drains.contains(&unit.node) {
+                    units.push(unit.clone());
+                }
+            }
+            phases.push(EntityHoldPhase {
+                relays,
+                targets: EntityGateTargets::Units(units),
+            });
+        }
         Self { phases }
     }
 

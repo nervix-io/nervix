@@ -41,7 +41,7 @@ server options and their environment variables.
 | `--server <URL>` | | `http://127.0.0.1:47391` | session gRPC endpoint; the scheme selects TLS |
 | `--tls <preferred\|required>` | | `preferred` | `required` refuses to connect over a non-`https` URL |
 | `--tls-ca-cert <PATH>` | | | PEM certificate authority used to verify the server |
-| `--dns-resolver-config <PATH>` | `NERVIX_DNS_RESOLVER_CONFIG` | `/etc/resolv.conf` | resolver configuration for native hostname connections |
+| `--dns-resolver-config <PATH>` | `NERVIX_DNS_RESOLVER_CONFIG` | `/etc/resolv.conf` | resolver configuration for native hostname connections and the key services of `storage-keys metadata` |
 | `--dns-hosts-file <PATH>` | `NERVIX_DNS_HOSTS_FILE` | `/etc/hosts` | hosts file consulted before DNS |
 | `--dns-name-server <ADDRESS:PORT>` | `NERVIX_DNS_NAME_SERVER` | from resolver configuration | replacement name server; repeatable or comma-separated |
 | `--domain <NAME>` | | `default` | domain the session starts in |
@@ -819,16 +819,24 @@ reference.
 nervix-cli storage-keys metadata generate --config providers.json --provider site --key metadata --output metadata.json
 nervix-cli storage-keys metadata wrap --config providers.json --provider site --key metadata --input-file metadata.secret --output metadata.json
 nervix-cli storage-keys metadata rewrap --config providers.json --input metadata.json --provider site --key metadata-2027 --output next.json
+nervix-cli storage-keys metadata generate --config providers.json --provider analytics-google --key projects/acme/locations/europe-west3/keyRings/production/cryptoKeys/ledger-b9 --output metadata.json
 ```
 
 These subcommands prepare a deployment's metadata secret offline: `generate` makes a fresh one,
 `wrap` protects one read from a file, and `rewrap` moves the exact same secret under another
-wrapping key. They work before a Nervix cluster exists and need no license. A key held by Azure
-Key Vault requires network access to Azure and permission to use the configured key.
-Each writes one wrapped document, readable only by its owner, and refuses an existing output unless
-`--replace` is given. Ctrl-C before the document is complete cancels the command with status `130`
-and writes nothing. [Protecting The Metadata Secret](storage-keys.md#protecting-the-metadata-secret)
-describes the providers configuration, the document and every refusal.
+wrapping key: a local key, a HashiCorp Vault Transit key, a key in AWS KMS, a Google Cloud KMS
+CryptoKey or a key held by Azure Key Vault. `--key` names a local, AWS KMS or Azure Key Vault
+provider's key by its name, a Vault provider's Transit key by its name in Vault and a Google Cloud
+KMS provider's CryptoKey by its full resource name. They work before a Nervix cluster exists and
+need no license. A Vault Transit key requires network access to the configured Vault and a token
+whose policy lets it use that key. A key in AWS KMS, Google Cloud KMS or Azure Key Vault requires
+network access to that service and permission to use the configured key; for AWS KMS the CLI takes
+the credentials the AWS SDK's default chain finds. Every host a key service needs resolves through
+the `--dns-*` options. Each writes one wrapped document, readable only by its owner, and refuses an
+existing output unless `--replace` is given. Ctrl-C before the document is complete cancels the
+command with status `130` and writes nothing. [Protecting The Metadata
+Secret](storage-keys.md#protecting-the-metadata-secret) describes the providers configuration, the
+document and every refusal.
 
 ## Shell Completions
 

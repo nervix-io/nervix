@@ -1195,3 +1195,100 @@ Feature: Changing a running parametrizer's partition count
       | 3            | 1             | 4    | 8  | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
       | 1            | 0             | 8    | 4  | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
       | 3            | 1             | 8    | 4  | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+
+  # The snapshot interval is set far beyond the bounds below: a transition retires when its units
+  # announce that they hold nothing outside their partition, never on a check paced by that
+  # interval. Two parametrizers change at once, so two transitions finish together.
+  Scenario Outline: Two finished transitions retire as soon as their units hold nothing outside their partition on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "10m"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (tenant STRING, seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA seen_key (seq I64);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_account SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY tenant_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_tenant_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY account_events SCHEMA event PARAMETRIZED BY by_account;
+      CREATE RELAY unique_account_events SCHEMA event PARAMETRIZED BY by_account;
+      CREATE VHOST edge retire-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO tenant_events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE
+        TO account_events INHERIT ALL PARAMETRIZED BY by_account SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR tenant_seen FROM tenant_events
+        DEDUPLICATE ON SCHEMA seen_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_tenant
+        TO unique_tenant_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR account_seen FROM account_events
+        DEDUPLICATE ON SCHEMA seen_key INHERIT seq MAX TIME 1h PARAMETRIZED BY by_account
+        TO unique_account_events INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "retire-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "retire-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"xi","seq":1}
+      """
+    And http payload is posted to node "node-1" with host "retire-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"eta","seq":1}
+      """
+    Given client "reader" is connected to node "node-1"
+    Then within "30s" client "reader" sees deduplicator "tenant_seen" hold 3 rows
+    And within "30s" client "reader" sees deduplicator "account_seen" hold 3 rows
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      ALTER PARAMETRIZER by_account SET PARTITIONS 8;
+      """
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      partitions: 8
+      partition epoch: 2
+      previous partitions: 4
+      """
+    And within "30s" DESCRIBE PARAMETRIZER "by_account" on node "node-1" contains
+      """
+      partitions: 8
+      partition epoch: 2
+      previous partitions: 4
+      """
+    When http payload is posted to node "node-1" with host "retire-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "retire-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"xi","seq":2}
+      """
+    And http payload is posted to node "node-1" with host "retire-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":3}
+      """
+    And http payload is posted to node "node-1" with host "retire-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"xi","seq":3}
+      """
+    Then within "30s" client "reader" sees deduplicator "tenant_seen" hold 7 rows
+    And within "30s" client "reader" sees deduplicator "account_seen" hold 7 rows
+    And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    And within "30s" DESCRIBE PARAMETRIZER "by_account" on node "node-1" reports no partition transition
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

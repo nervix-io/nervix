@@ -447,10 +447,11 @@ writes into: every relay whose rows it reads, every relay whose materialized sta
 every way it writes rows into one. A node writes along a route, through an error arm of a route,
 through an error arm of its own, which handles what fails before its routes, through an emitter's
 error arm, and along a correlation timeout. The edges data travels in the domain's graph, the search
-that refuses a loop, the order in which a swap stops parts and the relays an alteration holds all
-read that answer, so no decision misses a writer another one counts. It takes every Model apart
-field by field: a new kind, field or clause that names a relay does not compile until the answer
-says what the node does with it.
+that refuses a loop, the order in which a swap stops parts, the relays an alteration or a planned
+move holds, the cluster nodes a planned move asks to hold its rows back, and the nodes a new
+partition epoch replaces all read that answer, so no decision misses a writer another one counts.
+It takes every Model apart field by field: a new kind, field or clause that names a relay does not
+compile until the answer says what the node does with it.
 
 An alteration holds the input relays of the nodes it affects, except a relay that only those nodes
 write into, whichever way they write it. They stop writing once they have drained, and what they
@@ -467,6 +468,14 @@ write into it, so that the second node can drain in its turn. A domain's graph h
 order always exists. When no affected node delivers into a relay the hold closes, the hold closes
 them all at once. Either way, the ingestors it suspends drain before any relay closes ([Transaction
 Quiescence](transaction-quiescence.md)).
+
+A planned move holds the input relays of the units it moves, except a relay that only moved nodes
+write into, whichever way they write it, and holds no relay between two moved nodes. Its hold
+follows the same order, narrowed to the units it moves: a held relay closes in the phase that drains
+the first moved node that reads it, so a phase fences a relay only for moved units, and the moved
+ingestors drain first only when their rows reach a held relay. The order names only nodes the domain
+runs, since a node the change creates has delivered nothing ([Planned Ownership Handoffs And
+Failover](control-plane.md#planned-ownership-handoffs-and-failover)).
 
 An entity swap stops the parts it replaces upstream first. Every part delivers what it holds as it
 stops, with no limit of its own, and the swap holds the input relays of every part it replaces
@@ -719,7 +728,8 @@ Diagnostics](./errors-and-diagnostics.md) owns the error taxonomy and public rep
 
 Each typed node carries its parametrization and schema fingerprint and the state components it may
 own. Each unit carries its scheduled primary, assigned nodes, ownership transition, and guest-state
-generations. State placement and restoration use the node and unit together. Each relay unit has one
+generations; [Execution Units](./partitioned-branches.md#execution-units) lists the units of each
+graph node. State placement and restoration use the node and unit together. Each relay unit has one
 execution owner; its optional materialized state has scheduler-selected replicas. A configured
 listener is different: it runs on every live server node even when its graph node is not the local
 primary. Each executing listener installs its own node-local metric checkpoint writer and restores

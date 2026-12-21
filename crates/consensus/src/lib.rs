@@ -4080,6 +4080,12 @@ impl Observer {
         self.inner.store.inner.command_execution_tx.subscribe()
     }
 
+    /// The applied index of the last publication that changed a domain's mutation lease: a command,
+    /// or another holder, taking, renewing or giving it up. Subscribe before reading the leases.
+    pub fn subscribe_domain_mutations(&self) -> watch::Receiver<u64> {
+        self.inner.store.inner.domain_mutation_tx.subscribe()
+    }
+
     /// The applied index of the last publication that changed what restore staging retention
     /// reads: a domain restore installation, or whether an installing restore still applies.
     /// Subscribe before reading the retention.
@@ -4675,6 +4681,20 @@ impl Proposer {
             .retained_log_size()
             .wait_for_room(self.inner.raft_retention.retained_log_cap_bytes)
             .await;
+    }
+
+    /// Keeps this node from starting an election, its pre-vote included, until
+    /// [`Self::allow_elections`]. A follower whose leader goes silent then keeps following instead
+    /// of campaigning, so a test harness can let a cut-off leader regain its quorum in its own term.
+    #[cfg(feature = "testing")]
+    pub fn withhold_elections(&self) {
+        self.inner.raft.runtime_config().elect(false);
+    }
+
+    /// Lets this node start elections again after [`Self::withhold_elections`].
+    #[cfg(feature = "testing")]
+    pub fn allow_elections(&self) {
+        self.inner.raft.runtime_config().elect(true);
     }
 
     fn applied_response(response: ConsensusResponse) -> error_stack::Result<(), ConsensusError> {
@@ -7397,7 +7417,9 @@ fn apply_consensus_command_at(
         }
         ConsensusCommand::ApplyAutomaticDomainSchedule { fence, change } => {
             if let Err(reason) = validate_domain_mutation(state, change.domain(), None) {
-                return AppliedConsensusCommand::conflict(reason.to_string());
+                return AppliedConsensusCommand::conflict(ConsensusConflict::DomainMutation {
+                    cause: Box::new(reason.current_context().clone()),
+                });
             }
             if context.leader_term != fence.leader_tenure.term {
                 return AppliedConsensusCommand::conflict(

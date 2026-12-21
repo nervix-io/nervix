@@ -246,7 +246,7 @@ fn shuttle_a_burst_of_releases_costs_one_more_read() {
                     .hold_domain_question(
                         DomainQuestion {
                             domain: &asked,
-                            acknowledgements: DomainAcknowledgements::Every,
+                            acknowledgements: Some(DomainAcknowledgements::Every),
                             flush: FlushDemand::None,
                             read: |runtime: &Runtime| {
                                 let status = runtime.domain_drain_status(&asked);

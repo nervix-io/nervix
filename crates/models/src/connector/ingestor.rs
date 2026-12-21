@@ -66,7 +66,12 @@ pub enum IngestorInstancingCapability {
     Instances,
     /// A fixed count, or `INSTANCES PER TRANSPORT PARTITION`: one instance per partition of the
     /// parametrizer its routes parametrize by, with the transport's partitions dealt among them.
-    PerTransportPartition,
+    PerTransportPartition {
+        /// The choices of the entity's options a statement must make to write `INSTANCES PER
+        /// TRANSPORT PARTITION`, such as the domain-owned offsets each instance of a Kafka topic
+        /// keeps for the partitions dealt to it. Empty where every statement can write it.
+        requires: &'static [ChoiceRequirement],
+    },
 }
 
 impl IngestorInstancingCapability {
@@ -74,13 +79,30 @@ impl IngestorInstancingCapability {
         matches!(
             (self, instances),
             (
-                Self::Instances | Self::PerTransportPartition,
+                Self::Instances | Self::PerTransportPartition { .. },
                 IngestorInstances::Count(_)
             ) | (
-                Self::PerTransportPartition,
+                Self::PerTransportPartition { .. },
                 IngestorInstances::PerTransportPartition
             )
         )
+    }
+
+    /// The choices of the entity's options a statement must make to write `instances`: none for a
+    /// fixed count, and what the entity declares for the transport-partition form. A form this
+    /// capability does not permit requires nothing here, because the grammar refuses it.
+    pub const fn requires(self, instances: IngestorInstances) -> &'static [ChoiceRequirement] {
+        match (self, instances) {
+            (
+                Self::PerTransportPartition { requires },
+                IngestorInstances::PerTransportPartition,
+            ) => requires,
+            (
+                Self::Single | Self::Instances | Self::PerTransportPartition { .. },
+                IngestorInstances::Count(_),
+            )
+            | (Self::Single | Self::Instances, IngestorInstances::PerTransportPartition) => &[],
+        }
     }
 }
 
@@ -806,6 +828,57 @@ impl IngestorEntityCapabilities {
             written: WrittenChoice::of(declared.requires, chosen),
         })
     }
+
+    /// The requirement of the instancing form `instances` that a statement of the pair `entity`
+    /// leaves unmet: the option choices the entity declares the form needs written beside it,
+    /// where the statement does not make every one. `chosen` names the choice the statement makes
+    /// for an option, by the option's keywords. A form the entity does not offer is the grammar's
+    /// to refuse, so it has no requirement here.
+    pub fn unmet_instancing(
+        &self,
+        entity: IngestorEntityKind,
+        instances: IngestorInstances,
+        chosen: &dyn Fn(&str) -> Option<&'static str>,
+    ) -> Option<UnmetInstancingRequirement> {
+        let requires = self.instancing.requires(instances);
+        if ChoiceRequirement::all_met(requires, chosen) {
+            return None;
+        }
+        Some(UnmetInstancingRequirement {
+            entity,
+            instances,
+            requires,
+            written: WrittenChoice::of(requires, chosen),
+        })
+    }
+}
+
+/// An instancing form a statement writes without the option choices its entity declares the form
+/// needs written beside it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "checking an instancing form against its entity's declaration is a pure refusal"
+    )
+)]
+#[error(
+    "{entity} ingestors write INSTANCES {instances} only with {required}; the statement writes \
+     {written}",
+    required = ChoiceRequirement::conjunction(.requires),
+    written = WrittenChoice::conjunction(.written)
+)]
+pub struct UnmetInstancingRequirement {
+    /// The pair the statement reads.
+    pub entity: IngestorEntityKind,
+    /// The instancing form the statement writes.
+    pub instances: IngestorInstances,
+    /// Every choice requirement the entity declares for the form, all of which a statement meets.
+    pub requires: &'static [ChoiceRequirement],
+    /// The choice the statement makes for each option a requirement names, in the order the
+    /// requirements name them.
+    pub written: Vec<WrittenChoice>,
 }
 
 /// A delivery mode a statement names without the option choices its entity declares the mode
@@ -854,7 +927,9 @@ pub trait IngestorDeclaration {
     /// Whether this entity's outside system answers its connector at all, and what an answer can
     /// judge. An entity whose transport carries no answer declares [`ExternalAnswers::None`] and,
     /// having nothing to classify, no external outcome; one whose every answer judges a whole
-    /// operation declares [`ExternalAnswers::WholeOperation`] and no record rejection.
+    /// operation declares [`ExternalAnswers::WholeOperation`] and no record rejection; one whose
+    /// statement writes what every answer means declares [`ExternalAnswers::Statement`] and no
+    /// outcome of its own.
     const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
 
     /// Whether this ingestor can honor `quiesce`, as its entity declares.
@@ -873,6 +948,16 @@ pub trait IngestorDeclaration {
     {
         let delivery = self.acknowledgement().kind();
         Self::CAPABILITIES.unmet_delivery(Self::KIND, delivery, &|option| self.chosen(option))
+    }
+
+    /// The requirement of this ingestor's instancing form its statement leaves unmet, as its
+    /// entity declares the form. A body that declares no instances writes no form.
+    fn unmet_instancing(&self) -> Option<UnmetInstancingRequirement>
+    where
+        Self: IngestorEntityBody + IngestorEntityModel + Sized,
+    {
+        let instances = self.instances()?;
+        Self::CAPABILITIES.unmet_instancing(Self::KIND, instances, &|option| self.chosen(option))
     }
 }
 
@@ -1210,6 +1295,16 @@ impl IngestorEntity {
         let delivery = self.acknowledgement().kind();
         kind.capabilities()
             .unmet_delivery(kind, delivery, &|option| self.chosen(option))
+    }
+
+    /// The requirement of this ingestor's instancing form its statement leaves unmet: its entity
+    /// declares option choices the form needs written beside it, and the statement does not make
+    /// every one. A body that declares no instances writes no form.
+    pub fn unmet_instancing(&self) -> Option<UnmetInstancingRequirement> {
+        let kind = self.kind();
+        let instances = self.instances()?;
+        kind.capabilities()
+            .unmet_instancing(kind, instances, &|option| self.chosen(option))
     }
 
     /// The choice this ingestor's statement makes, or holds by default, for the declared option

@@ -38,7 +38,7 @@ Feature: HTTP client TLS resource mounts
           'tls_ca_file' = '{{dev_tls}}/ca.pem'
         };
         CREATE HTTP REQUEST INGESTOR http_notifications
-        FROM http_tls METHOD 'GET' EVERY 1s
+        FROM http_tls METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL

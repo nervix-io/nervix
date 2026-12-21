@@ -181,6 +181,8 @@ impl Runtime {
             processor,
             unit,
             selection,
+            table,
+            where_filter,
             after,
             bounds,
         } = read;
@@ -339,18 +341,39 @@ impl Runtime {
                 state,
             });
         }
+        if let Some(where_filter) = where_filter {
+            let mut page = PublishedPage::build_filtered(
+                &executor,
+                page::PublishedPageRequest {
+                    branches: opened,
+                    plan,
+                    table,
+                    now,
+                    after,
+                    bounds,
+                    memory,
+                },
+                where_filter,
+            )
+            .await?;
+            page.partition_catalog = partition_catalog;
+            return Ok(page);
+        }
         executor
             .run(
                 CpuForm::Behind(CpuSemaphore::Control),
                 memory,
                 move |memory, cancellation| {
                     let mut page = PublishedPage::build(
-                        opened,
-                        plan,
-                        now,
-                        after,
-                        bounds,
-                        memory,
+                        page::PublishedPageRequest {
+                            branches: opened,
+                            plan,
+                            table,
+                            now,
+                            after,
+                            bounds,
+                            memory,
+                        },
                         cancellation,
                     )?;
                     page.partition_catalog = partition_catalog;
@@ -369,14 +392,10 @@ pub(super) async fn open_sealed_window(
     generation: StdArc<Generation<Option<WindowPublishedSnapshot>>>,
     schemas: WindowSnapshotSchemas<'_>,
 ) -> ReadResult<AdmittedWindowSnapshot> {
-    let (generation, admitted) = WindowCheckpointLayout::open_owned(
-        executor,
-        generation,
-        sealed_publication,
-        WindowSnapshotLifetime::Recorded,
-    )
-    .await
-    .map_err(unopened_window)?;
+    let (generation, admitted) =
+        WindowCheckpointLayout::open_owned(executor, generation, sealed_publication)
+            .await
+            .map_err(unopened_window)?;
     let admitted = admitted.ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
     let payload = sealed_publication(&generation)
         .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;

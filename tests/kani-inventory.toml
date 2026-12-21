@@ -55,6 +55,42 @@ timeout_seconds = 45
 witnesses = 3
 
 [[proof]]
+assumptions = "none: a branch's lifetime and the published state's lifetime are each any u64 or none, the incarnations a parametrizer partition numbers in the order its branches begin, or unparametrized work and state that names no lifetime"
+bound = "every pair of Option<u64> lifetimes"
+harness = "lifetime::kani_proofs::a_branch_continues_only_from_its_own_lifetime"
+id = "branch-lifetime-own"
+invariant = "a branch continues from published state, as it opens its state and once its partition has just created it, exactly when its own lifetime published the state: both name the same incarnation or neither names one"
+package = "nervix-branches"
+solver = "cadical"
+source = "crates/branches/src/lifetime/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
+assumptions = "none: a branch's lifetime and the published state's lifetime are each any u64 or none, the incarnations a parametrizer partition numbers in the order its branches begin, or unparametrized work and state that names no lifetime"
+bound = "every pair of Option<u64> lifetimes, compared widened to u128 by the reference"
+harness = "lifetime::kani_proofs::a_later_lifetimes_state_is_left_and_every_other_withdrawn"
+id = "branch-lifetime-order"
+invariant = "opening and removing a branch leave state exactly when a later incarnation of its key published it, and both withdraw the state of every incarnation that is neither the branch's own nor a later one, an earlier one included; a removal withdraws the branch's own state"
+package = "nervix-branches"
+solver = "cadical"
+source = "crates/branches/src/lifetime/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 5
+
+[[proof]]
+assumptions = "none: a branch's lifetime and the published state's lifetime are each any u64 or none, the incarnations a parametrizer partition numbers in the order its branches begin, or unparametrized work and state that names no lifetime"
+bound = "every pair of Option<u64> lifetimes"
+harness = "lifetime::kani_proofs::a_created_branch_withdraws_every_other_lifetimes_state"
+id = "branch-lifetime-creation"
+invariant = "a branch its partition has just created withdraws the state of every lifetime other than its own, a later incarnation included, and never leaves any"
+package = "nervix-branches"
+solver = "cadical"
+source = "crates/branches/src/lifetime/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 3
+
+[[proof]]
 assumptions = "any valid buffer after at most two earlier writes, without a refusal; the new chunk fits"
 bound = "an arbitrary prefix of 0 to 8 bytes, an arbitrary chunk of 0 to 4 bytes, and a limit of 1 to 12 bytes"
 harness = "kani_proofs::a_fitting_write_appends_the_whole_chunk"
@@ -341,3 +377,111 @@ solver = "cadical"
 source = "crates/relay-channel/src/budget/slots/kani_proofs.rs"
 timeout_seconds = 45
 witnesses = 2
+
+[[proof]]
+assumptions = "none: every F64 bit pattern"
+bound = "all u64 bit patterns read as F64, against the U8 range"
+harness = "conversion::numbers::kani_proofs::f64_whole_numbers_inside_the_u8_range"
+id = "conversion-float-whole-u8"
+invariant = "an F64 converts to U8 exactly when its bits name a whole number inside the U8 range, to that exact integer; a fraction, NaN, an infinity or a whole number outside the range fails and leaves zero"
+package = "nervix-vm"
+solver = "cadical"
+source = "crates/nervix-vm/src/conversion/numbers/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 7
+
+[[proof]]
+assumptions = "none: every F64 bit pattern"
+bound = "all u64 bit patterns read as F64, against the I8 range"
+harness = "conversion::numbers::kani_proofs::f64_whole_numbers_inside_the_i8_range"
+id = "conversion-float-whole-i8"
+invariant = "an F64 converts to I8 exactly when its bits name a whole number inside the I8 range, to that exact integer; a fraction, NaN, an infinity or a whole number outside the range fails and leaves zero"
+package = "nervix-vm"
+solver = "cadical"
+source = "crates/nervix-vm/src/conversion/numbers/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 7
+
+[[proof]]
+assumptions = "none: every F64 bit pattern"
+bound = "all u64 bit patterns read as F64, against the U16 range"
+harness = "conversion::numbers::kani_proofs::f64_whole_numbers_inside_the_u16_range"
+id = "conversion-float-whole-u16"
+invariant = "an F64 converts to U16 exactly when its bits name a whole number inside the U16 range, to that exact integer; a fraction, NaN, an infinity or a whole number outside the range fails and leaves zero"
+package = "nervix-vm"
+solver = "cadical"
+source = "crates/nervix-vm/src/conversion/numbers/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 7
+
+[[proof]]
+assumptions = "none: every F64 bit pattern"
+bound = "all u64 bit patterns read as F64, against the I16 range"
+harness = "conversion::numbers::kani_proofs::f64_whole_numbers_inside_the_i16_range"
+id = "conversion-float-whole-i16"
+invariant = "an F64 converts to I16 exactly when its bits name a whole number inside the I16 range, to that exact integer; a fraction, NaN, an infinity or a whole number outside the range fails and leaves zero"
+package = "nervix-vm"
+solver = "cadical"
+source = "crates/nervix-vm/src/conversion/numbers/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 7
+
+[[proof]]
+assumptions = "none: every F64 bit pattern"
+bound = "all u64 bit patterns read as F64, against the U32 range"
+harness = "conversion::numbers::kani_proofs::f64_whole_numbers_inside_the_u32_range"
+id = "conversion-float-whole-u32"
+invariant = "an F64 converts to U32 exactly when its bits name a whole number inside the U32 range, to that exact integer; a fraction, NaN, an infinity or a whole number outside the range fails and leaves zero"
+package = "nervix-vm"
+solver = "cadical"
+source = "crates/nervix-vm/src/conversion/numbers/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 7
+
+[[proof]]
+assumptions = "none: every F64 bit pattern"
+bound = "all u64 bit patterns read as F64, against the I32 range"
+harness = "conversion::numbers::kani_proofs::f64_whole_numbers_inside_the_i32_range"
+id = "conversion-float-whole-i32"
+invariant = "an F64 converts to I32 exactly when its bits name a whole number inside the I32 range, to that exact integer; a fraction, NaN, an infinity or a whole number outside the range fails and leaves zero"
+package = "nervix-vm"
+solver = "cadical"
+source = "crates/nervix-vm/src/conversion/numbers/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 7
+
+[[proof]]
+assumptions = "none: every F64 bit pattern"
+bound = "all u64 bit patterns read as F64, against the U64 range"
+harness = "conversion::numbers::kani_proofs::f64_whole_numbers_inside_the_u64_range"
+id = "conversion-float-whole-u64"
+invariant = "an F64 converts to U64 exactly when its bits name a whole number inside the U64 range, to that exact integer; a fraction, NaN, an infinity or a whole number outside the range fails and leaves zero"
+package = "nervix-vm"
+solver = "cadical"
+source = "crates/nervix-vm/src/conversion/numbers/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 7
+
+[[proof]]
+assumptions = "none: every F64 bit pattern"
+bound = "all u64 bit patterns read as F64, against the I64 range"
+harness = "conversion::numbers::kani_proofs::f64_whole_numbers_inside_the_i64_range"
+id = "conversion-float-whole-i64"
+invariant = "an F64 converts to I64 exactly when its bits name a whole number inside the I64 range, to that exact integer; a fraction, NaN, an infinity or a whole number outside the range fails and leaves zero"
+package = "nervix-vm"
+solver = "cadical"
+source = "crates/nervix-vm/src/conversion/numbers/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 7
+
+[[proof]]
+assumptions = "none: every F64 bit pattern"
+bound = "all u64 bit patterns read as F64"
+harness = "conversion::numbers::kani_proofs::f64_narrows_to_an_f32_inside_its_range"
+id = "conversion-float-narrowing"
+invariant = "an F64 fails to narrow to F32 exactly when it is finite with a magnitude from halfway between the largest F32 and 2^128 upward, or nonzero with a magnitude of at most 2^-150; any other value narrows keeping its sign, NaN as NaN, and finite and nonzero where the input is"
+package = "nervix-vm"
+solver = "cadical"
+source = "crates/nervix-vm/src/conversion/numbers/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6

@@ -1,4 +1,4 @@
-//! The endpoint ingestor: the one request-scoped ingestor, which the node's own HTTP listener feeds.
+//! Request-scoped HTTP and WebSocket ingestors, fed by the node's listeners.
 //!
 //! Layer: data plane.
 //!
@@ -117,9 +117,9 @@ impl EndpointIntake {
     /// Binds every route to `intake`, so the requests arriving on it enter the host.
     fn bind(&mut self, intake: EndpointIngestBinding) -> EndpointBinding<EndpointIngestBinding> {
         let identity = DomainNodeRef::node_in(
-            intake.domain.clone(),
+            intake.intake.context.domain.clone(),
             ModelKind::Ingestor,
-            intake.ingestor.clone(),
+            intake.intake.context.ingestor.clone(),
         );
         let binding =
             self.runtime
@@ -511,6 +511,8 @@ pub(super) mod tests {
             .intake()
             .as_deref()
             .assured("the fixture starts its endpoint ingestor")
+            .intake
+            .context
             .output_routes
             .clone();
         let probe = RouteReferences {

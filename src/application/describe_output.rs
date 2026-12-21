@@ -15,7 +15,10 @@
     )
 )]
 
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use ahash::HashSet;
 use arch_into::ArchInto;
@@ -31,12 +34,16 @@ use nervix_models::{
     CreateReorderer, CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, ErrorArms,
     FieldPath, HeaderModel, HttpBodyReading, IcebergTableEmitter, IngestTimestampSource,
     IngestorEntity, IngestorInput, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model,
-    ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementName,
-    PlacementPolicy, ProcessorInputs, ProcessorOutputs, RequestedResourceVersion,
-    ResourceDescription, ResourceEntryContent, ResourceManifestEntry, ResourceUsage,
-    ResourceVersionEntries, Unit, UnitKind, WasmUnitStateInspection, expression_to_plexus,
+    ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef,
+    OwnershipStateComponent, PlacementName, PlacementPolicy, ProcessorInputs, ProcessorOutputs,
+    RequestedResourceVersion, ResourceDescription, ResourceEntryContent, ResourceManifestEntry,
+    ResourceUsage, ResourceVersionEntries, Unit, UnitKind, WasmUnitStateInspection,
+    expression_to_plexus,
 };
-use nervix_vm::window::{WindowAggregateDemand, WindowAggregateProgram, WindowArguments};
+use nervix_vm::window::{
+    WindowAggregateDemand, WindowAggregateFunction, WindowAggregateInvocation,
+    WindowAggregateProgram, WindowArguments,
+};
 use sorted_vec::SortedSet;
 
 use crate::{
@@ -925,6 +932,17 @@ fn format_expression_list(expressions: &[nervix_models::Expression]) -> String {
         .join(", ")
 }
 
+/// The `persistent state:` and `replicated state:` lines a processor's `DESCRIBE` writes for
+/// `state`, the state its branches keep: whether the owner saves it and its replicas copy it, as
+/// the declaration of each kind's state says.
+fn format_state_replication_lines(state: OwnershipStateComponent) -> [String; 2] {
+    let replicated = state.replication().is_replicated();
+    [
+        format!("persistent state: {replicated}"),
+        format!("replicated state: {replicated}"),
+    ]
+}
+
 pub(in crate::application) fn format_deduplicator_describe_output(
     name: impl Into<ModelName>,
     deduplicator: &CreateDeduplicator,
@@ -951,8 +969,11 @@ pub(in crate::application) fn format_deduplicator_describe_output(
             }
         ),
         "branch-local: true".to_string(),
-        "persistent state: true".to_string(),
-        "replicated state: true".to_string(),
+    ]);
+    lines.extend(format_state_replication_lines(
+        OwnershipStateComponent::Deduplicator,
+    ));
+    lines.extend([
         "state structures: 1".to_string(),
         "structure 0:".to_string(),
         "  function: DEDUPLICATE_ON".to_string(),
@@ -1072,11 +1093,10 @@ pub(in crate::application) fn format_correlator_describe_output(
             format_correlation_timeout_action(&correlator.timeout_policy.right)
         ),
         "branch-local: true".to_string(),
-        // The records a correlator holds live only in its running branch tasks: no snapshot
-        // persists them and no replica copies them.
-        "persistent state: false".to_string(),
-        "replicated state: false".to_string(),
     ]);
+    lines.extend(format_state_replication_lines(
+        OwnershipStateComponent::CorrelatorRecords,
+    ));
     lines.extend(format_error_arm_lines("", &correlator.error_arms)?);
     lines.extend(format_processor_output_lines(&correlator.output_routes)?);
     append_entity_label_lines(&mut lines, &correlator.labels);
@@ -1117,11 +1137,10 @@ pub(in crate::application) fn format_reorderer_describe_output(
             }
         ),
         "branch-local: true".to_string(),
-        // The rows a reorderer holds live only in its running branch tasks: no snapshot persists
-        // them and no replica copies them.
-        "persistent state: false".to_string(),
-        "replicated state: false".to_string(),
     ]);
+    lines.extend(format_state_replication_lines(
+        OwnershipStateComponent::ReordererRows,
+    ));
     lines.extend(format_error_arm_lines("", &reorderer.error_arms)?);
     lines.extend(format_processor_output_lines(&reorderer.output_routes)?);
     append_entity_label_lines(&mut lines, &reorderer.labels);
@@ -1345,8 +1364,9 @@ pub(in crate::application) fn format_window_processor_describe_output(
     lines.extend(format_error_arm_lines("", &processor.error_arms)?);
     lines.extend(format_processor_output_lines(&processor.output_routes)?);
     let references = aggregate.demand_reference_counts();
+    let chosen = ChosenFunctionNames::of(&aggregate.invocations());
     for demand in aggregate.demands() {
-        lines.extend(format_window_aggregate_demand(demand, &references));
+        lines.extend(format_window_aggregate_demand(demand, &references, &chosen));
     }
     append_entity_label_lines(&mut lines, &processor.labels);
     Ok(lines.join("\n"))
@@ -1391,9 +1411,10 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
         ),
         "flush: guest-controlled".to_string(),
         "branch-local: true".to_string(),
-        "persistent state: true".to_string(),
-        "replicated state: true".to_string(),
     ]);
+    lines.extend(format_state_replication_lines(
+        OwnershipStateComponent::WasmProcessor,
+    ));
     lines.extend(format_error_arm_lines("", &processor.error_arms)?);
     lines.extend(format_processor_output_lines(&processor.output_routes)?);
     // The summary of each unit's lifetimes and counts; `SHOW WASM PROCESSOR ... STATE` pages the
@@ -1505,18 +1526,11 @@ pub(in crate::application) fn format_resource_usage_lines(usages: &[ResourceUsag
 fn format_window_aggregate_demand(
     demand: &WindowAggregateDemand,
     references: &[usize],
+    chosen: &ChosenFunctionNames,
 ) -> Vec<String> {
     let mut lines = vec![
         format!("structure {}:", demand.id),
-        format!(
-            "  functions: {}",
-            demand
-                .functions
-                .iter()
-                .map(|function| function.plexus_name())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        format!("  functions: {}", chosen.functions(demand).join(", ")),
         format!("  storage: {}", demand.storage.plexus_name()),
         format!(
             "  references: {}",
@@ -1545,6 +1559,49 @@ fn format_window_aggregate_demand(
         ));
     }
     lines
+}
+
+/// The written names of a window's `SUM` and `AVG` calls with the result type each settled on,
+/// such as `SUM::<I64>`, by the structure that answers them and then by function.
+struct ChosenFunctionNames {
+    by_structure: BTreeMap<usize, BTreeMap<WindowAggregateFunction, BTreeSet<String>>>,
+}
+
+impl ChosenFunctionNames {
+    fn of(invocations: &[&WindowAggregateInvocation]) -> Self {
+        let mut by_structure: BTreeMap<_, BTreeMap<_, BTreeSet<_>>> = BTreeMap::new();
+        for invocation in invocations {
+            if invocation.result_type.is_none() {
+                continue;
+            }
+            by_structure
+                .entry(invocation.demand_id)
+                .or_default()
+                .entry(invocation.function)
+                .or_default()
+                .insert(invocation.plexus_name());
+        }
+        Self { by_structure }
+    }
+
+    /// The functions a structure serves, in its order: each `SUM` and `AVG` once for every result
+    /// type its calls settled on, in name order, such as `SUM::<I64>, SUM::<U16>`, and every other
+    /// function by name.
+    fn functions(&self, demand: &WindowAggregateDemand) -> Vec<String> {
+        let by_function = self.by_structure.get(&demand.id);
+        let mut functions = Vec::with_capacity(demand.functions.len());
+        for function in demand.functions.iter() {
+            let names = match by_function {
+                Some(by_function) => by_function.get(function),
+                None => None,
+            };
+            match names {
+                Some(names) => functions.extend(names.iter().cloned()),
+                None => functions.push(function.plexus_name().to_string()),
+            }
+        }
+        functions
+    }
 }
 
 fn format_window_aggregate_input(expr: &nervix_vm::program::Expr) -> String {

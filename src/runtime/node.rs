@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** The `Runtime` handle and the single `Arc` of node state behind it.
+//! - **Owns.** The `Runtime` handle, the single `Arc` of node state behind it, and the weak handle
+//!   an owner inside that state keeps instead of a `Runtime`.
 //! - **Depends on.** Every subsystem whose state the node holds.
 //! - **Must not know.** How any of that state is used; the subsystems own their own behaviour.
 
@@ -11,16 +12,43 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use nervix_primitives::sync::StdWeak;
+
 use super::*;
 
 pub const DEFAULT_TEMP_DIR: &str = "/tmp";
 
 /// The handle every task, ingestor, emitter, and connector carries. It is one `Arc` over the
 /// node's state, so passing the runtime into a spawned task costs a single refcount rather than
-/// one per piece of state the node owns.
+/// one per piece of state the node owns. It is the standard `Arc` because an owner the node's state
+/// itself holds refers back to it weakly, through a [`WeakRuntime`].
 #[derive(Clone)]
 pub struct Runtime {
-    pub(in crate::runtime) inner: Arc<RuntimeInner>,
+    pub(in crate::runtime) inner: StdArc<RuntimeInner>,
+}
+
+impl Runtime {
+    /// A handle to this runtime that does not keep the node's state alive.
+    pub(in crate::runtime) fn downgrade(&self) -> WeakRuntime {
+        WeakRuntime {
+            inner: StdArc::downgrade(&self.inner),
+        }
+    }
+}
+
+/// A runtime handle that does not keep the node's state alive. An owner the node's state holds, such
+/// as the holdings publication of a partition owner in transition, keeps one instead of a `Runtime`:
+/// a strong handle there would be a cycle, and the node's state, its database included, would
+/// outlive the node.
+pub(in crate::runtime) struct WeakRuntime {
+    inner: StdWeak<RuntimeInner>,
+}
+
+impl WeakRuntime {
+    /// The runtime, unless the node's state has ended.
+    pub(in crate::runtime) fn upgrade(&self) -> Option<Runtime> {
+        self.inner.upgrade().map(|inner| Runtime { inner })
+    }
 }
 
 /// Everything one Nervix node owns for as long as it runs. These fields are reached only through
@@ -126,6 +154,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// it or the domain starts again.
     pub(in crate::runtime) stop_ledgers:
         DashMap<DomainName, domain_stop::StopLedgerEntry, RandomState>,
+    /// Announces every change of `stop_ledgers`, so a node that owes its stop's owner a report
+    /// answers as soon as its teardown ended.
+    pub(in crate::runtime) stop_ledgers_changed: Notify,
     /// What this node discarded for each domain when it destroyed the entities a revision
     /// dropped, kept until the change's coordinator collects it or the domain's execution ends.
     pub(in crate::runtime) drop_ledgers:

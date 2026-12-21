@@ -75,13 +75,17 @@ pub(super) enum MetadataCommand {
 /// The configuration, the key a command wraps under, and where its document goes.
 #[derive(Args, Debug, Clone)]
 pub(super) struct Target {
-    /// The providers configuration with the deployment scope and its local or Azure Key Vault keys
+    /// The providers configuration: the deployment's scope and its local, Vault or Azure Key Vault
+    /// providers
     #[arg(long)]
     config: PathBuf,
     /// The provider of the key to wrap under
     #[arg(long, value_parser = Name::new)]
     provider: Name,
-    /// The key to wrap under, by its name in the provider
+    /// The key to wrap under: its name in a local, AWS KMS or Azure Key Vault provider, the Transit
+    /// key's name in a Vault provider, or the CryptoKey's full resource name,
+    /// projects/PROJECT/locations/LOCATION/keyRings/KEY_RING/cryptoKeys/KEY, in a Google Cloud KMS
+    /// provider
     #[arg(long, value_parser = Name::new)]
     key: Name,
     /// Where the wrapped document is written, readable only by its owner
@@ -230,8 +234,12 @@ pub(super) async fn run(command: StorageKeysCommand, dns: DnsConfiguration) -> R
         return RunEnd::Failed;
     }
     let association = document.association();
+    let version = match document.wrapped().version() {
+        Some(version) => format!(", version {}", version.as_str()),
+        None => String::new(),
+    };
     println!(
-        "{}: {} for scope {:?}, wrapped under {} ({})",
+        "{}: {} for scope {:?}, wrapped under {} ({}){version}",
         output.path().display(),
         command.done(),
         association.scope().as_str(),

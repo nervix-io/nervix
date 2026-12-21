@@ -295,7 +295,9 @@ checklists.
   path does not perform.
 - Every failed external answer has one [connector outcome](docs/src/connector-contract.md#failure-and-observation):
   record rejection, transient failure or misconfiguration. Classify at the transport boundary
-  from the entity's declared table. Preserve typed codes and declare any required text match.
+  from the entity's declared table, or, where the entity declares that its statement writes the
+  table, as HTTP's `ON RESPONSE` arms do, from the statement's arms alone, with no fixed table or
+  fallback beside them. Preserve typed codes and declare any required text match.
   Use the contract's [typed local rejection helpers](docs/src/connector-contract.md#typed-local-rejections)
   before sending a record the connector cannot publish.
 - Route [back-off hints](docs/src/connector-contract.md#back-off-hints) through the shared parser
@@ -564,6 +566,13 @@ own contract.
   frequency or disposal.
 - Parametrizer partition ownership, branch membership publication, branch-owned parts and the
   partition invariant. [Branch-Owned Runtime](docs/src/branch-owned-runtime.md)
+- Partition declarations and the partition seed, execution units and the schedule of each unit,
+  inherited Kafka and Pulsar partitions and their grouping, ingestor and emitter instances, record
+  keys and destination partitions, hop correspondence classes, partition epochs, key catalogs and
+  claims, and their failures, guarantees, limits and observability.
+  [Partitioned Branches](docs/src/partitioned-branches.md) How claims publish, wait and recover
+  belongs in [Data-Plane Concurrency](docs/src/data-plane-concurrency.md#partition-transitions-and-key-claims),
+  and placement statements in [Placement Policies](docs/src/placement.md).
 - Expression lowering, semantic catalog and registration, type and sensitivity checking, constant
   folding and expression sharing, compiled programs and prepared artifacts, runtime bridge and
   context, scalar operands, selected-row conditionals, row and batch errors, kernel selection
@@ -845,6 +854,36 @@ examples and ports or migrations never justify an inversion. If a task appears t
 stop before writing it and report to the human directing the session. Record existing inversions
 as ClickUp defects against their repair tasks. Never extend, copy, re-create or cite them as
 precedent.
+
+### Partitioned branches
+
+[Partitioned Branches](docs/src/partitioned-branches.md) owns the partition model.
+
+- The partition count belongs to the parametrizer, so every graph node it divides has the same
+  partitions and partition `p` lines up end to end. Every parametrizer has a count, and one
+  partition is the shape `PARTITIONS 1` writes: it runs as the `Single` unit unparametrized work
+  uses, with no second Model, plan or path.
+- A direct parametrizer places a key by its fingerprint's partition seed. The key-to-partition
+  function of an inherited parametrizer belongs to its external producer: only a transport whose
+  partitions Nervix observes, Kafka and Pulsar, constructs its keys, never a reingestor or a
+  transport without partitions. No route expression chooses a partition.
+- Schedulable state is keyed by execution unit. Every state placement, schedule entry, replication
+  route, handoff, backup section and restore destination names its unit, and branch-local state is
+  never placed, replicated or captured once for a whole graph node.
+- A placement policy applies to a hop only through that hop's unit correspondence class, validated
+  on the winning policy and again on every candidate graph. A domain has no default placement; a
+  `DOMAIN WIDE` rule is an ordinary ranked rule.
+- A broker emitter writes a record key only through `KEY <expression>`. Nothing derives a record
+  key from the branch key: there is no `KEY FROM BRANCH` and no implicit key. `PARTITION FROM
+  BRANCH` selects the destination partition only.
+- A partition count changes only by beginning a partition epoch. In a running domain a key's state
+  reaches another partition only through a per-key claim from the one unit that may hold the key
+  outside its partition, and `ALTER PARAMETRIZER … SET PARTITIONS` is refused until the transition
+  retires. No count change rebuilds the domain.
+- Unqualified, *partition* names a parametrizer partition in Models, statements, messages, metrics
+  and documentation. An external system's own partition is always qualified: a *transport
+  partition*, as in `INSTANCES PER TRANSPORT PARTITION`, or an external partition. *Shard* names
+  an external unit Nervix does not observe, and never a Nervix partition.
 
 ### Materialized state
 
@@ -1305,9 +1344,16 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
 - Set every embedded-library bound, deadline, capacity and pool explicitly from a setting,
   derivation or fixed contract, including HTTP, gRPC, WebSocket, consensus, databases, WASM,
   ONNX and connector drivers. Review catches omitted options.
+- An embedded library's own default at the pinned release is the default of the Nervix value
+  that replaces it: copy it, rule and all, citing the release and the library's name for it.
+  That copy is not a hidden tunable. A setting that exists stays configurable; only its default
+  moves into Nervix. Depart from the library's default only for how Nervix drives the library on
+  one path, such as the interconnect, never for ingestors or emitters. A dependency upgrade that
+  moves a library default revises every Nervix default copied from it in the same change.
 - Declare fixed constants with `nervix::constant(fixed, reason = "...")` under
-  `cfg_attr(nervix_lint, ...)`. Name the wire format, RFC, persisted layout, ABI or invariant
-  that fixes the value. Use the maintained implementation's typed constant where it defines one.
+  `cfg_attr(nervix_lint, ...)`. Name the wire format, RFC, persisted layout, ABI, invariant or
+  adopted library default that fixes the value. Use the maintained implementation's typed
+  constant where it defines one.
   Cite the specification or owning chapter and add the contract there when needed.
 - The connector epic owns external-system-dependent values as Plexus clauses or declared client
   keys. Node settings own host policy.

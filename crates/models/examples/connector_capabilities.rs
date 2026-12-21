@@ -21,7 +21,7 @@ use nervix_models::{
     EmitterEntityCapabilities, EmitterEntityKind, EmitterInstancingCapability,
     EmitterReferenceKind, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
     HeaderModel, IngestorDrive, IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, LostInFlightAction,
+    IngestorInstances, IngestorReferenceKind, LocatorDeclaration, LocatorName, LostInFlightAction,
     LostInFlightDeclaration, LostInFlightTransports, OmittedDeadline, OptionDeclaration,
     OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch,
     RateLimitDeclaration, RateLimitHandling, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
@@ -102,6 +102,7 @@ fn option_value(value: OptionValue) -> String {
         OptionValue::Client(connector) => format!("{connector} client"),
         OptionValue::Clause => "composed clause".to_owned(),
         OptionValue::Size => "byte size".to_owned(),
+        OptionValue::ResponseArms => "ordered status arms ending with ANY".to_owned(),
     }
 }
 
@@ -247,9 +248,15 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         kind.phrase(),
         option_template(declared_options),
     );
+    // The transport-partition form names the choices it requires, as a mode does.
+    let instancing = format!(
+        "{}{}",
+        instancing.as_ref(),
+        requirements(instancing.requires(IngestorInstances::PerTransportPartition))
+    );
     json!({
         "entity": kind.phrase(), "connector": kind.connector().keyword(), "events": events,
-        "instancing": instancing.as_ref(), "external_partitions": external_partitions,
+        "instancing": instancing, "external_partitions": external_partitions,
         "payload": payload,
         "reference": reference, "client": client, "locator": locators(&declared_locators),
         "options": options,
@@ -376,6 +383,9 @@ fn buffer_bound(bound: BufferBound) -> String {
              refused again"
         }
         BufferOverflow::FailPoll => "when exceeded, fails the poll; the next poll reads again",
+        BufferOverflow::OmitPayload => {
+            "when exceeded, the error reaches its arms without a payload"
+        }
         BufferOverflow::RejectValue => {
             "when exceeded, ends the payload at that value as a decode rejection; the values \
              before it stay sent and nothing after it is read"

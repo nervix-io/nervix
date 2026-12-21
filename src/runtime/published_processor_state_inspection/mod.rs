@@ -42,15 +42,19 @@ use super::{
     processor_state_inspection::{
         PageReply, ProcessorStatePage, ProcessorStatePageBounds, ProcessorStatePageError,
         ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateRun,
-        ProcessorStateSectionColumns, ProcessorStateSelection, ReplyMemory, extend_runs,
-        held_row_bytes, memory as page_memory, payload_columns, timestamp_column,
+        ProcessorStateSectionColumns, ProcessorStateSelection, ProcessorStateTableFilter,
+        ReplyMemory, extend_runs, held_row_bytes, map_processor_filter_error,
+        memory as page_memory, payload_columns, timestamp_column,
     },
     published_generation::Generation,
     state_memory::{StateMemoryMeasure, slots as state_slots},
+    state_table_filter::{
+        STATE_TABLE_FILTER_CHUNK_ROWS, project_runtime_rows_column, typed_array_from_arrow,
+    },
     window_state::{
         AdmittedWindowSnapshot, WindowAccumulatorSnapshot, WindowProcessorStateSnapshot,
-        WindowPublishedSnapshot, WindowSnapshotError, WindowSnapshotLifetime,
-        WindowSnapshotSchemas, decode_window_processor_layout, layout::WindowCheckpointLayout,
+        WindowPublishedSnapshot, WindowSnapshotError, WindowSnapshotSchemas,
+        decode_window_processor_layout, layout::WindowCheckpointLayout,
     },
     window_state_charge::WindowStateCharge,
 };
@@ -59,6 +63,9 @@ mod capture;
 mod columns;
 mod page;
 mod window;
+
+#[cfg(test)]
+use page::PublishedPageRequest;
 
 #[cfg(test)]
 mod cost_tests;
@@ -216,6 +223,7 @@ struct PublishedPage {
     headers: Vec<HeaderRow>,
     structures: Vec<StructureRow>,
     runs: Vec<ProcessorStateRun>,
+    examined_offsets: Vec<u64>,
     /// The bounded Arrow buffers of the selected rows and their metadata.
     column_bytes: u64,
     memory: Reservation,

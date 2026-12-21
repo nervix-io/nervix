@@ -218,6 +218,7 @@ async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
         commands,
         delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+        continued_window: false,
     };
 
     drop(entry);
@@ -266,6 +267,7 @@ async fn waiting_branch_task_for_test(
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            continued_window: false,
         },
         has_ended,
     )
@@ -720,6 +722,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            continued_window: false,
         }),
     );
 
@@ -792,6 +795,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            continued_window: false,
         }),
     );
     let domain_clock = runtime
@@ -1631,5 +1635,200 @@ mod beside_a_waiting_batch {
         );
         filled.release().await;
         fixture.end().await;
+    }
+}
+
+#[cfg(feature = "testing")]
+mod waiting_for_required_state {
+    //! A real junction branch whose messages wait on a `REQUIRED WAIT` dependency that no node
+    //! holds, with every read of that state slowed by the test. The seam that slows the reads
+    //! exists in the testing build.
+
+    use nervix_models::{
+        DiscardedWorkKind, DomainNodeRef, MaterializedStateDependency, MaterializedStatePolicy,
+    };
+
+    use super::*;
+    use crate::runtime_ack::{AckCompletion, AckOutcome};
+
+    /// How long a test waits for something the branch must do now.
+    const PROMPTLY: Duration = Duration::from_secs(10);
+    /// A read that does not return before the test ends.
+    const NEVER: Duration = Duration::from_secs(3600);
+
+    struct WaitingBranch {
+        runtime: Runtime,
+        domain: DomainName,
+        junction: ModelName,
+        input: RelayName,
+        task: ProcessorBranchTask,
+    }
+
+    impl WaitingBranch {
+        async fn start() -> Self {
+            let runtime = Runtime::default();
+            let domain = domain("default");
+            install_unpaced_test_domain(&runtime, &domain);
+            let junction = named::<ModelName>("resolve");
+            let input = named::<RelayName>("incoming");
+            let settings = named::<RelayName>("settings");
+            publish_state_identity(&runtime, &domain, ModelKind::Relay, &settings);
+            let mut template = junction_branch_template(junction.as_str(), input.as_str());
+            template
+                .processors
+                .get_mut(&junction)
+                .expect("the junction fixture declares its processor")
+                .materialized_state = vec![MaterializedStateDependency {
+                relay: settings.clone(),
+                policy: MaterializedStatePolicy::RequiredWait,
+            }];
+            let setting = test_schema(&[("limit_value", ParseAsType::I64)]);
+            let routing = runtime
+                .inner
+                .domain_routings
+                .get(&domain)
+                .expect("the test domain publishes its routing")
+                .clone();
+            routing.store(StdArc::new(DomainRoutingSnapshot {
+                materialized_stream_specs: [(
+                    settings,
+                    RuntimeMaterializedRelaySpec::new(
+                        setting.arrow_schema(),
+                        VmSchemaSensitivity::default(),
+                        ResolvedParametrization::unparametrized(),
+                    ),
+                )]
+                .into_iter()
+                .collect(),
+                ..DomainRoutingSnapshot::default()
+            }));
+            let branch = Self {
+                task: PreparedProcessorBranch::prepare(
+                    ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+                    &template,
+                    None,
+                    ProcessorBranchLifetime::Appeared,
+                    1,
+                    &RetainedStateOpening::OnNodeExecutor,
+                )
+                .await
+                .expect("the junction branch builds")
+                .start(VecDeque::new()),
+                runtime,
+                domain,
+                junction,
+                input,
+            };
+            branch.slow_reads(Duration::ZERO);
+            branch
+        }
+
+        fn node(&self) -> DomainNodeRef {
+            DomainNodeRef::node_in(
+                self.domain.clone(),
+                ModelKind::Junction,
+                self.junction.clone(),
+            )
+        }
+
+        fn slow_reads(&self, delay: Duration) {
+            self.runtime
+                .inner
+                .fault_injection
+                .delay_materialized_dependency_reads(self.node(), delay);
+        }
+
+        /// Hands the branch one message and returns what its source hears about it.
+        async fn hand(&self, value: i64) -> AckCompletion {
+            let (acks, completion) = AckSet::root();
+            let batch = RelayRecordBatch::single(
+                test_schema(&[("value", ParseAsType::I64)]),
+                None,
+                test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
+                acks,
+            )
+            .expect("the single-row fixture batch matches its schema");
+            let counters = self.runtime.node_quiesce_counters(
+                &self.domain,
+                NodeRef::new(ModelKind::Junction, &self.junction),
+            );
+            self.task
+                .input
+                .send(ProcessorBranchInput {
+                    relay: self.input.clone(),
+                    batch,
+                    work: NodeQuiesceWorkGuard::begin(counters),
+                })
+                .await
+                .expect("the branch takes input until it is stopped");
+            completion
+        }
+    }
+
+    /// A branch reads the state its parked messages wait for again as state changes, one message at
+    /// a time, and a read can wait for the node that holds the state. The message still waits while
+    /// it is read for, so a drop that arrives then releases it as done and counts it, exactly as it
+    /// does the message behind it.
+    #[nervix_primitives::test]
+    async fn a_drop_releases_the_message_whose_state_the_branch_is_reading_again() {
+        let branch = WaitingBranch::start().await;
+        let read_for = branch.hand(1).await;
+        let behind = branch.hand(2).await;
+        let faults = &branch.runtime.inner.fault_injection;
+        timeout(
+            PROMPTLY,
+            faults.wait_for_materialized_waits(&branch.node(), 2),
+        )
+        .await
+        .expect("both messages park on the absent setting");
+        branch.slow_reads(NEVER);
+        branch
+            .runtime
+            .inner
+            .materialized_state_changed
+            .notify_waiters();
+        timeout(
+            PROMPTLY,
+            faults.wait_for_materialized_reads(&branch.node(), 1),
+        )
+        .await
+        .expect("a change of state makes the branch read for its first message again");
+
+        let (response, answer) = oneshot::channel();
+        timeout(
+            PROMPTLY,
+            stop_processor_branch_task(
+                &branch.domain,
+                branch.junction.clone(),
+                &None,
+                &branch.task,
+                ProcessorBranchStopMode::Discard(response),
+                TaskStopWait::Finish {
+                    report_after: PROMPTLY,
+                },
+            ),
+        )
+        .await
+        .expect("a drop does not wait for the read");
+
+        let released = answer
+            .await
+            .expect("the dropped branch reports what it released");
+        assert_eq!(
+            released
+                .into_discarded(&NodeRef::new(ModelKind::Junction, &branch.junction))
+                .into_iter()
+                .map(|work| (work.kind, work.items))
+                .collect::<Vec<_>>(),
+            vec![(DiscardedWorkKind::WaitingMessages, 2)],
+            "the drop counts every message that waits, the one being read for included"
+        );
+        for completion in [read_for, behind] {
+            assert_eq!(
+                completion.wait().await,
+                AckOutcome::Ack,
+                "a message discarded while it waits is released as done"
+            );
+        }
     }
 }

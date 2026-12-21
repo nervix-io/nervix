@@ -56,7 +56,7 @@ Graph metric series use these labels:
 - `peer_kind` and `peer`: relay peer labels for node-to-relay observations, or `-` when no peer applies
 - `partition`: the partition of a partitioned relay or processor recording the series, or `-`
   for a unit without partitions
-- `instance`: the global index of an ingestor instance, or `-` for a non-instance unit
+- `instance`: the global index of an ingestor or emitter instance, or `-` for a non-instance unit
 - `parametrizer`: the parametrizer on branch lifecycle metrics
 - `reason`: branch eviction reason, either `lru` or `ttl`
 - `le`: Prometheus histogram bucket boundary
@@ -153,6 +153,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_window_state_recoveries_total{domain,window,physical_node_id}`: restores of a window
   processor's branches in which some continued from a running copy and lost the rows the window
   confirmed after it, described under [Window State Recoveries](#window-state-recoveries)
+- `nervix_window_lost_branches_total{domain,window,physical_node_id}`: window branches such a restore
+  brought back that ended, with every row their copies held, because their parametrizer's list of
+  branches does not name them
 - `nervix_session_subscriptions`: open session subscriptions the node delivers from a relay. The
   node advertises interest in the relay to the cluster exactly while this is above zero, and the
   series stays at `0` once the relay's last subscription on the node closes
@@ -1116,6 +1119,16 @@ many branches continued from a running copy and how old the oldest copy was in d
 or field carries a branch key. A restore whose every branch continues from a final copy, the copy a
 planned ending or a quiesced backup cut leaves, counts nothing.
 
+Such a restore can bring back a branch that the recovered list of branches of its parametrizer's
+partition does not name. That branch ends, and every row its copy held is lost
+([Window Acknowledgements And
+Recovery](processors.md#window-acknowledgements-and-recovery)).
+`nervix_window_lost_branches_total{domain,window,physical_node_id}` counts these branches on the
+physical node. An `info` event reports them, `window branches ended because their parametrizer's list
+of branches does not name them; every row their copies held is lost`, and its `branches` field says
+how many ended. The `branches` of the recovery event includes them, because their windows did come
+back from copies.
+
 ## Branch Lifecycle Signals
 
 Prometheus exposes branch lifecycle state without a branch-key label:
@@ -1200,11 +1213,16 @@ The schedule line `SHOW CLUSTER STATUS` prints for a unit whose owner changed na
 transition as `transition_from=<former owner> state_recovery=<outcome>`. A planned handoff reports
 `complete`. A forced recovery reports `unverified` when it staged the checkpoints that survived, and
 `reset` when it recreated state, followed by `resets=` and each reset as `<component>:<cause>`. The
-components are `branch_aggregated`, `branch_lifecycle`, `deduplicator`, `kafka_offsets`,
-`materialized_relay`, `wasm_processor`, `window_processor` and `inferencer`. The causes are
-`missing_checkpoint`, `invalid_checkpoint`, `conflicting_checkpoint` and `expired_branch_metadata`,
-the last naming branch-local state whose branch lifecycle no surviving node held. See
-[When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone).
+components a replica keeps are `branch_aggregated`, `branch_lifecycle`, `deduplicator`,
+`kafka_offsets`, `materialized_relay`, `wasm_processor`, `window_processor` and `inferencer`. The
+components only an owner holds are `reorderer_rows`, `correlator_records`,
+`required_wait_messages`, `emitter_uncommitted_records`, `iceberg_staged_rows` and
+`rate_limit_allowances`; [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps)
+lists them by kind. The causes are `missing_checkpoint`, `invalid_checkpoint`,
+`conflicting_checkpoint`, `expired_branch_metadata`, naming branch-local state whose branch
+lifecycle no surviving node held, and `no_replica`, naming state no replica keeps, which every
+forced recovery of a graph node that keeps it reports. See [When The Former Owner Is
+Gone](shutdown.md#when-the-former-owner-is-gone).
 
 Prometheus export is a separate, live process-local registry. Traffic metrics ignore branch
 identity, while lifecycle metrics retain only the bounded parametrizer name. Prometheus

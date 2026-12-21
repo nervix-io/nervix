@@ -217,6 +217,30 @@ impl Runtime {
         );
     }
 
+    /// Count `branches` branches of `window` that ended after a restore brought them back, because
+    /// their parametrizer partition's list of branches does not name them.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "one processor restore compares its branches with their partition's list once"
+        )
+    )]
+    pub(super) fn observe_lost_window_branches(
+        &self,
+        domain: &DomainName,
+        window: &ModelName,
+        branches: usize,
+    ) {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        self.inner.metrics.record_lost_window_branches(
+            domain,
+            window,
+            dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+            branches,
+        );
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(

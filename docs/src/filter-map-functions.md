@@ -199,7 +199,7 @@ A function that cannot compute its result for a message reports an error of one 
 | --- | --- | --- |
 | `division_by_zero` | An integer division or remainder by zero | `integer division by zero`, `integer remainder by zero` |
 | `overflow` | A result its type or its column cannot hold | `integer addition overflowed`, `date_add result is outside the DATETIME range`, `duration addition result does not fit a DURATION`, `repeat result exceeds the text one STRING column holds` |
-| `cast_failed` | A value that does not read as the requested type | `cannot cast value to Int64`, `cannot cast list element to Int64`, `base64_decode input is not valid encoded bytes`, `JSON_VALUE document is not valid JSON` |
+| `cast_failed` | A value that does not read as the requested type | `PARSE text '4x2' is not an integer`, `CAST number 300 does not fit U8`, `CAST list element: number 300 does not fit U8`, `base64_decode input is not valid encoded bytes`, `JSON_VALUE document is not valid JSON` |
 | `invalid_argument` | An argument outside the function's domain, or a result that is not finite | `floating-point operation produced a non-finite result`, `invalid regular expression: ...`, `vector lengths differ: left has 3, right has 2` |
 
 The sections below name the kind and message of every failure. A failed message yields null for
@@ -678,9 +678,9 @@ optional `TRY_` forms let a message continue when that conversion fails.
 
 | Function | Accepted source and target types | A value that does not convert |
 | --- | --- | --- |
-| `CAST` | Any two numeric types, a number and `BOOL` or `DATETIME` in either direction, a number, `BOOL`, or `DATETIME` to `STRING`, and any type to itself | Reports a `cast_failed` message error, such as `cannot cast value to Int64` |
+| `CAST` | Any two numeric types, a number and `BOOL` or `DATETIME` in either direction, a number, `BOOL`, or `DATETIME` to `STRING`, and any type to itself | Reports a `cast_failed` message error, such as `CAST number 300 does not fit U8` |
 | `TRY_CAST` | Same as `CAST` | Yields a typed null |
-| `PARSE` | `STRING` to any numeric type, `BOOL`, or `DATETIME` | Reports a `cast_failed` message error |
+| `PARSE` | `STRING` to any numeric type, `BOOL`, or `DATETIME` | Reports a `cast_failed` message error, such as `PARSE text '4x2' is not an integer` |
 | `TRY_PARSE` | Same as `PARSE` | Yields a typed null |
 
 Nervix checks the pair when it validates the statement. A cast of text to a number asks you to
@@ -741,8 +741,38 @@ a conditional arm runs for the messages that select that arm.
 
 ### Scalar Values
 
-Casting a value to its own type returns it unchanged. Casting a number, `BOOL`, or `DATETIME`
-to `STRING` uses the following representations.
+Nervix decides how a value converts, and it is strict: a value converts only when nothing is lost.
+Any other value fails the message, or gives NULL under a `TRY_` form. Floats are the one place a
+close value is accepted, because a float is approximate by nature: a number converted to `F32` or
+`F64` becomes the closest value that type holds, as in PostgreSQL. Casting a value to its own type
+returns it unchanged.
+
+**Converting a value with `CAST`**
+
+| To | Converts | Fails |
+| --- | --- | --- |
+| An integer type | An integer in range; a float that is a whole number in range; `BOOL` as `0` or `1`; a `DATETIME` as its count of nanoseconds since `1970-01-01T00:00:00Z`, in range | Anything else: a fraction, NaN, an infinity, a value out of range |
+| `F32`, `F64` | Any number, as the closest value of the type, large integers included; NaN and the infinities unchanged; `BOOL`; a `DATETIME` as its count of nanoseconds | A finite number too large for the type, and a nonzero number so small that the closest value is zero |
+| `BOOL` | `0` and `1` | Every other number, NaN included |
+| `DATETIME` | A whole number of nanoseconds in range | A fraction, NaN, an infinity, a count out of range |
+| `STRING` | Every accepted value, written as below | Nothing |
+
+`CAST::<I32>(2.0)` is `2`, and `CAST::<I32>(2.9)` fails: write `floor`, `ceil`, `trunc` or `round`
+first to choose the whole number. `16777217` as `F32` is `16777216`, the closest `F32`.
+`CAST::<F32>(1e300)` fails, and so does `CAST::<F32>(1e-300)`, whose closest `F32` would be zero.
+`CAST::<DATETIME>(1.5)` fails, because a `DATETIME` counts whole nanoseconds.
+
+**Reading text with `PARSE`.** Surrounding spaces are never ignored, for any type.
+
+| To | Reads | Fails as unreadable | Fails as not fitting |
+| --- | --- | --- | --- |
+| An integer type | An optional `+` or `-` and decimal digits; `-0` is `0`, also for an unsigned type | Anything else, `2.0`, `1e3` and `1_000` included | A number outside the type's range |
+| `F32`, `F64` | A decimal number with an optional sign, fraction and exponent, as the closest value; `NaN`, `inf` and `infinity` in any letter case with an optional sign | Anything else, `1,5` and `0x10` included | A number too large for the type, or nonzero and read as zero, such as `1e400` and `1e-400` |
+| `BOOL` | `true` and `false`, in any letter case | Anything else, `t`, `yes` and `1` included | — |
+| `DATETIME` | An RFC 3339 date and time with a UTC offset, with `T` or a space between them, such as `2024-02-29T12:00:00Z` or `2024-02-29 13:00:00+01:00` | Anything else. Read other forms with [`parse_datetime`](#reading-text) | An instant outside the `DATETIME` range |
+
+Casting a number, `BOOL`, or `DATETIME` to `STRING` writes it as follows, and `PARSE` reads each of
+these texts back as exactly the same value.
 
 - Integers use decimal digits and Boolean values use `true` or `false`.
 - A float uses decimal without an exponent, with the fewest digits that read back as the same
@@ -751,28 +781,33 @@ to `STRING` uses the following representations.
 - A `DATETIME` uses RFC 3339 with a `+00:00` offset. A nonzero fraction has three, six, or nine
   digits, as in `2024-02-29T12:00:00.500+00:00`.
 
-The numeric conversions use these rules.
+### Conversion Errors
 
-- A number converts to `BOOL` as `false` for zero and `true` for every other value, including NaN,
-  and a `BOOL` converts to a number as `0` or `1`.
-- A number converts to `F32` or `F64` as the nearest value of that type, so an `F64` beyond the
-  `F32` range becomes an infinity.
-- A `DATETIME` converts to `I64` as its count of nanoseconds since `1970-01-01T00:00:00Z`, and to
-  `F32` or `F64` as the nearest value to that count. An integer converts to the `DATETIME` that many
-  nanoseconds after that instant, and a float to the `DATETIME` its count of nanoseconds names, cut
-  toward zero, so `CAST::<DATETIME>(1.5)` is one nanosecond after the epoch.
+A conversion error names the operation, what went wrong and the type in its Plexus spelling. Text
+that cannot be read, a number that does not fit, and a fraction where a whole number is needed
+are told apart, and the error code stays `cast_failed`, so error arms keep working:
 
-| From | To | Fails for |
-| --- | --- | --- |
-| An integer type | Another integer type | A value outside the target type's range |
-| `U64` | `DATETIME` | A value above the largest `I64` |
-| `F32`, `F64` | An integer type | NaN, an infinity, and a value whose integer part, which it is rounded to toward zero, is outside the target type's range |
-| `F32`, `F64` | `DATETIME` | NaN, an infinity, and a value outside the `DATETIME` range when read as nanoseconds since `1970-01-01T00:00:00Z` |
-| `STRING` | An integer type | Text other than an optional `+` or `-` followed by decimal digits, with no surrounding whitespace, and a number outside the target type's range |
-| `STRING` | `F32`, `F64` | Text other than a decimal number with an optional sign, fraction, and exponent, such as `1e3`, `.5`, or `+1.5`, or `NaN`, `inf`, or `infinity` in any letter case and with an optional sign. A number beyond the type's range reads as an infinity |
-| `STRING` | `BOOL` | Text other than `t`, `tr`, `tru`, `true`, `y`, `ye`, `yes`, `on`, or `1`, which read as `true`, and `f`, `fa`, `fal`, `fals`, `false`, `n`, `no`, `of`, `off`, or `0`, which read as `false`, in any letter case and with any surrounding whitespace |
-| `STRING` | `DATETIME` | Text that is not an RFC 3339 date and time with a UTC offset, such as `2024-02-29T12:00:00Z` or `2024-02-29 13:00:00+01:00`, where a space may take the place of the `T`, and an instant outside the `DATETIME` range. Read other forms with [`parse_datetime`](#reading-text) |
-| `DATETIME` | An integer type other than `I64` | A count of nanoseconds since `1970-01-01T00:00:00Z` outside the target type's range |
+| Failure | Message |
+| --- | --- |
+| Text that does not read as the type | `PARSE text '4x2' is not an integer`, `PARSE text '1,5' is not a number`, `PARSE text 'yes' is not true or false`, `PARSE text 'yesterday' is not an RFC 3339 date and time` |
+| A number the type cannot hold | `PARSE number 300 does not fit U8`, `PARSE number 1e400 does not fit F64`, `CAST number NaN does not fit I32`, `CAST number 5 does not fit BOOL` |
+| A fraction where a whole number is needed | `CAST number 2.9 is not a whole number for I32`, `CAST number 1.5 is not a whole number for DATETIME` |
+| An instant the type cannot hold | `PARSE instant 2262-04-12T00:00:00Z does not fit DATETIME`, `CAST instant 2024-02-29T12:00:00+00:00 does not fit I32` |
+
+The error shows the value only when the operand is not sensitive. Nervix knows that when it
+validates the statement, from every field the operand reads: an operand that reads a sensitive
+field, or a field whose sensitivity is not declared, gives the same message without its value,
+such as `PARSE text is not an integer`, and an operand wrapped in `leak_sensitive(...)` shows its
+value. A text is shown in single quotes, with a quote, a backslash or a control character escaped,
+and cut to its first 64 characters, followed by `…` when it was cut. A number read from text is
+shown as the text wrote it, a float operand with the fewest digits that read back as the same
+value, and a `DATETIME` operand as `CAST` writes it as `STRING`. Other functions keep their own
+messages: the JSON reads, for example, never show the value they read.
+
+A constant element of an `IN` set converts by the same rules when Nervix validates the statement,
+and one that can never convert refuses the statement, such as
+`IN set element 2 cannot be evaluated: CAST number 300 does not fit U8`. A `TRY_` form there gives
+a null element instead.
 
 ### Lists
 
@@ -800,8 +835,9 @@ integer and `CAST::<VEC<I8>>(input.counts)` fails for an integer outside the `I8
 a list one of whose elements does not convert, or one of whose `VEC`s, at any level, does not hold
 the length of the `ARRAY` it becomes, does not convert. `CAST` and `PARSE` report a per-message `cast_failed` error. The `TRY_` forms
 yield a typed null, and none of the forms fails the batch. The error names the first defect from the outermost level in,
-`cannot cast a list of length 2 to an ARRAY of length 3`, or else the element type that did not
-convert, `cannot cast list element to Int64`. A null list converts to a typed null in each form,
+`CAST list of length 2 does not fit an ARRAY of length 3`, or else the first element that did not
+convert and why, as a scalar conversion error does, such as
+`PARSE list element: text 'x' is not an integer`. A null list converts to a typed null in each form,
 and an empty `VEC` converts to an empty `VEC`. A conversion keeps the list's nesting and the
 number of elements each of its values holds, and converting a list to its own type returns it
 unchanged.
@@ -820,6 +856,50 @@ the statement.
 A converted list keeps the sensitivity of its operand, and a converted `ARRAY` binds a fixed-shape
 inferencer input. `INPUTS { "matrix" DENSE TENSOR<F32>[2, 3] = CAST(input.rows) }` converts a
 `VEC<VEC<I64>>` with two rows of three into the declared tensor type.
+
+## Result Types Of Totals
+
+`SUM` and `AVG` over the rows a [window](#window-aggregates) retains, and `sum` and `mean` over the
+elements of [one list](#array-and-vector-functions), return the type the author chooses. Every
+other aggregate and list function keeps its one result type.
+
+The type comes from the declared field the call fills, by the [rule of the
+conversions](#where-the-type-comes-from): when the call is the whole value assigned to the field,
+or the whole result of an `IF` or `CASE` arm in that position. Anywhere else, write the type after
+the name, as `SUM::<I64>(input.small)`. A call that writes no type and fills no field is refused
+when the statement is applied, with `sum needs a result type here. Write sum::<I64>(...) with the
+intended type`, or `avg::<F64>` for an average.
+
+```plexus,ignore
+SET total   = SUM(input.small_count),
+    average = AVG(input.reading),
+    is_busy = SUM::<I64>(input.small_count) > 1000
+```
+
+If `total` is an `I64` and `small_count` a `U8`, the total of a busy window no longer fails at
+255: it is added up exactly and returned as an `I64`.
+
+| Function | Of | Returns |
+| --- | --- | --- |
+| `SUM`, `sum` | an integer type | any integer type |
+| `SUM`, `sum` | `F32` or `F64` | `F32` or `F64` |
+| `AVG`, `mean` | any number type | `F32` or `F64` |
+
+Any other pair is refused when the statement is applied, and the refusal names the conversion that
+gives the type, such as `SUM of F64 values returns F32 or F64, not I64; convert the total with
+CAST` or `AVG returns F32 or F64, not I64; convert the average with CAST`. A written type must
+also match the field it fills exactly.
+
+- **Exactness.** An integer total is added up exactly and checked against its result type when it
+  is read, so only a total that does not fit that type fails, with `SUM of the window does not fit
+  Int8` in a window and `integer sum overflowed` over a list. A floating-point result is the
+  closest value of its type, and one that is not finite in it fails. A list's `sum` in its own
+  floating-point type adds in that type; across `F32` and `F64` it adds in `F64` and rounds once.
+  An average is computed in `F64` and rounded to an `F32` result.
+- **Shared structures.** Totals of one argument share one window structure whatever result type
+  each chooses, and `AVG` keeps sharing its moments with the variances and standard deviations.
+- **Inspection.** `DESCRIBE WINDOW PROCESSOR` lists each `SUM` and `AVG` with the type it settled
+  on, such as `SUM::<I64>`, and `SHOW CREATE` writes a type only where the author wrote one.
 
 ## JSON Documents
 
@@ -2011,7 +2091,7 @@ including for binary functions when either container is null.
 | Function | Elements | Returns | Notes |
 | --- | --- | --- | --- |
 | `count(list)` | any | `I64` | Number of elements |
-| `sum(list)` | numeric | optional element type | Sum of the elements. An empty list returns null |
+| `sum(list)` | numeric | optional chosen type: any integer type for integer elements, `F32` or `F64` for floating-point ones | Sum of the elements. An empty list returns null. See [Result Types Of Totals](#result-types-of-totals) |
 | `first(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION`, `ARRAY`, `VEC` | optional element type | The first element, or null for an empty list |
 | `last(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION`, `ARRAY`, `VEC` | optional element type | The last element, or null for an empty list |
 | `nth(list, index)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION`, `ARRAY`, `VEC` | optional element type | The element at `index`, counting from `0`, or null when `index` is negative or past the end. `index` may be any integer type |
@@ -2020,19 +2100,20 @@ including for binary functions when either container is null.
 | `list_transpose(list)` | any innermost type, fixed arrays of rank two or more | `ARRAY` | Exchanges the two outermost dimensions and preserves every deeper dimension |
 | `contains(list, element)` | any scalar | `BOOL` | Whether `element`, of exactly the element type, occurs in the list. Empty lists return `false`; a null `element` returns null |
 | `overlap(left, right)` | any scalar | `BOOL` | Whether two lists of the same exact element type share an element. An empty list returns `false` |
-| `slice(list, start, length)` | any | `VEC<element>` | Selects up to `length` elements from the zero-based `start`; negative bounds act as zero and bounds past the end are clipped. Null bounds return null |
+| `list_range(list, start, length)` | any | `VEC<element>` | Selects up to `length` consecutive elements, counting `start` from `0`: `list_range([10, 20, 30, 40], 1, 2)` is `[20, 30]`. A negative bound acts as zero, a `start` at or past the end or a zero `length` gives an empty `VEC`, and a `length` past the end stops there. A null bound returns null. Both bounds may be any integer type |
 | `concat(list, ...)` | any | `ARRAY` or `VEC` | Concatenates lists with one exact element type. All fixed arrays produce a fixed array whose width is their sum; any vector input produces a vector |
 | `min(list)`, `max(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION` | optional element type | Least or greatest element. Empty lists return null |
-| `mean(list)` | numeric | optional `F64` | Arithmetic mean. An empty list returns null; integer inputs round to `F64` for the calculation |
+| `mean(list)` | numeric | optional chosen `F32` or `F64` | Arithmetic mean. An empty list returns null; integer inputs round to `F64` for the calculation, and an `F32` result is the `F64` mean rounded to the closest `F32` |
 | `dot(left, right)` | numeric | element type | Dot product of two lists of one element type. Empty lists return zero. Integer multiplication and accumulation are checked at the element type |
 | `distance(left, right)` | numeric | `F64` | Euclidean distance of two lists of one element type. Empty lists return zero; integer inputs round to `F64` for the calculation |
 | `list_add(left, right)`, `list_sub(left, right)`, `list_mul(left, right)`, `list_div(left, right)` | numeric, including fixed nested `ARRAY`s | `ARRAY` or `VEC` | Element-wise arithmetic with exact matching element types and shapes |
 | `list_add_scalar(list, value)`, `list_sub_scalar(list, value)`, `list_mul_scalar(list, value)`, `list_div_scalar(list, value)` | numeric, including fixed nested `ARRAY`s | same list type | Apply the exact numeric scalar to every leaf element |
 | `list_abs(list)` | numeric, including fixed nested `ARRAY`s | same list type | Apply scalar absolute value to every numeric leaf |
 
-`nth` counts from `0`, unlike string positions: `nth(input.values, 0)` is the same element as
-`first(input.values)`. Selecting from `ARRAY<F32, 64, 8>` with `first`, `last`, or `nth` returns an
-optional `ARRAY<F32, 8>`; selecting from `VEC<VEC<I64>>` returns an optional `VEC<I64>`.
+`nth` and `list_range` count from `0`, unlike string positions: `nth(input.values, 0)` is the same
+element as `first(input.values)`, and `list_range(input.values, 2, 1)` holds only the third
+element. Selecting from `ARRAY<F32, 64, 8>` with `first`, `last`, or `nth` returns an optional
+`ARRAY<F32, 8>`; selecting from `VEC<VEC<I64>>` returns an optional `VEC<I64>`.
 `first`, `last`, `nth`, `min`, and `max` do not take `BYTES` elements. A function whose elements the
 table narrows rejects other element types when the statement is validated.
 
@@ -2054,15 +2135,16 @@ other value. This differs from [`greatest` and `least`](#extrema) and from the w
 `MAX` aggregates, which treat both zeros as equal and order every NaN above every other value.
 Among equal elements, the first is returned.
 
-`sum` follows the arithmetic operators: an integer sum that overflows its type reports `integer sum
-overflowed` with the kind `overflow`, and a floating-point sum that is not finite reports
-`floating-point sum produced a non-finite result` with the kind `invalid_argument`. `dot` checks its
+`sum` adds integers exactly: a total that does not fit its result type reports `integer sum
+overflowed` with the kind `overflow`, and a floating-point sum that is not finite in its result
+type reports `floating-point sum produced a non-finite result` with the kind `invalid_argument`. `dot` checks its
 products and their sum at the element type, so a dot product of two `U8` lists fails once it
 reaches 256, with `integer dot product overflowed`. `dot` and `distance` require equal lengths in
 every message; a mismatch reports `invalid_argument`, `vector lengths differ: left has 3, right has
 2`, for that message. A non-finite `mean`, `dot`, or `distance` reports `invalid_argument`, such as
 `mean produced a non-finite result`; `mean` sums its elements in `F64` before it divides, so a sum
-beyond the `F64` range fails even where the mean itself would be finite. `contains` and `overlap`
+beyond the `F64` range fails even where the mean itself would be finite, and an `F32` mean beyond
+the `F32` range fails the same way. `contains` and `overlap`
 use the scalar equality contract: NaN equals no element, and positive and negative zero are equal.
 These functions compare exact element types; they never cast or stringify list elements. A list's
 element type or container changes only through an explicit [conversion](#lists).
@@ -2178,8 +2260,8 @@ with `... cannot retain BYTES in aggregate demand <n> argument <m>`.
 | `COUNT_IF(condition)` | `BOOL` | `I64` | never; counts rows whose condition is true |
 | `BOOL_AND(condition)` | `BOOL` | `BOOL` | no row has a condition |
 | `BOOL_OR(condition)` | `BOOL` | `BOOL` | no row has a condition |
-| `SUM(value)` | numeric | the argument's type | no row has a value |
-| `AVG(value)` | numeric | `F64` | no row has a value |
+| `SUM(value)` | numeric | the [chosen type](#result-types-of-totals): any integer type for integer arguments, `F32` or `F64` for floating-point ones | no row has a value |
+| `AVG(value)` | numeric | the chosen `F32` or `F64` | no row has a value |
 | `MIN(value)`, `MAX(value)` | numeric, `BOOL`, `STRING`, `DATETIME`, or `DURATION` | the argument's type | no row has a value |
 | `FIRST(value)`, `LAST(value)` | any | the argument's type | no row has a value |
 | `COLLECT_VEC(value)` | any required value | required `VEC<value type>` | never; a window emits only while it retains a row |
@@ -2201,7 +2283,7 @@ admission, as `FIRST` and `LAST` are. It preserves the argument's exact type: co
 argument must be required, because list elements are never null. An optional argument is refused
 when the processor is applied; use `coalesce` to choose its explicit value. A collecting route
 requires a message `WIDTH` or `MAX STATE SIZE`; a duration alone does not bound its retained values.
-List functions such as `nth`, `mean`, `slice`, `dot`, and the [list statistics](#list-statistics)
+List functions such as `nth`, `mean`, `list_range`, `dot`, and the [list statistics](#list-statistics)
 can consume the result in the same route.
 
 `COLLECT_ARRAY` uses the same required argument, order, sensitivity and retained sequence. It is
@@ -2219,7 +2301,7 @@ The [approximate sketches](#approximate-sketches) describe the last three table 
 
 **Nulls.** A row contributes to an aggregate only when every argument that aggregate reads is
 present, so a null argument contributes nothing. `COUNT` is the exception: it counts every retained
-row whatever its argument holds, so `SUM(input.amount) / COUNT(input.amount)` is not the mean of an
+row whatever its argument holds, so `SUM::<I64>(input.amount) / COUNT(input.amount)` is not the mean of an
 optional field; use `AVG`. A window emits only while it retains at least one row, so an aggregate
 whose arguments are all required always has a value, except the sample statistics and `CORR`, which
 can be undefined in any window. `COUNT`, `COUNT_IF`, `COLLECT_VEC`, `COLLECT_ARRAY`, `APPROX_COUNT_DISTINCT`, and `APPROX_TOP_K` are
@@ -2240,12 +2322,12 @@ deviations are the square roots of the matching variances. `CORR` is the Pearson
 within `[-1, 1]`.
 
 **Numerical behavior.** `COUNT`, `COUNT_IF`, `BOOL_AND`, `BOOL_OR`, and `SUM` over integers are
-exact: an integer `SUM` is accumulated without overflow and checked against its argument's type
-only when the window emits. `SUM` over floating-point values carries the rounding error of every
-addition beside the running total, and an `F32` `SUM` accumulates in `F64` and rounds to `F32` when
-it emits. `AVG`, the variances, standard deviations, covariances, and `CORR` convert each argument
+exact: an integer `SUM` is accumulated without overflow and checked against its result type only
+when the window emits. `SUM` over floating-point values carries the rounding error of every
+addition beside the running total, accumulates in `F64`, and rounds to an `F32` result when it
+emits. `AVG`, the variances, standard deviations, covariances, and `CORR` convert each argument
 to the nearest `F64` and keep centered moments, so a variance is never the difference of two large
-sums of squares. Admission computes a compensated mean and then centered second moments over each
+sums of squares; an `F32` `AVG` is the `F64` mean rounded to the closest `F32`. Admission computes a compensated mean and then centered second moments over each
 typed run; one merge combines that run with the retained aggregate. Floating-point results can
 vary slightly with run and SIMD lane grouping because addition and merging round in a different
 order. Integer sums and counts are independent of grouping. Stepping a window never subtracts a
@@ -2259,8 +2341,9 @@ when it would exceed the window's [`MAX STATE SIZE`](processors.md#window-proces
 A refused row is logged and not acknowledged, and no route's error arms receive it;
 a non-finite argument is reported by the first function, in alphabetical order, of the structure
 that reads it, such as `AVG requires finite floating-point arguments`. At emission, a `SUM` that
-does not fit its type, such as `SUM of the window does not fit Float32`, or a statistic that
-overflows `F64` fails that result: the failure is reported to the route's [error
+does not fit its result type, such as `SUM of the window does not fit Float32`, an `AVG` that does
+not fit `F32`, such as `AVG of the window does not fit Float32`, or a statistic that overflows
+`F64` fails that result: the failure is reported to the route's [error
 arms](processors.md#message-errors), no input row's acknowledgement is affected, since the window
 confirmed each row as it admitted it, the window keeps its rows and steps as after any result, and
 routes the window emitted before the failing one keep their output. The same rule applies when a
@@ -2273,14 +2356,16 @@ field's values. Wrap the aggregate, or its argument, in `leak_sensitive(...)` to
 field that is not sensitive.
 
 **Shared structures.** Aggregates of one route that can be answered from one structure over the same
-arguments share it: `AVG`, the variances, and the standard deviations of one argument share a
+arguments share it: `SUM` calls of one argument share a `sum` structure whatever result type each
+chooses; `AVG`, the variances, and the standard deviations of one argument share a
 `moments` structure; the covariances and `CORR` of one argument pair, in the same order, share
 `co_moments`; `COUNT_IF`, `BOOL_AND`, and `BOOL_OR` share a `truth_counter`; `ARG_MIN` and `ARG_MAX`
 share `arg_extremes`; `MIN` and `MAX` share `extremes`; `FIRST`, `LAST`, `COLLECT_VEC`, and `COLLECT_ARRAY` share a `sequence`;
 `APPROX_QUANTILE` calls with one argument and capacity share a `quantile_sketch`; and
 `PERCENTILE_LINEAR_HISTOGRAM` calls with one argument, bucket count, bounds, and delay share a
-`linear_histogram`. `DESCRIBE WINDOW PROCESSOR` lists every structure with the functions it serves
-and the arguments it reads.
+`linear_histogram`. `DESCRIBE WINDOW PROCESSOR` lists every structure with the functions it serves,
+each `SUM` and `AVG` with the result type it settled on, such as `SUM::<I64>`, and the arguments it
+reads.
 
 ### Linear Histogram Percentiles
 
@@ -2495,14 +2580,15 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | `date_trunc`, `date_bin`, `date_add`, `from_unix`, `parse_datetime` | `DATETIME` | [Datetime Functions](#datetime-functions) |
 | `format_datetime` | `STRING` | [Datetime Formats](#datetime-formats) |
 | `[...]`, `array` | `ARRAY` | [Array And Vector Functions](#array-and-vector-functions) |
-| `vec`, `slice` | `VEC` | [Array And Vector Functions](#array-and-vector-functions) |
+| `vec`, `list_range` | `VEC` | [Array And Vector Functions](#array-and-vector-functions) |
 | `concat` over lists | `ARRAY` or `VEC` | [Array And Vector Functions](#array-and-vector-functions) |
 | `list_reshape`, `list_transpose` | `ARRAY` | [Array And Vector Functions](#array-and-vector-functions) |
 | `list_flatten` | `ARRAY` or `VEC` | [Array And Vector Functions](#array-and-vector-functions) |
 | `count` over a list | `I64` | [Array And Vector Functions](#array-and-vector-functions) |
-| `sum`, `first`, `last`, `nth`, `min`, `max` over a list | optional element type | [Array And Vector Functions](#array-and-vector-functions) |
+| `sum[::<type>]` over a list | optional chosen integer, `F32` or `F64` type | [Result Types Of Totals](#result-types-of-totals) |
+| `first`, `last`, `nth`, `min`, `max` over a list | optional element type | [Array And Vector Functions](#array-and-vector-functions) |
 | `contains` over a list, `overlap` | `BOOL` | [Array And Vector Functions](#array-and-vector-functions) |
-| `mean` | optional `F64` | [Array And Vector Functions](#array-and-vector-functions) |
+| `mean[::<type>]` | optional chosen `F32` or `F64` | [Result Types Of Totals](#result-types-of-totals) |
 | `dot` | element type | [Array And Vector Functions](#array-and-vector-functions) |
 | `distance` | `F64` | [Array And Vector Functions](#array-and-vector-functions) |
 | `list_add`, `list_sub`, `list_mul`, `list_div` | `ARRAY` or `VEC` | [List Arithmetic](#list-arithmetic) |
@@ -2511,11 +2597,13 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | `list_argmin`, `list_argmax` | optional `I64` | [List Statistics](#list-statistics) |
 | `COUNT`, `COUNT_IF`, `APPROX_COUNT_DISTINCT` | `I64` | [Window Aggregates](#window-aggregates) |
 | `BOOL_AND`, `BOOL_OR` | `BOOL` | [Window Aggregates](#window-aggregates) |
-| `SUM`, `MIN`, `MAX`, `FIRST`, `LAST` | the argument's type | [Window Aggregates](#window-aggregates) |
+| `SUM[::<type>]` | chosen integer, `F32` or `F64` type | [Result Types Of Totals](#result-types-of-totals) |
+| `MIN`, `MAX`, `FIRST`, `LAST` | the argument's type | [Window Aggregates](#window-aggregates) |
 | `COLLECT_VEC` | required `VEC` of the argument's exact type | [Window Aggregates](#window-aggregates) |
 | `COLLECT_ARRAY` | required `ARRAY` of the argument's exact type and the count-only window width | [Window Aggregates](#window-aggregates) |
 | `ARG_MIN`, `ARG_MAX` | the value's type | [Window Aggregates](#window-aggregates) |
-| `AVG`, `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`, `COVAR_POP`, `COVAR_SAMP`, `CORR` | `F64` | [Window Aggregates](#window-aggregates) |
+| `AVG[::<type>]` | chosen `F32` or `F64` | [Result Types Of Totals](#result-types-of-totals) |
+| `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`, `COVAR_POP`, `COVAR_SAMP`, `CORR` | `F64` | [Window Aggregates](#window-aggregates) |
 | `PERCENTILE_LINEAR_HISTOGRAM` | `F64` | [Linear Histogram Percentiles](#linear-histogram-percentiles) |
 | `APPROX_QUANTILE` | `F64` | [Approximate Sketches](#approximate-sketches) |
 | `APPROX_TOP_K` | `VEC` of the value's type | [Approximate Sketches](#approximate-sketches) |

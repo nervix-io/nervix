@@ -1696,7 +1696,7 @@ fn encode_presented_state_reply(
         return reply.encode(limits);
     };
     state.result = nervix_client_wire::StateInspectionResult::Rejected(
-        nervix_models::StateInspectionRejection::ReplyTooLarge,
+        nervix_models::StateInspectionRejection::ReplyTooLarge.into(),
     );
     outcome.message = match format {
         Some(nervix_models::InspectionFormat::Json) => state.to_json(),

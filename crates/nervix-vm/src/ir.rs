@@ -5,6 +5,7 @@ use nervix_primitives::sync::StdArc;
 
 use crate::{
     cast::CastTarget,
+    conversion::Disclosure,
     json::JsonScanOutput,
     program::{BinaryOp, CastFailure, FunctionName, Span, UnaryOp},
     semantics::BuiltinLowering,
@@ -47,6 +48,30 @@ macro_rules! declare_register_types {
 }
 
 with_typed_registers!(declare_register_types);
+
+impl RegisterType {
+    /// The type's name as Plexus writes it, which a runtime error names a type by.
+    pub const fn plexus_name(self) -> &'static str {
+        match self {
+            Self::UInt8 => "U8",
+            Self::Int8 => "I8",
+            Self::UInt16 => "U16",
+            Self::Int16 => "I16",
+            Self::UInt32 => "U32",
+            Self::Int32 => "I32",
+            Self::UInt64 => "U64",
+            Self::Int64 => "I64",
+            Self::Float32 => "F32",
+            Self::Float64 => "F64",
+            Self::Boolean => "BOOL",
+            Self::Utf8 => "STRING",
+            Self::Binary => "BYTES",
+            Self::Duration => "DURATION",
+            Self::Datetime => "DATETIME",
+            Self::Generic => "ARRAY or VEC",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display)]
 #[strum(serialize_all = "lowercase")]
@@ -124,7 +149,15 @@ impl RegisterLayouts {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScalarValue {
+    Int8(i8),
+    Int16(i16),
+    Int32(i32),
     Int64(i64),
+    UInt8(u8),
+    UInt16(u16),
+    UInt32(u32),
+    UInt64(u64),
+    Float32(f32),
     Float64(f64),
     Boolean(bool),
     Utf8(String),
@@ -183,6 +216,9 @@ pub enum InstructionKind {
         input: RegisterRef,
         target: CastTarget,
         on_failure: CastFailure,
+        /// What an error shows of a value that does not convert, decided from every field the
+        /// operand reads.
+        disclosure: Disclosure,
     },
     Builtin {
         dst: RegisterRef,

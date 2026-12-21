@@ -480,7 +480,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
-              flag = input.priority IN (1, 2),
+              flag = input.priority IN (CAST::< I64 >(1), CAST::< I64 >(2)),
               amount = input.weight
           FLUSH IMMEDIATE;
       """
@@ -506,7 +506,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
               amount = input.weight
           FLUSH IMMEDIATE;
       """
-    And these Plexus commands fail with "IN set element 2 cannot be evaluated: cannot cast value to UInt8"
+    And these Plexus commands fail with "IN set element 2 cannot be evaluated: CAST number 300 does not fit U8"
       """
       CREATE JUNCTION oversized_member
         FROM samples

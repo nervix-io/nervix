@@ -111,7 +111,8 @@ CREATE PLACEMENT prefer_local DOMAIN WIDE PREFER COLOCATION;
 Domain-wide and corridor rules share ordinary rank precedence and per-hop validation. Hard and
 preferred colocation require a data-independent unit correspondence; a competing-consumer intake
 into a partitioned relay permits only `NEUTRAL`. A stronger neutral corridor can carve that hop
-out of a broader rule.
+out of a broader rule. [Placement Across Units](partitioned-branches.md#placement-across-units)
+describes the hop classes.
 
 A newly effective hard requirement can move corresponding execution-unit groups during graph
 activation. Soft policies influence future decisions and preserve existing assignments. With no

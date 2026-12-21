@@ -108,6 +108,7 @@ fn held_branch() -> HeldBranch {
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            continued_window: false,
         },
         took,
         told_to_stop,

@@ -6,9 +6,11 @@
 //! - **Must not know.** Plexus parsing, semantic Models or cluster scheduling policy.
 
 use error_stack::{Report, ResultExt as _};
+use nervix_branches::{BranchLifetime, StateOpening, StateRemoval};
 use nervix_models::DiscardedWorkKind;
 
 use super::*;
+use crate::runtime::window_state::WindowSnapshotError;
 
 #[cfg_attr(
     nervix_lint,
@@ -30,6 +32,8 @@ pub(super) enum RelayProcessorError {
     InspectCollectedInput { relay: RelayName },
     #[error("the {} program is not prepared", .filter.label())]
     MissingInputFilter { filter: ProcessorInputFilterKind },
+    #[error("could not read the domain routing")]
+    DomainRouting,
     #[error("could not read the domain execution time")]
     ExecutionTime,
     #[error("the {} program is not prepared", .projection.clause())]
@@ -53,6 +57,15 @@ pub(super) enum RelayProcessorError {
 struct ProcessorInputExpressionContext<'a> {
     materialized_state: &'a HashMap<String, RuntimeValue>,
     execution_now: Timestamp,
+}
+
+/// The input a processor takes through its operation next.
+enum ProcessorInput {
+    /// A batch the processor was handed.
+    Arrived(RelayRecordBatch),
+    /// The message that waits first in the `REQUIRED WAIT` queue. It stays there, parked, until the
+    /// read of its dependencies decided what becomes of it.
+    Parked,
 }
 
 /// A row of a batch whose key part could not be computed, and the error it raised.
@@ -412,14 +425,7 @@ impl RelayProcessorNode {
             }
         }
         for pending in std::mem::take(&mut self.pending_materialized) {
-            let ParkedMaterializedBatch {
-                batch,
-                required_wait,
-                ..
-            } = pending.into_parked();
-            // A parked share becomes active again before it is acknowledged.
-            drop(required_wait);
-            released.release_batch(DiscardedWorkKind::WaitingMessages, batch);
+            released.release_batch(DiscardedWorkKind::WaitingMessages, pending.unpark());
         }
         for route in &mut self.operation.output_routes_mut().routes {
             route.clear_flush_timer();
@@ -461,21 +467,84 @@ impl RelayProcessorNode {
         }
     }
 
-    /// Begin a new window lifetime without rows or panes from an earlier appearance of its key.
-    /// Eviction also uses this before publishing the final empty checkpoint.
-    pub(super) fn reset_window_state(&mut self) {
-        if let RelayProcessorOperationNode::WindowProcessor {
+    /// Begin the state of a branch the unit has just created for its key, as
+    /// [`BranchLifetime::beginning`] decides: a deduplicator's keys, a window's rows or an
+    /// inferencer's tensors that another lifetime of the key published are withdrawn, a higher
+    /// number included, and the branch keeps what its own lifetime published. A unit restored from
+    /// a list of branches older than the key's present branch creates that branch again, and the
+    /// branch continues from the state it saved.
+    pub(super) fn begin_branch_state(
+        &mut self,
+        executor: &Executor,
+    ) -> error_stack::Result<(), WindowSnapshotError> {
+        match &mut self.operation {
+            RelayProcessorOperationNode::Deduplicator { keyspace, .. } => {
+                keyspace.begin_with_branch();
+            }
+            RelayProcessorOperationNode::WindowProcessor {
+                plan,
+                state,
+                replicated_state,
+                continued_from,
+                ..
+            } => {
+                let lifetime = BranchLifetime::new(Some(state.incarnation));
+                let published = replicated_state.published_lifetime(executor)?;
+                if let StateOpening::Withdraw = lifetime.beginning(published) {
+                    *state = WindowProcessorState::new(plan, state.incarnation);
+                    *continued_from = None;
+                    replicated_state.generations.mark_live_dirty();
+                }
+            }
+            RelayProcessorOperationNode::Inferencer { session, .. } => {
+                if let Some(carried) = session.carried() {
+                    carried.begin();
+                }
+            }
+            RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::Reorderer { .. }
+            | RelayProcessorOperationNode::Correlator { .. }
+            | RelayProcessorOperationNode::WasmProcessor { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// End the window of a branch the partition removed: drop its rows and, as
+    /// [`BranchLifetime::removal`] decides, withdraw the window the key published, so the branch's
+    /// last copy is empty. A window a later lifetime of the key published lives on with that
+    /// lifetime, and nothing of this branch is published over it.
+    ///
+    /// A published lifetime that cannot be read leaves the window withdrawn, as a removal did
+    /// before branch lifetimes were compared, and is returned for the caller to report.
+    pub(super) fn remove_window_state(
+        &mut self,
+        executor: &Executor,
+    ) -> error_stack::Result<(), WindowSnapshotError> {
+        let RelayProcessorOperationNode::WindowProcessor {
             plan,
             state,
             replicated_state,
             continued_from,
             ..
         } = &mut self.operation
-        {
-            *state = WindowProcessorState::new(plan, state.incarnation);
-            *continued_from = None;
-            replicated_state.generations.mark_live_dirty();
+        else {
+            return Ok(());
+        };
+        *state = WindowProcessorState::new(plan, state.incarnation);
+        *continued_from = None;
+        let lifetime = BranchLifetime::new(Some(state.incarnation));
+        let published = match replicated_state.published_lifetime(executor) {
+            Ok(published) => published,
+            Err(error) => {
+                replicated_state.generations.mark_live_dirty();
+                return Err(error);
+            }
+        };
+        match lifetime.removal(published) {
+            StateRemoval::Withdraw => replicated_state.generations.mark_live_dirty(),
+            StateRemoval::Leave => replicated_state.generations.discard_live_changes(),
         }
+        Ok(())
     }
 
     /// When this window continued from a running copy as its branch was built, the domain time the
@@ -487,14 +556,6 @@ impl RelayProcessorNode {
             return None;
         };
         continued_from.take()
-    }
-
-    /// Begin a deduplicator branch the partition has just created, without the keys another
-    /// lifetime of its key left behind.
-    pub(super) fn begin_deduplicator_state(&mut self) {
-        if let RelayProcessorOperationNode::Deduplicator { keyspace, .. } = &mut self.operation {
-            keyspace.begin_with_branch();
-        }
     }
 
     /// End the deduplicator of a branch the partition removed: drop its keys, and publish that none
@@ -610,126 +671,149 @@ impl RelayProcessorNode {
         incoming_relay: &'a RelayName,
         batch: RelayRecordBatch,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        self.execute_input(branch, incoming_relay, batch, None)
+        self.execute_input(branch, incoming_relay, ProcessorInput::Arrived(batch))
     }
 
     /// Re-evaluates every message parked on `REQUIRED WAIT` against the state present now.
     ///
-    /// A message keeps its park while its dependencies are read, and one whose dependency is still
-    /// absent returns to the queue with that same park. Unparking it for the read would report its
-    /// acknowledgement as active work for as long as the read takes, on this node and, through its
-    /// root's progress, at the node that admitted it, and a drain that observed that work would
-    /// request another flush generation, which re-evaluates the message once more.
+    /// A message keeps its place in the queue, and its park, while its dependencies are read, and
+    /// leaves only once they decided what becomes of it. A read can wait for the node that holds
+    /// the state, and the drop that destroys the processor throws the retry away wherever it waits:
+    /// the message it read for is then still queued, so the drop releases it as done and counts it
+    /// with the rest. Unparking the message for the read would also report its acknowledgement as
+    /// active work for as long as the read takes, on this node and, through its root's progress, at
+    /// the node that admitted it, and a drain that observed that work would request another flush
+    /// generation, which re-evaluates the message once more.
     pub(super) async fn retry_parked(&mut self, branch: &mut BranchRuntime) {
         let parked = self.pending_materialized.len();
         for _ in 0..parked {
             nervix_primitives::task::consume_budget().await;
-            let Some(pending) = self.pending_materialized.pop_front() else {
+            let Some(waiting) = self.pending_materialized.front() else {
                 break;
             };
-            let ParkedMaterializedBatch {
-                input_relay,
-                batch,
-                required_wait,
-            } = pending.into_parked();
-            self.execute_input(branch, &input_relay, batch, Some(required_wait))
+            let input_relay = waiting.input_relay.clone();
+            self.execute_input(branch, &input_relay, ProcessorInput::Parked)
                 .await;
         }
     }
 
-    /// Takes `batch` through this processor's operation. A message re-evaluated from `REQUIRED
-    /// WAIT` brings `required_wait`, the park it still holds: it keeps that park when it has to
-    /// wait again, and leaves it before anything acknowledges, fails or forwards it. Fresh input
-    /// brings none.
+    /// Takes up the plan the domain routes by now, and returns the domain time the next input is
+    /// evaluated at.
+    fn begin_input(
+        &mut self,
+        branch: &BranchRuntime,
+    ) -> error_stack::Result<Timestamp, RelayProcessorError> {
+        let routing = branch
+            .domain_routing()
+            .change_context(RelayProcessorError::DomainRouting)?;
+        self.refresh(routing);
+        let snapshot = branch
+            .domain_clock
+            .snapshot()
+            .change_context(RelayProcessorError::ExecutionTime)?;
+        Ok(snapshot.now())
+    }
+
+    /// The branch whose state `input` depends on.
+    fn input_key<'a>(&'a self, input: &'a ProcessorInput) -> &'a Option<BranchKey> {
+        match input {
+            ProcessorInput::Arrived(batch) => &batch.key,
+            ProcessorInput::Parked => self
+                .pending_materialized
+                .front()
+                .verified("a retry takes up a message it found in the queue")
+                .branch_key(),
+        }
+    }
+
+    /// Takes the batch of `input`, whose dependencies decided what becomes of it. A parked message
+    /// leaves the queue and its park here, before anything acknowledges, fails or forwards it.
+    fn take_input(&mut self, input: ProcessorInput) -> RelayRecordBatch {
+        match input {
+            ProcessorInput::Arrived(batch) => batch,
+            ProcessorInput::Parked => self
+                .pending_materialized
+                .pop_front()
+                .verified("the read borrowed this processor, so the message it read for is first")
+                .unpark(),
+        }
+    }
+
+    /// Leaves `input` waiting for a `REQUIRED WAIT` dependency that is absent. A batch that arrived
+    /// parks behind the messages that wait already. A parked message never left its park, and goes
+    /// behind the others, which the same retry takes up next.
+    fn wait_for_dependency(
+        &mut self,
+        branch: &BranchRuntime,
+        incoming_relay: &RelayName,
+        input: ProcessorInput,
+    ) {
+        match input {
+            ProcessorInput::Arrived(batch) => {
+                self.pending_materialized
+                    .push_back(PendingMaterializedBatch::new(incoming_relay.clone(), batch));
+                branch
+                    .runtime
+                    .inner
+                    .fault_injection
+                    .record_materialized_wait_if_armed(&branch.domain, self.kind, &self.processor);
+            }
+            ProcessorInput::Parked => self.pending_materialized.rotate_left(1),
+        }
+    }
+
+    /// Fails `input`, whose dependencies could not be read because of `error`, and reports it.
+    fn refuse_input<C: error_stack::Context>(
+        &mut self,
+        branch: &BranchRuntime,
+        input: ProcessorInput,
+        error: &Report<C>,
+    ) {
+        let batch = self.take_input(input);
+        branch.runtime.handle_internal_processor_error_for_acks(
+            &branch.domain,
+            self.kind,
+            &self.processor,
+            batch.acks.iter(),
+            error,
+        );
+    }
+
+    /// Takes `input` through this processor's operation once its dependencies are present, parks it
+    /// while a `REQUIRED WAIT` dependency is absent, and answers it here when they end it.
     fn execute_input<'a>(
         &'a mut self,
         branch: &'a mut BranchRuntime,
         incoming_relay: &'a RelayName,
-        batch: RelayRecordBatch,
-        required_wait: Option<AckParkGuard>,
+        input: ProcessorInput,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
-            let routing = match branch.domain_routing() {
-                Ok(routing) => routing,
+            let execution_now = match self.begin_input(branch) {
+                Ok(execution_now) => execution_now,
                 Err(error) => {
-                    drop(required_wait);
-                    branch.runtime.handle_internal_processor_error_for_acks(
-                        &branch.domain,
-                        self.kind,
-                        &self.processor,
-                        batch.acks.iter(),
-                        &error,
-                    );
+                    self.refuse_input(branch, input, &error);
                     return;
                 }
             };
-            self.refresh(routing);
-            let execution_snapshot = match branch.domain_clock.snapshot() {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    drop(required_wait);
-                    branch.runtime.handle_internal_processor_error_for_acks(
-                        &branch.domain,
-                        self.kind,
-                        &self.processor,
-                        batch.acks.iter(),
-                        &error.change_context(RelayProcessorError::ExecutionTime),
-                    );
-                    return;
-                }
-            };
-            let execution_now = execution_snapshot.now();
-            let materialized_values = match self
-                .resolve_materialized_dependencies(branch, &batch.key, execution_now)
-                .await
-            {
-                Ok(MaterializedDependencyResolution::Ready(values)) => {
-                    drop(required_wait);
-                    values
-                }
+            let resolution = self
+                .resolve_materialized_dependencies(branch, self.input_key(&input), execution_now)
+                .await;
+            let materialized_values = match resolution {
+                Ok(MaterializedDependencyResolution::Ready(values)) => values,
                 Ok(MaterializedDependencyResolution::Skip) => {
-                    drop(required_wait);
-                    for ack in batch.acks.iter() {
-                        ack.ack_success();
-                    }
+                    self.take_input(input).ack_success();
                     return;
                 }
                 Ok(MaterializedDependencyResolution::Wait) => {
-                    let parks_first = required_wait.is_none();
-                    let pending = match required_wait {
-                        Some(required_wait) => PendingMaterializedBatch::parked_again(
-                            incoming_relay.clone(),
-                            batch,
-                            required_wait,
-                        ),
-                        None => PendingMaterializedBatch::new(incoming_relay.clone(), batch),
-                    };
-                    self.pending_materialized.push_back(pending);
-                    if parks_first {
-                        branch
-                            .runtime
-                            .inner
-                            .fault_injection
-                            .record_materialized_wait_if_armed(
-                                &branch.domain,
-                                self.kind,
-                                &self.processor,
-                            );
-                    }
+                    self.wait_for_dependency(branch, incoming_relay, input);
                     return;
                 }
                 Err(error) => {
-                    drop(required_wait);
-                    branch.runtime.handle_internal_processor_error_for_acks(
-                        &branch.domain,
-                        self.kind,
-                        &self.processor,
-                        batch.acks.iter(),
-                        &error,
-                    );
+                    self.refuse_input(branch, input, &error);
                     return;
                 }
             };
+            let batch = self.take_input(input);
             let Some(batch) = self
                 .filter_input_batch(
                     branch,
@@ -2270,7 +2354,7 @@ impl RelayProcessorNode {
         match &mut self.operation {
             RelayProcessorOperationNode::Inferencer { session, .. } => {
                 if let Some(carried) = session.carried() {
-                    carried.publish();
+                    carried.checkpoint();
                 }
                 Ok(())
             }

@@ -224,7 +224,7 @@ impl SessionServiceImpl {
             Ok(page) => StateInspectionResult::Page(page),
             Err(error) => {
                 tracing::debug!(error = %format_args!("{error:#}"), "operations inspection encoding refused");
-                StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge)
+                StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge.into())
             }
         };
         observed_answer(

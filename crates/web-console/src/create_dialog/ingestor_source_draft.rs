@@ -20,20 +20,21 @@ use meticulous::OptionExt as _;
 use nervix_models::{
     ChoiceRequirement, ClientIngestorEntity, ClientName, DomainClockPeriod, EndpointIngestMode,
     EndpointName, HttpEndpointIngestor, HttpIngestorEntity, HttpRequestHeader,
-    HttpRequestHeaderValue, HttpRequestIngestMode, HttpRequestIngestor, IngestDeliveryKind,
-    IngestQuiesceKind, IngestQuiesceMode, IngestQuiesceOverflow, IngestStartPosition,
-    IngestorEntity, IngestorEntityKind, KafkaConsumerGroupName, KafkaIngestMode,
-    KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicIngestor, KafkaTopicName, ModelName,
-    MqttIngestMode, MqttIngestorEntity, MqttQos, MqttSession, MqttTopicFilter, MqttTopicIngestor,
-    NatsConsumerName, NatsIngestMode, NatsIngestorEntity, NatsQueueGroupName, NatsStreamIngestMode,
-    NatsStreamIngestor, NatsStreamName, NatsSubjectIngestor, NatsSubjectName, NodeRef,
-    PayloadSizeLimit, PrometheusIngestMode, PrometheusIngestorEntity, PrometheusQueryIngestor,
-    PulsarIngestMode, PulsarIngestorEntity, PulsarSubscription, PulsarSubscriptionName,
-    PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicIngestor, PulsarTopicName,
-    RabbitMqIngestMode, RabbitMqIngestorEntity, RabbitMqQueueIngestor, RabbitMqQueueName,
-    RateLimit, RateLimitRefusal, RateLimits, RateQuantity, RedisChannelName, RedisChannelPattern,
-    RedisIngestorEntity, RedisPubSubIngestMode, RedisPubSubIngestor, RedisSubscriptionTarget,
-    RetryPolicy, SqsIngestMode, SqsIngestorEntity, SqsQueueIngestor, SqsQueueName, SqsReceiveMax,
+    HttpRequestHeaderValue, HttpRequestIngestMode, HttpRequestIngestor, HttpResponseRules,
+    IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceMode, IngestQuiesceOverflow,
+    IngestStartPosition, IngestorEntity, IngestorEntityKind, KafkaConsumerGroupName,
+    KafkaIngestMode, KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicIngestor, KafkaTopicName,
+    ModelName, MqttIngestMode, MqttIngestorEntity, MqttQos, MqttSession, MqttTopicFilter,
+    MqttTopicIngestor, NatsConsumerName, NatsIngestMode, NatsIngestorEntity, NatsQueueGroupName,
+    NatsStreamIngestMode, NatsStreamIngestor, NatsStreamName, NatsSubjectIngestor, NatsSubjectName,
+    NodeRef, PayloadSizeLimit, PrometheusIngestMode, PrometheusIngestorEntity,
+    PrometheusQueryIngestor, PulsarIngestMode, PulsarIngestorEntity, PulsarSubscription,
+    PulsarSubscriptionName, PulsarSubscriptionOwnership, PulsarSubscriptionType,
+    PulsarTopicIngestor, PulsarTopicName, RabbitMqIngestMode, RabbitMqIngestorEntity,
+    RabbitMqQueueIngestor, RabbitMqQueueName, RateLimit, RateLimitRefusal, RateLimits,
+    RateQuantity, RedisChannelName, RedisChannelPattern, RedisIngestorEntity,
+    RedisPubSubIngestMode, RedisPubSubIngestor, RedisSubscriptionTarget, RetryPolicy,
+    SqsIngestMode, SqsIngestorEntity, SqsQueueIngestor, SqsQueueName, SqsReceiveMax,
     SyslogIngestMode, SyslogIngestorEntity, SyslogListenerIngestor, WebsocketsConnectionIngestor,
     WebsocketsEndpointIngestor, WebsocketsIngestMode, WebsocketsIngestorEntity,
     WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders, ZeroMqIngestMode, ZeroMqIngestorEntity,
@@ -43,7 +44,10 @@ use nervix_plexus::parse_expression;
 use strum::IntoEnumIterator as _;
 use thiserror::Error;
 
-use super::SelectedReference;
+use super::{
+    SelectedReference,
+    response_arms::{ResponseArmsDraft, ResponseArmsDraftError},
+};
 
 /// The `INSTANCES` choice of an entity whose transport keeps partitions, spelled as the vocabulary
 /// spells it.
@@ -67,11 +71,13 @@ impl OffsetChoice {
     /// The name the declaration gives this choice.
     fn name(self) -> &'static str {
         match self {
-            Self::Domain => "DOMAIN",
+            Self::Domain => KafkaOffsetMode::DOMAIN_CHOICE,
             Self::ConsumerGroup(IngestStartPosition::Earliest) => {
-                "CONSUMER GROUP START AT EARLIEST"
+                KafkaOffsetMode::GROUP_FROM_EARLIEST_CHOICE
             }
-            Self::ConsumerGroup(IngestStartPosition::Latest) => "CONSUMER GROUP START AT LATEST",
+            Self::ConsumerGroup(IngestStartPosition::Latest) => {
+                KafkaOffsetMode::GROUP_FROM_LATEST_CHOICE
+            }
         }
     }
 
@@ -176,6 +182,8 @@ pub(super) struct IngestorEntityDraft {
     pub(super) method: String,
     pub(super) request_headers: Vec<RequestHeaderDraft>,
     pub(super) max_body_size: String,
+    /// The `ON RESPONSE` arms that say what each answer to an HTTP request ingestor's poll means.
+    pub(super) responses: ResponseArmsDraft,
     pub(super) upgrade_headers: Vec<WebsocketsUpgradeHeader>,
     pub(super) every: String,
     pub(super) instances: String,
@@ -395,6 +403,23 @@ impl IngestorEntityDraft {
         requirement.accepts(chosen)
     }
 
+    /// Whether the form offers `choice` of the option `keywords` opens beside the choices made so
+    /// far. `INSTANCES PER TRANSPORT PARTITION` needs the choices its entity declares for it; every
+    /// other choice an option declares needs none.
+    pub(super) fn choice_enabled(&self, keywords: &str, choice: &str) -> bool {
+        let Some(kind) = self.kind else {
+            return false;
+        };
+        if keywords != "INSTANCES" || choice != TRANSPORT_PARTITION_INSTANCES {
+            return true;
+        }
+        kind.capabilities()
+            .instancing
+            .requires(nervix_models::IngestorInstances::PerTransportPartition)
+            .iter()
+            .all(|requirement| self.requirement_met(requirement))
+    }
+
     pub(super) fn mode_enabled(&self, mode: IngestDeliveryKind) -> bool {
         let Some(kind) = self.kind else {
             return false;
@@ -469,6 +494,7 @@ impl IngestorEntityDraft {
                     .map(HttpRequestHeader::from)
                     .collect(),
                 max_body_size: self.max_body_size()?,
+                responses: self.responses()?,
                 every: self.every()?,
                 mode: HttpRequestIngestMode::NoAck,
                 quiesce,
@@ -655,6 +681,11 @@ impl IngestorEntityDraft {
         Ok(EndpointName::from(reference))
     }
 
+    /// The `ON RESPONSE` arms of an HTTP request ingestor, refused by the arm that is wrong.
+    fn responses(&self) -> error_stack::Result<HttpResponseRules, IngestorEntityDraftError> {
+        self.responses.build(IngestorEntityDraftError::ResponseArms)
+    }
+
     fn required(
         &self,
         value: &str,
@@ -675,14 +706,24 @@ impl IngestorEntityDraft {
             self.instances.trim()
         };
         if value.eq_ignore_ascii_case(TRANSPORT_PARTITION_INSTANCES) {
-            // Only an entity whose transport keeps partitions offers this form.
+            // Only an entity whose transport keeps partitions offers this form, and only beside
+            // the choices it declares the form requires.
             let declared = nervix_models::IngestorInstances::PerTransportPartition;
-            let permitted = match self.kind {
-                Some(kind) => kind.capabilities().instancing.permits(declared),
-                None => false,
-            };
-            if !permitted {
+            let Some(kind) = self.kind else {
                 return Err(Report::new(IngestorEntityDraftError::Instances));
+            };
+            let capability = kind.capabilities().instancing;
+            if !capability.permits(declared) {
+                return Err(Report::new(IngestorEntityDraftError::Instances));
+            }
+            for requirement in capability.requires(declared) {
+                if !self.requirement_met(requirement) {
+                    return Err(Report::new(
+                        IngestorEntityDraftError::InstancingRequirement {
+                            requirement: *requirement,
+                        },
+                    ));
+                }
             }
             return Ok(declared);
         }
@@ -1017,6 +1058,8 @@ pub(super) enum IngestorEntityDraftError {
     Method,
     #[error("MAX BODY SIZE must be a positive supported byte size")]
     MaxBodySize,
+    #[error("{0}")]
+    ResponseArms(ResponseArmsDraftError),
     #[error("Enter valid literal upgrade headers")]
     UpgradeHeaders,
     #[error("EVERY must be a positive domain-clock duration")]
@@ -1045,6 +1088,8 @@ pub(super) enum IngestorEntityDraftError {
     MqttQos,
     #[error("The selected mode requires {}", requirement.phrase())]
     OptionRequirement { requirement: ChoiceRequirement },
+    #[error("INSTANCES PER TRANSPORT PARTITION requires {}", requirement.phrase())]
+    InstancingRequirement { requirement: ChoiceRequirement },
     #[error("Choose an ON QUIESCE mode")]
     Quiesce,
     #[error("This ingestor cannot use the selected ON QUIESCE mode")]
@@ -1093,6 +1138,7 @@ mod tests {
         SelectedReference,
         ingestor_draft::{IngestorDraft, TimestampDraft},
         ingestor_route_draft::{FlushDraft, InheritDraft},
+        response_arms::ResponseArmsDraft,
     };
 
     #[test]
@@ -1209,6 +1255,7 @@ mod tests {
                     .max_body_size
                     .map(|limit| limit.to_string())
                     .unwrap_or_default();
+                draft.responses = ResponseArmsDraft::from(&entity.responses);
                 draft.every = entity.every.to_string();
             }
             IngestorEntity::Websockets(WebsocketsIngestor::Connection(entity)) => {
@@ -1509,6 +1556,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The form offers `INSTANCES PER TRANSPORT PARTITION` only beside the choices the entity
+    /// declares the form requires, and refuses a draft that keeps the form once those choices
+    /// change, naming the requirement. A Kafka topic needs the domain's offsets, since each
+    /// instance owns the offsets of the partitions dealt to it; a Pulsar topic needs nothing.
+    #[test]
+    fn the_transport_partition_choice_needs_the_choices_its_entity_requires() {
+        let mut kafka = complete(IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic));
+        kafka.consumer_group = "readers".into();
+        kafka.choose_option("INSTANCES", super::TRANSPORT_PARTITION_INSTANCES);
+        assert!(kafka.choice_enabled("INSTANCES", super::TRANSPORT_PARTITION_INSTANCES));
+        let built = kafka
+            .build()
+            .assured("domain offsets keep the transport-partition form");
+        assert_eq!(
+            built.instances(),
+            Some(nervix_models::IngestorInstances::PerTransportPartition)
+        );
+        for start_at in [IngestStartPosition::Earliest, IngestStartPosition::Latest] {
+            kafka.choose_option("OFFSET BY", OffsetChoice::ConsumerGroup(start_at).name());
+            assert!(!kafka.choice_enabled("INSTANCES", super::TRANSPORT_PARTITION_INSTANCES));
+            assert!(kafka.choice_enabled("INSTANCES", "<count>"));
+            assert!(kafka.choice_enabled("OFFSET BY", KafkaOffsetMode::DOMAIN_CHOICE));
+            let Err(refused) = kafka.build() else {
+                panic!("a consumer group's offsets leave the transport-partition form unmet");
+            };
+            assert_eq!(
+                refused.current_context().to_string(),
+                "INSTANCES PER TRANSPORT PARTITION requires OFFSET BY DOMAIN"
+            );
+        }
+        kafka.choose_option("INSTANCES", "<count>");
+        let built = kafka
+            .build()
+            .assured("a consumer group's offsets take a count");
+        assert_eq!(
+            built.instances(),
+            Some(nervix_models::IngestorInstances::ONE)
+        );
+
+        let mut pulsar = complete(IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic));
+        pulsar.choose_option("INSTANCES", super::TRANSPORT_PARTITION_INSTANCES);
+        assert!(pulsar.choice_enabled("INSTANCES", super::TRANSPORT_PARTITION_INSTANCES));
+        assert!(pulsar.build().is_ok());
     }
 
     fn complete(kind: IngestorEntityKind) -> IngestorEntityDraft {

@@ -38,7 +38,7 @@ Feature: Typed ingestor metadata
     When these Plexus statements fail with "ingestor 'http_request_ingestor' in domain '{{domain}}' reads metadata.missing in its route to 'events', but HTTP REQUEST ingestors declare only metadata.status and metadata.polled_at"
       """
       CREATE HTTP REQUEST INGESTOR http_request_ingestor
-        FROM http_main METHOD 'GET' EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL SET tag = metadata.missing UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "ingestor 'http_endpoint_ingestor' in domain '{{domain}}' reads metadata.missing in its route to 'events', but HTTP ENDPOINT ingestors declare only metadata.method, metadata.path, metadata.query, metadata.remote_addr, metadata.host and metadata.remote_ip"
@@ -209,7 +209,7 @@ Feature: Typed ingestor metadata
     When these Plexus statements fail with "ingestor 'http_status_time' in domain '{{domain}}' takes its TIMESTAMP AT metadata.status, but HTTP REQUEST ingestors declare metadata.status as U16, not DATETIME"
       """
       CREATE HTTP REQUEST INGESTOR http_status_time
-        FROM http_main METHOD 'GET' EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TIMESTAMP AT metadata.status
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
@@ -225,7 +225,7 @@ Feature: Typed ingestor metadata
     When these Plexus statements are executed on the leader node
       """
       CREATE HTTP REQUEST INGESTOR http_poll_time
-        FROM http_main METHOD 'GET' EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TIMESTAMP AT metadata.polled_at
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       SHOW CREATE INGESTOR http_poll_time;
@@ -241,7 +241,7 @@ Feature: Typed ingestor metadata
     When these Plexus statements are executed on the leader node
       """
       CREATE HTTP REQUEST INGESTOR http_now_time
-        FROM http_main METHOD 'GET' EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       ALTER HTTP REQUEST INGESTOR http_now_time SET TIMESTAMP AT metadata.polled_at;
@@ -272,7 +272,7 @@ Feature: Typed ingestor metadata
         'endpoint' = '{{mock_http_addr}}/http/{{test_id}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled FROM source
-        METHOD 'GET' EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
+        METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
         TIMESTAMP AT metadata.polled_at
         TO events INHERIT ALL SET polled_at = metadata.polled_at UNPARAMETRIZED
         FLUSH IMMEDIATE;

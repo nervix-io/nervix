@@ -27,9 +27,11 @@ left their branch, so a branch's removal never discards them (see [Emitters](emi
 
 The web console's **Create** menu also has a parametrizer form. Its schema picker searches internal
 schemas in the captured domain, including schemas staged earlier in the attached transaction; the
-form requires a TTL and a positive branch maximum for the whole parametrizer, at least its
-partition count, and starts its partition count at 1. Registry validation checks whether the
-selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the canonical
+form requires a TTL and a positive branch maximum for the whole parametrizer, at least any
+partition count the declaration writes. It offers every partition declaration, a count, inherited
+partitions and inherited partitions grouped into a count (see [Declaring
+Partitions](partitioned-branches.md#declaring-partitions)), and starts with a count of 1. Registry
+validation checks whether the selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the canonical
 declaration and `DESCRIBE PARAMETRIZER <name>` reports its configured maximum and each partition's
 share of it. The [branch lifecycle metrics](metrics-and-observability.md#branch-lifecycle-signals)
 report how many branches are live.
@@ -51,7 +53,10 @@ CREATE RELAY global_notifications SCHEMA notification UNPARAMETRIZED;
 
 ## Relay Partitions
 
-A parametrizer declares how its keys are divided into partitions.
+A parametrizer declares how its keys are divided into partitions. [Partitioned
+Branches](partitioned-branches.md) owns the partition model: the declarations, the execution units,
+instances, placement across units and repartitioning. This section covers what a partition means
+for a relay.
 
 ```plexus
 CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
@@ -68,22 +73,25 @@ That index stays fixed while the partition count stays the same.
 A parametrizer with inherited partitions takes its external coordinate from a Kafka or Pulsar record's native position.
 It follows the observed count or folds coordinates into a declared number of groups. Discovery,
 co-producing topics, idle groups and reader placement are described in
-[Inherited Partitions](partitioning.md).
+[Inherited Partitions](partitioned-branches.md#inherited-partitions).
 
 Every relay whose parametrizer declares several partitions is scheduled as one unit per partition,
 partition `0` through `n - 1`. Each partition has its own owner, its own state replicas and its own
 failover. The scheduler spreads a relay's partitions over the eligible nodes, least loaded first and
-then round-robin, so four partitions on three nodes span at least two of them. Placement rules move a
-partitioned relay as a whole only through `REQUIRE COLOCATION`, which keeps every partition with its
-placement group; preferences and soft separation leave its partitions where the scheduler spread
-them. See [Placement](placement.md).
+then round-robin, so four partitions on three nodes span at least two of them. Of the placement
+policies, only `REQUIRE COLOCATION` moves a partition the scheduler placed, and on the hops it
+covers it keeps each partition with the units that hop corresponds to: partition `p` with partition
+`p` of the parametrizer's other graph nodes, and every partition with a single emitter it feeds.
+Preferences and soft separation leave the partitions where the scheduler spread them. See
+[Placement Across Units](partitioned-branches.md#placement-across-units).
 
 The parametrizer has a separate scheduled unit for each partition. It keeps that partition's
 branch identities, activity order, TTL and limit in one registry and publishes the branch table
 that entry points, processors, generators, relay owners and materialized relays follow. A new
 key's first record waits at the ingestor or reingestor entry point until this owner answers; the
-owner holds no message. A generator's own output does not refresh the branch's TTL. At this
-revision `MAX BRANCHES` is the numeric maximum within each partition.
+owner holds no message. A generator's own output does not refresh the branch's TTL. The partition's
+share of `MAX BRANCHES` bounds its live branches, as [The Branch Maximum](#the-branch-maximum)
+describes.
 
 Each partition owner holds:
 
@@ -141,7 +149,7 @@ applies to it. `PARTITIONS INHERITED` takes its count from the transport after t
 transport has more partitions than `MAX BRANCHES`, every partition still holds one branch, so the
 parametrizer can hold one branch per partition, more than its `MAX BRANCHES`. `DESCRIBE PARAMETRIZER`
 then reports that effective maximum (see
-[Inherited Partitions](partitioning.md#the-branch-maximum-of-an-observed-count)).
+[Inherited Partitions](partitioned-branches.md#the-branch-maximum-of-an-observed-count)).
 
 `DESCRIBE PARAMETRIZER` shows the maximum and each partition's share, grouping the partitions that
 hold the same share:
@@ -183,12 +191,14 @@ domain:
 ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
 ```
 
-The change begins the parametrizer's next partition epoch. On a running domain it activates entity by
-entity, without pausing the domain: Nervix gates, drains and force-flushes the relays of the parametrizer,
-the processors and generators it divides into partitions, and every producer into and consumer of
-those relays, and from then on producers place each key by the new count. Every other entity of
-the domain keeps running, and session subscriptions of the relays keep receiving rows. On a stopped
-domain the epoch begins at the commit, and the next `START` builds the new set of partitions.
+The change begins the parametrizer's next partition epoch. On a running domain it activates entity
+by entity, without pausing the domain: Nervix gates, drains and force-flushes the relays of the
+parametrizer, the processors and generators it divides into partitions, and every entity that reads
+rows or materialized state from those relays or writes rows into them, through a route, an error arm
+or a correlation timeout alike, and from then on producers place each key by the new count. Every
+other entity of the domain keeps running, and session subscriptions of the relays keep receiving
+rows. On a stopped domain the epoch begins at the commit, and the next `START` builds the new set of
+partitions.
 
 A key whose partition changes keeps its state. The partition the new count places a key in claims
 it the first time it receives one of the key's records: that record and the key's later records
@@ -264,7 +274,17 @@ themselves is outside state inspection by decision. A unit whose owner cannot an
 until it holds no key, and takes no new records. Once no partition holds a key outside its
 partition, the leader retires the transition, which pauses nothing: `previous partitions`
 disappears from `DESCRIBE PARAMETRIZER`, every partition stops claiming keys and the holding units are
-removed. Until then a change to yet another count is refused, so
+removed. The leader asks each node that runs a unit of the parametrizer's keyed entities once per
+transition, over the [drain exchange](./interconnect.md#drain-exchange), and the node answers once
+its units hold, claim and park no key outside their partition; the leader retires the transition as
+soon as every node answered, and several finished transitions retire one after another. No
+interval paces it, and with no transition the leader asks nothing. A unit that moves, or a node's
+run that ends, before the retirement commits refuses the commit, and the leader asks again. Any
+other change to the domain, such as another parametrizer's transition beginning or retiring,
+leaves the questions it holds as they are. A
+statement that holds the domain, such as a `STOP` or a `START`, or a transaction that commits
+it, defers the retirement until it gives the domain up. Until then a change to yet another count
+is refused, so
 every key has one partition that may hold it outside its own:
 
 ```text
@@ -508,56 +528,52 @@ Materialized state is also the readable snapshot surface for `GENERATOR` nodes. 
 
 A partitioned materialized relay keeps each key's row with the owner of the key's partition and
 replicates each partition to its own state replicas. A materialized dependency reads one key's row
-from the owner of that key's partition, and a generator reads every partition's rows from their
-owners.
+from the owner of that key's partition, and each generator unit reads the rows of its own partition
+from that partition's owner.
 
 ### Inspect Materialized State
 
 ```plexus
-SHOW RELAY events MATERIALIZED STATE
-  FOR ALL BRANCHES LIMIT 100 FORMAT JSON;
-SHOW RELAY events MATERIALIZED STATE
-  FOR BRANCH KEY { tenant = 'alpha' } LIMIT 10 FORMAT TEXT;
+SHOW RELAY events MATERIALIZED STATE record LIMIT 100 FORMAT JSON;
+SHOW RELAY events MATERIALIZED STATE record
+  WHERE branch.tenant = 'alpha' LIMIT 10 FORMAT TEXT;
 ```
 
-The clauses are ordered: optional `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED` or
-`FOR BRANCH KEY { field = literal, ... }`; optional `LIMIT n` with optional
-`AFTER 'continuation'`; optional `FORMAT TEXT` or `FORMAT JSON`. The default selector reads all
-branches and the default format is text. `LIMIT` is positive and cannot exceed the serving node's
-inspection row capability. Branch key fields follow the same typed, complete-key rules as state reset: string, boolean, signed
-64-bit integer, finite 64-bit float and `DURATION` literals match their declared field types exactly. `FOR ALL
-BRANCHES` reads every branch regardless of its key field types. Every `SHOW ... STATE` statement
-shares these clauses, the envelope, the continuation rules and the refusals described here;
-[State Inspection](state-inspection.md) describes how a read is answered across them.
+The table name `record` is required. The optional clauses are ordered: `WHERE <condition>`,
+`LIMIT n` with optional `AFTER 'continuation'`, and `FORMAT TEXT` or `FORMAT JSON`. The default
+format is text. `LIMIT` is positive and cannot exceed the serving node's inspection row capability.
+`WHERE` filters across `partition` (`U32`, parametrized relays only), `branch.<field>` (the
+parametrizer's key fields), and `state.<column>` (the relay's fields plus its appended
+`ingested_at_low_watermark` and `ingested_at_high_watermark` columns). Every non-WASM
+`SHOW ... STATE` statement shares these clauses, the flat `StateTablePage` envelope, continuation
+fencing and refusals; [State Inspection](state-inspection.md) describes how a read is answered
+across them.
 
-Every successful read carries `CommandOutcome.state`, a typed `StateInspection` envelope. It names
-the domain and relay, complete selected branch/row/Arrow-byte counts, and each execution unit's
-owner, replicas and read origin. Branch counts count branch keys; unparametrized state has
-zero branches even when it has a row. Each origin includes the serving process incarnation, a captured-cut
-fingerprint, generation and revision high-watermarks, and the `live` or `stored` stage. The
-fingerprint includes every captured branch-local state lifetime and its generation/revision; the
-high-watermarks alone do not identify a multi-branch cut. Stopped-state inspection reads stored
-state without starting the domain.
+Every successful read carries `CommandOutcome.state`, a typed `StateInspection` envelope holding
+`StateTablePage`. For a parametrized relay, its columns begin with `partition` (`U32`) and each
+`branch.<field>`, followed by the `state.<column>` payload fields and the two `Datetime` ingestion
+watermark columns. For an unparametrized relay, `partition` and `branch.` columns are absent and
+referencing them in `WHERE` is refused as `invalid_condition`. A user payload field with a
+watermark-like name retains its name and type; the appended watermark receives a distinct name.
+`WHERE` may test a sensitive field or branch key, while returned sensitive cells remain `Redacted`
+(rendered as `"<masked>"` in text). Stopped-state inspection reads stored state without starting
+the domain and filters stored copies identically. Empty results carry `rows: 0`, no frames and no
+continuation. Unfiltered totals, owner placement and resident memory remain in `DESCRIBE RELAY`.
 
-Each unit's rows form one `records` section, which carries its name, the existing `RowSchema`,
-verified Row batches, omitted-row count and positional low/high watermark column identities. The
-watermark columns follow the relay's fields as `ingested_at_low_watermark` and
-`ingested_at_high_watermark`. A user payload field with a watermark-like name retains its name and
-type; metadata receives a distinct name. Typed branch keys accompany each
-parametrized batch. Sensitive payload and branch cells are `Redacted`, exactly as for subscriptions;
-text renders them as `"<masked>"`. Empty state has zero counts, no row sections and no continuation.
+Text prints the entity header, `table: record`, `rows: <n>`, one compact JSON line per row keyed by
+column display name (`partition`, `branch.<field>`, `state.<column>`), and any `continuation`. JSON
+is one document containing the same envelope with `outcome: "table"`; cells carry their types,
+floating-point bits, datetime nanoseconds and base64 bytes, preserving values that ordinary JSON
+numbers cannot express exactly. Programs should read the typed envelope rather than parse text.
 
-Text prints owner and origin headers followed by the shared subscription Row presentation, one
-line per row. JSON is one document containing the same envelope; cells carry their types, floating
-point bits, datetime nanoseconds and base64 bytes, preserving values that ordinary JSON numbers
-cannot express exactly. Programs should read the typed envelope rather than parse text.
-
-Rows are ordered by unit and canonical branch key, with the unparametrized execution first. A bounded reply may include a continuation even
-when fewer than `LIMIT` rows fit. Resume with the same relay and selector, `LIMIT n AFTER 'token'`.
-Complete counts remain counts of the selected state, not just this page. Tokens bind the committed
-control revision, schema, all captured source lifetimes/origins and the last branch/offset. A changed
-cut is refused as `stale_continuation`; obtain a fresh first page. Inspection retains no historical
-cursor cache and does not provide a snapshot spanning independent requests.
+Rows are ordered by unit and canonical branch key, with the unparametrized execution first. A bounded
+reply may include a continuation even when fewer than `LIMIT` rows fit; the continuation position
+counts examined rows and binds the table name and canonical `WHERE` condition. Resume with the same
+relay, table and `WHERE` condition, `LIMIT n AFTER 'token'`. Tokens bind the committed control
+revision, schema, all captured source lifetimes/origins and the last examined branch/offset. A
+changed cut or mismatched table/`WHERE` is refused as `stale_continuation`; obtain a fresh first
+page. Inspection retains no historical cursor cache and does not provide a snapshot spanning
+independent requests.
 
 A token is sealed with a secret only the cluster keeps: a client passes it back verbatim and can
 neither read the position inside it nor change it. It continues the read through any node and after
