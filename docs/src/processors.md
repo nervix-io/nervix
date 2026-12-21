@@ -902,8 +902,9 @@ before storing the inferencer and prepares it once per revision, shared by every
 
 `INPUTS` hands a field to the model with `'<port>' <tensor type> = state.<field>`. The binding is
 the whole value of that model input, with no function, cast or arithmetic, and the VM never
-compiles it: the tensor a branch carries goes to the model as it is. Every field is read by
-exactly one model input, whose tensor type is exactly the field's.
+compiles it: the tensor a branch carries goes to the model as it is. An input that reads a state
+field inside a larger expression, such as `abs(state.total)`, is refused before activation. Every
+field is read by exactly one model input, whose tensor type is exactly the field's.
 
 `SAVE { <field> = '<port>' <tensor type>, ... }` names, for every field exactly once, the model
 output that holds its next value, with the output's tensor type written as `OUTPUT SCHEMA` writes

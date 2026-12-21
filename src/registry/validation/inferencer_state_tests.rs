@@ -257,6 +257,31 @@ fn every_field_is_read_whole_by_exactly_one_input_of_its_exact_type() {
 }
 
 #[test]
+fn a_state_field_inside_an_input_expression_is_refused() {
+    let declared = paired(INITIALIZE, SAVE);
+    for (inputs, state) in [
+        (
+            ", 'carry_total' DENSE TENSOR<F32>[2] = state.total, 'carry-count' DENSE \
+             TENSOR<F32>[] = abs(state.count)",
+            declared.as_str(),
+        ),
+        (
+            ", 'carry_total' DENSE TENSOR<F32>[2] = state.total, 'carry-count' DENSE \
+             TENSOR<F32>[] = CAST::<F32>(state.count)",
+            declared.as_str(),
+        ),
+        (", 'carry-count' DENSE TENSOR<F32>[] = abs(state.count)", ""),
+    ] {
+        let error = refusal(&statement(inputs, state, ""));
+        assert_eq!(
+            error.to_string(),
+            "INPUTS 'carry-count' reads state.count inside an expression; a model input reads a \
+             state field whole, as state.count"
+        );
+    }
+}
+
+#[test]
 fn a_saved_output_has_its_field_type_and_appears_in_no_other_clause() {
     let error = refusal(&statement(
         READS,

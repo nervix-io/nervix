@@ -713,8 +713,6 @@ mod tests {
         for state_input in [
             "'state_in' DENSE TENSOR<F32>[2] = state.total * 2",
             "'state_in' DENSE TENSOR<F32>[2] = state.",
-            "'state_in' DENSE TENSOR<F32>[2] = abs(state.total)",
-            "'state_in' DENSE TENSOR<F32>[2] = CAST::<F32>(state.total)",
         ] {
             let input = stateful_statement(state_input, complete);
             assert!(parse_create_inferencer(&input).is_err(), "{input}");
@@ -725,6 +723,17 @@ mod tests {
         ))
         .expect_err("arithmetic over a state field is refused");
         assert!(format!("{refusal:?}").contains("found *"), "{refusal:?}");
+        // A state field inside a call or a cast is an ordinary expression input, never the
+        // binding of a state field; registry validation refuses it before activation.
+        for state_input in [
+            "'state_in' DENSE TENSOR<F32>[2] = abs(state.total)",
+            "'state_in' DENSE TENSOR<F32>[2] = CAST::<F32>(state.total)",
+        ] {
+            let parsed = parse_create_inferencer(&stateful_statement(state_input, complete))
+                .expect("an expression input parses");
+            assert_eq!(parsed.inputs[1].state_field(), None, "{state_input}");
+            assert!(parsed.inputs[1].expression().is_some(), "{state_input}");
+        }
     }
 
     fn to_tokens(input: &str) -> Vec<Token> {

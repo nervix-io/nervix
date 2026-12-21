@@ -16,9 +16,9 @@ use ahash::{HashMap, HashSet};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
-    CreateInferencer, CreateSchema, DomainName, Expression, FieldName, InferencerStateDeclaration,
-    InferencerStateInitial, InferencerTensorDimension, InferencerTensorSchema, ModelIndex,
-    ModelName, SchemaName,
+    CreateInferencer, CreateSchema, DomainName, Expression, FieldName, FieldScope,
+    InferencerStateDeclaration, InferencerStateInitial, InferencerTensorDimension,
+    InferencerTensorSchema, ModelIndex, ModelName, SchemaName,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -43,6 +43,11 @@ pub(in crate::registry) enum InferencerStateValidationError {
     ArrowAxis,
     #[error("INPUTS reads state.{field}, but the inferencer declares no STATE SCHEMA")]
     ReadWithoutState { field: FieldName },
+    #[error(
+        "INPUTS '{port}' reads state.{field} inside an expression; a model input reads a state \
+         field whole, as state.{field}"
+    )]
+    ReadInsideExpression { port: String, field: FieldName },
     #[error("state field '{field}' cannot be OPTIONAL")]
     OptionalField { field: FieldName },
     #[error("state field '{field}' must be F32 or a fixed-size ARRAY of F32")]
@@ -126,6 +131,7 @@ pub(in crate::registry) fn ensure_inferencer_state(
         domain: domain.clone(),
         node: node.clone(),
     };
+    ensure_whole_state_reads(processor).change_context(declaration())?;
     let Some(state) = &processor.state else {
         if let Some(field) = processor
             .inputs
@@ -315,6 +321,33 @@ fn ensure_complete_records(
         return Err(Report::new(InferencerStateValidationError::SaveMissing {
             field: field.name.clone(),
         }));
+    }
+    Ok(())
+}
+
+/// A model input reads a state field whole, as `state.<field>`: no function, cast or arithmetic
+/// reads one inside a larger expression.
+fn ensure_whole_state_reads(
+    processor: &CreateInferencer,
+) -> error_stack::Result<(), InferencerStateValidationError> {
+    for input in &processor.inputs {
+        let Some(expression) = input.expression() else {
+            continue;
+        };
+        let mut read = None;
+        expression.visit_fields(&mut |reference| {
+            if read.is_none() && reference.scope == FieldScope::State {
+                read = Some(reference.field.clone());
+            }
+        });
+        if let Some(field) = read {
+            return Err(Report::new(
+                InferencerStateValidationError::ReadInsideExpression {
+                    port: input.tensor.clone(),
+                    field,
+                },
+            ));
+        }
     }
     Ok(())
 }
