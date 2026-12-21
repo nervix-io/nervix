@@ -71,13 +71,13 @@ Feature: Typed inspection of published deduplicator keys and window state
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW DEDUPLICATOR remembered STATE FOR BRANCH KEY { tenant = 'west' } LIMIT 1 FORMAT JSON;
+      SHOW DEDUPLICATOR remembered STATE keys WHERE branch.tenant = 'west' LIMIT 1 FORMAT JSON;
       """
-    Then the last processor state counts 2 rows in 1 branches
+    Then the last processor state counts 1 rows in 1 branches
     And the typed inspection used its unit owner and a remote page when the cluster permits it
     When client "reader" executes these Plexus commands
       """
-      SHOW DEDUPLICATOR remembered STATE FORMAT JSON;
+      SHOW DEDUPLICATOR remembered STATE keys FORMAT JSON;
       """
     And these Plexus commands are executed on the leader node
       """
@@ -198,17 +198,21 @@ Feature: Typed inspection of published deduplicator keys and window state
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW WINDOW PROCESSOR retained STATE FOR BRANCH KEY { tenant = 'west' } LIMIT 1 FORMAT JSON;
+      SHOW WINDOW PROCESSOR retained STATE rows WHERE branch.tenant = 'west' LIMIT 1 FORMAT JSON;
       """
-    Then the last processor state counts 2 rows in 1 branches
+    Then the last processor state counts 1 rows in 1 branches
     And the typed inspection used its unit owner and a remote page when the cluster permits it
 
     When client "reader" executes these Plexus commands
       """
-      SHOW WINDOW PROCESSOR retained STATE FOR BRANCH KEY { tenant = 'east' } LIMIT 1 FORMAT JSON;
+      SHOW WINDOW PROCESSOR retained STATE rows WHERE branch.tenant = 'east' LIMIT 1 FORMAT JSON;
       """
-    Then the last processor state counts 0 rows in 1 branches
-    And the last processor state has no "rows" rows
+    Then the last processor state has no "rows" rows
+    When client "reader" executes these Plexus commands
+      """
+      SHOW WINDOW PROCESSOR retained STATE header WHERE branch.tenant = 'east' FORMAT JSON;
+      """
+    Then the last processor state counts 1 rows in 1 branches
     And the last window state keeps an empty branch header after sequence 3
     And the last inspection JSON is the complete typed envelope
     When these Plexus commands are executed on the leader node

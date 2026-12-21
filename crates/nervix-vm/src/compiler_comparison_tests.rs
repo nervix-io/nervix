@@ -176,7 +176,7 @@ fn nullability_follows_each_test_and_extremum() {
 fn operands_outside_each_signature_are_rejected_when_the_program_is_compiled() {
     let cases = [
         (
-            "input.priority IN (1, 2)",
+            "input.priority IN (CAST::<I64>(1), CAST::<I64>(2))",
             "type_mismatch",
             "IN set element 1 has type Int64, but the operand has type Int32",
         ),

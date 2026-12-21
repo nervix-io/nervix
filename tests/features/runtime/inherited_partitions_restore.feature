@@ -101,7 +101,7 @@ Feature: Inherited topology and provenance survive a native backup and restore
     And client "reader" reads deduplicator "distinct_events" state one row per page with unchanged complete counts
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT JSON;
       """
     Then the last typed inspection has 2 returned rows and 2 complete rows
     And the last typed inspection rows match
@@ -112,7 +112,7 @@ Feature: Inherited topology and provenance survive a native backup and restore
     And the complete inspection row order is saved
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection has 1 returned rows and 2 complete rows
     And the inspection continuation is saved with its complete counts and rows
@@ -121,7 +121,7 @@ Feature: Inherited topology and provenance survive a native backup and restore
     And the completed inspection has exactly 2 distinct rows with unchanged complete counts
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR BRANCH KEY { tenant = 'alpha' } LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record WHERE branch.tenant = 'alpha' LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection has 1 returned rows and 1 complete rows
     And the last typed inspection rows match
@@ -158,7 +158,7 @@ Feature: Inherited topology and provenance survive a native backup and restore
     And client "restored_reader" reads deduplicator "distinct_events" state one row per page with unchanged complete counts
     When client "restored_reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT JSON;
       """
     Then the last typed inspection has 2 returned rows and 2 complete rows
     And the last typed inspection rows match
@@ -169,7 +169,7 @@ Feature: Inherited topology and provenance survive a native backup and restore
     And the complete inspection row order is saved
     When client "restored_reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection has 1 returned rows and 2 complete rows
     And the inspection continuation is saved with its complete counts and rows
@@ -178,7 +178,7 @@ Feature: Inherited topology and provenance survive a native backup and restore
     And the completed inspection has exactly 2 distinct rows with unchanged complete counts
     When client "restored_reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR BRANCH KEY { tenant = 'alpha' } LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record WHERE branch.tenant = 'alpha' LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection has 1 returned rows and 1 complete rows
     And the last typed inspection rows match

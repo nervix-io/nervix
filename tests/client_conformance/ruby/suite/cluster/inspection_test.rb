@@ -42,69 +42,81 @@ module RubySuite
         assert_nil license_inspection.entity_name
         assert_equal 'LICENSE', license_inspection.entity_kind
         assert_nil license_inspection.rejection
-        assert_equal 7, license_inspection.counts.rows
-        assert_nil license_inspection.counts.private_state_bytes
-        assert_nil license_inspection.counts.shared_state_input_bytes
-        summary, _, transitions = license_inspection.units.fetch(0).sections
+        assert_nil license_inspection.rejection_detail
+        assert_nil license_inspection.table
+        license_counts = license_inspection.counts
+        assert_instance_of NX::InspectionCounts, license_counts
+        assert_equal [0, 7], [license_counts.branches, license_counts.rows]
+        assert_operator license_counts.bytes, :>, 0
+        assert_nil license_counts.private_state_bytes
+        assert_nil license_counts.shared_state_input_bytes
+        assert_equal 1, license_inspection.unit_count
+        license_unit = license_inspection.units.fetch(0)
+        assert_instance_of NX::InspectionUnit, license_unit
+        assert_equal NX::InspectionUnitKind::SINGLE, license_unit.kind
+        assert_nil license_unit.index
+        assert_equal license_unit.owner, license_unit.origin_node
+        assert_operator license_unit.origin_incarnation, :>, 0
+        assert_instance_of Array, license_unit.replicas
+        assert_equal 32, license_unit.origin_fingerprint.bytesize
+        assert_operator license_unit.origin_generation, :>=, 0
+        assert_operator license_unit.origin_revision, :>=, 0
+        assert_equal NX::InspectionStage::STORED, license_unit.origin_stage
+        assert_equal 7, license_unit.counts.rows
+        summary, _, transitions = license_unit.sections
+        assert_instance_of NX::InspectionSection, summary
+        assert_equal 'summary', summary.name
+        assert_equal 0, summary.omitted_rows
+        assert_nil summary.watermark_low
+        assert_nil summary.watermark_high
+        assert_equal 1, summary.frames.fetch(0).row_count
         facts = (summary.schema.fields + transitions.schema.fields).to_h { |field| [field.name, field.type] }
         assert_equal NX::FieldType::STRING, facts.fetch('policy')
         assert_equal NX::FieldType::DATETIME, facts.fetch('licensing_time')
         assert_equal NX::FieldType::U64, facts.fetch('cluster_key_generation')
         assert_equal NX::FieldType::BOOL, facts.fetch('acknowledged')
-        outcome = execute("SHOW RELAY #{relay} MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;", reader)
+        outcome = execute("SHOW RELAY #{relay} MATERIALIZED STATE record WHERE state.id = 71 LIMIT 1 FORMAT JSON;", reader)
         assert_instance_of NX::Outcome, outcome
         inspection = outcome.state_inspection
         assert_instance_of NX::Inspection, inspection
         assert_nil inspection.rejection
-        counts = inspection.counts
-        assert_instance_of NX::InspectionCounts, counts
-        assert_equal [0, 1], [counts.branches, counts.rows]
-        assert_operator counts.bytes, :>, 0
-        assert_operator counts.private_state_bytes, :>, 0
-        assert_operator counts.shared_state_input_bytes, :>, 0
-        assert_equal 1, inspection.unit_count
+        assert_nil inspection.rejection_detail
+        assert_nil inspection.counts
+        assert_nil inspection.unit_count
+        assert_empty inspection.units
         assert_equal [cluster.domain, 'RELAY', relay], [inspection.domain, inspection.entity_kind, inspection.entity_name]
         assert_nil inspection.continuation
         refute_empty inspection.json
-        unit = inspection.units.fetch(0)
-        assert_instance_of NX::InspectionUnit, unit
-        assert_equal NX::InspectionUnitKind::SINGLE, unit.kind
-        assert_nil unit.index
-        assert_equal unit.owner, unit.origin_node
-        assert_operator unit.origin_incarnation, :>, 0
-        assert_instance_of Array, unit.replicas
-        assert_equal 32, unit.origin_fingerprint.bytesize
-        assert_operator unit.origin_generation, :>=, 0
-        assert_operator unit.origin_revision, :>=, 0
-        assert_equal NX::InspectionStage::LIVE, unit.origin_stage
-        assert_equal 1, unit.counts.rows
-        assert_equal counts.private_state_bytes, unit.counts.private_state_bytes
-        assert_equal counts.shared_state_input_bytes, unit.counts.shared_state_input_bytes
-        section = unit.sections.fetch(0)
-        assert_instance_of NX::InspectionSection, section
-        refute_empty section.name
-        assert_equal 0, section.omitted_rows
-        refute_nil section.watermark_low
-        refute_nil section.watermark_high
-        refute_equal section.watermark_low, section.watermark_high
-        schema = section.schema
+        table = inspection.table
+        assert_instance_of NX::InspectionTable, table
+        assert_equal 'record', table.name
+        assert_equal 1, table.rows
+        assert_nil table.continuation
+        col0 = table.columns.fetch(0)
+        assert_instance_of NX::InspectionColumn, col0
+        assert_equal NX::InspectionColumnScope::STATE, col0.scope
+        assert_equal 'id', col0.name
+        assert_equal 'state.id', col0.display_name
+        schema = table.schema
         assert_equal 'id', schema.fields.fetch(0).name
         assert schema.fields.fetch(10).sensitive
-        frame = section.frames.fetch(0)
+        frame = table.frames.fetch(0)
         assert_instance_of NX::InspectionFrame, frame
         assert_equal 1, frame.row_count
         assert_equal schema.fields.map(&:name), frame.schema.fields.map(&:name)
         buffer = frame.frame
         assert buffer.readonly?
         expected = buffer.get_string
-        refused = execute('SHOW RELAY typed_rows MATERIALIZED STATE FORMAT JSON;', reader).state_inspection
-        assert_equal NX::InspectionRejection::NOT_MATERIALIZED, refused.rejection
+        refused = execute("SHOW RELAY #{relay} MATERIALIZED STATE missing FORMAT JSON;", reader).state_inspection
+        assert_equal NX::InspectionRejection::UNKNOWN_TABLE, refused.rejection
+        assert_includes refused.rejection_detail, 'record'
+        assert_nil refused.table
         assert_nil refused.counts
         assert_nil refused.unit_count
         assert_nil refused.continuation
         assert_empty refused.units
         reader.close
-        outcome = inspection = unit = section = frame = nil
+        outcome = inspection = table = col0 = frame = nil
         GC.start
         GC.compact
         assert_equal expected, buffer.get_string

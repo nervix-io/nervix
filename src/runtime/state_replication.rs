@@ -494,6 +494,16 @@ impl Runtime {
                 "runtime state replica installation failed",
             ));
         }
+        if placement.kind == ModelKind::Parametrizer
+            && self
+                .inner
+                .fault_injection
+                .replicated_branch_lists_are_kept()
+        {
+            return Err(RuntimeStateOperationError::replication(
+                "the replica keeps the list of branches it holds",
+            ));
+        }
         self.validate_ownership_handoff_snapshot(placement, snapshot)
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))
     }

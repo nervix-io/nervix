@@ -7,9 +7,10 @@
 
 use std::ffi::c_int;
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::wire::{
-    StateInspectionCounts, StateInspectionSection, StateInspectionUnit,
+    StateInspectionCounts, StateInspectionSection, StateInspectionUnit, StateTableColumn,
+    StateTablePage,
 };
 use nervix_client_host as host;
 use nervix_primitives::sync::Arc;
@@ -20,7 +21,7 @@ use pyo3::{
 };
 
 use crate::{
-    enums::{InspectionRejection, InspectionStage, InspectionUnitKind},
+    enums::{InspectionColumnScope, InspectionRejection, InspectionStage, InspectionUnitKind},
     errors,
     schema::Schema,
     values,
@@ -61,6 +62,16 @@ impl Inspection {
     #[getter]
     fn rejection(&self) -> Option<InspectionRejection> {
         self.owner.rejection().map(InspectionRejection::from)
+    }
+    #[getter]
+    fn rejection_detail(&self) -> Option<&str> {
+        self.owner.rejection_detail()
+    }
+    #[getter]
+    fn table(&self) -> Option<InspectionTable> {
+        self.owner.table().map(|_| InspectionTable {
+            owner: self.owner.clone(),
+        })
     }
     #[getter]
     fn counts(&self) -> Option<InspectionCounts> {
@@ -295,11 +306,105 @@ impl InspectionFrame {
     }
 }
 
+#[pyclass(frozen, module = "nervix_client")]
+pub(crate) struct InspectionTable {
+    owner: Arc<host::Inspection>,
+}
+
+impl InspectionTable {
+    fn data(&self) -> &StateTablePage {
+        self.owner
+            .table()
+            .assured("the view was constructed from an immutable flat state table")
+    }
+}
+
+#[pymethods]
+impl InspectionTable {
+    #[getter]
+    fn name(&self) -> &str {
+        self.data().table.as_str()
+    }
+    #[getter]
+    fn rows(&self) -> u64 {
+        self.data().rows
+    }
+    #[getter]
+    fn continuation(&self) -> Option<&str> {
+        self.data().continuation.as_deref()
+    }
+    #[getter]
+    fn columns(&self) -> Vec<InspectionColumn> {
+        self.data()
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(column, _)| InspectionColumn {
+                owner: self.owner.clone(),
+                column,
+            })
+            .collect()
+    }
+    #[getter]
+    fn schema(&self) -> Schema {
+        Schema::new(
+            self.owner
+                .table_schema()
+                .assured("the view's flat state table has a schema"),
+        )
+    }
+    #[getter]
+    fn frames(&self, py: Python<'_>) -> PyResult<Vec<InspectionFrame>> {
+        let mut frames = Vec::with_capacity(self.data().frames.len());
+        for index in 0..self.data().frames.len() {
+            let frame = self
+                .owner
+                .table_row_frame(index)
+                .map_err(|failure| errors::raise(py, failure))?;
+            frames.push(InspectionFrame { frame });
+        }
+        Ok(frames)
+    }
+}
+
+#[pyclass(frozen, module = "nervix_client")]
+pub(crate) struct InspectionColumn {
+    owner: Arc<host::Inspection>,
+    column: usize,
+}
+
+impl InspectionColumn {
+    fn data(&self) -> &StateTableColumn {
+        self.owner
+            .table_columns()
+            .get(self.column)
+            .assured("the view enumerated this immutable state table's columns")
+    }
+}
+
+#[pymethods]
+impl InspectionColumn {
+    #[getter]
+    fn scope(&self) -> InspectionColumnScope {
+        self.data().scope.into()
+    }
+    #[getter]
+    fn name(&self) -> &str {
+        self.data().field.name.as_str()
+    }
+    #[getter]
+    fn display_name(&self) -> String {
+        self.data().display_name()
+    }
+}
+
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Inspection>()?;
     module.add_class::<InspectionCounts>()?;
     module.add_class::<InspectionUnit>()?;
     module.add_class::<InspectionSection>()?;
+    module.add_class::<InspectionTable>()?;
+    module.add_class::<InspectionColumn>()?;
     module.add_class::<InspectionFrame>()?;
     Ok(())
 }
