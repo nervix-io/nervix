@@ -31,9 +31,10 @@ guest-state facts.
 
 | Layer | Owner | What it owns |
 | --- | --- | --- |
-| Vocabulary | State inspection models | Complete counts, the read origin and its `live` or `stored` stage, the typed refusal reasons, the section identities of every processor kind, a resolved selector that keeps only a branch fingerprint, continuation positions, the partition census catalog and the three inspection capabilities' setting definitions. |
-| Language | Plexus | The `SHOW ... STATE` heads and the clauses they share: the `FOR` selector, `LIMIT` with its `AFTER` continuation and `FORMAT`, lowered into `ShowRelayMaterializedState`, `ShowProcessorState` and `ShowWasmProcessorState`. |
-| Engines and infrastructure | The client wire | The `StateInspection` FlatBuffers tables, the Row sections written straight from Arrow columns by the shared Row encoder, and the text and JSON projections of the same value. |
+| Vocabulary | State inspection models | Complete counts for `DESCRIBE` and paged reads, flat state-table column scopes (`Partition`, `Branch`, `State`), the read origin and its `live` or `stored` stage, the typed refusal reasons (including `unknown_table`, `unknown_column`, `invalid_condition` with optional detail), the section/table identities of every processor kind, a resolved selector that keeps only a branch fingerprint, continuation positions, the partition census catalog and the three inspection capabilities' setting definitions. |
+| Language | Plexus | The `SHOW ... STATE` heads and the clauses they share: required `<table>`, optional `WHERE <condition>`, `LIMIT` with its `AFTER` continuation and `FORMAT` for the six flat state-table kinds (`ShowRelayMaterializedState`, `ShowProcessorState`), and the `FOR` selector for `ShowWasmProcessorState`. |
+| Engines and infrastructure | The VM frontend and runtime | Lowering `WHERE <condition>` under the three-scope state-table policy (`partition: U32`, `branch.<field>`, `state.<column>`) with Rust-style numeric literal type inference, compiling once before planning, and applying the predicate over projected Arrow batches behind `CpuSemaphore::DataPath`. |
+| Engines and infrastructure | The client wire | The `StateInspection` FlatBuffers tables (`StateInspectionPage`, `StateTablePage`, and `StateInspectionRefused` with optional detail), the Row sections written straight from Arrow columns by the shared Row encoder, and the text and JSON projections of the same value. |
 | Engines and infrastructure | The interconnect | The three bounded page operations a coordinator asks a unit's owner with: materialized, processor and WASM state pages. |
 | Engines and infrastructure | The continuation codec | The canonical encoding of a read's cursor, per inspected kind, and the sealing that binds it to its read: the key each node derives from the cluster's continuation secret, the sealed token's layout, and opening a token only for the read it was sealed for. |
 | Engines and infrastructure | Consensus | The cluster's continuation secret: 256 random bits replicated to every node, installed when the cluster is first formed and replaced by `ROTATE CONTINUATION SECRET`. |
@@ -45,63 +46,89 @@ guest-state facts.
 ## The Statement Family
 
 ```text
-SHOW RELAY <relay> MATERIALIZED STATE <clauses>
-SHOW DEDUPLICATOR <deduplicator> STATE <clauses>
-SHOW REORDERER <reorderer> STATE <clauses>
-SHOW CORRELATOR <correlator> STATE <clauses>
-SHOW WINDOW PROCESSOR <window_processor> STATE <clauses>
-SHOW INFERENCER <inferencer> STATE <clauses>
+SHOW RELAY <relay> MATERIALIZED STATE <table> <table_clauses>
+SHOW DEDUPLICATOR <deduplicator> STATE <table> <table_clauses>
+SHOW REORDERER <reorderer> STATE <table> <table_clauses>
+SHOW CORRELATOR <correlator> STATE <table> <table_clauses>
+SHOW WINDOW PROCESSOR <window_processor> STATE <table> <table_clauses>
+SHOW INFERENCER <inferencer> STATE <table> <table_clauses>
 SHOW WASM PROCESSOR <wasm_processor> STATE <wasm_clauses>
 
-<clauses> :=
-  [ FOR ALL BRANCHES | FOR UNPARAMETRIZED | FOR BRANCH KEY { <field> = <literal>, ... } ]
+<table_clauses> :=
+  [ WHERE <condition> ]
   [ LIMIT <n> [ AFTER '<continuation>' ] ]
   [ FORMAT TEXT | FORMAT JSON ]
 
-<wasm_clauses> uses the same selection and limit, with [ FORMAT TEXT | FORMAT JSONL ].
+<wasm_clauses> :=
+  [ FOR ALL BRANCHES | FOR UNPARAMETRIZED | FOR BRANCH KEY { <field> = <literal>, ... } ]
+  [ LIMIT <n> [ AFTER '<continuation>' ] ]
+  [ FORMAT TEXT | FORMAT JSONL ]
 ```
 
 The head names the inspected entity by its Model kind, as every addressing statement does; a relay
-adds `MATERIALIZED` because materialized state is the one state a relay has. The clauses come in
-that order, each at most once, and every head shares one grammar for them, so completion offers the
-composed phrases `ALL BRANCHES` and `BRANCH KEY` after `FOR` for every kind. A statement reads the
+adds `MATERIALIZED` because materialized state is the one state a relay has. The six non-WASM
+statements require the table name (even for a kind with one table), accept an optional `WHERE`
+condition in place of `FOR`, and return one flat `StateTablePage`. Completion offers the tables of
+the named kind and the three `WHERE` scopes (`partition`, `branch.`, `state.`). A statement reads the
 session's active domain and fails without one. Any node serves it: the node a session is attached
 to coordinates the read and asks the owners, so a state read is never forwarded to the leader.
-`DESCRIBE LICENSE` returns the same envelope for the cluster's licensing state, and `SHOW OPERATIONS`
-for its waiting operations, both with no domain and no clauses. `SHOW OPERATIONS` is served by the
-leader.
+`DESCRIBE LICENSE` returns `StateInspectionPage` on the same envelope for the cluster's licensing
+state, and `SHOW OPERATIONS` for its waiting operations, both with no domain and no clauses.
+`SHOW OPERATIONS` is served by the leader.
 
-| Statement | State it reads | Sections |
+| Statement | State it reads | Tables / sections |
 | --- | --- | --- |
-| `SHOW RELAY ... MATERIALIZED STATE` | The materialized row of every branch group | `records`: the relay's fields, then the row's low and high ingestion watermarks |
-| `SHOW DEDUPLICATOR ... STATE` | The keys each branch remembers | `keys` |
-| `SHOW REORDERER ... STATE` | The rows each route of a branch holds back | `pending` |
-| `SHOW CORRELATOR ... STATE` | The records each side of a branch waits to match | `left`, `right` |
-| `SHOW WINDOW PROCESSOR ... STATE` | The inputs each branch's window retains | `rows`, with the metadata sections `header` and `accumulators` |
-| `SHOW INFERENCER ... STATE` | The `STATE` tensors each branch carries | `header`, then `tensor_1` onwards in `STATE` declaration order |
-| `SHOW WASM PROCESSOR ... STATE` | The committed guest-state facts and the guest's description of each checkpoint | None: typed WASM facts instead |
-| `DESCRIBE LICENSE` | The published licensing policy | `summary`, `capabilities`, `transitions` |
-| `SHOW OPERATIONS` | The requests for an operation that still wait, and what each waits for | `operations`, `waits` |
+| `SHOW RELAY ... MATERIALIZED STATE <table>` | The materialized row of every branch group | `record`: the relay's fields, then the row's low and high ingestion watermarks |
+| `SHOW DEDUPLICATOR ... STATE <table>` | The keys each branch remembers | `keys` |
+| `SHOW REORDERER ... STATE <table>` | The rows each route of a branch holds back | `pending` |
+| `SHOW CORRELATOR ... STATE <table>` | The records each side of a branch waits to match | `left`, `right` |
+| `SHOW WINDOW PROCESSOR ... STATE <table>` | The inputs and metadata each branch's window retains | `rows`, `header`, `accumulators` |
+| `SHOW INFERENCER ... STATE <table>` | The `STATE` headers and tensors each branch carries | `header`, then `tensor_1` onwards in `STATE` declaration order |
+| `SHOW WASM PROCESSOR ... STATE` | The committed guest-state facts and the guest's description of each checkpoint | None: typed WASM facts on `StateInspectionPage` |
+| `DESCRIBE LICENSE` | The published licensing policy | `summary`, `capabilities`, `transitions` (`StateInspectionPage`) |
+| `SHOW OPERATIONS` | The requests for an operation that still wait, and what each waits for | `operations`, `waits` (`StateInspectionPage`) |
 
 [Runtime Nodes](./processors.md#inspect-remembered-keys) and
-[Relay](./relay.md#inspect-materialized-state) define each section's fields, order and meaning, and
+[Relay](./relay.md#inspect-materialized-state) define each table's columns, order and meaning, and
 [Cluster Licensing](./node-settings.md#cluster-licensing) those of `DESCRIBE LICENSE`, one typed
 column per fact. [Ending A Waiting Operation By
 Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) defines those of `SHOW OPERATIONS`.
 
-### Selecting branches
+### Filtering with WHERE and direct lookups
 
-The [parametrizer](./parametrization.md) defines the fields of a branch key. An omitted selector
-reads every branch, and the unparametrized execution when the entity has one.
-`FOR UNPARAMETRIZED` is valid only for unparametrized state, and `FOR ALL BRANCHES` and `FOR BRANCH KEY`
-only for parametrized state. `FOR BRANCH KEY` names one complete key: it supplies every field of the
-parametrizer's key schema exactly once, each with a literal of the field's exact declared type, a
-string, a boolean, a signed 64-bit integer, a finite 64-bit float or a `DURATION` such as `30s`,
-with no conversion between them. A `DATETIME` and a `DECIMAL` have no literal, so a key that holds one
-is read with `FOR ALL BRANCHES`. Any other selector is refused as `invalid_selection`. The selector
-is resolved once, while the read is planned, to the fingerprint of the key's canonical text; from
-then on the read, its continuation and every refusal carry only that fingerprint, never the key's
-values. Selection is the same vocabulary `RESET WASM PROCESSOR ... STATE` uses for its scope.
+A state-table read accepts an optional `WHERE <condition>` lowered as a structured `Expression`
+Model against three scopes:
+
+- `partition`: the `U32` execution partition index (parametrized nodes only).
+- `branch.<field>`: the branch key fields declared by the node's [parametrizer](./parametrization.md)
+  (parametrized nodes only).
+- `state.<column>`: the table's columns by the exact names the typed reply carries, including
+  disambiguated names when a payload field collides with an appended column such as `seen_at` or
+  watermarks.
+
+Unadorned integer and float literals infer their exact width from surrounding context with
+compile-time range checking (defaulting to `I64` and `F64` when unconstrained), while typed field
+operations remain strictly typed. An unknown table is refused before reading as `unknown_table`
+with the kind's offered tables; an unknown column is refused as `unknown_column` with the table's
+offered columns; referencing `partition` or `branch.` on an unparametrized node, or any
+non-boolean or ill-typed condition, is refused as `invalid_condition`. A `DECIMAL` column compares
+only with another `DECIMAL`, of any digits: no literal writes one yet, so a condition that compares
+one with a number or a string is ill-typed, and no equality fixes a decimal key field for a direct
+lookup.
+
+Before reading, the planner inspects the condition for direct-lookup pruning:
+- `partition = <literal>` restricts the read to that single partition's owner.
+- Fixing every branch-key field by equality uses direct branch lookup on the owner (and prunes to
+  one partition when the parametrizer is not in a partition transition).
+- Contradictory partition or branch equalities return an empty table without contacting any owner.
+- All other predicates walk branches through each partition's table. On the owner, only columns
+  referenced by `WHERE` are projected from the published Arrow generations, the VM evaluates the
+  predicate behind `CpuSemaphore::DataPath`, and `LIMIT` counts matching rows so nothing past the
+  limit is built or transmitted. Stored-copy reads filter identically. Unfiltered reads perform no
+  VM work.
+
+`SHOW WASM PROCESSOR ... STATE` and `RESET WASM PROCESSOR ... STATE` continue to use `FOR ALL
+BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY { <field> = <literal>, ... }`.
 
 ### Limits and formats
 
@@ -211,39 +238,33 @@ as unavailable for the same reason.
 
 ## The Envelope
 
-`StateInspection` names the inspected entity and carries exactly one result, a page or a typed
-refusal.
+`StateInspection` names the inspected entity and carries exactly one result: a `StateTablePage`
+(`Table`), a `StateInspectionPage` (`Page`), or a typed refusal (`Rejected`).
 
 - **Entity.** A domain node, its domain and node reference, or the cluster license or the cluster's
   waiting operations, which have neither a domain nor a Model name.
-- **Page.** The complete counts of the whole selection, the number of units, the returned units in
-  order and an optional continuation. A WASM page also names the processor's pinned module.
-- **Unit.** The execution unit, its owner and its state replicas, the read origin, the unit's
-  complete counts and its returned sections. A WASM unit carries its typed guest-state facts.
-- **Origin.** The answering node's identity, which includes its process incarnation, a 32-byte
-  fingerprint of the exact cut the owner captured (every branch-local source and captured row
-  watermark), the generation and revision high-watermarks of that cut, and its stage: `live` for
-  running state, `stored` for state read from storage.
-- **Counts.** `branches` counts branch keys, so unparametrized state counts none even when
-  it has a row; `rows` counts the rows `LIMIT` counts; `bytes` is the owner's byte charge for the
-  selected state. Counts always describe the complete selection, never only the returned page.
-- **Section.** A name, the shared `RowSchema`, the Row frames that carry its rows, the count of
-  selected rows the page omitted and, for a materialized section, the positions of its watermark
-  columns. A column the inspection appends after a payload, such as a watermark or `seen_at`, takes
-  its base name, or the first `<name>_<n>` no payload field holds, so it never collides with a
-  user's field.
+- **Table (`StateTablePage`).** Returned by `SHOW ... STATE <table>` for materialized relays,
+  deduplicators, reorderers, correlators, window processors and inferencers. Carries the `table`
+  name, ordered flat `columns` (each pairing a typed scope — `Partition`, `Branch`, or `State` —
+  with its unmodified `SchemaField`, rendered as `partition`, `branch.<field>`, or
+  `state.<column>`), verified unparametrized `NXRB` Row frames matching those columns positionally,
+  `rows` counting the rows returned in this reply, and an optional `continuation`. Unfiltered
+  totals, branch counts and resident memory live in `DESCRIBE`.
+- **Page (`StateInspectionPage`).** Returned by `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and
+  `SHOW WASM PROCESSOR ... STATE`. Carries complete counts, unit count, ordered unit entries
+  (owner, replicas, read origin, counts, sections or WASM facts), an optional continuation, and
+  for WASM the processor's pinned module.
+- **Rejected (`StateInspectionRefusal`).** Carries the typed refusal `reason` and an optional
+  human-readable `detail` (such as the offered tables for `unknown_table` or offered columns for
+  `unknown_column`).
 
-Metadata sections, a window's `header` and `accumulators` and an inferencer's `header`, describe a
-branch rather than its rows: they repeat on every page, consume the reply's bytes and the section
-bound, and neither consume `LIMIT` nor advance a continuation. A window branch with no retained
-input still has its metadata sections.
-
-The text projection prints the entity, the counts, then each unit's owner, replicas and origin
-followed by its sections' rows in the shared subscription Row presentation, and the continuation
-last. The JSON projection serializes the same value with every cell typed: integers at full width,
-floats by their bits, datetimes and durations in nanoseconds, bytes in base64, nested lists, null and
-redacted cells. Neither projection is a second report: both are rendered from the verified
-envelope, on the server, for the command's message.
+The text projection for `StateTablePage` prints the entity, `table: <name>`, `rows: <count>`, one
+compact JSON line per row keyed by each column's scoped display name (`partition`, `branch.<field>`,
+`state.<column>`), and `continuation: <token>` when more rows remain. The JSON projection
+serializes the same value with `outcome: "table"`, `table`, `columns`, `frames`, `rows`, and
+`continuation`, with every cell typed identically to `StateInspectionPage`. Neither projection is a
+second report: both are rendered from the verified envelope, on the server, for the command's
+message.
 
 ## Continuations
 
@@ -316,6 +337,9 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | `not_ready` | The owner cannot answer yet: a unit still restores its branches, a partition census raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work; or the page needs a continuation before the new cluster's leader committed its continuation secret | Read again |
 | `deadline` | The whole read passed `state-inspection-read-timeout`, or a receiver found no memory for a page before it; a summary in `DESCRIBE`, which has no time limit, never reports it | Read again, or with a smaller `LIMIT` |
 | `reply_too_large` | A page, or a single row, could never fit the owner's or receiver's memory class or the snapshot section bound, the message projecting the page exceeds the session's string bound, or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |
+| `unknown_table` | The statement named a table that the inspected kind does not offer | Choose one of the offered table names listed in the refusal detail |
+| `unknown_column` | `WHERE` referenced a `branch.` or `state.` column that the table does not declare | Choose one of the offered column names listed in the refusal detail |
+| `invalid_condition` | `WHERE` referenced `partition` or `branch.` on an unparametrized node, used an unavailable scope, or failed type/range checking | Fix the condition expression and retry |
 
 ## Bounds And Memory
 

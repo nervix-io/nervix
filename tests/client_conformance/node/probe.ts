@@ -1881,7 +1881,37 @@ function stateInspectionLines(state: wire.StateInspection): string[] {
   } else throw new Error('unknown inspection entity scope');
   if (state.resultType() === wire.StateInspectionResult.StateInspectionRefused) {
     const refused = member(state.result(new wire.StateInspectionRefused()) as wire.StateInspectionRefused | null);
-    lines.push(`STATE_REFUSED ${wire.StateInspectionRejection[member(refused.reason())]}`);
+    const detail = refused.detail();
+    const base = `STATE_REFUSED ${wire.StateInspectionRejection[member(refused.reason())]}`;
+    lines.push(detail === null ? base : `${base} ${detail}`);
+    return lines;
+  }
+  if (state.resultType() === wire.StateInspectionResult.StateTablePage) {
+    const table = member(state.result(new wire.StateTablePage()) as wire.StateTablePage | null);
+    lines.push(`STATE_TABLE table=${table.name()} rows=${table.rows()} continuation=${table.continuation() ?? 'none'}`);
+    const fields: Field[] = [];
+    for (let i = 0; i < table.columnsLength(); i += 1) {
+      const column = member(table.columns(i));
+      const scope = column.scope();
+      if (scope === null || wire.StateTableColumnScope[scope] === undefined) {
+        throw new Error('state table column lacks scope');
+      }
+      const parsed = readField(member(column.field()));
+      fields.push(parsed);
+      lines.push(fieldLine(`COLUMN ${wire.StateTableColumnScope[scope]}`, parsed));
+    }
+    for (let f = 0; f < table.framesLength(); f += 1) {
+      const bytes = member(member(table.frames(f)).dataArray());
+      const buffer = frameBuffer(bytes, 'NXRB');
+      const batch = new wire.RowBatch().__init(buffer.readInt32(buffer.position()) + buffer.position(), buffer);
+      if (batch.branchKey() !== null) {
+        throw new Error('state table frame carries a branch key');
+      }
+      for (let r = 0; r < batch.rowsLength(); r += 1) {
+        const row = member(batch.rows(r));
+        lines.push(`ROW [] ${renderCells(row.cellsLength(), (i, obj) => row.cells(i, obj), fields)}`);
+      }
+    }
     return lines;
   }
   if (state.resultType() !== wire.StateInspectionResult.StateInspectionPage) throw new Error('unknown inspection result');

@@ -110,6 +110,7 @@ const PLACEMENT_WAITING_UNITS: &str = "placement_waiting_units";
 const PLACEMENT_UNIT_LABELS: &[&str] = &["domain"];
 const BRANCH_EVICTIONS_TOTAL: &str = "branch_evictions_total";
 const WINDOW_STATE_RECOVERIES_TOTAL: &str = "window_state_recoveries_total";
+const WINDOW_LOST_BRANCHES_TOTAL: &str = "window_lost_branches_total";
 const PARAMETRIZER_PARTITION_EPOCH: &str = "parametrizer_partition_epoch";
 const PARAMETRIZER_PARTITION_KEYS_PENDING: &str = "parametrizer_partition_keys_pending";
 const PARAMETRIZER_PARTITION_KEYS_CLAIMED_TOTAL: &str = "parametrizer_partition_keys_claimed_total";
@@ -1935,6 +1936,7 @@ struct PrometheusMetrics {
     placement_waiting_units: IntGaugeVec,
     branch_evictions_total: IntCounterVec,
     window_state_recoveries_total: IntCounterVec,
+    window_lost_branches_total: IntCounterVec,
     parametrizer_partition_epoch: IntGaugeVec,
     parametrizer_partition_keys_pending: IntGaugeVec,
     parametrizer_partition_keys_claimed_total: IntCounterVec,
@@ -2198,6 +2200,20 @@ impl PrometheusMetrics {
             "the metric name, help text and label names are constants that satisfy Prometheus \
              naming rules",
         );
+        let window_lost_branches_total = IntCounterVec::new(
+            Opts::new(
+                WINDOW_LOST_BRANCHES_TOTAL,
+                "Total window branches a restore on this node brought back that ended because \
+                 their parametrizer's list of branches does not name them, losing every row their \
+                 copies held.",
+            )
+            .namespace("nervix"),
+            WINDOW_STATE_RECOVERY_PROMETHEUS_LABELS,
+        )
+        .assured(
+            "the metric name, help text and label names are constants that satisfy Prometheus \
+             naming rules",
+        );
         let branch_evictions_total = IntCounterVec::new(
             Opts::new(
                 BRANCH_EVICTIONS_TOTAL,
@@ -2449,6 +2465,12 @@ impl PrometheusMetrics {
             );
         registry
             .register(Box::new(window_state_recoveries_total.clone()))
+            .assured(
+                "this registry is built here and each metric is registered once under a distinct \
+                 name",
+            );
+        registry
+            .register(Box::new(window_lost_branches_total.clone()))
             .assured(
                 "this registry is built here and each metric is registered once under a distinct \
                  name",
@@ -2762,6 +2784,7 @@ impl PrometheusMetrics {
             placement_waiting_units,
             branch_evictions_total,
             window_state_recoveries_total,
+            window_lost_branches_total,
             parametrizer_partition_epoch,
             parametrizer_partition_keys_pending,
             parametrizer_partition_keys_claimed_total,
@@ -4374,6 +4397,26 @@ impl RuntimeMetrics {
                 physical_node_label(physical_node_id),
             ])
             .inc();
+    }
+
+    /// Counts `branches` branches of `window` that ended on `physical_node_id` after a restore
+    /// brought them back, because their parametrizer's list of branches does not name them.
+    pub(crate) fn record_lost_window_branches(
+        &self,
+        domain: &DomainName,
+        window: &ModelName,
+        physical_node_id: Option<&ClusterNodeName>,
+        branches: usize,
+    ) {
+        self.series
+            .prometheus
+            .window_lost_branches_total
+            .with_label_values(&[
+                domain.as_str(),
+                window.as_str(),
+                physical_node_label(physical_node_id),
+            ])
+            .inc_by(branches.arch_into());
     }
 
     pub(crate) fn register_parametrizer(

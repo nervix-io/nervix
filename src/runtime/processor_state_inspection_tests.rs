@@ -397,6 +397,7 @@ fn correlator_sections_split_each_side_and_keep_its_timeout() {
             },
         }],
         &gathered_fixture(0, 2, 1, 2),
+        None,
     )
     .assured("correlator copies gather by side");
     let runs = gathered
@@ -452,6 +453,7 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
         commands,
         delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
         task: nervix_primitives::sync::blocking::Mutex::new(None),
+        continued_window: false,
     };
     (branch, received)
 }
@@ -529,6 +531,8 @@ async fn a_unit_still_restoring_its_branches_refuses_its_page_without_reading_a_
                 processor: &processor,
                 unit: Unit::SINGLE,
                 selection: StateInspectionBranchSelection::All.into(),
+                table: None,
+                where_filter: None,
                 after: None,
                 bounds: bounds(),
             },
@@ -602,6 +606,8 @@ async fn a_unit_still_restoring_its_branches_refuses_its_page_without_reading_a_
                 processor: &processor,
                 unit: Unit::SINGLE,
                 selection: StateInspectionBranchSelection::All.into(),
+                table: None,
+                where_filter: None,
                 after: None,
                 bounds: bounds(),
             },
@@ -753,6 +759,8 @@ impl HoldingReorderer {
                     processor: &self.processor,
                     unit: Unit::SINGLE,
                     selection: StateInspectionBranchSelection::All.into(),
+                    table: None,
+                    where_filter: None,
                     after,
                     bounds: ProcessorStatePageBounds {
                         rows: 1024,

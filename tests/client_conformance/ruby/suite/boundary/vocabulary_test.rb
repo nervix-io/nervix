@@ -14,6 +14,14 @@ module RubySuite
           NX::InspectionRejection::NOT_READY => 7,
           NX::InspectionRejection::DEADLINE => 8,
           NX::InspectionRejection::REPLY_TOO_LARGE => 9,
+          NX::InspectionRejection::UNKNOWN_TABLE => 10,
+          NX::InspectionRejection::UNKNOWN_COLUMN => 11,
+          NX::InspectionRejection::INVALID_CONDITION => 12,
+        },
+        NX::InspectionColumnScope => {
+          NX::InspectionColumnScope::PARTITION => 1,
+          NX::InspectionColumnScope::BRANCH => 2,
+          NX::InspectionColumnScope::STATE => 3,
         },
         NX::InspectionStage => {
           NX::InspectionStage::LIVE => 1,

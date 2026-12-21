@@ -1657,10 +1657,13 @@ host.
 Every `SHOW ... STATE` statement and `DESCRIBE LICENSE` return this envelope; [State
 Inspection](./state-inspection.md) describes what each read means. Clients MUST retain
 `CommandOutcome.state` independently of the command message and preserve its
-Page-or-Rejected distinction, complete counts, unit identities, owners/replicas, captured origins,
-section schemas, watermark positions, row frames and continuation. A refused inspection has an
-unsuccessful command disposition while retaining its typed reason. Clients MUST NOT derive success
-from the presence of `state` or parse text to reconstruct rows.
+`Page`-or-`Table`-or-`Rejected` distinction: for `StateTablePage`, the table name, scoped flat
+columns (`Partition`, `Branch`, `State`), unparametrized row frames, returned row count and
+continuation; for `StateInspectionPage` (`DESCRIBE LICENSE`, `SHOW OPERATIONS`, WASM), complete
+counts, unit identities, owners/replicas, captured origins, section schemas, watermark positions,
+row frames and continuation; for `Rejected`, the typed reason and optional detail. A refused
+inspection has an unsuccessful command disposition while retaining its typed reason and detail.
+Clients MUST NOT derive success from the presence of `state` or parse text to reconstruct rows.
 
 Clients MUST preserve the inspection entity's typed scope. `DomainNodeInspectionEntity` contains
 a domain and node reference; `ClusterLicenseInspectionEntity` and
@@ -1678,13 +1681,11 @@ Clients MUST preserve full integer widths, float bits, datetime and duration val
 lists, null and redaction. Watermark column identities are their declared positions, never guessed
 names.
 
-Resume the opaque continuation with the same domain, inspected entity and selector. On `StaleContinuation`,
-start a new read; do not combine it with rows from the abandoned sequence. Complete counts describe
-the whole selected cut. An empty materialized page has no row sections or continuation. Processor
-reads use the same envelope: a window page with no retained inputs can still carry `header` and
-`accumulators` sections. Clients preserve these metadata frames without counting them toward the
-retained-row limit or continuation offset. See [Runtime Nodes](./processors.md#inspect-retained-window-state)
-for section meanings and
+Resume the opaque continuation with the same domain, inspected entity, table name and `WHERE`
+condition (or selector for WASM). On `StaleContinuation`, start a new read; do not combine it with
+rows from the abandoned sequence. For `StateTablePage`, `rows` counts the rows returned in this
+reply, while unfiltered totals stay in `DESCRIBE`. See
+[Runtime Nodes](./processors.md#inspect-retained-window-state) for table schemas and
 [State Inspection Envelope](./client-session-protocol.md#state-inspection-envelope).
 
 A `DESCRIBE` of a stateful entity sends `DescribeRecord` replies before the terminal command

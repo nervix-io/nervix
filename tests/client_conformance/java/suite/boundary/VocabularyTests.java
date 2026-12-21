@@ -11,7 +11,7 @@ import org.junit.jupiter.api.Test;
 public final class VocabularyTests {
     @Test
     void everyEnumerationKeepsItsMembersAndCodes() {
-        assertArrayEquals(new Nervix.InspectionRejection[] { Nervix.InspectionRejection.UNKNOWN_ENTITY, Nervix.InspectionRejection.NOT_MATERIALIZED, Nervix.InspectionRejection.INVALID_SELECTION, Nervix.InspectionRejection.INVALID_LIMIT, Nervix.InspectionRejection.STALE_CONTINUATION, Nervix.InspectionRejection.OWNER_UNAVAILABLE, Nervix.InspectionRejection.NOT_READY, Nervix.InspectionRejection.DEADLINE, Nervix.InspectionRejection.REPLY_TOO_LARGE }, Nervix.InspectionRejection.values());
+        assertArrayEquals(new Nervix.InspectionRejection[] { Nervix.InspectionRejection.UNKNOWN_ENTITY, Nervix.InspectionRejection.NOT_MATERIALIZED, Nervix.InspectionRejection.INVALID_SELECTION, Nervix.InspectionRejection.INVALID_LIMIT, Nervix.InspectionRejection.STALE_CONTINUATION, Nervix.InspectionRejection.OWNER_UNAVAILABLE, Nervix.InspectionRejection.NOT_READY, Nervix.InspectionRejection.DEADLINE, Nervix.InspectionRejection.REPLY_TOO_LARGE, Nervix.InspectionRejection.UNKNOWN_TABLE, Nervix.InspectionRejection.UNKNOWN_COLUMN, Nervix.InspectionRejection.INVALID_CONDITION }, Nervix.InspectionRejection.values());
         assertEquals(1, Nervix.InspectionRejection.UNKNOWN_ENTITY.code());
         assertEquals(2, Nervix.InspectionRejection.NOT_MATERIALIZED.code());
         assertEquals(3, Nervix.InspectionRejection.INVALID_SELECTION.code());
@@ -21,6 +21,13 @@ public final class VocabularyTests {
         assertEquals(7, Nervix.InspectionRejection.NOT_READY.code());
         assertEquals(8, Nervix.InspectionRejection.DEADLINE.code());
         assertEquals(9, Nervix.InspectionRejection.REPLY_TOO_LARGE.code());
+        assertEquals(10, Nervix.InspectionRejection.UNKNOWN_TABLE.code());
+        assertEquals(11, Nervix.InspectionRejection.UNKNOWN_COLUMN.code());
+        assertEquals(12, Nervix.InspectionRejection.INVALID_CONDITION.code());
+        assertArrayEquals(new Nervix.InspectionColumnScope[] { Nervix.InspectionColumnScope.PARTITION, Nervix.InspectionColumnScope.BRANCH, Nervix.InspectionColumnScope.STATE }, Nervix.InspectionColumnScope.values());
+        assertEquals(1, Nervix.InspectionColumnScope.PARTITION.code());
+        assertEquals(2, Nervix.InspectionColumnScope.BRANCH.code());
+        assertEquals(3, Nervix.InspectionColumnScope.STATE.code());
         assertArrayEquals(new Nervix.InspectionStage[] { Nervix.InspectionStage.LIVE, Nervix.InspectionStage.STORED }, Nervix.InspectionStage.values());
         assertEquals(1, Nervix.InspectionStage.LIVE.code());
         assertEquals(2, Nervix.InspectionStage.STORED.code());

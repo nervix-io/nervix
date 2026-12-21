@@ -1334,64 +1334,74 @@ public final class Probe {
         }
         Nervix.Inspection inspection;
         try (var outcome = session.handle.command(
-                "SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;", null)) {
+                "SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;", null)) {
             inspection = outcome.stateInspection();
         }
         require(inspection.domain().equals(System.getenv("NERVIX_PROBE_DOMAIN")), "inspection domain");
         require(inspection.entityName().equals("events"), "inspection identity");
-        require(inspection.counts().rows() == 0, "empty page counts");
-        require(inspection.rejection() == null, "page is not a refusal");
+        require(inspection.counts() == null && inspection.rejection() == null, "table is not page or refusal");
+        try (var emptyTable = inspection.table()) {
+            require(emptyTable != null && emptyTable.name().equals("record") && emptyTable.rows() == 0 && emptyTable.frames().isEmpty(), "empty table");
+        }
         report("INSPECTION page rows=0");
         Nervix.Inspection refused;
-        try (var outcome = session.handle.command("SHOW RELAY plain MATERIALIZED STATE FORMAT JSON;", null)) {
+        try (var outcome = session.handle.command("SHOW RELAY plain MATERIALIZED STATE record FORMAT JSON;", null)) {
             refused = outcome.stateInspection();
         }
         require(refused.rejection() == Nervix.InspectionRejection.NOT_MATERIALIZED, "typed refusal");
-        require(refused.counts() == null, "refusal has no page counts");
+        require(refused.counts() == null && refused.table() == null, "refusal has no table or page");
         report("INSPECTION refused not_materialized");
-        String query = "SHOW RELAY populated MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1";
+        String query = "SHOW RELAY populated MATERIALIZED STATE record LIMIT 1";
         Nervix.Inspection first;
         try (var outcome = session.handle.command(query + " FORMAT JSON;", null)) { first = outcome.stateInspection(); }
-        require(first.counts().rows() == 2 && first.counts().branches() == 2 && first.continuation() != null, "complete counts and continuation");
-        var unit = first.units().getFirst();
-        require(unit.kind() == Nervix.InspectionUnitKind.SINGLE && unit.index() == null, "unit identity");
-        require(unit.owner().equals(unit.originNode()) && unit.originIncarnation() != 0 && unit.originFingerprint().length == 32 && unit.originStage() == Nervix.InspectionStage.LIVE, "read origin");
-        var section = unit.sections().getFirst();
-        var schema = section.schema();
+        var firstTable = first.table();
+        require(firstTable != null && firstTable.name().equals("record") && firstTable.rows() == 1, "first table page");
+        require(first.continuation() != null && first.continuation().equals(firstTable.continuation()), "table continuation");
+        var columns = firstTable.columns();
+        require(columns.get(0).equals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.PARTITION, "partition", "partition")), "partition column");
+        require(columns.get(1).equals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.BRANCH, "tenant", "branch.tenant")), "branch column");
+        require(columns.get(2).equals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.STATE, "tenant", "state.tenant")), "state tenant column");
+        require(columns.get(3).equals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.STATE, "secret", "state.secret")), "state secret column");
+        require(columns.get(4).equals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.STATE, "sequence", "state.sequence")), "state sequence column");
+        var schema = firstTable.schema();
         var fields = schema.fields(Nervix.Part.ROWS);
-        require(schema.parametrizer().equals("by_tenant") && schema.fields(Nervix.Part.BRANCH).getFirst().sensitive(), "branch sensitivity");
-        require(fields.subList(0, 3).stream().map(Nervix.Field::name).toList().equals(List.of("tenant", "secret", "sequence")), "schema order");
-        require(fields.get(0).sensitive() && fields.get(1).sensitive() && fields.get(2).type() == Nervix.FieldType.I64, "field metadata");
-        require(section.omittedRows() == 1 && !section.watermarkLow().equals(section.watermarkHigh()), "section metadata");
-        var frame = section.frames().getFirst();
+        require(schema.parametrizer() == null, "flat schema is unparametrized");
+        require(fields.get(1).sensitive() && fields.get(2).sensitive() && fields.get(3).sensitive() && fields.get(4).type() == Nervix.FieldType.I64, "field metadata");
+        var frame = firstTable.frames().getFirst();
         require(frame.rowCount() == 1, "verified frame rows");
-        try (var frameSchema = frame.schema()) { require(frameSchema.parametrizer().equals(schema.parametrizer()), "frame schema"); }
+        try (var frameSchema = frame.schema()) { require(frameSchema.parametrizer() == null, "frame schema"); }
         var buffer = frame.frame();
         byte[] expected = new byte[buffer.remaining()]; buffer.duplicate().get(expected);
         require(buffer.isReadOnly() && expected.length > 0, "verified read-only frame");
         String token = first.continuation().replace("'", "''");
         try (var outcome = session.handle.command(query + " AFTER '" + token + "' FORMAT JSON;", null);
-                var second = outcome.stateInspection()) {
-            require(second.continuation() == null && second.counts().rows() == 2, "continuation page");
+                var second = outcome.stateInspection();
+                var secondTable = second.table()) {
+            require(second.continuation() == null && secondTable != null && secondTable.rows() == 1, "continuation page");
             require(!first.json().equals(second.json()) && !first.json().contains("alpha-private") && !first.json().contains("first-private"), "distinct redacted pages");
-            for (var nextUnit : second.units()) {
-                try (nextUnit) {
-                    for (var nextSection : nextUnit.sections()) {
-                        try (nextSection) {
-                            for (var nextFrame : nextSection.frames()) { try (nextFrame) { require(nextFrame.rowCount() == 1, "continuation frame rows"); } }
-                        }
-                    }
-                }
-            }
+            for (var nextFrame : secondTable.frames()) { try (nextFrame) { require(nextFrame.rowCount() == 1, "continuation frame rows"); } }
         }
-        first.close(); unit.close(); section.close(); frame.close();
+        first.close(); firstTable.close(); frame.close();
         report("INSPECTION parametrized rows=2 pages=2");
+        try (var outcome = session.handle.command("SHOW RELAY populated MATERIALIZED STATE record WHERE branch.tenant = 'alpha-private' AND state.sequence = 1 FORMAT JSON;", null);
+                var filtered = outcome.stateInspection();
+                var filteredTable = filtered.table()) {
+            require(filteredTable != null && filteredTable.rows() == 1, "filtered table");
+            require(!filtered.json().contains("alpha-private") && !filtered.json().contains("first-private"), "filtered redaction");
+        }
+        report("INSPECTION filtered rows=1");
+        try (var outcome = session.handle.command("SHOW RELAY populated MATERIALIZED STATE missing FORMAT JSON;", null);
+                var unknownTable = outcome.stateInspection()) {
+            require(unknownTable.rejection() == Nervix.InspectionRejection.UNKNOWN_TABLE, "unknown table rejection");
+            require(unknownTable.rejectionDetail() != null && unknownTable.rejectionDetail().contains("record"), "unknown table detail");
+        }
+        report("INSPECTION refused unknown_table");
         session.close();
         System.gc();
         require(!inspection.json().isEmpty(), "retained inspection");
         require(refused.rejection() == Nervix.InspectionRejection.NOT_MATERIALIZED, "retained refusal");
         byte[] actual = new byte[buffer.remaining()]; buffer.duplicate().get(actual);
-        require(java.util.Arrays.equals(actual, expected) && schema.fields(Nervix.Part.ROWS).get(2).name().equals("sequence"), "retained frame and schema");
+        require(java.util.Arrays.equals(actual, expected) && schema.fields(Nervix.Part.ROWS).get(4).name().equals("sequence"), "retained frame and schema");
         schema.close();
         inspection.close();
         refused.close();

@@ -71,6 +71,7 @@ mod semantics;
 mod settings;
 mod text_column;
 mod text_search;
+mod total;
 mod url_component;
 pub mod window;
 

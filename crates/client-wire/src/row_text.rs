@@ -71,7 +71,7 @@ impl RowBatchView<'_> {
 
 /// A field a row renders: its cell's position, its name escaped once for the whole batch, and the
 /// decimal type its decimal cells are read under, at any list depth.
-struct RenderedField {
+pub(crate) struct RenderedField {
     index: usize,
     name: String,
     decimal: Option<DecimalType>,
@@ -79,7 +79,13 @@ struct RenderedField {
 
 impl RenderedField {
     fn new((index, field): (usize, &SchemaField)) -> Self {
-        let name = serde_json::to_string(field.name.as_str())
+        Self::shown_as(index, field.name.as_str(), field)
+    }
+
+    /// The field `field` at `index`, rendered under the name `shown`, as a state table shows a
+    /// column under its display name.
+    pub(crate) fn shown_as(index: usize, shown: &str, field: &SchemaField) -> Self {
+        let name = serde_json::to_string(shown)
             .assured("serializing a field name to JSON has no failing case");
         Self {
             index,
@@ -87,6 +93,12 @@ impl RenderedField {
             decimal: field.ty.innermost_decimal(),
         }
     }
+}
+
+/// Renders a flat state-table row under its columns, in column order. The batch was held to the
+/// table's row schema, so each cell holds a value of its column's type.
+pub(crate) fn render_state_table_row(cells: CellsView<'_>, columns: &[RenderedField]) -> String {
+    render_object(cells, columns)
 }
 
 /// Renders a row or branch key under its fields. The cells were already held to the schema, so
@@ -138,11 +150,14 @@ fn push_cell(output: &mut String, cell: CellView<'_>, decimal: Option<DecimalTyp
         CellView::Datetime(value) => push_json_string(output, &value.as_datetime().to_rfc3339()),
         CellView::Duration(value) => push_json_string(output, &value.to_string()),
         CellView::Decimal(cell) => {
-            let decimal =
-                decimal.verified("display_lines held every decimal cell to a DECIMAL field");
-            let value = cell
-                .value(decimal)
-                .verified("display_lines held every decimal cell to its field's digits");
+            let decimal = decimal.verified(
+                "a rendered batch was held to its schema, so a decimal cell belongs to a DECIMAL \
+                 field",
+            );
+            let value = cell.value(decimal).verified(
+                "a rendered batch was held to its schema, so a decimal cell fits its field's \
+                 digits",
+            );
             push_json_string(output, &value.to_string());
         }
         CellView::List(elements) => {

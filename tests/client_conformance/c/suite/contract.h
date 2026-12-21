@@ -867,6 +867,8 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_processing_failure, NX_FAILURE_ACK_TIMED_OUT, NX_FAILURE_REJECTED);
     DOMAIN(nx_submission_uncertainty, NX_UNCERTAINTY_INTERRUPTED, NX_UNCERTAINTY_OWNER_LOST,
         NX_UNCERTAINTY_SESSION_LOST);
+    DOMAIN(nx_inspection_column_scope, NX_INSPECTION_COLUMN_PARTITION, NX_INSPECTION_COLUMN_BRANCH,
+        NX_INSPECTION_COLUMN_STATE);
     DOMAIN(nx_settlement, NX_SETTLEMENT_CONFIRMED, NX_SETTLEMENT_STALE_REFERENCE,
         NX_SETTLEMENT_WRONG_CONSUMER, NX_SETTLEMENT_INVALID_REASON, NX_SETTLEMENT_CONSUMER_ENDED);
     DOMAIN(nx_discarded_work_kind, NX_DISCARDED_UNDELIVERED_RECORDS, NX_DISCARDED_HELD_ROWS,
@@ -1270,10 +1272,12 @@ static void suite_await_state_rows(nx_session *session, const char *show, uint64
         nx_inspection *inspection = NULL;
         suite_check(nx_outcome_inspection(outcome, &inspection));
         HOLD(nx_inspection, inspection);
-        uint64_t branches = 0, rows = 0, bytes = 0;
-        bool page = nx_inspection_counts(inspection, &branches, &rows, &bytes);
+        const uint8_t *name = NULL;
+        size_t name_len = 0, columns = 0, frames = 0;
+        uint64_t rows = 0;
+        bool table = nx_inspection_table(inspection, &name, &name_len, &rows, &columns, &frames);
         suite_cleanup_to(mark);
-        REQUIRE(page);
+        REQUIRE(table);
         if (rows == expected) return;
         struct timespec pause = {0, 250000000};
         nanosleep(&pause, NULL);
@@ -1396,19 +1400,21 @@ static void test_node_preview_retains_committed_facts(void) {
     REQUIRE(nodes == NULL);
 }
 
-/* A reorderer that is not running yet refuses the read, which then has no counts. */
+/* A reorderer that is not running yet refuses the read, which then has no table. */
 static void suite_await_held_rows(nx_session *session) {
     for (int attempt = 0; attempt < 480; ++attempt) {
         size_t mark = suite_mark();
         nx_outcome *outcome = suite_execute(session,
-            "SHOW REORDERER c_held STATE FOR UNPARAMETRIZED FORMAT JSON;");
+            "SHOW REORDERER c_held STATE pending FORMAT JSON;");
         nx_inspection *inspection = NULL;
         suite_check(nx_outcome_inspection(outcome, &inspection));
         HOLD(nx_inspection, inspection);
-        uint64_t branches = 0, rows = 0, bytes = 0;
-        bool page = nx_inspection_counts(inspection, &branches, &rows, &bytes);
+        const uint8_t *name = NULL;
+        size_t name_len = 0, columns = 0, frames = 0;
+        uint64_t rows = 0;
+        bool table = nx_inspection_table(inspection, &name, &name_len, &rows, &columns, &frames);
         suite_cleanup_to(mark);
-        if (page && rows == 2) return;
+        if (table && rows == 2) return;
         struct timespec pause = {0, 250000000};
         nanosleep(&pause, NULL);
     }
@@ -1651,7 +1657,7 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
     uint64_t submission = suite_submit(producer, suite_build(producer, 1901));
     REQUIRE(nx_submission_outcome_result(suite_rejoin(producer, submission)) == NX_SUBMISSION_COMPLETED);
     suite_check(nx_producer_close(producer, suite_deadline(120000)));
-    const char *show = "SHOW RELAY c_state MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 10 FORMAT JSON;";
+    const char *show = "SHOW RELAY c_state MATERIALIZED STATE record WHERE state.id = 1901 LIMIT 10 FORMAT JSON;";
     suite_await_state_rows(session, show, 1);
     // ANCHOR: inspection
     {
@@ -1677,6 +1683,10 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
         REQUIRE(suite_equal(fact, fact_len, "licensing_time") && fact_type == NX_TYPE_DATETIME);
         REQUIRE(!fact_nullable && !fact_sensitive);
         suite_drop(license_facts);
+        const uint8_t *license_frame = NULL;
+        size_t license_frame_len = 0;
+        suite_check(nx_inspection_row_frame(license_inspection, 0, 0, 0, &license_frame, &license_frame_len));
+        REQUIRE(license_frame_len > 8 && memcmp(license_frame + 4, "NXRB", 4) == 0);
         nx_schema *transition_facts = NULL; /* an empty section keeps its columns */
         suite_check(nx_inspection_schema(license_inspection, 0, 2, &transition_facts));
         HOLD(nx_schema, transition_facts);
@@ -1695,39 +1705,55 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
     suite_check(nx_outcome_inspection(outcome, &inspection));
     HOLD(nx_inspection, inspection);
     suite_drop(outcome); /* The inspection keeps what it read after its outcome is released. */
-    uint64_t branches = 0, rows = 0, bytes = 0;
-    REQUIRE(nx_inspection_counts(inspection, &branches, &rows, &bytes)); /* false when refused */
-    REQUIRE(branches == 0 && rows == 1 && bytes > 0); /* one row: the last of an unparametrized relay */
-    uint64_t private_bytes = 0, shared_input_bytes = 0;
-    REQUIRE(nx_inspection_state_memory(inspection, &private_bytes, &shared_input_bytes));
-    REQUIRE(private_bytes > 0 && shared_input_bytes > 0);
+    const uint8_t *table_name = NULL;
+    size_t table_name_len = 0, column_count = 0, frame_count = 0;
+    uint64_t rows = 0;
+    REQUIRE(nx_inspection_table(inspection, &table_name, &table_name_len, &rows, &column_count, &frame_count));
+    REQUIRE(suite_equal(table_name, table_name_len, "record") && rows == 1 && column_count == 13 && frame_count == 1);
+    const uint8_t *continuation = NULL;
+    size_t continuation_len = 0;
+    REQUIRE(!nx_inspection_continuation(inspection, &continuation, &continuation_len));
+    nx_inspection_column_scope scope = NX_INSPECTION_COLUMN_PARTITION;
+    const uint8_t *col_name = NULL;
+    size_t col_name_len = 0;
+    suite_check(nx_inspection_table_column(inspection, 0, &scope, &col_name, &col_name_len));
+    REQUIRE(scope == NX_INSPECTION_COLUMN_STATE && suite_equal(col_name, col_name_len, "id"));
     const uint8_t *json = NULL;
     size_t json_len = 0;
     nx_inspection_json(inspection, &json, &json_len);
     REQUIRE(json_len > 0 && json[0] == '{' && suite_contains(json, json_len, "\"c_state\""));
     nx_schema *schema = NULL;
-    suite_check(nx_inspection_schema(inspection, 0, 0, &schema));
+    suite_check(nx_inspection_table_schema(inspection, &schema));
     HOLD(nx_schema, schema);
     const uint8_t *frame = NULL;
     size_t frame_len = 0;
-    suite_check(nx_inspection_row_frame(inspection, 0, 0, 0, &frame, &frame_len));
+    suite_check(nx_inspection_table_row_frame(inspection, 0, &frame, &frame_len));
     REQUIRE(frame_len > 8 && memcmp(frame + 4, "NXRB", 4) == 0); /* a verified Row batch */
     // ANCHOR_END: inspection
-    suite_kind(nx_inspection_row_frame(inspection, 0, 0, 1, &frame, &frame_len),
+    suite_kind(nx_inspection_table_row_frame(inspection, 1, &frame, &frame_len),
+               NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_inspection_table_column(inspection, 13, &scope, &col_name, &col_name_len),
                NX_ERROR_INVALID_ARGUMENT);
     suite_drop(inspection);
     size_t fields = 0;
     suite_check(nx_schema_field_count(schema, NX_PART_ROWS, &fields)); /* owned past the inspection */
     REQUIRE(fields == 13); /* suite_row's eleven fields, then the low and high ingestion watermarks */
 
-    nx_outcome *refused = suite_execute(session, "SHOW RELAY c_absent MATERIALIZED STATE FORMAT JSON;");
+    nx_outcome *refused = suite_execute(session, "SHOW RELAY c_state MATERIALIZED STATE missing FORMAT JSON;");
     REQUIRE(nx_outcome_disposition(refused) == NX_DISPOSITION_FAILED);
     nx_inspection *rejection = NULL;
     suite_check(nx_outcome_inspection(refused, &rejection));
     HOLD(nx_inspection, rejection);
+    uint64_t branches = 0, bytes = 0, private_bytes = 0, shared_input_bytes = 0;
+    REQUIRE(!nx_inspection_table(rejection, &table_name, &table_name_len, &rows, &column_count, &frame_count));
     REQUIRE(!nx_inspection_counts(rejection, &branches, &rows, &bytes));
     REQUIRE(!nx_inspection_state_memory(rejection, &private_bytes, &shared_input_bytes));
+    const uint8_t *detail = NULL;
+    size_t detail_len = 0;
+    REQUIRE(nx_inspection_rejection_detail(rejection, &detail, &detail_len));
+    REQUIRE(suite_contains(detail, detail_len, "record"));
     nx_schema *absent = NULL;
+    suite_kind(nx_inspection_table_schema(rejection, &absent), NX_ERROR_INVALID_ARGUMENT);
     suite_kind(nx_inspection_schema(rejection, 0, 0, &absent), NX_ERROR_INVALID_ARGUMENT);
     REQUIRE(absent == NULL);
     nx_inspection *none = NULL;

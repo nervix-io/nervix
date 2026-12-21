@@ -117,11 +117,20 @@ fn check(input: &[u8]) {
     assert_eq!(frame.bytes(), section.frames[0].bytes().as_ref());
     assert_eq!(frame.schema().fields(Part::Rows), section.schema.fields);
     for reason in fixture::REJECTIONS {
-        let state = fixture::refused(reason);
+        let state = fixture::refused_with_detail(reason, "offered tables: record");
         let inspection = Inspection::new(state.clone());
         assert_eq!(inspection.state(), &state);
         assert_eq!(inspection.json(), state.to_json());
         assert_eq!(inspection.rejection(), Some(reason));
+        assert_eq!(
+            inspection.rejection_detail(),
+            Some("offered tables: record")
+        );
+        assert_eq!(inspection.table(), None);
+        assert_eq!(inspection.table_name(), None);
+        assert_eq!(inspection.table_rows(), None);
+        assert!(inspection.table_columns().is_empty());
+        assert_eq!(inspection.table_frame_count(), 0);
         assert_eq!(inspection.counts(), None);
         assert_eq!(inspection.unit_count(), None);
         assert_eq!(inspection.continuation(), None);
@@ -130,7 +139,49 @@ fn check(input: &[u8]) {
             inspection.section(0, 0).unwrap_err().kind(),
             FailureKind::InvalidArgument
         );
+        assert_eq!(
+            inspection.table_row_frame(0).unwrap_err().kind(),
+            FailureKind::InvalidArgument
+        );
     }
+    let parametrized = input.get(11).copied().unwrap_or(0) % 2 == 0;
+    let table_state = fixture::table(parametrized, value);
+    let table_inspection = Inspection::new(table_state.clone());
+    assert_eq!(table_inspection.state(), &table_state);
+    assert_eq!(table_inspection.json(), table_state.to_json());
+    assert_eq!(table_inspection.rejection(), None);
+    assert_eq!(table_inspection.rejection_detail(), None);
+    assert_eq!(table_inspection.counts(), None);
+    assert_eq!(table_inspection.unit_count(), None);
+    assert!(table_inspection.units().is_empty());
+    let StateInspectionResult::Table(table) = table_state.result else {
+        panic!("the fixture is a state table");
+    };
+    assert_eq!(table_inspection.table(), Some(&table));
+    assert_eq!(table_inspection.table_name(), Some(table.table.as_str()));
+    assert_eq!(table_inspection.table_rows(), Some(table.rows));
+    assert_eq!(table_inspection.table_columns(), table.columns.as_slice());
+    assert_eq!(
+        table_inspection.continuation(),
+        table.continuation.as_deref()
+    );
+    assert_eq!(table_inspection.table_frame_count(), 1);
+    let table_schema = table_inspection
+        .table_schema()
+        .assured("the flat table has a schema");
+    assert_eq!(table_schema.fields(Part::Rows), table.row_schema().fields);
+    assert_eq!(table_schema.parametrizer(), None);
+    let table_frame = table_inspection
+        .table_row_frame(0)
+        .assured("the verified flat table frame conforms");
+    assert_eq!(table_frame.bytes(), table.frames[0].bytes().as_ref());
+    assert_eq!(table_frame.row_count(), 1);
+    assert_eq!(
+        table_inspection.table_row_frame(1).unwrap_err().kind(),
+        FailureKind::InvalidArgument
+    );
+    drop(table_inspection);
+    assert_eq!(table_frame.bytes(), table.frames[0].bytes().as_ref());
 }
 
 #[test]
@@ -149,6 +200,17 @@ fn inspection_views_preserve_boundary_values() {
         inspection.row_frame(0, 0, 0).unwrap_err().kind(),
         FailureKind::Protocol,
         "a frame that disagrees with its declared schema cannot become a native view"
+    );
+    let mut table_state = fixture::table(true, 7);
+    let StateInspectionResult::Table(table) = &mut table_state.result else {
+        panic!("the fixture is a state table");
+    };
+    table.columns[0].field.ty = nervix_models::ParseAsType::String;
+    let table_inspection = Inspection::new(table_state);
+    assert_eq!(
+        table_inspection.table_row_frame(0).unwrap_err().kind(),
+        FailureKind::Protocol,
+        "a flat table frame that disagrees with its declared schema cannot become a native view"
     );
 }
 

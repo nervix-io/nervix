@@ -77,6 +77,14 @@ host_enum! { InspectionRejection from InspectionRejection {
     NotReady = 7 as "NOT_READY",
     Deadline = 8 as "DEADLINE",
     ReplyTooLarge = 9 as "REPLY_TOO_LARGE",
+    UnknownTable = 10 as "UNKNOWN_TABLE",
+    UnknownColumn = 11 as "UNKNOWN_COLUMN",
+    InvalidCondition = 12 as "INVALID_CONDITION",
+} }
+host_enum! { InspectionColumnScope from InspectionColumnScope {
+    Partition = 1 as "PARTITION",
+    Branch = 2 as "BRANCH",
+    State = 3 as "STATE",
 } }
 host_enum! { InspectionStage from InspectionStage {
     Live = 1 as "LIVE",
@@ -388,6 +396,7 @@ fn register_reports(module: RModule) -> Result<(), Error> {
 fn register_inspection(module: RModule) -> Result<(), Error> {
     EntityLabelViewKind::register(module)?;
     InspectionRejection::register(module)?;
+    InspectionColumnScope::register(module)?;
     InspectionStage::register(module)?;
     InspectionUnitKind::register(module)?;
     Ok(())

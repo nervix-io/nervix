@@ -842,12 +842,14 @@ mod tests {
             suggestions.contains(&"DECIMAL".to_string()),
             "{suggestions:?}"
         );
+        // A cursor that still touches a word completes that word; the next token follows a space.
         for (input, expected) in [
-            ("CREATE SCHEMA payment (price DECIMAL", "<"),
+            ("CREATE SCHEMA payment (price DECIM", "DECIMAL"),
+            ("CREATE SCHEMA payment (price DECIMAL ", "<"),
             ("CREATE SCHEMA payment (price DECIMAL<", "decimal_precision"),
-            ("CREATE SCHEMA payment (price DECIMAL<10", ","),
+            ("CREATE SCHEMA payment (price DECIMAL<10 ", ","),
             ("CREATE SCHEMA payment (price DECIMAL<10, ", "decimal_scale"),
-            ("CREATE SCHEMA payment (price DECIMAL<10, 2", ">"),
+            ("CREATE SCHEMA payment (price DECIMAL<10, 2 ", ">"),
         ] {
             let suggestions = crate::statement::suggest_statement(input, input.len());
             assert!(

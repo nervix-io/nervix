@@ -11,7 +11,7 @@ materialized_profile_read() {
     # Never let a failed attempt reuse an earlier successful observation.
     rm -f "${output}.json" "${output}.json.next" "${output}.inspection.json" "${output}.reader-error.txt"
     cli_host="${host}"
-    domain_cli_command "SHOW RELAY ${relay} MATERIALIZED STATE FORMAT JSON;" "${output}.stderr" \
+    domain_cli_command "SHOW RELAY ${relay} MATERIALIZED STATE record FORMAT JSON;" "${output}.stderr" \
         >"${output}.txt" || status=$?
     cli_host="${previous_host}"
     ((status == 0)) || return 1

@@ -121,11 +121,21 @@ public final class Nervix {
     }
     /** A typed refusal to read graph state; an empty page has no refusal. */
     public enum InspectionRejection implements Coded {
-        UNKNOWN_ENTITY(1), NOT_MATERIALIZED(2), INVALID_SELECTION(3), INVALID_LIMIT(4), STALE_CONTINUATION(5), OWNER_UNAVAILABLE(6), NOT_READY(7), DEADLINE(8), REPLY_TOO_LARGE(9);
+        UNKNOWN_ENTITY(1), NOT_MATERIALIZED(2), INVALID_SELECTION(3), INVALID_LIMIT(4), STALE_CONTINUATION(5), OWNER_UNAVAILABLE(6), NOT_READY(7), DEADLINE(8), REPLY_TOO_LARGE(9), UNKNOWN_TABLE(10), UNKNOWN_COLUMN(11), INVALID_CONDITION(12);
         private final int code;
         InspectionRejection(int code) { this.code = code; }
         public int code() { return code; }
     }
+    /** Which scope a flat state-table column belongs to. */
+    public enum InspectionColumnScope implements Coded {
+        PARTITION(1), BRANCH(2), STATE(3);
+        private final int code;
+        InspectionColumnScope(int code) { this.code = code; }
+        public int code() { return code; }
+        static InspectionColumnScope of(int code) { return decode(values(), code); }
+    }
+    /** One column declaration of a flat state table. */
+    public record InspectionColumn(InspectionColumnScope scope, String name, String displayName) {}
     /** Whether metadata was read from applied configuration or this transaction's candidate. */
     public enum EntityLabelViewKind implements Coded {
         COMMITTED(1), STAGED(2);
@@ -951,6 +961,8 @@ public final class Nervix {
         public String entityName() { return read(Native::inspectionEntityName); }
         public String json() { return read(Native::inspectionJson); }
         public InspectionRejection rejection() { return read(p -> optional(InspectionRejection.values(), Native.inspectionRejection(p))); }
+        public String rejectionDetail() { return read(Native::inspectionRejectionDetail); }
+        public InspectionTable table() { return read(p -> Native.inspectionHasTable(p) ? new InspectionTable(Native.retain(p)) : null); }
         public InspectionCounts counts() { return read(p -> (InspectionCounts) Native.inspectionCounts(p)); }
         public Long unitCount() { return read(p -> (Long) Native.inspectionUnitCount(p)); }
         public String continuation() { return read(Native::inspectionContinuation); }
@@ -1001,6 +1013,36 @@ public final class Nervix {
                 int count = Native.inspectionFramesLen(p, unit, section);
                 var frames = new ArrayList<InspectionFrame>(count);
                 for (int index = 0; index < count; index++) frames.add(new InspectionFrame(Native.inspectionFrame(p, unit, section, index)));
+                return List.copyOf(frames);
+            });
+        }
+    }
+    /** A flat state-table view owns its inspection independently of the originating handle. */
+    public static final class InspectionTable extends Handle {
+        private InspectionTable(long pointer) { super(pointer); }
+        public String name() { return read(Native::inspectionTableName); }
+        public long rows() { return read(Native::inspectionTableRows); }
+        public String continuation() { return read(Native::inspectionContinuation); }
+        public List<InspectionColumn> columns() {
+            return read(p -> {
+                int count = Native.inspectionTableColumnsLen(p);
+                var columns = new ArrayList<InspectionColumn>(count);
+                for (int index = 0; index < count; index++) {
+                    columns.add(new InspectionColumn(
+                        InspectionColumnScope.of(Native.inspectionTableColumnScope(p, index)),
+                        Native.inspectionTableColumnName(p, index),
+                        Native.inspectionTableColumnDisplayName(p, index)
+                    ));
+                }
+                return List.copyOf(columns);
+            });
+        }
+        public Schema schema() { return read(p -> new Schema(Native.inspectionTableSchema(p))); }
+        public List<InspectionFrame> frames() {
+            return read(p -> {
+                int count = Native.inspectionTableFramesLen(p);
+                var frames = new ArrayList<InspectionFrame>(count);
+                for (int index = 0; index < count; index++) frames.add(new InspectionFrame(Native.inspectionTableFrame(p, index)));
                 return List.copyOf(frames);
             });
         }

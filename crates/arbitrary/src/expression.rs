@@ -6,7 +6,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     BinaryOperator, CaseBranch, ConversionFunction, Expression, FieldReference, FieldScope,
     Float64Literal, JsonPath, JsonPathStep, Literal, MembershipOperator, ParseAsType,
-    RangeOperator, UnaryOperator,
+    RangeOperator, TotalFunction, UnaryOperator,
 };
 
 use crate::{Arbitrary, Domain};
@@ -25,10 +25,12 @@ const LIST_ITEMS: usize = 4;
 /// Built-in functions a call names beside generated names. Several share their spelling with a
 /// statement keyword, and `max`, `right` and `replace` with one that begins the clause after an
 /// expression: `MAX TIME`, a correlator's `RIGHT FROM` and an `ALTER` list's `, REPLACE ROUTE`.
-/// A statement reads each of them as a call wherever an expression is written.
-const FUNCTIONS: [&str; 20] = [
+/// A statement reads each of them as a call wherever an expression is written. `sum`, `avg` and
+/// `mean` are the totals, whose calls may write their result type.
+const FUNCTIONS: [&str; 22] = [
     "lower", "upper", "now", "coalesce", "abs", "concat", "length", "greatest", "least", "clamp",
-    "min", "max", "sum", "count", "first", "last", "left", "right", "replace", "log",
+    "min", "max", "sum", "avg", "mean", "count", "first", "last", "left", "right", "replace",
+    "log",
 ];
 
 const BINARY_OPERATORS: [BinaryOperator; 15] = [
@@ -156,10 +158,20 @@ impl Arbitrary<'_> {
                 right: Box::new(self.expression_within(below)),
             },
             ExpressionForm::Cast => self.conversion(ConversionFunction::Cast, below),
-            ExpressionForm::Call => Expression::Call {
-                function: self.function_name(),
-                arguments: self.expression_list(below, 0),
-            },
+            ExpressionForm::Call => {
+                let function = self.function_name();
+                let arguments = self.expression_list(below, 0);
+                let result_type = if TotalFunction::of(&function).is_some() && self.entropy.flag() {
+                    Some(self.declared_type())
+                } else {
+                    None
+                };
+                Expression::Call {
+                    function,
+                    arguments,
+                    result_type,
+                }
+            }
             ExpressionForm::UdfCall => Expression::UdfCall {
                 function: self.expression_name(),
                 arguments: self.expression_list(below, 0),
@@ -370,7 +382,7 @@ impl Arbitrary<'_> {
 
     /// A reference to a field in any scope.
     pub fn field_reference(&mut self) -> FieldReference {
-        let scope = match self.entropy.byte() % 13 {
+        let scope = match self.entropy.byte() % 14 {
             0 => FieldScope::Bare,
             1 => FieldScope::Message,
             2 => FieldScope::Input,
@@ -385,7 +397,8 @@ impl Arbitrary<'_> {
             9 => FieldScope::Payload,
             10 => FieldScope::PartialOutput,
             11 => FieldScope::Error,
-            _ => FieldScope::Node,
+            12 => FieldScope::Node,
+            _ => FieldScope::State,
         };
         FieldReference {
             scope,

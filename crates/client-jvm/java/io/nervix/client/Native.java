@@ -176,6 +176,17 @@ final class Native {
     static native String inspectionEntityName(long handle);
     static native String inspectionJson(long handle);
     static native int inspectionRejection(long handle);
+    static native String inspectionRejectionDetail(long handle);
+    static native boolean inspectionHasTable(long handle);
+    static native String inspectionTableName(long handle);
+    static native long inspectionTableRows(long handle);
+    static native int inspectionTableColumnsLen(long handle);
+    static native int inspectionTableColumnScope(long handle, int column);
+    static native String inspectionTableColumnName(long handle, int column);
+    static native String inspectionTableColumnDisplayName(long handle, int column);
+    static native long inspectionTableSchema(long handle);
+    static native int inspectionTableFramesLen(long handle);
+    static native long inspectionTableFrame(long handle, int frame);
     static native Object inspectionCounts(long handle);
     static native Object inspectionUnitCount(long handle);
     static native String inspectionContinuation(long handle);

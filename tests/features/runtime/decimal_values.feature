@@ -160,13 +160,35 @@ Feature: Decimal values
       {"branch":{"price":"20.00"},"fields":{"size":"1.5000"}}
       {"branch":{"price":"20.00"},"fields":{"size":"2.0000"}}
       """
-    # A state read selects one branch by an exact literal of each key field, and no literal is a
-    # DECIMAL yet.
+    # A state read's condition compares decimals of any digits by the numbers they hold, so every
+    # size is below its branch's price, though its unscaled integer is not. No literal is a DECIMAL
+    # yet, so a condition that compares one with text or a number is refused.
     When client "app" submits this Plexus command request
       """
-      SHOW DEDUPLICATOR first_per_size STATE FOR BRANCH KEY { price = '19.90' } FORMAT JSON;
+      SHOW DEDUPLICATOR first_per_size STATE keys WHERE state.size < branch.price FORMAT JSON;
       """
-    Then the typed inspection refuses the read with "invalid_selection"
+    Then the last processor state section "keys" rows match
+      """
+      {"branch":{"price":"19.90"},"fields":{"size":"0.2500"}}
+      {"branch":{"price":"19.90"},"fields":{"size":"1.5000"}}
+      {"branch":{"price":"20.00"},"fields":{"size":"1.5000"}}
+      {"branch":{"price":"20.00"},"fields":{"size":"2.0000"}}
+      """
+    When client "app" submits this Plexus command request
+      """
+      SHOW DEDUPLICATOR first_per_size STATE keys WHERE state.size > branch.price FORMAT JSON;
+      """
+    Then the last processor state has no "keys" rows
+    When client "app" submits this Plexus command request
+      """
+      SHOW DEDUPLICATOR first_per_size STATE keys WHERE branch.price = '19.90' FORMAT JSON;
+      """
+    Then the typed inspection refuses the read with "invalid_condition"
+    When client "app" submits this Plexus command request
+      """
+      SHOW DEDUPLICATOR first_per_size STATE keys WHERE branch.price = 19.9 FORMAT JSON;
+      """
+    Then the typed inspection refuses the read with "invalid_condition"
     When these Plexus commands are executed on the leader node
       """
       DELETE SUBSCRIPTION first_sizes_subscription;

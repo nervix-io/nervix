@@ -424,8 +424,8 @@ fn a_decimal_takes_comparisons_only() {
         ),
         ("SET result = round(input.price)", price(), "numeric"),
         (
-            "SET result = sum(input.prices)",
-            price(),
+            "SET result = sum::<I64>(input.prices)",
+            DataType::Int64,
             "requires numeric input",
         ),
         (
@@ -450,7 +450,7 @@ fn a_decimal_takes_comparisons_only() {
             "numeric",
         ),
         (
-            "SET result = mean(input.prices)",
+            "SET result = mean::<F64>(input.prices)",
             DataType::Float64,
             "requires numeric input",
         ),
