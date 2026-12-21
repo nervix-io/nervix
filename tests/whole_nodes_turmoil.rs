@@ -94,8 +94,9 @@ fn whole_nodes_answer_a_returning_node_from_one_committed_revision_after_a_leade
     Scenario {
         name: "a returning node answers graph reads only from the revision it caught up to",
         fault_plan: "crash a follower, change two domains and move leadership while it is down, \
-                     restart it behind a partition, and require a read through it to wait until \
-                     the partition heals and then answer the newest committed definitions",
+                     restart it behind a partition, require a read through it to answer no graph \
+                     definition before it caught up, and require both domains to answer the \
+                     newest committed definitions once the partition heals",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -110,9 +111,10 @@ fn whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapsho
     Scenario {
         name: "a node that installs a snapshot answers graph reads only from that revision",
         fault_plan: "crash a follower, change two domains while it is down until the leader \
-                     purges the log it needs, restart it behind a partition, and require a read \
-                     through it to wait until the partition heals and then answer the snapshot's \
-                     definitions",
+                     purges the log it needs, restart it behind a partition, require a read \
+                     through it to answer no graph definition before it caught up, and require \
+                     both domains to answer the newest committed definitions once it installed a \
+                     snapshot past its old log",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -2018,7 +2020,8 @@ async fn restart_holding_preparation(
 /// snapshot catch-up of a returning node: few enough that the changes it misses purge its log.
 const REGISTRY_SNAPSHOT_ENTRIES: u64 = 8;
 const REGISTRY_RETAINED_ENTRIES: u64 = 2;
-/// How long a read through the partitioned returning node must stay unanswered.
+/// How long a read through the partitioned returning node has to answer a graph definition, which
+/// it must not do before it caught up.
 const REGISTRY_HELD_READ: Duration = Duration::from_secs(20);
 
 /// Labels the relay of each of the two registry domains with `step`, through `session`.
@@ -2039,6 +2042,43 @@ async fn label_registry_domains(session: &Client, step: &str) -> io::Result<()> 
         .await?;
     }
     Ok(())
+}
+
+/// Whether `refusal` names the wait for the live cluster parameters a node is in before it can
+/// serve a graph read: a node cut off from its peers learns them only from the cluster.
+fn explains_wait(refusal: &io::Error) -> bool {
+    let refusal = refusal.to_string();
+    [
+        "waiting for a live cluster parameter publication",
+        "catching up with its live cluster parameter publication",
+        "completing initialization with its live cluster parameters",
+    ]
+    .iter()
+    .any(|wait| refusal.contains(wait))
+}
+
+/// Reads `relay` of `domain` through `session` until the node answers it, while it refuses the read
+/// with the wait it is in, and answers the command's text.
+async fn read_once_served(
+    session: &Client,
+    domain: &'static str,
+    relay: &'static str,
+) -> io::Result<String> {
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            match begin_read(session, domain, relay)
+                .await
+                .map_err(io::Error::other)?
+            {
+                Ok(answer) => return Ok(answer),
+                Err(refusal) if explains_wait(&refusal) => sleep(POLL).await,
+                Err(refusal) => return Err(refusal),
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("{relay} of {domain} was never read")))?
 }
 
 /// Reads `relay` of `domain` through `session`, and answers the command's text.
@@ -2086,11 +2126,12 @@ async fn registry_admission_plan(
                 domain.parse().assured("the registry domain name is valid"),
             ))
             .await;
+        command(observer, &format!("CREATE SCHEMA {schema} ( value U32 );")).await?;
         command(
             observer,
             &format!(
-                "CREATE SCHEMA {schema} ( value U32 ); CREATE RELAY {relay} SCHEMA {schema} \
-                 UNPARAMETRIZED LABELS {{ 'step' = 'before' }};"
+                "CREATE RELAY {relay} SCHEMA {schema} UNPARAMETRIZED LABELS {{ 'step' = 'before' \
+                 }};"
             ),
         )
         .await?;
@@ -2154,37 +2195,56 @@ async fn registry_admission_plan(
         "observer",
         format!("{returning} restarted behind a partition"),
     );
+    // Cut off from both peers, the node has caught up with nothing, so a read through it answers no
+    // graph definition: it is refused with the wait the node is in, or it waits.
     let orders = begin_read(&returning_session, "registry_orders", "order_events");
     sleep(REGISTRY_HELD_READ).await;
+    let mut waiting_read = None;
     if orders.is_finished() {
-        return Err(io::Error::other(format!(
-            "{returning} answered a graph read before it caught up with the cluster"
-        )));
+        match orders.await.map_err(io::Error::other)? {
+            Ok(answer) => {
+                return Err(io::Error::other(format!(
+                    "{returning} answered a graph read before it caught up with the cluster: \
+                     {answer}"
+                )));
+            }
+            Err(refusal) if explains_wait(&refusal) => {}
+            Err(refusal) => {
+                return Err(io::Error::other(format!(
+                    "{returning} refused a graph read without naming the wait it is in: {refusal}"
+                )));
+            }
+        }
+    } else {
+        waiting_read = Some(orders);
     }
     label_registry_domains(observer, "latest").await?;
     request(&faults, Fault::Repair(returning_host)).await?;
     trace.record("observer", format!("{returning}'s partition healed"));
-    let answered = timeout(READY, orders)
-        .await
-        .map_err(|_| io::Error::other("the read never answered after the heal"))?
-        .map_err(io::Error::other)??;
-    if !answered.contains("'step' = 'latest'") {
-        return Err(io::Error::other(format!(
-            "{returning} answered from another revision than the newest it caught up to: \
-             {answered}"
-        )));
+    if let Some(orders) = waiting_read {
+        let answered = timeout(READY, orders)
+            .await
+            .map_err(|_| io::Error::other("the waiting read never answered after the heal"))?
+            .map_err(io::Error::other)??;
+        if !answered.contains("'step' = 'latest'") {
+            return Err(io::Error::other(format!(
+                "{returning} answered the waiting read from another revision than the newest it \
+                 caught up to: {answered}"
+            )));
+        }
     }
-    let billing = timeout(
-        READY,
-        begin_read(&returning_session, "registry_billing", "billing_events"),
-    )
-    .await
-    .map_err(|_| io::Error::other("the second domain's read never answered"))?
-    .map_err(io::Error::other)??;
-    if !billing.contains("'step' = 'latest'") {
-        return Err(io::Error::other(format!(
-            "{returning} answered the second domain from another revision: {billing}"
-        )));
+    // Once it serves reads again, it answers each domain from the newest revision.
+    for (domain, relay) in [
+        ("registry_orders", "order_events"),
+        ("registry_billing", "billing_events"),
+    ] {
+        let answer = read_once_served(&returning_session, domain, relay).await?;
+        if !answer.contains("'step' = 'latest'") {
+            return Err(io::Error::other(format!(
+                "{returning} answered {domain} from another revision than the newest it caught up \
+                 to: {answer}"
+            )));
+        }
     }
     if fault == RegistryFault::SnapshotCatchUp {
         let installed = controls

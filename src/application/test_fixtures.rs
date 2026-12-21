@@ -998,6 +998,19 @@ pub(in crate::application) async fn build_test_service_inner(
         application_progress.clone(),
         runtime,
     );
+    // The fixture's node leads its one-voter cluster and has applied all it committed, so it
+    // publishes the registry view of that state, as runtime admission does at a node's first
+    // installation; a read before the test's first change would otherwise wait for one.
+    let observer = consensus.observer();
+    let parameters = observer
+        .cluster_parameters()
+        .assured("the fixture committed its initial parameter record before building its service");
+    service
+        .inner
+        .runtime_admission
+        .install_registry_view(&observer.current_runtime_state().await, &parameters)
+        .await
+        .assured("the fixture's committed state holds no Models that fail to build");
     // The node's authoritative writer: the service's barriers read this incarnation's applied
     // revision from its progress record.
     service

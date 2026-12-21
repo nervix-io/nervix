@@ -446,6 +446,7 @@ mod shuttle_tests;
 mod tests {
     use std::collections::BTreeMap;
 
+    use meticulous::OptionExt as _;
     use nervix_models::{
         ClusterSchedule, CreateRelay, Model, NodeSchedule, RelayParametrization, ScheduledDomain,
         SchemaFingerprint,
@@ -453,6 +454,140 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use super::*;
+
+    /// The admitted state of `revision`: one domain whose one relay is named after the revision,
+    /// so a view's Models say which revision built them.
+    pub(super) fn admitted_state(revision: u64) -> nervix_consensus::ConsensusRuntimeState {
+        let domain = nervix_models::DomainName::parse("orders")
+            .assured("the model domain name is a valid literal");
+        let schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
+            labels: Default::default(),
+            name: nervix_models::SchemaName::parse("event")
+                .assured("the model schema name is a valid literal"),
+            fields: vec![nervix_models::SchemaField {
+                name: nervix_models::FieldName::parse("value")
+                    .assured("the model field name is a valid literal"),
+                ty: nervix_models::ParseAsType::U32,
+                optional: false,
+                sensitive: false,
+            }],
+        });
+        let relay = nervix_models::Model::Relay(nervix_models::CreateRelay {
+            labels: Default::default(),
+            name: nervix_models::RelayName::parse(&format!("revision_{revision}"))
+                .assured("the model relay name is a valid literal"),
+            schema: nervix_models::SchemaName::parse("event")
+                .assured("the model schema name is a valid literal"),
+            buffer: nonzero_ext::nonzero!(2usize),
+            parametrization: nervix_models::RelayParametrization::unparametrized(),
+            materialized_state: None,
+        });
+        let nodes = [schema, relay].into_iter().map(|model| {
+            nervix_models::NodeSchedule::new(
+                model,
+                nervix_models::SchemaFingerprint::from_digest([1; 32]),
+            )
+        });
+        nervix_consensus::ConsensusRuntimeState {
+            parameters: None,
+            revision,
+            schedule: nervix_models::ClusterSchedule::from_iter([
+                nervix_models::ScheduledDomain::new(domain, nodes, Vec::new()),
+            ]),
+            domains: std::collections::BTreeMap::new(),
+            domain_clock_authorities: std::collections::BTreeMap::new(),
+            mqtt_session_retirements: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// The revision a view's Models name, which must be the revision the view says it describes.
+    pub(super) fn revision_its_models_name(view: &crate::registry::RegistryView) -> u64 {
+        let domain = nervix_models::DomainName::parse("orders")
+            .assured("the model domain name is a valid literal");
+        let models = view.domain_models(&domain);
+        let mut named = None;
+        for model in models.models() {
+            if let nervix_models::Model::Relay(relay) = model {
+                let Some(revision) = relay.name.as_str().strip_prefix("revision_") else {
+                    continue;
+                };
+                named = Some(
+                    revision
+                        .parse::<u64>()
+                        .assured("every model relay name ends in its revision"),
+                );
+            }
+        }
+        named.assured("every view of the model holds the relay of its revision")
+    }
+
+    /// An admission for the node the tests install views on.
+    fn admission() -> RuntimeAdmission {
+        RuntimeAdmission::new(
+            nervix_models::ClusterNodeIdentity::new(
+                ClusterNodeName::parse("node-1").assured("the fixture node name is valid"),
+                nervix_models::ClusterNodeIncarnation::new(1),
+            ),
+            Duration::from_millis(500),
+            Arc::new(Registry::new()),
+        )
+    }
+
+    /// The committed parameters every installation of these tests carries.
+    fn parameters() -> ClusterParameterRecord {
+        ClusterParameterRecord {
+            revision: std::num::NonZeroU64::MIN,
+            values: nervix_models::ClusterParameterValues::default(),
+        }
+    }
+
+    /// An installation of an older or of the same revision leaves the newer view published, and
+    /// says which view stays.
+    #[nervix_primitives::test]
+    async fn an_installation_of_an_older_or_the_same_revision_keeps_the_newer_view() {
+        let admission = admission();
+        let published = admission
+            .install_registry_view(&admitted_state(2), &parameters())
+            .await
+            .assured("the fixture state builds");
+        assert_eq!(published, ViewPublication::Published);
+        for revision in [1, 2] {
+            let outcome = admission
+                .install_registry_view(&admitted_state(revision), &parameters())
+                .await
+                .assured("the fixture state builds");
+            let ViewPublication::Superseded { published } = outcome else {
+                panic!("revision {revision} replaced the view of revision 2: {outcome:?}");
+            };
+            assert_eq!(published.runtime(), 2);
+        }
+        let view = admission
+            .registry_view()
+            .assured("the first installation published a view");
+        assert_eq!(view.revision().runtime(), 2);
+        assert_eq!(revision_its_models_name(&view), 2);
+    }
+
+    /// A reader that waits for the node's first view reads the view published next.
+    #[nervix_primitives::test]
+    async fn a_reader_waiting_for_the_first_view_reads_the_one_published_next() {
+        use std::future::Future as _;
+
+        let admission = admission();
+        let mut reader = std::pin::pin!(admission.admitted_registry_view());
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        // Its first poll subscribes to the publications and finds no view, so it waits for one.
+        assert!(
+            reader.as_mut().poll(&mut context).is_pending(),
+            "a reader read a view before any was published"
+        );
+        admission
+            .install_registry_view(&admitted_state(3), &parameters())
+            .await
+            .assured("the fixture state builds");
+        let view = reader.await;
+        assert_eq!(revision_its_models_name(&view), 3);
+    }
 
     #[nervix_primitives::test]
     async fn stale_state_keeps_the_last_applied_schedule_as_the_next_predecessor() {

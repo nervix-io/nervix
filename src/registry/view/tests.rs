@@ -304,6 +304,23 @@ fn a_stage_leaves_out_every_domain_its_revision_no_longer_holds() {
     assert_eq!(view.domain_count(), 1);
     assert!(view.active_graph(&billing).is_none());
     assert!(view.domain_models(&billing).is_empty());
+
+    // A domain the revision still schedules, with every one of its Models dropped, is left out as
+    // well: it has no graph to build.
+    let emptied = install(
+        &registry,
+        revision(3),
+        &ClusterSchedule::from_iter([
+            scheduled(&orders, full_graph_batch()),
+            scheduled(&billing, Vec::new()),
+        ]),
+    );
+    assert_eq!(emptied.rebuilt, Vec::<DomainName>::new());
+    assert_eq!(registry.publish(emptied.view), ViewPublication::Published);
+    let view = registry.view().expect("the third view is published");
+    assert_eq!(view.domain_count(), 1);
+    assert!(view.active_graph(&billing).is_none());
+    assert!(view.domain_models(&billing).is_empty());
 }
 
 #[test]

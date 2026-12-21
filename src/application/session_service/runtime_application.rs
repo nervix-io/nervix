@@ -313,9 +313,9 @@ impl SessionServiceImpl {
 
     /// One installation section, run under the installation turn its application took: it reads
     /// the newest admitted state, installs its cluster parameters, publishes its registry view,
-    /// installs its runtime revision and listener certificates, and records the revision prepared. It owns its service
-    /// handle, so the runtime admission's task runs it to its end whatever happens to the
-    /// application that began it.
+    /// installs its runtime revision and listener certificates, and records the revision prepared.
+    /// It owns its service handle, so the runtime admission's task runs it to its end whatever
+    /// happens to the application that began it.
     async fn install_admitted_state(
         self,
     ) -> error_stack::Result<Installation, crate::runtime::RuntimeError> {

@@ -34,7 +34,10 @@ use nervix_primitives::{
 };
 use shuttle::future::block_on;
 
-use super::RuntimeAdmission;
+use super::{
+    RuntimeAdmission,
+    tests::{admitted_state, revision_its_models_name},
+};
 
 const MODEL_TASKS_JOIN: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
@@ -164,74 +167,6 @@ fn shuttle_an_installation_whose_caller_goes_away_ends_before_the_next_turn_and_
         PCT_ITERATIONS,
         PCT_DEPTH,
     );
-}
-
-/// The admitted state of `revision`: one domain whose one relay is named after the revision, so a
-/// view's Models say which revision built them.
-fn admitted_state(revision: u64) -> nervix_consensus::ConsensusRuntimeState {
-    let domain = nervix_models::DomainName::parse("orders")
-        .assured("the model domain name is a valid literal");
-    let schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
-        labels: Default::default(),
-        name: nervix_models::SchemaName::parse("event")
-            .assured("the model schema name is a valid literal"),
-        fields: vec![nervix_models::SchemaField {
-            name: nervix_models::FieldName::parse("value")
-                .assured("the model field name is a valid literal"),
-            ty: nervix_models::ParseAsType::U32,
-            optional: false,
-            sensitive: false,
-        }],
-    });
-    let relay = nervix_models::Model::Relay(nervix_models::CreateRelay {
-        labels: Default::default(),
-        name: nervix_models::RelayName::parse(format!("revision_{revision}"))
-            .assured("the model relay name is a valid literal"),
-        schema: nervix_models::SchemaName::parse("event")
-            .assured("the model schema name is a valid literal"),
-        buffer: nonzero_ext::nonzero!(2usize),
-        parametrization: nervix_models::RelayParametrization::unparametrized(),
-        materialized_state: None,
-    });
-    let nodes = [schema, relay].into_iter().map(|model| {
-        nervix_models::NodeSchedule::new(
-            model,
-            nervix_models::SchemaFingerprint::from_digest([1; 32]),
-        )
-    });
-    nervix_consensus::ConsensusRuntimeState {
-        parameters: None,
-        revision,
-        schedule: nervix_models::ClusterSchedule::from_iter([nervix_models::ScheduledDomain::new(
-            domain,
-            nodes,
-            Vec::new(),
-        )]),
-        domains: std::collections::BTreeMap::new(),
-        domain_clock_authorities: std::collections::BTreeMap::new(),
-        mqtt_session_retirements: std::collections::BTreeMap::new(),
-    }
-}
-
-/// The revision a view's Models name, which must be the revision the view says it describes.
-fn revision_its_models_name(view: &crate::registry::RegistryView) -> u64 {
-    let domain = nervix_models::DomainName::parse("orders")
-        .assured("the model domain name is a valid literal");
-    let models = view.domain_models(&domain);
-    let mut named = None;
-    for model in models.models() {
-        if let nervix_models::Model::Relay(relay) = model {
-            let Some(revision) = relay.name.as_str().strip_prefix("revision_") else {
-                continue;
-            };
-            named = Some(
-                revision
-                    .parse::<u64>()
-                    .assured("every model relay name ends in its revision"),
-            );
-        }
-    }
-    named.assured("every view of the model holds the relay of its revision")
 }
 
 /// Two installers of different revisions race a reader that waits for the first view.

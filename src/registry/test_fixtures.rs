@@ -8,8 +8,8 @@
 //! Fixtures the registry's unit tests share.
 //!
 //! A fixture lives here only when tests in more than one registry module build the
-//! same value: the Models a batch is assembled from and the schemas they reference. A fixture used by one module belongs in that
-//! module's own test module instead.
+//! same value: the Models a batch is assembled from and the schemas they reference. A
+//! fixture used by one module belongs in that module's own test module instead.
 
 use std::num::NonZeroU64;
 
