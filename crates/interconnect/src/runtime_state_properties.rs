@@ -55,6 +55,8 @@ enum Message {
     SyncResponse(StateSyncResponse),
     Ack(StateReplicationAck),
     Available(StateCheckpointAvailable),
+    Changed(BranchCheckpointsChanged),
+    Readiness(StateReplicaReadiness),
     Prepare(PrepareOwnershipHandoffStateRequest),
     Capture(CaptureOwnershipHandoffStateRequest),
     CaptureResponse(OwnershipHandoffResponse<Vec<OwnershipHandoffCheckpoint>>),
@@ -407,10 +409,42 @@ impl<'a> Messages<'a> {
                 placement: self.placement(),
                 lsm: self.number(),
             }),
-            9 => Message::Available(StateCheckpointAvailable {
-                placement: self.placement(),
-                lsm: self.number(),
-            }),
+            9 => {
+                let checkpoint = if self.arbitrary.entropy().flag() {
+                    OfferedCheckpoint::Described(self.snapshot())
+                } else {
+                    OfferedCheckpoint::Revision(self.number())
+                };
+                Message::Available(StateCheckpointAvailable {
+                    placement: self.placement(),
+                    checkpoint,
+                })
+            }
+            16 => {
+                let lifecycle_lsm = if self.arbitrary.entropy().flag() {
+                    Some(self.number())
+                } else {
+                    None
+                };
+                Message::Changed(BranchCheckpointsChanged {
+                    lifecycle: self.placement(),
+                    lifecycle_lsm,
+                    catalog: self.cursor(),
+                })
+            }
+            17 => {
+                let readiness = if self.arbitrary.entropy().flag() {
+                    ReplicaReadiness::Ready
+                } else {
+                    ReplicaReadiness::NotReady
+                };
+                Message::Readiness(StateReplicaReadiness {
+                    placement: self.placement(),
+                    readiness,
+                    incarnation: ClusterNodeIncarnation::new(self.number()),
+                    counter: self.number(),
+                })
+            }
             10 => {
                 let coordination = CoordinationIdentity::new(
                     self.arbitrary.cluster_node(),
@@ -533,7 +567,7 @@ impl<'a> Messages<'a> {
                 };
                 Message::KafkaStartResponse(result)
             }
-            16 => {
+            18 => {
                 let response = if self.arbitrary.entropy().flag() {
                     let state_recovery = self.arbitrary.entropy().pick([
                         nervix_models::OwnershipStateRecoveryOutcome::Complete,
@@ -679,6 +713,8 @@ impl Message {
             }
             Self::Ack(m) => placement!(m, PoolClass::Replication, placement),
             Self::Available(m) => placement!(m, PoolClass::Replication, placement),
+            Self::Changed(m) => placement!(m, PoolClass::Replication, lifecycle),
+            Self::Readiness(m) => placement!(m, PoolClass::Replication, placement),
             Self::Prepare(m) => {
                 let decoded =
                     round_trip(executor, PrepareOwnershipHandoffStateRequest::CLASS, m).await;
@@ -758,6 +794,8 @@ impl Message {
             Self::SyncResponse(m) => damaged!(m, StateSyncRequest::CLASS),
             Self::Ack(m) => damaged!(m, PoolClass::Replication),
             Self::Available(m) => damaged!(m, PoolClass::Replication),
+            Self::Changed(m) => damaged!(m, PoolClass::Replication),
+            Self::Readiness(m) => damaged!(m, PoolClass::Replication),
             Self::Prepare(m) => damaged!(m, PrepareOwnershipHandoffStateRequest::CLASS),
             Self::Capture(m) => damaged!(m, CaptureOwnershipHandoffStateRequest::CLASS),
             Self::ForcedPrepare(m) => {
