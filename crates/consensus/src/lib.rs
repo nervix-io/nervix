@@ -147,6 +147,7 @@ mod membership_interruption;
 #[cfg(feature = "testing")]
 pub use membership_interruption::InterruptedMembership;
 use membership_interruption::MembershipInterruption;
+mod partition_topology;
 #[cfg(test)]
 mod planning_parameter_fence_tests;
 mod raft_record;
@@ -891,6 +892,8 @@ pub enum ConsensusConflict {
     /// not run there.
     #[error("node '{}' does not run the MQTT ingestor instance whose session retirement it paid", .payer.as_str())]
     MqttSessionRetirementPayer { payer: ClusterNodeName },
+    #[error("partition topology for domain '{domain}' is waiting for an admitted transaction step")]
+    PartitionTopologyCommitPending { domain: DomainName },
 }
 
 impl From<String> for ConsensusConflict {
@@ -4998,8 +5001,7 @@ impl Proposer {
 
     /// Publish external partition topology against the schedule it was derived from.
     ///
-    /// This narrow update is allowed while a domain mutation owns broader model work. The broader
-    /// plan states what it read and will conflict if this metadata changed it.
+    /// A transaction with an admitted step left to commit defers this publication for its domain.
     pub async fn update_partition_topology(
         &self,
         tenure: LeaderTenure,
@@ -7405,15 +7407,7 @@ fn apply_consensus_command_at(
             changes.schedule_changed = true;
         }
         ConsensusCommand::UpdatePartitionTopology { tenure, change } => {
-            if context.leader_term != tenure.term {
-                return AppliedConsensusCommand::conflict(
-                    "partition observation leader tenure changed".to_string(),
-                );
-            }
-            if let Err(refusal) = state.apply_domain_change(change) {
-                return AppliedConsensusCommand::conflict(refusal.current_context().clone());
-            }
-            changes.schedule_changed = true;
+            return partition_topology::apply(state, tenure, change, context);
         }
         ConsensusCommand::ApplyAutomaticDomainSchedule { fence, change } => {
             if let Err(reason) = validate_domain_mutation(state, change.domain(), None) {
@@ -11578,6 +11572,48 @@ mod tests {
             })
         );
         assert!(state.schedule.schedule(&domain("tenant")).is_some());
+    }
+
+    #[test]
+    fn partition_topology_waits_until_the_last_admitted_step_commits() {
+        let mut state = StateMachineData::default();
+        let before = vhost_schedule("tenant", 1);
+        let after = vhost_schedule("tenant", 2);
+        let observed = vhost_schedule("tenant", 3);
+        let impact = admitted_model_step(
+            &mut state,
+            &before,
+            &DomainWrites::between(Some(&before), Some(&after)),
+        );
+        let observation = |state: &StateMachineData| ConsensusCommand::UpdatePartitionTopology {
+            tenure: LeaderTenure {
+                leader_id: ClusterNodeName::parse("node-1").assured("valid fixture node"),
+                term: 0,
+            },
+            change: schedule_change(state, "tenant", Some(&observed)),
+        };
+
+        let proposal = observation(&state);
+        let deferred = apply_consensus_command(&mut state, &proposal);
+        assert_eq!(
+            deferred.response,
+            ConsensusResponse::Conflict(ConsensusConflict::PartitionTopologyCommitPending {
+                domain: domain("tenant"),
+            }),
+        );
+        assert!(!deferred.schedule_changed);
+        assert_eq!(state.schedule.scheduled(&domain("tenant")), Some(before));
+
+        let change = captured_inputs(&state, "tenant").model_change(Some(&after));
+        let transaction = advance_model_step(&mut state, impact, change)
+            .result
+            .expect("the admitted step retains the schedule it read");
+        assert!(matches!(transaction.state, TransactionState::Committing(_)));
+
+        let proposal = observation(&state);
+        let applied = apply_consensus_command(&mut state, &proposal);
+        assert_eq!(applied.response, ConsensusResponse::Applied);
+        assert_eq!(state.schedule.scheduled(&domain("tenant")), Some(observed));
     }
 
     #[test]

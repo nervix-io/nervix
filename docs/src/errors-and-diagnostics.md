@@ -2935,10 +2935,15 @@ instead of rebuilding the TLS failure from text. Native-root loading remains the
 diagnostic; its bundled roots still permit client construction when the native store is empty.
 
 An HTTP polling request whose response exceeds `MAX BODY SIZE` fails that poll with a typed
-`ResponseTooLarge` cause. DNS, connection, TLS, response-body and timeout failures retain their
-typed transport causes with the request URL removed. A non-`2xx` answer, a redirect the client
-does not follow included, reports its numeric status without target, `Location` or header values.
-The ingestor host reports the failed poll and may poll again on its next cadence.
+`ResponseTooLarge` cause where no `ON RESPONSE` arm tests the body; where one does, the poll raises
+a `limit` error on the ingestor's own error arms instead. DNS, connection, TLS, response-body and
+timeout failures retain their typed transport causes with the request URL removed. An answer the
+ingestor's arms call `RETRY` or `MISCONFIGURED`, a redirect the client does not follow included,
+fails the poll and reports its numeric status, with any code an arm takes from the body, without
+target, `Location` or header values. An answer they refuse raises a `refused` or
+`destination_limit` error with the operation `poll` on the ingestor's own error arms, as
+[HTTP Poll Responses](ingestors.md#http-poll-responses) describes. The ingestor host reports a
+failed poll and may poll again on its next cadence.
 
 An HTTP emitter's request head is checked when its statement is: `CREATE` and `ALTER` refuse a
 method, a path or a declared header no request can carry, naming the emitter and never quoting a
@@ -2950,19 +2955,25 @@ record with the `encode` operation when a flush releases it. An admitted request
 source record and the materialized state its batch was admitted with until it completes, so every
 rejection of it gives the handler the same input, state and attempted codec record.
 
-An HTTP endpoint's complete final `2xx` headers deliver the record. Other `3xx`/`4xx` statuses,
-except `401`, `403`, `407`, `408`, `425` and `429` and a redirect the client follows, reject only
-their record with class `refused` and operation `publish`; `101` has the same outcome. The rejection message includes the numeric
-status but no destination, headers or body. The exception statuses and `5xx` keep the
-request pending. `403` reports the permission refusal as a misconfiguration. `401` and `407`
-report transient authentication failures with their status. DNS, connection, TLS, timeout, malformed or oversized response
-headers, invalid final framing, loss before complete final headers, and a declared proxy that
-cannot be reached or refuses its tunnel are infrastructure failures as well. The connector reports
-them without a request URL or sensitive response value. The emitter
-host owns their retry schedule and keeps the prepared request and ACK lease while they are pending.
-A valid `Retry-After` on a transient status can only lengthen that schedule, and only up to the
-retry policy's `MAX`: it never turns a delivered or rejected record into a retry, and an invalid one
-is ignored rather than reported.
+An HTTP emitter judges every complete final head by its statement's `ON RESPONSE` arms and holds no
+status table of its own, as
+[HTTP Emitter Architecture](http-emitter-architecture.md#outcomes-retry-and-acknowledgements)
+describes. An answer the arms call `OK` delivers the record. One they call `REFUSED` or
+`REFUSED AS DESTINATION LIMIT`, a redirect the client does not follow included, rejects only its
+record with class `refused` or `destination_limit` and operation `publish`, and a body an arm tests
+that is above `MAX RESPONSE SIZE` or not one value of `RESPONSE FORMAT` rejects it with class
+`limit` or `codec`. The rejection message includes the numeric status but no destination, headers
+or body, and `error.external_code` carries the code an arm took from the body, or else the status.
+An answer the arms call `RETRY` or `MISCONFIGURED` keeps the request pending and reports its status
+with any such code, as a transient failure or as a misconfiguration. DNS, connection, TLS, timeout,
+malformed or oversized response headers, invalid final framing, loss before complete final headers,
+a body an arm tests that breaks off or outlasts its deadlines, and a declared proxy that cannot be
+reached or refuses its tunnel are infrastructure failures as well. The connector reports them
+without a request URL or sensitive response value. The emitter host owns their retry schedule and
+keeps the prepared request and ACK lease while they are pending. A valid `Retry-After` on an answer
+the arms call `RETRY` can only lengthen that schedule, and only up to the retry policy's `MAX`: it
+never turns a delivered or rejected record into a retry, an answer the arms call `MISCONFIGURED`
+ignores it, and an invalid one is ignored rather than reported.
 
 A batch container that cannot be produced keeps its `BatchContainerError` report in the packing
 outcome until the emitter builds the message error of each member. That message error is a fixed
