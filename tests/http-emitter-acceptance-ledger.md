@@ -5,7 +5,9 @@ receiver fixture, public scenarios and execution bounds. Historical planning, pr
 findings and run results are retained on their producing tasks:
 [01](https://app.clickup.com/t/86bc78n97), [05](https://app.clickup.com/t/86bc78nbh),
 [06](https://app.clickup.com/t/86bc78nqt), [07](https://app.clickup.com/t/86bc78nr7),
-[08](https://app.clickup.com/t/86bc78nrk) and [09](https://app.clickup.com/t/86bc78nrz).
+[08](https://app.clickup.com/t/86bc78nrk) and [09](https://app.clickup.com/t/86bc78nrz), and,
+for the response rules, [HTTP Rules 01](https://app.clickup.com/t/86bcj36yq) and
+[HTTP Rules 03](https://app.clickup.com/t/1k5v1m78mff).
 
 ## The HTTP receiver fixture
 
@@ -89,7 +91,9 @@ HTTP/2 to an endpoint whose TLS offers it, directly and inside a declared proxy'
 
 Each criterion below runs through Plexus against the receiver on one and three nodes unless the
 row names a topology. [HTTP Emitter 09](https://app.clickup.com/t/86bc78nrz) holds the qualification's
-commands, tested revisions, results and affected-suite record.
+commands, tested revisions, results and affected-suite record. Criterion 15, an arm that tests the
+body, came later with [HTTP Rules 03](https://app.clickup.com/t/1k5v1m78mff), which holds its
+results.
 
 ### The completed matrix
 
@@ -111,6 +115,7 @@ This is a contract-to-scenario map. It does not assert that a run qualified the 
 | 12. Interleaved branches and several source relays keep independent collection and bodies, and error routes keep the exact parametrizer | `http_emitter.feature`: interleaved branches; interleaved branches of two source relays; `http_emitter_transport.feature`: one emitter across its relays | Per-branch and per-relay bodies behind `COLLECT FOR 200ms`, every request with the one fixed head; an unencodable record and an endpoint refusal each routed in its own branch with its own relay's value; never more than one request awaiting a response |
 | 13. Create, inspect, formatting and `ALTER` keep the request head and body mode; `SET METHOD`, `SET PATH`, `SET HEADERS` and `DROP HEADERS` change the head in place; invalid body-mode replacements leave the emitter unchanged; a replacement drains under its admitted configuration; a transactional replacement validates first | `http_emitter.feature`: body selections and request heads round-trip; `ALTER` changes the request head every later request sends; `http_emitter_lifecycle.feature`: `ALTER` drains, a failed drain, a body-mode change and transactional replacement, quiesce levels, stopping an undrainable domain; `tools/plexus_format.feature`: HTTP emitters formatted | `SHOW CREATE` and `DESCRIBE` show `METHOD`, `PATH` and `HEADERS` on the `options:` line after `CREATE`, `SET METHOD`, `SET PATH`, `SET HEADERS` and `DROP HEADERS`, and a second `DROP HEADERS` is refused; the next requests are `PUT /v2/events` with the new headers, then none of them, each change at `ENTITY_PAUSE`; the formatter's canonical text for both body modes; refused `SET TO`, `DROP ENCODE` and `SET BATCH` leave the emitter as it was; the held request completes at its first destination; two refused commits leave the original emitter delivering |
 | 14. A graceful drain completes eligible requests; a forced ending leaves unresolved attached work to source recovery; a lost successful response causes the permitted duplicate | `http_emitter_lifecycle.feature`: graceful shutdown force-flushes; a shutdown deadline leaves work for redelivery; `http_emitter_retries.feature`: a lost response is sent again | The hourly flush publishes during the drain; after the drain deadline the held connection is released, the Kafka offset stays below the record, and after restart the same request is redelivered and committed; the applied record is captured twice, identically |
+| 15. An arm with a `WHERE JAQ` test judges an answer by its body in the declared `RESPONSE FORMAT`; the arm's `CODE JAQ` code replaces the status in a refusal, in `DESCRIBE EMITTER` and in the error of a record given up on; a body above `MAX RESPONSE SIZE` or not in the format refuses its record as `limit` or `codec`; a silent body is reported within `idle_timeout_ms` and its record sent again; an answer an earlier arm decides by its status is judged without its body; the body counts in held memory until judged; `CREATE` and `ALTER` refuse body rules that do not fit together | `http_response_bodies.feature`: an answer whose body says the request failed; an answer whose body the arms call `RETRY` or `MISCONFIGURED`; a record given up on; an answer whose body is above `MAX RESPONSE SIZE` or an HTML page; the arms test a `YAML`, `TOML`, `XML` and `RAW` body; an endpoint that falls silent partway through the body; an answer an earlier arm names by its status alone; `CREATE` and `ALTER` hold the body rules together. `connector_held_memory.feature`: an HTTP answer's body is counted while the arms wait for its next part | Two `200` answers refused as `refused` with `external_code` `channel_not_found` and `invalid_blocks`, which the emitter's error arms tell apart, and the `{"ok":true}` answer delivered once; `HTTP endpoint answered with retryable status 200 and code 'ratelimited'` waiting out its `Retry-After`, and `misconfigured status 200 and code 'invalid_auth'` sent again without waiting for its `Retry-After` of 600; an `unavailable` error with `external_code` `invalid_auth`; `limit` and `codec` refusals with `external_code` `200`, and the next record sent; `E42` refused from each format; `did not finish within idle_timeout_ms 1s` while pending, cleared once the record is delivered; a `502` whose body stalls sent again at once, its body abandoned unread; the canonical text of the body rules, and refusals naming the arm whose program does not compile or whose `WHERE JAQ` has no `RESPONSE FORMAT`; the `emitters` held-memory line between 16 KiB and 36 KiB while the body waits, and under 4 KiB once it is judged |
 
 ### Execution bounds
 
