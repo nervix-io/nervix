@@ -672,8 +672,12 @@ class DeploymentCheck:
         # Each kubectl request is bounded at 30 s, and a namespace takes longer to empty, so the
         # check deletes without waiting in kubectl and waits for the namespace to be gone itself.
         self.kubectl("delete", "-f", str(self.output / "earlier-deployment.json"), "--wait=false")
+        # The pods would stop gracefully for up to their 720 s termination grace, with every peer
+        # stopping at once; this cluster is discarded, so its pods are removed at once instead.
+        self.kubectl("-n", "nervix", "delete", "pods", "--all", "--grace-period=0", "--force", "--wait=false",
+                     required=False)
         self.wait("earlier image: the cluster's namespace and volumes are deleted",
-                  self.earlier_namespace_deleted, 300)
+                  self.earlier_namespace_deleted, 600)
 
     def deploy(self) -> None:
         server_pull = self.pull(self.image)

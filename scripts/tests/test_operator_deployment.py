@@ -536,6 +536,8 @@ class ControllerTests(unittest.TestCase):
                     self.assertIn("--wait=false", args)
                     earlier = False
                     renewed = False
+                elif "delete" in args and "pods" in args and "--force" in args:
+                    self.assertTrue(earlier is False, "only the discarded earlier cluster's pods are forced away")
                 elif args[-3:] == ("get", "namespace", "nervix"):
                     return subprocess.CompletedProcess(
                         args, 0 if earlier else 1, "",
