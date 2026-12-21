@@ -175,7 +175,7 @@ owns its pending receipt futures and an optional first driver failure; the `ACK`
 confirmation settings. An empty receipt collection means there are no outstanding receipts,
 and an absent failure means none has been observed. These are task-owned execution values,
 never persisted state or substitutes for a missing publishing mode. The
-[connector contract](./connector-contract.md#finishing-an-emitter) owns their completion semantics.
+[connector contract](./connector-contract.md#the-confirmation-window) owns their completion semantics.
 
 RabbitMQ's volatile confirmation owner distinguishes a completely answered window, a deadline,
 and a lost channel with the answers collected before it. A positive driver acknowledgement and a
