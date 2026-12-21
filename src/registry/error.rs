@@ -29,6 +29,26 @@ use thiserror::Error;
 
 use crate::registry::graph_loop::GraphLoop;
 
+/// The kind of processor whose named key a refusal names: the kind constructs the key under its
+/// own clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+pub enum KeyedProcessorKind {
+    #[strum(serialize = "deduplicator")]
+    Deduplicator,
+    #[strum(serialize = "reorderer")]
+    Reorderer,
+}
+
+impl KeyedProcessorKind {
+    /// The clause that declares the kind's key, as its statement writes it.
+    pub const fn clause(self) -> &'static str {
+        match self {
+            Self::Deduplicator => "DEDUPLICATE ON",
+            Self::Reorderer => "BY",
+        }
+    }
+}
+
 /// The metadata fields an ingestor entity declares, as a refusal names them after the entity's
 /// phrase: "declare only metadata.status and metadata.polled_at", or "declare no metadata field".
 struct DeclaredIngestorMetadata(IngestorEntityKind);
@@ -921,11 +941,12 @@ pub(crate) enum RegistryError {
         reason: String,
     },
     #[error(
-        "deduplicator '{node}' in domain '{domain}' DEDUPLICATE ON compile failed for schema \
-         '{schema}'"
+        "{kind} '{node}' in domain '{domain}' {clause} compile failed for schema '{schema}'",
+        clause = .kind.clause()
     )]
-    DeduplicatorKey {
+    ProcessorKey {
         domain: DomainName,
+        kind: KeyedProcessorKind,
         node: ModelName,
         schema: nervix_models::SchemaName,
     },

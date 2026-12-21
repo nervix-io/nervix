@@ -433,8 +433,9 @@ fn calls_and_scopes_named_like_clause_keywords_keep_the_following_clauses_offere
             "MAX",
         ),
         (
-            "CREATE REORDERER peaks_in_order FROM sensors BY input.id ",
-            "CREATE REORDERER peaks_in_order FROM sensors BY max(input.readings) ",
+            "CREATE REORDERER peaks_in_order FROM sensors BY SCHEMA peak_order SET id = input.id ",
+            "CREATE REORDERER peaks_in_order FROM sensors BY SCHEMA peak_order SET id = \
+             max(input.readings) ",
             "MAX",
         ),
         (
@@ -1400,8 +1401,8 @@ fn every_node_with_routes_takes_its_own_error_arms_before_its_first_route() {
         ),
         (
             "reorderer",
-            "CREATE REORDERER order_txns FROM inbound BY input.sequence MAX TIME 10s PARAMETRIZED \
-             BY tenant_branch",
+            "CREATE REORDERER order_txns FROM inbound BY SCHEMA txn_order INHERIT sequence MAX \
+             TIME 10s PARAMETRIZED BY tenant_branch",
             "TO ordered INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB",
         ),
         (
@@ -1446,8 +1447,8 @@ fn parametrization_clauses_parse_and_complete_across_runtime_definitions() {
         "CREATE RELAY raw SCHEMA metric UNPARAMETRIZED;",
         "CREATE DEDUPLICATOR dedup FROM raw DEDUPLICATE ON SCHEMA remembered INHERIT value MAX \
          TIME 10m UNPARAMETRIZED TO projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
-        "CREATE REORDERER reorder FROM raw BY input.value MAX TIME 10s UNPARAMETRIZED TO \
-         projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+        "CREATE REORDERER reorder FROM raw BY SCHEMA value_order INHERIT value MAX TIME 10s \
+         UNPARAMETRIZED TO projected INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE JUNCTION join_streams FROM left, right UNPARAMETRIZED TO joined INHERIT ALL FLUSH \
          EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE WINDOW PROCESSOR window_metrics FROM raw WIDTH 2 MESSAGES STEP 2 MESSAGES \
@@ -1598,9 +1599,9 @@ fn create_client_name_completion_is_not_semantic_reference_lookup() {
         &[]
     )]
 #[case::alter_reorderer(
-        "ALTER REORDERER order_events ADD FROM incoming_b WHERE input.active, SET BY \
-             concat(input.tenant, ','), input.id, SET MAX TIME 20m, ADD ROUTE TO audit INHERIT \
-             ALL FLUSH IMMEDIATE, SET DETACHED;",
+        "ALTER REORDERER order_events ADD FROM incoming_b WHERE input.active, SET BY SCHEMA \
+             event_order SET tenant = concat(input.tenant, ','), id = input.id, SET MAX TIME \
+             20m, ADD ROUTE TO audit INHERIT ALL FLUSH IMMEDIATE, SET DETACHED;",
         None,
         &[]
     )]

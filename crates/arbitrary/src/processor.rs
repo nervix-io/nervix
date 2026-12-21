@@ -147,7 +147,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// A reorderer ordering by one or more expressions.
+    /// A reorderer ordering held rows by a named key.
     pub fn create_reorderer(&mut self) -> CreateReorderer {
         CreateReorderer {
             error_arms: self.error_arms(),
@@ -160,23 +160,12 @@ impl Arbitrary<'_> {
                 ParametrizationScope::NodeWide,
             ),
             parametrized_by: self.node_parametrization(),
-            order_by: self.key_expressions(),
+            order_by: self.processor_key(),
             max_time: self.duration(),
             mode: self.ack_mode(),
             filter_where: self.optional_expression(),
             materialized_state: self.materialized_state(),
         }
-    }
-
-    fn key_expressions(&mut self) -> Vec<Expression> {
-        let count = self.entropy.positive_count(
-            NonZeroUsize::new(ITEMS).assured("a key holds at least one expression"),
-        );
-        let mut keys = Vec::with_capacity(count);
-        for _ in 0..count {
-            keys.push(self.expression());
-        }
-        keys
     }
 
     /// A window processor, whose set-only routes emit on its width and step rather than a flush.
