@@ -2630,8 +2630,10 @@ and a materialized relay's holding unit has a state task but no owner task.
 
 Each unit's owner publishes its holdings as one immutable value, replaced when the set changes,
 never per record: every key it holds that the current count places in another unit, keyed by
-fingerprint in a persistent ordered map, with that unit; the keys it claimed in the epoch; the
-claims it has in flight; and the keys whose input it parks. The last count changes when a key's
+fingerprint in a persistent ordered map, with that unit and whether the unit released it to its
+claimant; the keys it claimed in the epoch; the claims it has in flight; the keys whose input it
+parks; and the stamp of the moves it took part in, which [state
+inspection](#processor-state-inspection-requests) reads. The last count changes when a key's
 first input parks and when its parked input is released, never for a further input of a key that
 already waits, so a parked batch publishes nothing. Claimants read catalog pages from that
 publication and DESCRIBE PARAMETRIZER and the leader's retirement read the counts; neither reaches
@@ -4574,7 +4576,7 @@ A family of names means each member runs independently through the recipe.
 | Relay owner fan-out (`src/runtime/relay_boundary_shuttle_tests.rs`) | `shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged` races an owner's fan-out against a swap that moves one of two attached consumers: the fan-out completes before the fence and reaches both, or waits for the swap and reaches the staying sibling, and the ingestor ACK completes either way; the batch is never refused. `shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_delivery` races a batch another node routed here against an attached consumer registering here: every consumer the batch reaches holds a share of its own, so one that fails the batch fails the ingestor ACK. `shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buffer` races three producers into a relay whose owner buffer holds one batch, its owner handing batches on one at a time, and a swap that holds producers and hand-on: the swap's fence always completes, because a producer waits for room outside the gates, and every batch then reaches the consumer exactly once and is acknowledged. |
 | Local drain observation (`src/runtime/local_drain_shuttle_tests.rs`) | `shuttle_a_batch_published_while_a_drain_observes_is_never_missing_from_it`, `shuttle_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it`, and `shuttle_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it` race a batch moving from a node into a relay, from a relay into a consumer's node, and from a relay's transit into its consumer's queue against one drain observation of the production read order: the observation shows the batch, or the relay's admission when the move went against the order of its reads. `shuttle_a_message_a_flush_resumed_is_seen_by_a_drain_that_sees_the_flush_complete` races a force flush that resumes a parked message and completes its obligation against the observation: one that sees the obligation complete sees the message as admitted work. |
 | Relay subscription definitions (`src/runtime/relay_subscription.rs`) | `shuttle_an_attachment_racing_a_redefinition_is_refused_or_closed_by_it` races a subscriber's attachment against a redeclaration of the relay with a field that became sensitive: the attachment is refused, or the redeclaration closes the receiver it attached, so no subscriber describes rows by a replaced definition. |
-| Memory class order (`src/runtime/materialized_snapshot_tests.rs` and `src/application/observation/inspection_pages_tests.rs`) | `shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end` opens a container another node transferred beside work that holds the whole state-read class and then needs the whole bulk class, and `shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end` runs a state read that keeps a census beside the same work. Whichever takes room first, both end with every charge returned: neither holds bulk memory while it waits for state-read room, and the read never waits for room of a class while it holds part of it. |
+| Memory class order (`src/runtime/materialized_snapshot_tests.rs` and `src/application/observation/inspection_pages_tests.rs`) | `shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end` opens a container another node transferred beside work that holds the whole state-read class and then needs the whole bulk class, and `shuttle_a_read_and_a_state_read_holder_that_needs_bulk_both_end` runs a state read of two units beside the same work. Whichever takes room first, both end with every charge returned: neither holds bulk memory while it waits for state-read room, and the read never waits for room of a class while it holds part of it. |
 | Restores beside each other (`src/runtime/window_state/restore_tests.rs` and `src/runtime/state_replication/unit_restore_tests.rs`) | `shuttle_windows_restored_beside_each_other_all_end` restores three windows, and `shuttle_relays_prepared_beside_each_other_all_end` prepares two relays of two units each, in a state-read class that holds one window or one unit. Whichever takes room first, every window and every unit restores whole and every charge is returned: no restore waits for room of the class while it holds part of it. The first check fails under a window that takes each section's share as it opens the section, and the second under a prepared unit that keeps the room it was opened in. |
 | Materialized dependency waits (`src/runtime/materialized_read.rs`) | `shuttle_a_parked_message_is_woken_by_the_materialized_state_it_waits_for` races the arrival of the state a `REQUIRED WAIT` message is parked on against the processor branch reading it and parking: the wait registers before the read, and again before every retry, so the arrival always wakes it. |
 | Domain routing waits (`src/runtime/domain_execution.rs`, `domain_routing_shuttle_tests.rs`) | `shuttle_a_routing_published_between_a_waiters_check_and_its_wait_is_never_missed` races a held delivery's wait for its domain's routing against installation publishing another domain's routing and then its own: the wait registers before it reads, so the publication wakes it, and it ends with exactly its own domain's routing. |
@@ -5031,28 +5033,34 @@ when keys, ingestion timestamps and publication revisions repeat. Keys are filte
 one domain-clock reading without touching the owning keyspace. A changed expiry prefix fences a
 continuation even when no input has published another generation.
 
-During an active partition transition, the coordinator first reads count-only pages with complete
-selected branch-fingerprint catalogs from the captured unit owners. It chooses the current-count
-partition when that partition publishes an installed branch, otherwise its holder. The following
-owner pages exclude copies selected elsewhere before counting, opening window columns or applying
-row limits. Each page also names its complete catalog before exclusion; a membership change from
-the census returns `not_ready`, so installation and forget cannot produce a successful page with
-duplicate or missing copies. Two holders without an installed claimant likewise refuse the read.
+During an active partition transition, each unit decides on its own which keys it answers for,
+from the holdings it publishes: every key it holds and has not released to the unit that claims it.
+A page of a deduplicator, window processor, inferencer or materialized relay loads its unit's
+holdings before it reads the unit's state and again after. It refuses itself as `not_ready` when
+the read may include a key the unit released and was not yet told to forget, every key for a read
+of all branches and the one key for a direct branch lookup, or when the unit took part in a move
+between the two loads. Otherwise it reports the stamp of the moves the unit took part in.
 
-The census is charged to State Read, bounded by one session transfer-byte budget, and the keyed
-selection of a page to the page's own Bulk share; transport descriptors keep their existing Bulk
-bound, and the frontend's existing read deadline covers the census and pages together. State Read is
-the class an operation takes first, so the read keeps its census while its pages wait for restore
-metadata and for Bulk, and it keeps no Bulk memory from one page to the next. A page this node
-serves may need State Read of its own, which it must not wait for while the read holds part of that
-class. The read therefore admits its census together with one share of the class for those pages,
-holding nothing while it waits. The share starts empty and the census grows without waiting: a page
-the share has no room for, or a census the class has no room for now, ends the attempt, and the read
-gives everything back and runs again once it was granted what the attempt needed. The count lines of
-a materialized relay's description are read the same way. Reads outside a transition request no
-catalogs, keep no census and run once, each page taking its own shares.
-The release, checkpoint fetch, installation and forget protocol is unchanged, and passive snapshots
-use the same retained publications. This adds no publication, lock or recurring-path lookup.
+The holdings publish that stamp, which advances each time a key moves in or out of what the unit
+answers for. A holder stamps a release in the same publication that stops it answering for the key,
+before it answers the claimant. A claimant stamps a key's arrival before the key's state becomes
+visible to a read: a processor claimant when its claim returns the released state, before the
+branch's build registers its publication, and a materialized claimant before its state task
+installs the released row. It stamps again when the branch or row is installed, before it asks the
+holder to forget the key, and the holder stamps the key's removal once it forgot it. The
+coordinator first asks every captured unit for a count-only page carrying its stamp, then reads the
+units' pages, each of which must report the stamp the unit reported first. A unit whose owner
+runs no moves, as a stopped domain's units do, publishes no holdings and reports no stamp, and its
+pages must report none either; an owner that starts or ends meanwhile changes the owner identity or
+schedule revision the read is bound to, which refuses the read on its own. A key answered by both
+units means the claimant stamped its arrival after the holder's page and before its own, and a key
+answered by neither means the holder stamped its removal after the claimant's page and before its
+own; either stamp falls after the first stamps, so the read is refused as `not_ready` rather than
+answering a key twice or not at all. The count lines of a materialized relay's description are
+checked the same way. Reads outside a transition carry no stamp. The first stamps take one entry per
+captured unit and no branch-keyed memory, and every page takes its own shares, holding nothing while
+it waits. The release, checkpoint fetch, installation and forget protocol is unchanged, and passive
+snapshots use the same retained publications. This adds no lock or recurring-path lookup.
 
 `just bench-state-inspection` measures both inspection paths beside the work they read, on one
 host. A materialized relay owner holds 1,024 branches of 63 KiB rows and keeps applying records.

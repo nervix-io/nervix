@@ -19,11 +19,11 @@
 use std::{collections::BTreeMap, future::Future};
 
 use error_stack::Report;
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_client_wire::{
     BoundedRendering, SessionLimits, StateInspection, StateInspectionRefusal, StateInspectionResult,
 };
-use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, Executor, MemoryClass};
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, DomainSchedule, Expression,
     FieldName, InspectionFormat, NodeSchedule, ParseAsType, SchemaField, StateInspectionCounts,
@@ -196,153 +196,6 @@ pub(super) fn owner_page_refusal(refusal: Report<AdmissionError>) -> StateInspec
         _ => StateInspectionRejection::NotReady,
     };
     inspection_refusal(refusal, reason)
-}
-
-/// The memory one attempt at a whole read runs within.
-pub(super) struct ReadMemory {
-    /// What the read takes the charges it keeps from one unit's page to the next through, and the
-    /// pages this node serves itself take theirs. Of a read that keeps a census, their state-read
-    /// charges are drawn from the read's share of that class.
-    pub(super) pages: Executor,
-    /// What the census grows from, once the read was admitted one.
-    pub(super) census: Option<Reservation>,
-}
-
-impl ReadMemory {
-    /// Whether a charge of this read ran short of its share, so that the whole read runs again and
-    /// what it answered so far is not its answer.
-    pub(super) fn ran_short(pages: &Executor) -> bool {
-        pages.allowance_shortfall(MemoryClass::StateRead).is_some()
-    }
-}
-
-/// How one attempt at a whole read ended.
-pub(super) enum ReadAttempt<T> {
-    Finished(T),
-    /// The read keeps a census it was not admitted, or one its class has no room for now. It gives
-    /// back everything it holds and runs again with `needed` bytes admitted for its census.
-    CensusShort {
-        needed: u64,
-    },
-}
-
-/// Runs one whole read of an entity's state within the memory it keeps from one unit's page to the
-/// next.
-///
-/// An operation that holds several classes takes state-read first, then restore metadata, then
-/// bulk. What a read keeps while its pages wait for memory is charged to the state-read class: an
-/// inferencer's layout, and the census of an entity whose partitions move. So it may keep them while
-/// its pages wait for the other two classes, and it keeps nothing of those.
-///
-/// A page this node serves may need state-read memory of its own, which it must not wait for while
-/// the read holds part of that class. So a read that keeps a census admits it together with one
-/// share of the class, which its layout and those pages draw from, while it holds nothing. The share
-/// starts empty and grows into the room the class has beside the census, which grows without
-/// waiting. A charge that outgrows the share, or a census the class has no room for now, ends the
-/// attempt: the read gives everything back, and runs again once it was granted what the attempt
-/// needed. Any other read keeps nothing its pages could wait behind, and runs once, each page within
-/// shares of its own.
-pub(super) async fn within_read_memory<T, F, Fut>(
-    executor: &Executor,
-    read: F,
-) -> Result<T, StateInspectionRejection>
-where
-    F: Fn(ReadMemory) -> Fut,
-    Fut: Future<Output = Result<ReadAttempt<T>, StateInspectionRejection>>,
-{
-    let mut admitted = None::<ReadShares>;
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let memory = match admitted {
-            None => ReadMemory {
-                pages: executor.clone(),
-                census: None,
-            },
-            Some(shares) => shares.admit(executor).await?,
-        };
-        let pages = memory.pages.clone();
-        let attempt = read(memory).await;
-        // A charge that ran short ends the attempt however the read reported it: what it answered is
-        // not its answer.
-        if let Some(shares) = &mut admitted
-            && let Some(needed) = pages.allowance_shortfall(MemoryClass::StateRead)
-        {
-            shares.grow_pages(executor, needed);
-            continue;
-        }
-        match attempt? {
-            ReadAttempt::Finished(answer) => return Ok(answer),
-            ReadAttempt::CensusShort { needed } => {
-                let mut shares = match admitted {
-                    Some(shares) => shares,
-                    None => ReadShares::EMPTY,
-                };
-                shares.grow_census(executor, needed);
-                admitted = Some(shares);
-            }
-        }
-    }
-}
-
-/// The state-read memory a read that keeps a census is admitted as one charge, while it holds
-/// nothing.
-#[derive(Debug, Clone, Copy)]
-struct ReadShares {
-    /// What the census grows from.
-    census: u64,
-    /// The share the read's layout and the pages this node serves draw from.
-    pages: u64,
-}
-
-impl ReadShares {
-    const EMPTY: Self = Self {
-        census: 0,
-        pages: 0,
-    };
-
-    /// The memory of one attempt, once the class has room for all of it.
-    async fn admit(self, executor: &Executor) -> Result<ReadMemory, StateInspectionRejection> {
-        let needed = self
-            .census
-            .checked_add(self.pages)
-            .ok_or(StateInspectionRejection::ReplyTooLarge)?;
-        let held = executor
-            .reserve(MemoryClass::StateRead, needed)
-            .await
-            .map_err(owner_page_refusal)?;
-        let (census, pages) = held
-            .split(self.census)
-            .verified("the charge holds the census beside the pages' share");
-        Ok(ReadMemory {
-            pages: executor.allowance_of(pages),
-            census: Some(census),
-        })
-    }
-
-    /// What the class holds beside a census of `census` bytes.
-    fn beside_census(executor: &Executor, census: u64) -> u64 {
-        executor
-            .memory(MemoryClass::StateRead)
-            .capacity_bytes
-            .checked_sub(census)
-            .assured("a census its class could never hold is refused, and never runs short")
-    }
-
-    /// Admit the census the `needed` bytes it was found to need, and leave the pages' share no more
-    /// than the class holds beside it.
-    fn grow_census(&mut self, executor: &Executor, needed: u64) {
-        self.census = needed;
-        self.pages = self.pages.min(Self::beside_census(executor, needed));
-    }
-
-    /// Admit the pages the `needed` bytes one of them was found to need. Their share grows as every
-    /// share does, by at least as much as it had, into no more than the class holds beside the
-    /// census.
-    fn grow_pages(&mut self, executor: &Executor, needed: u64) {
-        let grown = executor.next_share(MemoryClass::StateRead, self.pages, needed);
-        let beside = Self::beside_census(executor, self.census);
-        self.pages = grown.min(beside).max(needed);
-    }
 }
 
 /// Project an observed internal failure to the fixed inspection protocol refusal.

@@ -569,7 +569,8 @@ gives the protocol and its bounds.
   partitioned relay's partitions, and `DESCRIBE RELAY … WHERE` names a key's partition and its
   owner. `DESCRIBE INGESTOR` and `DESCRIBE EMITTER` list their instances.
 - A state read of a materialized relay, deduplicator, window processor or inferencer returns each
-  branch once, from the one partition that serves it, while keys move too. See
+  branch once, from the one partition that serves it, while keys move too, and answers
+  `not_ready` briefly for a branch whose hand-over is in progress. See
   [Partition transitions](state-inspection.md#partition-transitions).
 - Graph metrics carry a `partition` label and an `instance` label, bounded by the declared or
   observed counts. Branch keys are never labels. Each node reports

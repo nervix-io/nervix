@@ -12,8 +12,6 @@ use super::{super::processor_state_inspection::memory::slots, *};
 pub(super) struct CapturedBranches {
     /// Every selected branch with a publication, in canonical key order.
     pub(super) branches: Vec<CapturedBranch>,
-    /// The keys a repartitioning read asked for, with the inherited origin of each.
-    pub(super) catalog: nervix_models::StateInspectionKeyCatalog,
 }
 
 struct Page {
@@ -270,7 +268,7 @@ impl Page {
         plan: &InferencerStatePlan,
         cancellation: &Cancellation,
     ) -> ReadResult<ProcessorStatePage> {
-        let CapturedBranches { branches, catalog } = captured;
+        let CapturedBranches { branches } = captured;
         let mut digest = nervix_crypto::digest::Sha256::new();
         digest.update(b"nervix/state-inspection/inference-publications");
         let mut generation = 0_u64;
@@ -361,7 +359,7 @@ impl Page {
             }
         };
         Ok(ProcessorStatePage {
-            partition_catalog: catalog,
+            partition_moves: None,
             fingerprint: digest.finish(),
             generation,
             counts: self.counts,
@@ -730,7 +728,6 @@ fn build_header_table(
     let section = headers.finish(total_rows, header_cap)?;
     let offset = checked_add(start, filled)?;
     SingleSectionPage {
-        catalog: captured.catalog,
         fingerprint: digest.finish(),
         generation,
         counts,
@@ -817,7 +814,6 @@ fn build_state_table(
     let section = state.finish(total_rows, capacity)?;
     let offset = checked_add(start, filled)?;
     SingleSectionPage {
-        catalog: captured.catalog,
         fingerprint: digest.finish(),
         generation,
         counts,
@@ -1006,7 +1002,6 @@ async fn build_filtered_header_table(
     let section = headers.finish(total_rows, header_cap)?;
     let offset = filtered_offset(full, counts.rows, &examined_offsets, start)?;
     SingleSectionPage {
-        catalog: captured.catalog,
         fingerprint: digest.finish(),
         generation,
         counts,
@@ -1110,7 +1105,6 @@ async fn build_filtered_state_table(
     let section = state.finish(total_rows, capacity)?;
     let offset = filtered_offset(full, counts.rows, &examined_offsets, start)?;
     SingleSectionPage {
-        catalog: captured.catalog,
         fingerprint: digest.finish(),
         generation,
         counts,
@@ -1181,7 +1175,6 @@ fn digest_inferencer_branch(
 }
 
 struct SingleSectionPage {
-    catalog: nervix_models::StateInspectionKeyCatalog,
     fingerprint: [u8; 32],
     generation: u64,
     counts: StateInspectionCounts,
@@ -1220,7 +1213,7 @@ impl SingleSectionPage {
             }
         };
         Ok(ProcessorStatePage {
-            partition_catalog: self.catalog,
+            partition_moves: None,
             fingerprint: self.fingerprint,
             generation: self.generation,
             counts: self.counts,

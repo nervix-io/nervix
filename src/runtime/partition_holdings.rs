@@ -66,6 +66,10 @@ pub(super) struct MisplacedKey {
     pub(super) key: BranchKey,
     /// The unit the current count places the key in.
     pub(super) target: KeyPartitionTarget,
+    /// Whether the unit released the key to its claimant and keeps it only until the claimant tells
+    /// it to forget the key. A released key is no longer the unit's to answer for: a state read that
+    /// may include it waits until the key is forgotten.
+    pub(super) released: bool,
 }
 
 /// What one unit of a branch-keyed entity holds in its parametrizer's current epoch.
@@ -89,6 +93,14 @@ pub(super) struct UnitHoldings {
     pub(super) claiming: u64,
     /// The keys whose input the unit parks while it finds or claims them.
     pub(super) waiting: u64,
+    /// How many of `misplaced` the unit released and keeps until it is told to forget them.
+    pub(super) released: u64,
+    /// Advances every time a key moves in or out of what the unit answers for: when it releases a
+    /// key, forgets or drops a key it released, or installs a key it claimed. Each advance is
+    /// published after the change it stamps is visible, so a state read that loads it before it
+    /// reads the unit's state, and finds it unchanged after reading the other units, read every
+    /// unit before or after each move between them.
+    pub(super) moves: u64,
 }
 
 impl UnitHoldings {
@@ -438,6 +450,8 @@ pub(super) struct HoldingsTracker {
     )]
     misplaced: MisplacedKeys,
     claimed: u64,
+    released: u64,
+    moves: u64,
     publication: UnitHoldingsPublication,
 }
 
@@ -467,6 +481,7 @@ impl HoldingsTracker {
                     MisplacedKey {
                         key: concrete.clone(),
                         target,
+                        released: false,
                     },
                 );
             }
@@ -481,6 +496,8 @@ impl HoldingsTracker {
                 claimed: 0,
                 claiming: 0,
                 waiting: 0,
+                released: 0,
+                moves: 0,
             },
         );
         Self {
@@ -488,6 +505,8 @@ impl HoldingsTracker {
             epoch: transition.epoch,
             misplaced,
             claimed: 0,
+            released: 0,
+            moves: 0,
             publication,
         }
     }
@@ -499,19 +518,77 @@ impl HoldingsTracker {
         }
     }
 
+    /// Settles that `key` belongs here. A key the unit had released and now runs again is a key it
+    /// answers for once more, which is a move.
     pub(super) fn confirmed_here(&mut self, key: &Option<BranchKey>) {
-        if let Some(key) = key {
-            self.misplaced.remove(&key.fingerprint());
+        if let Some(key) = key
+            && let Some(removed) = self.misplaced.remove(&key.fingerprint())
+            && removed.released
+        {
+            self.released_dropped();
+            self.moved();
         }
     }
 
-    /// Counts one key claimed into this unit.
+    /// Counts one key claimed into this unit: a key it answers for from now on, so a move.
     pub(super) fn claimed_one(&mut self) {
         self.claimed = self
             .claimed
             .checked_add(1)
             .assured("a unit claims fewer than 2^64 keys in one epoch");
+        self.moved();
         self.publication.observe_claimed(&self.parametrizer);
+    }
+
+    /// Marks `key` released to its claimant: the unit keeps it only until it is told to forget it,
+    /// and no longer answers for it. A key outside the unit's holdings, or one it released already,
+    /// changes nothing. Returns whether the holdings changed, so the caller publishes them before it
+    /// answers the claimant.
+    pub(super) fn released_one(&mut self, key: &Option<BranchKey>) -> bool {
+        let Some(key) = key else {
+            return false;
+        };
+        let fingerprint = key.fingerprint();
+        let Some(held) = self.misplaced.get(&fingerprint) else {
+            return false;
+        };
+        if held.released {
+            return false;
+        }
+        let released = MisplacedKey {
+            released: true,
+            ..held.clone()
+        };
+        self.misplaced.insert(fingerprint, released);
+        self.released = self
+            .released
+            .checked_add(1)
+            .assured("a unit releases fewer keys than it holds");
+        self.moved();
+        true
+    }
+
+    /// Stamps that a key's released state reaches this unit, before the unit makes it visible to a
+    /// state read: a read that captures the key here then reports a stamp past the one it found
+    /// before the holder released it.
+    pub(super) fn receiving_one(&mut self) {
+        self.moved();
+    }
+
+    /// Advances the stamp of the moves the unit took part in.
+    fn moved(&mut self) {
+        self.moves = self
+            .moves
+            .checked_add(1)
+            .assured("a unit takes part in fewer than 2^64 moves in one epoch");
+    }
+
+    /// Counts one released key the unit no longer keeps.
+    fn released_dropped(&mut self) {
+        self.released = self
+            .released
+            .checked_sub(1)
+            .verified("the key was counted when it was released");
     }
 
     /// Drops every key `holds` says this unit no longer holds, and reports whether any was.
@@ -535,7 +612,15 @@ impl HoldingsTracker {
             }
         }
         for fingerprint in &gone {
-            self.misplaced.remove(fingerprint);
+            if let Some(removed) = self.misplaced.remove(fingerprint)
+                && removed.released
+            {
+                self.released_dropped();
+            }
+        }
+        // A key the unit no longer holds is one it no longer answers for, released or not.
+        if !gone.is_empty() {
+            self.moved();
         }
         !gone.is_empty()
     }
@@ -554,11 +639,67 @@ impl HoldingsTracker {
             claimed: self.claimed,
             claiming,
             waiting,
+            released: self.released,
+            moves: self.moves,
         });
     }
 }
 
+/// What a state read of one unit takes from the unit's holdings while its parametrizer moves keys
+/// between units: the stamp of the moves the unit took part in, and the keys it released and no
+/// longer answers for. The read loads it before it reads the unit's state, so every move it misses
+/// in that state advances the stamp past what it reports.
+pub(crate) struct UnitMovesFence {
+    holdings: StdArc<UnitHoldings>,
+}
+
+impl UnitMovesFence {
+    /// The stamp of the moves the unit took part in, as the read found it.
+    pub(crate) fn moves(&self) -> u64 {
+        self.holdings.moves
+    }
+
+    /// Whether a read of `selection` includes no key the unit released and keeps only until its
+    /// claimant tells it to forget the key: the claimant may answer for such a key already, and
+    /// this unit no longer does, so a read that may include one waits until it is forgotten.
+    pub(crate) fn admits(&self, selection: &nervix_models::StateInspectionBranchSelection) -> bool {
+        match selection {
+            nervix_models::StateInspectionBranchSelection::All => self.holdings.released == 0,
+            nervix_models::StateInspectionBranchSelection::Unparametrized => true,
+            nervix_models::StateInspectionBranchSelection::Branch(fingerprint) => {
+                match self.holdings.misplaced.get(fingerprint) {
+                    Some(held) => !held.released,
+                    None => true,
+                }
+            }
+        }
+    }
+}
+
 impl Runtime {
+    /// The fence a state read of `unit` keeps while its parametrizer moves keys between units, or
+    /// nothing when this node publishes no holdings of the unit, as outside a partition transition.
+    pub(crate) fn unit_moves_fence(&self, unit: &DomainNodeUnitRef) -> Option<UnitMovesFence> {
+        let holdings = self.inner.partition_holdings.get(unit)?;
+        Some(UnitMovesFence { holdings })
+    }
+
+    /// Whether `fence`, which a page of `unit` loaded before it read the unit's state, still holds
+    /// once the page has read it: the unit took part in no move meanwhile, so everything the page
+    /// read lies on one side of each move. A page whose unit moved a key meanwhile is refused.
+    pub(crate) fn unit_moves_held(
+        &self,
+        unit: &DomainNodeUnitRef,
+        fence: Option<&UnitMovesFence>,
+    ) -> bool {
+        let after = self.unit_moves_fence(unit);
+        match (fence, after) {
+            (None, None) => true,
+            (Some(before), Some(after)) => before.moves() == after.moves(),
+            _ => false,
+        }
+    }
+
     /// The holdings `units` publish for `parametrizer` in `epoch`, once every one of them holds,
     /// claims and parks nothing outside its partition: a leader's question about the units this node
     /// runs of a partition transition.
@@ -814,10 +955,82 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_models::{
         DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, ParametrizerName,
-        PartitionEpochNumber, Unit,
+        PartitionEpochNumber, StateInspectionBranchSelection, Unit,
     };
 
-    use super::{MisplacedKeys, Runtime, UnitHoldings, UnitHoldingsPublication};
+    use super::{
+        KeyPartitionTarget, MisplacedKey, MisplacedKeys, Runtime, UnitHoldings,
+        UnitHoldingsPublication, UnitMovesFence,
+    };
+    use crate::{
+        runtime::{BranchKey, named},
+        runtime_schema::RuntimeValue,
+    };
+
+    fn tenant(name: &str) -> BranchKey {
+        BranchKey::from_fields([(named("tenant"), RuntimeValue::String(name.to_string()))])
+            .assured("one typed fixture field forms a concrete key")
+    }
+
+    /// The holdings of a unit that holds `live` outside its partition and released `released`.
+    fn fence(live: &[&str], released: &[&str]) -> UnitMovesFence {
+        let mut misplaced = MisplacedKeys::new();
+        for (names, is_released) in [(live, false), (released, true)] {
+            for name in names {
+                let key = tenant(name);
+                misplaced.insert(
+                    key.fingerprint(),
+                    MisplacedKey {
+                        key,
+                        target: KeyPartitionTarget::Known(Unit::partition(5)),
+                        released: is_released,
+                    },
+                );
+            }
+        }
+        UnitMovesFence {
+            holdings: nervix_primitives::sync::StdArc::new(UnitHoldings {
+                parametrizer: ParametrizerName::parse("by_tenant")
+                    .assured("the test parametrizer name is valid"),
+                epoch: PartitionEpochNumber::FIRST.next(),
+                misplaced,
+                claimed: 0,
+                claiming: 0,
+                waiting: 0,
+                released: u64::try_from(released.len()).assured("a fixture count fits u64"),
+                moves: 3,
+            }),
+        }
+    }
+
+    /// A unit answers for the keys it holds and has not released: a read that may include a key it
+    /// released, a read of every branch or that key's own lookup, waits until the key is forgotten,
+    /// while a lookup of another key, and the unparametrized state, is answered.
+    #[test]
+    fn a_read_that_may_include_a_released_key_waits_and_any_other_read_is_answered() {
+        let moving = fence(&["beta"], &["acme"]);
+        assert!(!moving.admits(&StateInspectionBranchSelection::All));
+        assert!(!moving.admits(&StateInspectionBranchSelection::Branch(
+            tenant("acme").fingerprint()
+        )));
+        assert!(moving.admits(&StateInspectionBranchSelection::Branch(
+            tenant("beta").fingerprint()
+        )));
+        assert!(moving.admits(&StateInspectionBranchSelection::Branch(
+            tenant("eta").fingerprint()
+        )));
+        assert!(moving.admits(&StateInspectionBranchSelection::Unparametrized));
+        assert_eq!(
+            moving.moves(),
+            3,
+            "the fence reports the stamp its holdings publish"
+        );
+        let settled = fence(&["beta"], &[]);
+        assert!(
+            settled.admits(&StateInspectionBranchSelection::All),
+            "a unit that released nothing answers a read of every branch"
+        );
+    }
 
     /// A parametrizer partition's owner in transition keeps its unit's holdings publication in the
     /// node's own state, so the publication must not keep that state alive: the node's runtime, and
@@ -844,6 +1057,8 @@ mod tests {
                 claimed: 0,
                 claiming: 1,
                 waiting: 0,
+                released: 0,
+                moves: 0,
             },
         );
         drop(runtime);

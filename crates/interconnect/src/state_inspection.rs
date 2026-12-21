@@ -11,7 +11,7 @@
     nervix::layer(engine, reason = "owns the boundary declared above")
 )]
 
-use std::{collections::BTreeSet, time::Duration};
+use std::time::Duration;
 
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIdentity, DomainName, Expression, NodeRef,
@@ -21,50 +21,7 @@ use nervix_models::{
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::{InterconnectRequest, InterconnectStreamRequest, PoolClass, RequestSubquota};
-
-/// Copy selection during a partition transition, checked against the complete owner census.
-#[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
-pub struct MaterializedPartitionFilter {
-    pub catalog: nervix_models::StateInspectionKeyCatalog,
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-        )
-    )]
-    pub excluded: BTreeSet<BranchKeyFingerprint>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
-pub struct ReadMaterializedKeyCatalog {
-    pub read: ReadMaterializedStatePage,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
-pub struct MaterializedKeyCatalogResponse {
-    pub result: Result<nervix_models::StateInspectionKeyCatalog, StateInspectionRejection>,
-}
-
-impl InterconnectRequest for ReadMaterializedKeyCatalog {
-    type Response = MaterializedKeyCatalogResponse;
-    const NAME: &'static str = "read_materialized_key_catalog";
-    const CLASS: PoolClass = PoolClass::Bulk;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
-pub struct ReadPartitionedMaterializedStatePage {
-    pub read: ReadMaterializedStatePage,
-    pub filter: MaterializedPartitionFilter,
-}
-
-impl InterconnectStreamRequest for ReadPartitionedMaterializedStatePage {
-    const NAME: &'static str = "read_partitioned_materialized_state_page";
-    const CLASS: PoolClass = PoolClass::Bulk;
-    const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
-}
+use crate::{InterconnectStreamRequest, PoolClass, RequestSubquota};
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
 pub struct ReadMaterializedStatePage {
@@ -96,6 +53,11 @@ impl InterconnectStreamRequest for ReadMaterializedStatePage {
 pub struct MaterializedStatePageDescriptor {
     pub origin: StateInspectionOrigin,
     pub fence: u64,
+    /// While the relay's parametrizer moves keys between units, the stamp of the moves this unit
+    /// took part in, loaded before the page read the unit's rows; absent outside a transition. A
+    /// read compares it with the stamp it found first, so a key that moved between two units'
+    /// pages refuses the read rather than appearing twice or not at all.
+    pub partition_moves: Option<u64>,
     pub counts: StateInspectionCounts,
     pub offset: u64,
     pub last_branch: Option<BranchKeyFingerprint>,
@@ -157,17 +119,6 @@ pub struct ReadProcessorStatePage {
     pub table: Option<ProcessorStateSection>,
     /// Optional structured `WHERE` predicate evaluated on the owning node over Arrow batches.
     pub where_clause: Option<Expression>,
-    /// During a partition transition, request the complete selected branch catalog and omit
-    /// copies whose authoritative publication the coordinator selected in another unit.
-    /// Absent for ordinary reads, which require no catalog or additional selection work.
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-        )
-    )]
-    pub partition_exclusions: Option<BTreeSet<BranchKeyFingerprint>>,
     pub after: Option<(Option<BranchKeyFingerprint>, u64)>,
     pub max_rows: u64,
     /// The hard byte bound for the encoded bodies.
@@ -193,9 +144,11 @@ impl InterconnectStreamRequest for ReadProcessorStatePage {
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub struct ProcessorStatePageDescriptor {
     pub origin: StateInspectionOrigin,
-    /// The selected catalog before partition exclusions, present exactly when requested. Comparing
-    /// it with the coordinator's census detects a claim racing the read.
-    pub partition_catalog: nervix_models::StateInspectionKeyCatalog,
+    /// While the processor's parametrizer moves keys between units, the stamp of the moves this
+    /// unit took part in, loaded before the page read the unit's state; absent outside a
+    /// transition. A read compares it with the stamp it found first, so a key that moved between
+    /// two units' pages refuses the read rather than appearing twice or not at all.
+    pub partition_moves: Option<u64>,
     pub counts: StateInspectionCounts,
     pub offset: u64,
     pub last_branch: Option<BranchKeyFingerprint>,
@@ -241,17 +194,6 @@ mod tests {
 
     use super::*;
     use crate::RkyvMessage;
-
-    fn key_catalog(
-        arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
-        keys: BTreeSet<BranchKeyFingerprint>,
-    ) -> nervix_models::StateInspectionKeyCatalog {
-        let mut catalog = nervix_models::StateInspectionKeyCatalog::requested();
-        for key in keys {
-            catalog.insert(key, arbitrary.remote_branch_key().inherited_origin());
-        }
-        catalog
-    }
 
     /// A rejection a processor page reply can carry.
     fn rejection(choice: u8) -> StateInspectionRejection {
@@ -324,29 +266,10 @@ mod tests {
                 } else {
                     None
                 };
-                let partition_exclusions = if let ModelKind::Deduplicator
-                | ModelKind::WindowProcessor
-                | ModelKind::Inferencer = kind
-                    && arbitrary.entropy().flag()
-                {
-                    let mut excluded = BTreeSet::new();
-                    for _ in 0..arbitrary.entropy().byte() % 4 {
-                        excluded.insert(BranchKeyFingerprint::new(std::array::from_fn(|_| {
-                            arbitrary.entropy().byte()
-                        })));
-                    }
-                    Some(excluded)
-                } else {
-                    None
-                };
-                let selection = if partition_exclusions.is_some() {
-                    StateInspectionBranchSelection::All
-                } else {
-                    match arbitrary.entropy().byte() % 3 {
-                        0 => StateInspectionBranchSelection::All,
-                        1 => StateInspectionBranchSelection::Unparametrized,
-                        _ => StateInspectionBranchSelection::Branch(branch),
-                    }
+                let selection = match arbitrary.entropy().byte() % 3 {
+                    0 => StateInspectionBranchSelection::All,
+                    1 => StateInspectionBranchSelection::Unparametrized,
+                    _ => StateInspectionBranchSelection::Branch(branch),
                 };
                 let table = if arbitrary.entropy().flag() {
                     Some(match kind {
@@ -378,7 +301,6 @@ mod tests {
                 };
                 let where_clause = arbitrary.entropy().flag().then(|| arbitrary.expression());
                 let request = ReadProcessorStatePage {
-                    partition_exclusions,
                     domain: arbitrary.name(),
                     processor: NodeRef::new(kind, arbitrary.name::<ModelName>()),
                     unit: Unit::partition(u32::from(arbitrary.entropy().byte())),
@@ -449,30 +371,12 @@ mod tests {
                         });
                     }
                     let last_branch = arbitrary.entropy().flag().then_some(branch);
-                    let partition_catalog = match &request.partition_exclusions {
-                        Some(excluded) => {
-                            let mut catalog = excluded.clone();
-                            for _ in 0..arbitrary.entropy().byte() % 4 {
-                                catalog.insert(BranchKeyFingerprint::new(std::array::from_fn(
-                                    |_| arbitrary.entropy().byte(),
-                                )));
-                            }
-                            key_catalog(&mut arbitrary, catalog)
-                        }
-                        None => nervix_models::StateInspectionKeyCatalog::Unrequested,
-                    };
-                    let branches = match (&partition_catalog, &request.partition_exclusions) {
-                        (catalog, Some(excluded)) if catalog.is_requested() => u64::try_from(
-                            catalog
-                                .fingerprints()
-                                .filter(|key| !excluded.contains(*key))
-                                .count(),
-                        )
-                        .assured("the fixture catalog is bounded"),
-                        _ => arbitrary.positive_u64().get(),
-                    };
+                    let partition_moves = arbitrary
+                        .entropy()
+                        .flag()
+                        .then(|| arbitrary.entropy().any_u64());
                     Ok(ProcessorStatePageDescriptor {
-                        partition_catalog,
+                        partition_moves,
                         origin: StateInspectionOrigin {
                             node: target,
                             fingerprint: std::array::from_fn(|_| arbitrary.entropy().byte()),
@@ -481,7 +385,7 @@ mod tests {
                             stage: StateInspectionStage::Live,
                         },
                         counts: StateInspectionCounts {
-                            branches,
+                            branches: arbitrary.positive_u64().get(),
                             rows: arbitrary.positive_u64().get(),
                             bytes: arbitrary.positive_u64().get(),
                             resident_memory: arbitrary.resident_state_memory(),
@@ -572,6 +476,10 @@ mod tests {
                                 },
                             },
                             fence: arbitrary.positive_u64().get(),
+                            partition_moves: arbitrary
+                                .entropy()
+                                .flag()
+                                .then(|| arbitrary.entropy().any_u64()),
                             counts: StateInspectionCounts {
                                 branches: rows,
                                 rows,
@@ -607,39 +515,8 @@ mod tests {
                         }),
                     })
                 };
-                let mut catalog_keys = BTreeSet::from([branch]);
-                for _ in 0..arbitrary.entropy().byte() % 4 {
-                    catalog_keys.insert(BranchKeyFingerprint::new(std::array::from_fn(|_| {
-                        arbitrary.entropy().byte()
-                    })));
-                }
-                let catalog = key_catalog(&mut arbitrary, catalog_keys);
-                let catalog_reply = MaterializedKeyCatalogResponse {
-                    result: if arbitrary.entropy().flag() {
-                        Ok(catalog.clone())
-                    } else {
-                        Err(rejection(arbitrary.entropy().byte()))
-                    },
-                };
-                let mut census_read = request.clone();
-                census_read.max_rows = 0;
-                let census = ReadMaterializedKeyCatalog { read: census_read };
-                let partitioned = ReadPartitionedMaterializedStatePage {
-                    read: request.clone(),
-                    filter: MaterializedPartitionFilter {
-                        excluded: catalog
-                            .fingerprints()
-                            .filter(|_| arbitrary.entropy().flag())
-                            .copied()
-                            .collect(),
-                        catalog,
-                    },
-                };
                 runtime.block_on(async {
                     let executor = Executor::default();
-                    assert_round_trip(&executor, census).await;
-                    assert_round_trip(&executor, catalog_reply).await;
-                    assert_round_trip(&executor, partitioned).await;
                     let class = PoolClass::Bulk;
                     let (encoded, _charge) = request
                         .clone()

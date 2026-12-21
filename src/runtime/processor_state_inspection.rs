@@ -22,8 +22,6 @@
     )
 )]
 
-use std::collections::BTreeSet;
-
 use arrow_array::{TimestampNanosecondArray, UInt32Array};
 use arrow_schema::FieldRef;
 use error_stack::ResultExt as _;
@@ -868,6 +866,8 @@ pub(crate) enum ProcessorStatePageError {
     TooLarge,
     #[error("the state-table WHERE filter failed on the owner")]
     Filter,
+    #[error("the read may include a key the unit released to the unit that claims it")]
+    Moving,
 }
 
 /// Compiled `WHERE` filter context for owner-side processor state-table reads.
@@ -893,7 +893,7 @@ pub(crate) struct ProcessorStatePageRead<'a> {
     pub(crate) domain: &'a DomainName,
     pub(crate) processor: &'a NodeRef,
     pub(crate) unit: Unit,
-    pub(crate) selection: ProcessorStateSelection,
+    pub(crate) selection: StateInspectionBranchSelection,
     /// The single table to read (`Some` for `SHOW ... STATE <table>`, `None` for count-only
     /// `DESCRIBE`).
     pub(crate) table: Option<ProcessorStateSection>,
@@ -1040,31 +1040,11 @@ impl PageReply {
     }
 }
 
-/// The ordinary branch selector and, only during repartitioning, copies selected elsewhere.
-pub(crate) struct ProcessorStateSelection {
-    pub(crate) branch: StateInspectionBranchSelection,
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "processor or generator bookkeeping independently tracks branches; use branch-owned parts or the partition table in https://app.clickup.com/t/86bd1z1bj"
-        )
-    )]
-    pub(crate) partition_exclusions: Option<BTreeSet<BranchKeyFingerprint>>,
-}
-
-impl From<StateInspectionBranchSelection> for ProcessorStateSelection {
-    fn from(branch: StateInspectionBranchSelection) -> Self {
-        Self {
-            branch,
-            partition_exclusions: None,
-        }
-    }
-}
-
 /// One execution unit's page of the rows its reorderer or correlator branches hold.
 pub(crate) struct ProcessorStatePage {
-    pub(crate) partition_catalog: nervix_models::StateInspectionKeyCatalog,
+    /// While the processor's parametrizer moves keys between units, the stamp of the moves the
+    /// unit took part in, loaded before the page read its state; absent outside a transition.
+    pub(crate) partition_moves: Option<u64>,
     /// The exact cut the page was read from: every selected branch's identity, lifetime and handled
     /// events.
     pub(crate) fingerprint: [u8; 32],
@@ -1167,7 +1147,43 @@ impl Runtime {
     /// and bytes still left. Every selected branch is asked even once the page is full, because the
     /// counts are complete and the page names the exact state of every branch. The caller bounds the
     /// whole read with the inspection deadline.
+    ///
+    /// While the processor's parametrizer moves keys between units, the page answers only for the
+    /// keys the unit holds and has not released: it loads the unit's moves fence before it reads
+    /// anything, refuses a read that may include a key the unit released, refuses a page during
+    /// which the unit took part in a move, and reports the fence's stamp so the reader detects a
+    /// move between this page and another unit's.
     pub(crate) async fn local_processor_state_page(
+        &self,
+        executor: &Executor,
+        read: ProcessorStatePageRead<'_>,
+    ) -> error_stack::Result<ProcessorStatePage, ProcessorStatePageError> {
+        let unit = nervix_models::DomainNodeUnitRef::new(
+            nervix_models::DomainNodeRef::node_in(
+                read.domain.clone(),
+                read.processor.kind,
+                read.processor.identifier.clone(),
+            ),
+            read.unit,
+        );
+        let fence = self.unit_moves_fence(&unit);
+        let partition_moves = match &fence {
+            Some(fence) if !fence.admits(&read.selection) => {
+                return Err(Report::new(ProcessorStatePageError::Moving));
+            }
+            Some(fence) => Some(fence.moves()),
+            None => None,
+        };
+        let mut page = self.local_unit_processor_state_page(executor, read).await?;
+        if !self.unit_moves_held(&unit, fence.as_ref()) {
+            return Err(Report::new(ProcessorStatePageError::Moving));
+        }
+        page.partition_moves = partition_moves;
+        Ok(page)
+    }
+
+    /// Reads one page of the unit's state, of whichever kind the processor keeps.
+    async fn local_unit_processor_state_page(
         &self,
         executor: &Executor,
         read: ProcessorStatePageRead<'_>,
@@ -1190,11 +1206,8 @@ impl Runtime {
             after,
             bounds,
         } = read;
-        if selection.partition_exclusions.is_some() {
-            return Err(Report::new(ProcessorStatePageError::Columns));
-        }
         let selected = self
-            .select_held_processor_branches(domain, processor, unit, selection.branch)
+            .select_held_processor_branches(domain, processor, unit, selection)
             .await?;
         if let Some(where_filter) = where_filter {
             return self
@@ -1416,7 +1429,7 @@ impl Runtime {
             .await
             .change_context(ProcessorStatePageError::Admission)??;
         Ok(ProcessorStatePage {
-            partition_catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
+            partition_moves: None,
             fingerprint: digest.finish(),
             generation,
             counts: state.counts,
@@ -1461,7 +1474,7 @@ impl Runtime {
         let (rows_memory, reply) = held.memory.finish()?;
         let gathered = held.gathered;
         Ok(ProcessorStatePage {
-            partition_catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
+            partition_moves: None,
             fingerprint: digest.finish(),
             generation,
             counts,

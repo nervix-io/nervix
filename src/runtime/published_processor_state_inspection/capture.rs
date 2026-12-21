@@ -100,59 +100,24 @@ impl ReadPlan {
 
 struct CaptureSelection {
     expected: crate::runtime::RuntimeStatePlacement,
-    selection: ProcessorStateSelection,
+    selection: StateInspectionBranchSelection,
 }
 
 struct CapturedPage {
     branches: Vec<CapturedBranch>,
     plan: ReadPlan,
     memory: Reservation,
-    partition_catalog: nervix_models::StateInspectionKeyCatalog,
 }
 
 impl CapturedPage {
-    fn new(
-        mut branches: Vec<CapturedBranch>,
-        plan: ReadPlan,
-        mut memory: Reservation,
-        excluded: Option<&BTreeSet<nervix_models::BranchKeyFingerprint>>,
-        cancellation: &Cancellation,
-    ) -> ReadResult<Self> {
+    fn new(mut branches: Vec<CapturedBranch>, plan: ReadPlan, memory: Reservation) -> Self {
         // The selected unit registers at most one publication per typed branch key.
         branches.sort_unstable_by(|left, right| BranchKey::canonical_order(&left.key, &right.key));
-        let partition_catalog = match excluded {
-            Some(excluded) => {
-                let mut catalog = nervix_models::StateInspectionKeyCatalog::requested();
-                for branch in &branches {
-                    cancellation
-                        .check()
-                        .change_context(ProcessorStatePageError::Admission)?;
-                    if let Some(key) = &branch.key {
-                        // A sparse tree may allocate an entire node for this one fingerprint.
-                        let bytes = u64::try_from(std::mem::size_of::<
-                            nervix_models::BranchKeyFingerprint,
-                        >())
-                        .assured("a fingerprint's size fits u64")
-                        .checked_mul(16)
-                        .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
-                        reserve_bytes(&mut memory, bytes)?;
-                        catalog.insert(key.fingerprint(), key.inherited_origin());
-                    }
-                }
-                branches.retain(|branch| match &branch.key {
-                    Some(key) => !excluded.contains(&key.fingerprint()),
-                    None => true,
-                });
-                catalog
-            }
-            None => nervix_models::StateInspectionKeyCatalog::Unrequested,
-        };
-        Ok(Self {
+        Self {
             branches,
             plan,
             memory,
-            partition_catalog,
-        })
+        }
     }
 }
 
@@ -163,7 +128,7 @@ impl CaptureSelection {
             && placement.identifier == self.expected.identifier
             && placement.unit == self.expected.unit
             && placement.state == self.expected.state
-            && selected(self.selection.branch, &placement.branch_key)
+            && selected(self.selection, &placement.branch_key)
     }
 }
 
@@ -283,13 +248,9 @@ impl Runtime {
                         }
                         _ => return Err(Report::new(ProcessorStatePageError::Columns)),
                     }
-                    CapturedPage::new(
-                        captured,
-                        plan,
-                        memory,
-                        selection.selection.partition_exclusions.as_ref(),
-                        cancellation,
-                    )
+                    Ok::<_, Report<ProcessorStatePageError>>(CapturedPage::new(
+                        captured, plan, memory,
+                    ))
                 },
             )
             .await
@@ -298,7 +259,6 @@ impl Runtime {
             branches: captured,
             plan,
             mut memory,
-            partition_catalog,
         } = captured;
         reserve_bytes(
             &mut memory,
@@ -342,7 +302,7 @@ impl Runtime {
             });
         }
         if let Some(where_filter) = where_filter {
-            let mut page = PublishedPage::build_filtered(
+            let page = PublishedPage::build_filtered(
                 &executor,
                 page::PublishedPageRequest {
                     branches: opened,
@@ -356,7 +316,6 @@ impl Runtime {
                 where_filter,
             )
             .await?;
-            page.partition_catalog = partition_catalog;
             return Ok(page);
         }
         executor
@@ -364,7 +323,7 @@ impl Runtime {
                 CpuForm::Behind(CpuSemaphore::Control),
                 memory,
                 move |memory, cancellation| {
-                    let mut page = PublishedPage::build(
+                    let page = PublishedPage::build(
                         page::PublishedPageRequest {
                             branches: opened,
                             plan,
@@ -376,7 +335,6 @@ impl Runtime {
                         },
                         cancellation,
                     )?;
-                    page.partition_catalog = partition_catalog;
                     Ok::<_, Report<ProcessorStatePageError>>(page)
                 },
             )
@@ -423,102 +381,5 @@ fn sealed_publication(
     match &generation.value {
         Some(WindowPublishedSnapshot::Sealed(sealed)) => Some(sealed.bytes()),
         Some(WindowPublishedSnapshot::Live(_)) | None => None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use arrow_schema::DataType;
-    use nervix_execution::ADMISSION_TOKEN_BYTES;
-
-    use super::*;
-    use crate::{
-        runtime::{DeduplicatorKey, named},
-        runtime_schema::RuntimeValue,
-    };
-
-    fn key(tenant: &str) -> BranchKey {
-        BranchKey::from_fields([(named("tenant"), RuntimeValue::String(tenant.to_string()))])
-            .assured("one typed fixture field forms a concrete key")
-    }
-
-    #[nervix_primitives::test]
-    async fn excluding_a_claimed_copy_keeps_the_complete_catalog_and_its_checkpoint_unchanged() {
-        let executor = nervix_execution::Executor::default();
-        let first = key("beta");
-        let second = key("eta");
-        let generation = StdArc::new(Generation {
-            owner_bytes: 0,
-            _private: None,
-            revision: 7,
-            value: PublishedKeys {
-                incarnation: Some(1),
-                keys: vec![PublishedDeduplicatorKey {
-                    key: Arc::new(DeduplicatorKey::new(vec![ReorderKeyPart::UInt64(42)])),
-                    seen_at: Timestamp::from_unix_nanos(11),
-                }],
-            },
-        });
-        let retained = generation.clone();
-        let excluded = BTreeSet::from([first.fingerprint()]);
-        let expected_catalog = BTreeSet::from([first.fingerprint(), second.fingerprint()]);
-        let memory = executor
-            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
-            .assured("bounded fixture admission");
-        let captured = executor
-            .run(
-                CpuForm::Behind(CpuSemaphore::Control),
-                memory,
-                move |memory, cancellation| {
-                    let branches = vec![
-                        CapturedBranch {
-                            key: Some(first),
-                            registration: [1; 16],
-                            revision: 7,
-                            state: CapturedState::Keys(generation.clone()),
-                        },
-                        CapturedBranch {
-                            key: Some(second),
-                            registration: [2; 16],
-                            revision: 7,
-                            state: CapturedState::Keys(generation),
-                        },
-                    ];
-                    CapturedPage::new(
-                        branches,
-                        ReadPlan::Keys {
-                            fields: vec![StdArc::new(arrow_schema::Field::new(
-                                "key",
-                                DataType::UInt64,
-                                true,
-                            ))],
-                            masked_widths: vec![8],
-                            max_time: std::time::Duration::from_secs(3600),
-                        },
-                        memory,
-                        Some(&excluded),
-                        cancellation,
-                    )
-                },
-            )
-            .await
-            .assured("the bounded capture completes")
-            .assured("one copy can be excluded");
-        assert_eq!(
-            captured.partition_catalog,
-            nervix_models::StateInspectionKeyCatalog::Direct(expected_catalog)
-        );
-        assert_eq!(captured.branches.len(), 1);
-        assert_eq!(captured.branches[0].key.as_ref(), Some(&key("eta")));
-        let CapturedState::Keys(selected) = &captured.branches[0].state else {
-            panic!("the fixture captures deduplicator state");
-        };
-        assert!(StdArc::ptr_eq(selected, &retained));
-        assert_eq!(retained.revision, 7);
-        assert_eq!(retained.value.keys.len(), 1);
-        assert_eq!(
-            retained.value.keys[0].seen_at,
-            Timestamp::from_unix_nanos(11)
-        );
     }
 }

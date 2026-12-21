@@ -106,7 +106,6 @@ pub use shutdown_settings::*;
 mod show_wasm_state;
 mod state_branch_selection;
 mod state_inspection;
-mod state_inspection_catalog;
 mod state_inspection_settings;
 mod statement;
 mod timestamp;
@@ -521,7 +520,6 @@ pub use state_inspection::{
     StateInspectionRefusal, StateInspectionRejection, StateInspectionStage, StateTableColumn,
     StateTableColumnScope, UnitPartitionCounts, fixed_state_tables,
 };
-pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{
     StateInspectionMaxRows, StateInspectionMaxSections, StateInspectionReadTimeout,
     StateInspectionSettings, StateInspectionSettingsError,

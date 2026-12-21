@@ -181,7 +181,8 @@
     "nervix_server::runtime::branch_runtime::{impl#4}::flush_all::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_all::keys",
     "nervix_server::runtime::branch_runtime::{impl#4}::flush_due::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_due::keys",
     "nervix_server::runtime::materialized_state::ReplicatedMaterializedRelayState::entries": "nervix_server::runtime::materialized_state::MaterializedPublications::entries",
-    "nervix_server::runtime::materialized_state::{impl#2}::restored::entries": "nervix_server::runtime::materialized_state::{impl#3}::install_restored::entries"
+    "nervix_server::runtime::materialized_state::{impl#2}::restored::entries": "nervix_server::runtime::materialized_state::{impl#3}::install_restored::entries",
+    "nervix_server::runtime::state_inspection_read::{impl#1}::capture_materialized_state_page::sources": "nervix_server::runtime::state_inspection_read::{impl#1}::capture_unit_materialized_state_page::sources"
   },
   "timer_expectation_renames": {
     "crates/interconnect/src/connection/relay.rs | nervix_interconnect::connection::relay::{impl}::cancel_relay_until_resolved | async::sleep_until | A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd7cnbk": "crates/interconnect/src/connection/relay.rs | nervix_interconnect::connection::relay::{impl}::cancel_relay_until_resolved | async::sleep_until | A dropped delivery asks its receiver to cancel until the answer is terminal. https://app.clickup.com/t/86bd8220c",

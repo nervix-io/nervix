@@ -67,7 +67,7 @@ impl Runtime {
                             unit,
                             expected: &captured_expected,
                             assignment: &captured_assignment,
-                            selection: &selection,
+                            selection,
                         }
                         .capture(memory, cancellation)
                     },
@@ -109,7 +109,7 @@ impl Runtime {
                         unit,
                         expected: &expected,
                         assignment: &assignment,
-                        selection: &selection,
+                        selection,
                     }
                     .capture(memory, cancellation)?;
                     let owners = assignment
@@ -181,7 +181,7 @@ struct InferencerCaptureContext<'a> {
     unit: Unit,
     expected: &'a RuntimeStatePlacement,
     assignment: &'a crate::runtime::ScheduledStateAssignment,
-    selection: &'a crate::runtime::ProcessorStateSelection,
+    selection: StateInspectionBranchSelection,
 }
 
 impl InferencerCaptureContext<'_> {
@@ -212,10 +212,6 @@ impl InferencerCaptureContext<'_> {
             .as_ref()
             .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
         let mut captured = Vec::new();
-        let mut catalog = match &self.selection.partition_exclusions {
-            Some(_) => nervix_models::StateInspectionKeyCatalog::requested(),
-            None => nervix_models::StateInspectionKeyCatalog::Unrequested,
-        };
         self.runtime
             .inner
             .state_replication_routing
@@ -227,27 +223,12 @@ impl InferencerCaptureContext<'_> {
                     return Ok(());
                 };
                 let placement = &state.placement;
-                if !inspected(placement, self.expected, self.unit, self.selection.branch) {
+                if !inspected(placement, self.expected, self.unit, self.selection) {
                     return Ok(());
                 }
                 let generation = state.generations.load();
                 if generation.value.is_none() {
                     return Ok(());
-                }
-                if let Some(key) = &placement.branch_key {
-                    if catalog.is_requested() {
-                        let bytes = u64::try_from(std::mem::size_of::<BranchKeyFingerprint>())
-                            .assured("a fingerprint's size fits u64")
-                            .checked_mul(16)
-                            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
-                        reserve(&mut memory, bytes)?;
-                        catalog.insert(key.fingerprint(), key.inherited_origin());
-                    }
-                    if let Some(excluded) = &self.selection.partition_exclusions
-                        && excluded.contains(&key.fingerprint())
-                    {
-                        return Ok(());
-                    }
                 }
                 super::super::processor_state_inspection::memory::VecGrowth::reserve(
                     &mut memory,
@@ -262,10 +243,7 @@ impl InferencerCaptureContext<'_> {
             })?;
         captured.sort_unstable_by(|left, right| BranchKey::canonical_order(&left.key, &right.key));
         Ok((
-            page::CapturedBranches {
-                branches: captured,
-                catalog,
-            },
+            page::CapturedBranches { branches: captured },
             plan.clone(),
             memory,
         ))

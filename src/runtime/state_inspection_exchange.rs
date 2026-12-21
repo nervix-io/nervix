@@ -642,7 +642,6 @@ fn processor_page_rows(
     payload: &[(ProcessorStateSection, Vec<SchemaField>)],
 ) -> Result<Vec<u64>, Report<StatePageExchangeError>> {
     let framing = || Report::new(StatePageExchangeError::Framing);
-    validate_partition_catalog(descriptor, request)?;
     let count = expected_processor_page_count(descriptor, request)?;
     let section_bound = ProcessorStateSection::FIXED_SECTION_COUNT;
     if count > request.max_rows
@@ -661,36 +660,6 @@ fn processor_page_rows(
         return Err(framing());
     }
     tally_processor_section_runs(descriptor, request, count)
-}
-
-fn validate_partition_catalog(
-    descriptor: &ProcessorStatePageDescriptor,
-    request: &ReadProcessorStatePage,
-) -> Result<(), Report<StatePageExchangeError>> {
-    let framing = || Report::new(StatePageExchangeError::Framing);
-    match (&request.partition_exclusions, &descriptor.partition_catalog) {
-        (None, nervix_models::StateInspectionKeyCatalog::Unrequested) => Ok(()),
-        (Some(excluded), catalog) if catalog.is_requested() => {
-            let selected = catalog
-                .fingerprints()
-                .filter(|key| !excluded.contains(*key))
-                .count();
-            let selected = u64::try_from(selected).map_err(|_| framing())?;
-            if selected != descriptor.counts.branches {
-                return Err(framing());
-            }
-            for key in catalog.fingerprints() {
-                match request.selection {
-                    nervix_models::StateInspectionBranchSelection::All => {}
-                    nervix_models::StateInspectionBranchSelection::Branch(wanted)
-                        if key == &wanted => {}
-                    _ => return Err(framing()),
-                }
-            }
-            Ok(())
-        }
-        _ => Err(framing()),
-    }
 }
 
 fn expected_processor_page_count(

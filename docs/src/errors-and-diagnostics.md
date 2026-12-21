@@ -3531,13 +3531,11 @@ names no branch field value. Materialized-state inspection refuses a missing sch
 schema or resolved branch metadata as `not_ready`; it never substitutes an empty sensitivity set.
 Local and remote report failures retain their complete cause chain in that `debug` record.
 
-Processor state inspection reports `not_ready` when installation or forget changes a branch catalog
-between its partition census and owner page, or when two holders identify no installed claimant. It
-returns no partial page or inflated counts. A census that exceeds the session byte budget is
-`reply_too_large`. A full memory class holds an inspection back until it has room, within the read
-deadline, and is never a refusal. A page that runs short of the share of a read that keeps a census
-is reported at `debug` as `not_ready` and never reaches the reader: the whole read runs again within
-a larger share. Unavailable owners and expired read deadlines retain their existing typed outcomes.
+State inspection during a partition transition reports `not_ready` when the read may include a
+branch its holder released and was not yet told to forget, or when a unit's move stamp changed
+between the read's first stamps and that unit's page. It returns no partial page or inflated counts.
+A full memory class holds an inspection back until it has room, within the read deadline, and is
+never a refusal. Unavailable owners and expired read deadlines retain their existing typed outcomes.
 These refusals contain no branch field values.
 
 ### Domain Clock Attachment

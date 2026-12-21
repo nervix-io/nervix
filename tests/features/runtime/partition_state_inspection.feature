@@ -101,7 +101,7 @@ Feature: A moving processor key has one inspection partition
       | 1            | node-1     | 0           | 2          | 24        |
       | 3            | node-2     | 8           | 1          | 8         |
 
-  Scenario Outline: A <kind> lists the holder before installation and the claimant before forget as <before> partitions become <after> on <cluster_size> nodes
+  Scenario Outline: A <kind> lists the holder before its claim and the claimant after forget, and is not ready while the key is handed over, as <before> partitions become <after> on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -155,8 +155,10 @@ Feature: A moving processor key has one inspection partition
       <model> remembered partition <holder>: held=1 claiming=0 waiting=0 claimed=0
       <model> remembered partition <claimant>: held=0 claiming=1 waiting=1 claimed=0
       """
-    And within "30s" client "reader" sees <kind> "remembered" hold 2 rows
-    And the last processor state lists the moving branch under partition <holder>
+    # The holder released the key to its claimant and no longer answers for it, and the claimant
+    # does not answer for it before it installs it, so a read of every branch waits.
+    And within "30s" client "reader" finds the <kind> "remembered" read refused with "not_ready"
+    And the typed inspection refuses the read with "not_ready"
     When the <kind> key claim's install pause is released
     Then the <kind> key claim reaches the forget pause
     And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
@@ -166,14 +168,14 @@ Feature: A moving processor key has one inspection partition
       <model> remembered partition <holder>: held=1 claiming=0 waiting=0 claimed=0
       <model> remembered partition <claimant>: held=0 claiming=0 waiting=0 claimed=1
       """
-    And within "30s" client "reader" sees <kind> "remembered" hold 3 rows
-    And the last processor state lists the moving branch under partition <claimant>
-    And the last processor state preserves both tenants' input values
-    And client "reader" reads <kind> "remembered" state one row per page with unchanged complete counts
+    # The holder keeps the released key until the claimant tells it to forget the key, so a read
+    # of every branch still waits.
+    And within "30s" client "reader" finds the <kind> "remembered" read refused with "not_ready"
     When the <kind> key claim's forget pause is released
     Then within "30s" client "reader" sees <kind> "remembered" hold 3 rows
     And the last processor state lists the moving branch under partition <claimant>
     And the last processor state preserves both tenants' input values
+    And client "reader" reads <kind> "remembered" state one row per page with unchanged complete counts
 
     Examples:
       | cluster_size | kind         | model            | before | after | holder | claimant | definition                                                                                                                                                                                                        |
@@ -236,7 +238,7 @@ Feature: A moving processor key has one inspection partition
       """
     And the cluster is restarted
     # A key that does not reappear stays in the partition that holds it, so the change stays open,
-    # and every read keeps a census of which partition holds each key. A restarted owner publishes
+    # and every read first asks each partition for the stamp of its moves. A restarted owner publishes
     # the checkpoint of each window, sealed as it was stored, until the branch's next batch, and
     # opens it for every read, in restore metadata and state-read memory.
     Then within "60s" a client of every node sees window "remembered" hold 2 rows

@@ -188,10 +188,7 @@ async fn read_for(
                     Ok(None)
                 };
                 page::build(
-                    page::CapturedBranches {
-                        branches: captured,
-                        catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
-                    },
+                    page::CapturedBranches { branches: captured },
                     retain,
                     &plan,
                     after,
@@ -924,10 +921,7 @@ async fn read_table(
             Ok(next_publication(&mut publications, branch))
         };
         let request = page::InferencerTableRequest {
-            captured: page::CapturedBranches {
-                branches: captured,
-                catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
-            },
+            captured: page::CapturedBranches { branches: captured },
             plan,
             table,
             after: None,
@@ -952,10 +946,7 @@ async fn read_table(
                     Ok(next_publication(&mut publications, branch))
                 };
                 let request = page::InferencerTableRequest {
-                    captured: page::CapturedBranches {
-                        branches: captured,
-                        catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
-                    },
+                    captured: page::CapturedBranches { branches: captured },
                     plan: &plan,
                     table,
                     after: None,

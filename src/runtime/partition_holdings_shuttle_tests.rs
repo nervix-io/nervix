@@ -5,8 +5,11 @@
 //!   own registration, so a successor owner of the same unit that registers while it ends keeps its
 //!   publication, and an observer reads one owner's complete holdings at a time. The leader's held
 //!   question about a node's units: it ends once every asked unit settles, whatever the order of the
-//!   units' publications, and a withdrawn question leaves nothing registered.
-//! - **Depends on.** The production holdings registry and the server Shuttle runner.
+//!   units' publications, and a withdrawn question leaves nothing registered. The fence a state
+//!   read takes from those holdings: a read racing one key's claim answers the key once or is
+//!   refused.
+//! - **Depends on.** The production holdings registry, its moves fence and the server Shuttle
+//!   runner.
 //! - **Must not know.** How a unit parks input, moves state or answers a claimant.
 
 #![cfg_attr(
@@ -20,9 +23,16 @@ use nervix_models::{
     DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, NodeUnitRef,
     ParametrizerName, PartitionEpochNumber, Unit,
 };
-use nervix_primitives::sync::{CancellationToken, StdArc};
+use nervix_primitives::sync::{
+    CancellationToken, StdArc,
+    atomic::{AtomicBool, Ordering},
+};
 
-use super::{MisplacedKeys, PartitionHoldingsRegistry, UnitHoldings};
+use super::{
+    KeyPartitionTarget, MisplacedKey, MisplacedKeys, PartitionHoldingsRegistry, UnitHoldings,
+    UnitMovesFence,
+};
+use crate::{runtime::BranchKey, runtime_schema::RuntimeValue};
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
@@ -77,6 +87,8 @@ fn holdings(claimed: u64) -> UnitHoldings {
         claimed,
         claiming: 0,
         waiting: 0,
+        released: 0,
+        moves: 0,
     }
 }
 
@@ -212,4 +224,156 @@ fn a_withdrawn_question_leaving_nothing_registered() {
 #[test]
 fn shuttle_a_withdrawn_transition_question_leaves_nothing_registered() {
     check_interleavings(a_withdrawn_question_leaving_nothing_registered);
+}
+
+/// The key a claim moves from its holding unit, `1`, to the unit the current count places it in,
+/// `5`.
+fn moving_key() -> BranchKey {
+    BranchKey::from_fields([(
+        nervix_models::FieldName::parse("tenant").assured("the fixture field name is valid"),
+        RuntimeValue::String("acme".to_string()),
+    )])
+    .assured("one typed fixture field forms a concrete key")
+}
+
+/// The holding unit's holdings: the moving key live, released or forgotten, after `moves` moves.
+fn holder_holdings(key: Option<bool>, moves: u64) -> UnitHoldings {
+    let mut misplaced = MisplacedKeys::new();
+    let mut released = 0;
+    if let Some(is_released) = key {
+        let held = moving_key();
+        misplaced.insert(
+            held.fingerprint(),
+            MisplacedKey {
+                key: held,
+                target: KeyPartitionTarget::Known(Unit::partition(5)),
+                released: is_released,
+            },
+        );
+        released = u64::from(is_released);
+    }
+    UnitHoldings {
+        misplaced,
+        released,
+        moves,
+        ..holdings(0)
+    }
+}
+
+/// The claimant's holdings after `moves` moves.
+fn claimant_holdings(moves: u64) -> UnitHoldings {
+    UnitHoldings {
+        moves,
+        ..holdings(0)
+    }
+}
+
+/// What one unit's page of a read of every branch came to.
+enum PageAnswer {
+    /// The page answered for the key or not, under the stamp it loaded.
+    Answered { key: bool, moves: u64 },
+    /// The page refused the read.
+    Refused,
+}
+
+/// One unit's page of a read of every branch: it loads the unit's fence, captures whether the unit
+/// answers for the key, which `visible` says, and loads the fence again, as a page does.
+fn page(
+    registry: &PartitionHoldingsRegistry,
+    unit: &DomainNodeUnitRef,
+    visible: &AtomicBool,
+) -> PageAnswer {
+    let Some(holdings) = registry.get(unit) else {
+        return PageAnswer::Refused;
+    };
+    let before = UnitMovesFence { holdings };
+    if !before.admits(&nervix_models::StateInspectionBranchSelection::All) {
+        return PageAnswer::Refused;
+    }
+    let key = visible.load(Ordering::SeqCst);
+    let Some(after) = registry.get(unit) else {
+        return PageAnswer::Refused;
+    };
+    if after.moves != before.moves() {
+        return PageAnswer::Refused;
+    }
+    PageAnswer::Answered {
+        key,
+        moves: before.moves(),
+    }
+}
+
+/// One key's claim races a read of every branch that reads the claimant first when
+/// `claimant_first`, and the holder first otherwise. The claim runs in the order the units take
+/// its steps: the holder publishes its release, the claimant stamps the key's arrival, makes its
+/// state visible and stamps its install, and the holder forgets the key and publishes its removal.
+/// The read takes both units' stamps, then each unit's page, and checks each page's stamp against
+/// the first. Whatever the interleaving, the read answers the key from exactly one unit or is
+/// refused.
+fn a_read_racing_a_claim(claimant_first: bool) {
+    shuttle::future::block_on(async {
+        let registry = StdArc::new(PartitionHoldingsRegistry::default());
+        let holder = unit_of(1);
+        let claimant = unit_of(5);
+        let held = registry.register(holder.clone(), holder_holdings(Some(false), 0));
+        let claiming = registry.register(claimant.clone(), claimant_holdings(0));
+        let holder_answers = StdArc::new(AtomicBool::new(true));
+        let claimant_answers = StdArc::new(AtomicBool::new(false));
+        let claim = nervix_primitives::task::spawn({
+            let registry = registry.clone();
+            let holder_answers = holder_answers.clone();
+            let claimant_answers = claimant_answers.clone();
+            async move {
+                registry.publish(&held, holder_holdings(Some(true), 1));
+                registry.publish(&claiming, claimant_holdings(1));
+                claimant_answers.store(true, Ordering::SeqCst);
+                registry.publish(&claiming, claimant_holdings(2));
+                holder_answers.store(false, Ordering::SeqCst);
+                registry.publish(&held, holder_holdings(None, 2));
+            }
+        });
+        let read = nervix_primitives::task::spawn({
+            let registry = registry.clone();
+            async move {
+                let first_holder = registry.get(&holder).map(|found| found.moves);
+                let first_claimant = registry.get(&claimant).map(|found| found.moves);
+                let pages = if claimant_first {
+                    let claimant_page = page(&registry, &claimant, &claimant_answers);
+                    let holder_page = page(&registry, &holder, &holder_answers);
+                    [holder_page, claimant_page]
+                } else {
+                    let holder_page = page(&registry, &holder, &holder_answers);
+                    let claimant_page = page(&registry, &claimant, &claimant_answers);
+                    [holder_page, claimant_page]
+                };
+                let mut answered = 0_u32;
+                for (answer, first) in pages.iter().zip([first_holder, first_claimant]) {
+                    match answer {
+                        PageAnswer::Answered { key, moves } if Some(*moves) == first => {
+                            answered += u32::from(*key);
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(answered)
+            }
+        });
+        claim.await.assured(MODEL_TASK_JOINS);
+        if let Some(answered) = read.await.assured(MODEL_TASK_JOINS) {
+            assert_eq!(
+                answered, 1,
+                "a read that was not refused answered the moving key from {answered} units"
+            );
+        }
+    });
+}
+
+#[test]
+fn shuttle_a_read_of_the_claimant_then_the_holder_answers_a_moving_key_once_or_is_refused() {
+    check_interleavings(|| a_read_racing_a_claim(true));
+}
+
+#[test]
+fn shuttle_a_read_of_the_holder_then_the_claimant_answers_a_moving_key_once_or_is_refused() {
+    check_interleavings(|| a_read_racing_a_claim(false));
 }

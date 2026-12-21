@@ -42,10 +42,9 @@ use nervix_primitives::time::timeout;
 use super::{
     describe_stream::{PendingPart, SummaryPart, UnitSummary},
     inspection_pages::{
-        InspectionGrowth, ReadAttempt, ReadMemory, distinct_field, domain_udf_signatures,
-        grow_inspection, inspection_owner, inspection_refusal, owner_page_refusal,
-        rendered_inspection, resume_position, validate_state_table_where, within_owner_page_shares,
-        within_read_memory,
+        InspectionGrowth, distinct_field, domain_udf_signatures, grow_inspection, inspection_owner,
+        inspection_refusal, owner_page_refusal, rendered_inspection, resume_position,
+        validate_state_table_where, within_owner_page_shares,
     },
     state_table_plan::{
         DirectStateTableLookup, partition_number_of_unit, plan_direct_lookup, state_table_columns,
@@ -57,7 +56,7 @@ use crate::{
     client_row::{ArrowRowBatch, write_runtime_value},
     runtime::{
         BranchKey, PageReply, ProcessorStatePageBounds, ProcessorStatePageError,
-        ProcessorStatePageRead, ProcessorStateSelection, ProcessorStateTableFilter,
+        ProcessorStatePageRead, ProcessorStateTableFilter,
         state_inspection_exchange::{
             ProcessorPageSection, ReceivedProcessorPage, receive_processor_page,
             stream_processor_page,
@@ -960,49 +959,39 @@ impl SessionServiceImpl {
             });
         }
         drop(initial_plan);
-        within_read_memory(executor, |memory| {
-            self.read_processor_state(memory, domain, show, deadline)
-        })
-        .await
-        .map_err(StateInspectionRefusal::new)
+        self.read_processor_state(executor, domain, show, deadline)
+            .await
+            .map_err(StateInspectionRefusal::new)
     }
 
-    /// One attempt at a whole read, within `memory`.
+    /// One whole read. The pages this node serves itself take their charges through `pages`.
     async fn read_processor_state(
         &self,
-        memory: ReadMemory,
+        pages: &nervix_execution::Executor,
         domain: &DomainName,
         show: &ShowProcessorState,
         deadline: nervix_primitives::time::Instant,
-    ) -> Result<ReadAttempt<StateTablePage>, StateInspectionRejection> {
-        let ReadMemory { pages, census } = memory;
+    ) -> Result<StateTablePage, StateInspectionRejection> {
         let plan = self
-            .processor_inspection_plan(&pages, domain, show, deadline)
+            .processor_inspection_plan(pages, domain, show, deadline)
             .await
             .map_err(|refusal| refusal.reason)?;
         let incarnations = self.live_node_incarnations().await;
-        let captured = self
-            .capture_partition_inspection(&pages, census, &plan, &incarnations)
+        let moves = self
+            .capture_partition_moves(pages, &plan, &incarnations)
             .await?;
-        match captured {
-            partition::CensusCapture::Captured(partitions) => {
-                let page = self
-                    .read_processor_units(&pages, plan, partitions, &incarnations)
-                    .await?;
-                Ok(ReadAttempt::Finished(page))
-            }
-            partition::CensusCapture::Short { needed } => Ok(ReadAttempt::CensusShort { needed }),
-        }
+        self.read_processor_units(pages, plan, moves, &incarnations)
+            .await
     }
 
-    /// The page of the units `plan` selects, read one after another up to the reply's bounds, each
-    /// without the copies of a moving branch `partitions` finds elsewhere. The pages this node
-    /// serves itself take their charges through `pages`.
+    /// The page of the units `plan` selects, read one after another up to the reply's bounds. While
+    /// the processor's partitions move, every page is checked against the stamps `moves` found
+    /// before any of them. The pages this node serves itself take their charges through `pages`.
     async fn read_processor_units(
         &self,
         pages: &nervix_execution::Executor,
         plan: ProcessorInspectionPlan,
-        partitions: Option<partition::PartitionInspection>,
+        moves: Option<partition::PartitionMoves>,
         incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
     ) -> Result<StateTablePage, StateInspectionRejection> {
         let local = self.inner.consensus.local_node_id();
@@ -1033,10 +1022,6 @@ impl SessionServiceImpl {
                 .ok_or(StateInspectionRejection::OwnerUnavailable)?;
             let (skip, after) = resume_position(plan.cursor.as_ref(), unit);
             let allowed = budget.allowed_rows(progress.closed, skip);
-            let partition_exclusions = match &partitions {
-                Some(partitions) => Some(partitions.exclusions(unit)?),
-                None => None,
-            };
             let request = ReadProcessorStatePage {
                 domain: plan.domain.clone(),
                 processor: plan.processor.clone(),
@@ -1046,7 +1031,6 @@ impl SessionServiceImpl {
                 selection: plan.selection,
                 table: Some(plan.section),
                 where_clause: plan.where_clause.clone(),
-                partition_exclusions,
                 after,
                 max_rows: u64::try_from(allowed).assured("a row limit fits u64"),
                 max_bytes: u32::try_from(budget.bytes).assured("the session byte limit fits u32"),
@@ -1055,8 +1039,8 @@ impl SessionServiceImpl {
                 target: ClusterNodeIdentity::new(owner.clone(), incarnation),
             };
             let page = self.processor_unit_page(pages, request, &plan).await?;
-            if let Some(partitions) = &partitions {
-                partitions.validate(unit, &page.descriptor.partition_catalog)?;
+            if let Some(moves) = &moves {
+                moves.validate(unit, page.descriptor.partition_moves)?;
             }
             let replicas = unit_replicas(&scheduled.node, placement, &owner);
             let descriptor = &page.descriptor;
@@ -1414,10 +1398,7 @@ impl SessionServiceImpl {
                     domain: &request.domain,
                     processor: &request.processor,
                     unit: request.unit,
-                    selection: ProcessorStateSelection {
-                        branch: request.selection,
-                        partition_exclusions: request.partition_exclusions.clone(),
-                    },
+                    selection: request.selection,
                     table: request.table,
                     where_filter,
                     after: request.after,
@@ -1471,7 +1452,7 @@ impl SessionServiceImpl {
             });
         }
         let descriptor = ProcessorStatePageDescriptor {
-            partition_catalog: page.partition_catalog,
+            partition_moves: page.partition_moves,
             origin: StateInspectionOrigin {
                 node: local,
                 fingerprint: page.fingerprint,
@@ -1617,7 +1598,6 @@ impl SessionServiceImpl {
                         selection: StateInspectionBranchSelection::All,
                         table: None,
                         where_clause: None,
-                        partition_exclusions: None,
                         after: None,
                         max_rows: 0,
                         max_bytes: 0,
@@ -1704,7 +1684,8 @@ impl SessionServiceImpl {
 /// The typed refusal an inspection reports when a unit's owner could not read its page. A
 /// continuation position the unit's state no longer holds is stale. A unit task this node no
 /// longer runs, or a branch task that could not answer, leaves the owner unavailable. A processor
-/// still restoring its branches, or a page the node could not admit or gather, is not ready yet.
+/// still restoring its branches, a page that may include a key the unit released to another unit,
+/// or a page the node could not admit or gather, is not ready yet.
 impl From<&ProcessorStatePageError> for StateInspectionRejection {
     fn from(error: &ProcessorStatePageError) -> Self {
         match error {
@@ -1713,6 +1694,7 @@ impl From<&ProcessorStatePageError> for StateInspectionRejection {
                 Self::OwnerUnavailable
             }
             ProcessorStatePageError::Unrestored
+            | ProcessorStatePageError::Moving
             | ProcessorStatePageError::Admission
             | ProcessorStatePageError::Columns
             | ProcessorStatePageError::Filter => Self::NotReady,

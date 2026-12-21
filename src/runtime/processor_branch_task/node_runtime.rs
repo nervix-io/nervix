@@ -615,7 +615,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                             nervix::lifecycle_call,
                             "a holder releases each key it holds outside its partition once per \
                              claim",
-                            finish_release(&mut parts, released)
+                            finish_release(&mut parts, moves.as_mut(), released)
                         );
                     }
                     StepDone::Forgotten(forgotten) => {
