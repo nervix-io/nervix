@@ -235,6 +235,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/correlator-comparison.plexus`, `fixtures/generate-correlator-comparison.jq` | The [correlator-comparison](#correlator-comparison) domain's graph and its burst records: orders on two interleaved branches from a source that acknowledges and one without acknowledgements, and one payment for each order with a payment of zero units ahead of every fifth order's |
 | `fixtures/window-terminal.plexus`, `fixtures/generate-window-terminal.jq` | The [window-terminal](#window-terminal) domain's graph and its burst readings: two interleaved branches per source, an acknowledged and an unacknowledged one, five bursts that leave one uncounted reading in every window between two of them, and a zero-sum first window on each acknowledged branch |
 | `fixtures/returning-branch.plexus`, `fixtures/generate-returning-branch.jq` | The [returning-branch](#returning-branch) domain's graph and its records: a window under a parametrizer that holds two branches, and the readings and the touch of three keys, each record naming its step, its key's lifetime and its sequence |
+| `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
 | `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, parametrized WASM processor |
 | `fixtures/wasm/padded-state-wat.sh` | Writes the padded guest in WebAssembly text for a save size: each branch saves exactly that many pseudo-random bytes, restores only a save of that size, and emits nothing |
@@ -300,10 +301,10 @@ A run needs a Linux Docker host with the following.
   `parameter-live` mounts it into Pumba's container, after checking Pumba's version and its access
   with a dry run.
 - **Network fault support.** The partition, degraded-link, former-owner, backup-fault,
-  restore-fault and graceful-stop scenarios, the `owner-partition` and `voter-partition` faults and
-  mixed instability need a kernel that offers the `prio`, `sfq` and `netem` queueing disciplines
-  and `iptables` inside container network namespaces. Each run proves this on the worker before it
-  starts; see [Network Preflight](#network-preflight).
+  restore-fault, graceful-stop and observed-handoff scenarios, the `owner-partition` and
+  `voter-partition` faults and mixed instability need a kernel that offers the `prio`, `sfq` and
+  `netem` queueing disciplines and `iptables` inside container network namespaces. Each run proves
+  this on the worker before it starts; see [Network Preflight](#network-preflight).
   - GitHub-hosted `ubuntu-24.04` workers qualify once the job has loaded `sch_prio`, `sch_sfq` and
     `sch_netem`. The repository's CI shards run on them, and their job loads those modules before it
     pulls the image and stops the shard there when the kernel cannot provide one.
@@ -464,7 +465,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal` and `returning-branch` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch` and `observed-handoff` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -499,6 +500,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
 | `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
+| `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
 | `just coverage-chaos-baseline IMAGE [NODES] [TIMEOUT] [RUN_ID]` | The complete baseline controller under kcov against a prebuilt image; use a fresh run ID for each collection |
@@ -611,7 +613,7 @@ duplicates, which acknowledgement replay after a fault permits, and counts them 
 still fails on any missing, unexpected, corrupt or wrong-branch record. A [graceful
 stop](#graceful-stop) touches only its own domain, so its baseline path keeps the baseline's strict
 ledger, and it judges its own sources, whose loads are [bursts](#burst-loads), with the [strict
-verdict](#the-strict-verdict).
+verdict](#the-strict-verdict). An [observed handoff](#observed-handoff) does the same.
 
 When a fault scenario's output stays short of the accepted input past its bound, the runner still
 saves the available output and runs the exact verifier, so the ledger names the missing IDs. The
@@ -739,7 +741,7 @@ imply exactly the planned links. The plan takes one of three forms:
 - **Quorum loss.** Each node gets one netem configuration that covers both of its peers.
 
 A partition plan targets only node-to-node links. The broker, load, observer, CLI and probe
-containers keep their routes. Three scenarios install rules that are not a partition plan:
+containers keep their routes. Four scenarios install rules that are not a partition plan:
 
 - [Backup Faults](#backup-faults) installs two netem rules, each on its own interface: an
   acknowledgement gate on the broker's egress to one node, and a rate limit on the leader's egress
@@ -752,6 +754,8 @@ containers keep their routes. Three scenarios install rules that are not a parti
   delay, and an INPUT rule on the leader that drops what the CLI's container sends it. That is the
   one installation that keeps another fault on an interface, so the run checks the leader's
   interface itself: exactly the delay and the client rule.
+- [Observed Handoff](#observed-handoff) delays every node's egress toward the two other nodes with
+  one netem rule on each node. The broker and the CLI keep their speed.
 
 Installation follows a fixed sequence:
 
@@ -1005,6 +1009,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 | `returning-branch` | 1 or 3 | SIGKILL of every node after a branch returned and its window saved a reading, while each processor's list of branches still names the key's former branch | 1 s, raised to 1 h and lowered again, and five burst steps of one source | 180, 1,200 s |
+| `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
 can be observed:
@@ -3761,6 +3766,60 @@ last step.
 `just test-chaos-returning-branch` checks the option rules, the record generator, the expected
 results and the verdict without Docker.
 
+### Observed Handoff
+
+```bash
+just chaos run observed-handoff --image nervix:al2023
+just chaos run observed-handoff --image <image of the base revision> \
+  --expect-failure change-reported-failed,records-stalled,missing-records
+```
+
+The run reproduces a move that never finished. The leader observes the topic of a Kafka reader that
+keeps its offsets in the domain, and commits what it observed as a change of its own. When that
+change committed between another statement's commit and the activation of the units the statement
+moved, the units refused to activate: the statement reported a failure although it had committed,
+and the moved reader stayed paused for as long as that leader led.
+
+**The graph.** `fixtures/observed-handoff.plexus` runs in its own domain, `chaos_observed`. A reader
+with `OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION` runs one instance for each of its topic's
+32 partitions, each on the node of that partition of the relay it writes, and one emitter delivers
+every record.
+
+**The change.** After a first burst arrived, every node's egress toward the two other nodes is
+delayed by 25 ms, as between servers of different regions. The run then makes the same change three
+times, alternating between the two followers:
+
+1. `RELOCATE` puts the relay, and with it every reader instance, on the follower, and `CORDON NODE`
+   keeps new work off it.
+2. One transaction sets the `client.id` of the reader's Kafka client and creates an emitter with
+   `INSTANCES PER PARTITION`, whose instances each run on the node of one relay partition. The new
+   emitter cannot run on the cordoned node, so the transaction moves all 32 relay partitions and all
+   32 reader instances to the leader and the other follower. The leader activates the moved units
+   one after another, one round trip for each unit of the other follower.
+3. The changed client makes the topic a source the leader has not observed. The leader observes it
+   as soon as the transaction commits, and publishes what it observed while most of the units still
+   wait for their activation.
+4. A burst of one record for every partition must arrive within 60 seconds. `UNCORDON NODE` and
+   `DROP EMITTER` end the change.
+
+A change that failed, or whose burst did not arrive, is the last one. The delays then heal, and the
+run waits ten seconds for a late repetition.
+
+**The verdict.** Every change must have been committed, planned to move at least 64 units, and been
+followed by a newer observation, which `DESCRIBE INGESTOR` reports as a higher rebalance epoch. A run
+without them did not exercise the move and fails as an observation failure. The verdict
+(`verify-observed-handoff.jq`) is strict and names these symptoms:
+
+- `change-reported-failed`, for a transaction that committed but answered with a failure.
+- `records-stalled`, for a burst that did not arrive within its bound.
+- The symptoms of the [strict verdict](#the-strict-verdict) over every record the topic accepted:
+  `missing-records`, `duplicate-records`, `changed-records` and `unexpected-records`.
+
+`observed-handoff/` holds every change's answers, its reader before and after it, the record of the
+changes in `changes.ndjson`, the accepted and delivered ledgers, and the delays' evidence.
+`just test-chaos-observed-handoff` checks the option rules, the record generator, the transaction and
+the verdict without Docker.
+
 ### Burst Loads
 
 `burst-load.sh` produces a backlog: every line of a fixture as one Kafka message, with one kcat
@@ -3956,8 +4015,8 @@ Two kinds of violation are handled differently:
   away from a healthy node, a missing effect, and a resource limit exceeded. Findings are written
   to one file per family of scenarios:
   - partitions: `results/partition-findings.ndjson`
-  - the recovery, backup-fault, fresh-cluster restore, stateful, domain-time, mixed, graceful-stop
-    and node-settings scenarios: `results/recovery-findings.ndjson`
+  - the recovery, backup-fault, fresh-cluster restore, stateful, domain-time, mixed, graceful-stop,
+    observed-handoff and node-settings scenarios: `results/recovery-findings.ndjson`
   - degraded links: `degraded/findings.ndjson`
 - **Stopping failures.** A failure that makes the later steps meaningless stops the run at once,
   after it records every node's own status. Examples are an ineffective or unremovable fault, no
@@ -4055,7 +4114,7 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `observed-handoff/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
 | `tls/` | The run's certificates. The private keys are removed when the run ends |
@@ -4277,7 +4336,7 @@ shards:
 | Shard | Entries, with budgets in minutes |
 | ---: | --- |
 | 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7 |
-| 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5 |
+| 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4 |
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14 |

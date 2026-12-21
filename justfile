@@ -6095,6 +6095,11 @@ test-chaos-returning-branch:
 test-chaos-credential-renewal:
     exec bash scripts/chaos/tests/credential-renewal-self-test.sh
 
+# Run the observed-handoff option checks, its record generator and its verdict without the other
+# external harness checks.
+test-chaos-observed-handoff:
+    exec bash scripts/chaos/tests/observed-handoff-self-test.sh
+
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:
     #!/usr/bin/env bash

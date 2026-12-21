@@ -253,6 +253,13 @@
           "run": ["follower-crash"]
         },
         {
+          "id": "observed-handoff",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "a change that moves a reader while the leader observes its topic again",
+          "run": ["observed-handoff", "--nodes", "3"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,
