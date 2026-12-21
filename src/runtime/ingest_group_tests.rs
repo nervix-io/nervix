@@ -2110,71 +2110,14 @@ async fn send_keyed_row(
     completion
 }
 
-/// The first key's rows outnumber the relay's buffers, so the last of them wait behind a delivery
-/// in hand; the second key's one row comes after them.
-const SECOND_KEYS_ROW: u32 = ROWS_PAST_THE_RELAY_BUFFERS + 1;
-
-/// Reads the relay until it stays quiet, acknowledging each batch, and asserts that no row was
-/// refused, that the first key's rows arrived once and in order, and that the second key's row
-/// arrived once. A refused row never arrives, so the read ends when the relay stays quiet.
-async fn assert_every_row_arrives_once_unrefused(
-    fan_in: &mut RelayRuntimeFanIn,
-    completions: Vec<(u32, AckCompletion)>,
-) {
-    let mut delivered = Vec::new();
-    while delivered.len() < completions.len() {
-        let Ok(Some(batch)) = timeout(Duration::from_secs(60), fan_in.recv()).await else {
-            break;
-        };
-        for index in 0..batch.record_batch().num_rows() {
-            let row = batch.runtime_row(index).expect("one Arrow row");
-            delivered.push(row_value(&row, "user_id").expect("every row carries its user id"));
-        }
-        batch.ack_success();
-    }
-    let mut refused = Vec::new();
-    for (user_id, completion) in completions {
-        let outcome = timeout(Duration::from_secs(60), completion.wait())
-            .await
-            .expect("each acknowledgement resolves");
-        if outcome != AckOutcome::Ack {
-            refused.push((user_id, outcome));
-        }
-    }
-    assert!(
-        refused.is_empty(),
-        "no row is refused while its branch still delivers, got {refused:?}"
-    );
-    let second_row = RuntimeValue::U32(SECOND_KEYS_ROW);
-    let first_rows = delivered
-        .iter()
-        .filter(|value| **value != second_row)
-        .cloned()
-        .collect::<Vec<_>>();
-    let expected = (1..=ROWS_PAST_THE_RELAY_BUFFERS)
-        .map(RuntimeValue::U32)
-        .collect::<Vec<_>>();
-    assert_eq!(
-        first_rows, expected,
-        "the first key's rows arrive once, in order"
-    );
-    assert_eq!(
-        delivered
-            .iter()
-            .filter(|value| **value == second_row)
-            .count(),
-        1,
-        "the second key's row arrives once"
-    );
-}
-
-/// A branch its parametrizer's partition retires, as a full partition retires its least recently
-/// used branch for a new key, while the entry point's deliveries of it wait for room keeps
-/// delivering: the row in hand and the rows queued behind it arrive once, in order, and none is
-/// refused. A refusal fails the row's acknowledgement, and an acknowledging source then sends its
-/// whole batch again, so every path that took that batch the first time takes it twice.
+/// A branch whose lifetime its parametrizer's partition ends while the entry point's deliveries of
+/// it wait for room keeps delivering: the row in hand, the rows queued behind it and a row of the
+/// key's next lifetime arrive once, in order, and none is refused. The partition ends a lifetime as
+/// its limit retires the least recently used branch, and creates the key anew for a later record.
+/// A refusal fails the row's acknowledgement, and an acknowledging source then sends its whole
+/// batch again, so every path that took that batch the first time takes it twice.
 #[nervix_primitives::test(start_paused = true)]
-async fn a_branch_its_partition_retires_while_its_deliveries_wait_delivers_every_row_once() {
+async fn a_branch_its_partition_replaces_while_its_deliveries_wait_delivers_every_row_once() {
     let UnreadRelay {
         runtime,
         domain,
@@ -2184,16 +2127,14 @@ async fn a_branch_its_partition_retires_while_its_deliveries_wait_delivers_every
     } = UnreadRelay::start();
     let parametrizer = named::<nervix_models::ParametrizerName>("test_branch");
     template.parametrizer = Some(parametrizer.clone());
-    let first = string_branch_key("tenant", "first");
-    let second = string_branch_key("tenant", "second");
-    let first_key = first.clone().expect("one string field forms a key");
-    let second_key = second.clone().expect("one string field forms a key");
+    let acme = string_branch_key("tenant", "acme");
+    let acme_key = acme.clone().expect("one string field forms a key");
     let partition = runtime.install_test_branch_partition(
         &domain,
         &parametrizer,
         Unit::SINGLE,
         named("node-1"),
-        [(first_key.clone(), 1)],
+        [(acme_key.clone(), 1)],
     );
     install_test_domain_execution(
         &runtime,
@@ -2211,75 +2152,55 @@ async fn a_branch_its_partition_retires_while_its_deliveries_wait_delivers_every
     let sender = route.sender();
     let mut completions = Vec::new();
     for user_id in 1..=ROWS_PAST_THE_RELAY_BUFFERS {
-        completions.push((user_id, send_keyed_row(&sender, &first, user_id).await));
+        completions.push(send_keyed_row(&sender, &acme, user_id).await);
     }
     // Every task is idle before the paused clock advances, so the route has taken every row and
-    // its delivery of the first key waits for room.
+    // its delivery of acme waits for room.
     nervix_primitives::time::sleep(Duration::from_secs(1)).await;
-    // The partition's limit of one branch retires the first key to make room for the second.
+    // The partition ends acme's first lifetime and creates acme anew in one publication, so acme's
+    // later rows find their branch in the table.
     partition.publish(
         2,
         [
             (
-                first_key,
+                acme_key.clone(),
                 1,
                 nervix_interconnect::BranchDecisionKind::Remove,
             ),
-            (
-                second_key,
-                2,
-                nervix_interconnect::BranchDecisionKind::Create,
-            ),
+            (acme_key, 3, nervix_interconnect::BranchDecisionKind::Create),
         ],
     );
     nervix_primitives::time::sleep(Duration::from_secs(1)).await;
-    completions.push((
-        SECOND_KEYS_ROW,
-        send_keyed_row(&sender, &second, SECOND_KEYS_ROW).await,
-    ));
+    let last_row = ROWS_PAST_THE_RELAY_BUFFERS + 1;
+    completions.push(send_keyed_row(&sender, &acme, last_row).await);
 
-    assert_every_row_arrives_once_unrefused(&mut fan_in, completions).await;
-    route.stop(RouteStop::Finish).await;
-    owner_task
-        .stop(TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("relay owner should stop");
-}
-
-/// The same for a route that keeps its own limit of one branch: taking a second key while the
-/// first key's deliveries wait for room evicts nothing that still delivers.
-#[nervix_primitives::test(start_paused = true)]
-async fn a_branch_evicted_for_the_limit_while_its_deliveries_wait_delivers_every_row_once() {
-    let UnreadRelay {
-        runtime,
-        domain,
-        mut fan_in,
-        owner_task,
-        mut template,
-    } = UnreadRelay::start();
-    template.branch_max_branches = std::num::NonZeroUsize::new(1);
-    let route = BranchExecutionRuntime::new(
-        runtime,
-        domain,
-        named("notifications_ingestor"),
-        template,
-        Duration::from_secs(30),
-    );
-    let first = string_branch_key("tenant", "first");
-    let second = string_branch_key("tenant", "second");
-    let sender = route.sender();
-    let mut completions = Vec::new();
-    for user_id in 1..=ROWS_PAST_THE_RELAY_BUFFERS {
-        completions.push((user_id, send_keyed_row(&sender, &first, user_id).await));
+    // A refused row never arrives, so the read ends when the relay stays quiet.
+    let mut delivered = Vec::new();
+    while delivered.len() < completions.len() {
+        let Ok(Some(batch)) = timeout(Duration::from_secs(60), fan_in.recv()).await else {
+            break;
+        };
+        for index in 0..batch.record_batch().num_rows() {
+            let row = batch.runtime_row(index).expect("one Arrow row");
+            delivered.push(row_value(&row, "user_id").expect("every row carries its user id"));
+        }
+        batch.ack_success();
     }
-    completions.push((
-        SECOND_KEYS_ROW,
-        send_keyed_row(&sender, &second, SECOND_KEYS_ROW).await,
-    ));
-
-    assert_every_row_arrives_once_unrefused(&mut fan_in, completions).await;
+    let mut refused = Vec::new();
+    for (user_id, completion) in (1..=last_row).zip(completions) {
+        let outcome = timeout(Duration::from_secs(60), completion.wait())
+            .await
+            .expect("each acknowledgement resolves");
+        if outcome != AckOutcome::Ack {
+            refused.push((user_id, outcome));
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "no row is refused while its branch still delivers, got {refused:?}"
+    );
+    let expected = (1..=last_row).map(RuntimeValue::U32).collect::<Vec<_>>();
+    assert_eq!(delivered, expected, "every row arrives once, in order");
     route.stop(RouteStop::Finish).await;
     owner_task
         .stop(TaskStopWait::Finish {

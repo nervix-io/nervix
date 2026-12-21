@@ -2778,3 +2778,6 @@ pub(super) async fn flush_branch_junction(
 #[cfg(test)]
 #[path = "branch_runtime_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+mod retirement_shuttle_tests;
