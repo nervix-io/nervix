@@ -146,6 +146,11 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // branch limit: it then evicts down to the limit before it takes more input.
     let mut eviction_due = false;
     let mut owner_removal_due = false;
+    // Whether the unit brought windows back from running copies and has yet to compare their
+    // branches with its partition's list. A node recovers that list apart from the copies, so the
+    // list can lack a branch whose window came back: the unit ends that branch, and reports the
+    // rows its copy held as lost.
+    let mut windows_await_list = false;
     let mut branch_changes = template.parametrizer.as_ref().and_then(|parametrizer| {
         runtime_handle.branch_partition_changes(&domain, parametrizer, template.owner.unit)
     });
@@ -223,8 +228,12 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 )
             );
             match installed {
-                Ok(()) => {
+                Ok(recoveries) => {
                     pending_restore = None;
+                    if recoveries.any() && template.parametrizer.is_some() {
+                        windows_await_list = true;
+                        owner_removal_due = true;
+                    }
                     // A unit over its branch limit evicts its least recently active branches
                     // before it takes input: the eviction below starts at once.
                     eviction_due = template.parametrizer.is_none();
@@ -274,12 +283,19 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 // The lifecycle snapshot keeps incarnation metadata beside each key. Consume it
                 // while stops mutate the live registry; no second branch-key list is needed.
                 let entries = instances.snapshot_entries();
+                // Whether this node knew, for every branch, the table that decides about it.
+                let mut every_branch_compared = true;
                 let stale = entries.into_iter().filter_map(|entry| {
                     let key = entry.key;
                     let branch_key = key.as_ref()?;
-                    let current = runtime_handle
-                        .entrypoint_branch_incarnation(&domain, parametrizer, branch_key)
-                        .ok()?;
+                    let Ok(current) = runtime_handle.entrypoint_branch_incarnation(
+                        &domain,
+                        parametrizer,
+                        branch_key,
+                    ) else {
+                        every_branch_compared = false;
+                        return None;
+                    };
                     // The owner can move the lifetime to another partition before that
                     // partition's processor claims the state. Retain the old handle while any
                     // published owner view still holds this incarnation, including a draining
@@ -287,25 +303,44 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     if current.is_none()
                         && let Some(transition) = template.partition_transition.as_ref()
                         && transition.misplaces(&key)
-                        && runtime_handle.branch_partition_views_hold_incarnation(
+                    {
+                        let held = runtime_handle.branch_partition_views_hold_incarnation(
                             &domain,
                             parametrizer,
                             transition,
                             branch_key,
                             entry.incarnation,
-                        ) != Some(false)
-                    {
-                        return None;
+                        );
+                        if held.is_none() {
+                            every_branch_compared = false;
+                        }
+                        if held != Some(false) {
+                            return None;
+                        }
                     }
                     (current != Some(entry.incarnation)).then_some(key)
                 });
-                begin_owner_removals(
+                let lost_windows = begin_owner_removals(
                     &restore_context,
                     &template,
                     stale,
                     &mut instances,
                     &mut steps,
                 );
+                if windows_await_list {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a unit compares the windows its restore brought back with its \
+                         partition's list once",
+                        WindowRecoveries::report_lost_branches(
+                            &runtime_handle,
+                            &domain,
+                            &ModelName::from(&processor),
+                            lost_windows,
+                        )
+                    );
+                    windows_await_list = !every_branch_compared;
+                }
                 if let Some(moves) = moves.as_mut() {
                     moves.retain_held(&instances);
                 }
