@@ -19,10 +19,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_models::{
     BinaryOperator, BranchKeyFingerprint, ConversionFunction, Expression, FieldName,
-    FieldReference, FieldScope, Literal, ModelKind, ParseAsType, ProcessorStateSection,
-    ResolvedParametrization, ResolvedParametrizerPartitions, SchemaField,
-    StateInspectionBranchSelection, StateTableColumn, StateTableColumnScope, UnaryOperator, Unit,
-    UnitKind, fixed_state_tables,
+    FieldReference, FieldScope, Literal, ModelKind, ParseAsType, ResolvedParametrization,
+    ResolvedParametrizerPartitions, SchemaField, StateInspectionBranchSelection, StateTableColumn,
+    StateTableColumnScope, UnaryOperator, Unit, UnitKind, fixed_state_tables,
 };
 use serde_json::{Number as JsonNumber, Value as JsonValue};
 
@@ -397,24 +396,10 @@ pub(crate) fn state_table_columns(
 }
 
 /// Human-readable refusal detail listing the tables offered by an entity kind.
-pub(crate) fn unknown_table_detail(
-    kind: ModelKind,
-    requested: &FieldName,
-    inferencer_tensors: usize,
-) -> String {
-    let offered: Vec<String> = if kind == ModelKind::Inferencer {
-        ProcessorStateSection::offered_tables(kind, inferencer_tensors)
-    } else {
-        let fixed = fixed_state_tables(kind);
-        if fixed.is_empty() {
-            ProcessorStateSection::offered_tables(kind, inferencer_tensors)
-        } else {
-            fixed.iter().map(|table| (*table).to_string()).collect()
-        }
-    };
+pub(crate) fn unknown_table_detail(kind: ModelKind, requested: &FieldName) -> String {
     format!(
         "unknown state table '{requested}'; offered tables: {}",
-        offered.join(", ")
+        fixed_state_tables(kind).join(", ")
     )
 }
 
@@ -651,13 +636,10 @@ mod tests {
     fn refusal_details_list_offered_tables_and_columns() {
         let missing = FieldName::parse("missing").assured("valid name");
         assert!(
-            unknown_table_detail(ModelKind::WindowProcessor, &missing, 0)
+            unknown_table_detail(ModelKind::WindowProcessor, &missing)
                 .contains("rows, header, accumulators")
         );
-        assert!(
-            unknown_table_detail(ModelKind::Inferencer, &missing, 2)
-                .contains("header, tensor_1, tensor_2")
-        );
+        assert!(unknown_table_detail(ModelKind::Inferencer, &missing).contains("header, state"));
         let detail = unknown_column_detail(
             "state",
             "nope",

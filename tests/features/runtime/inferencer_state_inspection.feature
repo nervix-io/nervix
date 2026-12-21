@@ -1,7 +1,7 @@
 Feature: Bounded typed inferencer state inspection
 
   @inferencer_state_inspection @deloxide_stress
-  Scenario Outline: Stateful inference publishes typed tensor inspection pages
+  Scenario Outline: Stateful inference publishes typed named-field inspection pages
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -26,10 +26,11 @@ Feature: Bounded typed inferencer state inspection
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -42,7 +43,7 @@ Feature: Bounded typed inferencer state inspection
     Given client "reader" is connected to node "node-1"
     When client "reader" executes these Plexus commands
       """
-      SHOW INFERENCER running STATE tensor_1 FORMAT JSON;
+      SHOW INFERENCER running STATE state FORMAT JSON;
       """
     Then the last processor state counts 0 rows in 0 branches
     And every node eventually reports held memory "state" between 0 and 0 bytes
@@ -75,14 +76,14 @@ Feature: Bounded typed inferencer state inspection
       """
     When client "reader" executes these Plexus commands
       """
-      SHOW INFERENCER running STATE tensor_1 FORMAT JSON;
+      SHOW INFERENCER running STATE state FORMAT JSON;
       """
     Then the last processor state counts 2 rows in 2 branches
     And the last inference headers identify each returned tensor publication
-    And the last processor state section "tensor_1" rows match
+    And the last processor state section "state" rows match
       """
-      {"branch":{"tenant":"<first_branch>"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":<first_values>}}
-      {"branch":{"tenant":"<second_branch>"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":<second_values>}}
+      {"branch":{"tenant":"<first_branch>"},"fields":{"total":<first_values>}}
+      {"branch":{"tenant":"<second_branch>"},"fields":{"total":<second_values>}}
       """
     And the last inspection JSON is the complete typed envelope
     And the last state page reports 16 private state bytes and 0 shared input bytes
@@ -100,13 +101,13 @@ Feature: Bounded typed inferencer state inspection
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW INFERENCER running STATE tensor_1 WHERE branch.tenant = 'beta' LIMIT 1 FORMAT JSON;
+      SHOW INFERENCER running STATE state WHERE branch.tenant = 'beta' LIMIT 1 FORMAT JSON;
       """
     Then the last processor state counts 1 rows in 1 branches
     And the typed inspection used its unit owner and a remote page when the cluster permits it
-    And the last processor state section "tensor_1" rows match
+    And the last processor state section "state" rows match
       """
-      {"branch":{"tenant":"<second_branch>"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":<second_values>}}
+      {"branch":{"tenant":"<second_branch>"},"fields":{"total":<second_values>}}
       """
     When client "reader" saves a one row page of inferencer "running" state
     And http payload is posted to node "node-1" with host "infer-lifecycle-{{test_id}}.example.com" path "/features"
@@ -122,7 +123,7 @@ Feature: Bounded typed inferencer state inspection
     Then the typed inspection refuses the read with "stale_continuation"
     When client "reader" submits this Plexus command request
       """
-      SHOW INFERENCER absent STATE tensor_1 FORMAT JSON;
+      SHOW INFERENCER absent STATE state FORMAT JSON;
       """
     Then the typed inspection refuses the read with "unknown_entity"
     When these Plexus commands are executed on the leader node
@@ -132,13 +133,13 @@ Feature: Bounded typed inferencer state inspection
     Then every node eventually reports held memory "state" between 0 and 0 bytes
 
     Examples:
-      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | input_sensitivity | branch_sensitivity | first_branch | second_branch | first_values | second_values  |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |                   |                    | acme         | beta          | [3.0,30.0]   | [300.0,3000.0] |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |                   |                    | acme         | beta          | [3.0,30.0]   | [300.0,3000.0] |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | SENSITIVE         |                    | acme         | beta          | "<masked>"   | "<masked>"     |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | SENSITIVE         |                    | acme         | beta          | "<masked>"   | "<masked>"     |
-      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |                   | SENSITIVE          | <masked>     | <masked>      | "<masked>"   | "<masked>"     |
-      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |                   | SENSITIVE          | <masked>     | <masked>      | "<masked>"   | "<masked>"     |
+      | cluster_size | replica_count | input_type    | output_type   | tensor_type       | input_sensitivity | branch_sensitivity | first_branch | second_branch | first_values | second_values  | state_type    |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |                   |                    | acme         | beta          | [3.0,30.0]   | [300.0,3000.0] | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |                   |                    | acme         | beta          | [3.0,30.0]   | [300.0,3000.0] | ARRAY<F32, 2> |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | SENSITIVE         |                    | acme         | beta          | "<masked>"   | "<masked>"     | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | SENSITIVE         |                    | acme         | beta          | "<masked>"   | "<masked>"     | ARRAY<F32, 2> |
+      | 1            | 0             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |                   | SENSITIVE          | <masked>     | <masked>      | "<masked>"   | "<masked>"     | ARRAY<F32, 2> |
+      | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |                   | SENSITIVE          | <masked>     | <masked>      | "<masked>"   | "<masked>"     | ARRAY<F32, 2> |
 
   @inferencer_state_inspection @deloxide_stress
   Scenario Outline: An inferencer read the bulk memory cannot hold in one page pages through every tensor
@@ -166,10 +167,11 @@ Feature: Bounded typed inferencer state inspection
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER wide FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/wide_running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[1] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[65536] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[1] = input.vector, 'state_in' <tensor_type>[65536] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[65536] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -203,13 +205,13 @@ Feature: Bounded typed inferencer state inspection
       {"tenant":"tenant-6","vector":[6.0]}
       """
     Then within "30s" a client of every node sees inferencer "wide" hold 6 rows
-    # The owner's six 256 KiB output tensors and one borrowed branch publication fit in 3 MiB
-    # with their shapes, port names, headers and runs. Remote reads also set aside their bodies.
+    # The owner's six 256 KiB state records and one borrowed branch publication fit in 3 MiB
+    # with their headers and runs. Remote reads also set aside their bodies.
     When bulk memory on every node keeps only "3145728" bytes free
     Then the owner reads inferencer "wide" state in one page with every row once
     And a client of every node reads inferencer "wide" state at the default limit with every row once
     When bulk memory on every node is released
-    # The output tensors alone occupy 1.5 MiB. The owner also needs room for its current
+    # The six records alone occupy 1.5 MiB. The owner also needs room for its current
     # publication and page metadata, so both the local and remote reads have to page.
     And bulk memory on the owner of the last read processor keeps only "1572864" bytes free
     Then a client of every node reads inferencer "wide" state at the default limit in more than one page with unchanged complete counts
@@ -217,6 +219,6 @@ Feature: Bounded typed inferencer state inspection
     Then within "30s" every node reserves only the bulk memory the scenario holds
 
     Examples:
-      | cluster_size | vector_type   | tensor_type       |
-      | 1            | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | vector_type   | tensor_type       | state_type        |
+      | 1            | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 65536> |
+      | 3            | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 65536> |

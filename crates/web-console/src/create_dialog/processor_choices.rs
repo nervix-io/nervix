@@ -3,10 +3,12 @@
 //!
 //! - **Owns.** The dependency context sent for compatible input, output, branch, and state
 //!   choices, for a correlator's right side and timeout relays, for a generator's materialized
-//!   relay, for an inferencer's or WASM processor's resource and version, and for the scoped
-//!   fields window, correlator, generator, inferencer and WASM pickers insert, in one browser
-//!   processor draft; the controls an open processor form asks about; and applying the
-//!   selections of the right side, timeout, materialized relay, binding and field pickers.
+//!   relay, for an inferencer's or WASM processor's resource and version, for an inferencer's
+//!   state schema and the fields of that schema its carried state lists and its inputs read, and
+//!   for the scoped fields window, correlator, generator, inferencer and WASM pickers insert, in
+//!   one browser processor draft; the controls an open processor form asks about; and applying
+//!   the selections of the right side, timeout, materialized relay, binding, state schema, state
+//!   field and field pickers.
 //! - **Depends on.** Typed choice wire values and the current processor draft.
 //! - **Must not know.** Registry implementation or how a server pages candidates.
 
@@ -26,6 +28,7 @@ use super::{
     processor_draft::{
         NodeParametrizationDraft, ProcessorDraft, ProcessorFamily, StatePolicyDraft,
     },
+    processor_inferencer_draft::InputSourceKind,
     processor_window_draft::WindowDraft,
 };
 
@@ -421,6 +424,9 @@ impl CreateSignals {
             | ChoiceControl::ProcessorResource
             | ChoiceControl::ProcessorResourceVersion
             | ChoiceControl::InferencerInputField
+            | ChoiceControl::InferencerStateSchema
+            | ChoiceControl::InferencerStateField
+            | ChoiceControl::InferencerInputStateField
             | ChoiceControl::ProcessorBranchKeyField
             | ChoiceControl::WasmGuestField => self.generated_family_choice_query(&draft, control),
             _ => Err("This control is not a processor choice"),
@@ -428,7 +434,8 @@ impl CreateSignals {
     }
 
     /// The question a generator's materialized relay, an inferencer's or WASM processor's
-    /// resource and version, or a picker of the fields their routes and mappings read asks.
+    /// resource and version, an inferencer's state schema, or a picker of the fields their routes
+    /// and mappings read or the state schema declares asks.
     fn generated_family_choice_query(
         self,
         draft: &ProcessorDraft,
@@ -503,23 +510,11 @@ impl CreateSignals {
                     page_size: 100,
                 })
             }
-            ChoiceControl::InferencerInputField => {
-                let Some(input) = draft.current_first_input() else {
-                    return Err("Choose an input relay before its fields");
-                };
-                let mapping = match draft.inferencer() {
-                    Some(inferencer) => inferencer.inputs.active(),
-                    None => None,
-                };
-                if mapping.is_none() {
-                    return Err("Add an INPUTS tensor before a field it maps");
-                }
-                self.processor_relay_question(
-                    ChoiceTarget::RelayField,
-                    input,
-                    "Select a domain before choosing an input field",
-                    100,
-                )
+            ChoiceControl::InferencerInputField
+            | ChoiceControl::InferencerStateSchema
+            | ChoiceControl::InferencerStateField
+            | ChoiceControl::InferencerInputStateField => {
+                self.inferencer_choice_query(draft, control)
             }
             ChoiceControl::ProcessorBranchKeyField => {
                 let Some(parametrizer) = draft.parametrization.current_parametrizer() else {
@@ -553,6 +548,75 @@ impl CreateSignals {
                 )
             }
             _ => Err("This control is not a generator, inferencer or WASM processor choice"),
+        }
+    }
+
+    /// The question behind one of the inferencer form's choices: a live input field for an
+    /// `INPUTS` tensor, the `STATE SCHEMA`, or one of that schema's fields.
+    fn inferencer_choice_query(
+        self,
+        draft: &ProcessorDraft,
+        control: ChoiceControl,
+    ) -> Result<ChoiceQuery, &'static str> {
+        match control {
+            ChoiceControl::InferencerInputField => {
+                let Some(input) = draft.current_first_input() else {
+                    return Err("Choose an input relay before its fields");
+                };
+                let source = match draft.inferencer() {
+                    Some(inferencer) => inferencer.active_source(),
+                    None => None,
+                };
+                match source {
+                    None => return Err("Add an INPUTS tensor before a field it maps"),
+                    Some(InputSourceKind::State) => {
+                        return Err("This INPUTS tensor reads a state field, not the live input");
+                    }
+                    Some(InputSourceKind::Expression) => {}
+                }
+                self.processor_relay_question(
+                    ChoiceTarget::RelayField,
+                    input,
+                    "Select a domain before choosing an input field",
+                    100,
+                )
+            }
+            ChoiceControl::InferencerStateSchema => {
+                let carried = match draft.inferencer() {
+                    Some(inferencer) => inferencer.state.is_some(),
+                    None => false,
+                };
+                if !carried {
+                    return Err("Carry state before choosing its schema");
+                }
+                self.domain_question(
+                    ChoiceTarget::Schema,
+                    "Select a domain before choosing a state schema",
+                )
+            }
+            ChoiceControl::InferencerStateField | ChoiceControl::InferencerInputStateField => {
+                let Some(inferencer) = draft.inferencer() else {
+                    return Err("Only an inferencer carries a state schema");
+                };
+                if control == ChoiceControl::InferencerInputStateField
+                    && inferencer.active_source() != Some(InputSourceKind::State)
+                {
+                    return Err("Make the INPUTS tensor read a state field before choosing it");
+                }
+                let Some(state) = &inferencer.state else {
+                    return Err("Carry state before choosing its fields");
+                };
+                let Some(schema) = state.current_schema() else {
+                    return Err("Choose the state schema before its fields");
+                };
+                self.processor_model_question(
+                    ChoiceTarget::SchemaField,
+                    NodeRef::new(ModelKind::Schema, schema),
+                    "Select a domain before choosing a state field",
+                    100,
+                )
+            }
+            _ => Err("This control is not an inferencer choice"),
         }
     }
 
@@ -608,8 +672,20 @@ impl CreateSignals {
             controls.push(ChoiceControl::ProcessorResource);
             controls.push(ChoiceControl::ProcessorResourceVersion);
         }
-        if draft.inferencer().is_some() {
-            controls.push(ChoiceControl::InferencerInputField);
+        if let Some(inferencer) = draft.inferencer() {
+            match inferencer.active_source() {
+                Some(InputSourceKind::Expression) => {
+                    controls.push(ChoiceControl::InferencerInputField);
+                }
+                Some(InputSourceKind::State) => {
+                    controls.push(ChoiceControl::InferencerInputStateField);
+                }
+                None => {}
+            }
+            if inferencer.state.is_some() {
+                controls.push(ChoiceControl::InferencerStateSchema);
+                controls.push(ChoiceControl::InferencerStateField);
+            }
         }
         if draft.wasm().is_some() {
             controls.push(ChoiceControl::WasmGuestField);
@@ -685,8 +761,10 @@ impl CreateSignals {
     }
 
     /// Applies `value` chosen in a generator's materialized-relay control, an inferencer's or WASM
-    /// processor's resource or version control, or one of their field pickers, to the open
-    /// processor draft. A field is inserted where its picker writes, not held as a selection.
+    /// processor's resource or version control, an inferencer's state schema or state field
+    /// control, or one of their field pickers, to the open processor draft. A state field is
+    /// listed in the carried state or read by the mapping being edited; any other field is
+    /// inserted where its picker writes, not held as a selection.
     pub(super) fn select_generated_family_choice(self, control: ChoiceControl, value: ChoiceValue) {
         let Some(signal) = self.active_processor() else {
             return;
@@ -713,6 +791,21 @@ impl CreateSignals {
                     inferencer.insert_input_field(field);
                 }
             }
+            (ChoiceControl::InferencerStateSchema, ChoiceValue::Model(node)) => {
+                if let Some(inferencer) = draft.inferencer_mut() {
+                    inferencer.select_state_schema(&node);
+                }
+            }
+            (ChoiceControl::InferencerStateField, ChoiceValue::Field(field)) => {
+                if let Some(inferencer) = draft.inferencer_mut() {
+                    inferencer.select_state_field(field);
+                }
+            }
+            (ChoiceControl::InferencerInputStateField, ChoiceValue::Field(field)) => {
+                if let Some(inferencer) = draft.inferencer_mut() {
+                    inferencer.bind_active_input(field);
+                }
+            }
             (ChoiceControl::ProcessorBranchKeyField, ChoiceValue::Field(field)) => {
                 draft.insert_branch_key_reference(field);
             }
@@ -723,8 +816,10 @@ impl CreateSignals {
         });
     }
 
-    /// Whether `value` is what a generator's materialized-relay control, or an inferencer's or
-    /// WASM processor's resource or version control, holds. A field picker holds no selection.
+    /// Whether `value` is what a generator's materialized-relay control, an inferencer's or WASM
+    /// processor's resource or version control, or an inferencer's state schema control holds, a
+    /// field its carried state lists, or the field its mapping being edited reads. Any other field
+    /// picker holds no selection.
     pub(super) fn generated_family_selected(
         self,
         control: ChoiceControl,
@@ -753,6 +848,30 @@ impl CreateSignals {
                     Some(binding) => binding.pin.version.as_ref().is_some_and(|selected| {
                         selected.is_current() && selected.name() == version
                     }),
+                    None => false,
+                }
+            }
+            (ChoiceControl::InferencerStateSchema, ChoiceValue::Model(node)) => {
+                match draft
+                    .inferencer()
+                    .and_then(|inferencer| inferencer.state.as_ref())
+                {
+                    Some(state) => state.selects_schema(node),
+                    None => false,
+                }
+            }
+            (ChoiceControl::InferencerStateField, ChoiceValue::Field(field)) => {
+                match draft
+                    .inferencer()
+                    .and_then(|inferencer| inferencer.state.as_ref())
+                {
+                    Some(state) => state.lists_current(field),
+                    None => false,
+                }
+            }
+            (ChoiceControl::InferencerInputStateField, ChoiceValue::Field(field)) => {
+                match draft.inferencer() {
+                    Some(inferencer) => inferencer.active_input_reads(field),
                     None => false,
                 }
             }
