@@ -1254,10 +1254,9 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--connector-reconnect-initial-delay` | 250ms | First wait of host-owned retry: of an ingestor whose mode declares no `RETRY POLICY`, on its [retry cadence](ingestors.md#retry-cadence) |
 | `--connector-reconnect-max-delay` | 30s | Longest wait of host-owned retry, at least the first |
 | `--runtime-branch-expiration-scan` | 30s | Cadence of branch lifetime expiration scans |
-| `--runtime-replication-poll` | 1s | Cadence of state replication polls |
+| `--runtime-replication-poll` | 1s | Cadence of the `REQUIRED WAIT` rechecks of held batches |
 | `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
-| `--runtime-checkpoint-announcement-retry` | 100ms | Delay before a checkpoint owner repeats an offer to lagging replicas |
-| `--runtime-replica-confirmation-recheck` | 100ms | Delay before a WASM checkpoint or reset checks its replica assignment again |
+| `--runtime-state-publication-interval` | 1s | How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state and a node's metric totals are offered |
 | `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
 | `--state-replica-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
 | `--state-replica-catch-up-pages-per-pass` | 64 | Catalog pages visited in one catch-up round |
@@ -1271,11 +1270,14 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-wasm-guest-buffer-bytes` | 64MiB | Maximum guest invocation buffer |
 | `--runtime-wasm-optimize` | true | Enable WASM compilation optimisation |
 
-Each recheck and retry delay is positive and at most `u32::MAX` seconds. The relay hold checks at
-the earlier of its next recheck and the delivery's admission deadline. An active checkpoint offer
-uses its own retry delay. A replica report wakes a waiting WASM checkpoint or reset, and the
-confirmation recheck follows assignment changes between reports. The replication poll schedules
-idle replica catch-up rounds.
+Each recheck, retry delay and interval is positive and at most `u32::MAX` seconds. The relay hold
+checks at the earlier of its next recheck and the delivery's admission deadline. A checkpoint offer
+is sent once to each replica that takes offers, and a replica report or a changed assignment wakes
+a waiting WASM checkpoint or reset. The publication interval is a declared pacing: after a change,
+a branch's next publication, an entity's next offer of its changed branches and the next offer of a
+node's changed metric totals follow no sooner than one interval after the previous one, and a state
+that is not changing holds no timer. The replication poll paces only the `REQUIRED WAIT` rechecks
+of held batches, until their own event-driven waits replace them.
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
 and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum. A snapshot
@@ -2091,9 +2093,10 @@ measurement, so it depends on that node's speed and load. A transition rechecks 
 [User-Defined Functions](udfs.md#compile-budget) states what a lowered budget refuses later.
 
 Each live node installs the committed record before reporting that revision ready. Runtime timing
-and resource-store owners publish a new immutable policy over the same storage. Snapshot tasks
-observe interval changes at their existing bounded replication-poll boundary; a changed interval
-starts a fresh period, while an unrelated parameter does not postpone a checkpoint. Client
+and resource-store owners publish a new immutable policy over the same storage. Installing the
+record wakes every snapshot task and checkpoint writer, each of which sleeps until its next save
+otherwise; a changed interval starts a fresh period, while an unrelated parameter does not postpone
+a checkpoint. Client
 attachments retain their granted byte and row limits until they end; new attachments and HTTP
 publication preparation capture the current limits. The change does not discard payloads, acknowledgement
 ownership, or stored state. A successful response means the live participants have installed the

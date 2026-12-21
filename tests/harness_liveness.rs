@@ -6808,6 +6808,33 @@ mod http_receiver_tests {
         assert!(!receiver.stop().await.was_forced());
     }
 
+    /// A generated part holds exactly the bytes its clause counts, more than one generated chunk
+    /// included, and stays between the parts written around it.
+    #[nervix_primitives::test]
+    async fn a_generated_part_is_as_long_as_its_clause_counts() {
+        let receiver = start(ReceiverTransport::Plain).await;
+        receiver.script(script(
+            "respond 200; part head:; part bytes 100000; part :tail",
+        ));
+        let response = reqwest::Client::new()
+            .get(format!("{}/generated-part", receiver.origin()))
+            .send()
+            .await
+            .assured("the receiver answers");
+        assert_eq!(response.content_length(), Some(100_010));
+        let body = nervix_primitives::time::timeout(WITHIN, response.bytes())
+            .await
+            .assured("the whole body arrives")
+            .assured("the body ends with its declared length");
+        let generated = body
+            .strip_prefix(b"head:")
+            .assured("the first part leads the body")
+            .strip_suffix(b":tail")
+            .assured("the last part ends the body");
+        assert_eq!(generated.len(), 100_000);
+        assert!(!receiver.stop().await.was_forced());
+    }
+
     #[nervix_primitives::test]
     async fn requests_awaiting_a_response_are_counted_until_their_final_head_begins() {
         let concurrent = start(ReceiverTransport::Plain).await;
@@ -7236,6 +7263,7 @@ mod http_receiver_tests {
             "respond 204; header X-A: b; body text; interim 100; after 250ms; extra headers 129",
             "respond 200; stall body",
             "respond 200; part {\"a\":1}\\n; pause 100ms; hold body; part {\"a\":2}\\n; stall body",
+            "respond 200; part bytes 67108864; hold body; part done",
             "respond 200; body bytes 67108864",
             "respond 200; gzip body bytes 67108864",
             "respond 429; retry after date in 3s",
@@ -7258,8 +7286,11 @@ mod http_receiver_tests {
             ("respond 200; extra headers many", "Count"),
             ("respond 200; body bytes 67108865", "BodySize"),
             ("respond 200; gzip body bytes 67108865", "BodySize"),
+            ("respond 200; part bytes 67108865", "BodySize"),
+            ("respond 200; part bytes many", "Count"),
             ("respond 200; teapot", "UnknownClause"),
             ("respond 200; body whole; part more", "MixedBody"),
+            ("respond 200; body whole; part bytes 3", "MixedBody"),
             ("respond 200; body bytes 3; hold body", "MixedBody"),
             ("respond 200; gzip body bytes 3; part more", "MixedBody"),
             ("respond 200; pause soon", "Duration"),

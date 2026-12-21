@@ -39,11 +39,11 @@ use crate::registry::{
     validation::{
         connector::{
             effective_emitter_filter_map_schema, effective_ingestor_output_filter_map_schema,
-            ensure_ingestor_timestamp_source, ensure_signaling_protocol_is_valid,
-            validate_direct_value_mappings, validate_emitter_batch_container,
-            validate_emitter_client, validate_emitter_envelope_expressions,
-            validate_emitter_publishing_contract, validate_endpoint_paths,
-            validate_http_emitter_client, validate_http_request_head,
+            ensure_http_poll_is_valid, ensure_ingestor_timestamp_source,
+            ensure_signaling_protocol_is_valid, validate_direct_value_mappings,
+            validate_emitter_batch_container, validate_emitter_client,
+            validate_emitter_envelope_expressions, validate_emitter_publishing_contract,
+            validate_endpoint_paths, validate_http_emitter_client, validate_http_request_head,
             validate_iceberg_client_pairing, validate_ingestor_client,
             validate_ingestor_filter_where_for_internal_schemas,
             validate_ingestor_rate_limit_measures, validate_ingestor_source,
@@ -655,29 +655,13 @@ impl DomainState {
                                         Model::ClientHttp(http_client),
                                     ) = (&input.source, client_model)
                                     {
-                                        polled.validate_headers(http_client).change_context_lazy(
-                                            || RegistryError::InvalidHttpRequestHeaders {
-                                                domain: domain.clone(),
-                                                ingestor: identifier.clone(),
-                                            },
+                                        ensure_http_poll_is_valid(
+                                            domain,
+                                            identifier,
+                                            polled,
+                                            http_client,
+                                            codec_model,
                                         )?;
-                                        polled.responses.validate().change_context_lazy(|| {
-                                            RegistryError::InvalidHttpIngestorResponseArms {
-                                                domain: domain.clone(),
-                                                ingestor: identifier.clone(),
-                                            }
-                                        })?;
-                                        // Validated against the client and codec this ingestor
-                                        // reads through now, so changing either is refused too
-                                        // when it leaves the pair unable to read its answers.
-                                        polled
-                                            .validate_answer_reading(http_client, codec_model)
-                                            .change_context_lazy(|| {
-                                                RegistryError::InvalidHttpRequestAnswers {
-                                                    domain: domain.clone(),
-                                                    ingestor: identifier.clone(),
-                                                }
-                                            })?;
                                     }
                                     graph.add_edge(client_node, source, EdgeKind::RequiredBy);
                                 }

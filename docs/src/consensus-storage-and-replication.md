@@ -713,8 +713,8 @@ expression-only SQS FIFO groups. A deduplicator Model carries its named key sche
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` the result
 type it wrote, if any. The dedicated database owns exactly four current keyspaces:
-`raft_0276f3d468f7240e_logs`, `raft_0276f3d468f7240e_meta`, `raft_0276f3d468f7240e_state` and
-`raft_0276f3d468f7240e_snapshots`, named by the stored-shape marker `0276f3d468f7240e` ([Keyspace
+`raft_3313b86210c874ee_logs`, `raft_3313b86210c874ee_meta`, `raft_3313b86210c874ee_state` and
+`raft_3313b86210c874ee_snapshots`, named by the stored-shape marker `3313b86210c874ee` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -760,8 +760,10 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 105. It retains the ordered `ON RESPONSE` arms and
-required `ANY` action of HTTP poll ingestors and emitters. Stored expressions carry the conversion function
+requires the current `ClusterState` encoding, 107. It retains the ordered `ON RESPONSE` arms of HTTP
+poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
+`RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
+expressions carry the conversion function
 and its optional written result type. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
