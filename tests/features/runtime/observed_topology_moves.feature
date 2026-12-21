@@ -1,10 +1,93 @@
 @observed_topology_moves
-Feature: A committed move finishes while the leader observes the topic its graph nodes follow
-  The leader watches the topics a domain reads. It commits what it observes of their partitions as a
-  change of its own, also while a statement still moves graph nodes of that domain. Such a change
-  gives no graph node another owner, so the statement finishes, every moved graph node keeps what it
-  held, and every record arrives exactly once, whether a node installs the move and the observation
-  one after the other or both at once.
+Feature: Statements finish while the leader observes a topic their graph nodes follow
+  The leader watches the topics a domain reads. It waits to save an observation while an admitted
+  transaction still has a step to commit in the same domain. After that commit, a server can install
+  the move and the observation one after the other or both at once. Every moved graph node keeps
+  what it held, and every record arrives exactly once.
+
+  @observed_topology_admitted_commit
+  Scenario Outline: A <operation> keeps its admitted plan while a Kafka topic grows on <nodes> nodes
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And a <nodes> node nervix cluster is started
+    And Kafka topic "observed_{{test_id}}" exists with 2 partitions
+    And Kafka topic "copies_{{test_id}}" exists with 1 partitions
+    And Kafka topic "delivered_{{test_id}}" exists with 1 partitions
+    And Kafka topic "delivered_{{test_id}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY orders SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR reader
+        FROM broker TOPIC 'observed_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER delivered FROM orders
+        TO broker TOPIC 'delivered_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" every instance of ingestor "reader" reports running and ready on its scheduled owner
+    And within "30s" the partitions the leader observed for ingestor "reader" are committed as epoch 0
+    When Kafka message is published to topic "observed_{{test_id}}" partition 0
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then within "60s" the observed broker receives exactly these payloads
+      """
+      {"tenant":"acme","seq":1}
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY orders ONTO NODE <initial_owner> IGNORE PREFERENCES;
+      <cordon>
+      """
+    Then the current leader node is saved as placeholder "leader"
+    Given transaction commit on node "{{leader}}" pauses after <committed> statement
+    When these Plexus commands begin executing in the background
+      """
+      <first_step>
+      CREATE KAFKA TOPIC EMITTER copies FROM orders INSTANCES PER PARTITION
+        TO broker TOPIC 'copies_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      <commit>
+      """
+    Then the transaction commit pause on node "{{leader}}" after <committed> statement is reached
+    Given the leader holds the partition topology it observes for domain "{{domain}}"
+    When Kafka topic "observed_{{test_id}}" partition count is changed to 3
+    Then the leader holds the partition topology it observed for domain "{{domain}}"
+    When the leader publishes the partition topology it observed for domain "{{domain}}"
+    Then the committed partition topology for ingestor "reader" stays at epoch 0 throughout "5s"
+    When the transaction commit pause on node "{{leader}}" after <committed> statement is released
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And within "30s" the partitions the leader observed for ingestor "reader" are committed as epoch 1
+    When Kafka message is published to topic "observed_{{test_id}}" partition 2
+      """
+      {"tenant":"beta","seq":2}
+      """
+    Then within "60s" the observed broker receives exactly these payloads
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And the observed broker does not receive a payload within "3s"
+
+    Examples:
+      | nodes | operation            | committed | first_step                            | commit  | initial_owner | cordon              |
+      | 1     | standalone statement | 0         |                                       |         | node-1        |                     |
+      | 3     | standalone statement | 0         |                                       |         | node-2        | CORDON NODE node-2; |
+      | 1     | two-step transaction | 1         | BEGIN; CREATE RESOURCE before_growth; | COMMIT; | node-1        |                     |
+      | 3     | two-step transaction | 1         | BEGIN; CREATE RESOURCE before_growth; | COMMIT; | node-2        | CORDON NODE node-2; |
 
   # The commit pause holds the move until the node "late" is told to wait with its next
   # installation. The leader then commits the move and the grown topic behind it: the leader installs
