@@ -75,7 +75,8 @@ Wire-schema generators carry each format's declared types, and codec generators 
 datetimes or bytes. JSON, CBOR and AVRO retain their own wire type enums; CBOR carries its six
 native representation types, and an AVRO array nests its item type, arrays included, to a
 bounded depth. The Model/archive, registry and consensus properties preserve those complete
-values, including inferencer state bindings and their initial expressions, each
+values, including each inferencer's state declaration, with its state schema, `INITIALIZE`
+values and `SAVE` outputs, and the `INPUTS` bindings that read a state field, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
 The `NERVIX BODYRULES` registry signature and `raft_a94c7b077f0ed4a3_`
@@ -123,7 +124,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_a94c7b077f0ed4a3_` namespace and `ClusterState` encoding 105
+`raft_a94c7b077f0ed4a3_` namespace and `ClusterState` encoding 106
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of

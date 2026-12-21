@@ -193,7 +193,7 @@ async fn a_stateful_branch_carries_its_tensors_from_message_to_message() {
         working_memory: nervix_models::InferencerWorkingMemory::Released,
         input_fields: vec![("features", pair())],
         inputs: vec![("features", vec![fixed(2)])],
-        state: vec![("state_in", "state_out", vec![fixed(2)])],
+        state: vec![("total", "state_in", "state_out", vec![fixed(2)])],
         outputs: vec![("score", vec![fixed(1)])],
         routes: vec![("scored", FlushPolicy::Immediate)],
     })

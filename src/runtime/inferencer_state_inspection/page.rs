@@ -1,9 +1,10 @@
 //! Layer: data plane.
-//! Owns: tensor-row paging, complete selected counts and the exact immutable-cut fingerprint.
+//! Owns: paging of one `state` row per branch, complete selected counts and the exact
+//! immutable-cut fingerprint.
 //! Depends on: admitted native publications, validated state plans and Arrow column builders.
 //! Must not know: Models, Plexus, transport, Row frames or rendering.
 
-use columns::{HeaderCapacity, TensorCapacity};
+use columns::{HeaderCapacity, StateCapacity};
 
 use super::{super::processor_state_inspection::memory::slots, *};
 
@@ -24,25 +25,26 @@ struct Page {
     returned: u64,
     previous: Option<BranchKeyFingerprint>,
     counts: StateInspectionCounts,
-    /// The bindings each selected branch returns, in the branches' order.
-    planned: Vec<std::ops::Range<usize>>,
-    tensor_rows: Vec<usize>,
+    /// Whether each selected branch returns its record, in the branches' order.
+    planned: Vec<bool>,
+    /// The `state` rows the page returns.
+    state_rows: usize,
     headers: HeaderCapacity,
-    /// What retaining one branch's publication takes while the page copies its tensors.
+    /// What retaining one branch's publication takes while the page copies its record.
     retained_bytes: u64,
-    /// The charge reused for the one branch publication held while its tensors are copied.
+    /// The charge reused for the one branch publication held while its record is copied.
     retained: u64,
     reply: PageReply,
     /// The bytes set aside so far for the bodies of a reply to another node.
     bodies: u64,
 }
 
-/// One page of the selected branches' tensors. It counts every branch in `captured` and admits
-/// tensor rows, past those a resumed page skips, while its bounds and the bulk memory left can hold
-/// each; every row after its first is optional. `retain` then reads again, with its publication,
-/// each branch whose tensors the page returns, in order, or `None` for one whose publication went
-/// away, and the page copies the branch's tensors from that publication before it retains the
-/// next.
+/// One page of the selected branches' records. It counts every branch in `captured` and admits
+/// one `state` row per branch, past those a resumed page skips, while its bounds and the bulk
+/// memory left can hold each; every row after its first is optional. `retain` then reads again,
+/// with its publication, each branch whose record the page returns, in order, or `None` for one
+/// whose publication went away, and the page copies the branch's record from that publication
+/// before it retains the next.
 pub(super) fn build(
     captured: CapturedBranches,
     retain: impl FnMut(&CapturedBranch) -> ReadResult<Option<RetainedBranch>>,
@@ -71,24 +73,14 @@ impl Page {
         bounds: ProcessorStatePageBounds,
         mut memory: Reservation,
     ) -> ReadResult<Self> {
-        let bindings = plan.bindings.len();
-        let sections = bindings
-            .checked_add(1)
-            .assured("a resident declaration and its header fit usize");
         let headers = HeaderCapacity::default();
-        let fixed_tensor = checked_add(TensorCapacity::objects()?, slots::<i32>(4)?)?;
-        let tensors = u64::try_from(bindings).assured("a resident state declaration fits u64");
-        let columns = tensors
-            .checked_mul(fixed_tensor)
-            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
         let mut fixed = 0;
         for bytes in [
-            slots::<std::ops::Range<usize>>(branches)?,
-            slots::<usize>(bindings)?,
-            slots::<(columns::Tensors, TensorCapacity)>(bindings)?,
-            slots::<ProcessorStateSectionColumns>(sections)?,
+            slots::<bool>(branches)?,
+            slots::<columns::State>(1)?,
+            slots::<ProcessorStateSectionColumns>(2)?,
             headers.allocation()?,
-            columns,
+            StateCapacity::objects(plan)?,
         ] {
             fixed = checked_add(fixed, bytes)?;
         }
@@ -115,7 +107,7 @@ impl Page {
                 ..StateInspectionCounts::default()
             },
             planned: Vec::with_capacity(branches),
-            tensor_rows: vec![0; bindings],
+            state_rows: 0,
             headers,
             retained_bytes,
             retained: 0,
@@ -128,68 +120,57 @@ impl Page {
         Ok(page)
     }
 
-    /// Counts one selected `branch` into the complete counts and plans which of its tensors the
-    /// page returns.
+    /// Counts one selected `branch` into the complete counts and plans whether the page returns its
+    /// record.
     fn count(
         &mut self,
         branch: &CapturedBranch,
         plan: &InferencerStatePlan,
         cancellation: &Cancellation,
     ) -> ReadResult<()> {
+        cancellation
+            .check()
+            .change_context(ProcessorStatePageError::Admission)?;
         let fingerprint = branch.key.as_ref().map(BranchKey::fingerprint);
         self.counts.branches = checked_add(self.counts.branches, u64::from(fingerprint.is_some()))?;
-        let entries = u64::try_from(plan.bindings.len()).assured("a state declaration fits u64");
-        self.counts.rows = checked_add(self.counts.rows, entries)?;
+        self.counts.rows = checked_add(self.counts.rows, 1)?;
         self.counts.bytes = checked_add(self.counts.bytes, plan.bytes_per_branch)?;
         self.counts.resident_memory = Some(nervix_models::ResidentStateMemory {
             private_bytes: self.counts.bytes,
             shared_input_bytes: 0,
         });
-        if self.skip > 0 && self.skip <= entries {
-            self.previous = fingerprint;
-        }
-        let skipped = self.skip.min(entries);
-        self.skip = self
-            .skip
-            .checked_sub(skipped)
-            .verified("skipped is bounded by the remaining offset");
-        let first = usize::try_from(skipped).assured("a skip within a declaration fits usize");
-        let mut end = first;
-        for (index, binding) in plan.bindings.iter().enumerate().skip(first) {
-            cancellation
-                .check()
-                .change_context(ProcessorStatePageError::Admission)?;
-            if !self.admit(index, binding, branch, end == first)? {
-                break;
+        // A resumed page skips the rows its continuation already returned; the last skipped row
+        // names the branch the continuation ended on.
+        let returned = if self.skip > 0 {
+            if self.skip == 1 {
+                self.previous = fingerprint;
             }
-            end = end
-                .checked_add(1)
-                .assured("a branch returns no more tensors than it declares");
-        }
+            self.skip = self
+                .skip
+                .checked_sub(1)
+                .verified("the remaining offset is positive here");
+            false
+        } else {
+            self.admit(plan, branch)?
+        };
         assert!(self.planned.len() < self.planned.capacity());
-        self.planned.push(first..end);
+        self.planned.push(returned);
         Ok(())
     }
 
-    /// Admits one of `branch`'s tensor rows, if the page's bounds and the bulk memory left can hold
-    /// it now. The branch's `first` returned row also retains the branch's publication while the
-    /// page copies its tensors and, for another node, sets aside the body of its header row.
-    fn admit(
-        &mut self,
-        index: usize,
-        binding: &InferencerStatePortPlan,
-        branch: &CapturedBranch,
-        first: bool,
-    ) -> ReadResult<bool> {
+    /// Admits `branch`'s `state` row, if the page's bounds and the bulk memory left can hold it now.
+    /// The row also retains the branch's publication while the page copies its record and, for
+    /// another node, sets aside the body of its header row.
+    fn admit(&mut self, plan: &InferencerStatePlan, branch: &CapturedBranch) -> ReadResult<bool> {
         if self.rows_left == 0 {
             return Ok(false);
         }
-        let rows = self.tensor_rows[index];
+        let rows = self.state_rows;
         let next = rows
             .checked_add(1)
-            .assured("the page's row limit bounds its tensors");
-        let before = TensorCapacity::new(binding, rows)?;
-        let after = TensorCapacity::new(binding, next)?;
+            .assured("the page's row limit bounds its rows");
+        let before = StateCapacity::new(plan, rows);
+        let after = StateCapacity::new(plan, next);
         let bytes = after
             .body()?
             .checked_sub(before.body()?)
@@ -198,28 +179,24 @@ impl Page {
             self.rows_left = 0;
             return Ok(false);
         }
-        let tensors = after
+        let values = after
             .buffers()?
             .checked_sub(before.buffers()?)
             .assured("one more row grows its buffers");
-        let headers = if first {
-            self.headers.with_branch(branch)?
-        } else {
-            self.headers
-        };
+        let headers = self.headers.with_branch(branch)?;
         let header = headers
             .buffers()?
             .checked_sub(self.headers.buffers()?)
             .assured("an added header grows its buffers");
-        let runs = slots::<ProcessorStateRun>(if first { 2 } else { 1 })?;
-        let working = checked_add(checked_add(tensors, header)?, runs)?;
+        let runs = slots::<ProcessorStateRun>(2)?;
+        let working = checked_add(checked_add(values, header)?, runs)?;
         // The copy loop releases each publication before borrowing the next one.
         let retained = if self.returned == 0 {
             self.retained_bytes
         } else {
             0
         };
-        let body = self.row_body_bytes(bytes, branch, first, rows == 0)?;
+        let body = self.row_body_bytes(bytes, branch, rows == 0)?;
         let bodies = checked_add(self.bodies, body)?;
         if self.returned != 0 && !self.reply.optional_bodies_fit(bodies) {
             self.rows_left = 0;
@@ -246,32 +223,30 @@ impl Page {
             .checked_sub(1)
             .verified("a full page returned above");
         self.returned = checked_add(self.returned, 1)?;
-        self.tensor_rows[index] = next;
+        self.state_rows = next;
         self.headers = headers;
         self.retained = checked_add(self.retained, retained)?;
         self.bodies = bodies;
         Ok(true)
     }
 
+    /// The bytes a branch's row and its header row add to the bodies of a reply to another node:
+    /// the first `state` row and the first header row also frame their sections.
     fn row_body_bytes(
         &self,
-        tensor_bytes: u64,
+        state_bytes: u64,
         branch: &CapturedBranch,
-        first_for_branch: bool,
-        first_for_tensor: bool,
+        first_state_row: bool,
     ) -> ReadResult<u64> {
         let PageReply::Remote { framing, .. } = self.reply else {
             return Ok(0);
         };
-        let mut body = tensor_bytes;
-        if first_for_tensor {
+        let mut body = checked_add(state_bytes, columns::Headers::row_bytes(branch))?;
+        if first_state_row {
             body = checked_add(body, framing)?;
         }
-        if first_for_branch {
-            body = checked_add(body, columns::Headers::row_bytes(branch))?;
-            if self.returned == 0 {
-                body = checked_add(body, framing)?;
-            }
+        if self.returned == 0 {
+            body = checked_add(body, framing)?;
         }
         Ok(body)
     }
@@ -285,7 +260,7 @@ impl Page {
     }
 
     /// The page, in the branches' order: every branch's identity in its fingerprint and, for each
-    /// branch it returns tensors from, those tensors and the branch's header, copied from the
+    /// branch it returns the record of, that record and the branch's header, copied from the
     /// publication `retain` reads again for it. A branch whose publication went away since it was
     /// counted ends the page before it.
     fn finish(
@@ -300,14 +275,8 @@ impl Page {
         digest.update(b"nervix/state-inspection/inference-publications");
         let mut generation = 0_u64;
         let mut headers = columns::Headers::new(self.headers);
-        let mut tensors = Vec::with_capacity(plan.bindings.len());
-        for (index, binding) in plan.bindings.iter().enumerate() {
-            cancellation
-                .check()
-                .change_context(ProcessorStatePageError::Admission)?;
-            let capacity = TensorCapacity::new(binding, self.tensor_rows[index])?;
-            tensors.push((columns::Tensors::new(index, &capacity)?, capacity));
-        }
+        let capacity = StateCapacity::new(plan, self.state_rows);
+        let mut state = columns::State::new(capacity)?;
         let returned = usize::try_from(self.returned).assured("a page's row limit fits usize");
         let run_capacity = returned
             .checked_add(self.headers.rows)
@@ -322,13 +291,13 @@ impl Page {
                 .change_context(ProcessorStatePageError::Admission)?;
             let fingerprint = branch.key.as_ref().map(BranchKey::fingerprint);
             let mut publication = None;
-            if !planned.is_empty() && !ended {
+            if *planned && !ended {
                 match retain(branch)? {
                     Some(retained) => publication = Some(retained),
                     None => ended = true,
                 }
             }
-            // A branch the page returns tensors from is named by the cut it copies them from.
+            // A branch the page returns the record of is named by the cut it copies it from.
             let identity = match &publication {
                 Some(retained) => &retained.branch,
                 None => branch,
@@ -346,22 +315,9 @@ impl Page {
             let Some(retained) = publication else {
                 continue;
             };
-            for index in planned.clone() {
-                cancellation
-                    .check()
-                    .change_context(ProcessorStatePageError::Admission)?;
-                tensors[index]
-                    .0
-                    .append(retained.value()?, &plan.bindings[index], cancellation)?;
-                let section =
-                    u32::try_from(index).change_context(ProcessorStatePageError::Columns)?;
-                extend_runs(
-                    &mut runs,
-                    ProcessorStateSection::Tensor(section),
-                    &branch.key,
-                );
-                filled = checked_add(filled, 1)?;
-            }
+            state.append(retained.value()?, plan, cancellation)?;
+            extend_runs(&mut runs, ProcessorStateSection::State, &branch.key);
+            filled = checked_add(filled, 1)?;
             headers.append(&retained, plan.bytes_per_branch)?;
             last = fingerprint;
         }
@@ -371,14 +327,17 @@ impl Page {
             run_capacity,
             "the declared run allocation did not grow"
         );
-        // Every returned branch's tensors are copied, so the page retains no publication any more.
+        // Every returned branch's record is copied, so the page retains no publication any more.
         let (publications_charge, memory) = self
             .memory
             .split(self.retained)
             .change_context(ProcessorStatePageError::Admission)?;
         drop(publications_charge);
-        let sections =
-            finish_columns(headers, self.headers, tensors, branches.len(), cancellation)?;
+        let total = u64::try_from(branches.len()).assured("an admitted branch count fits u64");
+        let sections = vec![
+            headers.finish(total, self.headers)?,
+            state.finish(total, capacity)?,
+        ];
         let offset = checked_add(self.start, filled)?;
         let (reservation, reply) = match self.reply {
             PageReply::Local => (memory, None),
@@ -420,57 +379,31 @@ impl Page {
         })
     }
 
-    /// Header runs precede the tensor runs. Append the headers for the copied prefix and move
+    /// Header runs precede the `state` runs. Append the headers for the copied prefix and move
     /// them to the front in place, using the one admitted run allocation.
     fn order_header_runs(
         &self,
         branches: &[CapturedBranch],
-        mut tensors_left: u64,
+        mut rows_left: u64,
         runs: &mut Vec<ProcessorStateRun>,
     ) {
-        let tensor_runs = runs.len();
+        let state_runs = runs.len();
         for (branch, planned) in branches.iter().zip(&self.planned) {
-            if tensors_left == 0 {
+            if rows_left == 0 {
                 break;
             }
-            if !planned.is_empty() {
+            if *planned {
                 extend_runs(runs, ProcessorStateSection::Header, &branch.key);
-                let copied =
-                    u64::try_from(planned.len()).assured("a branch's tensor count fits u64");
-                tensors_left = tensors_left
-                    .checked_sub(copied)
-                    .assured("each copied branch supplied its whole planned range");
+                rows_left = rows_left
+                    .checked_sub(1)
+                    .assured("each copied branch supplied its planned row");
             }
         }
-        runs.rotate_left(tensor_runs);
+        runs.rotate_left(state_runs);
     }
 }
 
-/// Finish one header and each declared tensor section in page order.
-fn finish_columns(
-    headers: columns::Headers,
-    header_capacity: HeaderCapacity,
-    tensors: Vec<(columns::Tensors, TensorCapacity)>,
-    branches: usize,
-    cancellation: &Cancellation,
-) -> ReadResult<Vec<ProcessorStateSectionColumns>> {
-    let total = u64::try_from(branches).assured("an admitted branch count fits u64");
-    let capacity = tensors
-        .len()
-        .checked_add(1)
-        .assured("a resident state declaration and its header fit usize");
-    let mut sections = Vec::with_capacity(capacity);
-    sections.push(headers.finish(total, header_capacity)?);
-    for (tensor, capacity) in tensors {
-        cancellation
-            .check()
-            .change_context(ProcessorStatePageError::Admission)?;
-        sections.push(tensor.finish(total, &capacity)?);
-    }
-    Ok(sections)
-}
-
-/// Parameters for reading one named table (`header` or `tensor_N`) of an inferencer unit.
+/// Parameters for reading one named table (`header` or `state`) of an inferencer unit.
 pub(super) struct InferencerTableRequest<'a> {
     pub(super) captured: CapturedBranches,
     pub(super) plan: &'a InferencerStatePlan,
@@ -480,7 +413,7 @@ pub(super) struct InferencerTableRequest<'a> {
     pub(super) memory: Reservation,
 }
 
-/// Unfiltered single-table read (`header` or `tensor_N`) of an inferencer unit.
+/// Unfiltered single-table read (`header` or `state`) of an inferencer unit.
 pub(super) fn build_table(
     request: InferencerTableRequest<'_>,
     retain: impl FnMut(&CapturedBranch) -> ReadResult<Option<RetainedBranch>>,
@@ -545,9 +478,7 @@ pub(super) fn build_table(
     };
     match table {
         ProcessorStateSection::Header => build_header_table(ctx, retain),
-        ProcessorStateSection::Tensor(tensor_idx) => {
-            build_tensor_table(ctx, tensor_idx, retain, cancellation)
-        }
+        ProcessorStateSection::State => build_state_table(ctx, retain, cancellation),
         _ => Err(Report::new(ProcessorStatePageError::Columns)),
     }
 }
@@ -645,23 +576,30 @@ fn try_admit_header_branch(
     Ok(true)
 }
 
-fn try_admit_tensor_row(
+/// Admits one more `state` row after `current_rows`: its values in the section's buffers and,
+/// for a filtered read, `copied`, the record it holds until it builds those buffers.
+fn try_admit_state_row(
     admission: &mut InferencerRowAdmission,
     memory: &mut Reservation,
-    binding: &InferencerStatePortPlan,
+    plan: &InferencerStatePlan,
     current_rows: usize,
+    copied: u64,
     retain_delta: u64,
 ) -> ReadResult<bool> {
-    let before = TensorCapacity::new(binding, current_rows)?;
-    let after_cap = TensorCapacity::new(binding, current_rows + 1)?;
-    let row_bytes = after_cap
+    let next = current_rows
+        .checked_add(1)
+        .assured("the page's row limit bounds its rows");
+    let before = StateCapacity::new(plan, current_rows);
+    let after = StateCapacity::new(plan, next);
+    let row_bytes = after
         .body()?
         .checked_sub(before.body()?)
         .assured("one more row grows the body");
-    let delta_buf = after_cap
+    let values = after
         .buffers()?
         .checked_sub(before.buffers()?)
         .assured("one more row grows its buffers");
+    let delta_buf = checked_add(values, copied)?;
     admission.admit_row(
         memory,
         current_rows == 0,
@@ -671,24 +609,47 @@ fn try_admit_tensor_row(
     )
 }
 
-fn extract_tensor_parts(
-    retained: &RetainedBranch,
-    binding_idx: usize,
-    binding: &InferencerStatePortPlan,
-) -> ReadResult<(Vec<u64>, Vec<f32>)> {
-    let (raw_shape, raw_values) = retained
-        .value()?
-        .generation
-        .tensor(binding_idx)
-        .change_context(ProcessorStatePageError::Columns)?;
-    if raw_values.len() != binding.elements || raw_shape.len() != binding.schema.dimensions.len() {
-        return Err(Report::new(ProcessorStatePageError::Columns));
+/// The fixed objects of one `state` section: its builder and its columns.
+fn state_section_objects(plan: &InferencerStatePlan) -> ReadResult<u64> {
+    checked_add(StateCapacity::objects(plan)?, slots::<columns::State>(1)?)
+}
+
+/// Copies `generation`'s record, every field's values in the plan's order, so a filtered read can
+/// release the branch's publication before it evaluates the record.
+fn copy_record(
+    generation: &InferencerGeneration,
+    plan: &InferencerStatePlan,
+) -> ReadResult<Vec<f32>> {
+    let mut elements = 0_usize;
+    for binding in &plan.bindings {
+        elements = elements
+            .checked_add(binding.elements)
+            .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
     }
-    let shape = raw_shape
-        .iter()
-        .map(|axis| u64::try_from(*axis).change_context(ProcessorStatePageError::Columns))
-        .collect::<ReadResult<Vec<_>>>()?;
-    Ok((shape, raw_values.to_vec()))
+    let mut record = Vec::with_capacity(elements);
+    for (index, binding) in plan.bindings.iter().enumerate() {
+        record.extend_from_slice(columns::State::field(generation, index, binding)?);
+    }
+    Ok(record)
+}
+
+/// The values of field `index` in a record [`copy_record`] copied.
+fn record_field<'a>(
+    plan: &InferencerStatePlan,
+    record: &'a [f32],
+    index: usize,
+) -> ReadResult<&'a [f32]> {
+    let mut rest = record;
+    for (position, binding) in plan.bindings.iter().enumerate() {
+        let Some((field, next)) = rest.split_at_checked(binding.elements) else {
+            return Err(Report::new(ProcessorStatePageError::Filter));
+        };
+        if position == index {
+            return Ok(field);
+        }
+        rest = next;
+    }
+    Err(Report::new(ProcessorStatePageError::Filter))
 }
 
 fn build_header_table(
@@ -785,9 +746,9 @@ fn build_header_table(
     .finish()
 }
 
-fn build_tensor_table(
+/// The `state` table: one row per returned branch, one column per field of the state schema.
+fn build_state_table(
     ctx: InferencerTableContext<'_>,
-    tensor_idx: u32,
     mut retain: impl FnMut(&CapturedBranch) -> ReadResult<Option<RetainedBranch>>,
     cancellation: &Cancellation,
 ) -> ReadResult<ProcessorStatePage> {
@@ -802,25 +763,20 @@ fn build_tensor_table(
         bounds,
         mut memory,
     } = ctx;
-    let binding_idx =
-        usize::try_from(tensor_idx).change_context(ProcessorStatePageError::Columns)?;
-    let binding = plan
-        .bindings
-        .get(binding_idx)
-        .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
-    let fixed_tensor = checked_add(TensorCapacity::objects()?, slots::<i32>(4)?)?;
-    reserve(&mut memory, fixed_tensor)?;
+    reserve(&mut memory, state_section_objects(plan)?)?;
     let mut admission = InferencerRowAdmission::new(bounds);
     let mut rows = 0_usize;
     for _branch in captured.branches.iter().skip(skip_branches) {
         let retain_delta = if rows == 0 { retained_bytes } else { 0 };
-        if !try_admit_tensor_row(&mut admission, &mut memory, binding, rows, retain_delta)? {
+        if !try_admit_state_row(&mut admission, &mut memory, plan, rows, 0, retain_delta)? {
             break;
         }
-        rows += 1;
+        rows = rows
+            .checked_add(1)
+            .assured("the page's row limit bounds its rows");
     }
-    let capacity = TensorCapacity::new(binding, rows)?;
-    let mut tensors = columns::Tensors::new(binding_idx, &capacity)?;
+    let capacity = StateCapacity::new(plan, rows);
+    let mut state = columns::State::new(capacity)?;
     let mut digest = nervix_crypto::digest::Sha256::new();
     digest.update(b"nervix/state-inspection/inference-publications");
     let mut generation = 0_u64;
@@ -848,12 +804,8 @@ fn build_tensor_table(
         };
         digest_inferencer_branch(&mut digest, fp, identity, &mut generation);
         if let Some(retained) = publication {
-            tensors.append(retained.value()?, binding, cancellation)?;
-            extend_runs(
-                &mut runs,
-                ProcessorStateSection::Tensor(tensor_idx),
-                &branch.key,
-            );
+            state.append(retained.value()?, plan, cancellation)?;
+            extend_runs(&mut runs, ProcessorStateSection::State, &branch.key);
             filled = checked_add(filled, 1)?;
             last = fp;
         }
@@ -862,7 +814,7 @@ fn build_tensor_table(
         .split(admission.retained_charge)
         .change_context(ProcessorStatePageError::Admission)?;
     drop(pub_charge);
-    let section = tensors.finish(total_rows, &capacity)?;
+    let section = state.finish(total_rows, capacity)?;
     let offset = checked_add(start, filled)?;
     SingleSectionPage {
         catalog: captured.catalog,
@@ -881,7 +833,7 @@ fn build_tensor_table(
     .finish()
 }
 
-/// Filtered single-table read (`header` or `tensor_N`) of an inferencer unit.
+/// Filtered single-table read (`header` or `state`) of an inferencer unit.
 pub(super) async fn build_filtered_table(
     executor: &Executor,
     request: InferencerTableRequest<'_>,
@@ -946,8 +898,8 @@ pub(super) async fn build_filtered_table(
         ProcessorStateSection::Header => {
             build_filtered_header_table(executor, ctx, retain, where_filter).await
         }
-        ProcessorStateSection::Tensor(tensor_idx) => {
-            build_filtered_tensor_table(executor, ctx, tensor_idx, retain, where_filter).await
+        ProcessorStateSection::State => {
+            build_filtered_state_table(executor, ctx, retain, where_filter).await
         }
         _ => Err(Report::new(ProcessorStatePageError::Columns)),
     }
@@ -1070,10 +1022,11 @@ async fn build_filtered_header_table(
     .finish()
 }
 
-async fn build_filtered_tensor_table(
+/// The `state` rows `where_filter` selects. Each branch's record is copied from its publication
+/// before the condition reads it, so the rows the page returns are the values the condition read.
+async fn build_filtered_state_table(
     executor: &Executor,
     ctx: InferencerTableContext<'_>,
-    tensor_idx: u32,
     mut retain: impl FnMut(&CapturedBranch) -> ReadResult<Option<RetainedBranch>>,
     where_filter: &ProcessorStateTableFilter,
 ) -> ReadResult<ProcessorStatePage> {
@@ -1088,14 +1041,8 @@ async fn build_filtered_tensor_table(
         bounds,
         mut memory,
     } = ctx;
-    let binding_idx =
-        usize::try_from(tensor_idx).change_context(ProcessorStatePageError::Columns)?;
-    let binding = plan
-        .bindings
-        .get(binding_idx)
-        .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
-    let fixed_tensor = checked_add(TensorCapacity::objects()?, slots::<i32>(4)?)?;
-    reserve(&mut memory, fixed_tensor)?;
+    reserve(&mut memory, state_section_objects(plan)?)?;
+    let copied = StateCapacity::new(plan, 1).body()?;
     let mut digest = nervix_crypto::digest::Sha256::new();
     digest.update(b"nervix/state-inspection/inference-publications");
     let mut generation = 0_u64;
@@ -1104,7 +1051,7 @@ async fn build_filtered_tensor_table(
     let mut last = None;
     let mut admission = InferencerRowAdmission::new(bounds);
     let mut full = admission.rows_left == 0;
-    let mut kept: Vec<(Vec<u64>, Vec<f32>)> = Vec::new();
+    let mut kept: Vec<Vec<f32>> = Vec::new();
 
     for (idx, branch) in captured.branches.iter().enumerate() {
         nervix_primitives::task::consume_budget().await;
@@ -1129,7 +1076,7 @@ async fn build_filtered_tensor_table(
             continue;
         };
         digest_inferencer_branch(&mut digest, fp, &retained.branch, &mut generation);
-        let (shape, values) = extract_tensor_parts(&retained, binding_idx, binding)?;
+        let record = copy_record(retained.value()?, plan)?;
         let key = retained.branch.key.clone();
         drop(retained);
         drop(retained_guard);
@@ -1137,37 +1084,30 @@ async fn build_filtered_tensor_table(
         let matched = match pre_match {
             Some(true) => true,
             _ => {
-                evaluate_inferencer_tensor_row(
-                    executor,
-                    where_filter,
-                    key.as_ref(),
-                    binding,
-                    &shape,
-                    &values,
-                )
-                .await?
+                evaluate_inferencer_state_row(executor, where_filter, key.as_ref(), plan, &record)
+                    .await?
             }
         };
         if !matched {
             continue;
         }
-        if !try_admit_tensor_row(&mut admission, &mut memory, binding, kept.len(), 0)? {
+        if !try_admit_state_row(&mut admission, &mut memory, plan, kept.len(), copied, 0)? {
             full = true;
             continue;
         }
-        extend_runs(&mut runs, ProcessorStateSection::Tensor(tensor_idx), &key);
-        kept.push((shape, values));
+        extend_runs(&mut runs, ProcessorStateSection::State, &key);
+        kept.push(record);
         examined_offsets.push(u64::try_from(idx).assured("branch index fits u64"));
         last = fp;
         full = admission.rows_left == 0;
     }
-    let capacity = TensorCapacity::new(binding, kept.len())?;
-    let mut tensors = columns::Tensors::new(binding_idx, &capacity)?;
-    for (shape, values) in &kept {
-        tensors.append_parts(binding, shape, values);
+    let capacity = StateCapacity::new(plan, kept.len());
+    let mut state = columns::State::new(capacity)?;
+    for record in &kept {
+        state.append_record(plan, record);
     }
     drop(kept);
-    let section = tensors.finish(total_rows, &capacity)?;
+    let section = state.finish(total_rows, capacity)?;
     let offset = filtered_offset(full, counts.rows, &examined_offsets, start)?;
     SingleSectionPage {
         catalog: captured.catalog,
@@ -1343,51 +1283,30 @@ async fn evaluate_inferencer_header_row(
     Ok(!matched.is_empty())
 }
 
-async fn evaluate_inferencer_tensor_row(
+/// Whether `record`, one branch's copied `state` row, meets `where_filter`. Only the fields the
+/// condition reads become columns, each typed as its field is in the page.
+async fn evaluate_inferencer_state_row(
     executor: &Executor,
     where_filter: &ProcessorStateTableFilter,
     branch: Option<&BranchKey>,
-    plan: &InferencerStatePortPlan,
-    shape: &[u64],
-    values: &[f32],
+    plan: &InferencerStatePlan,
+    record: &[f32],
 ) -> ReadResult<bool> {
-    use arrow_array::{ArrayRef, StringArray};
     let branch_columns = where_filter
         .filter
         .project_single_branch_columns(branch, 1)
         .map_err(map_processor_filter_error)?;
     let mut state_columns = Vec::with_capacity(where_filter.filter.state_columns().len());
     for &col_idx in where_filter.filter.state_columns() {
-        let array: ArrayRef = match col_idx {
-            0 => StdArc::new(StringArray::from(vec![plan.input.as_str()])),
-            1 => StdArc::new(StringArray::from(vec![plan.output.as_str()])),
-            2 => {
-                let mut builder = ListBuilder::new(UInt64Builder::with_capacity(shape.len()))
-                    .with_field(StdArc::new(arrow_schema::Field::new(
-                        "item",
-                        arrow_schema::DataType::UInt64,
-                        false,
-                    )));
-                for &axis in shape {
-                    builder.values().append_value(axis);
-                }
-                builder.append(true);
-                StdArc::new(builder.finish())
-            }
-            3 => {
-                let mut builder = ListBuilder::new(Float32Builder::with_capacity(values.len()))
-                    .with_field(StdArc::new(arrow_schema::Field::new(
-                        "item",
-                        arrow_schema::DataType::Float32,
-                        false,
-                    )));
-                builder.values().append_slice(values);
-                builder.append(true);
-                StdArc::new(builder.finish())
-            }
-            _ => return Err(Report::new(ProcessorStatePageError::Filter)),
+        let Some(binding) = plan.bindings.get(col_idx) else {
+            return Err(Report::new(ProcessorStatePageError::Filter));
         };
-        state_columns.push(typed_array_from_arrow(array).map_err(map_processor_filter_error)?);
+        let values = record_field(plan, record, col_idx)?;
+        let column = columns::State::field_column(
+            binding,
+            arrow_array::Float32Array::from(values.to_vec()),
+        )?;
+        state_columns.push(typed_array_from_arrow(column).map_err(map_processor_filter_error)?);
     }
     let matched = where_filter
         .filter

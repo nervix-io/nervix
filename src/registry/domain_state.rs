@@ -456,6 +456,19 @@ impl DomainState {
                         &indices,
                         &processor.output_routes,
                     )?;
+                    // The state schema lays out the carried record, so altering it revalidates the
+                    // inferencer and its fingerprint names the record's layout.
+                    if let Some(state) = &processor.state {
+                        let schema = expect_kind(
+                            domain,
+                            identifier,
+                            models,
+                            &indices,
+                            &state.schema,
+                            ModelKind::Schema,
+                        )?;
+                        graph.add_edge(schema, source, EdgeKind::RequiredBy);
+                    }
 
                     let input_schemas = processor_input_schemas(
                         validation,

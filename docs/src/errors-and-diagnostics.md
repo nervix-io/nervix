@@ -2199,10 +2199,13 @@ and code site. It preserves the `ort::logging` tracing target and the `ort` span
 location. Native diagnostic text may contain tensor values, so it never enters the log, including
 under trace logging; this projection applies to model inspection and both execution modes.
 
-Stateful inferencer validation names the inferencer and offending port when a declaration repeats
-a port, uses a non-fixed state axis, mixes `BATCH` with `STATE`, or supplies an `INITIAL` expression
-that reads fields, is nondeterministic, or has the wrong type, shape or nullability. Model binding
-validation checks both ports of each state pair and requires complete input and output coverage.
+Stateful inferencer validation names the inferencer and the offending field or port when the state
+schema is missing or declares an `OPTIONAL` or non-`F32` field, when `INITIALIZE` or `SAVE` leaves
+a field unset, sets one twice or names one the schema does not declare, when a field is read by no
+model input or by several, when a declared port's tensor type differs from its field's, when a
+declaration repeats a port or mixes `BATCH` with state, or when an `INITIALIZE` value reads fields,
+is nondeterministic, or has the wrong type, shape or nullability. Model binding validation checks
+every state port against the model and requires complete input and output coverage.
 These are configuration refusals before activation.
 
 Every inferencer runs its model at admission. It offers its own failures to its own error arms,

@@ -491,7 +491,7 @@ impl SessionServiceImpl {
         if table.as_str() != MATERIALIZED_RELAY_STATE_TABLE {
             return Err(StateInspectionRefusal::with_detail(
                 StateInspectionRejection::UnknownTable,
-                unknown_table_detail(ModelKind::Relay, table, 0),
+                unknown_table_detail(ModelKind::Relay, table),
             ));
         }
         let schema = domain_schedule

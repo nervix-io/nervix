@@ -25,8 +25,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, ClusterNodeName, CreateInferencer, CreateSchema,
     DomainConfig, DomainName, DomainNodeRef, DomainPace, DomainStartPoint, DomainState,
-    DomainStatus, ErrorArms, FieldName, FlushPolicy, InferencerModelFingerprint,
-    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    DomainStatus, ErrorArms, FieldName, FlushPolicy, InferencerInputSource,
+    InferencerModelFingerprint, InferencerStateDeclaration, InferencerStateInitial,
+    InferencerStateInitialization, InferencerStateSave, InferencerTensorDeclaration,
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerWorkingMemory, Model,
     ModelKind, ModelName, NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutput,
@@ -56,11 +57,23 @@ pub(in crate::runtime) struct InferencerFixtureModel {
     /// The input relay's fields; every `INPUTS` mapping reads one of them by its tensor's name.
     pub(in crate::runtime) input_fields: Vec<(&'static str, ParseAsType)>,
     pub(in crate::runtime) inputs: Vec<(&'static str, Vec<InferencerTensorDimension>)>,
-    pub(in crate::runtime) state: Vec<(&'static str, &'static str, Vec<InferencerTensorDimension>)>,
+    /// Each carried field of the state schema `carried`, the model input that reads it whole, the
+    /// model output `SAVE` takes its next value from, and its fixed axes; every field starts as
+    /// zeros.
+    pub(in crate::runtime) state: Vec<CarriedFixtureField>,
     pub(in crate::runtime) outputs: Vec<(&'static str, Vec<InferencerTensorDimension>)>,
     /// Each route writes every output tensor to its own relay, under the tensor's name.
     pub(in crate::runtime) routes: Vec<(&'static str, FlushPolicy)>,
 }
+
+/// One carried field of a fixture inferencer: its name, the model input that reads it, the model
+/// output that holds its next value, and its fixed axes.
+pub(in crate::runtime) type CarriedFixtureField = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Vec<InferencerTensorDimension>,
+);
 
 /// One unparametrized inferencer branch, its input relay schema, and a receiver downstream of each
 /// route's relay.
@@ -287,19 +300,38 @@ impl InferencerBranchFixture {
                 .map(|(tensor, dimensions)| InferencerTensorMapping {
                     tensor: (*tensor).to_owned(),
                     schema: dense(dimensions.clone()),
-                    expression: input_field(tensor),
+                    source: InferencerInputSource::Expression(input_field(tensor)),
                 })
+                .chain(model.state.iter().map(|(field, input, _, dimensions)| {
+                    InferencerTensorMapping {
+                        tensor: (*input).to_owned(),
+                        schema: dense(dimensions.clone()),
+                        source: InferencerInputSource::State(name(field)),
+                    }
+                }))
                 .collect(),
-            state: model
-                .state
-                .iter()
-                .map(|(input, output, dimensions)| InferencerStateBinding {
-                    input: (*input).to_owned(),
-                    output: (*output).to_owned(),
-                    schema: dense(dimensions.clone()),
-                    initial: InferencerStateInitial::Zeros,
-                })
-                .collect(),
+            state: (!model.state.is_empty()).then(|| InferencerStateDeclaration {
+                schema: name("carried"),
+                initialize: model
+                    .state
+                    .iter()
+                    .map(|(field, ..)| InferencerStateInitialization {
+                        field: name(field),
+                        value: InferencerStateInitial::Zeros,
+                    })
+                    .collect(),
+                save: model
+                    .state
+                    .iter()
+                    .map(|(field, _, output, dimensions)| InferencerStateSave {
+                        field: name(field),
+                        output: InferencerTensorDeclaration {
+                            tensor: (*output).to_owned(),
+                            schema: dense(dimensions.clone()),
+                        },
+                    })
+                    .collect(),
+            }),
             output_schema: model
                 .outputs
                 .iter()
@@ -328,11 +360,33 @@ impl InferencerBranchFixture {
                 },
             );
         }
-        let specs = parametrized_node_specs_from_models(std::iter::once(PlannedModel {
-            kind: ModelKind::Inferencer,
-            identifier: processor.clone(),
-            model: inferencer,
-        }));
+        // The state schema the plan lays the carried fields out by, one field per carried tensor.
+        let carried = Model::Schema(CreateSchema {
+            labels: Default::default(),
+            name: name("carried"),
+            fields: model
+                .state
+                .iter()
+                .map(|(field, _, _, dimensions)| SchemaField {
+                    name: name(field),
+                    ty: dense(dimensions.clone()).message_type(),
+                    optional: false,
+                    sensitive: false,
+                })
+                .collect(),
+        });
+        let specs = parametrized_node_specs_from_models(
+            std::iter::once(PlannedModel {
+                kind: ModelKind::Schema,
+                identifier: name("carried"),
+                model: carried,
+            })
+            .chain(std::iter::once(PlannedModel {
+                kind: ModelKind::Inferencer,
+                identifier: processor.clone(),
+                model: inferencer,
+            })),
+        );
         let spec = specs
             .processors
             .first()
@@ -505,7 +559,7 @@ impl InferencerBenchmark {
                 working_memory,
                 input_fields: vec![("features", pair())],
                 inputs: vec![("features", vec![fixed(2)])],
-                state: vec![("state_in", "state_out", vec![fixed(2)])],
+                state: vec![("total", "state_in", "state_out", vec![fixed(2)])],
                 outputs: vec![("score", vec![fixed(1)])],
                 routes,
             },

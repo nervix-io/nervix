@@ -1088,7 +1088,7 @@ As the domain starts:
   structure, sketches included, and then restores each linear histogram's pending delayed removals.
   A branch whose incarnation differs from its restored lifecycle's starts its window empty.
 - An inferencer branch restores every tensor under its pinned model fingerprint and exact
-  incarnation; omitted state starts from the declared `INITIAL` tensors.
+  incarnation; omitted state starts from the declared `INITIALIZE` record.
 - A WASM branch restores the guest save its generation names, and the guest validates the bytes.
 
 Archived Kafka positions follow acknowledged records, and a window acknowledges a row as soon as it

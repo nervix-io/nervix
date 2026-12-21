@@ -618,9 +618,6 @@ impl CompletionSnapshot<'_> {
                 };
                 self.relay_field_candidates(relay, &prefix)
             }
-            SemanticReference::InferencerStateTable(name) => {
-                self.inferencer_state_table_candidates(&name, &prefix)
-            }
             SemanticReference::StateTableBranchField(target) => {
                 self.state_table_branch_field_candidates(&target, &prefix)
             }
