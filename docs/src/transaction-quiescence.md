@@ -340,6 +340,11 @@ the transition to `COMMITTING`. Every step then executes that frozen plan; leade
 restart does not replan it against later configuration. A conflict discovered after admission is
 reported as a step failure, not a silent widening or substitution of the frozen plan.
 
+An external topic observation waits while the admitted plan has a step left to commit in that
+domain. The last step's commit frees the observation even while the servers are still applying
+that step. An open transaction allows observations to continue. If an observation changes what a
+preview read before commit admission, the existing preview freshness check applies.
+
 A standalone command, one statement outside `BEGIN … COMMIT`, has no reviewed preview. When an
 allowed planning change, such as a committed parameter, a schedule publication or a membership
 change, moves its transaction's preview between its statement's preflight and its commit, the

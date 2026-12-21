@@ -116,6 +116,38 @@ async fn then_connector_call_count(
     }
 }
 
+/// Waits for connector calls wherever they run, for a scenario whose ingestors the scheduler spread
+/// over the cluster's nodes.
+#[then(expr = "within {string} the nodes together see at least {int} connector calls running")]
+async fn then_nodes_together_see_connector_calls_running(
+    world: &mut ScenarioWorld,
+    duration: String,
+    expected: usize,
+) {
+    let mut executors = Vec::new();
+    for node_id in world.cluster().node_ids() {
+        executors.push(node_executor(world, &node_id));
+    }
+    let budget = crate::parse_duration_text(&duration).expect("the step names a valid duration");
+    let deadline = Instant::now() + budget;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let mut running = 0;
+        for executor in &executors {
+            running += executor.connector_blocking().active;
+        }
+        if running >= expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the nodes together saw {running} of at least {expected} connector calls running \
+             within {budget:?}"
+        );
+        nervix_primitives::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
 #[then(expr = "node {string} saves the number of connector calls as placeholder {string}")]
 fn then_save_connector_call_count(world: &mut ScenarioWorld, node_id: String, name: String) {
     let count = node_executor(world, &node_id)

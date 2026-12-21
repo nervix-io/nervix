@@ -649,6 +649,8 @@ commands and snapshots. Its private key travels only over the authenticated inte
 identity observation and backup source metadata use their separate public projections.
 The current fingerprint includes the conditional orphaned model-pause recovery command, its exact
 mutation lease, typed recovery reply and typed mutation-fence and restore-installation conflicts.
+It also covers the typed deferral of a topology observation while an admitted transaction has a
+step left to commit.
 It also covers the node record announcement: the `consensus.announce_node_record` request and the
 Raft command that commit a node's capacity claim, detected properties and tags as one record.
 That claim carries the size of the volume holding the node's database directory and the open-file

@@ -14,7 +14,9 @@ stressed restore scenarios get a lane, a budget and a CI runner of their own. Th
 probes of `nervix-deadlock`, the diagnostic owner tests of the server library, and the tagged
 scenarios the scenario binary runs on diagnostic nodes. For each
 selection the lane first builds every selected test executable and diagnostic driver under a
-separate build budget. Only after all builds succeed does it start the workload budget. For each
+separate build budget. Each build is a Cargo step of the sizing owner,
+`scripts/build_parallelism.py`, which measures the machine right before the build starts and sets
+its compiler count. Only after all builds succeed does it start the workload budget. For each
 invocation it discovers what the build and the
 feature files hold, and refuses a registered workload that is missing or ignored, a discovered test
 or tagged scenario that is not registered, and a selection with nothing in it. It then runs the
@@ -84,6 +86,11 @@ from typing import IO
 from scripts import libtest_accounting
 
 INVENTORY = Path("tests/deloxide-inventory.toml")
+# The sizing owner. Each diagnostic build runs as one of its Cargo steps: right before Cargo starts,
+# the owner measures the machine, sets the build's compiler count and, while the build compiles
+# `nervix-server` or `nervix-scenarios`, holds the server's memory share. Outside a validation run
+# a step never waits, so the owner adds no wait to the build stage.
+SIZING_OWNER = Path(__file__).resolve().with_name("build_parallelism.py")
 # The characters that start a glob in the scenario runner's `--input`, and the ones that delimit its
 # brace alternation (`tests/common/scenario_input.rs`).
 RUNNER_GLOB = frozenset("*?[{")
@@ -1810,15 +1817,21 @@ class Lane:
         self.record.write()
         return prepared
 
+    def sized_cargo(self, name: str, arguments: Sequence[str]) -> tuple[str, ...]:
+        """`cargo <arguments>` as a Cargo step of the sizing owner, named for this lane's build."""
+
+        return (sys.executable or "python3", str(SIZING_OWNER), "cargo", f"{self.label()} {name}", "--", *arguments)
+
     def cargo_build(self, name: str, arguments: Sequence[str]) -> list[dict[str, object]]:
-        """Build with Cargo within the build stage's budget, and return its JSON messages."""
+        """Build with Cargo, as a step of the sizing owner, within the build stage's budget, and
+        return its JSON messages."""
 
         if self.stage is None or self.stage.kind is not Stage.BUILD:
             raise LaneError("diagnostic executables can be built only in the build stage")
 
         launch = Launch(
             name=name,
-            argv=("cargo", *arguments, "--message-format=json-render-diagnostics"),
+            argv=self.sized_cargo(name, (*arguments, "--message-format=json-render-diagnostics")),
             cwd=self.root,
             environment=self.base_environment(),
             bound_seconds=self.bound(self.remaining()),

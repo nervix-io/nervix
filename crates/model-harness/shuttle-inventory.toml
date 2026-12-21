@@ -548,6 +548,7 @@ checks = [
   "node_records::shuttle_tests::shuttle_a_committed_record_racing_its_read_wakes_admission",
   "node_records::shuttle_tests::shuttle_cancelling_an_admission_wait_leaves_no_placement_receiver",
   "node_losses::tests::shuttle_a_committed_loss_verdict_wakes_one_pass_without_a_second_proposal",
+  "partition_topology::shuttle_tests::shuttle_the_last_admitted_step_wakes_the_topology_publication",
 ]
 name = "nervix-consensus"
 
