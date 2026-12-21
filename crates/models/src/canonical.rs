@@ -47,18 +47,18 @@ use crate::{
     DescribeTransaction, DomainPace, DomainStartPoint, EmitterBatchPolicy, EmitterBody,
     EmitterEntity, EmitterEnvelope, EmitterPublishing, EmitterRetryPolicy, EmitterValueMapping,
     EnvelopeClause, ExistingUserPolicy, Expression, FieldScope, Float64Literal, FlushPolicy,
-    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
-    InferencerTensorDimension, InferencerTensorMapping, InferencerTensorSchema,
-    IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy, InspectionFormat,
-    Invocation, JsonType, Literal, MaterializedStateDependency, MaterializedStatePolicy,
-    MembershipOperator, Model, ModelName, MongoDbConflictAction, MySqlConflictAction, NamePosition,
-    NodeParametrization, ParametrizerName, ParametrizerPartitions, ParseAsType,
-    PostgresConflictAction, ProcessorInputWhere, ProcessorInputs, ProcessorOutputs, RangeOperator,
-    RelayName, RelayParametrization, Restore, RestoreLifecycle, RestoreMode, RestoreScope,
-    RestoreState, RetryPolicy, RouteConstruction, RouteParametrization, SchemaField,
-    SignalingProtocolName, SignalingStep, SignalingWaitStep, SignalingWireFormat, Statement,
-    SubscriptionLiteral, TransactionInspectionTarget, UnaryOperator, WindowBound, WindowStateLimit,
-    WireSchemaField,
+    InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
+    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorMapping,
+    InferencerTensorSchema, IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy,
+    InspectionFormat, Invocation, JsonType, Literal, MaterializedStateDependency,
+    MaterializedStatePolicy, MembershipOperator, Model, ModelName, MongoDbConflictAction,
+    MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerName,
+    ParametrizerPartitions, ParseAsType, PostgresConflictAction, ProcessorInputWhere,
+    ProcessorInputs, ProcessorOutputs, RangeOperator, RelayName, RelayParametrization, Restore,
+    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, RetryPolicy, RouteConstruction,
+    RouteParametrization, SchemaField, SignalingProtocolName, SignalingStep, SignalingWaitStep,
+    SignalingWireFormat, Statement, SubscriptionLiteral, TransactionInspectionTarget,
+    UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
 };
 
 /// The Plexus release canonical rendering writes.
@@ -2745,8 +2745,8 @@ impl<Version: Display> CreateInferencer<Version> {
             "INPUTS",
             inference_mapping_items(&self.inputs)?,
         ));
-        if !self.state.is_empty() {
-            clauses.push(Clause::braced("STATE", inference_state_items(&self.state)?));
+        if let Some(state) = &self.state {
+            clauses.push(inference_state_clause(state)?);
         }
         clauses.push(Clause::braced(
             "OUTPUT SCHEMA",
@@ -2812,6 +2812,20 @@ impl<Version: Display> CreateWasmProcessor<Version> {
     }
 }
 
+impl InferencerTensorSchema {
+    /// The tensor type as canonical Plexus writes it, such as `DENSE TENSOR<F32>[2, 3]`.
+    pub fn to_canonical_plexus(&self) -> String {
+        inference_tensor_schema(self)
+    }
+}
+
+impl ParseAsType {
+    /// The field type as canonical Plexus writes it in a schema, such as `ARRAY<F32, 2, 3>`.
+    pub fn to_canonical_plexus(&self) -> String {
+        parse_as_to_keyword(self)
+    }
+}
+
 fn inference_tensor_schema(schema: &InferencerTensorSchema) -> String {
     let dimensions = schema
         .dimensions
@@ -2836,11 +2850,16 @@ fn inference_mapping_items(
     mappings
         .iter()
         .map(|mapping| {
+            let source = match &mapping.source {
+                InferencerInputSource::Expression(expression) => expression_to_plexus(expression)?,
+                InferencerInputSource::State(field) => {
+                    format!("state.{}", NamePosition::Qualified.spell(field.as_str()))
+                }
+            };
             Ok(format!(
-                "{} {} = {}",
+                "{} {} = {source}",
                 string_literal(&mapping.tensor),
                 inference_tensor_schema(&mapping.schema),
-                expression_to_plexus(&mapping.expression)?,
             ))
         })
         .collect()
@@ -2861,26 +2880,53 @@ fn inference_output_schema_items(
         .collect())
 }
 
-fn inference_state_items(
-    bindings: &[InferencerStateBinding],
-) -> error_stack::Result<Vec<String>, CanonicalPlexusError> {
-    bindings
+/// `STATE SCHEMA <schema>` with its `INITIALIZE` record and its `SAVE` outputs one level deeper,
+/// each in its written order.
+fn inference_state_clause(
+    state: &InferencerStateDeclaration,
+) -> error_stack::Result<Clause, CanonicalPlexusError> {
+    let mut initialize = Vec::with_capacity(state.initialize.len());
+    for entry in &state.initialize {
+        let value = match &entry.value {
+            InferencerStateInitial::Zeros => "ZEROS".to_string(),
+            InferencerStateInitial::Constant(expression) => initial_constant_to_plexus(expression)?,
+        };
+        initialize.push(format!(
+            "{} = {value}",
+            NamePosition::Bare.spell(entry.field.as_str())
+        ));
+    }
+    let save = state
+        .save
         .iter()
-        .map(|binding| {
-            let initial = match &binding.initial {
-                InferencerStateInitial::Zeros => "ZEROS".to_string(),
-                InferencerStateInitial::Constant(expression) => {
-                    format!("({})", expression_to_plexus(expression)?)
-                }
-            };
-            Ok(format!(
-                "{} FROM {} {} INITIAL {initial}",
-                string_literal(&binding.input),
-                string_literal(&binding.output),
-                inference_tensor_schema(&binding.schema),
-            ))
+        .map(|entry| {
+            format!(
+                "{} = {} {}",
+                NamePosition::Bare.spell(entry.field.as_str()),
+                string_literal(&entry.output.tensor),
+                inference_tensor_schema(&entry.output.schema),
+            )
         })
-        .collect()
+        .collect();
+    Ok(Clause::group(
+        format!("STATE SCHEMA {}", state.schema.as_str()),
+        vec![
+            Clause::braced("INITIALIZE", initialize),
+            Clause::braced("SAVE", save),
+        ],
+    ))
+}
+
+/// A constant `INITIALIZE` value as written. A bare field spelled like `ZEROS` would read back as
+/// the zero fill, so it keeps its backticks.
+fn initial_constant_to_plexus(
+    expression: &Expression,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    let text = expression_to_plexus(expression)?;
+    if text.eq_ignore_ascii_case("zeros") {
+        return Ok(format!("`{text}`"));
+    }
+    Ok(text)
 }
 
 fn from_relay_to_plexus(
