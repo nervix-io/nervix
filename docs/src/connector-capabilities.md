@@ -105,7 +105,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Options in statement order | `OFFSET BY DOMAIN` (keyword choice); `OFFSET BY CONSUMER GROUP 'readers' START AT EARLIEST` (string literal checked by kafka_consumer_group); `OFFSET BY CONSUMER GROUP 'readers' START AT LATEST` (string literal checked by kafka_consumer_group); required<br>`INSTANCES 2` (positive count); `INSTANCES PER TRANSPORT PARTITION` (keyword choice); optional; default 1 |  |
 | Headers | `read_header`, `read_headers`; `ordered_repeats`, exact names: every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included. Nervix reads values as UTF-8, replacing each invalid sequence with U+FFFD. A null value reads as an empty string. Both keep the header in its original position. |  |
 | Connector events | None declared. |  |
-| Instancing | per_transport_partition (requires OFFSET BY DOMAIN) |  |
+| Instancing | per_transport_partition (PER TRANSPORT PARTITION requires OFFSET BY DOMAIN) |  |
 | External partitions | Enumerable; native coordinate from metadata.partition |  |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |  |
 | RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |  |
@@ -133,7 +133,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Options in statement order | `SUBSCRIPTION 'readers' OWNED BY INGESTOR START AT EARLIEST` (string literal checked by pulsar_subscription); `SUBSCRIPTION 'readers' OWNED BY INGESTOR START AT LATEST` (string literal checked by pulsar_subscription); `SUBSCRIPTION 'readers' PROVISIONED` (string literal checked by pulsar_subscription); required<br>`TYPE SHARED` (keyword choice); `TYPE KEY_SHARED` (keyword choice); `TYPE FAILOVER` (keyword choice); `TYPE EXCLUSIVE` (keyword choice); required<br>`INSTANCES 2` (positive count); `INSTANCES PER TRANSPORT PARTITION` (keyword choice); optional; default 1 |  |
 | Headers | `read_header`, `read_headers`; `ordered_repeats`, exact names: every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |  |
 | Connector events | None declared. |  |
-| Instancing | per_transport_partition |  |
+| Instancing | per_transport_partition (a count above one requires TYPE SHARED or KEY_SHARED) |  |
 | External partitions | Enumerable; native coordinate from metadata.partition |  |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |  |
 | RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |  |

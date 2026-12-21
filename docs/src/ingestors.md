@@ -1910,7 +1910,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Options in statement order | `OFFSET BY DOMAIN` (keyword choice); `OFFSET BY CONSUMER GROUP 'readers' START AT EARLIEST` (string literal checked by kafka_consumer_group); `OFFSET BY CONSUMER GROUP 'readers' START AT LATEST` (string literal checked by kafka_consumer_group); required<br>`INSTANCES 2` (positive count); `INSTANCES PER TRANSPORT PARTITION` (keyword choice); optional; default 1 |
 | Headers | `read_header`, `read_headers`; `ordered_repeats`, exact names: every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included. Nervix reads values as UTF-8, replacing each invalid sequence with U+FFFD. A null value reads as an empty string. Both keep the header in its original position. |
 | Connector events | None declared. |
-| Instancing | per_transport_partition (requires OFFSET BY DOMAIN) |
+| Instancing | per_transport_partition (PER TRANSPORT PARTITION requires OFFSET BY DOMAIN) |
 | External partitions | Enumerable; native coordinate from metadata.partition |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
 | RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
@@ -2208,7 +2208,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Options in statement order | `SUBSCRIPTION 'readers' OWNED BY INGESTOR START AT EARLIEST` (string literal checked by pulsar_subscription); `SUBSCRIPTION 'readers' OWNED BY INGESTOR START AT LATEST` (string literal checked by pulsar_subscription); `SUBSCRIPTION 'readers' PROVISIONED` (string literal checked by pulsar_subscription); required<br>`TYPE SHARED` (keyword choice); `TYPE KEY_SHARED` (keyword choice); `TYPE FAILOVER` (keyword choice); `TYPE EXCLUSIVE` (keyword choice); required<br>`INSTANCES 2` (positive count); `INSTANCES PER TRANSPORT PARTITION` (keyword choice); optional; default 1 |
 | Headers | `read_header`, `read_headers`; `ordered_repeats`, exact names: every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | Connector events | None declared. |
-| Instancing | per_transport_partition |
+| Instancing | per_transport_partition (a count above one requires TYPE SHARED or KEY_SHARED) |
 | External partitions | Enumerable; native coordinate from metadata.partition |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
 | RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
@@ -2329,9 +2329,15 @@ required, and a statement writes it after the subscription's owner:
 | `FAILOVER` | One consumer takes messages while the others stand by. When it leaves, a standby continues from what it has not acknowledged. | One, or `PER TRANSPORT PARTITION` |
 | `EXCLUSIVE` | The broker admits one consumer and refuses any other. | One, or `PER TRANSPORT PARTITION` |
 
-`FAILOVER` and `EXCLUSIVE` permit one fixed instance. More fixed instances are refused at `CREATE`
-and `ALTER`, as in
-`PULSAR subscription TYPE EXCLUSIVE reads through one consumer, so it refuses INSTANCES 2`.
+`FAILOVER` and `EXCLUSIVE` permit one fixed instance: the `PULSAR TOPIC` declaration states that a
+fixed count above one requires `TYPE SHARED` or `KEY_SHARED`. After `TYPE FAILOVER` or
+`TYPE EXCLUSIVE`, completion offers `INSTANCES PER TRANSPORT PARTITION` alone, and the console's
+ingestor form refuses a count above one. The statement grammar refuses such a count where it is
+written, naming the count, the types it needs and the type the statement writes, as in
+`PULSAR TOPIC ingestors write INSTANCES 2 only with TYPE SHARED or KEY_SHARED; the statement writes
+TYPE EXCLUSIVE`. An alteration that would leave the two together, such as `SET TYPE EXCLUSIVE` on an
+ingestor that runs `INSTANCES 3`, is refused with the same message and leaves the stored definition
+unchanged.
 `INSTANCES PER TRANSPORT PARTITION` deals the topic's partition topics among the readers instead,
 for every type and whatever branch the ingestor builds: each reader subscribes only to the
 partition topics dealt to it, so each partition topic still has one consumer of the ingestor. See
@@ -4901,8 +4907,8 @@ The following entities declare `INSTANCES`; presence and defaults follow the voc
 <!-- connector-matrix:instancing:start -->
 | Entity | Capability | INSTANCES |
 | --- | --- | --- |
-| KAFKA TOPIC | per_transport_partition (requires OFFSET BY DOMAIN) | optional; default 1 |
-| PULSAR TOPIC | per_transport_partition | optional; default 1 |
+| KAFKA TOPIC | per_transport_partition (PER TRANSPORT PARTITION requires OFFSET BY DOMAIN) | optional; default 1 |
+| PULSAR TOPIC | per_transport_partition (a count above one requires TYPE SHARED or KEY_SHARED) | optional; default 1 |
 | MQTT TOPIC | instances | optional; default 1 |
 | NATS SUBJECT | instances | required |
 | RABBITMQ QUEUE | instances | optional; default 1 |
@@ -4953,7 +4959,9 @@ to the partition topics dealt to it, and an instance dealt none stays idle. An i
 nothing and wakes for nothing until Nervix stops, pauses or replaces it. Its instances wait,
 without reading, until the leader has observed the topic's partitions, and a later change of that
 count deals the partition topics again. An unpartitioned topic is one transport partition, read by
-instance `0`.
+instance `0`. A fixed count above one instead requires `TYPE SHARED` or `KEY_SHARED`, as the
+`PULSAR TOPIC` declaration states, because each of those instances joins the whole topic's
+subscription as one more consumer; see [Subscriptions and consumers](#subscriptions-and-consumers).
 
 For Kafka, `PER TRANSPORT PARTITION` requires `OFFSET BY DOMAIN`, as the `KAFKA TOPIC` declaration
 states. Completion and the console's ingestor form offer the form only after `OFFSET BY DOMAIN`, and

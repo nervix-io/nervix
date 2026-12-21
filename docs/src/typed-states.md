@@ -166,8 +166,9 @@ owns creation and cursor retention.
 
 A Pulsar subscription's type is a required typed field of the subscription, with no default: a
 statement writes one of its four variants, and neither a Model nor a plan can leave the choice to
-the driver. The registry, not the type, refuses a single-consumer variant with more than one
-instance, because that rule holds only until partitioning defines instances for these types.
+the driver. The type carries no instance count: the `PULSAR TOPIC` declaration states that a fixed
+count above one requires a variant more than one consumer reads, and the grammar, completion, the
+visual draft and the registry read that one declaration.
 
 The Pulsar emitter's running publishing choice keeps related state together: the `NO ACK` variant
 owns its pending receipt futures and an optional first driver failure; the `ACK` variant owns its

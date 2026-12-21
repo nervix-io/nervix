@@ -4,8 +4,8 @@
 //! Layer: language.
 //!
 //! - **Owns.** The one spelling of each delivery mode an ingestor writes — `NO ACK`,
-//!   `ACK SEQUENTIAL …` and `ACK PARALLEL MAX n …` — and the grammar of `INSTANCES`, with the
-//!   transport-partition form offered only beside the choices its entity requires for it,
+//!   `ACK SEQUENTIAL …` and `ACK PARALLEL MAX n …` — and the grammar of `INSTANCES`, with each
+//!   instancing form offered only beside the choices its entity requires for it,
 //!   `BATCH TIMEOUT`, `START AT`, the `RATE LIMIT` clauses that follow a delivery mode and the
 //!   quiesce bodies, which each connector's grammar composes into the subset its entity accepts.
 //! - **Depends on.** Shared Plexus grammar primitives and the delivery and quiesce vocabulary.
@@ -159,8 +159,8 @@ pub(super) fn optional_instances<'src, S: IngestorEntityModel>()
         .map(|instances| instances.unwrap_or(IngestorInstances::ONE))
 }
 
-/// What a statement chose before its `INSTANCES` clause, for the options its entity's
-/// transport-partition form can require.
+/// What a statement chose before its `INSTANCES` clause, for the options its entity's instancing
+/// forms can require.
 pub(super) trait ChosenBeforeInstances {
     /// The choice made for the declared option opened by `option`.
     fn chosen(&self, option: &str) -> Option<&'static str>;
@@ -182,12 +182,14 @@ where
 /// `INSTANCES …` after the choices `C` holds, where a source may leave it out, and one instance
 /// when it does.
 ///
-/// Beside choices that leave the entity's requirement for `INSTANCES PER TRANSPORT PARTITION`
-/// unmet, the clause reads a count alone, so completion never offers the form there. A form
-/// written there anyway is read through the shared phrase, and the clause is refused with the
-/// vocabulary's own refusal, which names what the entity requires and what the statement chose.
-/// `try_map_with` raises it where the clause starts and underlines the whole clause; it outranks
-/// the expectations the next clause has there.
+/// The clause offers each form whose requirement the choices meet: `INSTANCES PER TRANSPORT
+/// PARTITION` where the entity offers it, and a count where any count fits. One instance needs no
+/// choice, so the clause also offers a count where it would offer nothing else. Completion offers
+/// exactly those forms. A form written beside choices that leave its requirement unmet is still
+/// read, through the shared phrase or as a count, and the clause is refused with the vocabulary's
+/// own refusal, which names what the entity requires and what the statement chose; a count of one
+/// is read and kept beside every choice. `try_map_with` raises the refusal where the clause starts
+/// and underlines the whole clause; it outranks the expectations the next clause has there.
 pub(super) fn optional_instances_after<'src, S, C>()
 -> impl Parser<'src, &'src [Token], IngestorInstances, InstancesExtra<'src, C>> + Clone
 where
@@ -195,20 +197,31 @@ where
     C: ChosenBeforeInstances + 'src,
 {
     let form = custom::<_, _, _, InstancesExtra<'src, C>>(|input| {
-        let written = matches!(
-            input.peek_ref(),
+        let next = input.peek_ref();
+        let partition_written = matches!(
+            next,
             Some(Token::Word(Word::KnownWord {
                 iden: Identifier::Per,
                 ..
             }))
         );
-        let requires = S::KIND
-            .capabilities()
-            .instancing
-            .requires(IngestorInstances::PerTransportPartition);
-        let kept = ChoiceRequirement::all_met(requires, &|option| input.ctx().chosen(option));
-        if kept || written {
+        let count_written = matches!(next, Some(Token::NumberLiteral(_)));
+        let capability = S::KIND.capabilities().instancing;
+        let chosen = |option: &str| input.ctx().chosen(option);
+        let partition_offered = capability.permits(IngestorInstances::PerTransportPartition)
+            && ChoiceRequirement::all_met(
+                capability.requires(IngestorInstances::PerTransportPartition),
+                &chosen,
+            );
+        let count_offered = ChoiceRequirement::all_met(capability.competing_requires(), &chosen)
+            || !partition_offered;
+        let partition_read = partition_offered || partition_written;
+        let count_read = count_offered || count_written;
+        if partition_read && count_read {
             return input.parse(beside_choices(instances::<S>()));
+        }
+        if partition_read {
+            return input.parse(beside_choices(transport_partition_form()));
         }
         input.parse(beside_choices(instance_count()))
     });

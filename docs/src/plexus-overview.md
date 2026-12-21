@@ -1154,7 +1154,10 @@ an emitter buffered, retried or staged, rows a reorderer holds, records a correl
 partner, `REQUIRED WAIT` messages, payloads an ingestor retained, and messages a relay or a
 processor took in and had not passed on. The entity's share of each such message is released as
 done, as it is for a message that arrives after the drop: a source whose message the relay's other
-consumers delivered hears it acknowledged, and no error record is written. A processor's branch that
+consumers delivered hears it acknowledged, and no error record is written. That covers the batch an
+emitter or a reingestor is working on: its wait for required state, for one of its programs to run
+or for one of its error arms ends at the drop, and each message of the batch that has no outcome yet
+is released and counted like the rest. A processor's branch that
 is running a batch, a tick or a flush when the drop arrives throws that work away where it waits,
 without finishing it: whatever the work already passed on stays passed on, as does a window's
 confirmation of each row it already admitted, and the processor's share of each other message the
