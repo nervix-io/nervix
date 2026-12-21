@@ -401,6 +401,40 @@ sources = [
 ]
 
 [[operation]]
+id = "vault-metadata-provisioning-tls"
+indicator_unavailable = "Use the executed Vault handshakes and the applicable module-level operation evidence."
+outcome = "approved"
+owner = "Nervix offline metadata provisioning"
+parameters = [
+  "protocol",
+  "signature_scheme",
+  "negotiated_group",
+  "cipher_suite",
+  "endpoint_coverage",
+]
+reason = "Transit requests carry the metadata secret and the Vault token, so TLS must authenticate the declared server and protect both."
+scope = "The offline CLI's HTTPS exchanges with the declared Vault server for HashiCorp Vault Transit."
+service = "TLS authentication, key establishment and record protection"
+sources = [
+  "crates/storage-keys/src/provisioning/vault.rs",
+  "crates/storage-keys/src/provisioning/vault/transit.rs",
+  "crates/storage-keys/src/provisioning/outward.rs",
+  "crates/tls/src",
+  "Cargo.lock",
+]
+
+[[operation]]
+id = "vault-transit-wrap"
+outcome = "customer-managed"
+owner = "Customer HashiCorp Vault deployment"
+reason = "The operator chooses the Vault server, namespace, mount, token and provisioned key. The service applies aes256-gcm96 under that key."
+scope = "The Vault Transit datakey/plaintext, encrypt and decrypt operations for offline metadata provisioning."
+sources = [
+  "crates/storage-keys/src/provisioning/vault/transit.rs",
+  "docs/src/storage-keys.md",
+]
+
+[[operation]]
 id = "content-checks-and-cache-identities"
 outcome = "non-security"
 owner = "Nervix checksum classification register"

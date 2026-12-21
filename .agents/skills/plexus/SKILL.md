@@ -131,9 +131,9 @@ Deduplicator state shows the fields of the named key schema in schema order. The
 first-seen time, named `seen_at` or its first free numbered suffix when a key field already uses it.
 For inspections while partitions change, also read [Relay → Changing the partition count](../../../docs/src/relay.md#changing-the-partition-count)
 before interpreting a key's partition or retrying a raced inspection.
-For carried inference tensors, read [Runtime Nodes → Inspect Carried Inference State](../../../docs/src/processors.md#inspect-carried-inference-state)
-before selecting branches, paging STATE entries, interpreting checkpoint progress or deciding
-whether tensor values are visible. Use the shared typed inspection surface in native clients.
+For carried inference state, read [Runtime Nodes → Inspect Carried Inference State](../../../docs/src/processors.md#inspect-carried-inference-state)
+before selecting branches, paging `state` rows, interpreting checkpoint progress or deciding
+whether a state field's values are visible. Use the shared typed inspection surface in native clients.
 
 For sequence preparation, follow the
 [Generators walkthrough](../../../docs/src/quickstart-generators.md#shape-a-sequence-for-a-matrix).
@@ -239,18 +239,21 @@ reference lookup, placement members, contextual create actions, and transaction 
 Creation Coverage section for which form creates each statement.
 
 For materialized relay inspection, read [Relay → Inspect Materialized State](../../../docs/src/relay.md#inspect-materialized-state)
-for selector, LIMIT/AFTER and FORMAT clause order, typed rows, sensitivity and stale continuations.
-Use `DESCRIBE RELAY <relay>` for per-unit branch, row and byte counts.
-Before explaining a refusal, a count or a continuation of any `SHOW ... STATE` read, read
+for required table name (`record`), `WHERE` filtering over `partition` (`U32`), `branch.<field>`,
+and `state.<column>`, `LIMIT/AFTER` and `FORMAT` clause order, typed flat-table rows, sensitivity
+and stale continuations. Use `DESCRIBE RELAY <relay>` for per-unit branch, row, byte and resident
+memory counts.
+Before explaining a refusal (including `unknown_table`, `unknown_column`, `invalid_condition`), a
+count or a continuation of any `SHOW ... STATE` read, read
 [State Inspection](../../../docs/src/state-inspection.md) for how the read is answered. A
 continuation is sealed: pass it back verbatim, never decode or build one, and expect
 `stale_continuation` after `ROTATE CONTINUATION SECRET;`, which [State Inspection →
 Continuations](../../../docs/src/state-inspection.md#continuations) describes.
-For the rows a reorderer holds or a correlator's pending records, read
-[Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows) and
-[Inspect Pending Records](../../../docs/src/processors.md#inspect-pending-records); they take the
-same clauses and envelope. Read the CLI chapter for one-shot JSON output; programs consume
-`CommandOutcome.state` directly.
+For stateful processor tables (`keys`, `pending`, `left`/`right`, `rows`/`header`/`accumulators`,
+`header`/`state`), read [Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows)
+and sibling inspection sections; all six non-WASM statements use `STATE <table> [WHERE <condition>]`
+and reject `FOR` clauses (only `SHOW WASM PROCESSOR` and `RESET WASM PROCESSOR` use `FOR`). Read
+the CLI chapter for one-shot JSON output; programs consume `CommandOutcome.state` directly.
 
 For Model, domain, logical resource and user metadata, read [Entity Labels](../../../docs/src/entity-labels.md)
 for supported targets, limits, staged resource and Model reads, and administrative admission.
@@ -285,7 +288,8 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   processors and generators. Its owner is internal and has no public placement line.
   Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
   progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
-  `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
+  `INSTANCES` too: a count of competing readers (above one, a Pulsar subscription needs
+  `TYPE SHARED` or `KEY_SHARED`), or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
   `PER TRANSPORT PARTITION`, which deals the topic's partitions among one reader per parametrizer
   partition. NATS, RabbitMQ, SQS, MQTT and Redis have no transport partitions: `NATS SUBJECT`,
   `RABBITMQ QUEUE`, `SQS QUEUE` and `MQTT TOPIC` take a count, while `REDIS PUBSUB` and
@@ -307,15 +311,23 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
 - Every `CREATE INFERENCER` needs `WORKING MEMORY RELEASED` or `WORKING MEMORY RETAINED` right after
   `FILE`; there is no default. Read `Runtime Nodes` → `Inferencer` → `Working memory` before
   choosing: prefer `RELEASED`, and choose `RETAINED` only for a measured model of many small
-  operations, since it keeps working memory per branch that no budget counts.
-- For inference with model-carried state, read `Runtime Nodes` → `Inferencer` → `State tensors`
-  and `Shutdown And Recovery` → `What Survives` before choosing port bindings, initialization,
-  branch isolation or recovery guarantees, and `Inferencer State And Recovery` → `Guarantees And
-  Limits` before promising what a restart, an owner loss or a handoff keeps. Check the
+  operations, since it keeps working memory per branch that no budget limits. Every branch loads its
+  own copy of the model: `DESCRIBE INFERENCER <name>;` reports `sessions` and `session bytes`, and
+  `Capacity Planning` → `What A Model Session Holds` says what they cover.
+- For inference with model-carried state, read `Runtime Nodes` → `Inferencer` → `Carried state`
+  and `Shutdown And Recovery` → `What Survives` before choosing the state schema, `INITIALIZE`
+  values, `state.<field>` input bindings, `SAVE` outputs, branch isolation or recovery guarantees.
+  Name the state with an internal schema of required `F32` or fixed-size `ARRAY` of `F32` fields;
+  `INITIALIZE` and `SAVE` each set every field exactly once, a `state.<field>` binding is a whole
+  `INPUTS` value, and a `SAVE` output is a quoted model port with its tensor type, never an
+  expression, never listed in `OUTPUT SCHEMA` and never readable by routes. Change the state schema
+  and its inferencer together in one transaction. Read `Inferencer State And Recovery` →
+  `Guarantees And Limits` before promising what a restart, an owner loss or a handoff keeps. Check the
   snapshot-section bound and branch retention; distinguish a completed graceful stop from recovery
   of the last periodic snapshot.
-  Use `DESCRIBE INFERENCER <name>;` to check the pinned model, tensor declarations, static bytes
-  per branch and per-unit state progress. Read `Metrics And Observability` → `Inferencer state`
+  Use `DESCRIBE INFERENCER <name>;` to check the pinned model, tensor declarations, each state
+  field's initialization, reading input and saved output, static bytes per branch and per-unit
+  state progress. Read `Metrics And Observability` → `Inferencer state`
   before interpreting state bytes, initialization counters or branch-local revision summaries.
 - Placement: latency-critical or heavy corridors, colocation enforcement, rule precedence,
   whether ordinary scheduler heuristics should remain neutral, and the cluster nodes, by tag or
@@ -423,14 +435,14 @@ Build configuration in dependency order:
 8. Commit the graph, inspect it, and start the active domain only when prerequisites exist.
 
 For backup recovery, `RESTORE ... FROM '<file>' RESUME` (CLI `--resume`) installs compatible
-materialized relay rows, deduplicator keys, windows and inferencer tensors on owners and replicas,
+materialized relay rows, deduplicator keys, windows and inferencer state on owners and replicas,
 then makes the domain running at its archived start generation and latest start point. Paced recovery retains the
 wall/logical mapping and time rate verbatim and projects downtime under a newly selected clock
 authority. The default restore leaves the domain stopped; a normal `START` advances the generation
 and clears materialized state while preserving compatible WASM state, source offsets, branch
-lifecycle, deduplicator keys, windows and inferencer tensors. For model-carried state and either
+lifecycle, deduplicator keys, windows and inferencer state. For model-carried state and either
 `WITHOUT STATE` option, read `Backup And Restore` → `Archive Format` and `Runtime Nodes` →
-`Inferencer` → `State tensors` before promising recovery. `RESUME` precedes the user policy and
+`Inferencer` → `Carried state` before promising recovery. `RESUME` precedes the user policy and
 `DRY RUN`; the dry run reports the planned status and generation. Read
 [Backup And Restore](https://docs.nervix.io/backup-and-restore.html) for format and memory limits.
 
@@ -703,6 +715,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     `BOOL`, and expect a float out of range, untrimmed text and `t`/`yes` booleans to fail. The error
     shows the value unless the operand reads a sensitive field.
     See [Conversions](../../../docs/src/filter-map-functions.md#conversions);
+  - `SUM`, `AVG`, `sum`, and `mean` return the type of the field they fill, or the type written
+    after the name in a filter, an operand, or an argument (`SUM::<I64>(input.small) > 1000`). A
+    sum of integers returns any integer type, a sum of floats and an average `F32` or `F64`; any
+    other type is reached with `CAST`. See [Result Types Of
+    Totals](../../../docs/src/filter-map-functions.md#result-types-of-totals);
   - a field, call, or `SET`/`INHERIT` target named like a reserved word (`end`, `from`, `in`, `all`,
     `null`, ...) is written between backticks where it stands bare (`` `end` = input.end ``), while
     `input.end` and `udf::case(...)` need none; a statement keyword such as `to`, `on`, or `by` is an
@@ -835,7 +852,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `REQUIRE COLOCATION` only for a hard same-cluster-node constraint; `PREFER COLOCATION` and
   `SUGGEST SEPARATION` are soft, `NEUTRAL` leaves scheduler heuristics active, and no hard
   separation policy exists. Lower `RANK` values are stronger, unranked rules are the weakest rule
-  tier, and equal-rank different-policy claims conflict.
+  tier, and equal-rank different-policy claims conflict. A route from error arms to an error relay
+  is no placement hop: no rule covers it, a domain-wide rule included, and no corridor runs through
+  it. A hop's class follows from the declarations alone, so `PARTITIONS INHERITED` counts as
+  several partitions before and after its count is observed.
 - For partitioned processors and generators, read [Processors → Partitioned processing](../../../docs/src/processors.md#partitioned-processing)
   and [Placement Policies](../../../docs/src/placement.md). Verify the owner and replicas of every
   unit with `SHOW CLUSTER STATUS` or the node's `DESCRIBE`; size branch retention and buffering for

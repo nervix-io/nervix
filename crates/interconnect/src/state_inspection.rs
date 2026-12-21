@@ -14,9 +14,10 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeIdentity, DomainName, NodeRef, ProcessorStateSection,
-    RelayName, SchemaField, SchemaFingerprint, StateInspectionBranchSelection,
-    StateInspectionCounts, StateInspectionOrigin, StateInspectionRejection, Unit,
+    BranchKeyFingerprint, ClusterNodeIdentity, DomainName, Expression, NodeRef,
+    ProcessorStateSection, RelayName, SchemaField, SchemaFingerprint,
+    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionOrigin,
+    StateInspectionRejection, Unit,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -73,6 +74,8 @@ pub struct ReadMaterializedStatePage {
     pub control_revision: u64,
     pub schema: SchemaFingerprint,
     pub selection: StateInspectionBranchSelection,
+    /// Optional structured `WHERE` predicate evaluated on the owning node over Arrow batches.
+    pub where_clause: Option<Expression>,
     pub after: Option<(Option<BranchKeyFingerprint>, u64)>,
     pub max_rows: u64,
     pub max_bytes: u64,
@@ -97,6 +100,10 @@ pub struct MaterializedStatePageDescriptor {
     pub offset: u64,
     pub last_branch: Option<BranchKeyFingerprint>,
     pub more: bool,
+    /// For filtered reads, the zero-based examined-row index of each returned record in order so
+    /// the coordinator can compute an exact resume offset if it stops before consuming the whole
+    /// page. Empty for unfiltered reads, where examined indices are contiguous from `start`.
+    pub examined_offsets: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
@@ -145,6 +152,11 @@ pub struct ReadProcessorStatePage {
     pub control_revision: u64,
     pub schema: SchemaFingerprint,
     pub selection: StateInspectionBranchSelection,
+    /// The single state table requested by `SHOW … STATE <table>`, or `None` for unfiltered
+    /// whole-processor `DESCRIBE` count reads (`max_rows == 0`).
+    pub table: Option<ProcessorStateSection>,
+    /// Optional structured `WHERE` predicate evaluated on the owning node over Arrow batches.
+    pub where_clause: Option<Expression>,
     /// During a partition transition, request the complete selected branch catalog and omit
     /// copies whose authoritative publication the coordinator selected in another unit.
     /// Absent for ordinary reads, which require no catalog or additional selection work.
@@ -190,6 +202,10 @@ pub struct ProcessorStatePageDescriptor {
     pub more: bool,
     pub runs: Vec<ProcessorStateRunTransfer>,
     pub sections: Vec<ProcessorStateSectionTransfer>,
+    /// For filtered reads, the zero-based examined-row index of each returned row in order so the
+    /// coordinator can compute an exact resume offset if it stops before consuming the whole page.
+    /// Empty for unfiltered reads, where examined indices are contiguous from `start`.
+    pub examined_offsets: Vec<u64>,
 }
 
 /// Consecutive returned rows of one section and one branch, or of the unparametrized state.
@@ -239,11 +255,14 @@ mod tests {
 
     /// A rejection a processor page reply can carry.
     fn rejection(choice: u8) -> StateInspectionRejection {
-        match choice % 4 {
+        match choice % 7 {
             0 => StateInspectionRejection::Deadline,
             1 => StateInspectionRejection::StaleContinuation,
             2 => StateInspectionRejection::OwnerUnavailable,
-            _ => StateInspectionRejection::NotReady,
+            3 => StateInspectionRejection::NotReady,
+            4 => StateInspectionRejection::UnknownTable,
+            5 => StateInspectionRejection::UnknownColumn,
+            _ => StateInspectionRejection::InvalidCondition,
         }
     }
 
@@ -329,6 +348,35 @@ mod tests {
                         _ => StateInspectionBranchSelection::Branch(branch),
                     }
                 };
+                let table = if arbitrary.entropy().flag() {
+                    Some(match kind {
+                        ModelKind::Reorderer => ProcessorStateSection::Pending,
+                        ModelKind::Correlator => {
+                            if arbitrary.entropy().flag() {
+                                ProcessorStateSection::Left
+                            } else {
+                                ProcessorStateSection::Right
+                            }
+                        }
+                        ModelKind::Deduplicator => ProcessorStateSection::Keys,
+                        ModelKind::WindowProcessor => match arbitrary.entropy().byte() % 3 {
+                            0 => ProcessorStateSection::Rows,
+                            1 => ProcessorStateSection::Header,
+                            _ => ProcessorStateSection::Accumulators,
+                        },
+                        ModelKind::Inferencer => {
+                            if arbitrary.entropy().flag() {
+                                ProcessorStateSection::Header
+                            } else {
+                                ProcessorStateSection::State
+                            }
+                        }
+                        _ => unreachable!("the generated kind is a state-inspected processor"),
+                    })
+                } else {
+                    None
+                };
+                let where_clause = arbitrary.entropy().flag().then(|| arbitrary.expression());
                 let request = ReadProcessorStatePage {
                     partition_exclusions,
                     domain: arbitrary.name(),
@@ -339,6 +387,8 @@ mod tests {
                         arbitrary.entropy().byte()
                     })),
                     selection,
+                    table,
+                    where_clause,
                     after,
                     max_rows: u64::from(arbitrary.entropy().byte()),
                     max_bytes: u32::from_le_bytes(std::array::from_fn(|_| {
@@ -368,11 +418,7 @@ mod tests {
                             ProcessorStateSection::Accumulators,
                         ],
                         ModelKind::Inferencer => {
-                            let mut sections = vec![ProcessorStateSection::Header];
-                            for index in 0..=u32::from(arbitrary.entropy().byte() % 8) {
-                                sections.push(ProcessorStateSection::Tensor(index));
-                            }
-                            sections
+                            vec![ProcessorStateSection::Header, ProcessorStateSection::State]
                         }
                         _ => unreachable!("the generated kind is a state-inspected processor"),
                     };
@@ -445,6 +491,11 @@ mod tests {
                         more: arbitrary.entropy().flag(),
                         runs,
                         sections: transfers,
+                        examined_offsets: if request.where_clause.is_some() {
+                            (0..u64::from(arbitrary.entropy().byte() % 4)).collect()
+                        } else {
+                            Vec::new()
+                        },
                     })
                 };
                 runtime.block_on(async {
@@ -473,6 +524,7 @@ mod tests {
                     arbitrary.name(),
                     ClusterNodeIncarnation::new(arbitrary.positive_u64().get()),
                 );
+                let where_clause = arbitrary.entropy().flag().then(|| arbitrary.expression());
                 let request = ReadMaterializedStatePage {
                     domain: arbitrary.name(),
                     relay: arbitrary.name(),
@@ -486,6 +538,7 @@ mod tests {
                         1 => StateInspectionBranchSelection::Unparametrized,
                         _ => StateInspectionBranchSelection::Branch(branch),
                     },
+                    where_clause,
                     after: arbitrary
                         .entropy()
                         .flag()
@@ -528,6 +581,11 @@ mod tests {
                             offset: start + returned,
                             last_branch: Some(branch),
                             more: remaining != 0,
+                            examined_offsets: if request.where_clause.is_some() {
+                                (start..start + returned).collect()
+                            } else {
+                                Vec::new()
+                            },
                         },
                         body: (returned != 0).then(|| {
                             let identity = StatePageBody {
@@ -603,6 +661,73 @@ mod tests {
                             .await
                             .assured("descriptor decodes");
                     assert_eq!(decoded, reply);
+                });
+            });
+    }
+
+    #[test]
+    fn bolero_malformed_inspection_page_messages_fail_typed() {
+        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("ordinary fixture runtime");
+        bolero::check!()
+            .with_iterations(256)
+            .with_max_len(1024)
+            .for_each(|bytes: &[u8]| {
+                let Some((selector, payload)) = bytes.split_first() else {
+                    return;
+                };
+                let payload = payload.to_vec();
+                runtime.block_on(async {
+                    let executor = Executor::default();
+                    let class = PoolClass::Bulk;
+                    match selector % 4 {
+                        0 => {
+                            if let Ok((decoded, _)) = ReadMaterializedStatePage::decode_rkyv(
+                                executor.clone(),
+                                class,
+                                payload,
+                            )
+                            .await
+                            {
+                                assert_round_trip(&executor, decoded).await;
+                            }
+                        }
+                        1 => {
+                            if let Ok((decoded, _)) = MaterializedStatePageReply::decode_rkyv(
+                                executor.clone(),
+                                class,
+                                payload,
+                            )
+                            .await
+                            {
+                                assert_round_trip(&executor, decoded).await;
+                            }
+                        }
+                        2 => {
+                            if let Ok((decoded, _)) = ReadProcessorStatePage::decode_rkyv(
+                                executor.clone(),
+                                class,
+                                payload,
+                            )
+                            .await
+                            {
+                                assert_round_trip(&executor, decoded).await;
+                            }
+                        }
+                        _ => {
+                            if let Ok((decoded, _)) = ProcessorStatePageReply::decode_rkyv(
+                                executor.clone(),
+                                class,
+                                payload,
+                            )
+                            .await
+                            {
+                                assert_round_trip(&executor, decoded).await;
+                            }
+                        }
+                    }
                 });
             });
     }

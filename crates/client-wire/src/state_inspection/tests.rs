@@ -386,7 +386,7 @@ fn a_cut_wasm_read_keeps_its_completed_records_and_typed_refusal() {
     }
     let refusal = StateInspection {
         entity: state.entity,
-        result: StateInspectionResult::Rejected(StateInspectionRejection::Deadline),
+        result: StateInspectionResult::Rejected(StateInspectionRejection::Deadline.into()),
     };
     let mut terminal = command_outcome(CommandDisposition::Failed);
     terminal.statements.clear();
@@ -691,7 +691,7 @@ fn embedded_frames_share_the_verified_reply_and_survive_its_release() {
 fn every_current_stage_and_refusal_has_a_lossless_wire_variant() {
     for &reason in codec::ALL_STATE_INSPECTION_REJECTIONS {
         let mut state = inspection(1);
-        state.result = StateInspectionResult::Rejected(reason);
+        state.result = StateInspectionResult::Rejected(StateInspectionRefusal::new(reason));
         let original = outcome(state);
         assert_eq!(
             round_trip_reply(&Reply {
@@ -702,6 +702,7 @@ fn every_current_stage_and_refusal_has_a_lossless_wire_variant() {
             ReplyBody::Command(Box::new(original))
         );
     }
+    assert_eq!(codec::ALL_STATE_TABLE_COLUMN_SCOPES.len(), 3);
     for &stage in codec::ALL_STATE_INSPECTION_STAGES {
         let mut state = inspection(1);
         let StateInspectionResult::Page(page) = &mut state.result else {
@@ -738,35 +739,54 @@ fn bolero_state_inspection_envelope_round_trips() {
                     arbitrary.name::<nervix_models::RelayName>(),
                 )),
             };
-            if arbitrary.entropy().flag() {
-                let reason = codec::ALL_STATE_INSPECTION_REJECTIONS[arbitrary.entropy().index(
-                    std::num::NonZeroUsize::new(codec::ALL_STATE_INSPECTION_REJECTIONS.len())
-                        .assured("the rejection catalog is nonempty"),
-                )];
-                state.result = StateInspectionResult::Rejected(reason);
-            } else {
-                let StateInspectionResult::Page(page) = &mut state.result else {
-                    panic!("the fixture is a page");
-                };
-                page.continuation = arbitrary
-                    .entropy()
-                    .flag()
-                    .then(|| arbitrary.non_empty_string());
-                page.counts.resident_memory = arbitrary.resident_state_memory();
-                let unit = &mut page.units[0];
-                unit.counts.resident_memory = page.counts.resident_memory;
-                unit.owner = arbitrary.name();
-                unit.origin.node = ClusterNodeIdentity::new(
-                    unit.owner.clone(),
-                    ClusterNodeIncarnation::new(arbitrary.positive_u64().get()),
-                );
-                unit.origin.fingerprint = std::array::from_fn(|_| arbitrary.entropy().byte());
-                unit.origin.generation = arbitrary.positive_u64().get();
-                unit.origin.revision = arbitrary.positive_u64().get();
-                unit.origin.stage = codec::ALL_STATE_INSPECTION_STAGES[arbitrary.entropy().index(
-                    std::num::NonZeroUsize::new(codec::ALL_STATE_INSPECTION_STAGES.len())
-                        .assured("the stage catalog is nonempty"),
-                )];
+            match arbitrary.entropy().byte() % 3 {
+                0 => {
+                    let reason = codec::ALL_STATE_INSPECTION_REJECTIONS[arbitrary.entropy().index(
+                        std::num::NonZeroUsize::new(codec::ALL_STATE_INSPECTION_REJECTIONS.len())
+                            .assured("the rejection catalog is nonempty"),
+                    )];
+                    let detail = arbitrary
+                        .entropy()
+                        .flag()
+                        .then(|| arbitrary.non_empty_string());
+                    state.result =
+                        StateInspectionResult::Rejected(StateInspectionRefusal { reason, detail });
+                }
+                1 => {
+                    state = state_table_inspection(
+                        arbitrary.entropy().flag(),
+                        arbitrary.positive_u64().get(),
+                        arbitrary
+                            .entropy()
+                            .flag()
+                            .then(|| arbitrary.non_empty_string()),
+                    );
+                }
+                _ => {
+                    let StateInspectionResult::Page(page) = &mut state.result else {
+                        panic!("the fixture is a page");
+                    };
+                    page.continuation = arbitrary
+                        .entropy()
+                        .flag()
+                        .then(|| arbitrary.non_empty_string());
+                    page.counts.resident_memory = arbitrary.resident_state_memory();
+                    let unit = &mut page.units[0];
+                    unit.counts.resident_memory = page.counts.resident_memory;
+                    unit.owner = arbitrary.name();
+                    unit.origin.node = ClusterNodeIdentity::new(
+                        unit.owner.clone(),
+                        ClusterNodeIncarnation::new(arbitrary.positive_u64().get()),
+                    );
+                    unit.origin.fingerprint = std::array::from_fn(|_| arbitrary.entropy().byte());
+                    unit.origin.generation = arbitrary.positive_u64().get();
+                    unit.origin.revision = arbitrary.positive_u64().get();
+                    unit.origin.stage =
+                        codec::ALL_STATE_INSPECTION_STAGES[arbitrary.entropy().index(
+                            std::num::NonZeroUsize::new(codec::ALL_STATE_INSPECTION_STAGES.len())
+                                .assured("the stage catalog is nonempty"),
+                        )];
+                }
             }
             let original = outcome(state);
             let decoded = round_trip_reply(&Reply {
@@ -1563,4 +1583,196 @@ fn a_checkpoint_without_a_durability_boundary_renders_its_replica_counts_as_unkn
                 .to_string()
         ]
     );
+}
+
+pub(crate) fn state_table_inspection(
+    parametrized: bool,
+    value: u64,
+    continuation: Option<String>,
+) -> StateInspection {
+    let limits = SessionLimits::DEFAULT;
+    let mut columns = Vec::new();
+    if parametrized {
+        columns.push(StateTableColumn::partition());
+        columns.push(StateTableColumn {
+            scope: StateTableColumnScope::Branch,
+            field: SchemaField {
+                name: name("id"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: false,
+            },
+        });
+        columns.push(StateTableColumn {
+            scope: StateTableColumnScope::Branch,
+            field: SchemaField {
+                name: name("secret"),
+                ty: ParseAsType::String,
+                optional: false,
+                sensitive: true,
+            },
+        });
+    }
+    columns.push(StateTableColumn {
+        scope: StateTableColumnScope::State,
+        field: SchemaField {
+            name: name("id"),
+            ty: ParseAsType::U64,
+            optional: false,
+            sensitive: false,
+        },
+    });
+    columns.push(StateTableColumn {
+        scope: StateTableColumnScope::State,
+        field: SchemaField {
+            name: name("seen_at"),
+            ty: ParseAsType::Datetime,
+            optional: false,
+            sensitive: false,
+        },
+    });
+
+    let mut encoder = StateRowsEncoder::unparametrized(&limits);
+    encoder
+        .push_row(|writer| {
+            if parametrized {
+                writer.push_u32(2)?;
+                writer.push_string("acct-1")?;
+                writer.push_redacted()?;
+            }
+            writer.push_u64(value)?;
+            writer.push_datetime(Timestamp::from_unix_nanos(1_700_000_000_000_000_000))
+        })
+        .assured("flat state table row encodes");
+    let frame = encoder
+        .finish(&limits)
+        .assured("flat state table frame finishes");
+    StateInspection {
+        entity: StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
+            name("billing"),
+            ModelKind::Deduplicator,
+            name::<nervix_models::DeduplicatorName>("seen"),
+        )),
+        result: StateInspectionResult::Table(StateTablePage {
+            table: name("keys"),
+            columns,
+            frames: vec![frame],
+            rows: 1,
+            continuation,
+        }),
+    }
+}
+
+#[test]
+fn state_table_page_round_trips_and_renders_scoped_columns() {
+    let state = state_table_inspection(true, 42, Some("next-token".to_string()));
+    let original = outcome(state.clone());
+    let decoded = round_trip_reply(&Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(original.clone())),
+    });
+    assert_eq!(decoded.body, ReplyBody::Command(Box::new(original)));
+
+    let text = state
+        .display_text()
+        .assured("flat state table renders text");
+    assert!(text.contains("table: keys\n"));
+    assert!(text.contains("rows: 1\n"));
+    assert!(text.contains("\"partition\":2"));
+    assert!(text.contains("\"branch.id\":\"acct-1\""));
+    assert!(text.contains("\"branch.secret\":\"<masked>\""));
+    assert!(text.contains("\"state.id\":42"));
+    assert!(text.contains("continuation: next-token\n"));
+
+    let json: serde_json::Value =
+        serde_json::from_str(&state.to_json()).assured("flat state table renders valid JSON");
+    assert_eq!(json["outcome"], "table");
+    assert_eq!(json["table"], "keys");
+    assert_eq!(json["rows"], 1);
+    assert_eq!(json["columns"][0]["scope"], "partition");
+    assert_eq!(json["columns"][0]["display_name"], "partition");
+    assert_eq!(json["columns"][1]["scope"], "branch");
+    assert_eq!(json["columns"][1]["name"], "id");
+    assert_eq!(json["columns"][1]["display_name"], "branch.id");
+    assert_eq!(json["columns"][3]["scope"], "state");
+    assert_eq!(json["columns"][3]["name"], "id");
+    assert_eq!(json["columns"][3]["display_name"], "state.id");
+}
+
+#[test]
+fn state_inspection_refusal_with_detail_round_trips_and_renders() {
+    let refusal = StateInspection {
+        entity: StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
+            name("billing"),
+            ModelKind::Deduplicator,
+            name::<nervix_models::DeduplicatorName>("seen"),
+        )),
+        result: StateInspectionResult::Rejected(StateInspectionRefusal::with_detail(
+            StateInspectionRejection::UnknownTable,
+            "unknown table 'bogus'; available tables: keys",
+        )),
+    };
+    let original = outcome(refusal.clone());
+    let decoded = round_trip_reply(&Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(original.clone())),
+    });
+    assert_eq!(decoded.body, ReplyBody::Command(Box::new(original)));
+    let text = refusal.display_text().assured("refusal renders text");
+    assert!(text.contains(
+        "inspection refused: unknown_table: unknown table 'bogus'; available tables: keys\n"
+    ));
+    let json: serde_json::Value =
+        serde_json::from_str(&refusal.to_json()).assured("refusal renders JSON");
+    assert_eq!(json["outcome"], "rejected");
+    assert_eq!(json["rejection"], "unknown_table");
+    assert_eq!(
+        json["detail"],
+        "unknown table 'bogus'; available tables: keys"
+    );
+}
+
+#[test]
+fn bolero_malformed_state_table_frames_fail_typed() {
+    let valid_reply = Reply {
+        request_id: request(1),
+        body: ReplyBody::Command(Box::new(outcome(state_table_inspection(
+            true,
+            7,
+            Some("c".to_string()),
+        )))),
+    };
+    let ReplyDelivery::Frame(encoded) = valid_reply
+        .encode(&SessionLimits::DEFAULT)
+        .assured("valid state table frame encodes")
+    else {
+        panic!("expected single frame");
+    };
+    let seed = encoded.into_bytes();
+
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(1024)
+        .for_each(|bytes: &[u8]| {
+            let limits = SessionLimits::DEFAULT;
+            let raw = if bytes.is_empty() {
+                bytes::Bytes::new()
+            } else if bytes[0] & 1 == 0 {
+                // Mutate a valid state-table frame at arbitrary offsets.
+                let mut mutated = seed.to_vec();
+                let len = mutated.len();
+                for chunk in bytes[1..].chunks(2) {
+                    if chunk.len() == 2 && len > 0 {
+                        let offset = usize::from(chunk[0]) % len;
+                        mutated[offset] ^= chunk[1].max(1);
+                    }
+                }
+                bytes::Bytes::from(mutated)
+            } else {
+                bytes::Bytes::copy_from_slice(bytes)
+            };
+            if let Ok(verified) = VerifiedFrame::<ServerFrame>::verify(raw, &limits) {
+                let _ = ServerMessage::decode(&verified);
+            }
+        });
 }

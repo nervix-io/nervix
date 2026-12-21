@@ -67,6 +67,7 @@ impl ConfigurationReferences {
     fn name_accessed_relays(&mut self, model: &Model) {
         let RelayAccess {
             record_inputs,
+            acknowledgement: _,
             state_reads,
             writes,
         } = model.relay_access();

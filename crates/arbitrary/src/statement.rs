@@ -344,9 +344,6 @@ impl Arbitrary<'_> {
             nervix_models::ClusterParameterChange::OwnershipHandoffPollInterval(
                 std::time::Duration::from_millis(self.entropy.between(1..=1000)),
             ),
-            nervix_models::ClusterParameterChange::DomainDrainPollInterval(
-                std::time::Duration::from_millis(self.entropy.between(1..=1000)),
-            ),
             nervix_models::ClusterParameterChange::RuntimeReadinessPropagationBound(
                 std::time::Duration::from_millis(self.entropy.between(1..=1000)),
             ),
@@ -882,12 +879,14 @@ impl Arbitrary<'_> {
             StatementVariant::ShowPlacements => Statement::ShowPlacements(ShowPlacements),
             StatementVariant::ShowRelayMaterializedState => {
                 let relay = self.name();
-                let clauses = self.state_inspection_clauses();
+                let (table, where_clause, page, format) =
+                    self.state_table_clauses(nervix_models::ModelKind::Relay);
                 Statement::ShowRelayMaterializedState(ShowRelayMaterializedState {
                     relay,
-                    selection: clauses.selection,
-                    page: clauses.page,
-                    format: clauses.format,
+                    table,
+                    where_clause,
+                    page,
+                    format,
                 })
             }
             StatementVariant::ShowProcessorState => {
@@ -898,12 +897,14 @@ impl Arbitrary<'_> {
                     3 => StateInspectedProcessor::WindowProcessor(self.name()),
                     _ => StateInspectedProcessor::Inferencer(self.name()),
                 };
-                let clauses = self.state_inspection_clauses();
+                let (table, where_clause, page, format) =
+                    self.state_table_clauses(processor.model_kind());
                 Statement::ShowProcessorState(ShowProcessorState {
                     processor,
-                    selection: clauses.selection,
-                    page: clauses.page,
-                    format: clauses.format,
+                    table,
+                    where_clause,
+                    page,
+                    format,
                 })
             }
             StatementVariant::ShowWasmProcessorState => {
@@ -1021,6 +1022,7 @@ impl Arbitrary<'_> {
                     arguments: vec![Expression::Literal(Literal::String(
                         self.non_empty_string(),
                     ))],
+                    result_type: None,
                 }),
                 right: Box::new(Expression::Literal(Literal::String(
                     self.non_empty_string(),
@@ -1035,6 +1037,84 @@ impl Arbitrary<'_> {
             0 => NodePolicy::Require(self.node_selector()),
             1 => NodePolicy::Prefer(self.node_selector()),
             _ => NodePolicy::Any,
+        }
+    }
+
+    /// A non-reserved state table name and clauses for `SHOW ... STATE <table> [WHERE ...]`.
+    fn state_table_clauses(
+        &mut self,
+        kind: nervix_models::ModelKind,
+    ) -> (
+        FieldName,
+        Option<Expression>,
+        Option<nervix_models::StateInspectionPageRequest>,
+        InspectionFormat,
+    ) {
+        let offered = nervix_models::fixed_state_tables(kind);
+        let table = if !offered.is_empty() && self.entropy.flag() {
+            let pick = usize::from(self.entropy.byte()) % offered.len();
+            FieldName::parse(offered[pick]).assured("offered state table names are valid")
+        } else {
+            let candidate: FieldName = self.name();
+            if ["for", "where", "limit", "after", "format"]
+                .iter()
+                .any(|reserved| candidate.as_str().eq_ignore_ascii_case(reserved))
+            {
+                FieldName::parse("custom_table").assured("fixed fallback table name")
+            } else {
+                candidate
+            }
+        };
+        let where_clause = self.entropy.flag().then(|| self.state_table_condition());
+        let page = if self.entropy.flag() {
+            Some(nervix_models::StateInspectionPageRequest {
+                limit: self.positive_u64(),
+                after: self.entropy.flag().then(|| self.non_empty_string()),
+            })
+        } else {
+            None
+        };
+        let format = if self.entropy.flag() {
+            InspectionFormat::Text
+        } else {
+            InspectionFormat::Json
+        };
+        (table, where_clause, page, format)
+    }
+
+    /// A condition over the three state-table scopes (`partition`, `branch.`, `state.`).
+    fn state_table_condition(&mut self) -> Expression {
+        match self.entropy.byte() % 4 {
+            0 => Expression::Binary {
+                operator: BinaryOperator::Equal,
+                left: Box::new(Expression::Field(FieldReference::bare(
+                    FieldName::parse("partition").assured("partition is a valid field name"),
+                ))),
+                right: Box::new(Expression::Literal(Literal::I64(i64::from(
+                    self.entropy.byte(),
+                )))),
+            },
+            1 => Expression::Binary {
+                operator: BinaryOperator::Equal,
+                left: Box::new(Expression::Field(FieldReference::scoped(
+                    FieldScope::Branch,
+                    self.expression_name(),
+                ))),
+                right: Box::new(Expression::Literal(Literal::String(
+                    self.non_empty_string(),
+                ))),
+            },
+            2 => Expression::Binary {
+                operator: BinaryOperator::GreaterThan,
+                left: Box::new(Expression::Field(FieldReference::scoped(
+                    FieldScope::State,
+                    self.expression_name(),
+                ))),
+                right: Box::new(Expression::Literal(Literal::I64(i64::from(
+                    self.entropy.byte(),
+                )))),
+            },
+            _ => self.expression(),
         }
     }
 

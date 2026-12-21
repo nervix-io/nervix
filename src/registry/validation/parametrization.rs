@@ -1341,6 +1341,7 @@ mod tests {
         let relay_index = graph.add_node(ActiveNode {
             ingestor_units: None,
             emitter_units: None,
+            declared_units: crate::registry::unit_placement::DeclaredUnits::One,
             identifier: named("events"),
             kind: ModelKind::Relay,
             config: Arc::new(relay("events", "event_schema")),

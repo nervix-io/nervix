@@ -267,8 +267,12 @@ mod held_batches;
 mod held_rows_journal;
 mod inferencer;
 mod inferencer_admission;
+#[cfg(test)]
+pub(crate) use inferencer::OnnxEnvironmentError;
 pub use inferencer::OnnxRuntimeTelemetry;
-pub(crate) use inferencer::{onnx_runtime_library_path, probe_onnx_runtime};
+#[cfg(any(test, feature = "benchmarks"))]
+pub(crate) use inferencer::loaded_onnx_environment;
+pub(crate) use inferencer::{OnnxRuntimeLoad, load_onnx_runtime};
 mod inferencer_archive;
 #[cfg(any(test, feature = "benchmarks"))]
 #[doc(hidden)]
@@ -322,6 +326,7 @@ pub mod native_checkpoint_inspection;
 )]
 mod native_checkpoint_properties;
 mod node;
+mod node_drop;
 mod node_settings;
 mod observability;
 mod ownership_handoff_error;
@@ -389,6 +394,7 @@ mod schedule_apply;
 mod snapshot_staging;
 pub(crate) mod state_inspection_exchange;
 mod state_inspection_read;
+pub(crate) mod state_table_filter;
 mod swap_stops;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
@@ -439,9 +445,8 @@ use branch_lru_state::{
 };
 use branch_runtime::{
     BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedBatchWaitContext,
-    MaterializedDomainHandles, ParkedMaterializedBatch, PendingMaterializedBatch, RouteStop,
-    branch_lru_placement, flush_branch_junction, persist_branch_lru_snapshot,
-    publish_branch_lru_snapshot,
+    MaterializedDomainHandles, PendingMaterializedBatch, RouteStop, branch_lru_placement,
+    flush_branch_junction, persist_branch_lru_snapshot, publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
 #[cfg(test)]
@@ -545,8 +550,9 @@ pub(in crate::runtime) use events::RuntimeEvents;
 use filter_map::{
     ExecutedFilterMap, FilterMapBatchInputs, FilterMapOutcomeInputs, InferencerFilterMapTensors,
     ProgramRun, VmUninitializedInput, append_filter_map_nested_value, evaluate_filter_map_on_batch,
-    evaluate_parametrization_program, execute_filter_map_program_on_batch,
-    expression_reads_sensitive_source, plan_emitter_filter_map_batch, plan_filter_map_messages,
+    evaluate_parametrization_program, execute_emitter_filter_map,
+    execute_filter_map_program_on_batch, expression_reads_sensitive_source,
+    plan_filter_map_messages, settle_emitter_filter_map,
 };
 use force_flush::{
     DomainForceFlush, DomainForceFlushCompletion, DomainForceFlushParticipant,
@@ -625,6 +631,7 @@ use nervix_connector::DomainOffsetPosition;
 pub(in crate::runtime) use nervix_models::IngestorMetadataDeclaration;
 use nervix_models::{DeduplicatorName, ReingestorName};
 pub(in crate::runtime) use node::{RuntimeInner, WeakRuntime};
+use node_drop::NodeDrop;
 use planning::{
     ProcessorPlanBindingContext, bind_published_processor_plans,
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,
@@ -650,7 +657,7 @@ use processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches};
 pub(crate) use processor_state_inspection::{
     BranchStateReadError, PageReply, ProcessorStatePageBounds, ProcessorStatePageError,
     ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateSectionColumns,
-    ProcessorStateSelection, ReplyMemory,
+    ProcessorStateSelection, ProcessorStateTableFilter, ReplyMemory,
 };
 use processor_state_inspection::{
     BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
@@ -1124,7 +1131,8 @@ pub use runtime_settings::{RestoreStagingMaxBytes, RuntimeSettings, StateSnapsho
 use state_assignment::{CheckpointOwners, ScheduledStateAssignment, SharedStateAssignment};
 pub(crate) use state_inspection_read::{
     MaterializedInspectionPage, MaterializedPageBounds, MaterializedPageQuery,
-    MaterializedPageReply, MaterializedStateCapture, StatePageReadError,
+    MaterializedPageReply, MaterializedStateCapture, MaterializedStateTableFilter,
+    StatePageReadError,
 };
 pub(crate) use state_replication::StateSyncAck;
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};

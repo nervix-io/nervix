@@ -502,7 +502,7 @@ Feature: Stalled peers
     Then the silent endpoint "http_peer" eventually accepts a connection
     And within "20s" DESCRIBE INGESTOR "poll_reader" on the leader node contains
       """
-      transient error: failed to read from http ingestor: failed to send HTTP ingestor request
+      transient error: failed to read from HTTP ingestor: failed to send HTTP ingestor request
       """
 
     Examples:

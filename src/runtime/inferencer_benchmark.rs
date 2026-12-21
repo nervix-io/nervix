@@ -25,8 +25,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, ClusterNodeName, CreateInferencer, CreateSchema,
     DomainConfig, DomainName, DomainNodeRef, DomainPace, DomainStartPoint, DomainState,
-    DomainStatus, ErrorArms, FieldName, FlushPolicy, InferencerModelFingerprint,
-    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    DomainStatus, ErrorArms, FieldName, FlushPolicy, InferencerInputSource,
+    InferencerModelFingerprint, InferencerStateDeclaration, InferencerStateInitial,
+    InferencerStateInitialization, InferencerStateSave, InferencerTensorDeclaration,
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerWorkingMemory, Model,
     ModelKind, ModelName, NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutput,
@@ -51,14 +52,28 @@ use crate::{
 pub(in crate::runtime) struct InferencerFixtureModel {
     /// The file under the fixture resource's `models/` directory.
     pub(in crate::runtime) file: &'static str,
+    /// What the branch's session keeps between runs.
+    pub(in crate::runtime) working_memory: InferencerWorkingMemory,
     /// The input relay's fields; every `INPUTS` mapping reads one of them by its tensor's name.
     pub(in crate::runtime) input_fields: Vec<(&'static str, ParseAsType)>,
     pub(in crate::runtime) inputs: Vec<(&'static str, Vec<InferencerTensorDimension>)>,
-    pub(in crate::runtime) state: Vec<(&'static str, &'static str, Vec<InferencerTensorDimension>)>,
+    /// Each carried field of the state schema `carried`, the model input that reads it whole, the
+    /// model output `SAVE` takes its next value from, and its fixed axes; every field starts as
+    /// zeros.
+    pub(in crate::runtime) state: Vec<CarriedFixtureField>,
     pub(in crate::runtime) outputs: Vec<(&'static str, Vec<InferencerTensorDimension>)>,
     /// Each route writes every output tensor to its own relay, under the tensor's name.
     pub(in crate::runtime) routes: Vec<(&'static str, FlushPolicy)>,
 }
+
+/// One carried field of a fixture inferencer: its name, the model input that reads it, the model
+/// output that holds its next value, and its fixed axes.
+pub(in crate::runtime) type CarriedFixtureField = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Vec<InferencerTensorDimension>,
+);
 
 /// One unparametrized inferencer branch, its input relay schema, and a receiver downstream of each
 /// route's relay.
@@ -123,6 +138,8 @@ impl InferencerBranchFixture {
     /// Plan, bind and instantiate the inferencer `model` describes, as a published plan revision
     /// does, against a resource store holding the generated ONNX fixtures.
     pub(in crate::runtime) async fn new(model: InferencerFixtureModel) -> Self {
+        // The fixture's runtime stands for a node's, which loaded ONNX Runtime when it started.
+        crate::runtime::loaded_onnx_environment();
         let runtime = Runtime::new();
         let domain = name::<DomainName>("inference");
         runtime.sync_domains(&BTreeMap::from([(
@@ -276,26 +293,45 @@ impl InferencerBranchFixture {
             resource,
             resource_version: 1,
             file: format!("models/{}", model.file),
-            working_memory: InferencerWorkingMemory::Released,
+            working_memory: model.working_memory,
             inputs: model
                 .inputs
                 .iter()
                 .map(|(tensor, dimensions)| InferencerTensorMapping {
                     tensor: (*tensor).to_owned(),
                     schema: dense(dimensions.clone()),
-                    expression: input_field(tensor),
+                    source: InferencerInputSource::Expression(input_field(tensor)),
                 })
+                .chain(model.state.iter().map(|(field, input, _, dimensions)| {
+                    InferencerTensorMapping {
+                        tensor: (*input).to_owned(),
+                        schema: dense(dimensions.clone()),
+                        source: InferencerInputSource::State(name(field)),
+                    }
+                }))
                 .collect(),
-            state: model
-                .state
-                .iter()
-                .map(|(input, output, dimensions)| InferencerStateBinding {
-                    input: (*input).to_owned(),
-                    output: (*output).to_owned(),
-                    schema: dense(dimensions.clone()),
-                    initial: InferencerStateInitial::Zeros,
-                })
-                .collect(),
+            state: (!model.state.is_empty()).then(|| InferencerStateDeclaration {
+                schema: name("carried"),
+                initialize: model
+                    .state
+                    .iter()
+                    .map(|(field, ..)| InferencerStateInitialization {
+                        field: name(field),
+                        value: InferencerStateInitial::Zeros,
+                    })
+                    .collect(),
+                save: model
+                    .state
+                    .iter()
+                    .map(|(field, _, output, dimensions)| InferencerStateSave {
+                        field: name(field),
+                        output: InferencerTensorDeclaration {
+                            tensor: (*output).to_owned(),
+                            schema: dense(dimensions.clone()),
+                        },
+                    })
+                    .collect(),
+            }),
             output_schema: model
                 .outputs
                 .iter()
@@ -324,11 +360,33 @@ impl InferencerBranchFixture {
                 },
             );
         }
-        let specs = parametrized_node_specs_from_models(std::iter::once(PlannedModel {
-            kind: ModelKind::Inferencer,
-            identifier: processor.clone(),
-            model: inferencer,
-        }));
+        // The state schema the plan lays the carried fields out by, one field per carried tensor.
+        let carried = Model::Schema(CreateSchema {
+            labels: Default::default(),
+            name: name("carried"),
+            fields: model
+                .state
+                .iter()
+                .map(|(field, _, _, dimensions)| SchemaField {
+                    name: name(field),
+                    ty: dense(dimensions.clone()).message_type(),
+                    optional: false,
+                    sensitive: false,
+                })
+                .collect(),
+        });
+        let specs = parametrized_node_specs_from_models(
+            std::iter::once(PlannedModel {
+                kind: ModelKind::Schema,
+                identifier: name("carried"),
+                model: carried,
+            })
+            .chain(std::iter::once(PlannedModel {
+                kind: ModelKind::Inferencer,
+                identifier: processor.clone(),
+                model: inferencer,
+            })),
+        );
         let spec = specs
             .processors
             .first()
@@ -441,6 +499,9 @@ pub enum InferencerBenchmarkCase {
     Batched,
     /// A per-message model that carries `STATE`: `running_sum`.
     Stateful,
+    /// The model of [`Self::OneByOne`] in a session that retains its working memory, whose pool is
+    /// counted as it grows.
+    OneByOneRetained,
 }
 
 /// One inferencer branch whose single `FLUSH IMMEDIATE` route is drained after every admitted
@@ -463,17 +524,27 @@ impl InferencerBenchmark {
             )
         };
         let routes = vec![("scored", FlushPolicy::Immediate)];
+        let working_memory = match case {
+            InferencerBenchmarkCase::OneByOneRetained => InferencerWorkingMemory::Retained,
+            InferencerBenchmarkCase::OneByOne
+            | InferencerBenchmarkCase::Batched
+            | InferencerBenchmarkCase::Stateful => InferencerWorkingMemory::Released,
+        };
         let model = match case {
-            InferencerBenchmarkCase::OneByOne => InferencerFixtureModel {
-                file: "simple_score.onnx",
-                input_fields: vec![("features", pair())],
-                inputs: vec![("features", vec![fixed(2)])],
-                state: Vec::new(),
-                outputs: vec![("score", vec![fixed(1)])],
-                routes,
-            },
+            InferencerBenchmarkCase::OneByOne | InferencerBenchmarkCase::OneByOneRetained => {
+                InferencerFixtureModel {
+                    file: "simple_score.onnx",
+                    working_memory,
+                    input_fields: vec![("features", pair())],
+                    inputs: vec![("features", vec![fixed(2)])],
+                    state: Vec::new(),
+                    outputs: vec![("score", vec![fixed(1)])],
+                    routes,
+                }
+            }
             InferencerBenchmarkCase::Batched => InferencerFixtureModel {
                 file: "batch_score.onnx",
+                working_memory,
                 input_fields: vec![("features", pair()), ("mask", pair())],
                 inputs: vec![
                     ("features", vec![InferencerTensorDimension::Batch, fixed(2)]),
@@ -485,9 +556,10 @@ impl InferencerBenchmark {
             },
             InferencerBenchmarkCase::Stateful => InferencerFixtureModel {
                 file: "running_sum.onnx",
+                working_memory,
                 input_fields: vec![("features", pair())],
                 inputs: vec![("features", vec![fixed(2)])],
-                state: vec![("state_in", "state_out", vec![fixed(2)])],
+                state: vec![("total", "state_in", "state_out", vec![fixed(2)])],
                 outputs: vec![("score", vec![fixed(1)])],
                 routes,
             },

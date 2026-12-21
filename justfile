@@ -485,6 +485,15 @@ test-node-record *args: build-deps build-test-cli
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/node_record.feature {{ quote(args) }}
 
+# The native libraries a node loads before it serves: a node without ONNX Runtime refuses to start,
+# a FIPS server refuses a replacement library, and a ready server process's dynamic loader opens
+# no library while the node runs an inferencer.
+test-native-libraries *args: build-deps build-test-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/native_libraries.feature {{ quote(args) }}
+
 # Payloads that wait for a data-path permit instead of being refused: every ingestor
 # family, the transports kept connected meanwhile, and the planned stop that waits for them.
 test-unfolding-backpressure *args: build-deps build-plexus-format build-test-cli build-deadlock-report
@@ -4370,8 +4379,8 @@ bench-admitted-work-executable executable *args:
     {{ quote(executable) }} {{ quote(args) }}
 
 # Measure one inferencer branch admitting a batch, from INPUTS through the model to its route's
-# dispatch: one message at a time, batched, and with STATE. Extra arguments are forwarded to
-# Criterion.
+# dispatch: one message at a time, batched, with STATE, and one message at a time in a session that
+# retains its working memory. Extra arguments are forwarded to Criterion.
 bench-inferencer *args: build-web-console download-onnxruntime generate-test-onnx
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo bench --package nervix-server --bench inferencer --features benchmarks -- {{ args }}
 
@@ -6076,6 +6085,11 @@ test-chaos-window-terminal:
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
+# Run the observed-handoff option checks, its record generator and its verdict without the other
+# external harness checks.
+test-chaos-observed-handoff:
+    exec bash scripts/chaos/tests/observed-handoff-self-test.sh
+
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:
     #!/usr/bin/env bash
@@ -6319,8 +6333,8 @@ generate-dev-tls:
     set -euo pipefail
     bash scripts/generate_dev_tls.sh
 
-generate-test-onnx output="tests/fixtures/onnx/simple_score.onnx" alternate_output="tests/fixtures/onnx/alternate_score.onnx" batch_output="tests/fixtures/onnx/batch_score.onnx" f64_output="tests/fixtures/onnx/f64_score.onnx" matrix_output="tests/fixtures/onnx/matrix_identity.onnx" dynamic_batch_output="tests/fixtures/onnx/dynamic_batch_score.onnx" scalar_output="tests/fixtures/onnx/scalar_identity.onnx" running_sum_output="tests/fixtures/onnx/running_sum.onnx" checked_running_sum_output="tests/fixtures/onnx/checked_running_sum.onnx" wide_running_sum_output="tests/fixtures/onnx/wide_running_sum.onnx" slow_score_output="tests/fixtures/onnx/slow_score.onnx":
-    python3 scripts/train_simple_onnx.py --output {{ output }} --alternate-output {{ alternate_output }} --batch-output {{ batch_output }} --f64-output {{ f64_output }} --matrix-output {{ matrix_output }} --dynamic-batch-output {{ dynamic_batch_output }} --scalar-output {{ scalar_output }} --running-sum-output {{ running_sum_output }} --checked-running-sum-output {{ checked_running_sum_output }} --wide-running-sum-output {{ wide_running_sum_output }} --slow-score-output {{ slow_score_output }}
+generate-test-onnx output="tests/fixtures/onnx/simple_score.onnx" alternate_output="tests/fixtures/onnx/alternate_score.onnx" batch_output="tests/fixtures/onnx/batch_score.onnx" f64_output="tests/fixtures/onnx/f64_score.onnx" matrix_output="tests/fixtures/onnx/matrix_identity.onnx" dynamic_batch_output="tests/fixtures/onnx/dynamic_batch_score.onnx" scalar_output="tests/fixtures/onnx/scalar_identity.onnx" running_sum_output="tests/fixtures/onnx/running_sum.onnx" checked_running_sum_output="tests/fixtures/onnx/checked_running_sum.onnx" paired_running_sum_output="tests/fixtures/onnx/paired_running_sum.onnx" wide_running_sum_output="tests/fixtures/onnx/wide_running_sum.onnx" slow_score_output="tests/fixtures/onnx/slow_score.onnx" table_score_output="tests/fixtures/onnx/table_score.onnx":
+    python3 scripts/train_simple_onnx.py --output {{ output }} --alternate-output {{ alternate_output }} --batch-output {{ batch_output }} --f64-output {{ f64_output }} --matrix-output {{ matrix_output }} --dynamic-batch-output {{ dynamic_batch_output }} --scalar-output {{ scalar_output }} --running-sum-output {{ running_sum_output }} --checked-running-sum-output {{ checked_running_sum_output }} --paired-running-sum-output {{ paired_running_sum_output }} --wide-running-sum-output {{ wide_running_sum_output }} --slow-score-output {{ slow_score_output }} --table-score-output {{ table_score_output }}
 
 # Install a CPU or CUDA 13 runtime. The `host` platform selects the current machine.
 download-onnxruntime flavor="cpu" platform="host":

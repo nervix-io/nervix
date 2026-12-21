@@ -241,6 +241,8 @@ fn bolero_native_snapshot_projection_preserves_tensor_shapes_and_float_bits() {
                 bytes_per_branch: u64::try_from(values.len() * size_of::<f32>())
                     .expect("the bounded tensor fits"),
                 bindings: vec![InferencerStatePortPlan {
+                    field: nervix_models::FieldName::parse("total").expect("a fixture field"),
+                    sensitive: false,
                     input: "state_in".into(),
                     output: "state_out".into(),
                     schema: tensor_schema,
@@ -450,6 +452,8 @@ async fn a_released_branch_its_partition_removes_leaves_no_tensors() {
     let plan = InferencerStatePlan {
         bytes_per_branch: 8,
         bindings: vec![InferencerStatePortPlan {
+            field: nervix_models::FieldName::parse("total").expect("a fixture field"),
+            sensitive: false,
             input: "state_in".into(),
             output: "state_out".into(),
             schema: schema(&[2]),
@@ -563,11 +567,13 @@ async fn a_released_branch_its_partition_removes_leaves_no_tensors() {
     );
 }
 
-/// The plan of one carried tensor of two values, which starts at zeros.
+/// The plan of one carried field `total` of two values, which starts at zeros.
 fn running_total_plan() -> InferencerStatePlan {
     InferencerStatePlan {
         bytes_per_branch: 8,
         bindings: vec![InferencerStatePortPlan {
+            field: nervix_models::FieldName::parse("total").expect("a fixture field"),
+            sensitive: false,
             input: "state_in".into(),
             output: "state_out".into(),
             schema: schema(&[2]),

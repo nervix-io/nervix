@@ -332,98 +332,168 @@ async fn dropping_pending_materialized_batch_nacks_its_ack_root() {
     assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
 }
 
+/// A junction branch that depends with `REQUIRED WAIT` on the state of relay `profiles`, which no
+/// node holds, so every message it is handed parks.
+struct RequiredWaitJunction {
+    runtime: Runtime,
+    domain: DomainName,
+    profiles: RelayName,
+    processor: ModelName,
+    input_relay: RelayName,
+    branch: BranchRuntime,
+}
+
+impl RequiredWaitJunction {
+    async fn new() -> Self {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        let profiles = named::<RelayName>("profiles");
+        publish_state_identity(
+            &runtime,
+            &domain,
+            ModelKind::Relay,
+            ModelName::from(&profiles),
+        );
+        let processor = named::<ModelName>("wait_for_customer");
+        let input_relay = named::<RelayName>("orders");
+        let mut template = junction_branch_template(processor.as_str(), input_relay.as_str());
+        template
+            .processors
+            .get_mut(&processor)
+            .assured("the junction fixture declares its processor")
+            .materialized_state = vec![nervix_models::MaterializedStateDependency {
+            relay: profiles.clone(),
+            policy: nervix_models::MaterializedStatePolicy::RequiredWait,
+        }];
+        let branch = template
+            .instantiate(
+                &runtime,
+                &domain,
+                None,
+                1,
+                &RetainedStateOpening::OnNodeExecutor,
+            )
+            .await
+            .assured("a junction branch instantiates on the test domain")
+            .into_inner();
+        let junction = Self {
+            runtime,
+            domain,
+            profiles,
+            processor,
+            input_relay,
+            branch,
+        };
+        let state_schema = test_schema(&[("status", ParseAsType::String)]);
+        junction.publish_routing(DomainRoutingSnapshot {
+            materialized_stream_specs: [(
+                junction.profiles.clone(),
+                RuntimeMaterializedRelaySpec::new(
+                    state_schema.arrow_schema(),
+                    VmSchemaSensitivity::default(),
+                    ResolvedParametrization::unparametrized(),
+                ),
+            )]
+            .into_iter()
+            .collect(),
+            ..DomainRoutingSnapshot::default()
+        });
+        junction
+    }
+
+    fn publish_routing(&self, routing: DomainRoutingSnapshot) {
+        self.runtime
+            .inner
+            .domain_routings
+            .get(&self.domain)
+            .verified("the test domain publishes its routing")
+            .store(StdArc::new(routing));
+    }
+
+    /// Hands the branch one message, which carries `value` and `acks`.
+    async fn hand(&mut self, value: i64, acks: AckSet) {
+        let batch = RelayRecordBatch::single(
+            test_schema(&[("value", ParseAsType::I64)]),
+            None,
+            test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
+            acks,
+        )
+        .assured("the single-row fixture batch matches its schema");
+        self.branch
+            .execute_processor_input(&self.processor, &self.input_relay, batch)
+            .await;
+    }
+
+    /// Re-evaluates the parked messages as the branch task does, with the processor taken out of
+    /// the branch for the event.
+    async fn retry(&mut self) {
+        let mut node = self
+            .branch
+            .processors
+            .remove(&self.processor)
+            .assured("the fixture branch holds its processor");
+        self.branch.retry_processor_parked(Some(&mut node)).await;
+        self.branch.processors.insert(self.processor.clone(), node);
+    }
+
+    fn node(&mut self) -> &mut RelayProcessorNode {
+        self.branch
+            .processors
+            .get_mut(&self.processor)
+            .assured("the fixture branch holds its processor")
+    }
+
+    /// The values of the messages that wait, in the order the branch would take them up.
+    fn waiting(&mut self) -> Vec<RuntimeValue> {
+        let mut values = Vec::new();
+        for pending in &self.node().pending_materialized {
+            let batch = pending
+                .batch
+                .as_ref()
+                .assured("a waiting message holds its batch");
+            let row = batch
+                .runtime_row(0)
+                .assured("every fixture message is one row");
+            values.push(row_value(&row, "value").assured("every fixture row carries a value"));
+        }
+        values
+    }
+}
+
 /// Every force-flush generation and every state poll re-evaluates a message parked on
 /// `REQUIRED WAIT`. While its dependency stays absent, the message stays parked throughout the
 /// re-evaluation: its acknowledgement never reads as active work for a drain or an ownership
 /// handoff, and its root publishes no progress, so the node that admitted the message has
 /// nothing new to learn. A re-evaluation that unparked the message for its read and parked it
-/// again afterwards would publish the message active and then parked once more.
+/// again afterwards would publish the message active and then parked once more. The messages that
+/// still wait keep the order they arrived in.
 #[nervix_primitives::test]
 async fn a_parked_message_that_still_waits_stays_parked_through_its_re_evaluation() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    install_unpaced_test_domain(&runtime, &domain);
-    let profiles = named::<RelayName>("profiles");
-    publish_state_identity(
-        &runtime,
-        &domain,
-        ModelKind::Relay,
-        ModelName::from(&profiles),
-    );
-    let processor = named::<ModelName>("wait_for_customer");
-    let input_relay = named::<RelayName>("orders");
-    let mut template = junction_branch_template(processor.as_str(), input_relay.as_str());
-    template
-        .processors
-        .get_mut(&processor)
-        .assured("the junction fixture declares its processor")
-        .materialized_state = vec![nervix_models::MaterializedStateDependency {
-        relay: profiles.clone(),
-        policy: nervix_models::MaterializedStatePolicy::RequiredWait,
-    }];
-    let mut branch = template
-        .instantiate(
-            &runtime,
-            &domain,
-            None,
-            1,
-            &RetainedStateOpening::OnNodeExecutor,
-        )
-        .await
-        .assured("a junction branch instantiates on the test domain")
-        .into_inner();
-    let state_schema = test_schema(&[("status", ParseAsType::String)]);
-    let routing = runtime
-        .inner
-        .domain_routings
-        .get(&domain)
-        .verified("the test domain publishes its routing")
-        .clone();
-    routing.store(StdArc::new(DomainRoutingSnapshot {
-        materialized_stream_specs: [(
-            profiles.clone(),
-            RuntimeMaterializedRelaySpec::new(
-                state_schema.arrow_schema(),
-                VmSchemaSensitivity::default(),
-                ResolvedParametrization::unparametrized(),
-            ),
-        )]
-        .into_iter()
-        .collect(),
-        ..DomainRoutingSnapshot::default()
-    }));
+    let mut junction = RequiredWaitJunction::new().await;
     let tracker = Arc::new(AckRootTracker::default());
     let (acks, completion) = AckSet::tracked_root(tracker.clone());
-    let batch = RelayRecordBatch::single(
-        test_schema(&[("value", ParseAsType::I64)]),
-        None,
-        test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]),
-        acks,
-    )
-    .assured("the single-row fixture batch matches its schema");
-
-    branch
-        .execute_processor_input(&processor, &input_relay, batch)
-        .await;
-    assert!(
-        branch.processor_has_pending_materialized(&processor),
-        "the absent dependency parks the message"
+    junction.hand(1, acks).await;
+    junction.hand(2, AckSet::empty()).await;
+    junction.hand(3, AckSet::empty()).await;
+    let arrived = [1, 2, 3].map(RuntimeValue::I64);
+    assert_eq!(
+        junction.waiting(),
+        arrived,
+        "the absent dependency parks every message"
     );
     assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
     let parked = completion.remote_progress();
     assert!(parked.1, "the parked root publishes its park");
 
-    let mut node = branch
-        .processors
-        .remove(&processor)
-        .assured("the fixture branch holds its processor");
-    branch.retry_processor_parked(Some(&mut node)).await;
-    branch.processors.insert(processor.clone(), node);
-    branch.retry_materialized_waiters(&profiles).await;
+    junction.retry().await;
+    let profiles = junction.profiles.clone();
+    junction.branch.retry_materialized_waiters(&profiles).await;
 
-    assert!(
-        branch.processor_has_pending_materialized(&processor),
-        "the dependency is still absent, so the message is still parked"
+    assert_eq!(
+        junction.waiting(),
+        arrived,
+        "the dependency is still absent, so every message is still parked where it was"
     );
     assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
     assert_eq!(
@@ -432,6 +502,84 @@ async fn a_parked_message_that_still_waits_stays_parked_through_its_re_evaluatio
         "a re-evaluation that found the dependency still absent published the message active and \
          parked it again"
     );
+}
+
+/// A message whose dependency can no longer be read leaves its wait refused, with the reason, so
+/// its source hears a decision rather than waiting for one.
+#[nervix_primitives::test]
+async fn a_parked_message_whose_dependency_cannot_be_read_is_refused_with_the_reason() {
+    let mut junction = RequiredWaitJunction::new().await;
+    let tracker = Arc::new(AckRootTracker::default());
+    let (acks, completion) = AckSet::tracked_root(tracker.clone());
+    junction.hand(1, acks).await;
+    // The domain no longer publishes the relay whose state the message waits for.
+    junction.publish_routing(DomainRoutingSnapshot::default());
+
+    junction.retry().await;
+
+    assert!(
+        junction.waiting().is_empty(),
+        "a refused message waits no more"
+    );
+    let AckOutcome::NoAck(reason) = completion.wait().await else {
+        panic!("a message whose dependency cannot be read is refused");
+    };
+    assert!(
+        reason.contains("failed to resolve materialized dependencies"),
+        "unexpected reason: {reason}"
+    );
+    assert_eq!(tracker.outstanding(), 0);
+}
+
+/// A message its branch can no longer evaluate, because the domain's clock has stopped, leaves its
+/// wait refused, with the reason.
+#[nervix_primitives::test]
+async fn a_parked_message_whose_domain_clock_has_stopped_is_refused_with_the_reason() {
+    let mut junction = RequiredWaitJunction::new().await;
+    let tracker = Arc::new(AckRootTracker::default());
+    let (acks, completion) = AckSet::tracked_root(tracker.clone());
+    junction.hand(1, acks).await;
+    junction
+        .runtime
+        .domain_clock_lifecycle(&junction.domain)
+        .assured("the fixture installs the domain's clock")
+        .stop(0);
+
+    junction.retry().await;
+
+    assert!(
+        junction.waiting().is_empty(),
+        "a refused message waits no more"
+    );
+    let AckOutcome::NoAck(reason) = completion.wait().await else {
+        panic!("a message whose domain has no time is refused");
+    };
+    assert!(
+        reason.contains("could not read the domain execution time"),
+        "unexpected reason: {reason}"
+    );
+    assert_eq!(tracker.outstanding(), 0);
+}
+
+/// A message whose re-evaluation ends it at the node, here because its dependency became one that
+/// skips the input while it is absent, leaves its wait answered as done.
+#[nervix_primitives::test]
+async fn a_parked_message_its_re_evaluation_skips_is_answered_as_done() {
+    let mut junction = RequiredWaitJunction::new().await;
+    let tracker = Arc::new(AckRootTracker::default());
+    let (acks, completion) = AckSet::tracked_root(tracker.clone());
+    junction.hand(1, acks).await;
+    junction.node().materialized_state[0].policy =
+        nervix_models::MaterializedStatePolicy::RequiredSkip;
+
+    junction.retry().await;
+
+    assert!(
+        junction.waiting().is_empty(),
+        "a skipped message waits no more"
+    );
+    assert_eq!(completion.wait().await, AckOutcome::Ack);
+    assert_eq!(tracker.outstanding(), 0);
 }
 
 #[test]
@@ -570,7 +718,10 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     .await
     .expect("handoff should publish the flush before waiting for the route");
     let task = nervix_primitives::task::spawn(route_task.run(route_input, stop_rx, force_flush));
-    let forced = timeout(Duration::from_secs(1), branch_output.recv())
+    let BranchHandOver {
+        batch: forced,
+        work,
+    } = timeout(Duration::from_secs(1), branch_output.recv())
         .await
         .expect("the handoff flush must publish admitted route output before freezing")
         .expect("the branch entrypoint remains open");
@@ -578,6 +729,10 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
         row_value(&forced.runtime_row(0).expect("one row"), "user_id"),
         Some(RuntimeValue::U32(11))
     );
+    // The node counts the batch until its branch dispatched it into the root relay, which this
+    // test stands in for by releasing the hand-over.
+    assert_eq!(counters.admitted_work(), 1);
+    drop(work);
     timeout(Duration::from_secs(1), engagement)
         .await
         .expect("handoff should finish after the route flush")
@@ -707,7 +862,10 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
 
     runtime.force_flush_domain(&domain);
 
-    let forced = timeout(Duration::from_secs(1), branch_output.recv())
+    let BranchHandOver {
+        batch: forced,
+        work,
+    } = timeout(Duration::from_secs(1), branch_output.recv())
         .await
         .expect("the force flush should publish the buffered route output")
         .expect("the branch entrypoint channel should remain open");
@@ -737,6 +895,11 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
     })
     .await
     .expect("the route obligation should clear once its output is published");
+    // The flushed output left the route's buffer, and its hand-over counts it until its branch
+    // dispatched it into the root relay, so a drain never reads the node as holding nothing in
+    // between.
+    assert_eq!(counters.admitted_work(), 1);
+    drop(work);
     assert_eq!(counters.admitted_work(), 0);
 
     stop.send_replace(Some(RouteStop::Finish));
@@ -774,8 +937,8 @@ fn a_checkpoint_with_nothing_admitted_before_it_is_answered_at_once() {
 #[test]
 fn a_held_checkpoint_counts_only_the_hand_overs_admitted_before_it() {
     let mut lanes = BranchDispatchLanes::default();
-    let first = lanes.admit(lane_batch(1));
-    let second = lanes.admit(lane_batch(2));
+    let first = lanes.admit(BranchHandOver::counted_apart(lane_batch(1)));
+    let second = lanes.admit(BranchHandOver::counted_apart(lane_batch(2)));
     let earlier = [first.admission, second.admission];
     lanes.queue(None, first);
     lanes.queue(None, second);
@@ -786,7 +949,7 @@ fn a_held_checkpoint_counts_only_the_hand_overs_admitted_before_it() {
     ));
     assert!(lanes.holds_checkpoint());
 
-    let later = lanes.admit(lane_batch(3));
+    let later = lanes.admit(BranchHandOver::counted_apart(lane_batch(3)));
     assert!(later.admission > earlier[1]);
     lanes.release(later.admission);
     lanes.release(earlier[0]);
@@ -804,14 +967,14 @@ fn a_held_checkpoint_counts_only_the_hand_overs_admitted_before_it() {
 #[test]
 fn refusing_queued_hand_overs_releases_a_held_checkpoint() {
     let mut lanes = BranchDispatchLanes::default();
-    let first = lanes.admit(lane_batch(1));
+    let first = lanes.admit(BranchHandOver::counted_apart(lane_batch(1)));
     lanes.queue(None, first);
     let (reply, _answer) = oneshot::channel();
     assert!(matches!(
         lanes.request_checkpoint(reply),
         BranchCheckpointRequest::Held
     ));
-    let later = lanes.admit(lane_batch(2));
+    let later = lanes.admit(BranchHandOver::counted_apart(lane_batch(2)));
     lanes.queue(None, later);
 
     lanes.reject_queued(&None, "branch generation expired before queued dispatch");
@@ -833,7 +996,7 @@ fn a_queued_hand_over_counts_as_waiting_until_the_lanes_hand_it_on() {
         BranchDispatchLanes::new(memory.line(nervix_models::HeldMemoryHolder::WaitingForRoom));
     let batch = crate::runtime::test_fixtures::input_batch();
     let carried = batch.held_bytes();
-    let admitted = lanes.admit(batch);
+    let admitted = lanes.admit(BranchHandOver::counted_apart(batch));
     assert_eq!(
         waiting(),
         0,

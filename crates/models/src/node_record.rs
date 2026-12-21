@@ -785,7 +785,11 @@ impl fmt::Display for CudaProviderRegistration {
     }
 }
 
-/// The ONNX Runtime library this process loaded, as it reports itself.
+/// The ONNX Runtime library this process loaded at startup, as it reports itself.
+///
+/// Every node loads ONNX Runtime before it serves, whether or not it runs an inferencer, and a node
+/// whose library does not load does not start, so a node's record always holds the runtime it
+/// loaded. What the library reports about itself can still be undetected.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -793,25 +797,6 @@ pub struct OnnxRuntime {
     pub version: Detected<PropertyText>,
     pub providers: Detected<ExecutionProviders>,
     pub cuda: CudaProviderRegistration,
-}
-
-/// The ONNX Runtime of a node, or why none was detected.
-#[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
-)]
-pub enum OnnxRuntimeDetection {
-    Loaded(OnnxRuntime),
-    Undetected(UndetectedReason),
-}
-
-impl OnnxRuntimeDetection {
-    /// `node.onnx.cuda`: the CUDA execution provider registered in this process.
-    pub fn cuda(&self) -> bool {
-        match self {
-            Self::Loaded(runtime) => runtime.cuda.registered(),
-            Self::Undetected(_) => false,
-        }
-    }
 }
 
 /// What the node detected about itself at startup. Never overridden: an operator states intent
@@ -826,14 +811,15 @@ pub struct NodeProperties {
     pub cpu_model: Detected<PropertyText>,
     /// `node.gpu.count`, `node.gpu.models`, `node.gpu.memory` and `node.gpu.driver`.
     pub gpus: GpuInventory,
-    /// `node.onnx.version`, `node.onnx.providers` and `node.onnx.cuda`.
-    pub onnx: OnnxRuntimeDetection,
+    /// `node.onnx.version`, `node.onnx.providers` and `node.onnx.cuda`: the ONNX Runtime the node
+    /// loaded at startup.
+    pub onnx: OnnxRuntime,
 }
 
 impl NodeProperties {
     /// `node.cuda.available`: exactly `node.gpu.count > 0 AND node.onnx.cuda`.
     pub fn cuda_available(&self) -> bool {
-        self.gpus.count() > 0 && self.onnx.cuda()
+        self.gpus.count() > 0 && self.onnx.cuda.registered()
     }
 }
 

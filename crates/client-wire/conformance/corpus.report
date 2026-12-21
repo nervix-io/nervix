@@ -166,12 +166,9 @@ FIELD confirmed_replicas U64 required public
 FIELD replica_count U64 required public
 FIELD stage STRING required public
 ROW [] branch_fingerprint=null incarnation=u64:18446744073709551615 publication_revision=u64:18446744073709551615 persisted_revision=u64:18446744073709551615 state_bytes=u64:8 confirmed_replicas=u64:1 replica_count=u64:2 stage=str:504552534953544544
-STATE_SECTION name=tensor_1 omitted=0 watermarks=none
-FIELD input STRING required public
-FIELD output STRING required public
-FIELD shape LIST<U64> required public
-FIELD values LIST<F32> required public
-ROW [] input=str:73746174655f696e output=str:73746174655f6f7574 shape=list[u64:2] values=list[f32:80000000,f32:7fc12345]
+STATE_SECTION name=state omitted=0 watermarks=none
+FIELD total FIXED_LIST<F32,2> required public
+ROW [] total=list[f32:80000000,f32:7fc12345]
 FRAME server_command_inferencer_state_redacted.nxsm
 REPLY 24 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -191,12 +188,9 @@ FIELD confirmed_replicas U64 required public
 FIELD replica_count U64 required public
 FIELD stage STRING required public
 ROW [] branch_fingerprint=null incarnation=u64:18446744073709551615 publication_revision=u64:18446744073709551615 persisted_revision=u64:18446744073709551615 state_bytes=u64:8 confirmed_replicas=u64:1 replica_count=u64:2 stage=str:504552534953544544
-STATE_SECTION name=tensor_1 omitted=0 watermarks=none
-FIELD input STRING required public
-FIELD output STRING required public
-FIELD shape LIST<U64> required public
-FIELD values LIST<F32> required sensitive
-ROW [] input=str:73746174655f696e output=str:73746174655f6f7574 shape=list[u64:2] values=redacted
+STATE_SECTION name=state omitted=0 watermarks=none
+FIELD total FIXED_LIST<F32,2> required sensitive
+ROW [] total=redacted
 FRAME server_command_labels_committed_max.nxsm
 REPLY 23 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
@@ -322,7 +316,20 @@ DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c4159
 DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
 DIAGNOSTIC span=none message=str:
 STATE domain=sales kind=Relay name=events
-STATE_REFUSED StaleContinuation
+STATE_REFUSED UnknownTable unknown table 'bogus'; available tables: record
+FRAME server_command_state_table.nxsm
+REPLY 34 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
+DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927
+DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
+DIAGNOSTIC span=none message=str:
+STATE domain=billing kind=Deduplicator name=seen
+STATE_TABLE table=keys rows=1 continuation=cursor-1
+COLUMN Partition partition U32 required public
+COLUMN Branch id STRING required public
+COLUMN Branch secret STRING required sensitive
+COLUMN State id U64 required public
+COLUMN State seen_at DATETIME required public
+ROW [] partition=u32:2 id=str:616363742d31 secret=redacted id=u64:42 seen_at=datetime:1700000000000000000
 FRAME server_command_stop_completed.nxsm
 REPLY 33 COMMAND completed reference=0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44 origin=Recovered message=str:636f6d6d6974746564207472616e73616374696f6e3b2071756965736365206c6576656c3a20454e544954595f5041555345
 DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c415927

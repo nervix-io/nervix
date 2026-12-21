@@ -78,7 +78,7 @@ impl SessionServiceImpl {
             let sections = match captured.state {
                 CapturedBranchStateKind::Inferencer(_)
                 | CapturedBranchStateKind::StoredInferencer(_) => {
-                    self.stage_inferencer_sections(executor, captured, node, request)
+                    self.stage_inferencer_sections(executor, captured, node, scheduled, request)
                         .await?
                 }
                 CapturedBranchStateKind::Deduplicator(_)

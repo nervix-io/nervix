@@ -710,9 +710,11 @@ waiter one extra read. Callers subscribe before reading, and a burst coalesces i
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
-construction. The dedicated database owns exactly four current keyspaces:
-`raft_583f1c80b218842c_logs`, `raft_583f1c80b218842c_meta`, `raft_583f1c80b218842c_state` and
-`raft_583f1c80b218842c_snapshots`, named by the stored-shape marker `583f1c80b218842c` ([Keyspace
+construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
+`INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` the result
+type it wrote, if any. The dedicated database owns exactly four current keyspaces:
+`raft_0276f3d468f7240e_logs`, `raft_0276f3d468f7240e_meta`, `raft_0276f3d468f7240e_state` and
+`raft_0276f3d468f7240e_snapshots`, named by the stored-shape marker `0276f3d468f7240e` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -758,7 +760,8 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 98. Stored expressions carry the conversion function
+requires the current `ClusterState` encoding, 105. It retains the ordered `ON RESPONSE` arms and
+required `ANY` action of HTTP poll ingestors and emitters. Stored expressions carry the conversion function
 and its optional written result type. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
@@ -1231,7 +1234,7 @@ The metadata encoding has one current identity. Data from a different stored sha
 with a typed error asking for node-state recreation. Parameter durations and numeric bounds are
 validated on archive recovery as well as construction. No migration or second decoder is present.
 
-The current schedule archive includes the inferencer ownership-state component. Native tensor checkpoints remain node-owned runtime state, never consensus records. Their placement combines the schema fingerprint and the decision layer's typed fingerprint of the pinned resource, file and ordered `STATE` declarations. Schedule application removes checkpoints whose model identity was replaced. The interconnect, consensus schedule and runtime storage identifiers name this one current shape; stored state in another shape must be recreated.
+The current schedule archive includes the inferencer ownership-state component. Native tensor checkpoints remain node-owned runtime state, never consensus records. Their placement combines the schema fingerprint and the decision layer's typed fingerprint of the pinned resource, file, state declaration and the inputs that read state. Schedule application removes checkpoints whose model identity was replaced. The interconnect, consensus schedule and runtime storage identifiers name this one current shape; stored state in another shape must be recreated.
 
 ### Credential Publication
 

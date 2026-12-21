@@ -18,20 +18,20 @@ use nervix_models::{
     CodecEncoding, CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecName,
     CodecProtobufConfig, CodecWireFormat, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
     CorrelatorMatchPolicy, CreateClientKafka, CreateClientSyslog, CreateCodec, CreateCorrelator,
-    CreateDeduplicator, CreateEmitter, CreateIngestor, CreateJunction, CreateParametrizer,
-    CreatePlacement, CreateReingestor, CreateRelay, CreateSchema, CreateSignalingProtocol,
-    CreateVhost, CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, DeduplicatorName,
-    DomainName, EmitterEntity, EmitterName, EndpointName, ErrorArm, ErrorArmAction, ErrorArmBody,
-    ErrorArms, ErrorClassSelector, Expression, FieldName, FieldReference, FieldScope, FlushPolicy,
-    IngestorEntity, Inheritance, JsonType, JunctionName, KafkaConfigEntry, KafkaConsumerGroupName,
-    KafkaEmitter, KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter,
-    KafkaTopicIngestor, KafkaTopicName, MaterializedRelayState, Model, ModelIndex, ModelKind,
-    ModelName, NodeParametrization, NodePlacement, NodeRef, NodeSchedule, ParametrizerName,
-    ParseAsType, PlacementPolicy, ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName,
-    RelayParametrization, ResolvedParametrization, RetryPolicy, RouteParametrization,
-    ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName, SignalingProtocolOnConnect,
-    SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName, WindowBound,
-    WindowProcessorName, WireSchemaField, WireSchemaName,
+    CreateDeduplicator, CreateEmitter, CreateInferencer, CreateIngestor, CreateJunction,
+    CreateParametrizer, CreatePlacement, CreateReingestor, CreateRelay, CreateSchema,
+    CreateSignalingProtocol, CreateVhost, CreateWasmProcessor, CreateWindowProcessor,
+    CreateWireSchema, DeduplicatorName, DomainName, EmitterEntity, EmitterName, EndpointName,
+    ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArms, ErrorClassSelector, Expression, FieldName,
+    FieldReference, FieldScope, FlushPolicy, IngestorEntity, Inheritance, JsonType, JunctionName,
+    KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode, KafkaIngestor,
+    KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, KafkaTopicName, MaterializedRelayState,
+    Model, ModelIndex, ModelKind, ModelName, NodeParametrization, NodePlacement, NodeRef,
+    NodeSchedule, ParametrizerName, ParseAsType, PlacementPolicy, ProcessorInputs,
+    ProcessorOutputs, ReingestorName, RelayName, RelayParametrization, ResolvedParametrization,
+    RetryPolicy, RouteParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
+    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName,
+    WindowBound, WindowProcessorName, WireSchemaField, WireSchemaName,
 };
 use nonzero_ext::nonzero;
 
@@ -118,6 +118,7 @@ pub(in crate::registry) fn unlowerable_predicate() -> Expression {
             Expression::Literal(nervix_models::Literal::String("year".to_string())),
             Expression::Field(FieldReference::scoped(FieldScope::Input, named("value"))),
         ],
+        result_type: None,
     }
 }
 
@@ -276,6 +277,32 @@ pub(in crate::registry) fn branch_schema_with_types(
             })
             .collect(),
     })
+}
+
+/// The inferencer the Plexus statement `text` declares, pinned to resource version 1 as a committed
+/// statement is.
+pub(in crate::registry) fn inferencer_from_plexus(text: &str) -> CreateInferencer {
+    let parsed = nervix_plexus::inferencer::parse_create_inferencer(text)
+        .expect("the fixture inferencer parses")
+        .body;
+    CreateInferencer {
+        labels: parsed.labels,
+        name: parsed.name,
+        from: parsed.from,
+        output_routes: parsed.output_routes,
+        parametrized_by: parsed.parametrized_by,
+        resource: parsed.resource,
+        resource_version: 1,
+        file: parsed.file,
+        working_memory: parsed.working_memory,
+        inputs: parsed.inputs,
+        state: parsed.state,
+        output_schema: parsed.output_schema,
+        mode: parsed.mode,
+        filter_where: parsed.filter_where,
+        materialized_state: parsed.materialized_state,
+        error_arms: parsed.error_arms,
+    }
 }
 
 pub(in crate::registry) fn schema(name: &str) -> Model {

@@ -33,8 +33,11 @@ use nervix_primitives::{
 };
 use tracing::info;
 
+mod fatal;
 mod settings;
-pub use settings::{ShutdownSettings, ShutdownTimeout, TaskGracePeriod};
+use fatal::FatalAction;
+pub(in crate::application) use fatal::{FatalCause, FatalReport, PublicListenerKind, ServiceEnd};
+pub use settings::{FatalShutdownTimeout, ShutdownSettings, ShutdownTimeout, TaskGracePeriod};
 
 /// The shutdown timeout's default, which the application's argument tests compare with: how long a
 /// stopping node's work may take to move to other nodes once the node has saved it.
@@ -327,6 +330,7 @@ struct ShutdownCoordinatorInner {
     task_grace_period: Duration,
     /// How long the moves may take once the node has saved what it holds.
     timeout: Duration,
+    fatal: fatal::FatalShutdown,
     state: watch::Sender<CoordinatorState>,
     stop_requested: CancellationToken,
     admission_shutdown: CancellationToken,
@@ -360,8 +364,7 @@ impl std::fmt::Debug for ShutdownCoordinator {
 
 impl Default for ShutdownCoordinator {
     fn default() -> Self {
-        let settings = ShutdownSettings::default();
-        Self::new(settings.shutdown_timeout(), settings.task_grace_period())
+        Self::from_settings(ShutdownSettings::default())
     }
 }
 
@@ -369,11 +372,28 @@ impl ShutdownCoordinator {
     /// A coordinator whose moves, once a stop is requested and the node has saved what it holds,
     /// must finish within `timeout`, and whose tasks each have `task_grace_period` to stop.
     pub fn new(timeout: Duration, task_grace_period: Duration) -> Self {
+        Self::with_timeouts(
+            timeout,
+            task_grace_period,
+            ShutdownSettings::default().fatal_shutdown_timeout(),
+        )
+    }
+
+    pub(in crate::application) fn from_settings(settings: ShutdownSettings) -> Self {
+        Self::with_timeouts(
+            settings.shutdown_timeout(),
+            settings.task_grace_period(),
+            settings.fatal_shutdown_timeout(),
+        )
+    }
+
+    fn with_timeouts(timeout: Duration, task_grace_period: Duration, fatal: Duration) -> Self {
         let (state, _) = watch::channel(CoordinatorState::Serving);
         Self {
             inner: Arc::new(ShutdownCoordinatorInner {
                 task_grace_period,
                 timeout,
+                fatal: fatal::FatalShutdown::new(fatal),
                 state,
                 stop_requested: CancellationToken::new(),
                 admission_shutdown: CancellationToken::new(),
@@ -382,6 +402,29 @@ impl ShutdownCoordinator {
                 runtime_support_shutdown: CancellationToken::new(),
             }),
         }
+    }
+
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    pub(in crate::application) fn fatal_process_reports(
+        &self,
+    ) -> nervix_primitives::sync::blocking::mpsc::Receiver<FatalReport> {
+        self.inner.fatal.install_process()
+    }
+
+    pub(in crate::application) fn fatal_report(&self) -> Option<FatalReport> {
+        self.inner.fatal.present()
+    }
+
+    pub(in crate::application) fn stop_after_fatal_service_failure(&self, cause: FatalCause) {
+        let first = self.inner.fatal.record(cause, FatalAction::Graceful);
+        self.request_stop();
+        if first {
+            tracing::error!(%cause, "fatal service failure; stopping this node");
+        }
+    }
+
+    pub(in crate::application) fn require_immediate_fatal_exit(&self, cause: FatalCause) {
+        self.inner.fatal.record(cause, FatalAction::Immediate);
     }
 
     /// Starts shutdown exactly once. Every later request observes that same request, so none can

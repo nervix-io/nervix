@@ -9,12 +9,18 @@ licensing refusals, and statement/archive/canonical domains include `DESCRIBE LI
 `client-state-inspection` and the shared host inspection property preserve cluster-license scope
 without manufacturing a domain or graph-node identity.
 
-Statement and consensus record domains include `SHOW INFERENCER ... STATE` with the shared branch,
-page and format clauses. `interconnect-processor-state-inspection` preserves its owner request,
-partition catalog and indexed tensor sections. `client-published-processor-sections` preserves the
-complete header and tensor schemas, exact F32 bits, shapes and whole-value redaction through the
-session codec. These observations remain in memory; the current consensus namespace and encoding
-identify the statement layout before decoding.
+Statement and consensus record domains include `SHOW RELAY ... MATERIALIZED STATE <table> [WHERE ...]`
+and `SHOW <DEDUPLICATOR|REORDERER|CORRELATOR|WINDOW PROCESSOR|INFERENCER> ... STATE <table> [WHERE ...]`
+with their required table name, optional structured `Expression` `WHERE` condition, page and format
+clauses (`SHOW WASM PROCESSOR ... STATE` keeps its `FOR` branch selector).
+`interconnect-materialized-state-inspection` and `interconnect-processor-state-inspection` preserve
+the optional `table`, `where_clause` (`Expression`), `examined_offsets`, partition catalog and
+indexed tensor sections, paired with malformed-input targets. `client-state-inspection` and
+`client-published-processor-sections` preserve `StateTablePage` (table name, `Partition`/`Branch`/`State`
+scoped columns, verified unparametrized frames, returned rows, optional continuation) alongside
+`StateInspectionPage` and `StateInspectionRefusal` (with optional detail) through the session codec,
+paired with malformed-input targets. These observations remain in memory; the current consensus
+namespace and encoding identify the statement layout before decoding.
 
 Names drawn from `nervix-arbitrary` include current Plexus keyword spellings where their name
 kind and domain admit them. The [property register](../docs/src/property-testing-and-fuzzing.md)
@@ -69,11 +75,13 @@ Wire-schema generators carry each format's declared types, and codec generators 
 datetimes or bytes. JSON, CBOR and AVRO retain their own wire type enums; CBOR carries its six
 native representation types, and an AVRO array nests its item type, arrays included, to a
 bounded depth. The Model/archive and consensus properties preserve those complete
-values, including inferencer state bindings and their initial expressions, each
+values, including each inferencer's state declaration, with its state schema, `INITIALIZE`
+values and `SAVE` outputs, and the `INPUTS` bindings that read a state field, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `raft_583f1c80b218842c_` consensus namespace identifies the current Model layout before
-decoding. The expression generator
+The `raft_0276f3d468f7240e_` consensus namespace identifies the current Model layout before
+decoding. The HTTP entity generator writes ordered `ON RESPONSE` arms and the required `ANY`
+action. The expression generator
 draws each conversion function with and without a written result type. Archive and canonical
 properties compare the complete expression, including the presence of that argument. The Model and canonical
 Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
@@ -107,7 +115,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_583f1c80b218842c_` consensus namespace identifies the
+and the `raft_0276f3d468f7240e_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -115,14 +123,14 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_583f1c80b218842c_` namespace and `ClusterState` encoding 98
+`raft_0276f3d468f7240e_` namespace and `ClusterState` encoding 105
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
 each completed drop step, the drop report and the stop report a command's stored result keeps,
 labels on domains, logical resources and users and
 the one label edit, setting and removing keys, that administrative label commands and transaction
-statements store, each node's control-plane cadences, its
+statements store, each node's control-plane cadences, fatal shutdown deadline,
 trace export and web console pacing capabilities, measured database
 volume and both databases' open-file limits in its committed capability claim, node-local relay
 memory and replica check cadences and stop report threshold without a fixed ingestor error retry,

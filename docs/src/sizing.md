@@ -153,8 +153,9 @@ encoded limit and the relay batch bound must each carry one frame of a producer 
 forwarded between nodes, at least 144 bytes, or the node refuses to start
 ([The Startup Preflight](node-settings.md#the-startup-preflight)). The watermarks
 are given together or not at all, the low one below the high one, and the high one within known memory; an explicit pair keeps its exact values.
-They govern the bytes the node's allocator reports allocated, pausing every ingestor at the high
-watermark until allocation falls to the low one, and reserve nothing.
+They govern the bytes the node's allocator reports allocated, the models its inferencers loaded and
+the memory of the server's other C libraries included, pausing every ingestor at the high watermark
+until allocation falls to the low one, and reserve nothing.
 [Execution Capabilities](node-settings.md#execution-capabilities) owns these relationships.
 
 A 1 GiB node derives these pools: `intake` 128 MiB, `management` 8 MiB, `commands` 32 MiB,
@@ -300,7 +301,6 @@ node-unavailability-timeout (1s) must exceed node 'node-1' control-plane-health-
 | --- | --- | --- | --- |
 | `DOMAIN_DRAIN_TIMEOUT` | `30s` | Within every admitted node's shutdown timeout | How long a domain drain waits for the domain's admitted work |
 | `ENTITY_GATE_DEADLINE` | `30s` | Within every admitted node's shutdown timeout | How long a coordinated entity gate may take to engage and drain |
-| `DOMAIN_DRAIN_POLL_INTERVAL` | `50ms` | | How often a stopping domain's drain, its teardown reports and a node's local save observe the work they wait for |
 | `OWNERSHIP_HANDOFF_POLL_INTERVAL` | `250ms` | | How often planned ownership handoffs are reconciled |
 | `OWNERSHIP_FORCED_RECOVERY_BUDGET` | `5s` | | How long a forced ownership recovery gives its destination to prepare; an attempt that passes it is not published, every replica keeps its state, and the next scheduling pass prepares the recovery again |
 | `RUNTIME_READINESS_PROPAGATION_BOUND` | `30s` | | How long a live node has to report an applied revision ready; a completion barrier waits at most the node-unavailability timeout plus this bound |

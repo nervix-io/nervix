@@ -62,7 +62,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW REORDERER held_notifications STATE FOR BRANCH KEY { region = 'west' } LIMIT 10 FORMAT JSON;
+      SHOW REORDERER held_notifications STATE pending WHERE branch.region = 'west' LIMIT 10 FORMAT JSON;
       """
     Then the last processor state counts 2 rows in 1 branches
     And the typed inspection used its unit owner and a remote page when the cluster permits it
@@ -101,14 +101,14 @@ Feature: Bounded typed reorderer and correlator state inspection
     Then the typed inspection refuses the read with "stale_continuation"
     When client "reader" submits this Plexus command request
       """
-      SHOW REORDERER absent STATE FORMAT JSON;
+      SHOW REORDERER absent STATE pending FORMAT JSON;
       """
     Then the typed inspection refuses the read with "unknown_entity"
     When client "reader" submits this Plexus command request
       """
-      SHOW REORDERER held_notifications STATE FOR BRANCH KEY { absent = 'value' } FORMAT JSON;
+      SHOW REORDERER held_notifications STATE pending WHERE branch.absent = 'value' FORMAT JSON;
       """
-    Then the typed inspection refuses the read with "invalid_selection"
+    Then the typed inspection refuses the read with "unknown_column"
     # Shortening MAX TIME is dynamic: each branch releases what it holds, in key order, on its next tick.
     When these Plexus commands are executed on the leader node
       """
@@ -221,7 +221,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW CORRELATOR settle_orders STATE FOR BRANCH KEY { tenant = 'globex' } FORMAT TEXT;
+      SHOW CORRELATOR settle_orders STATE left WHERE branch.tenant = 'globex' FORMAT TEXT;
       """
     Then the last processor state counts 1 rows in 1 branches
     And the typed inspection used its unit owner and a remote page when the cluster permits it
@@ -470,12 +470,12 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
     When client "reader" submits this Plexus command request
       """
-      SHOW REORDERER held_notifications STATE FORMAT JSON;
+      SHOW REORDERER held_notifications STATE pending FORMAT JSON;
       """
     Then the typed inspection refuses the read with "owner_unavailable"
     When client "reader" submits this Plexus command request
       """
-      SHOW CORRELATOR settle_notifications STATE FORMAT JSON;
+      SHOW CORRELATOR settle_notifications STATE left FORMAT JSON;
       """
     Then the typed inspection refuses the read with "owner_unavailable"
 
@@ -520,7 +520,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     Given client "reader" is connected to node "node-1"
     When client "reader" executes these Plexus commands
       """
-      SHOW REORDERER held STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW REORDERER held STATE pending LIMIT 2 FORMAT JSON;
       """
     Then the last processor state counts 2 rows in 2 branches
     # The owner keeps room for the reply's descriptor and its body's framing, but not for its first
@@ -530,7 +530,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     And bulk memory on the owner of the last read processor keeps only "524288" bytes free
     And client "reader" begins executing these Plexus commands in the background
       """
-      SHOW REORDERER held STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW REORDERER held STATE pending LIMIT 2 FORMAT JSON;
       """
     Then the background Plexus execution is still running after "2s"
     # Once the memory is released, the owner's page runs again within the share its first row

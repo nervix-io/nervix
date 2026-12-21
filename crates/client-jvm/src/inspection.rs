@@ -6,6 +6,7 @@
 //! - **Must not know.** Storage, cursor encoding, paging decisions or command routing.
 
 mod sections;
+mod table;
 mod units;
 
 use jni::{
@@ -75,6 +76,15 @@ fn inspection_rejection<'local>(
         Some(reason) => marshal::inspection_rejection(reason),
         None => 0,
     })
+}
+
+native!(inspection_rejection_detail(handle: long) -> JString);
+fn inspection_rejection_detail<'local>(
+    env: &mut Env<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> Result<JString<'local>, Error> {
+    marshal::string(env, value!(handle).inspection()?.rejection_detail())
 }
 
 pub(super) fn counts<'local>(
@@ -165,6 +175,7 @@ pub(crate) const METHODS: &[jni::NativeMethod] = &[
     inspection_entity_name::METHOD,
     inspection_json::METHOD,
     inspection_rejection::METHOD,
+    inspection_rejection_detail::METHOD,
     inspection_counts::METHOD,
     inspection_unit_count::METHOD,
     inspection_continuation::METHOD,
@@ -174,3 +185,5 @@ pub(crate) const METHODS: &[jni::NativeMethod] = &[
 pub(crate) const UNIT_METHODS: &[jni::NativeMethod] = units::METHODS;
 #[cfg(all(test, feature = "jvm-tests"))]
 pub(crate) const SECTION_METHODS: &[jni::NativeMethod] = sections::METHODS;
+#[cfg(all(test, feature = "jvm-tests"))]
+pub(crate) const TABLE_METHODS: &[jni::NativeMethod] = table::METHODS;

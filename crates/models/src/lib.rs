@@ -147,7 +147,7 @@ pub use command::{
 };
 pub use completion::{
     BuiltinFunctionScope, CodecDirection, RelayQuestion, RelayRule, SemanticReference,
-    WindowRouteValue,
+    StateTableTarget, WindowRouteValue,
 };
 /// The required receive limit of a Pulsar client.
 pub use connector::PULSAR_MAX_MESSAGE_SIZE_KEY;
@@ -300,17 +300,17 @@ pub use connector::{
     SyslogFraming, SyslogIngestMode, SyslogIngestor, SyslogIngestorEntity, SyslogListenerClient,
     SyslogListenerIngestor, SyslogListenerIngestorAlteration, SyslogListenerIngestorChange,
     SyslogListenerTls, SyslogListenerTransport, TransferUnit, UnmetDeliveryRequirement,
-    UnmetPublishingRequirement, WEBSOCKETS_CONTROL_FRAME_BUDGET, WEBSOCKETS_TLS_FAILURE, WaitBound,
-    WebsocketsClientConfig, WebsocketsClientConfigError, WebsocketsConfigEntry,
-    WebsocketsConnectionIngestor, WebsocketsConnectionIngestorChange, WebsocketsEndpointIngestor,
-    WebsocketsEndpointIngestorChange, WebsocketsFrameType, WebsocketsIngestMode,
-    WebsocketsIngestor, WebsocketsIngestorAlteration, WebsocketsIngestorEntity,
-    WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders, WebsocketsUpgradeHeadersError,
-    WrittenChoice, ZeroMqConfigEntry, ZeroMqEmitter, ZeroMqEmitterChange, ZeroMqEmitterEntity,
-    ZeroMqIngestMode, ZeroMqIngestor, ZeroMqIngestorEntity, ZeroMqPullIngestor,
-    ZeroMqPullIngestorAlteration, ZeroMqPullIngestorChange, ZeroMqPushEmitter,
-    ZeroMqPushEmitterChange, ZeroMqPushEmitterMode, ZeroMqPushPublishingMode,
-    validate_clickhouse_client_config, validate_syslog_client_config,
+    UnmetInstancingRequirement, UnmetPublishingRequirement, WEBSOCKETS_CONTROL_FRAME_BUDGET,
+    WEBSOCKETS_TLS_FAILURE, WaitBound, WebsocketsClientConfig, WebsocketsClientConfigError,
+    WebsocketsConfigEntry, WebsocketsConnectionIngestor, WebsocketsConnectionIngestorChange,
+    WebsocketsEndpointIngestor, WebsocketsEndpointIngestorChange, WebsocketsFrameType,
+    WebsocketsIngestMode, WebsocketsIngestor, WebsocketsIngestorAlteration,
+    WebsocketsIngestorEntity, WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders,
+    WebsocketsUpgradeHeadersError, WrittenChoice, ZeroMqConfigEntry, ZeroMqEmitter,
+    ZeroMqEmitterChange, ZeroMqEmitterEntity, ZeroMqIngestMode, ZeroMqIngestor,
+    ZeroMqIngestorEntity, ZeroMqPullIngestor, ZeroMqPullIngestorAlteration,
+    ZeroMqPullIngestorChange, ZeroMqPushEmitter, ZeroMqPushEmitterChange, ZeroMqPushEmitterMode,
+    ZeroMqPushPublishingMode, validate_clickhouse_client_config, validate_syslog_client_config,
 };
 /// The required byte limit of a NATS STREAM pull.
 pub use connector::{NATS_MAX_MESSAGE_SIZE_KEY, NATS_MAX_PULL_BYTES_KEY};
@@ -359,7 +359,7 @@ pub use expression::{
     ConversionFunction, Expression, ExternalValue, FieldReference, FieldScope, Float64Literal,
     Inheritance, InheritedField, Invocation, Literal, MaterializedStateDependency,
     MaterializedStatePolicy, MembershipOperator, RangeOperator, RouteConstruction,
-    RouteParametrization, UnaryOperator,
+    RouteParametrization, TotalFunction, UnaryOperator,
 };
 pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory};
 pub use http_request::{
@@ -401,7 +401,7 @@ pub use node_record::{
     GpuDevices, GpuInventory, MAX_NODE_TAGS, MAX_PROPERTY_LIST_ITEMS, MAX_PROPERTY_TEXT_BYTES,
     MAX_TAG_KEY_BYTES, MAX_TAG_VALUE_BYTES, NodeInspection, NodeInspectionRecord,
     NodeInspectionRow, NodeProperties, NodeRecord, NodeTag, NodeTagError, NodeTags, OnnxRuntime,
-    OnnxRuntimeDetection, PropertyText, PropertyValueError, TagKey, TagValue, UndetectedReason,
+    PropertyText, PropertyValueError, TagKey, TagValue, UndetectedReason,
 };
 pub use node_ref::{DomainNodeRef, NodeRef};
 pub use operation::{
@@ -436,7 +436,8 @@ pub use processor::{
     CorrelatorMatchPolicy, CreateCorrelator, CreateDeduplicator, CreateInferencer, CreateJunction,
     CreateReingestor, CreateReorderer, CreateWasmProcessor, CreateWindowProcessor,
     DescribeInferencer, DescribeWasmProcessor, FlushPolicy, InferencerExecutionMode,
-    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
+    InferencerStateInitialization, InferencerStateSave, InferencerTensorDeclaration,
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerTensorSchemaError,
     InferencerWorkingMemory, InputCollectPolicy, ProcessorInputWhere, ProcessorInputs,
@@ -464,7 +465,9 @@ pub use quiesce::{
     WaitLimit,
 };
 pub use rebind_resource::{RebindResource, RebindResourceMembers, RebindResourceSelection};
-pub use relay_access::{RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay};
+pub use relay_access::{
+    RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay, RowAcknowledgement,
+};
 pub use remote::{
     RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeElementValue,
     RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
@@ -512,10 +515,11 @@ pub use state_branch_selection::{
     ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
 };
 pub use state_inspection::{
-    PartitionTransitionTotals, ProcessorStateSection, ResidentStateMemory,
-    RotateContinuationSecret, StateInspectionBranchSelection, StateInspectionCounts,
-    StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
-    StateInspectionRejection, StateInspectionStage, UnitPartitionCounts,
+    MATERIALIZED_RELAY_STATE_TABLE, PartitionTransitionTotals, ProcessorStateSection,
+    ResidentStateMemory, RotateContinuationSecret, StateInspectionBranchSelection,
+    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
+    StateInspectionRefusal, StateInspectionRejection, StateInspectionStage, StateTableColumn,
+    StateTableColumnScope, UnitPartitionCounts, fixed_state_tables,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{

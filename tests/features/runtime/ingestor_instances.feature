@@ -624,8 +624,8 @@ Feature: Ingestor instances are independent placement units
       | 1     | CLIENT PRODUCER       | FROM SCHEMA event                                                          |
       | 3     | CLIENT PRODUCER       | FROM SCHEMA event                                                          |
 
-  Scenario Outline: Pulsar single-consumer types refuse a fixed count above one
-    Given a 1 node nervix cluster is started
+  Scenario Outline: Pulsar single-consumer types refuse a fixed count above one on <nodes> nodes
+    Given a <nodes> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -636,21 +636,41 @@ Feature: Ingestor instances are independent placement units
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE PULSAR CLIENT broker CONFIG { 'addr' = 'pulsar://127.0.0.1:6650', 'max_message_size' = 1048576 };
-      """
-    When these Plexus statements fail with "reads through one consumer, so it refuses INSTANCES"
-      """
       CREATE PULSAR TOPIC INGESTOR spread_ingestor
         FROM broker TOPIC 'events' SUBSCRIPTION 'readers' PROVISIONED
+        TYPE SHARED INSTANCES 3 MODE NO ACK ON QUIESCE SUSPEND
+        DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      """
+    When these Plexus statements fail with "PULSAR TOPIC ingestors write INSTANCES 2 only with TYPE SHARED or KEY_SHARED; the statement writes TYPE <kind>"
+      """
+      CREATE PULSAR TOPIC INGESTOR single_ingestor
+        FROM broker TOPIC 'events' SUBSCRIPTION 'others' PROVISIONED
         TYPE <kind> INSTANCES 2 MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       """
+    And these Plexus commands fail with "PULSAR TOPIC ingestors write INSTANCES 3 only with TYPE SHARED or KEY_SHARED; the statement writes TYPE <kind>"
+      """
+      ALTER PULSAR TOPIC INGESTOR spread_ingestor SET TYPE <kind>;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE INGESTOR spread_ingestor;
+      """
+    Then the last command output contains
+      """
+      SUBSCRIPTION 'readers' PROVISIONED TYPE SHARED INSTANCES 3
+      """
 
     Examples:
-      | kind      |
-      | FAILOVER  |
-      | EXCLUSIVE |
+      | nodes | kind      |
+      | 1     | FAILOVER  |
+      | 3     | FAILOVER  |
+      | 1     | EXCLUSIVE |
+      | 3     | EXCLUSIVE |
 
   Scenario Outline: Transport-partition readers require one parametrizer partition structure
     Given a <nodes> node nervix cluster is started
@@ -685,7 +705,9 @@ Feature: Ingestor instances are independent placement units
       | 3     | TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE TO other_events INHERIT ALL PARAMETRIZED BY by_other SET tenant = message.tenant |
 
   Scenario Outline: Kafka transport-partition readers require domain offsets
-    Given a <nodes> node nervix cluster is started
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And a <nodes> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -695,16 +717,39 @@ Feature: Ingestor instances are independent placement units
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
-      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       """
-    When these Plexus statements fail with "KAFKA TOPIC INSTANCES PER TRANSPORT PARTITION requires OFFSET BY DOMAIN"
+    And Kafka topic "offsets_input_{{test_id}}" exists with 4 partitions
+    When these Plexus statements fail with "KAFKA TOPIC ingestors write INSTANCES PER TRANSPORT PARTITION only with OFFSET BY DOMAIN; the statement writes OFFSET BY CONSUMER GROUP START AT EARLIEST"
       """
-      CREATE KAFKA TOPIC INGESTOR bad_ingestor FROM broker TOPIC 'events'
+      CREATE KAFKA TOPIC INGESTOR bad_ingestor FROM broker TOPIC 'offsets_input_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'readers' START AT EARLIEST INSTANCES PER TRANSPORT PARTITION
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE KAFKA TOPIC INGESTOR spread_ingestor FROM broker TOPIC 'offsets_input_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      """
+    And these Plexus commands fail with "KAFKA TOPIC ingestors write INSTANCES PER TRANSPORT PARTITION only with OFFSET BY DOMAIN; the statement writes OFFSET BY CONSUMER GROUP START AT LATEST"
+      """
+      ALTER KAFKA TOPIC INGESTOR spread_ingestor
+        SET OFFSET BY CONSUMER GROUP 'readers' START AT LATEST;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE INGESTOR spread_ingestor;
+      """
+    Then the last command output contains
+      """
+      OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
       """
 
     Examples:

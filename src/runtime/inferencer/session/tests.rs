@@ -49,8 +49,8 @@ fn fixed(size: u32) -> InferencerTensorDimension {
     InferencerTensorDimension::Fixed(NonZeroU32::new(size).expect("test axes are positive"))
 }
 
-fn port(name: &str, dimensions: Vec<InferencerTensorDimension>) -> InferencerTensorMapping {
-    InferencerTensorMapping {
+fn port(name: &str, dimensions: Vec<InferencerTensorDimension>) -> InferencerMessageInputPlan {
+    InferencerMessageInputPlan {
         tensor: name.to_owned(),
         schema: dense(dimensions),
         expression: Expression::Literal(Literal::Null),
@@ -125,11 +125,13 @@ fn output_values(batch: &RuntimeRecordBatch, column: usize, row: usize) -> Vec<f
 
 async fn prepared(
     executor: &Executor,
-    inputs: Vec<InferencerTensorMapping>,
+    inputs: Vec<InferencerMessageInputPlan>,
     outputs: Vec<InferencerTensorDeclaration>,
     mode: InferencerExecutionMode,
     state: Option<&InferencerStatePlan>,
 ) -> Arc<PreparedInference> {
+    // The test stands for a node that loaded ONNX Runtime when it started.
+    crate::runtime::loaded_onnx_environment();
     Arc::new(
         PreparedInference::prepare(
             executor,
@@ -151,6 +153,8 @@ async fn prepared(
 fn running_state() -> InferencerStatePlan {
     InferencerStatePlan {
         bindings: vec![InferencerStatePortPlan {
+            field: nervix_models::FieldName::parse("total").assured("a fixture field"),
+            sensitive: false,
             input: "state_in".to_owned(),
             output: "state_out".to_owned(),
             schema: dense(vec![fixed(2)]),
@@ -211,7 +215,7 @@ async fn checked_running(executor: &Executor) -> (Arc<PreparedInference>, Infere
         1024,
         state_metrics(),
     );
-    let mut session = InferenceSession::new(Some(carried));
+    let mut session = InferenceSession::new(Some(carried), state_metrics());
     session
         .load(executor, &model("checked_running_sum.onnx"), &prepared)
         .await
@@ -248,7 +252,7 @@ async fn a_model_loads_and_runs_behind_the_data_path_semaphore() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     session
         .load(&executor, &model("matrix_identity.onnx"), &prepared)
         .await
@@ -285,6 +289,7 @@ async fn identity_keeping(
     executor: &Executor,
     working_memory: nervix_models::InferencerWorkingMemory,
 ) -> PreparedInference {
+    crate::runtime::loaded_onnx_environment();
     let matrix = vec![fixed(2), fixed(3)];
     PreparedInference::prepare(
         executor,
@@ -330,7 +335,7 @@ async fn one_admitted_job_runs_every_message_of_a_batch_one_at_a_time() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     session
         .load(&executor, &model("simple_score.onnx"), &prepared)
         .await
@@ -372,7 +377,7 @@ async fn an_accepted_run_waits_for_a_data_path_permit_and_keeps_its_rows() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     session
         .load(&executor, &model("simple_score.onnx"), &prepared)
         .await
@@ -402,7 +407,7 @@ async fn the_first_batch_waits_for_a_data_path_permit_to_load_its_session() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     let path = model("simple_score.onnx");
     let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
     {
@@ -472,7 +477,7 @@ async fn without_state_a_refused_message_fails_alone() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     session
         .load(&executor, &model("checked_running_sum.onnx"), &prepared)
         .await
@@ -510,7 +515,7 @@ async fn a_batched_run_groups_messages_by_shape_and_keeps_their_arrival_order() 
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     session
         .load(&executor, &model("dynamic_batch_score.onnx"), &prepared)
         .await
@@ -572,7 +577,7 @@ async fn a_batched_call_the_model_refuses_fails_its_messages_together() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let mut session = InferenceSession::new(None, state_metrics());
     session
         .load(&executor, &model("dynamic_batch_score.onnx"), &prepared)
         .await
@@ -917,8 +922,9 @@ async fn a_native_refusal_reaches_the_log_without_tensor_values() {
             charge,
             move |_charge, cancellation| {
                 tracing::dispatcher::with_default(&dispatch, || {
-                    let mut bound = BoundSession::load(&path, &definition, cancellation)
-                        .expect("the production owner loads the diagnostic fixture");
+                    let mut bound =
+                        BoundSession::load(&path, &definition, &state_metrics(), cancellation)
+                            .expect("the production owner loads the diagnostic fixture");
                     bound.run_messages(
                         &definition,
                         Some(&*generation),

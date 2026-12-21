@@ -308,8 +308,9 @@ archive; see [Restore Streams](#restore-streams).
   domain for internal schema, parametrizer, relay, codec, VHOST, signaling protocol, JSON/CBOR/AVRO wire
   schema, or resource choices;
   domain followed by a relay `Model` reference for relay fields; domain followed by a codec
-  `Model` reference for the fields of its output schema; and domain followed by a
-  `Resource` reference for completed resource versions. It MUST use the distinct wire-schema
+  `Model` reference for the fields of its output schema; domain followed by an internal schema
+  `Model` reference for that schema's fields, as an inferencer's state fields are chosen; and
+  domain followed by a `Resource` reference for completed resource versions. It MUST use the distinct wire-schema
   targets when a form requires an exact format. An ingestor-reference target MUST carry a
   domain and MUST match the selected connector and entity; the `HTTP ENDPOINT` and
   `WEBSOCKETS ENDPOINT` targets return endpoints of that `TYPE`, and the others return clients of
@@ -1650,10 +1651,13 @@ host.
 Every `SHOW ... STATE` statement and `DESCRIBE LICENSE` return this envelope; [State
 Inspection](./state-inspection.md) describes what each read means. Clients MUST retain
 `CommandOutcome.state` independently of the command message and preserve its
-Page-or-Rejected distinction, complete counts, unit identities, owners/replicas, captured origins,
-section schemas, watermark positions, row frames and continuation. A refused inspection has an
-unsuccessful command disposition while retaining its typed reason. Clients MUST NOT derive success
-from the presence of `state` or parse text to reconstruct rows.
+`Page`-or-`Table`-or-`Rejected` distinction: for `StateTablePage`, the table name, scoped flat
+columns (`Partition`, `Branch`, `State`), unparametrized row frames, returned row count and
+continuation; for `StateInspectionPage` (`DESCRIBE LICENSE`, `SHOW OPERATIONS`, WASM), complete
+counts, unit identities, owners/replicas, captured origins, section schemas, watermark positions,
+row frames and continuation; for `Rejected`, the typed reason and optional detail. A refused
+inspection has an unsuccessful command disposition while retaining its typed reason and detail.
+Clients MUST NOT derive success from the presence of `state` or parse text to reconstruct rows.
 
 Clients MUST preserve the inspection entity's typed scope. `DomainNodeInspectionEntity` contains
 a domain and node reference; `ClusterLicenseInspectionEntity` and
@@ -1671,13 +1675,11 @@ Clients MUST preserve full integer widths, float bits, datetime and duration val
 lists, null and redaction. Watermark column identities are their declared positions, never guessed
 names.
 
-Resume the opaque continuation with the same domain, inspected entity and selector. On `StaleContinuation`,
-start a new read; do not combine it with rows from the abandoned sequence. Complete counts describe
-the whole selected cut. An empty materialized page has no row sections or continuation. Processor
-reads use the same envelope: a window page with no retained inputs can still carry `header` and
-`accumulators` sections. Clients preserve these metadata frames without counting them toward the
-retained-row limit or continuation offset. See [Runtime Nodes](./processors.md#inspect-retained-window-state)
-for section meanings and
+Resume the opaque continuation with the same domain, inspected entity, table name and `WHERE`
+condition (or selector for WASM). On `StaleContinuation`, start a new read; do not combine it with
+rows from the abandoned sequence. For `StateTablePage`, `rows` counts the rows returned in this
+reply, while unfiltered totals stay in `DESCRIBE`. See
+[Runtime Nodes](./processors.md#inspect-retained-window-state) for table schemas and
 [State Inspection Envelope](./client-session-protocol.md#state-inspection-envelope).
 
 A `DESCRIBE` of a stateful entity sends `DescribeRecord` replies before the terminal command
@@ -1716,11 +1718,11 @@ absent fingerprint is the unparametrized execution, never an empty or zero finge
 continuation with the same domain, processor and selector; a refused resume starts a new read, and
 entries of the abandoned sequence are not combined with the new one.
 
-Inferencer inspections use that same contract. Clients preserve `header` metadata and each
-`tensor_1` onwards section, including the exact port names, `VEC<U64>` shape and `VEC<F32>`
-values. Float bits and whole-cell redaction survive without numeric conversion. Headers do not
-advance the tensor-row continuation. Section names are distinct from arbitrary model port names;
-their order is the written `STATE` order. See
+Inferencer inspections use that same contract. Clients preserve `header` metadata and the `state`
+section, one row per branch with one column per state schema field, typed as the schema declares
+it. Float bits and cell redaction survive without numeric conversion. Headers do not advance the
+`state`-row continuation. The column names are the state schema's field names, in its field
+order. See
 [Inspect Carried Inference State](./processors.md#inspect-carried-inference-state).
 
 The native Python, Ruby and JVM bindings expose this envelope through

@@ -968,6 +968,7 @@ kind = "cucumber"
 package = "nervix-scenarios"
 selections = ["deloxide", "deloxide-order"]
 tags = [
+  "@fatal_shutdown_service_proof",
   "@inherited_partition_lifecycle",
   "@inferencer_state_inspection",
   "@joint_membership_recovery",
@@ -1682,9 +1683,9 @@ selections = ["deloxide", "deloxide-order", "deloxide-stress"]
 test = "runtime::remote_dispatch::tests::deloxide_remote_ack_sweeps"
 
 [[workload]]
-coverage = "Bulk queue recovery, charged sequential image preparation, cancellation and memory admission through the production metadata owner. Native and filesystem waits remain untracked."
+coverage = "Bulk queue recovery, control permit release and memory admission through the production metadata owner, in the ONNX Runtime environment the process loaded at startup. Native and filesystem waits remain untracked."
 id = "owner.onnx-metadata-inspection"
-invariant = "Each fresh diagnostic owner process recovers from a full bulk queue, validates exact tensor bindings, bounds memory admission, stops image reads after cancellation and returns every buffer charge."
+invariant = "Each fresh diagnostic owner process recovers from a full bulk queue, validates exact tensor bindings, bounds memory admission and returns every charge."
 invocation = "owner-tests"
 selections = ["deloxide", "deloxide-order", "deloxide-stress"]
 test = "application::model_validation::tests::deloxide_onnx_metadata_inspection"
@@ -1715,6 +1716,16 @@ id = "scenario.diagnostic-server-processes"
 invariant = "Real diagnostic server processes on one and three nodes stop gracefully with status 0, keep the detector's start-up output out of their logs, and record a running detector with no findings."
 invocation = "scenarios"
 scenario = "Diagnostic server processes record a running detector and stop gracefully on a <nodes> node cluster"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Real one- and three-node processes encounter an unexpected listener or gossip service ending, then exercise the tracked shutdown and storage release paths. The native process deadline, channel and logging are untracked."
+examples = 2
+feature = "tests/features/cluster/fatal_shutdown.feature"
+id = "scenario.fatal-service-shutdown"
+invariant = "A node whose vital service ends cleanly completes its safe shutdown and exits with failure, while diagnostic evidence records no finding."
+invocation = "scenarios"
+scenario = "A failed service lets a healthy node save its work and exit with failure"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -2841,6 +2852,16 @@ id = "stress.diagnostic-server-processes"
 invariant = "Real diagnostic server processes on one and three nodes stop gracefully with status 0, keep the detector's start-up output out of their logs, and record a running detector with no findings."
 invocation = "stress-scenarios"
 scenario = "Diagnostic server processes record a running detector and stop gracefully on a <nodes> node cluster"
+selections = ["deloxide-stress"]
+
+[[workload]]
+coverage = "Under scheduling stress: Tracked shutdown and state-store locks when a listener or gossip service ends on real processes in one- and three-node clusters. The native deadline and output remain outside lock instrumentation."
+examples = 2
+feature = "tests/features/cluster/fatal_shutdown.feature"
+id = "stress.fatal-service-shutdown"
+invariant = "A node whose vital service ends cleanly completes its safe shutdown and exits with failure, while diagnostic evidence records no finding."
+invocation = "stress-scenarios"
+scenario = "A failed service lets a healthy node save its work and exit with failure"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -5849,6 +5870,8 @@ workloads = [
   "stress.inferencer-capacity",
   "scenario.inferencer-replica",
   "stress.inferencer-replica",
+  "scenario.inferencer-named-state-restart",
+  "stress.inferencer-named-state-restart",
   "scenario.inferencer-relocation",
   "stress.inferencer-relocation",
   "scenario.inferencer-drain",
@@ -7412,9 +7435,9 @@ coverage = "Inference periodic/final checkpoint persistence, restore, branch ret
 examples = 2
 feature = "tests/features/runtime/inferencer_state_lifecycle.feature"
 id = "scenario.inferencer-recreate"
-invariant = "Recreating an inferencer starts both branch sums from INITIAL."
+invariant = "Recreating an inferencer starts both branch sums from INITIALIZE."
 invocation = "scenarios"
-scenario = "Recreating an inferencer starts both branch sums from INITIAL"
+scenario = "Recreating an inferencer starts both branch sums from INITIALIZE"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7422,9 +7445,9 @@ coverage = "Under scheduling stress: Inference periodic/final checkpoint persist
 examples = 2
 feature = "tests/features/runtime/inferencer_state_lifecycle.feature"
 id = "stress.inferencer-recreate"
-invariant = "Recreating an inferencer starts both branch sums from INITIAL."
+invariant = "Recreating an inferencer starts both branch sums from INITIALIZE."
 invocation = "stress-restore-scenarios"
-scenario = "Recreating an inferencer starts both branch sums from INITIAL"
+scenario = "Recreating an inferencer starts both branch sums from INITIALIZE"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -7432,9 +7455,9 @@ coverage = "Inference periodic/final checkpoint persistence, restore, branch ret
 examples = 2
 feature = "tests/features/runtime/inferencer_state_lifecycle.feature"
 id = "scenario.inferencer-ttl"
-invariant = "TTL eviction starts returning inferencer branches from INITIAL."
+invariant = "TTL eviction starts returning inferencer branches from INITIALIZE."
 invocation = "scenarios"
-scenario = "TTL eviction starts returning inferencer branches from INITIAL"
+scenario = "TTL eviction starts returning inferencer branches from INITIALIZE"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7442,9 +7465,9 @@ coverage = "Under scheduling stress: Inference periodic/final checkpoint persist
 examples = 2
 feature = "tests/features/runtime/inferencer_state_lifecycle.feature"
 id = "stress.inferencer-ttl"
-invariant = "TTL eviction starts returning inferencer branches from INITIAL."
+invariant = "TTL eviction starts returning inferencer branches from INITIALIZE."
 invocation = "stress-restore-scenarios"
-scenario = "TTL eviction starts returning inferencer branches from INITIAL"
+scenario = "TTL eviction starts returning inferencer branches from INITIALIZE"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -7485,6 +7508,26 @@ id = "stress.inferencer-replica"
 invariant = "A promoted inference replica continues both branches from at least their confirmed checkpoints."
 invocation = "stress-restore-scenarios"
 scenario = "A promoted inference replica continues both branches from at least their confirmed checkpoints"
+selections = ["deloxide-stress-restore"]
+
+[[workload]]
+coverage = "Named state fields: periodic and final checkpoint persistence of each branch's schema-named fields, their restore after a restart and replica installation reach the state store's tracked installation locks. Native tensor operations, pointer publication, async admission and transport waits are outside Deloxide; the carrier Shuttle check and typed transport Turmoil scenario cover their declared boundaries."
+examples = 2
+feature = "tests/features/runtime/inferencer_named_state.feature"
+id = "scenario.inferencer-named-state-restart"
+invariant = "Two branches that start from the same nonzero named INITIALIZE total each resume their own named totals after a restart."
+invocation = "scenarios"
+scenario = "Two branches start from the same nonzero named total and resume their own totals after a restart"
+selections = ["deloxide", "deloxide-order"]
+
+[[workload]]
+coverage = "Under scheduling stress: Named state fields: periodic and final checkpoint persistence of each branch's schema-named fields, their restore after a restart and replica installation reach the state store's tracked installation locks. Native tensor operations, pointer publication, async admission and transport waits are outside Deloxide; the carrier Shuttle check and typed transport Turmoil scenario cover their declared boundaries."
+examples = 2
+feature = "tests/features/runtime/inferencer_named_state.feature"
+id = "stress.inferencer-named-state-restart"
+invariant = "Two branches that start from the same nonzero named INITIALIZE total each resume their own named totals after a restart."
+invocation = "stress-restore-scenarios"
+scenario = "Two branches start from the same nonzero named total and resume their own totals after a restart"
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
@@ -8161,9 +8204,9 @@ coverage = "Inference inspection captures replica confirmations through the chec
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "scenario.inferencer-inspection"
-invariant = "Stateful inference publishes typed tensor inspection pages with complete branch headers, exact values or whole-value redaction, bounded paging and stale-cut refusal."
+invariant = "Stateful inference publishes typed named-field inspection pages with complete branch headers, exact values or field redaction, bounded paging and stale-cut refusal."
 invocation = "scenarios"
-scenario = "Stateful inference publishes typed tensor inspection pages"
+scenario = "Stateful inference publishes typed named-field inspection pages"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -8171,9 +8214,9 @@ coverage = "Under scheduling stress: inference inspection captures replica confi
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "stress.inferencer-inspection"
-invariant = "Stateful inference publishes typed tensor inspection pages with complete branch headers, exact values or whole-value redaction, bounded paging and stale-cut refusal."
+invariant = "Stateful inference publishes typed named-field inspection pages with complete branch headers, exact values or field redaction, bounded paging and stale-cut refusal."
 invocation = "stress-scenarios"
-scenario = "Stateful inference publishes typed tensor inspection pages"
+scenario = "Stateful inference publishes typed named-field inspection pages"
 selections = ["deloxide-stress"]
 
 [[workload]]

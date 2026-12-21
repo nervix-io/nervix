@@ -43,6 +43,10 @@ pub enum Expression {
         function: BuiltinFunctionName,
         #[rkyv(omit_bounds)]
         arguments: Vec<Self>,
+        /// The result type the author wrote after the name, as in `SUM::<I64>(input.small)`. Only
+        /// a [`TotalFunction`] takes one, and the declared field a whole call fills supplies an
+        /// omitted one.
+        result_type: Option<ParseAsType>,
     },
     UdfCall {
         function: UdfName,
@@ -110,6 +114,40 @@ pub enum Expression {
         document: Box<Self>,
         path: JsonPath,
     },
+}
+
+/// A builtin whose call chooses its result type: the type written after its name, as in
+/// `SUM::<I64>(input.small)`, or the type of the declared field the whole call fills. Every other
+/// builtin returns its one result type.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::Display,
+    strum::EnumIter,
+)]
+#[strum(ascii_case_insensitive, serialize_all = "snake_case")]
+pub enum TotalFunction {
+    /// `SUM` over the rows a window retains, and `sum` over the elements of a list.
+    Sum,
+    /// `AVG` over the rows a window retains.
+    Avg,
+    /// `mean` over the elements of a list.
+    Mean,
+}
+
+impl TotalFunction {
+    /// The total `function` names, when its call chooses its result type.
+    pub fn of(function: &BuiltinFunctionName) -> Option<Self> {
+        function.as_str().parse().ok()
+    }
 }
 
 /// The function that converts a value or reads a typed value from text.
@@ -299,6 +337,7 @@ impl Expression {
             Self::Call {
                 function,
                 arguments,
+                ..
             } => {
                 visitor(function, arguments);
                 for argument in arguments {
@@ -536,6 +575,7 @@ pub enum FieldScope {
     PartialOutput,
     Error,
     Node,
+    State,
 }
 
 #[derive(
@@ -820,6 +860,7 @@ mod tests {
                     arguments: vec![Expression::Field(FieldReference::bare(
                         FieldName::parse("raw").expect("valid field name"),
                     ))],
+                    result_type: None,
                 }],
             })
         };
@@ -865,6 +906,7 @@ mod tests {
             expression: Box::new(Expression::Call {
                 function: BuiltinFunctionName::parse("abs").expect("valid function name"),
                 arguments: vec![scaled],
+                result_type: None,
             }),
             function: crate::ConversionFunction::TryCast,
             target: Some(ParseAsType::I64),

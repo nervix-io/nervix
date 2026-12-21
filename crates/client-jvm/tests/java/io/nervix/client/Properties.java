@@ -68,9 +68,39 @@ public final class Properties {
     public static void inspectionRefused(Nervix.Inspection inspection, String json, int code) {
         try (inspection) {
             require(inspection.rejection().code() == code, "exact refusal kind");
+            require("offered tables: record".equals(inspection.rejectionDetail()), "exact refusal detail");
+            require(inspection.table() == null, "a refusal has no table");
             require(inspection.domain().equals("sales") && inspection.entityName().equals("plain"), "refused identity");
             require(inspection.counts() == null && inspection.unitCount() == null && inspection.continuation() == null && inspection.units().isEmpty(), "a refusal is distinct from an empty page");
             require(inspection.json().equals(json), "complete refused JSON");
+        }
+    }
+    public static void inspectionTable(Nervix.Inspection inspection, String json, byte[] expectedFrame) {
+        require(inspection.json().equals(json), "complete table JSON");
+        require(inspection.rejection() == null && inspection.rejectionDetail() == null, "table has no refusal");
+        require(inspection.counts() == null && inspection.unitCount() == null && inspection.units().isEmpty(), "table has no unit page");
+        require("opaque\0table".equals(inspection.continuation()), "table continuation on envelope");
+        var table = inspection.table();
+        require(table != null, "flat table present");
+        inspection.close();
+        try (table) {
+            require("record".equals(table.name()) && table.rows() == 1, "table metadata");
+            require("opaque\0table".equals(table.continuation()), "table continuation");
+            var columns = table.columns();
+            require(columns.size() == 5, "all table columns");
+            require(columns.get(0).equals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.PARTITION, "partition", "partition")), "partition column");
+            require(columns.get(1).equals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.BRANCH, "tenant", "branch.tenant")), "branch column");
+            require(columns.get(2).equals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.STATE, "sequence", "state.sequence")), "state column");
+            try (var schema = table.schema()) {
+                require(schema.parametrizer() == null, "flat table schema is unparametrized");
+                require(schema.fields(Nervix.Part.ROWS).stream().map(Nervix.Field::name).toList().equals(List.of("partition", "tenant", "sequence", "secret", "note")), "flat table schema order");
+            }
+            var frames = table.frames();
+            require(frames.size() == 1, "one table frame");
+            try (var frame = frames.getFirst()) {
+                require(frame.rowCount() == 1, "table frame rows");
+                require(Arrays.equals(bytes(frame.frame()), expectedFrame), "exact table frame bytes");
+            }
         }
     }
     /** Every fact of an outcome's reports, read through the public records, in document order. */

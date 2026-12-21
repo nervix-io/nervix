@@ -98,26 +98,27 @@ impl<R> TaskFailures<R> {
 #[derive(Debug)]
 pub(super) struct TaskStatus<R> {
     failures: ArcSwapOption<TaskFailures<R>>,
-    /// Announces that a retry the task or its connector had published ended: its failure was
-    /// cleared, or a failure without a retry replaced it. A drain that counts the task as retrying
-    /// then reads it again. A healthy path ends no retry and announces nothing.
-    retry_ended: Notify,
+    /// Announces that a retry the task or its connector published began or ended: a failure with a
+    /// retry replaced one without, a failure without a retry replaced one with, or the failure was
+    /// cleared. A drain that tells retrying work from work in motion then reads the task again. A
+    /// healthy path begins and ends no retry and announces nothing.
+    retry_changed: Notify,
 }
 
 impl<R> Default for TaskStatus<R> {
     fn default() -> Self {
         Self {
             failures: ArcSwapOption::empty(),
-            retry_ended: Notify::new(),
+            retry_changed: Notify::new(),
         }
     }
 }
 
 impl<R> TaskStatus<R> {
-    /// Resolves once a published retry ends after this call. Register before reading the status,
-    /// so a retry that ends between the read and the wait still ends the wait.
-    pub(super) fn retry_ended(&self) -> Notified<'_> {
-        self.retry_ended.notified()
+    /// Resolves once a published retry begins or ends after this call. Register before reading the
+    /// status, so a retry that begins or ends between the read and the wait still ends the wait.
+    pub(super) fn retry_changed(&self) -> Notified<'_> {
+        self.retry_changed.notified()
     }
 }
 
@@ -165,9 +166,9 @@ impl<R: Clone + PartialEq> TaskStatus<R> {
             return;
         }
         // Only this owner's writer replaces its failure, so the retry it published is the one the
-        // replacement ends.
-        let ends_retry =
-            failure.retry.is_none() && current.is_some_and(|current| current.retry.is_some());
+        // replacement begins or ends.
+        let retried = current.is_some_and(|current| current.retry.is_some());
+        let changes_retry = failure.retry.is_some() != retried;
         drop(published);
         let failure = Arc::new(failure);
         self.failures.rcu(|current| {
@@ -180,8 +181,8 @@ impl<R: Clone + PartialEq> TaskStatus<R> {
             }
             TaskFailures::replace(current.as_deref(), owner, Some(failure.clone()))
         });
-        if ends_retry {
-            self.retry_ended.notify_waiters();
+        if changes_retry {
+            self.retry_changed.notify_waiters();
         }
     }
 
@@ -249,7 +250,7 @@ impl<R: Clone + PartialEq> TaskStatus<R> {
                 current.clone()
             }
         });
-        self.retry_ended.notify_waiters();
+        self.retry_changed.notify_waiters();
     }
 }
 

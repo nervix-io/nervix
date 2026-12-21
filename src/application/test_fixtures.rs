@@ -803,6 +803,8 @@ pub(in crate::application) async fn build_test_service_inner(
     #[cfg(feature = "testing")] probe: Option<ConsensusTestProbe>,
     runtime: Runtime,
 ) -> (TestService, Consensus) {
+    // A test service stands for a node that has started, which loaded ONNX Runtime first.
+    crate::runtime::loaded_onnx_environment();
     let path = test_db_path();
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(&path).expect("test db directory should exist");
@@ -978,9 +980,15 @@ pub(in crate::application) async fn build_test_service_inner(
                 gpus: nervix_models::GpuInventory::Undetected(
                     nervix_models::UndetectedReason::LibraryUnavailable,
                 ),
-                onnx: nervix_models::OnnxRuntimeDetection::Undetected(
-                    nervix_models::UndetectedReason::LibraryUnavailable,
-                ),
+                onnx: nervix_models::OnnxRuntime {
+                    version: nervix_models::Detected::Undetected(
+                        nervix_models::UndetectedReason::NotReported,
+                    ),
+                    providers: nervix_models::Detected::Undetected(
+                        nervix_models::UndetectedReason::NotReported,
+                    ),
+                    cuda: nervix_models::CudaProviderRegistration::NotInLibrary,
+                },
             },
             tags: nervix_models::NodeTags::default(),
         })

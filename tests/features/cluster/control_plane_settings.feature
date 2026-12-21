@@ -8,12 +8,10 @@ Feature: Control-plane and session settings
       """
       ALTER CLUSTER SET OWNERSHIP_FORCED_RECOVERY_BUDGET = 7s,
         OWNERSHIP_HANDOFF_POLL_INTERVAL = 150ms,
-        DOMAIN_DRAIN_POLL_INTERVAL = 40ms,
         RUNTIME_READINESS_PROPAGATION_BOUND = 25s;
       """
     Then node "node-1" eventually reports status containing "ownership-forced-recovery-budget committed=7s"
     And node "node-<cluster_size>" eventually reports status containing "ownership-handoff-poll-interval committed=150ms"
-    And node "node-<cluster_size>" eventually reports status containing "domain-drain-poll-interval committed=40ms"
     And node "node-<cluster_size>" eventually reports status containing "runtime-readiness-propagation-bound committed=25s"
 
     Examples:

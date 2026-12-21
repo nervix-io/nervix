@@ -452,7 +452,10 @@ fn placement_group_bonds(
     }
     let mut bonds = vec![Vec::new(); groups.groups.len()];
     for (pair, resolved) in &effective.pairs {
-        if resolved.policy != PlacementPolicy::RequireColocation {
+        // A hop with a side awaiting its topology binds no unit yet, so no group holds it.
+        if resolved.policy != PlacementPolicy::RequireColocation
+            || resolved.correspondence.awaits_topology()
+        {
             continue;
         }
         let indices = by_node
@@ -518,7 +521,7 @@ impl PlacementTopology {
             adjacency_sets.entry(source_key.clone()).or_default();
             let mut pending = graph
                 .edges_directed(*source, Direction::Outgoing)
-                .filter(|edge| edge.weight().is_runtime_flow_edge())
+                .filter(|edge| edge.weight().is_placement_hop_edge())
                 .map(|edge| edge.target())
                 .collect::<Vec<_>>();
             let mut visited = HashSet::default();
@@ -540,7 +543,7 @@ impl PlacementTopology {
                 pending.extend(
                     graph
                         .edges_directed(index, Direction::Outgoing)
-                        .filter(|edge| edge.weight().is_runtime_flow_edge())
+                        .filter(|edge| edge.weight().is_placement_hop_edge())
                         .map(|edge| edge.target()),
                 );
             }
@@ -1602,6 +1605,114 @@ mod tests {
         assert_eq!(
             node_placement(&schedule, ModelKind::Emitter, "emit").assigned_single_node(),
             Some(owner)
+        );
+    }
+
+    #[test]
+    fn no_placement_rule_covers_a_route_from_error_arms_to_their_error_relay() {
+        use crate::registry::{
+            domain_state::DomainState,
+            test_fixtures::{
+                codec, emitter, error_arms, junction, parametrizer_for_relay,
+                relay_parametrized_by_relay_parametrizer, schema, wire_schema,
+            },
+        };
+        let arms_sending_to = |relay: &str| {
+            error_arms(&format!(
+                "ON ANY ERROR SEND TO {relay} SET value = input.value"
+            ))
+        };
+
+        let Model::Parametrizer(mut parametrization) = parametrizer_for_relay("events", "row")
+        else {
+            unreachable!("the fixture declares a parametrizer");
+        };
+        parametrization.partitions = nervix_models::ParametrizerPartitions::Direct(nonzero!(4u16));
+        let Model::Emitter(mut sink) = emitter("sink", "events", "json", "broker") else {
+            unreachable!("the fixture emits to Kafka");
+        };
+        sink.instances = nervix_models::EmitterInstances::Count(nonzero!(2u64));
+        sink.error_arms = arms_sending_to("failed_events");
+        let Model::Junction(mut forward) = junction("forward", &["events"], "clean") else {
+            unreachable!("the fixture builds a junction");
+        };
+        forward.error_arms = arms_sending_to("failed_events");
+        let models: ModelIndex = [
+            schema("row"),
+            wire_schema("event_wire"),
+            codec("json", "row"),
+            client_model("broker"),
+            Model::Parametrizer(parametrization),
+            relay_parametrized_by_relay_parametrizer("events", "row"),
+            relay_parametrized_like("clean", "row", "events"),
+            relay_parametrized_like("failed_events", "row", "events"),
+            Model::Junction(forward),
+            Model::Emitter(sink),
+            Model::Placement(CreatePlacement::domain_wide(
+                named("local"),
+                PlacementPolicy::RequireColocation,
+                None,
+            )),
+            placement(
+                "errors_local",
+                &["events"],
+                &["failed_events"],
+                PlacementPolicy::RequireColocation,
+                None,
+            ),
+        ]
+        .into_iter()
+        .collect();
+
+        let state = DomainState::build(&named("errors"), &models)
+            .assured("no rule covers an error route, whatever unit correspondence it would have");
+        let plan = state.graph.placement_plan();
+
+        let failed_events = NodeRef::new(ModelKind::Relay, named::<ModelName>("failed_events"));
+        assert!(
+            plan.effective_pairs
+                .iter()
+                .all(|hop| hop.right != failed_events && hop.left != failed_events),
+            "an error relay reached only through error arms is in no placement hop: {:?}",
+            plan.effective_pairs
+        );
+        let corridor = plan
+            .rules
+            .iter()
+            .find(|rule| rule.name == named("errors_local"))
+            .assured("the corridor rule is planned");
+        assert!(
+            corridor
+                .endpoint_pairs
+                .iter()
+                .all(|endpoint| !endpoint.connected && endpoint.corridor.is_empty()),
+            "a corridor runs through no error route"
+        );
+        assert!(corridor.claims.is_empty());
+        let domain_wide = plan
+            .rules
+            .iter()
+            .find(|rule| rule.name == named("local"))
+            .assured("the domain-wide rule is planned");
+        let mut claimed = domain_wide
+            .claims
+            .iter()
+            .map(|claim| {
+                (
+                    claim.left.identifier.as_str(),
+                    claim.right.identifier.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        claimed.sort_unstable();
+        assert_eq!(
+            claimed,
+            [
+                ("events", "forward"),
+                ("events", "sink"),
+                ("forward", "clean")
+            ],
+            "the domain-wide rule still covers every route that delivers rows"
         );
     }
 

@@ -2017,10 +2017,10 @@ mod tests {
     fn one_shot_inspection_uses_the_statement_machine_output() {
         for query in [
             "DESCRIBE TRANSACTION 'tx-1' OPERATION 1 FORMAT JSON;",
-            "SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;",
-            "SHOW REORDERER held STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;",
-            "SHOW CORRELATOR settle STATE FORMAT JSON;",
-            "SHOW INFERENCER running STATE LIMIT 1 FORMAT JSON;",
+            "SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;",
+            "SHOW REORDERER held STATE pending WHERE state.value > 1 LIMIT 2 FORMAT JSON;",
+            "SHOW CORRELATOR settle STATE left FORMAT JSON;",
+            "SHOW INFERENCER running STATE header LIMIT 1 FORMAT JSON;",
         ] {
             assert!(machine_inspection_output(query) == Some(MachineInspectionOutput::Document));
         }
@@ -2031,9 +2031,9 @@ mod tests {
         );
         for query in [
             "SHOW WASM PROCESSOR worker STATE;",
-            "SHOW RELAY events MATERIALIZED STATE FORMAT TEXT;",
-            "SHOW CORRELATOR settle STATE;",
-            "SHOW INFERENCER running STATE;",
+            "SHOW RELAY events MATERIALIZED STATE record FORMAT TEXT;",
+            "SHOW CORRELATOR settle STATE left;",
+            "SHOW INFERENCER running STATE header;",
             "DESCRIBE TRANSACTION;",
             "DESCRIBE TRANSACTION FORMAT JSON; SHOW TRANSACTIONS;",
             "DESCRIBE TRANSACTION FORMAT JSON; ???",

@@ -180,8 +180,8 @@ pub enum AppError {
     InvalidNodeTags,
     #[error("invalid --cluster-id")]
     InvalidClusterId,
-    #[error("the gossip server stopped")]
-    GossipStopped,
+    #[error("the node stopped after a fatal failure")]
+    FatalShutdown,
     #[error("invalid database capacity settings")]
     InvalidDatabaseSettings,
     #[error("invalid DNS settings")]
@@ -225,6 +225,9 @@ pub enum AppError {
     StartDeadlockDiagnostics,
     #[error("failed to start termination signal supervision")]
     SuperviseTerminationSignals,
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    #[error("failed to start process fatal shutdown supervision")]
+    SuperviseFatalShutdown,
     #[error("the AWS-LC module this executable runs failed its verification")]
     CryptoModule,
     #[error("the task running the public listeners failed")]
