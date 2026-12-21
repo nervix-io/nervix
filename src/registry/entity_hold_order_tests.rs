@@ -101,6 +101,20 @@ fn scheduled_domain(domain: nervix_models::DomainName, models: Vec<Model>) -> Sc
 }
 
 /// The domain `models` make up, its units placed on no node, with `placement_groups`.
+/// The units each of `nodes` declares as `schedule` runs it: the generated ingestor's is an
+/// instance, every other generated node's the single unit.
+fn units_declared_in(schedule: &DomainSchedule, nodes: &[NodeRef]) -> Vec<NodeUnitRef> {
+    let mut units = Vec::new();
+    for node in nodes {
+        let scheduled = schedule.nodes.get(node);
+        let scheduled = scheduled.assured("the test asks only for generated nodes");
+        for unit in scheduled.declared_units() {
+            units.push(NodeUnitRef::new(node.clone(), unit));
+        }
+    }
+    units
+}
+
 fn grouped_domain(
     domain: nervix_models::DomainName,
     models: Vec<Model>,
@@ -784,8 +798,9 @@ impl GeneratedAlteration {
         together.extend(created.iter().cloned());
         let mut placement_groups = Vec::new();
         if together.len() > 1 {
+            let ungrouped = grouped_domain(named("generated"), changed_models.clone(), Vec::new());
             placement_groups.push(PlacementGroup {
-                members: single_units(&together),
+                members: units_declared_in(&ungrouped.schedule, &together),
             });
         }
         let changed = grouped_domain(named("generated"), changed_models, placement_groups);
@@ -1165,7 +1180,7 @@ fn bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay()
 /// acknowledgements before the first relay closes exactly when a node the move leaves in place can
 /// hold its rows for a relay the move closes.
 fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
-    let units = single_units(&alteration.affected);
+    let units = units_declared_in(&alteration.changed.schedule, &alteration.affected);
     let plan = EntityGatePlan::for_ownership_handoff(
         Some(&alteration.domain),
         Some(&alteration.changed),
@@ -1195,7 +1210,10 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
         assert_eq!(order.whole(), emptied, "{order:?}");
     }
     let mut with_created = units.clone();
-    with_created.extend(single_units(&alteration.created));
+    with_created.extend(units_declared_in(
+        &alteration.changed.schedule,
+        &alteration.created,
+    ));
     let with_created = with_created.into_iter().collect::<Vec<_>>();
     assert_eq!(
         EntityHoldOrder::plan_move(&alteration.schedule, &with_created, plan.relays(), rows),
