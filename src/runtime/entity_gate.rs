@@ -683,6 +683,12 @@ impl NodeQuiesceCounters {
         }
     }
 
+    /// Whether a drain waits for this node's work, so that whoever keeps some of it until a flush
+    /// sends it on at once.
+    pub(super) fn is_drain_observed(&self) -> bool {
+        self.admitted.is_observed() || self.outstanding.is_observed()
+    }
+
     /// Counts `items` of work this node has admitted.
     pub(super) fn admit(&self, items: usize) {
         self.outstanding.add(items);
@@ -2059,6 +2065,33 @@ impl Runtime {
             .is_some_and(|operation| operation.is_held())
     }
 
+    /// The work counters of `units` on this node, and after them those of their graph nodes as a
+    /// whole. The task that buffers what a graph node's error arms send serves every unit of it and
+    /// counts there. A row passes from the unit to that task, so the counts are read in this order.
+    fn quiesce_counters_of(
+        &self,
+        domain: &DomainName,
+        units: &[NodeUnitRef],
+    ) -> Vec<Arc<NodeQuiesceCounters>> {
+        let own = units
+            .iter()
+            .filter(|member| member.unit != Unit::SINGLE)
+            .map(|member| DomainNodeUnitRef::new(member.node.in_domain(domain), member.unit));
+        let whole = units
+            .iter()
+            .map(|member| DomainNodeUnitRef::single(member.node.in_domain(domain)));
+        let mut taken = BTreeSet::new();
+        let mut counters = Vec::new();
+        for key in own.chain(whole) {
+            if let Some(unit) = self.inner.node_quiesce_counters.get(&key)
+                && taken.insert(key)
+            {
+                counters.push(unit.value().clone());
+            }
+        }
+        counters
+    }
+
     /// The batches `relays` hold on this node, in transit and queued for any of their readers, in the
     /// partitions `targets` names units of.
     fn batches_held_by(
@@ -2117,34 +2150,23 @@ impl Runtime {
         let held_for_move = moving.held();
         let units = self.entity_gate_units(domain, targets);
         let queued = self.queued_for_moved_units(domain, &units, &moving);
-        let node_work_items = units
+        let counted_work = self
+            .quiesce_counters_of(domain, &units)
             .iter()
-            .map(|member| {
-                let work = match self
-                    .inner
-                    .node_quiesce_counters
-                    .get(&DomainNodeUnitRef::new(
-                        member.node.in_domain(domain),
-                        member.unit,
-                    )) {
-                    Some(counters) => counters.outstanding_work_for(purpose),
-                    None => 0,
-                };
-                let emitter_work = if member.node.kind == ModelKind::Emitter {
-                    match self.inner.emitter_buffers.get(&DomainNodeUnitRef::new(
-                        member.node.in_domain(domain),
-                        member.unit,
-                    )) {
-                        Some(messages) => messages.held(),
-                        None => 0,
-                    }
-                } else {
-                    0
-                };
-                work.checked_add(emitter_work)
-                    .assured("counts total work held in memory")
+            .map(|counters| counters.outstanding_work_for(purpose))
+            .sum::<usize>();
+        let emitter_messages = units
+            .iter()
+            .filter(|member| member.node.kind == ModelKind::Emitter)
+            .filter_map(|member| {
+                let key = DomainNodeUnitRef::new(member.node.in_domain(domain), member.unit);
+                self.inner.emitter_buffers.get(&key)
             })
-            .sum();
+            .map(|messages| messages.held())
+            .sum::<usize>();
+        let node_work_items = counted_work
+            .checked_add(emitter_messages)
+            .assured("both counts total work this node already holds in memory");
         let outstanding_acks = units
             .iter()
             .filter(|member| member.node.kind == ModelKind::Ingestor)

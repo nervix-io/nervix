@@ -22,7 +22,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
-    ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
+    AckMode, ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
     EntityGateTargets, ModelKind, ModelName, NodeRef, NodeUnitRef, RelayName, Unit,
 };
 use nervix_primitives::{

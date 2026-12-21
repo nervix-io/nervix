@@ -285,11 +285,10 @@ impl Runtime {
                 }
             }
         }
-        for unit in self.entity_gate_units(&scope.domain, &scope.targets) {
+        let units = self.entity_gate_units(&scope.domain, &scope.targets);
+        owners.counters = self.quiesce_counters_of(&scope.domain, &units);
+        for unit in units {
             let key = DomainNodeUnitRef::new(unit.node.in_domain(&scope.domain), unit.unit);
-            if let Some(counters) = self.inner.node_quiesce_counters.get(&key) {
-                owners.counters.push(counters.value().clone());
-            }
             if unit.node.kind == ModelKind::Ingestor
                 && let Some(roots) = self.inner.in_flight_by_ingestor.get(&key)
             {

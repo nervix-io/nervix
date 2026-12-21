@@ -1199,6 +1199,12 @@ relay batch still moving. The task that reads a unit's relays registers its queu
 work counters, so the reading counts that unit's own backlog and never the one another reader of the
 same relay has.
 
+What a graph node's error arms buffer until their route flushes counts as the graph node's work, from
+before the failed row lets go until the error relay accepted the record. While a drain waits for that
+work, the task that buffers the records sends each one on as it comes, because the flush the drain
+asked for may have run before. The task serves every unit of the graph node on this node, so the drain
+of one partition reads that count too, after the partition's own.
+
 A timer of a processor's branch can release rows while no input arrives. The branch counts a due
 timer as work before it looks at the freeze again. The drain publishes the freeze, updates the same
 count by a read-modify-write that changes nothing, and then reads everything once more. So either the

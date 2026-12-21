@@ -991,8 +991,9 @@ node, the batches queued for those units, and the work the units have in hand, a
 running included. It reads each relay's admission sequence before and after, so a batch that moves on
 while it reads is never missed. An open relay between two moved units of one node counts in the same
 way, which is what lets it stay open. The backlog of another reader of one of these relays does not
-count, because that reader stays where it is: a slow or stuck emitter beside a moved window holds no
-move up. Only a fenced relay that moves itself has to be empty for every reader.
+count, because that reader stays where it is. A slow emitter beside a moved window holds the move up
+only when its own queue is full, so that the relay cannot hand on what the window still needs. Only a
+fenced relay that moves itself has to be empty for every reader.
 
 When one cluster node runs every moved unit, every fenced relay and everything that writes into one,
 no row can arrive from elsewhere, so the coordinator asks the second question alone. The wait for the

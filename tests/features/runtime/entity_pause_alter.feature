@@ -293,6 +293,76 @@ Feature: Entity-pause model alterations
       | 1            |
       | 3            |
 
+  # `staying` carries the rows of `shared` on into `late`, and the transaction gates both relays.
+  # Once `late` is gated, `staying` soon takes nothing more in, so `shared` has to empty before that.
+  # A busy generator keeps `shared` full all the time.
+  @entity_pause_reader_between_gated_relays
+  Scenario Outline: A transaction alters two junctions while a third one carries rows from one gated relay into the other
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading ( k STRING, v I64 );
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( k string, v integer );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE VHOST edge http-{{test_id}}-between-gates.example.com;
+      CREATE HTTP ENDPOINT reading_ingress ON edge PATH '/readings';
+      CREATE RELAY seed SCHEMA reading UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY shared SCHEMA reading UNPARAMETRIZED CAPACITY 16;
+      CREATE RELAY late SCHEMA reading UNPARAMETRIZED CAPACITY 16;
+      CREATE RELAY spare SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY result_one SCHEMA reading UNPARAMETRIZED;
+      CREATE RELAY result_two SCHEMA reading UNPARAMETRIZED;
+      CREATE HTTP ENDPOINT INGESTOR source FROM reading_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO seed INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE GENERATOR busy USING MATERIALIZED STATE seed EACH 50ms UNPARAMETRIZED
+        TO shared SET k = relay_state.seed.k, v = relay_state.seed.v FLUSH IMMEDIATE;
+      CREATE JUNCTION one FROM shared UNPARAMETRIZED TO result_one INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION staying FROM shared UNPARAMETRIZED TO late INHERIT ALL FLUSH IMMEDIATE;
+      CREATE JUNCTION two FROM late UNPARAMETRIZED TO result_two INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION observed TO result_two;
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}-between-gates.example.com" path "/readings"
+      """
+      {"k":"first","v":1}
+      """
+    Then within "90s" the relay subscription receives payloads
+      """
+      "k":"first","v":1
+      """
+    Given relay owner fan-out for domain "{{domain}}" waits "300ms" before each batch
+    When physical time passes for "5s"
+    And these Plexus commands are executed on the leader node
+      """
+      BEGIN;
+      ALTER JUNCTION one ADD FROM spare;
+      ALTER JUNCTION two ADD FROM spare;
+      COMMIT;
+      """
+    Then the last command output contains
+      """
+      quiesce level: ENTITY_PAUSE
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}-between-gates.example.com" path "/readings"
+      """
+      {"k":"second","v":2}
+      """
+    Then within "90s" the relay subscription receives payloads
+      """
+      "k":"second","v":2
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @entity_gate_waits_for_parked_required_wait @slots_2
   Scenario Outline: An entity gate waits for the message its junction parked on required materialized state
     Given entity gate deadline is configured as "5s"

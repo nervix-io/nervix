@@ -57,9 +57,7 @@ impl DrainCount {
         self.load_sequence(ordering).arch_into()
     }
 
-    /// Whether a drain is registered with this count, for checks that a drain which ended or was
-    /// cancelled left nothing armed.
-    #[cfg(all(test, feature = "shuttle"))]
+    /// Whether a drain is registered with this count.
     pub(crate) fn is_observed(&self) -> bool {
         self.word.load(Ordering::Acquire) & OBSERVED != 0
     }

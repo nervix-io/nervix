@@ -97,6 +97,95 @@ Feature: A planned move keeps every row that is on its way to a graph node it mo
       | node-3   | node-1 | node-3 |
       | node-1   | node-1 | node-1 |
 
+  # The division fails for every record, and the route's error arm sends it on to the window instead.
+  # What an error arm sends waits for the route's flush apart from the junction's other rows. Here that
+  # flush comes due while the move waits between copying the state and changing the schedule.
+  @moved_chain_error_arm
+  Scenario Outline: A window moved with the junction whose error arm feeds it counts every record, with <flush>, the junction on <junction> and <partitions> partitions, on 3 nodes
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And Kafka topic "chain_{{test_id}}" exists with 1 partitions
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA rec ( tenant STRING, k STRING, v I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( tenant string, k string, v integer );
+      CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS <partitions> MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY incoming SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY between SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY other SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE RELAY result SCHEMA rec PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR source FROM broker TOPIC 'chain_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'chain_{{test_id}}' START AT EARLIEST
+        MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 15m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING rec_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE JUNCTION first FROM incoming COLLECT FOR 20s MAX BATCH SIZE 1MiB
+        PARAMETRIZED BY by_tenant
+        TO other SET tenant = input.tenant, k = input.k, v = 10 / (input.v - input.v) <flush>
+          ON ANY ERROR SEND TO between SET tenant = input.tenant, k = input.k, v = input.v;
+      CREATE WINDOW PROCESSOR totals FROM between
+        WIDTH 4 MESSAGES STEP 4 MESSAGES PARAMETRIZED BY by_tenant
+        TO result SET tenant = FIRST(input.tenant), k = FIRST(input.k), v = SUM(input.v);
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE INGESTOR source, RELAY incoming, RELAY between, WINDOW PROCESSOR totals, RELAY result ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE JUNCTION first, RELAY other ONTO NODE <junction> IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO result;
+      """
+    And these Kafka messages are rapidly published to topic "chain_{{test_id}}"
+      """
+      {"tenant":"acme","k":"a-1","v":1}
+      {"tenant":"globex","k":"g-1","v":100}
+      {"tenant":"acme","k":"a-2","v":2}
+      {"tenant":"globex","k":"g-2","v":200}
+      {"tenant":"acme","k":"a-3","v":4}
+      {"tenant":"globex","k":"g-3","v":400}
+      """
+    Then within "90s" node "<junction>" observability metric "nervix_messages_total" with labels eventually equals 6
+      """
+      domain="{{domain}}"
+      target_kind="JUNCTION"
+      target="first"
+      direction="received"
+      relay="incoming"
+      """
+    Given relay owner fan-out for domain "{{domain}}" waits "100ms" before each batch
+    And ownership handoff for domain "{{domain}}" pauses after preparation
+    When these Plexus commands begin executing in the background
+      """
+      RELOCATE JUNCTION first, WINDOW PROCESSOR totals ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then the ownership handoff preparation pause for domain "{{domain}}" is reached
+    When physical time passes for "6s"
+    And the ownership handoff preparation pause for domain "{{domain}}" is released
+    Then the background Plexus execution succeeds
+    And within "60s" Kafka consumer group "chain_{{test_id}}" next offset for topic "chain_{{test_id}}" partition 0 is "at least 6"
+    When these Kafka messages are rapidly published to topic "chain_{{test_id}}"
+      """
+      {"tenant":"globex","k":"g-4","v":800}
+      {"tenant":"acme","k":"a-4","v":8}
+      """
+    Then within "90s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "k":"a-1","tenant":"acme","v":15
+      "k":"g-1","tenant":"globex","v":1500
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | flush                             | junction | partitions |
+      | FLUSH IMMEDIATE                   | node-1   | 1          |
+      | FLUSH EACH 3s MAX BATCH SIZE 1MiB | node-1   | 2          |
+      | FLUSH EACH 3s MAX BATCH SIZE 1MiB | node-3   | 1          |
+
   # The move holds the relay between the two unless one server runs all three of them.
   @moved_chain_plan
   Scenario Outline: A relocation plan names the relay between two moved nodes as gated when the junction runs on <junction>, the relay on <relay> and the window on <window>, on 3 nodes
