@@ -1167,99 +1167,131 @@ impl Runtime {
             activation,
             checkpoints: decoded,
         };
-        match self
-            .inner
-            .prepared_runtime_state_handoffs
-            .entry(entity_ref.clone())
-        {
-            nervix_primitives::collections::dash_map::Entry::Occupied(mut entry) => {
-                let existing = entry.get();
-                let same_preparation = existing.coordination == replacement.coordination
-                    && existing.operation_id == replacement.operation_id
-                    && existing.source == replacement.source
-                    && existing.destination == replacement.destination
-                    && existing.source_incarnation == replacement.source_incarnation
-                    && existing.destination_incarnation == replacement.destination_incarnation
-                    && existing.unit == replacement.unit
-                    && existing.base_schedule_fingerprint == replacement.base_schedule_fingerprint
-                    && existing.target_schedule_fingerprint
-                        == replacement.target_schedule_fingerprint
-                    && existing.checkpoints == replacement.checkpoints;
-                if same_preparation {
-                    return Ok(());
-                }
-
-                let existing_gate_is_held = self.entity_gate_operation_owns_unit(
-                    &existing.coordination,
+        let mut waited = false;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // After a wait this preparation's own move may have ended, or the schedule moved on.
+            if waited {
+                if !self.entity_gate_operation_owns_unit(
+                    &replacement.coordination,
                     domain,
-                    &NodeUnitRef::new(entity.clone(), existing.unit),
+                    &member,
                     EntityGatePurpose::OwnershipHandoff,
-                );
-                if existing_gate_is_held {
+                ) {
                     return Err(OwnershipHandoffError::participant(format!(
-                        "{} '{}' already has a different ownership handoff preparation",
+                        "coordination identity '{}' no longer holds the ownership gate for {} '{}'",
+                        replacement.coordination,
                         entity.kind.as_str(),
                         entity.identifier.as_str()
                     )));
                 }
+                self.verify_local_handoff_schedule(domain, &member, base_schedule_fingerprint)?;
+            }
+            let (other, other_unit) = match self
+                .inner
+                .prepared_runtime_state_handoffs
+                .entry(entity_ref.clone())
+            {
+                nervix_primitives::collections::dash_map::Entry::Occupied(mut entry) => {
+                    let existing = entry.get();
+                    let same_preparation = existing.coordination == replacement.coordination
+                        && existing.operation_id == replacement.operation_id
+                        && existing.source == replacement.source
+                        && existing.destination == replacement.destination
+                        && existing.source_incarnation == replacement.source_incarnation
+                        && existing.destination_incarnation == replacement.destination_incarnation
+                        && existing.unit == replacement.unit
+                        && existing.base_schedule_fingerprint
+                            == replacement.base_schedule_fingerprint
+                        && existing.target_schedule_fingerprint
+                            == replacement.target_schedule_fingerprint
+                        && existing.checkpoints == replacement.checkpoints;
+                    if same_preparation {
+                        return Ok(());
+                    }
 
-                if let Some(store) = self.inner.state_store.as_ref() {
-                    let replaced_transition = RuntimeStateHandoffTransition {
-                        coordination: &existing.coordination,
-                        operation_id: &existing.operation_id,
-                        source: &existing.source,
-                        destination: &existing.destination,
-                        source_incarnation: existing.source_incarnation,
-                        destination_incarnation: existing.destination_incarnation,
-                        entity: &entity_ref.entity,
-                        unit: existing.unit,
-                        base_schedule_fingerprint: existing.base_schedule_fingerprint,
-                        target_schedule_fingerprint: existing.target_schedule_fingerprint,
-                    };
-                    let replacement_transition = RuntimeStateHandoffTransition {
-                        coordination: &replacement.coordination,
-                        operation_id: &replacement.operation_id,
-                        source: &replacement.source,
-                        destination: &replacement.destination,
-                        source_incarnation: replacement.source_incarnation,
-                        destination_incarnation: replacement.destination_incarnation,
-                        entity: &entity_ref.entity,
-                        unit,
-                        base_schedule_fingerprint: replacement.base_schedule_fingerprint,
-                        target_schedule_fingerprint: replacement.target_schedule_fingerprint,
-                    };
-                    store
-                        .replace_handoff_preparation(
-                            &replaced_transition,
-                            &replacement_transition,
-                            &replacement.checkpoints,
+                    let existing_gate_is_held = self.entity_gate_operation_owns_unit(
+                        &existing.coordination,
+                        domain,
+                        &NodeUnitRef::new(entity.clone(), existing.unit),
+                        EntityGatePurpose::OwnershipHandoff,
+                    );
+                    // The move that prepared it still holds the unit, so its coordinator commits
+                    // it or ends it, as a new leader ends what its predecessors held. This
+                    // preparation waits for that, bounded by its own move's preparation deadline.
+                    if existing_gate_is_held {
+                        (
+                            existing.coordination.clone(),
+                            NodeUnitRef::new(entity.clone(), existing.unit),
                         )
-                        .change_context(OwnershipHandoffError::Persistence)?;
+                    } else {
+                        if let Some(store) = self.inner.state_store.as_ref() {
+                            let replaced_transition = RuntimeStateHandoffTransition {
+                                coordination: &existing.coordination,
+                                operation_id: &existing.operation_id,
+                                source: &existing.source,
+                                destination: &existing.destination,
+                                source_incarnation: existing.source_incarnation,
+                                destination_incarnation: existing.destination_incarnation,
+                                entity: &entity_ref.entity,
+                                unit: existing.unit,
+                                base_schedule_fingerprint: existing.base_schedule_fingerprint,
+                                target_schedule_fingerprint: existing.target_schedule_fingerprint,
+                            };
+                            let replacement_transition = RuntimeStateHandoffTransition {
+                                coordination: &replacement.coordination,
+                                operation_id: &replacement.operation_id,
+                                source: &replacement.source,
+                                destination: &replacement.destination,
+                                source_incarnation: replacement.source_incarnation,
+                                destination_incarnation: replacement.destination_incarnation,
+                                entity: &entity_ref.entity,
+                                unit,
+                                base_schedule_fingerprint: replacement.base_schedule_fingerprint,
+                                target_schedule_fingerprint: replacement
+                                    .target_schedule_fingerprint,
+                            };
+                            store
+                                .replace_handoff_preparation(
+                                    &replaced_transition,
+                                    &replacement_transition,
+                                    &replacement.checkpoints,
+                                )
+                                .change_context(OwnershipHandoffError::Persistence)?;
+                        }
+                        entry.insert(replacement);
+                        return Ok(());
+                    }
                 }
-                entry.insert(replacement);
-            }
-            nervix_primitives::collections::dash_map::Entry::Vacant(entry) => {
-                if let Some(store) = self.inner.state_store.as_ref() {
-                    let transition = RuntimeStateHandoffTransition {
-                        coordination: &replacement.coordination,
-                        operation_id: &replacement.operation_id,
-                        source: &replacement.source,
-                        destination: &replacement.destination,
-                        source_incarnation: replacement.source_incarnation,
-                        destination_incarnation: replacement.destination_incarnation,
-                        entity: &entity_ref.entity,
-                        unit,
-                        base_schedule_fingerprint: replacement.base_schedule_fingerprint,
-                        target_schedule_fingerprint: replacement.target_schedule_fingerprint,
-                    };
-                    store
-                        .persist_handoff_preparation(&transition, &replacement.checkpoints)
-                        .change_context(OwnershipHandoffError::Persistence)?;
+                nervix_primitives::collections::dash_map::Entry::Vacant(entry) => {
+                    if let Some(store) = self.inner.state_store.as_ref() {
+                        let transition = RuntimeStateHandoffTransition {
+                            coordination: &replacement.coordination,
+                            operation_id: &replacement.operation_id,
+                            source: &replacement.source,
+                            destination: &replacement.destination,
+                            source_incarnation: replacement.source_incarnation,
+                            destination_incarnation: replacement.destination_incarnation,
+                            entity: &entity_ref.entity,
+                            unit,
+                            base_schedule_fingerprint: replacement.base_schedule_fingerprint,
+                            target_schedule_fingerprint: replacement.target_schedule_fingerprint,
+                        };
+                        store
+                            .persist_handoff_preparation(&transition, &replacement.checkpoints)
+                            .change_context(OwnershipHandoffError::Persistence)?;
+                    }
+                    entry.insert(replacement);
+                    return Ok(());
                 }
-                entry.insert(replacement);
-            }
+            };
+            self.wait_until_ownership_hold_ends(
+                domain,
+                [(&other, &other_unit), (&replacement.coordination, &member)],
+            )
+            .await;
+            waited = true;
         }
-        Ok(())
     }
 
     fn validate_ownership_handoff_snapshot(

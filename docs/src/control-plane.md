@@ -1306,6 +1306,13 @@ preparation. Replacement, discard, activation, and reconciliation compare the co
 identity, so duplicate or reordered work is idempotent and cannot affect another operation's
 preparation.
 
+A new leader can move a unit again before its reconciliation has ended the hold its predecessor's
+move of the same unit left. A destination that already keeps a different preparation of the unit,
+whose move still holds the unit, therefore holds the new preparation back until that hold ends,
+and then replaces the earlier preparation. The wait ends sooner when the new move's own hold ends,
+and the new move's preparation deadline bounds it. It replaces nothing while the earlier move can
+still commit.
+
 A preparation that a destination reloads at startup names the earlier run of that node. An
 activation request that matches it names that earlier run too, and the destination refuses it before
 it activates anything. Only the preparation's committed transition activates it: the node's

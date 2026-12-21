@@ -1901,6 +1901,42 @@ impl Runtime {
                     .is_some_and(|freeze| freeze.contains(coordination)))
     }
 
+    /// Waits until one of `holds` no longer holds its unit for a planned move: its hold was released,
+    /// or it ended.
+    pub(crate) async fn wait_until_ownership_hold_ends(
+        &self,
+        domain: &DomainName,
+        holds: [(&CoordinationIdentity, &NodeUnitRef); 2],
+    ) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut operations = Vec::with_capacity(holds.len());
+            for (coordination, _) in holds {
+                match self.inner.entity_gate_holds.get(coordination) {
+                    Some(operation) => operations.push(operation.value().clone()),
+                    None => return,
+                }
+            }
+            // Registered before the holds are read, so an end that lands in between still wakes
+            // this wait. A release removes the hold before it ends the lease.
+            let mut changes = operations
+                .iter()
+                .map(|operation| operation.lease_changed.notified())
+                .collect::<FuturesUnordered<_>>();
+            for (coordination, member) in holds {
+                if !self.entity_gate_operation_owns_unit(
+                    coordination,
+                    domain,
+                    member,
+                    EntityGatePurpose::OwnershipHandoff,
+                ) {
+                    return;
+                }
+            }
+            changes.next().await;
+        }
+    }
+
     fn entity_gate_units(
         &self,
         domain: &DomainName,
