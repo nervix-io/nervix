@@ -36,7 +36,7 @@ use nervix_client_wire::{
     CellView, Leadership, StateInspectionResult, StateTableColumnScope, StateTablePage,
 };
 use nervix_dns::{DnsResolver, DnsSettings};
-use nervix_interconnect::TransportEntropy;
+use nervix_interconnect::{TransportEntropy, domain_stop::StopDrainStep};
 use nervix_model_harness::turmoil;
 use nervix_models::{
     AdmissionVerdict, ClientConsumerLimits, ClientProducerLimits, ClusterNodeName, DomainName,
@@ -188,6 +188,39 @@ fn whole_nodes_hold_domain_drain_questions_across_partitions_restarts_and_depart
         (
             DomainDrainFault::DropReportDeparture,
             "crash a node that owes a drop's report",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::DomainDrain(fault))
+        });
+    }
+}
+
+#[test]
+fn whole_nodes_hold_stop_questions_across_partitions_restarts_and_leader_changes() {
+    for (fault, plan) in [
+        (
+            DomainDrainFault::StopPartition,
+            "partition a node while it holds a stop's release step, then repair it",
+        ),
+        (
+            DomainDrainFault::StopReportRestart,
+            "restart a node that owes a stop's report",
+        ),
+        (
+            DomainDrainFault::StopLeaderPartition,
+            "partition the stop's owner while a node holds the settling step, then repair it",
+        ),
+        (
+            DomainDrainFault::StopReportLeaderPartition,
+            "partition the stop's owner while a node owes its report, then repair it",
         ),
     ] {
         Scenario {
@@ -651,6 +684,15 @@ enum DomainDrainFault {
     CutRestart,
     /// The node crashes while it owes a drop's report.
     DropReportDeparture,
+    /// The node is partitioned while it holds the release step of a stop's drain.
+    StopPartition,
+    /// The node crashes while it owes a stop's report, and restarts.
+    StopReportRestart,
+    /// The leader that owns a stop is partitioned while the node holds the settling step of the
+    /// stop's drain.
+    StopLeaderPartition,
+    /// The leader that owns a stop is partitioned while the node owes the stop's report.
+    StopReportLeaderPartition,
 }
 
 enum Fault {
@@ -3862,6 +3904,13 @@ async fn domain_drain_fault_plan(
             nervix_interconnect::backup::BackupCutDrainStep::StillQuiet,
         ),
         DomainDrainFault::DropReportDeparture => HeldDomainQuestion::DropReport,
+        DomainDrainFault::StopPartition => HeldDomainQuestion::StopDrain(StopDrainStep::Release),
+        DomainDrainFault::StopLeaderPartition => {
+            HeldDomainQuestion::StopDrain(StopDrainStep::Settle)
+        }
+        DomainDrainFault::StopReportRestart | DomainDrainFault::StopReportLeaderPartition => {
+            HeldDomainQuestion::StopReport
+        }
     };
     pauses.pause_domain_question_on(owner.clone(), domain.clone(), question);
     let archive = tempfile::tempdir()?;
@@ -3874,6 +3923,10 @@ async fn domain_drain_fault_plan(
             archive.path().join("cut.nvxb").display()
         ),
         DomainDrainFault::DropReportDeparture => "DROP DEDUPLICATOR dedupe;".to_string(),
+        DomainDrainFault::StopPartition
+        | DomainDrainFault::StopReportRestart
+        | DomainDrainFault::StopLeaderPartition
+        | DomainDrainFault::StopReportLeaderPartition => "STOP;".to_string(),
     };
     let running = AbortOnDropHandle::new(spawn(async move { client.execute(&statement).await }));
     timeout(
@@ -3953,6 +4006,56 @@ async fn domain_drain_fault_plan(
                 format!("the cut's drain ended after the restart, and {ended}"),
             );
             return Ok(());
+        }
+        DomainDrainFault::StopPartition => {
+            request(&faults, Fault::Partition(held)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            sleep(DRAIN_PARTITION).await;
+            request(&faults, Fault::Repair(held)).await?;
+            trace.record(
+                "observer",
+                format!("{held} was partitioned holding the stop's release step and repaired"),
+            );
+        }
+        DomainDrainFault::StopReportRestart => {
+            request(&faults, Fault::Crash(held)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            request(&faults, Fault::Restart(held)).await?;
+            // The restarted run holds no report for the stop, and what the crashed run cut left
+            // with it, so the stop names the node unreported, through membership or the new run's
+            // answer, never through a timer.
+            let outcome = timeout(READY, running)
+                .await
+                .map_err(|_| io::Error::other("the stop did not answer"))?
+                .map_err(io::Error::other)?
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            assert!(
+                outcome.succeeded(),
+                "the stop answered: {}",
+                outcome.message
+            );
+            assert!(
+                outcome.message.contains(&format!("not reported by {held}")),
+                "{}",
+                outcome.message
+            );
+            trace.record(
+                "observer",
+                format!("the stop named {held} as not reporting after its restart"),
+            );
+            return Ok(());
+        }
+        DomainDrainFault::StopLeaderPartition | DomainDrainFault::StopReportLeaderPartition => {
+            // The statement waits on the node it runs on for the committed end of the stop, so it
+            // answers once the stop's next owner ends the stop and records its report.
+            request(&faults, Fault::Partition(coordinator)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            sleep(DRAIN_PARTITION).await;
+            request(&faults, Fault::Repair(coordinator)).await?;
+            trace.record(
+                "observer",
+                format!("the stop's owner {coordinator} was partitioned and repaired"),
+            );
         }
         DomainDrainFault::DropReportDeparture => {
             let crashed = Instant::now();

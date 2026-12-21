@@ -229,7 +229,6 @@ const SETTING_NAMES: &[&str] = &[
     "public-listener-tcp-keepalive-probe-count",
     "ownership-forced-recovery-budget",
     "ownership-handoff-poll-interval",
-    "domain-drain-poll-interval",
     "runtime-readiness-propagation-bound",
     "outward-tls-cipher-suites",
     "outward-tls-key-exchange-groups",

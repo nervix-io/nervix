@@ -1879,9 +1879,6 @@ impl Application {
         service
             .register_backup_state_handlers(&interconnect)
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
-        service
-            .register_domain_stop_handlers(&interconnect)
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
         interconnect
             .register_handler::<PublishResourceReplica, _, _>(move |context, request| {
                 let service = resource_replica_service.clone();
