@@ -1120,7 +1120,7 @@ The suite has one pool of **run slots**. Right before a run starts, it asks the 
 `scripts/build_parallelism.py`, how many CPUs it may use: the idle ones in the default `measured`
 mode, but no more than the memory its scenarios take fits in, every usable one in `full`, and a
 quarter of them in `cautious`, as
-[How Much Runs At Once](./developing-nervix.md#how-much-runs-at-once) describes. The run takes its
+[Build And Test Parallelism](./build-and-test-parallelism.md#modes) describes. The run takes its
 suite's declared scenarios for every granted CPU, three for the scenario suite and two for the
 client conformance suite (`--suite client-conformance`), and never more than 48, the most the one
 runner thread drives well. `--concurrency` sets an absolute slot count instead, and is the only
@@ -4477,8 +4477,8 @@ The lane starts after its prerequisites, `just tests-deps`, and first builds eve
 executable and diagnostic paced driver with Cargo under a build budget of its own. Each build is a
 Cargo step of the sizing owner, `scripts/build_parallelism.py`: right before the build starts, the
 owner measures the machine and sets its compiler count, and while the build compiles
-`nervix-server` or `nervix-scenarios` it holds the server's memory share ([How much runs at
-once](developing-nervix.md#how-much-runs-at-once)). Outside a validation run a step never waits, so
+`nervix-server` or `nervix-scenarios` it holds the server's memory share ([Memory
+Shares](build-and-test-parallelism.md#memory-shares)). Outside a validation run a step never waits, so
 the owner adds no wait to the build stage. No workload
 runs during that stage. Only after every executable is available does the unchanged workload
 budget start; neither compilation nor warming a local build directory consumes it. Both stages
