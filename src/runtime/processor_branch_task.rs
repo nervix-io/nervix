@@ -1459,8 +1459,7 @@ async fn run_processor_branch_task(
         // step of the same move can need the domain's next flush, which starts only once every
         // participant answered this one. A frozen branch that still holds output is about to thaw
         // and answers once it has.
-        let answers_flush_frozen =
-            ownership_frozen && !branch.processor_holds_unpublished_output(&processor);
+        let takes_force_flush = branch.processor_takes_force_flush(&processor, ownership_frozen);
         nervix_primitives::select! {
             biased;
             command = commands.recv() => {
@@ -1539,7 +1538,7 @@ async fn run_processor_branch_task(
                 quiesce_gauges.observe(&branch, &processor);
                 drop(work);
             }
-            completion = force_flush.changed(), if !ownership_frozen || answers_flush_frozen => {
+            completion = force_flush.changed(), if takes_force_flush => {
                 let Ok(completion) = completion else {
                     stop_mode = Some(ProcessorBranchStopMode::Detach);
                     break;

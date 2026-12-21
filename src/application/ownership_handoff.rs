@@ -1300,6 +1300,29 @@ impl SessionServiceImpl {
             .await
     }
 
+    /// Drains the whole hold of a planned move of `targets` that holds `relays`, and then ends the
+    /// hold's phases: the drain of the whole hold froze everything the phases had frozen.
+    async fn drain_planned_move_hold(
+        &self,
+        gate: &mut ClusterEntityGate,
+        relays: &[RelayName],
+        targets: &EntityGateTargets,
+        former_owners: &[ClusterNodeName],
+        preparation_deadline: nervix_primitives::time::Instant,
+        recorder: Option<&TransactionStepImpactRecorder>,
+    ) -> Result<(), Report<DomainAlterError>> {
+        self.wait_for_cluster_entity_drain(
+            gate,
+            relays,
+            targets,
+            EntityGatePurpose::OwnershipHandoff,
+            former_owners,
+            preparation_deadline,
+        )
+        .await?;
+        self.end_hold_phases(gate, recorder).await
+    }
+
     async fn release_failed_ownership_gate(
         &self,
         gate: ClusterEntityGate,
@@ -1681,31 +1704,20 @@ impl SessionServiceImpl {
         let coordination = gate.coordination.clone();
         #[cfg(feature = "testing")]
         self.inner.runtime.pause_entity_gate_if_armed(domain).await;
-        let drained = match self
-            .wait_for_cluster_entity_drain(
-                &gate,
+        let recorder = impact.as_ref().map(|(impact, _)| *impact);
+        if let Err(error) = self
+            .drain_planned_move_hold(
+                &mut gate,
                 relays,
                 targets,
-                EntityGatePurpose::OwnershipHandoff,
                 &former_owners,
                 preparation_deadline,
+                recorder,
             )
             .await
         {
-            // The whole hold froze everything the phases had frozen, so they can end.
-            Ok(()) => {
-                let recorder = impact.as_ref().map(|(impact, _)| *impact);
-                self.end_hold_phases(&mut gate, recorder).await
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = drained {
-            self.release_failed_ownership_gate(
-                gate,
-                impact.as_ref().map(|(impact, _)| *impact),
-                &error,
-            )
-            .await;
+            self.release_failed_ownership_gate(gate, recorder, &error)
+                .await;
             return Err(error);
         }
         let mut preparations = ClusterOwnershipHandoffPreparations::new(

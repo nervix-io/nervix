@@ -1046,6 +1046,27 @@ impl GeneratedAlteration {
         }
     }
 
+    /// When a move of the affected nodes drains its ingestors: before any moved node freezes when a
+    /// moved node that can hold one of their records runs on another cluster node than one of them.
+    fn moved_ingestor_turn(&self) -> MovedIngestorTurn {
+        let ingestors = self.affected_ingestors();
+        let mut moved_holders = BTreeSet::new();
+        for UnfinishedRow { relay: _, holder } in self.unfinished_rows() {
+            if self.affected.contains(&holder) {
+                moved_holders.insert(holder);
+            }
+        }
+        let mut part_of = BTreeSet::new();
+        for node in ingestors.union(&moved_holders) {
+            part_of.insert(self.runs_on(node));
+        }
+        if !moved_holders.is_empty() && part_of.len() > 1 {
+            MovedIngestorTurn::BeforeAnyNodeFreezes
+        } else {
+            MovedIngestorTurn::WithTheHold
+        }
+    }
+
     /// The affected ingestors.
     fn affected_ingestors(&self) -> BTreeSet<NodeRef> {
         let mut ingestors = BTreeSet::new();
@@ -1276,6 +1297,58 @@ fn check_who_is_asked_for_the_records(alteration: &GeneratedAlteration, plan: &E
     assert_eq!(asked, expected);
 }
 
+/// The moved ingestors drain in a phase of their own exactly when `turn` has every one of them go
+/// first or their rows reach a relay of `held`.
+fn check_which_moved_ingestors_drain_first(
+    alteration: &GeneratedAlteration,
+    order: &EntityHoldOrder,
+    held: &BTreeSet<RelayName>,
+    turn: MovedIngestorTurn,
+) {
+    let mut drained_in_a_phase = BTreeSet::new();
+    for phase in order.phases() {
+        drained_in_a_phase.extend(phase.targets().entities());
+    }
+    let every_one_first = turn == MovedIngestorTurn::BeforeAnyNodeFreezes;
+    for ingestor in &alteration.affected_ingestors() {
+        let reaches_the_hold = !alteration.reached_by(ingestor).is_disjoint(held);
+        assert_eq!(
+            drained_in_a_phase.contains(ingestor),
+            every_one_first || reaches_the_hold,
+            "{ingestor:?} in {order:?}"
+        );
+    }
+}
+
+/// Every moved node that writes into a relay of `held` drains in an earlier phase than every moved
+/// node that reads it, which therefore freezes only once nothing can reach it.
+fn check_moved_writers_drain_before_their_readers(
+    alteration: &GeneratedAlteration,
+    order: &EntityHoldOrder,
+    held: &BTreeSet<RelayName>,
+) {
+    let drains_in = |node: &NodeRef| {
+        let phase = order.phases().iter().position(|phase| {
+            !phase.drain().empties_relays() && phase.targets().entities().contains(node)
+        });
+        // What no phase drains, the whole hold does, after every phase.
+        phase.unwrap_or(order.phases().len())
+    };
+    for reader in &alteration.affected {
+        for relay in alteration.intake(reader).intersection(held) {
+            for writer in alteration.writers_of(relay) {
+                if !alteration.affected.contains(&writer) {
+                    continue;
+                }
+                assert!(
+                    drains_in(&writer) < drains_in(reader),
+                    "{reader:?} may freeze in {order:?} before the rows {writer:?} holds reach it"
+                );
+            }
+        }
+    }
+}
+
 /// A planned move of the affected nodes, which the creation of the created ones sets off, empties
 /// every affected node without one ever waiting at a relay its hold has closed, and no phase holds
 /// more than the move does. The hold covers the whole placement group of the moved units, and
@@ -1330,23 +1403,8 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
         &alteration.created,
     ));
     let with_created = with_created.into_iter().collect::<Vec<_>>();
-    let ingestors = alteration.affected_ingestors();
-    let mut moved_holders = BTreeSet::new();
-    for UnfinishedRow { relay: _, holder } in alteration.unfinished_rows() {
-        if alteration.affected.contains(&holder) {
-            moved_holders.insert(holder);
-        }
-    }
-    let mut part_of = BTreeSet::new();
-    for node in ingestors.union(&moved_holders) {
-        part_of.insert(alteration.runs_on(node));
-    }
-    let drains_before_any_freeze = !moved_holders.is_empty() && part_of.len() > 1;
-    let turn = if drains_before_any_freeze {
-        MovedIngestorTurn::BeforeAnyNodeFreezes
-    } else {
-        MovedIngestorTurn::WithTheHold
-    };
+    let turn = alteration.moved_ingestor_turn();
+    let drains_before_any_freeze = turn == MovedIngestorTurn::BeforeAnyNodeFreezes;
     assert_eq!(
         EntityHoldOrder::plan_move(
             &alteration.schedule,
@@ -1358,38 +1416,8 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
         order,
         "a node the running graph lacks has no place in the order"
     );
-    let mut drained_in_a_phase = BTreeSet::new();
-    for phase in order.phases() {
-        drained_in_a_phase.extend(phase.targets().entities());
-    }
-    for ingestor in &ingestors {
-        let reaches_the_hold = !alteration.reached_by(ingestor).is_disjoint(&held);
-        assert_eq!(
-            drained_in_a_phase.contains(ingestor),
-            drains_before_any_freeze || reaches_the_hold,
-            "{ingestor:?} in {order:?}"
-        );
-    }
-    let drains_in = |node: &NodeRef| {
-        let phase = order.phases().iter().position(|phase| {
-            !phase.drain().empties_relays() && phase.targets().entities().contains(node)
-        });
-        // What no phase drains, the whole hold does, after every phase.
-        phase.unwrap_or(order.phases().len())
-    };
-    for reader in &alteration.affected {
-        for relay in alteration.intake(reader).intersection(&held) {
-            for writer in alteration.writers_of(relay) {
-                if !alteration.affected.contains(&writer) {
-                    continue;
-                }
-                assert!(
-                    drains_in(&writer) < drains_in(reader),
-                    "{reader:?} may freeze in {order:?} before the rows {writer:?} holds reach it"
-                );
-            }
-        }
-    }
+    check_which_moved_ingestors_drain_first(alteration, &order, &held, turn);
+    check_moved_writers_drain_before_their_readers(alteration, &order, &held);
     let mut closed = BTreeSet::new();
     let mut drained = BTreeSet::new();
     for phase in order.phases() {
