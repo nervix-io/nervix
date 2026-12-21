@@ -306,6 +306,8 @@ async fn a_preparation_waits_until_the_move_that_holds_a_different_one_ends() {
     successor
         .engage_gate(&runtime, &successor_coordination)
         .await;
+    // As a destination does: it waits for room outside the lock the reconciliation takes, and then
+    // prepares.
     let preparation = nervix_primitives::task::spawn({
         let runtime = runtime.clone();
         let request = successor.preparation(
@@ -313,7 +315,17 @@ async fn a_preparation_waits_until_the_move_that_holds_a_different_one_ends() {
             source_incarnation,
             destination_incarnation,
         );
-        async move { runtime.prepare_ownership_handoff_state(request).await }
+        async move {
+            runtime
+                .wait_for_ownership_handoff_preparation_room(
+                    &request.coordination,
+                    &request.domain,
+                    &request.entity,
+                    request.unit,
+                )
+                .await?;
+            runtime.prepare_ownership_handoff_state(request).await
+        }
     });
     let unit = DomainNodeUnitRef::single(former.entity.in_domain(&former.domain));
     for _ in 0..64 {

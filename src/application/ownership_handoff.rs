@@ -1938,6 +1938,17 @@ impl SessionServiceImpl {
             &current_incarnations,
         )?;
         if request.recipient().0 == self.inner.consensus.local_node_id() {
+            // A different preparation of the unit, whose move still holds it, is ended by its own
+            // coordinator or by the reconciliation of a new leader, which takes the lock below.
+            self.inner
+                .runtime
+                .wait_for_ownership_handoff_preparation_room(
+                    &request.coordination,
+                    &request.domain,
+                    &request.entity,
+                    request.unit,
+                )
+                .await?;
             let _operation = self.inner.ownership_handoff_operations.lock().await;
             self.verify_ownership_handoff_coordinator(&request.coordination)
                 .await?;
