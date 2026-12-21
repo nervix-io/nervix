@@ -547,38 +547,36 @@ async fn rows_eventually_match(
 /// Counts the typed NULL cells of one optional column across every returned row of a section, so a
 /// scenario can tell a NULL apart from an absent column or an empty list.
 #[then(expr = "the last processor state section {string} has {int} null cells in column {string}")]
-fn section_null_cells(world: &mut ScenarioWorld, name: String, expected: usize, column: String) {
-    let StateInspectionResult::Page(page) = &last_state(world).result else {
-        panic!("expected a page");
+async fn section_null_cells(
+    world: &mut ScenarioWorld,
+    name: String,
+    expected: usize,
+    column: String,
+) {
+    let state = read_last_entity_table(world, &name).await;
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("expected a flat state table: {state:?}");
     };
-    let mut actual = 0;
-    let mut seen = false;
-    for section in page
-        .units
+    let index = table
+        .columns
         .iter()
-        .flat_map(|unit| &unit.sections)
-        .filter(|section| section.name == name)
-    {
-        let index = section
-            .schema
-            .fields
-            .iter()
-            .position(|field| field.name.as_str() == column)
-            .unwrap_or_else(|| panic!("section {name:?} has no {column:?} column"));
-        assert!(
-            section.schema.fields[index].optional,
-            "column {column:?} of section {name:?} is optional"
-        );
-        seen = true;
-        for frame in &section.frames {
-            actual += frame
-                .batch()
-                .rows()
-                .filter(|row| matches!(row.get(index), Some(CellView::Null)))
-                .count();
-        }
+        .position(|candidate| {
+            candidate.scope == StateTableColumnScope::State
+                && candidate.field.name.as_str() == column
+        })
+        .unwrap_or_else(|| panic!("table {name:?} has no state.{column:?} column"));
+    assert!(
+        table.columns[index].field.optional,
+        "column {column:?} of table {name:?} is optional"
+    );
+    let mut actual = 0;
+    for frame in &table.frames {
+        actual += frame
+            .batch()
+            .rows()
+            .filter(|row| matches!(row.get(index), Some(CellView::Null)))
+            .count();
     }
-    assert!(seen, "the page returned a {name:?} section");
     assert_eq!(actual, expected);
 }
 
