@@ -2694,7 +2694,14 @@ impl RuntimeStateStore {
         let mut stale_latest_keys = Vec::new();
         for item in self.latest.prefix(domain_prefix) {
             let key = {
-                let mapping_input = item.key().map(|key| key.as_ref().to_vec());
+                let mapping_input = item
+                    .key()
+                    .stop_on_failure(
+                        &self.failures,
+                        RUNTIME_STATE,
+                        LocalDatabaseOperation::Iterate,
+                    )
+                    .map(|key| key.as_ref().to_vec());
                 match mapping_input {
                     Ok(mapped_value) => Ok(mapped_value),
                     Err(cause) => {
