@@ -3,7 +3,8 @@ Feature: Registry admission
   A server builds its registry from one revision the cluster confirmed, after it has caught up with
   a majority since it started. Until then, a read it answers itself waits for that revision instead
   of answering from the graph definitions it held when it stopped, and the cluster diagnostics
-  answer at once.
+  answer at once. A server killed while it builds the registry keeps nothing of the build, and its
+  next start builds the registry again from one revision.
 
   Scenario Outline: A restart during catch-up sees one committed set of domains after <recovery>
     Given <snapshots>
@@ -227,4 +228,63 @@ Feature: Registry admission
     Then the last command output contains
       """
       CREATE RELAY first_events
+      """
+
+  Scenario: A server killed while it builds its registry between two domains answers from one revision after it starts again
+    Given a 3 node nervix-server process cluster is started with registry view build holds
+    And the active domain is saved as placeholder "base"
+    And the server process cluster is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{base}};
+      CREATE UNPACED DOMAIN {{base}}_orders;
+      CREATE UNPACED DOMAIN {{base}}_billing;
+      """
+    Given the active domain is "{{base}}_orders"
+    And the server process cluster is configured with these Plexus commands
+      """
+      CREATE SCHEMA order_event ( value U32 );
+      CREATE RELAY order_events SCHEMA order_event UNPARAMETRIZED LABELS { 'step' = 'before' };
+      """
+    Given the active domain is "{{base}}_billing"
+    And the server process cluster is configured with these Plexus commands
+      """
+      CREATE SCHEMA billing_event ( value U32 );
+      CREATE RELAY billing_events SCHEMA billing_event UNPARAMETRIZED LABELS { 'step' = 'before' };
+      """
+    Given the server process cluster leader is saved as placeholder "leader"
+    And a server process cluster node other than placeholder "leader" is saved as placeholder "returning"
+    When server process node "{{returning}}" receives SIGKILL
+    Then server process node "{{returning}}" is terminated by SIGKILL
+    Given the active domain is "{{base}}_orders"
+    When these Plexus commands are executed on the server process cluster
+      """
+      SET LABELS ON RELAY order_events { 'step' = 'after' };
+      """
+    Given the active domain is "{{base}}_billing"
+    When these Plexus commands are executed on the server process cluster
+      """
+      SET LABELS ON RELAY billing_events { 'step' = 'after' };
+      """
+    When server process node "{{returning}}" restarts from its existing database and holds its registry view build between two domains
+    And server process node "{{returning}}" receives SIGKILL
+    Then server process node "{{returning}}" is terminated by SIGKILL
+    When server process node "{{returning}}" restarts from its existing database
+    Given client "reader" is connected to server process node "{{returning}}"
+    When client "reader" executes these Plexus commands
+      """
+      USE {{base}}_orders;
+      SHOW CREATE RELAY order_events;
+      """
+    Then the last command output contains
+      """
+      'step' = 'after'
+      """
+    When client "reader" executes these Plexus commands
+      """
+      USE {{base}}_billing;
+      SHOW CREATE RELAY billing_events;
+      """
+    Then the last command output contains
+      """
+      'step' = 'after'
       """

@@ -107,6 +107,7 @@ fn callers_that_go_away_racing_the_runtime_stop() {
             identity,
             Duration::from_millis(500),
             Arc::new(crate::registry::Registry::new()),
+            crate::ConfiguredFaultInjection::default(),
         ));
         let drain_support = CancellationToken::new();
         let installations = Arc::new(Installations::default());
@@ -180,6 +181,7 @@ fn installers_of_two_revisions_racing_a_reader() {
             identity,
             Duration::from_millis(500),
             Arc::new(crate::registry::Registry::new()),
+            crate::ConfiguredFaultInjection::default(),
         ));
         let parameters = nervix_models::ClusterParameterRecord {
             revision: std::num::NonZeroU64::MIN,

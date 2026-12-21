@@ -225,6 +225,11 @@ mod partition_topology;
 pub use listener_settings::{ListenerOverrides, ListenerSettings, ListenerSettingsError};
 mod node_rule_observation;
 mod public_listener;
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+mod registry_view_hold_testing;
 mod relocation;
 mod resource;
 mod restore;
@@ -915,6 +920,7 @@ impl Application {
             // The registry holds no graph definition until this node installs its first admitted
             // revision, after it caught up with a majority.
             Arc::new(Registry::new()),
+            fault_injection.clone(),
         ));
         runtime.attach_remote_dispatcher(cluster.clone(), interconnect.clone());
         let node_observations = NodeObservations::new(
@@ -1024,6 +1030,17 @@ impl Application {
                 }
             }));
         }
+        // Armed before this node can begin its first installation, so the hold takes that
+        // installation's registry view build.
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        background_tasks.extend(registry_view_hold_testing::spawn_if_asked(
+            &fault_injection,
+            &node_id,
+            &shutdown,
+        ));
         let (join_refusal_sender, join_refusal) = watch::channel(None);
         if has_bootstrap_candidates {
             let supervision = JoinSupervision {

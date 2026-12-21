@@ -433,6 +433,7 @@ fn test_session_service(
                     .control_plane
                     .runtime_state_retry_interval(),
                 registry,
+                crate::ConfiguredFaultInjection::default(),
             )),
             initialization: {
                 let state = Arc::new(super::node_initialization::NodeInitialization::default());

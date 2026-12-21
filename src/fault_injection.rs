@@ -109,6 +109,7 @@ mod payload_decoding_hold;
 mod processor_branch_restore;
 mod processor_flush;
 mod processor_forward;
+mod registry_view_build;
 mod relay_memory;
 mod relay_partition_fanout;
 mod relay_slicing;
