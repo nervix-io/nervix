@@ -1871,7 +1871,60 @@ func stateInspectionLines(state *session.StateInspection) ([]string, error) {
 		if refused.Reason() == nil {
 			return nil, errors.New("inspection lacks refusal")
 		}
-		return append(lines, "STATE_REFUSED "+session.EnumNamesStateInspectionRejection[*refused.Reason()]), nil
+		line := "STATE_REFUSED " + session.EnumNamesStateInspectionRejection[*refused.Reason()]
+		if detail := refused.Detail(); len(detail) > 0 {
+			line += " " + string(detail)
+		}
+		return append(lines, line), nil
+	}
+	if state.ResultType() == session.StateInspectionResultStateTablePage {
+		table := new(session.StateTablePage)
+		if err := union(state.Result, table); err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("STATE_TABLE table=%s rows=%d continuation=%s", table.Name(), table.Rows(), orNone(table.Continuation())))
+		var fields []field
+		for i := 0; i < table.ColumnsLength(); i++ {
+			column := new(session.StateTableColumn)
+			table.Columns(column, i)
+			scope := column.Scope()
+			if scope == nil {
+				return nil, errors.New("state table column lacks scope")
+			}
+			row := column.Field(nil)
+			if row == nil {
+				return nil, errors.New("state table column lacks field")
+			}
+			parsed, err := readField(row)
+			if err != nil {
+				return nil, err
+			}
+			fields = append(fields, parsed)
+			lines = append(lines, parsed.line("COLUMN "+session.EnumNamesStateTableColumnScope[*scope]))
+		}
+		for f := 0; f < table.FramesLength(); f++ {
+			frame := new(session.StateRowFrame)
+			table.Frames(frame, f)
+			bytes := frame.DataBytes()
+			if err := frameRoot(bytes, "NXRB"); err != nil {
+				return nil, err
+			}
+			batch := new(session.RowBatch)
+			batch.Init(bytes, flatbuffers.GetUOffsetT(bytes))
+			if batch.BranchKey(nil) != nil {
+				return nil, errors.New("state table frame carries a branch key")
+			}
+			for r := 0; r < batch.RowsLength(); r++ {
+				row := new(session.Row)
+				batch.Rows(row, r)
+				rendered, err := renderCells(row.CellsLength(), row.Cells, fields)
+				if err != nil {
+					return nil, err
+				}
+				lines = append(lines, "ROW [] "+rendered)
+			}
+		}
+		return lines, nil
 	}
 	if state.ResultType() != session.StateInspectionResultStateInspectionPage {
 		return nil, errors.New("unknown inspection result")

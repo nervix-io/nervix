@@ -29,7 +29,7 @@ use nervix_client_core::{
     ProducerOutcome, SubmissionId,
 };
 use nervix_client_wire::{
-    CellView, Leadership, StateInspectionPage, StateInspectionResult, StateInspectionUnit,
+    CellView, Leadership, StateInspectionResult, StateTableColumnScope, StateTablePage,
 };
 use nervix_dns::{DnsResolver, DnsSettings};
 use nervix_interconnect::TransportEntropy;
@@ -249,8 +249,9 @@ fn whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling(
 fn whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins() {
     Scenario {
         name: "clock moves follow recovered write readiness",
-        fault_plan: "isolate all voters to lapse one leader's lease, repair until the same leader \
-                     can write, then isolate that leader while the other two elect",
+        fault_plan: "withhold the followers' elections and isolate all voters to lapse one \
+                     leader's lease, repair until the same leader can write, then restore the \
+                     followers' elections and isolate that leader while the other two elect",
         seeds: &[41],
     }
     .check(configuration, |run| {
@@ -500,6 +501,22 @@ fn whole_nodes_confirm_https_listeners_through_their_progress_records() {
     }
 }
 
+#[test]
+fn whole_nodes_read_filtered_state_table_from_remote_owner() {
+    Scenario {
+        name: "a filtered state-table read is answered by an owner on another node",
+        fault_plan: "place a parametrized deduplicator on one non-leader node and run filtered \
+                     state-table reads by state column and by branch key from another node, \
+                     including after a held interconnect link recovers",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::FilteredStateTable)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -540,6 +557,7 @@ enum Check {
     Barrier(BarrierFault),
     ReplicaFreshness,
     BranchFollowing,
+    FilteredStateTable,
     Retirement(RetirementFault),
     UnreplicatedState,
     Listener(ListenerFault),
@@ -804,6 +822,7 @@ impl Fixture {
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
+            | Check::FilteredStateTable
             | Check::Retirement(_)
             | Check::UnreplicatedState
             | Check::Listener(_)
@@ -1021,6 +1040,10 @@ async fn exercise(
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
         }
+        Check::FilteredStateTable => {
+            return filtered_state_table_plan(trace, [&first, &second, &third], &faults, &leader)
+                .await;
+        }
         Check::Retirement(fault) => {
             return retirement_fault_plan(trace, faults, pauses, leader, fault).await;
         }
@@ -1078,13 +1101,7 @@ async fn exercise(
     command(&first, "START;").await?;
     command(&first, &format!("UNCORDON NODE {initial_leader};")).await?;
     publish(&first, EVENT_KEY).await?;
-    let page = wait_for_state(&first, None).await?;
-    let owner = page
-        .units
-        .first()
-        .assured("the running deduplicator reports a unit")
-        .owner
-        .clone();
+    let owner = wait_for_state(&first, None).await?;
     trace.record(
         "observer",
         format!("record acknowledged, deduplicator owner {owner} has the key"),
@@ -1203,6 +1220,11 @@ async fn clock_write_fault_plan(
         .zip(sessions)
         .find_map(|(host, client)| (host != leader_host).then_some(client))
         .assured("two sessions reach other voters");
+    let followers = NODES
+        .into_iter()
+        .filter(|host| *host != leader_host)
+        .map(|host| host.parse().assured("the fixture node name is valid"))
+        .collect::<Vec<ClusterNodeName>>();
     let client = sessions[0];
     command(
         client,
@@ -1224,6 +1246,14 @@ async fn clock_write_fault_plan(
     timeout(READY, proposal.wait_until_first_proposal())
         .await
         .map_err(|_| io::Error::other("the initial leader never proposed the clock move"))?;
+    // A follower that hears nothing from its leader runs a pre-vote each time its election timeout
+    // passes. After the repair, the cut-off leader, whose lease has lapsed, grants the first such
+    // pre-vote that reaches it, and that follower wins the next term, unless the leader's first
+    // append reached the follower before. Only the schedule decides that race, so this phase keeps
+    // the followers from campaigning and the second phase lets them elect.
+    for follower in &followers {
+        pauses.withhold_consensus_elections(follower);
+    }
     for host in NODES {
         request(faults, Fault::Partition(host)).await?;
     }
@@ -1244,7 +1274,7 @@ async fn clock_write_fault_plan(
     }
     trace.record(
         "observer",
-        "the isolated leader refused exactly one clock move",
+        "the isolated leader refused exactly one clock move while its followers could not campaign",
     );
 
     request(faults, Fault::Repair(leader_host)).await?;
@@ -1279,6 +1309,10 @@ async fn clock_write_fault_plan(
         "the same leader committed the clock move after renewing its lease",
     );
 
+    for follower in &followers {
+        pauses.allow_consensus_elections(follower);
+    }
+    trace.record("observer", "the followers' elections are restored");
     check_clock_move_after_leader_changes(survivor, faults, pauses, &leader, &domain).await?;
     reach_clock_checkpoint(timeline + Duration::from_secs(25), "replacement leader").await?;
     trace.record(
@@ -2827,8 +2861,8 @@ async fn unreplicated_state_plan(
     for (tenant, value) in [("acme", 1), ("beta", 1), ("acme", 2), ("beta", 2)] {
         publish_tenant(leader_session, tenant, value).await?;
     }
-    wait_for_held_rows(leader_session, "REORDERER held", 4).await?;
-    wait_for_held_rows(leader_session, "CORRELATOR pairs", 4).await?;
+    wait_for_held_rows(leader_session, "REORDERER held", "pending", 4).await?;
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 4).await?;
     trace.record(
         "observer",
         format!("the reorderer and the correlator on {owner} hold the rows of acme and beta"),
@@ -2926,16 +2960,17 @@ fn status_resets<'a>(fields: &[&'a str]) -> Vec<&'a str> {
     resets.split(',').collect()
 }
 
-/// Waits until `node`, a kind and a name such as `REORDERER held`, reports holding `rows` rows.
-async fn wait_for_held_rows(client: &Client, node: &str, rows: u64) -> io::Result<()> {
-    let statement = format!("SHOW {node} STATE;");
+/// Waits until `node`, a kind and a name such as `REORDERER held`, reports holding `rows` rows in
+/// `table`.
+async fn wait_for_held_rows(client: &Client, node: &str, table: &str, rows: u64) -> io::Result<()> {
+    let statement = format!("SHOW {node} STATE {table};");
     timeout(READY, async {
         loop {
             consume_budget().await;
             if let Ok(outcome) = command(client, &statement).await
                 && let Some(state) = outcome.state
-                && let StateInspectionResult::Page(page) = state.result
-                && page.counts.rows == rows
+                && let StateInspectionResult::Table(page) = state.result
+                && page.rows == rows
             {
                 return;
             }
@@ -2991,31 +3026,250 @@ async fn publish_tenant(client: &Client, tenant: &str, value: i64) -> io::Result
     Ok(())
 }
 
+/// A parametrized deduplicator runs on one non-leader node while another node serves filtered
+/// `SHOW ... STATE keys WHERE ...` reads over the simulated interconnect, including after a held
+/// link between reader and owner is released.
+async fn filtered_state_table_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; 3],
+    faults: &mpsc::Sender<FaultRequest>,
+    leader: &ClusterNodeName,
+) -> io::Result<()> {
+    let mut others = NODES
+        .into_iter()
+        .zip(sessions)
+        .filter(|(name, _)| *name != leader.as_str());
+    let (Some((owner_name, _owner_session)), Some((reader_name, reader_session)), None) =
+        (others.next(), others.next(), others.next())
+    else {
+        return Err(io::Error::other(format!(
+            "the leader {leader} is not one of the three simulated nodes"
+        )));
+    };
+    let leader_session = sessions[NODES
+        .into_iter()
+        .position(|name| name == leader.as_str())
+        .assured("the leader is one of the simulated nodes")];
+    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    for session in sessions {
+        session.set_domain(Some(domain())).await;
+    }
+    command(leader_session, "BEGIN;").await?;
+    command(
+        leader_session,
+        &format!(
+            "
+            CREATE SCHEMA tenant_key ( tenant STRING );
+            CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 10m MAX BRANCHES 64 EVICT LRU;
+            CREATE SCHEMA tenant_event ( tenant STRING, value I64 );
+            CREATE SCHEMA value_key ( value I64 );
+            CREATE RELAY inbound SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+            CREATE RELAY deduped SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+            CREATE CLIENT PRODUCER INGESTOR tenant_in FROM SCHEMA tenant_event
+                MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+                ON QUIESCE SUSPEND
+                TIMESTAMP NOW TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
+                SET tenant = message.tenant FLUSH IMMEDIATE;
+            CREATE DEDUPLICATOR dedupe FROM inbound
+                DEDUPLICATE ON SCHEMA value_key INHERIT value MAX TIME 10m
+                PARAMETRIZED BY by_tenant
+                TO deduped INHERIT ALL FLUSH IMMEDIATE;
+            CREATE PLACEMENT pin_dedupe FOR dedupe REQUIRE NODES WHERE node.name = '{owner_name}';
+            "
+        ),
+    )
+    .await?;
+    command(leader_session, "COMMIT;").await?;
+    command(leader_session, "START;").await?;
+
+    publish_tenant(leader_session, "alpha", 10).await?;
+    publish_tenant(leader_session, "alpha", 20).await?;
+    publish_tenant(leader_session, "beta", 30).await?;
+
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(
+                reader_session,
+                "SHOW DEDUPLICATOR dedupe STATE keys FORMAT JSON;",
+            )
+            .await
+                && let Some(state) = outcome.state
+                && let StateInspectionResult::Table(table) = state.result
+                && table.rows == 3
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("deduplicator never held all 3 keys"))?;
+
+    let described = command(reader_session, "DESCRIBE DEDUPLICATOR dedupe;").await?;
+    let actual_owner = described_owner(&described.message).ok_or_else(|| {
+        io::Error::other(format!("DESCRIBE reported no owner: {}", described.message))
+    })?;
+    if actual_owner != owner_name {
+        return Err(io::Error::other(format!(
+            "dedupe owner {actual_owner} does not match pinned {owner_name}"
+        )));
+    }
+    trace.record(
+        "observer",
+        format!("dedupe runs on {owner_name}; running filtered reads from remote {reader_name}"),
+    );
+
+    let state_filtered = command(
+        reader_session,
+        "SHOW DEDUPLICATOR dedupe STATE keys WHERE state.value = 20 FORMAT JSON;",
+    )
+    .await?;
+    assert_filtered_dedupe_row(&state_filtered, "alpha", 20)?;
+
+    let branch_filtered = command(
+        reader_session,
+        "SHOW DEDUPLICATOR dedupe STATE keys WHERE branch.tenant = 'beta' FORMAT JSON;",
+    )
+    .await?;
+    assert_filtered_dedupe_row(&branch_filtered, "beta", 30)?;
+
+    let empty_filtered = command(
+        reader_session,
+        "SHOW DEDUPLICATOR dedupe STATE keys WHERE state.value = 999 FORMAT JSON;",
+    )
+    .await?;
+    assert_empty_filtered_dedupe(&empty_filtered)?;
+
+    request(faults, Fault::Hold(reader_name, owner_name)).await?;
+    request(faults, Fault::Release(reader_name, owner_name)).await?;
+    let recovered = command(
+        reader_session,
+        "SHOW DEDUPLICATOR dedupe STATE keys WHERE branch.tenant = 'alpha' AND state.value > 15 \
+         FORMAT JSON;",
+    )
+    .await?;
+    assert_filtered_dedupe_row(&recovered, "alpha", 20)?;
+    trace.record(
+        "observer",
+        format!("remote filtered state-table reads succeeded on {reader_name} from {owner_name}"),
+    );
+    Ok(())
+}
+
+fn assert_empty_filtered_dedupe(outcome: &CommandOutcome) -> io::Result<()> {
+    let StateInspectionResult::Table(empty_table) = outcome
+        .state
+        .as_deref()
+        .ok_or_else(|| io::Error::other("empty filtered read returned no state"))?
+        .result
+        .clone()
+    else {
+        return Err(io::Error::other("empty filtered read returned no table"));
+    };
+    if empty_table.rows != 0 || !empty_table.frames.is_empty() {
+        return Err(io::Error::other(format!(
+            "expected 0 matching rows, got {}",
+            empty_table.rows
+        )));
+    }
+    Ok(())
+}
+
+fn assert_filtered_dedupe_row(
+    outcome: &CommandOutcome,
+    expected_tenant: &str,
+    expected_value: i64,
+) -> io::Result<()> {
+    let Some(state) = outcome.state.as_deref() else {
+        return Err(io::Error::other("filtered read returned no typed state"));
+    };
+    let StateInspectionResult::Table(table) = &state.result else {
+        return Err(io::Error::other(format!(
+            "filtered read returned no flat table: {:?}",
+            state.result
+        )));
+    };
+    if table.table.as_str() != "keys" || table.rows != 1 || table.continuation.is_some() {
+        return Err(io::Error::other(format!(
+            "unexpected table header: table={} rows={} continuation={:?}",
+            table.table, table.rows, table.continuation
+        )));
+    }
+    let tenant_index = table
+        .columns
+        .iter()
+        .position(|column| {
+            column.scope == StateTableColumnScope::Branch && column.field.name.as_str() == "tenant"
+        })
+        .ok_or_else(|| io::Error::other("missing branch.tenant column"))?;
+    let value_index = table
+        .columns
+        .iter()
+        .position(|column| {
+            column.scope == StateTableColumnScope::State && column.field.name.as_str() == "value"
+        })
+        .ok_or_else(|| io::Error::other("missing state.value column"))?;
+    let mut matched = false;
+    for frame in &table.frames {
+        for row in frame.batch().rows() {
+            if row.get(tenant_index) == Some(CellView::String(expected_tenant))
+                && row.get(value_index) == Some(CellView::I64(expected_value))
+            {
+                matched = true;
+            }
+        }
+    }
+    if !matched {
+        return Err(io::Error::other(format!(
+            "expected ({expected_tenant}, {expected_value}) in {}",
+            outcome.message
+        )));
+    }
+    Ok(())
+}
+
+fn described_owner(output: &str) -> Option<&str> {
+    let owner = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("owner: "))?
+        .trim();
+    if owner == "-" { None } else { Some(owner) }
+}
+
 /// Whether the materialized relay's unit on `owner` holds a row of `tenant`.
 async fn tenant_row_held(client: &Client, owner: &str, tenant: &str) -> io::Result<bool> {
-    let outcome = command(client, "SHOW RELAY tenant_state MATERIALIZED STATE;").await?;
+    let described = command(client, "DESCRIBE RELAY tenant_state;").await?;
+    let actual_owner = described_owner(&described.message).ok_or_else(|| {
+        io::Error::other(format!(
+            "the materialized relay reported no owner: {}",
+            described.message
+        ))
+    })?;
+    if actual_owner != owner {
+        return Err(io::Error::other(format!(
+            "the materialized relay runs on {actual_owner}, not on {owner}"
+        )));
+    }
+    let outcome = command(client, "SHOW RELAY tenant_state MATERIALIZED STATE record;").await?;
     let Some(state) = outcome.state else {
         return Err(io::Error::other("the relay state read returned no state"));
     };
-    let StateInspectionResult::Page(page) = state.result else {
-        return Err(io::Error::other("the relay state read returned no page"));
+    let StateInspectionResult::Table(table) = state.result else {
+        return Err(io::Error::other("the relay state read returned no table"));
     };
-    let Some(unit) = page.units.first() else {
-        return Err(io::Error::other("the materialized relay reported no unit"));
-    };
-    if unit.owner.as_str() != owner {
-        return Err(io::Error::other(format!(
-            "the materialized relay runs on {}, not on {owner}",
-            unit.owner
-        )));
-    }
-    Ok(unit.sections.iter().any(|section| {
-        section.frames.iter().any(|frame| {
-            frame
-                .batch()
-                .rows()
-                .any(|row| row.get(0) == Some(CellView::String(tenant)))
+    let tenant_index = table
+        .columns
+        .iter()
+        .position(|column| {
+            column.scope == StateTableColumnScope::State && column.field.name.as_str() == "tenant"
         })
+        .ok_or_else(|| io::Error::other("the relay table lacks state.tenant"))?;
+    Ok(table.frames.iter().any(|frame| {
+        frame
+            .batch()
+            .rows()
+            .any(|row| row.get(tenant_index) == Some(CellView::String(tenant)))
     }))
 }
 
@@ -3291,13 +3545,7 @@ async fn replica_freshness_plan(
     command(first, "COMMIT;").await?;
     command(first, "START;").await?;
     publish(first, EVENT_KEY).await?;
-    let page = wait_for_state(first, None).await?;
-    let owner = page
-        .units
-        .first()
-        .assured("the running deduplicator reports a unit")
-        .owner
-        .clone();
+    let owner = wait_for_state(first, None).await?;
     let described = command(first, "DESCRIBE DEDUPLICATOR dedupe;").await?;
     let replica = described
         .message
@@ -4156,20 +4404,22 @@ async fn send_event(producer: &Producer, key: i64) -> io::Result<ProducerOutcome
 async fn wait_for_state(
     client: &Client,
     owner: Option<&ClusterNodeName>,
-) -> io::Result<StateInspectionPage> {
+) -> io::Result<ClusterNodeName> {
     timeout(READY, async {
         loop {
             consume_budget().await;
-            if let Ok(outcome) = command(client, "SHOW DEDUPLICATOR dedupe STATE;").await
+            if let Ok(outcome) = command(client, "SHOW DEDUPLICATOR dedupe STATE keys;").await
                 && let Some(state) = outcome.state
-                && let StateInspectionResult::Page(page) = state.result
-                && page.counts.rows == 1
-                && let Some(unit) = page.units.first()
-                && contains_key(unit)
+                && let StateInspectionResult::Table(table) = state.result
+                && table.rows == 1
+                && contains_key(&table)
+                && let Ok(described) = command(client, "DESCRIBE DEDUPLICATOR dedupe;").await
+                && let Some(actual_owner) = described_owner(&described.message)
+                && let Ok(actual_owner) = actual_owner.parse::<ClusterNodeName>()
             {
                 match owner {
-                    None => return page,
-                    Some(expected) if expected == &unit.owner => return page,
+                    None => return actual_owner,
+                    Some(expected) if expected == &actual_owner => return actual_owner,
                     Some(_) => {}
                 }
             }
@@ -4184,16 +4434,19 @@ async fn wait_for_state(
     })
 }
 
-fn contains_key(unit: &StateInspectionUnit) -> bool {
-    for section in &unit.sections {
-        for frame in &section.frames {
-            if frame
-                .batch()
-                .rows()
-                .any(|row| row.get(0) == Some(CellView::I64(EVENT_KEY)))
-            {
-                return true;
-            }
+fn contains_key(table: &StateTablePage) -> bool {
+    let Some(key_index) = table.columns.iter().position(|column| {
+        column.scope == StateTableColumnScope::State && column.field.name.as_str() == "event_id"
+    }) else {
+        return false;
+    };
+    for frame in &table.frames {
+        if frame
+            .batch()
+            .rows()
+            .any(|row| row.get(key_index) == Some(CellView::I64(EVENT_KEY)))
+        {
+            return true;
         }
     }
     false

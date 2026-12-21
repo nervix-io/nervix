@@ -345,9 +345,19 @@ fn an_aws_kms_document_records_its_key_arn_and_reads_back_exactly() {
         Some(WrappedMetadataError::Syntax { .. })
     ));
     assert_eq!(
-        edited(&|json| json["authority"]["kind"] = serde_json::json!("vault")),
+        edited(&|json| json["authority"]["kind"] = serde_json::json!("pkcs11")),
         Some(WrappedMetadataError::UnsupportedKind {
-            kind: "vault".to_owned()
+            kind: "pkcs11".to_owned()
+        })
+    );
+    assert_eq!(
+        edited(&|json| {
+            json["authority"]["kind"] = serde_json::json!("vault");
+            json["authority"]["mount"] = serde_json::json!("transit");
+            json["authority"]["algorithm"] = serde_json::json!("aes256-gcm96");
+        }),
+        Some(WrappedMetadataError::ForeignMember {
+            kind: AuthorityKind::Vault,
         })
     );
 }

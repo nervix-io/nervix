@@ -151,7 +151,7 @@ Feature: The parametrization vocabulary on one revision
     Then within "30s" client "reader" sees deduplicator "unique_sequences" hold 5 rows
     When client "reader" executes these Plexus commands
       """
-      SHOW DEDUPLICATOR unique_sequences STATE FOR BRANCH KEY { tenant = 'eta' } FORMAT JSON;
+      SHOW DEDUPLICATOR unique_sequences STATE keys WHERE branch.tenant = 'eta' FORMAT JSON;
       """
     Then the last processor state counts 2 rows in 1 branches
     When these Plexus commands are executed through the client on the leader node

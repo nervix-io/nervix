@@ -362,6 +362,13 @@ path = "src/application/process_exit.rs"
 reason = "A forced exit and the exit bound must end the process when runtime workers, the bounded executor, standard output or the process's own exit cannot progress; tests use the same owner."
 
 [[permission]]
+bound = "One watchdog and one diagnostic writer per native server process. The watchdog waits for the first fatal report and then the reported deadline or immediate escalation, with a bounded final diagnostic handoff."
+items = ["thread::spawn_detached"]
+owner = "The native process's fatal shutdown supervisor."
+path = "src/application/process_exit/fatal.rs"
+reason = "The watchdog and its diagnostic writer must remain independent of runtime workers and the bounded executor; a failing entropy caller parks until the native watchdog ends the process."
+
+[[permission]]
 bound = "One supervisor per server process, parked between signals, whose lifetime ends with the process."
 items = ["thread::spawn_detached"]
 owner = "The process termination-signal supervisor."

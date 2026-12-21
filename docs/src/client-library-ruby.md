@@ -167,32 +167,34 @@ Reports](client-session-protocol.md#drop-and-stop-reports)).
 
 ### Inspect Materialized State
 
-`outcome.state_inspection` returns an independently retained inspection, or `nil` when the
-command returned no inspection. Check `rejection` against `InspectionRejection` before using
-page fields. A refusal has no counts or units; a successful empty page has zero counts.
-`json` preserves the complete typed envelope.
+`outcome.state_inspection` returns an independently retained `Inspection`, or `nil` when the
+command returned no inspection. Check `rejection` against `InspectionRejection` (and optional
+`rejection_detail`, which lists offered tables on `UNKNOWN_TABLE` or columns on `UNKNOWN_COLUMN`)
+before reading result fields. A refusal has `table == nil`, `counts == nil`, and no units. `json`
+preserves the complete typed envelope.
 
-`DESCRIBE LICENSE;` uses this envelope for cluster scope: `entity_kind` is `'LICENSE'`, while
+`SHOW ... STATE <table> [WHERE <condition>]` for materialized relays, deduplicators, reorderers,
+correlators, window processors and inferencers returns an `InspectionTable` in `inspection.table`
+(`name`, `rows`, `columns` with `InspectionColumnScope` / `name` / `display_name`, flat `schema`,
+`frames`, and optional `continuation`). Unfiltered totals and resident memory stay in `DESCRIBE`.
+
+`DESCRIBE LICENSE;` and `SHOW OPERATIONS;` use the unit/section page view (`counts`, `units`,
+`sections`) on the same envelope. For `DESCRIBE LICENSE;`, `entity_kind` is `'LICENSE'`, while
 `domain` and `entity_name` are `nil`. Its unit's `summary`, `capabilities` and `transitions`
-sections describe the answering node's committed policy: one summary row, one row per catalog
-capability, and one row per condition under a committed licensing transition. Each fact is a typed
-column of its section, under the names [Cluster Licensing](node-settings.md#cluster-licensing)
-lists. The command also works without selecting a domain.
+sections describe the answering node's committed policy; `SHOW OPERATIONS;` uses `entity_kind`
+`'OPERATIONS'` with `operations` and `waits` sections.
 
-`SHOW OPERATIONS;` uses it too, with `entity_kind` `'OPERATIONS'`: its `operations` section has one row per request that
-still waits and its `waits` section one per entity an operation waits for, as
-[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
+`SHOW INFERENCER <name> STATE <table>` returns `header` (publication and persistence/replica
+progress) or `tensor_1`, `tensor_2`, ... (input/output ports, `VEC<U64>` shape and bit-exact
+`VEC<F32>` values) as flat tables in `inspection.table`. The whole values cell is redacted when any
+input or branch-key field is sensitive. See
+[Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
-`SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
-identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
-`tensor_2` and subsequent sections carry input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values. The whole values cell is redacted when any input or branch-key field is sensitive.
-See [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
-
-Complete `counts` cover the selected cut. Units carry their own counts, owner, ordered
-replicas, captured origin, `InspectionUnitKind` and `index`. `InspectionStage` distinguishes live and stored
-state. Sections expose schemas, omitted rows and positional watermark columns. Resume the opaque
-`continuation` with `AFTER` and the same selection; `STALE_CONTINUATION` requires a new read.
+For page results, `counts` cover the selected cut, units carry their own counts, owner, ordered
+replicas, captured origin, `InspectionUnitKind` and `index`, `InspectionStage` distinguishes live
+and stored state, and sections expose schemas, omitted rows and positional watermark columns.
+Resume an opaque `continuation` with `AFTER` and the same table and `WHERE` condition (or selector
+for WASM); `STALE_CONTINUATION` requires a new read.
 
 Each `InspectionFrame` retains one verified Row frame and schema. Its `frame` is a read-only `IO::Buffer`. It and its derived slices keep the native frame alive after parent objects are closed or collected.
 These are exact session Row/Cell bytes, including types, nulls and redaction; they are not Arrow IPC.

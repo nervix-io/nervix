@@ -7,9 +7,10 @@
 
 use std::collections::BTreeSet;
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    IngestorInput, Model, ModelKind, NodeRef, NodeUnitRef, ParametrizerPartitions,
+    IngestorEntity, IngestorInput, KafkaIngestor, KafkaOffsetMode, Model, ModelKind, NodeRef,
+    NodeUnitRef, ParametrizerPartitions,
 };
 use nonzero_ext::nonzero;
 
@@ -42,6 +43,47 @@ fn an_unaddressable_instance_count_is_refused_before_unit_materialization() {
     assert!(
         error.contains::<std::alloc::LayoutError>()
             || error.contains::<std::num::TryFromIntError>()
+    );
+}
+
+/// A Model reaches the registry whole, after an alteration of one part such as `SET OFFSET BY`, so
+/// the registry refuses a transport-partition form beside choices its entity does not accept for
+/// it, as the entity declares the requirement and naming it, before it resolves any route.
+#[test]
+fn a_transport_partition_form_beside_choices_its_entity_does_not_accept_is_refused() {
+    let mut source = ingestor_statement("source", "events", "json", "broker", &["value"]);
+    let IngestorInput::Transport(input) = &mut source.input else {
+        unreachable!("the fixture reads Kafka")
+    };
+    let IngestorEntity::Kafka(KafkaIngestor::Topic(topic)) = &mut input.source else {
+        unreachable!("the fixture reads Kafka")
+    };
+    assert!(matches!(
+        topic.offset_mode,
+        KafkaOffsetMode::ConsumerGroup { .. }
+    ));
+    topic.instances = IngestorInstances::PerTransportPartition;
+    let declared = source
+        .input
+        .unmet_instancing()
+        .assured("a consumer group leaves the declared requirement unmet");
+
+    let error = IngestorUnits::decide(&named("instances"), &source, &ModelIndex::default())
+        .expect_err("the declaration requires the domain's offsets for the form");
+    assert!(matches!(
+        error.current_context(),
+        RegistryError::IngestorInstancing { .. }
+    ));
+    let Some(IngestorInstancingError::Requirement(unmet)) =
+        error.downcast_ref::<IngestorInstancingError>()
+    else {
+        panic!("the refusal names the declared requirement: {error:?}");
+    };
+    assert_eq!(unmet, &declared);
+    assert_eq!(
+        unmet.to_string(),
+        "KAFKA TOPIC ingestors write INSTANCES PER TRANSPORT PARTITION only with OFFSET BY \
+         DOMAIN; the statement writes OFFSET BY CONSUMER GROUP START AT EARLIEST"
     );
 }
 
