@@ -67,7 +67,7 @@ fn inspection_metadata_and_frames_outlive_their_java_parents() {
         }
         result?;
         for (index, reason) in inspection_fixture::REJECTIONS.into_iter().enumerate() {
-            let state = inspection_fixture::refused(reason);
+            let state = inspection_fixture::refused_with_detail(reason, "offered tables: record");
             let json = env.new_string(state.to_json())?;
             let object = inspection_object(env, Inspection::new(state))?;
             let result = env.call_static_method(
@@ -77,7 +77,7 @@ fn inspection_metadata_and_frames_outlive_their_java_parents() {
                 &[
                     JValue::Object(object.as_ref()),
                     JValue::Object(json.as_ref()),
-                    JValue::Int(i32::try_from(index + 1).assured("nine refusal codes fit i32")),
+                    JValue::Int(i32::try_from(index + 1).assured("twelve refusal codes fit i32")),
                 ],
             );
             if result.is_err() {
@@ -86,6 +86,28 @@ fn inspection_metadata_and_frames_outlive_their_java_parents() {
             }
             result?;
         }
+        let table_state = inspection_fixture::table(true, 99);
+        let table_json = env.new_string(table_state.to_json())?;
+        let StateInspectionResult::Table(table_page) = &table_state.result else {
+            panic!("the fixture is a state table");
+        };
+        let table_frame = env.byte_array_from_slice(table_page.frames[0].bytes())?;
+        let table_object = inspection_object(env, Inspection::new(table_state))?;
+        let table_result = env.call_static_method(
+            jni_str!("io/nervix/client/Properties"),
+            jni_str!("inspectionTable"),
+            jni_sig!("(Lio/nervix/client/Nervix$Inspection;Ljava/lang/String;[B)V"),
+            &[
+                JValue::Object(table_object.as_ref()),
+                JValue::Object(table_json.as_ref()),
+                JValue::Object(table_frame.as_ref()),
+            ],
+        );
+        if table_result.is_err() {
+            env.exception_describe();
+            env.exception_clear();
+        }
+        table_result?;
         Ok(())
     })
     .assured(
@@ -151,6 +173,7 @@ fn vm() -> &'static JavaVM {
                 crate::entity_labels::METHODS,
                 crate::inspection::UNIT_METHODS,
                 crate::inspection::SECTION_METHODS,
+                crate::inspection::TABLE_METHODS,
                 crate::sessions::METHODS,
             ] {
                 // SAFETY: Every descriptor comes from native_method!'s checked static export,

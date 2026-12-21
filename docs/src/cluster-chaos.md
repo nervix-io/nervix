@@ -2334,13 +2334,13 @@ stateful load starts, the run produces the `held` batch: sequences 3, 1, 4 and 2
 branch selected and the serving node's default row bound, which the graph stays far below. Each
 round reads seven statements:
 
-- `SHOW RELAY chaos_profiles MATERIALIZED STATE`
-- `SHOW DEDUPLICATOR chaos_dedup STATE`
-- `SHOW WINDOW PROCESSOR chaos_window STATE`
-- `SHOW REORDERER chaos_reorderer STATE`
-- `SHOW CORRELATOR chaos_correlator STATE`
+- `SHOW RELAY chaos_profiles MATERIALIZED STATE record`
+- `SHOW DEDUPLICATOR chaos_dedup STATE keys`
+- `SHOW WINDOW PROCESSOR chaos_window STATE rows` (and `header`)
+- `SHOW REORDERER chaos_reorderer STATE pending`
+- `SHOW CORRELATOR chaos_correlator STATE left` (and `right`)
 - `SHOW WASM PROCESSOR chaos_counter STATE`
-- `SHOW INFERENCER chaos_running STATE`
+- `SHOW INFERENCER chaos_running STATE tensor_1` (and `header`)
 
 A typed refusal is an observation, as a page is. Only an answer without the typed envelope is
 unreadable. Each read keeps the CLI's stdout as `<family>.txt` and its stderr as `<family>.stderr`,

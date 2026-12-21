@@ -333,11 +333,13 @@ impl SessionServiceImpl {
                     Ok(page) => StateInspectionResult::Page(page),
                     Err(error) => {
                         tracing::debug!(error = %format_args!("{error:#}"), "licensing inspection encoding refused");
-                        StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge)
+                        StateInspectionResult::Rejected(
+                            StateInspectionRejection::ReplyTooLarge.into(),
+                        )
                     }
                 }
             }
-            _ => StateInspectionResult::Rejected(StateInspectionRejection::NotReady),
+            _ => StateInspectionResult::Rejected(StateInspectionRejection::NotReady.into()),
         };
         observed_answer(
             StateInspectionEntity::ClusterLicense,

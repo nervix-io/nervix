@@ -57,13 +57,27 @@ public final class InspectionTests {
                 assertNotNull(licenseInspection);
                 assertNull(licenseInspection.domain()); assertNull(licenseInspection.entityName());
                 assertEquals("LICENSE", licenseInspection.entityKind());
-                assertNull(licenseInspection.rejection());
+                assertNull(licenseInspection.rejection()); assertNull(licenseInspection.rejectionDetail());
+                assertNull(licenseInspection.table());
                 var licenseCounts = licenseInspection.counts();
                 assertEquals(new Nervix.InspectionCounts(0, 7, licenseCounts.bytes()), licenseCounts);
+                assertEquals(new Nervix.InspectionCounts(0, 7, licenseCounts.bytes(), null, null), licenseCounts);
+                assertEquals(0, licenseCounts.branches());
+                assertNull(licenseCounts.privateStateBytes()); assertNull(licenseCounts.sharedStateInputBytes());
+                assertEquals(1L, licenseInspection.unitCount());
                 var facts = new HashMap<String, Nervix.FieldType>();
                 try (var licenseUnit = licenseInspection.units().getFirst()) {
+                    assertEquals(Nervix.InspectionUnitKind.SINGLE, licenseUnit.kind()); assertNull(licenseUnit.index());
+                    assertEquals(licenseUnit.owner(), licenseUnit.originNode()); assertNotEquals(0, licenseUnit.originIncarnation());
+                    assertNotNull(licenseUnit.replicas()); assertEquals(32, licenseUnit.originFingerprint().length);
+                    assertTrue(licenseUnit.originGeneration() >= 0 && licenseUnit.originRevision() >= 0);
+                    assertEquals(Nervix.InspectionStage.STORED, licenseUnit.originStage());
+                    assertEquals(7, licenseUnit.counts().rows());
                     for (var licenseSection : licenseUnit.sections()) {
                         try (licenseSection; var columns = licenseSection.schema()) {
+                            assertFalse(licenseSection.name().isEmpty()); assertEquals(0, licenseSection.omittedRows());
+                            assertNull(licenseSection.watermarkLow()); assertNull(licenseSection.watermarkHigh());
+                            for (var licenseFrame : licenseSection.frames()) { licenseFrame.close(); }
                             for (var field : columns.fields(Nervix.Part.ROWS)) facts.put(field.name(), field.type());
                         }
                     }
@@ -75,37 +89,29 @@ public final class InspectionTests {
             }
             Nervix.Inspection inspection;
             try (var cancel = deadline(); var outcome = session.command(
-                    "SHOW RELAY " + relay + " MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;", cancel)) {
+                    "SHOW RELAY " + relay + " MATERIALIZED STATE record WHERE state.id = 71 LIMIT 1 FORMAT JSON;", cancel)) {
                 inspection = outcome.stateInspection();
             }
             assertNotNull(inspection);
-            assertNull(inspection.rejection());
-            Nervix.InspectionCounts counts = inspection.counts();
-            assertEquals(0, counts.branches()); assertEquals(1, counts.rows()); assertTrue(counts.bytes() > 0);
-            assertTrue(counts.privateStateBytes() > 0);
-            assertTrue(counts.sharedStateInputBytes() > 0);
-            assertEquals(1L, inspection.unitCount()); assertNull(inspection.continuation());
+            assertNull(inspection.rejection()); assertNull(inspection.rejectionDetail());
+            assertNull(inspection.counts()); assertNull(inspection.unitCount()); assertTrue(inspection.units().isEmpty());
+            assertNull(inspection.continuation());
             assertEquals(cluster.domain, inspection.domain()); assertEquals("RELAY", inspection.entityKind());
             assertEquals(relay, inspection.entityName()); assertFalse(inspection.json().isEmpty());
-            Nervix.InspectionUnit unit = inspection.units().getFirst();
+            Nervix.InspectionTable table = inspection.table();
             inspection.close();
-            assertEquals(Nervix.InspectionUnitKind.SINGLE, unit.kind()); assertNull(unit.index());
-            assertEquals(unit.owner(), unit.originNode()); assertNotEquals(0, unit.originIncarnation());
-            assertNotNull(unit.replicas()); assertEquals(32, unit.originFingerprint().length);
-            assertNotEquals(0, unit.originGeneration()); assertNotEquals(0, unit.originRevision());
-            assertEquals(Nervix.InspectionStage.LIVE, unit.originStage());
-            assertEquals(new Nervix.InspectionCounts(
-                0, 1, counts.bytes(), counts.privateStateBytes(), counts.sharedStateInputBytes()), unit.counts());
-            Nervix.InspectionSection section = unit.sections().getFirst();
-            unit.close();
-            assertFalse(section.name().isEmpty()); assertEquals(0, section.omittedRows());
-            assertNotNull(section.watermarkLow()); assertNotNull(section.watermarkHigh());
-            assertNotEquals(section.watermarkLow(), section.watermarkHigh());
-            var schema = section.schema();
+            assertNotNull(table);
+            assertEquals("record", table.name()); assertEquals(1, table.rows()); assertNull(table.continuation());
+            var column0 = table.columns().getFirst();
+            assertEquals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.STATE, "id", "state.id"), column0);
+            assertEquals(Nervix.InspectionColumnScope.STATE, column0.scope());
+            assertEquals("id", column0.name());
+            assertEquals("state.id", column0.displayName());
+            var schema = table.schema();
             assertEquals("id", schema.fields(Nervix.Part.ROWS).getFirst().name());
             assertTrue(schema.fields(Nervix.Part.ROWS).get(10).sensitive());
-            Nervix.InspectionFrame frame = section.frames().getFirst();
-            section.close();
+            Nervix.InspectionFrame frame = table.frames().getFirst();
+            table.close();
             assertEquals(1, frame.rowCount());
             try (var frameSchema = frame.schema()) {
                 var expectedFields = schema.fields(Nervix.Part.ROWS);
@@ -120,9 +126,11 @@ public final class InspectionTests {
             var buffer = frame.frame();
             byte[] expected = new byte[buffer.remaining()]; buffer.duplicate().get(expected);
             assertTrue(buffer.isReadOnly()); frame.close();
-            try (var cancel = deadline(); var outcome = session.command("SHOW RELAY typed_rows MATERIALIZED STATE FORMAT JSON;", cancel);
+            try (var cancel = deadline(); var outcome = session.command("SHOW RELAY " + relay + " MATERIALIZED STATE missing FORMAT JSON;", cancel);
                     var refused = outcome.stateInspection()) {
-                assertEquals(Nervix.InspectionRejection.NOT_MATERIALIZED, refused.rejection());
+                assertEquals(Nervix.InspectionRejection.UNKNOWN_TABLE, refused.rejection());
+                assertTrue(refused.rejectionDetail().contains("record"));
+                assertNull(refused.table());
                 assertNull(refused.counts()); assertNull(refused.unitCount());
                 assertNull(refused.continuation()); assertTrue(refused.units().isEmpty());
             }

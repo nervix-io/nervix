@@ -480,7 +480,7 @@ Feature: Membership, ranges, null-safe equality and scalar extrema
         UNPARAMETRIZED
         TO verdicts
           SET id = input.id,
-              flag = input.priority IN (1, 2),
+              flag = input.priority IN (CAST::< I64 >(1), CAST::< I64 >(2)),
               amount = input.weight
           FLUSH IMMEDIATE;
       """
