@@ -22,16 +22,19 @@ Feature: A node stops at once when one of its local databases cannot read, write
   Scenario: A follower whose node database fails a write leaves the cluster serving
     Given a 3 node process cluster can fail local database operation "node:registry:write"
     And a follower of the server process cluster is saved as placeholder "failed"
-    When the next armed local database operation of process node "{{failed}}" fails
     And the server process cluster is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
+      """
+    When the next armed local database operation of process node "{{failed}}" fails
+    And these Plexus commands are executed on the server process cluster
+      """
       CREATE SCHEMA written ( seq I64 );
       """
     Then process node "{{failed}}" exits with failure within "20s" after the database trigger
     And the process log of node "{{failed}}" contains "fatal failure requires immediate process exit: cause=local node database failed to write the registry"
     And the process log of node "{{failed}}" does not contain "shutdown save phase"
-    When the server process cluster is configured with these Plexus commands
+    When these Plexus commands are executed on the server process cluster
       """
       CREATE SCHEMA served ( seq I64 );
       """
@@ -87,11 +90,11 @@ Feature: A node stops at once when one of its local databases cannot read, write
         TO saved_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
-    And this HTTP payload is accepted on process node "node-1" at host "database-{{test_id}}.example.com" and path "/events"
+    When this HTTP payload is accepted on process node "node-1" at host "database-{{test_id}}.example.com" and path "/events"
       """
       {"seq":271828}
       """
-    When the next armed local database operation of process node "node-1" fails
+    And the next armed local database operation of process node "node-1" fails
     And server process node "node-1" receives SIGTERM
     Then process node "node-1" exits with failure within "28s" after the database trigger
     And the process log of node "node-1" contains "fatal failure requires immediate process exit: cause=local node database failed to write runtime state"
@@ -113,7 +116,7 @@ Feature: A node stops at once when one of its local databases cannot read, write
     When the node database of process node "{{failed}}" fails in its background work
     Then process node "{{failed}}" exits with failure within "20s" after the database trigger
     And the process log of node "{{failed}}" contains "fatal failure requires immediate process exit: cause=local node database failed in background work"
-    When the server process cluster is configured with these Plexus commands
+    When these Plexus commands are executed on the server process cluster
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA served ( seq I64 );
@@ -125,10 +128,13 @@ Feature: A node stops at once when one of its local databases cannot read, write
   Scenario: A follower whose consensus log write fails stops while the cluster commits
     Given a 3 node process cluster can fail local database operation "consensus:consensus_log:write"
     And a follower of the server process cluster is saved as placeholder "failed"
-    When the next armed local database operation of process node "{{failed}}" fails
     And the server process cluster is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
+      """
+    When the next armed local database operation of process node "{{failed}}" fails
+    And these Plexus commands are executed on the server process cluster
+      """
       CREATE SCHEMA committed ( seq I64 );
       """
     Then process node "{{failed}}" exits with failure within "20s" after the database trigger
@@ -144,7 +150,7 @@ Feature: A node stops at once when one of its local databases cannot read, write
       CREATE UNPACED DOMAIN {{domain}};
       """
     Then the server process cluster has no schema "absent"
-    When the server process cluster is configured with these Plexus commands
+    When these Plexus commands are executed on the server process cluster
       """
       CREATE SCHEMA present ( seq I64 );
       """

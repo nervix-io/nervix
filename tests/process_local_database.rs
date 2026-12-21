@@ -8,13 +8,13 @@
 //! - **Must not know.** How the node's owners classify a failure or how its watchdog ends the
 //!   process.
 
-use cucumber::{given, then, when};
+use cucumber::{gherkin::Step, given, then, when};
 use nervix_models::parse_duration_text;
 use nervix_primitives::time::Instant;
 
 use crate::{
-    ScenarioWorld, common::server_process::ServerProcessOption, expand_placeholders,
-    process_fatal_shutdown,
+    ScenarioWorld, common::server_process::ServerProcessOption, docstring, expand_placeholders,
+    plexus_statements, process_fatal_shutdown,
 };
 
 #[given(expr = "a {int} node process cluster can fail local database operation {string}")]
@@ -73,6 +73,24 @@ async fn save_follower(world: &mut ScenarioWorld, placeholder: String) {
         .await
         .expect("the process cluster has a running follower");
     world.placeholders.insert(placeholder, follower);
+}
+
+/// Runs each statement through the cluster's leader, as the cluster's configuration step does, once
+/// the scenario has armed or triggered a failure.
+#[when("these Plexus commands are executed on the server process cluster")]
+async fn execute_commands(world: &mut ScenarioWorld, #[step] step: &Step) {
+    let commands = expand_placeholders(world, docstring(step));
+    let cluster = world
+        .server_process_cluster
+        .as_ref()
+        .expect("the cluster started");
+    for statement in plexus_statements(&commands) {
+        let output = cluster
+            .run_commands(&world.domain, &statement)
+            .await
+            .unwrap_or_else(|error| panic!("the process cluster rejected {statement:?}: {error}"));
+        world.last_command_output = Some(output);
+    }
 }
 
 #[when(expr = "the next armed local database operation of process node {string} fails")]
