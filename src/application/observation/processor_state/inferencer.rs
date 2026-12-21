@@ -295,6 +295,7 @@ fn admitted_sections(
     let mut sections = Vec::with_capacity(count);
     sections.push(SectionLayout {
         section: ProcessorStateSection::Header,
+        complete_fields: header.clone(),
         payload: header,
         sensitive_keys: Vec::new(),
         key: Vec::new(),
@@ -308,6 +309,7 @@ fn admitted_sections(
         let section = ProcessorStateSection::Tensor(index);
         sections.push(SectionLayout {
             section,
+            complete_fields: tensor.clone(),
             payload: tensor.clone(),
             sensitive_keys: Vec::new(),
             key: Vec::new(),

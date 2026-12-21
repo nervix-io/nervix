@@ -21,7 +21,7 @@
 
 use std::ops::Range;
 
-use arrow_array::Float64Array;
+use arrow_array::{Float32Array, Float64Array};
 use nervix_simd_kernels::Estimator;
 
 use super::{two_stacks::MergeableAggregate, *};
@@ -147,10 +147,13 @@ impl MergeableAggregate for CoMoments {
     }
 }
 
-/// A statistic as a one-row F64 array: null when undefined, an error when not finite.
+/// A statistic as a one-row array of `output_type`: null when undefined, an error when not
+/// finite. `AVG` yields the `F32` or `F64` its call chose, the closest value of that type, and
+/// every other statistic an `F64`.
 fn float_statistic(
     function: WindowAggregateFunction,
     statistic: Option<f64>,
+    output_type: &ArrowDataType,
 ) -> error_stack::Result<ArrayRef, WindowProcessorError> {
     if let Some(value) = statistic
         && !value.is_finite()
@@ -159,8 +162,23 @@ fn float_statistic(
             function,
         }));
     }
-    let array: ArrayRef = StdArc::new(Float64Array::from(vec![statistic]));
-    Ok(array)
+    let array: Option<ArrayRef> = match output_type {
+        ArrowDataType::Float64 => Some(StdArc::new(Float64Array::from(vec![statistic]))),
+        ArrowDataType::Float32 => {
+            let narrowed: Option<f32> = statistic.map(|value| value.approx_into());
+            if let Some(value) = narrowed
+                && !value.is_finite()
+            {
+                return Err(Report::new(WindowProcessorError::StatisticOverflow {
+                    function,
+                    data_type: output_type.clone(),
+                }));
+            }
+            Some(StdArc::new(Float32Array::from(vec![narrowed])))
+        }
+        _ => None,
+    };
+    Ok(array.verified("a statistic yields F64, and AVG the F32 or F64 its call chose"))
 }
 
 impl Moments {
@@ -214,6 +232,7 @@ impl Moments {
     pub(super) fn evaluate(
         &self,
         function: WindowAggregateFunction,
+        output_type: &ArrowDataType,
     ) -> error_stack::Result<ArrayRef, WindowProcessorError> {
         let statistic = match function {
             WindowAggregateFunction::Avg => Some(self.mean()),
@@ -229,7 +248,7 @@ impl Moments {
         };
         let statistic = statistic
             .verified("moments serve only AVG, VAR_POP, VAR_SAMP, STDDEV_POP and STDDEV_SAMP");
-        float_statistic(function, statistic)
+        float_statistic(function, statistic, output_type)
     }
 }
 
@@ -321,6 +340,7 @@ impl CoMoments {
     pub(super) fn evaluate(
         &self,
         function: WindowAggregateFunction,
+        output_type: &ArrowDataType,
     ) -> error_stack::Result<ArrayRef, WindowProcessorError> {
         if !self.is_finite() {
             return Err(Report::new(WindowProcessorError::StatisticNotFinite {
@@ -334,7 +354,7 @@ impl CoMoments {
             _ => None,
         };
         let statistic = statistic.verified("co-moments serve only COVAR_POP, COVAR_SAMP and CORR");
-        float_statistic(function, statistic)
+        float_statistic(function, statistic, output_type)
     }
 }
 
@@ -344,6 +364,11 @@ impl CoMoments {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use arrow_array::{
+        cast::AsArray as _,
+        types::{Float32Type, Float64Type},
+    };
+
     use super::{super::two_stacks::TwoStacks, *};
 
     fn moments_of(values: &[f64]) -> Moments {
@@ -623,12 +648,55 @@ mod tests {
     fn statistics_that_overflow_are_errors_rather_than_values() {
         let moments = moments_of(&[f64::MAX, -f64::MAX]);
         let error = moments
-            .evaluate(WindowAggregateFunction::VarPop)
+            .evaluate(WindowAggregateFunction::VarPop, &ArrowDataType::Float64)
             .expect_err("the spread of the extremes overflows");
         assert!(matches!(
             error.current_context(),
             WindowProcessorError::StatisticNotFinite {
                 function: WindowAggregateFunction::VarPop
+            }
+        ));
+    }
+
+    #[test]
+    fn an_f32_average_is_the_f64_average_rounded_to_the_closest_f32() {
+        let moments = moments_of(&[1.0, 2.0, 4.0]);
+        let wide = moments
+            .evaluate(WindowAggregateFunction::Avg, &ArrowDataType::Float64)
+            .verified("a small average is finite");
+        let narrow = moments
+            .evaluate(WindowAggregateFunction::Avg, &ArrowDataType::Float32)
+            .verified("a small average fits F32");
+        let wide = wide.as_primitive::<Float64Type>().value(0);
+        let narrow = narrow.as_primitive::<Float32Type>().value(0);
+        let expected: f32 = wide.approx_into();
+        assert_eq!(narrow.to_bits(), expected.to_bits());
+        assert_ne!(
+            f64::from(narrow),
+            wide,
+            "7/3 needs more precision than an F32 has"
+        );
+        let empty = Moments::EMPTY
+            .evaluate(WindowAggregateFunction::Avg, &ArrowDataType::Float32)
+            .verified("an average of no value is null");
+        assert_eq!(empty.data_type(), &ArrowDataType::Float32);
+        assert!(empty.is_null(0));
+    }
+
+    #[test]
+    fn an_f32_average_past_the_f32_range_fails_where_the_f64_one_answers() {
+        let moments = moments_of(&[1e300, 3e300]);
+        moments
+            .evaluate(WindowAggregateFunction::Avg, &ArrowDataType::Float64)
+            .verified("2e300 is a finite F64");
+        let error = moments
+            .evaluate(WindowAggregateFunction::Avg, &ArrowDataType::Float32)
+            .expect_err("2e300 is past the F32 range");
+        assert!(matches!(
+            error.current_context(),
+            WindowProcessorError::StatisticOverflow {
+                function: WindowAggregateFunction::Avg,
+                data_type: ArrowDataType::Float32,
             }
         ));
     }

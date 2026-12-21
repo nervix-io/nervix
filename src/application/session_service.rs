@@ -26,8 +26,8 @@ use nervix_interconnect::Transport;
 use nervix_models::{
     BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, Model, ModelIndex,
     ModelKind, ModelName, NodeRef, PlacementPolicy, RelayQuestion, ReportedError,
-    RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus, SemanticReference,
-    Setting, Statement, TransactionPosition,
+    RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus, SchemaField,
+    SemanticReference, Setting, Statement, TransactionPosition,
 };
 use nervix_plexus::{
     Token, Word,
@@ -83,6 +83,7 @@ use crate::{
 };
 
 mod runtime_application;
+mod state_table_completion;
 
 pub(in crate::application) use runtime_application::ApplicationBound;
 
@@ -617,6 +618,15 @@ impl CompletionSnapshot<'_> {
                 };
                 self.relay_field_candidates(relay, &prefix)
             }
+            SemanticReference::InferencerStateTable(name) => {
+                self.inferencer_state_table_candidates(&name, &prefix)
+            }
+            SemanticReference::StateTableBranchField(target) => {
+                self.state_table_branch_field_candidates(&target, &prefix)
+            }
+            SemanticReference::StateTableColumn { target, table } => {
+                self.state_table_column_candidates(&target, &table, &prefix)
+            }
             SemanticReference::BuiltinFunction(scope) => {
                 let mut names = FunctionName::ordinary_completion_names();
                 match scope {
@@ -679,19 +689,27 @@ impl CompletionSnapshot<'_> {
 impl CompletionSnapshot<'_> {
     /// The fields of the relay's declared schema whose names start with `prefix`.
     fn relay_field_candidates(&self, name: &nervix_models::RelayName, prefix: &str) -> Vec<String> {
-        let Some(relay) = self.models.relay(name) else {
+        let Some(fields) = self.relay_schema_fields(name) else {
             return Vec::new();
         };
-        let node = NodeRef::new(ModelKind::Schema, &relay.schema);
-        let Some(Model::Schema(schema)) = self.models.get(&node) else {
-            return Vec::new();
-        };
-        schema
-            .fields
+        fields
             .iter()
             .filter(|field| field.name.as_str().starts_with(prefix))
             .map(|field| field.name.to_string())
             .collect()
+    }
+
+    fn relay_schema_fields(&self, name: &nervix_models::RelayName) -> Option<&[SchemaField]> {
+        let relay = self.models.relay(name)?;
+        self.schema_fields(&relay.schema)
+    }
+
+    fn schema_fields(&self, name: &nervix_models::SchemaName) -> Option<&[SchemaField]> {
+        let node = NodeRef::new(ModelKind::Schema, name);
+        let Model::Schema(schema) = self.models.get(&node)? else {
+            return None;
+        };
+        Some(&schema.fields)
     }
 
     /// The codecs that work in `direction`, by the rule the decoding- and encoding-codec choices

@@ -3,8 +3,8 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The exact integer sum a window retracts by subtraction, the compensated
-//!   floating-point sum a window only merges, and the `SUM` result each produces in the argument's
-//!   own type.
+//!   floating-point sum a window only merges, and the `SUM` result each produces in the type its
+//!   call chose: any integer type for an integer sum, and `F32` or `F64` for a floating-point one.
 //! - **Depends on.** The argument columns of admitted rows.
 //! - **Must not know.** Which rows a window retains, or when it emits.
 
@@ -66,7 +66,7 @@ impl IntegerSum {
         self.sum = self.sum.checked_sub(sum).assured(SUM_BOUND);
     }
 
-    /// `SUM` in the argument's own integer type, which is null when no row contributed and an
+    /// `SUM` in the integer type its call chose, which is null when no row contributed and an
     /// error when the sum does not fit that type.
     pub(super) fn evaluate(
         &self,
@@ -104,8 +104,8 @@ impl IntegerSum {
             _ => None,
         };
         Ok(array.verified(
-            "an integer sum is chosen only for an integer argument, and SUM yields its argument's \
-             type",
+            "an integer sum serves only an integer argument, and SUM of integers returns the \
+             integer type its call chose",
         ))
     }
 
@@ -202,8 +202,9 @@ impl CompensatedSum {
         newer
     }
 
-    /// `SUM` in the argument's own floating-point type, which is null when no row contributed and
-    /// an error when the sum is not finite in that type.
+    /// `SUM` in the floating-point type its call chose, the closest value of that type to the
+    /// compensated total, which is null when no row contributed and an error when the sum is not
+    /// finite in that type.
     pub(super) fn evaluate(
         &self,
         output_type: &ArrowDataType,
@@ -232,8 +233,8 @@ impl CompensatedSum {
             _ => None,
         };
         Ok(array.verified(
-            "a compensated sum is chosen only for a floating-point argument, and SUM yields its \
-             argument's type",
+            "a compensated sum serves only a floating-point argument, and SUM of floating-point \
+             values returns the F32 or F64 its call chose",
         ))
     }
 }

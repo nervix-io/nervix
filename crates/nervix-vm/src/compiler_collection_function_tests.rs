@@ -155,7 +155,7 @@ fn collection_calls_have_exact_shapes_and_result_types() {
         ("overlap(input.left, input.right)", DataType::Boolean),
         ("min(input.left)", DataType::Int64),
         ("max(input.right)", DataType::Int64),
-        ("mean(input.left)", DataType::Float64),
+        ("mean::<F64>(input.left)", DataType::Float64),
         ("dot(input.left, input.right)", DataType::Int64),
         ("distance(input.left, input.right)", DataType::Float64),
     ] {
@@ -176,7 +176,7 @@ fn collection_calls_reject_implicit_element_casts_and_invalid_indices() {
             "list_range(input.left, input.name, 1)",
             "unsupported_function",
         ),
-        ("mean(input.name)", "unsupported_function"),
+        ("mean::<F64>(input.name)", "unsupported_function"),
         ("vec()", "type_mismatch"),
     ];
     for (expression, code) in rejected {

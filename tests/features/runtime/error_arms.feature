@@ -1102,7 +1102,7 @@ Feature: Error arms
         FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR rolling_readings FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
-        TO ratios SET ratio = 100 / SUM(input.value)
+        TO ratios SET ratio = 100 / SUM::< I64 >(input.value)
           ON EVALUATION ERROR RETHROW
         TO totals SET total = SUM(input.value);
       CREATE SUBSCRIPTION watch_totals TO totals;
@@ -1189,7 +1189,7 @@ Feature: Error arms
         TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR ratio_window FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
-        TO ratios SET total = SUM(input.value), ratio = 100 / SUM(input.value)
+        TO ratios SET total = SUM(input.value), ratio = 100 / SUM::< I64 >(input.value)
           <arm>;
       CREATE SUBSCRIPTION watch_ratios TO ratios;
       START;

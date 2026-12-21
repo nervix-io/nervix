@@ -35,6 +35,7 @@ Feature: Preparing and moving the metadata secret offline
     Examples:
       | kind             | files                                                        |
       | local            | metadata.json, providers.json, second.json, site-primary.key |
+      | vault            | metadata.json, providers.json, second.json, site.token       |
       | aws_kms          | metadata.json, providers.json, second.json                   |
       | google_cloud_kms | metadata.json, providers.json, second.json                   |
       | azure_key_vault  | metadata.json, providers.json, second.json                   |
@@ -53,6 +54,7 @@ Feature: Preparing and moving the metadata secret offline
     Examples:
       | kind             |
       | local            |
+      | vault            |
       | aws_kms          |
       | google_cloud_kms |
       | azure_key_vault  |
@@ -74,15 +76,24 @@ Feature: Preparing and moving the metadata secret offline
     Examples:
       | from             | to               |
       | local            | local            |
+      | local            | vault            |
+      | vault            | local            |
+      | vault            | vault            |
       | local            | aws_kms          |
       | aws_kms          | local            |
       | aws_kms          | aws_kms          |
+      | vault            | aws_kms          |
+      | aws_kms          | vault            |
       | local            | google_cloud_kms |
       | google_cloud_kms | local            |
       | google_cloud_kms | google_cloud_kms |
+      | vault            | google_cloud_kms |
+      | google_cloud_kms | vault            |
       | local            | azure_key_vault  |
       | azure_key_vault  | local            |
       | azure_key_vault  | azure_key_vault  |
+      | vault            | azure_key_vault  |
+      | azure_key_vault  | vault            |
       | google_cloud_kms | azure_key_vault  |
       | azure_key_vault  | google_cloud_kms |
       | google_cloud_kms | aws_kms          |
@@ -101,6 +112,7 @@ Feature: Preparing and moving the metadata secret offline
     Examples:
       | kind             | refusal                                                                                                                              |
       | local            | the wrapped metadata secret did not open through key "primary" of                                                                    |
+      | vault            | the wrapped metadata secret did not open through key "primary" of                                                                    |
       | google_cloud_kms | the wrapped metadata secret did not open through key "projects/acme-prod/locations/europe-west3/keyRings/site/cryptoKeys/primary" of |
       | azure_key_vault  | wrapping authority does not match the configured provider and key                                                                    |
 
@@ -121,6 +133,7 @@ Feature: Preparing and moving the metadata secret offline
     Examples:
       | kind             | refusal                                                                                   |
       | local            | the document was changed or its wrapped secret exchanged                                  |
+      | vault            | the document was changed or its wrapped secret exchanged                                  |
       | aws_kms          | the wrapped metadata secret did not open through key "primary" of aws_kms provider "site" |
       | google_cloud_kms | the wrapped metadata secret did not open through key                                      |
       | azure_key_vault  | the document was changed or its wrapped secret exchanged                                  |
@@ -149,6 +162,99 @@ Feature: Preparing and moving the metadata secret offline
     When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json", replacing it
     Then the CLI metadata command fails with 'access denied'
     And file "metadata.json" still holds "an earlier document"
+
+  Scenario: The Vault wrapping keys pass the shared conformance suite
+    Given a vault wrapping key "primary" in provider "site"
+    And a vault wrapping key "secondary" in provider "site"
+    Then vault keys "primary" and "secondary" of provider "site" pass the wrapping-authority conformance suite
+
+  Scenario: A Vault token that Vault Agent replaced is read again by the next command
+    Given a vault wrapping key "primary" in provider "site"
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command succeeds
+    When Vault Agent replaces the token of vault provider "site" and the old token is revoked
+    And the CLI generates a metadata secret under key "primary" of provider "site" into "second.json"
+    Then the CLI metadata command succeeds
+    And wrapped document "metadata.json" opens under key "primary" of provider "site"
+    And wrapped document "second.json" opens under key "primary" of provider "site"
+    And no metadata secret appears in the CLI's output or in a wrapped document
+
+  Scenario: A revoked Vault token is refused as denied, and nothing is written
+    Given a vault wrapping key "primary" in provider "site"
+    When the token of vault provider "site" is revoked
+    And the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command fails with 'could not generate a metadata secret'
+    And the CLI metadata command fails with 'the wrapping key is unavailable: access denied'
+    And file "metadata.json" does not exist
+    And no metadata secret appears in the CLI's output or in a wrapped document
+
+  Scenario: A Vault token reaches only the keys its policy grants
+    Given a vault wrapping key "primary" in provider "site"
+    And vault key "secondary" is in provider "site" but not granted to its token
+    And a metadata secret file "metadata.secret"
+    When the CLI wraps metadata secret file "metadata.secret" under key "secondary" of provider "site" into "metadata.json"
+    Then the CLI metadata command fails with 'the wrapping key is unavailable: access denied'
+    And file "metadata.json" does not exist
+    When the CLI wraps metadata secret file "metadata.secret" under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command succeeds
+    And wrapped document "metadata.json" opens under key "primary" of provider "site" to the secret of "metadata.secret"
+
+  Scenario: A Transit key Vault does not hold is refused, and Vault still holds no such key
+    Given a vault wrapping key "primary" in provider "site"
+    And the token of vault provider "site" is granted key "absent", which Vault does not hold
+    And a metadata secret file "metadata.secret"
+    When the CLI generates a metadata secret under key "absent" of provider "site" into "metadata.json"
+    Then the CLI metadata command fails with 'the wrapping key is unavailable: not configured'
+    And the CLI metadata command fails with 'encryption key not found'
+    When the CLI wraps metadata secret file "metadata.secret" under key "absent" of provider "site" into "metadata.json"
+    Then the CLI metadata command fails with 'the wrapping key is unavailable: access denied'
+    And file "metadata.json" does not exist
+    And Vault holds no key "absent" in the mount of provider "site"
+
+  Scenario: A Vault that does not answer is refused as unreachable
+    Given a vault wrapping key "primary" in provider "site"
+    And vault provider "site" is declared at an address where nothing answers
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command fails with 'the wrapping key is unavailable: source unreachable'
+    And file "metadata.json" does not exist
+
+  Scenario: A Vault whose certificate the declared certificate authority did not sign is refused
+    Given a vault wrapping key "primary" in provider "site"
+    And vault provider "site" trusts only another certificate authority
+    When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
+    Then the CLI metadata command fails with 'the wrapping key is unavailable: source unreachable'
+    And file "metadata.json" does not exist
+
+  Scenario: A secret wrapped before its Transit key rotated rewraps under the newest version unchanged
+    Given a vault wrapping key "primary" in provider "site"
+    And a metadata secret file "metadata.secret"
+    When the CLI wraps metadata secret file "metadata.secret" under key "primary" of provider "site" into "before.json"
+    Then the CLI metadata command succeeds
+    And wrapped document "before.json" holds the whole Vault ciphertext of key version 1
+    When Vault rotates key "primary" of provider "site"
+    And the CLI rewraps "before.json" under key "primary" of provider "site" into "after.json"
+    Then the CLI metadata command succeeds
+    And wrapped document "after.json" holds the whole Vault ciphertext of key version 2
+    And wrapped document "after.json" opens under key "primary" of provider "site" to the secret of "metadata.secret"
+    And wrapped document "before.json" opens under key "primary" of provider "site" to the secret of "metadata.secret"
+    And wrapped document "after.json" derives the same lookup tokens as metadata secret file "metadata.secret"
+
+  Scenario: A secret whose key version Vault no longer opens is refused until the minimum version is lowered
+    Given a vault wrapping key "primary" in provider "site"
+    And a local wrapping key "recovery" in provider "offline"
+    And a metadata secret file "metadata.secret"
+    When the CLI wraps metadata secret file "metadata.secret" under key "primary" of provider "site" into "before.json"
+    Then the CLI metadata command succeeds
+    When Vault rotates key "primary" of provider "site"
+    And Vault opens with key "primary" of provider "site" only what version 2 or later wrapped
+    And the CLI rewraps "before.json" under key "recovery" of provider "offline" into "recovered.json"
+    Then the CLI metadata command fails with 'the wrapped metadata secret did not open through key "primary" of vault provider "site"'
+    And the CLI metadata command fails with 'disallowed by policy'
+    And file "recovered.json" does not exist
+    When Vault opens with key "primary" of provider "site" only what version 1 or later wrapped
+    And the CLI rewraps "before.json" under key "recovery" of provider "offline" into "recovered.json"
+    Then the CLI metadata command succeeds
+    And wrapped document "recovered.json" opens under key "recovery" of provider "offline" to the secret of "metadata.secret"
 
   Scenario: A wrapped document of another deployment is refused
     Given a local wrapping key "primary" in provider "site"
@@ -200,9 +306,9 @@ Feature: Preparing and moving the metadata secret offline
 
   Scenario: A provider of a kind this build does not support is refused by name
     Given a local wrapping key "primary" in provider "site"
-    And provider "vault-site" is declared with the unsupported kind "vault"
+    And provider "hsm-site" is declared with the unsupported kind "pkcs11"
     When the CLI generates a metadata secret under key "primary" of provider "site" into "metadata.json"
-    Then the CLI metadata command fails with 'provider "vault-site" is of kind "vault", which this build does not support'
+    Then the CLI metadata command fails with 'provider "hsm-site" is of kind "pkcs11", which this build does not support'
     And file "metadata.json" does not exist
 
   Scenario Outline: An existing output is refused unless the command is told to replace it, under a <kind> wrapping key
@@ -221,6 +327,7 @@ Feature: Preparing and moving the metadata secret offline
     Examples:
       | kind             | files                                           |
       | local            | metadata.json, providers.json, site-primary.key |
+      | vault            | metadata.json, providers.json, site.token       |
       | aws_kms          | metadata.json, providers.json                   |
       | google_cloud_kms | metadata.json, providers.json                   |
       | azure_key_vault  | metadata.json, providers.json                   |
@@ -235,6 +342,7 @@ Feature: Preparing and moving the metadata secret offline
     Examples:
       | kind             | files                            |
       | local            | providers.json, site-primary.key |
+      | vault            | providers.json, site.token       |
       | aws_kms          | providers.json                   |
       | google_cloud_kms | providers.json                   |
 
@@ -250,6 +358,7 @@ Feature: Preparing and moving the metadata secret offline
     Examples:
       | kind            | files                                           |
       | local           | metadata.json, providers.json, site-primary.key |
+      | vault           | metadata.json, providers.json, site.token       |
       | aws_kms         | metadata.json, providers.json                   |
       | azure_key_vault | metadata.json, providers.json                   |
 
@@ -266,6 +375,7 @@ Feature: Preparing and moving the metadata secret offline
     Examples:
       | kind             | files                                                            |
       | local            | metadata.json, metadata.secret, providers.json, site-primary.key |
+      | vault            | metadata.json, metadata.secret, providers.json, site.token       |
       | aws_kms          | metadata.json, metadata.secret, providers.json                   |
       | google_cloud_kms | metadata.json, metadata.secret, providers.json                   |
       | azure_key_vault  | metadata.json, metadata.secret, providers.json                   |

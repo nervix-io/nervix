@@ -13,7 +13,10 @@
     )
 )]
 
-use nervix_models::{IngestorMetadataType, NODE_SCOPE, NodeSelectorField};
+use nervix_models::{
+    FieldName, IngestorMetadataType, NODE_SCOPE, NodeSelectorField, StateInspectedProcessor,
+    StateTableTarget, fixed_state_tables,
+};
 use strum::IntoEnumIterator as _;
 
 use super::{
@@ -27,15 +30,19 @@ pub(super) struct ExpressionCompletion<'a> {
     tokens: &'a [Token],
     ingestor: Option<IngestorEntityKind>,
     processor_key: Option<crate::parser_support::KeyCompletion>,
+    state_table: Option<(StateTableTarget, Option<FieldName>)>,
 }
 
 impl<'a> ExpressionCompletion<'a> {
     pub(super) fn new(tokens: &'a [Token]) -> Self {
+        let state_table = crate::show_stream_state::state_table_head(tokens)
+            .or_else(|| crate::show_processor_state::state_table_head(tokens));
         Self {
             tokens,
             ingestor: ingestor_source_kind(tokens),
             processor_key: crate::deduplicator::key_completion(tokens)
                 .or_else(|| crate::correlator::key_completion::key_completion(tokens)),
+            state_table,
         }
     }
 
@@ -53,6 +60,7 @@ impl<'a> ExpressionCompletion<'a> {
     /// position may have no candidate, such as metadata on an entity that declares none.
     pub(super) fn expectations(&self, label: &str) -> Option<Vec<CompletionExpectation>> {
         let expectations = match label {
+            "ref:state_table" => self.state_tables(),
             "ref:expression_function" => self.functions(),
             "ref:expression_invocation" | "invocations" => self.invocations(),
             "ref:expression_field" => self.fields(),
@@ -81,12 +89,38 @@ impl<'a> ExpressionCompletion<'a> {
         Some(expectations)
     }
 
+    fn state_tables(&self) -> Vec<CompletionExpectation> {
+        let Some((target, _)) = &self.state_table else {
+            return Vec::new();
+        };
+        let mut offers: Vec<CompletionExpectation> = fixed_state_tables(target.model_kind())
+            .iter()
+            .map(|name| CompletionExpectation::Literal((*name).to_string()))
+            .collect();
+        if let StateTableTarget::Processor(StateInspectedProcessor::Inferencer(name)) = target {
+            offers.push(CompletionExpectation::Semantic(
+                SemanticReference::InferencerStateTable(name.clone()),
+            ));
+        }
+        offers
+    }
+
     fn functions(&self) -> Vec<CompletionExpectation> {
         if self.selects_nodes() {
             return vec![
                 CompletionExpectation::Literal(format!("{NODE_SCOPE}.")),
                 CompletionExpectation::Semantic(SemanticReference::BuiltinFunction(
                     BuiltinFunctionScope::NodeSelector,
+                )),
+            ];
+        }
+        if self.state_table.is_some() {
+            return vec![
+                CompletionExpectation::Literal("partition".to_string()),
+                CompletionExpectation::Literal("branch.".to_string()),
+                CompletionExpectation::Literal("state.".to_string()),
+                CompletionExpectation::Semantic(SemanticReference::BuiltinFunction(
+                    BuiltinFunctionScope::Ordinary,
                 )),
             ];
         }
@@ -122,6 +156,39 @@ impl<'a> ExpressionCompletion<'a> {
             return self.node_fields();
         }
         let scope = self.tokens.last_chunk::<2>();
+        if let Some((target, table)) = &self.state_table {
+            return match scope {
+                Some(
+                    [
+                        Token::Word(Word::KnownWord {
+                            iden: Keyword::Branch,
+                            ..
+                        }),
+                        Token::Dot,
+                    ],
+                ) => vec![CompletionExpectation::Semantic(
+                    SemanticReference::StateTableBranchField(target.clone()),
+                )],
+                Some(
+                    [
+                        Token::Word(Word::KnownWord {
+                            iden: Keyword::State,
+                            ..
+                        }),
+                        Token::Dot,
+                    ],
+                ) => match table {
+                    Some(table) => vec![CompletionExpectation::Semantic(
+                        SemanticReference::StateTableColumn {
+                            target: target.clone(),
+                            table: table.clone(),
+                        },
+                    )],
+                    None => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+        }
         if let Some(key) = &self.processor_key {
             return match scope {
                 Some([Token::Word(Word::KnownWord { iden, .. }), Token::Dot])

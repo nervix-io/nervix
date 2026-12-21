@@ -10,13 +10,14 @@ use std::{fmt::Debug, str::FromStr};
 use meticulous::ResultExt as _;
 use nervix_client_core::wire::{
     RowParametrization, RowSchema, SessionLimits, StateInspection, StateInspectionCounts,
-    StateInspectionOrigin, StateInspectionPage, StateInspectionRejection, StateInspectionResult,
-    StateInspectionSection, StateInspectionStage, StateInspectionUnit, StateRowsEncoder,
+    StateInspectionOrigin, StateInspectionPage, StateInspectionRefusal, StateInspectionRejection,
+    StateInspectionResult, StateInspectionSection, StateInspectionStage, StateInspectionUnit,
+    StateRowsEncoder, StateTableColumn, StateTableColumnScope, StateTablePage,
     StateWatermarkColumns,
 };
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeIncarnation, DomainNodeRef, ModelKind, ParseAsType, RelayName,
-    SchemaField, Timestamp, Unit,
+    ClusterNodeIdentity, ClusterNodeIncarnation, DomainNodeRef, FieldName, ModelKind, ParseAsType,
+    RelayName, SchemaField, Timestamp, Unit,
 };
 
 fn name<T: FromStr>(text: &str) -> T
@@ -122,15 +123,75 @@ pub fn page(unit: Unit, stage: StateInspectionStage, value: u64) -> StateInspect
     }
 }
 
-pub fn refused(reason: StateInspectionRejection) -> StateInspection {
+pub fn table(parametrized: bool, value: u64) -> StateInspection {
+    let limits = SessionLimits::DEFAULT;
+    let mut columns = Vec::new();
+    if parametrized {
+        columns.push(StateTableColumn::partition());
+        columns.push(StateTableColumn {
+            scope: StateTableColumnScope::Branch,
+            field: field("tenant", ParseAsType::String, true, false),
+        });
+    }
+    columns.push(StateTableColumn {
+        scope: StateTableColumnScope::State,
+        field: field("sequence", ParseAsType::U64, false, false),
+    });
+    columns.push(StateTableColumn {
+        scope: StateTableColumnScope::State,
+        field: field("secret", ParseAsType::String, true, false),
+    });
+    columns.push(StateTableColumn {
+        scope: StateTableColumnScope::State,
+        field: field("note", ParseAsType::String, false, true),
+    });
+    let mut rows = StateRowsEncoder::unparametrized(&limits);
+    rows.push_row(|cells| {
+        if parametrized {
+            cells.push_u32(3)?;
+            cells.push_redacted()?;
+        }
+        cells.push_u64(value)?;
+        cells.push_redacted()?;
+        cells.push_null()
+    })
+    .assured("the fixture state table row fits the Row limit");
+    let frame = rows
+        .finish(&limits)
+        .assured("the fixture state table Row frame verifies");
+    let page = StateTablePage {
+        table: name::<FieldName>("record"),
+        columns,
+        frames: vec![frame],
+        rows: 1,
+        continuation: Some("opaque\0table".to_owned()),
+    };
+    let schema = page.row_schema();
+    page.frames[0]
+        .conform(&schema)
+        .assured("every state table cell conforms to its flat schema");
     StateInspection {
-        entity: DomainNodeRef::node_in(name("sales"), ModelKind::Relay, name::<RelayName>("plain"))
-            .into(),
-        result: StateInspectionResult::Rejected(reason),
+        entity: DomainNodeRef::node_in(
+            name("sales"),
+            ModelKind::Relay,
+            name::<RelayName>("events"),
+        )
+        .into(),
+        result: StateInspectionResult::Table(page),
     }
 }
 
-pub const REJECTIONS: [StateInspectionRejection; 9] = [
+pub fn refused_with_detail(reason: StateInspectionRejection, detail: &str) -> StateInspection {
+    StateInspection {
+        entity: DomainNodeRef::node_in(name("sales"), ModelKind::Relay, name::<RelayName>("plain"))
+            .into(),
+        result: StateInspectionResult::Rejected(StateInspectionRefusal::with_detail(
+            reason, detail,
+        )),
+    }
+}
+
+pub const REJECTIONS: [StateInspectionRejection; 12] = [
     StateInspectionRejection::UnknownEntity,
     StateInspectionRejection::NotMaterialized,
     StateInspectionRejection::InvalidSelection,
@@ -140,4 +201,7 @@ pub const REJECTIONS: [StateInspectionRejection; 9] = [
     StateInspectionRejection::NotReady,
     StateInspectionRejection::Deadline,
     StateInspectionRejection::ReplyTooLarge,
+    StateInspectionRejection::UnknownTable,
+    StateInspectionRejection::UnknownColumn,
+    StateInspectionRejection::InvalidCondition,
 ];

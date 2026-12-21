@@ -25,6 +25,7 @@ pub(in crate::application) use inspection_pages::rendered_inspection;
 mod materialized_state;
 mod processor_descriptions;
 mod processor_state;
+mod state_table_plan;
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 

@@ -110,7 +110,7 @@ Feature: Correlator keys
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW CORRELATOR pay_orders_by_key STATE FOR BRANCH KEY { region = 'eu' } FORMAT JSON;
+      SHOW CORRELATOR pay_orders_by_key STATE right WHERE branch.region = 'eu' FORMAT JSON;
       """
     Then the typed inspection used its unit owner and a remote page when the cluster permits it
     And the last processor state section "right" rows match

@@ -10,10 +10,11 @@
     nervix::layer(engine, reason = "owns the boundary declared above")
 )]
 
-use nervix_models::{ClusterNodeName, Unit};
+use nervix_models::{ClusterNodeName, FieldName, ParseAsType, Unit};
 pub use nervix_models::{
     ResidentStateMemory, StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin,
-    StateInspectionRejection, StateInspectionStage, WasmStateBinding, WasmUnitStateInspection,
+    StateInspectionRefusal, StateInspectionRejection, StateInspectionStage, StateTableColumn,
+    StateTableColumnScope, WasmStateBinding, WasmUnitStateInspection,
 };
 
 use crate::{RowSchema, StateRowFrame};
@@ -29,7 +30,8 @@ pub use wasm::{
     MAX_ENCODED_WASM_BRANCH_ENTRY_BYTES, encoded_wasm_branch_entry_bytes, wasm_unit_summary_lines,
 };
 
-/// One read, with either a page from its captured generations or a typed refusal.
+/// One read, with either a page from its captured generations, a flat state table page, or a
+/// typed refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateInspection {
     pub entity: StateInspectionEntity,
@@ -39,7 +41,94 @@ pub struct StateInspection {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateInspectionResult {
     Page(StateInspectionPage),
-    Rejected(StateInspectionRejection),
+    Table(StateTablePage),
+    Rejected(StateInspectionRefusal),
+}
+
+/// One flat table page returned by `SHOW ... STATE <table>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateTablePage {
+    pub table: FieldName,
+    pub columns: Vec<StateTableColumn>,
+    pub frames: Vec<StateRowFrame>,
+    pub rows: u64,
+    pub continuation: Option<String>,
+}
+
+impl StateTablePage {
+    /// Flat unparametrized [`RowSchema`] matching [`Self::columns`] positionally.
+    pub fn row_schema(&self) -> RowSchema {
+        RowSchema {
+            fields: self
+                .columns
+                .iter()
+                .map(|column| column.field.clone())
+                .collect(),
+            parametrization: None,
+        }
+    }
+
+    /// Checks column scope ordering (`Partition` -> `Branch` -> `State`), within-scope name
+    /// uniqueness, `partition` type invariants, and total row count across frames.
+    pub fn valid_structure(&self) -> bool {
+        if self.columns.is_empty() {
+            return false;
+        }
+        let mut saw_partition = false;
+        let mut saw_branch = false;
+        let mut saw_state = false;
+        let mut branch_names = std::collections::BTreeSet::new();
+        let mut state_names = std::collections::BTreeSet::new();
+        for column in &self.columns {
+            match column.scope {
+                StateTableColumnScope::Partition => {
+                    if saw_partition || saw_branch || saw_state {
+                        return false;
+                    }
+                    if column.field.name.as_str() != "partition"
+                        || column.field.ty != ParseAsType::U32
+                        || column.field.optional
+                        || column.field.sensitive
+                    {
+                        return false;
+                    }
+                    saw_partition = true;
+                }
+                StateTableColumnScope::Branch => {
+                    if !saw_partition || saw_state {
+                        return false;
+                    }
+                    if !branch_names.insert(column.field.name.as_str()) {
+                        return false;
+                    }
+                    saw_branch = true;
+                }
+                StateTableColumnScope::State => {
+                    if saw_partition && !saw_branch {
+                        return false;
+                    }
+                    if !state_names.insert(column.field.name.as_str()) {
+                        return false;
+                    }
+                    saw_state = true;
+                }
+            }
+        }
+        if !saw_state {
+            return false;
+        }
+        let mut total = 0_u64;
+        for frame in &self.frames {
+            let Ok(len) = u64::try_from(frame.batch().len()) else {
+                return false;
+            };
+            let Some(next) = total.checked_add(len) else {
+                return false;
+            };
+            total = next;
+        }
+        total == self.rows
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

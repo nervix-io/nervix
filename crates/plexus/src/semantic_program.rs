@@ -37,8 +37,9 @@ use crate::{
 
 type Span = SimpleSpan<usize>;
 
-/// The call head whose punctuation and declared-type expectations stay visible in a statement.
-pub(crate) const CONVERSION_HEAD: &str = "conversion_head";
+/// The head of a call that takes a written type, a conversion or a total, whose punctuation and
+/// declared-type expectations stay visible in a statement.
+pub(crate) const TYPED_CALL_HEAD: &str = "typed_call_head";
 
 /// A plain word an expression reads where a keyword may also stand: any word but a keyword the
 /// expression grammar reserves. It names a scope, a type, a call or a bare field.
@@ -90,6 +91,21 @@ fn name<'src, N: Clone + 'static>(
     })
 }
 
+/// The name of a total whose call chooses its result type, `SUM`, `AVG` or `mean` in any case, as
+/// the author wrote it. None of the three is reserved, so each is also a name of its own.
+fn total_name<'src>()
+-> impl Parser<'src, &'src [Token], BuiltinFunctionName, extra::Err<ParseError<'src>>> + Clone {
+    select! {
+        Token::Word(Word::KnownWord {
+            iden: Identifier::Sum | Identifier::Avg | Identifier::Mean,
+            raw,
+        }) => raw,
+    }
+    .try_map(|raw: String, span| {
+        BuiltinFunctionName::parse(&raw).map_err(|error| Rich::custom(span, error.to_string()))
+    })
+}
+
 /// Parse a name written after a scope's `.` or after `udf::` as the named concept `N`, validated
 /// by the name type's own constructor.
 fn qualified_name<'src, N: Clone + 'static>(
@@ -113,6 +129,7 @@ fn parse_scope<'src>(name: &str, span: Span) -> Result<FieldScope, ParseError<'s
         nervix_models::NODE_SCOPE => Ok(FieldScope::Node),
         "partial_output" => Ok(FieldScope::PartialOutput),
         "error" => Ok(FieldScope::Error),
+        "state" => Ok(FieldScope::State),
         _ => Err(Rich::custom(
             span,
             format!("'{name}' is not an expression scope; relay names cannot qualify fields"),
@@ -481,12 +498,34 @@ fn expression<'src>()
                 function,
                 arguments,
             });
+        // `SUM`, `AVG` and `mean` choose their result type: the type written after the name as
+        // `::<TYPE>`, or the type of the declared field the whole call fills.
+        let total_call = total_name()
+            .labelled("ref:expression_function")
+            .then(type_argument().or_not())
+            .then_ignore(tok(Token::LParen))
+            .labelled(TYPED_CALL_HEAD)
+            .as_context()
+            .then(
+                expression
+                    .clone()
+                    .separated_by(tok(Token::Comma))
+                    .allow_trailing()
+                    .collect::<Vec<_>>()
+                    .then_ignore(tok(Token::RParen)),
+            )
+            .map(|((function, result_type), arguments)| Expression::Call {
+                function,
+                arguments,
+                result_type,
+            });
         let function_call = name(BuiltinFunctionName::parse)
             .labelled("ref:expression_function")
             .then(arguments.clone())
             .map(|(function, arguments)| Expression::Call {
                 function,
                 arguments,
+                result_type: None,
             });
         let array = expression
             .clone()
@@ -535,7 +574,7 @@ fn expression<'src>()
         ))
         .then(type_argument().or_not())
         .then_ignore(tok(Token::LParen))
-        .labelled(CONVERSION_HEAD)
+        .labelled(TYPED_CALL_HEAD)
         .as_context()
         .then(expression.clone().then_ignore(tok(Token::RParen)))
         .map(|((function, target), expression)| Expression::Conversion {
@@ -578,6 +617,7 @@ fn expression<'src>()
         let atom = choice((
             literal,
             udf_call,
+            total_call,
             function_call,
             array,
             if_expression,
@@ -1099,9 +1139,12 @@ pub(crate) fn open_builtin_calls(tokens: &[Token]) -> Vec<BuiltinFunctionName> {
 
 /// The builtin a call whose arguments open at `open` in `tokens` names, when the grammar reads a
 /// builtin call there: a name [`name`] accepts as a builtin's, which neither a scope's `.` nor
-/// `udf::` qualifies.
+/// `udf::` qualifies, or a total's name with the type written after it.
 fn builtin_called_before(tokens: &[Token], open: usize) -> Option<BuiltinFunctionName> {
     let name_at = open.checked_sub(1)?;
+    if let Some(Token::Gt) = tokens.get(name_at) {
+        return total_called_before(tokens, name_at);
+    }
     if let Some(qualifier_at) = name_at.checked_sub(1)
         && let Some(Token::Dot | Token::DoubleColon) = tokens.get(qualifier_at)
     {
@@ -1110,6 +1153,37 @@ fn builtin_called_before(tokens: &[Token], open: usize) -> Option<BuiltinFunctio
     let called = tokens.get(name_at)?;
     name(BuiltinFunctionName::parse)
         .parse(std::slice::from_ref(called))
+        .into_output()
+}
+
+/// The total a call names whose written type, `::<TYPE>`, ends with the `>` at `close` in `tokens`.
+fn total_called_before(tokens: &[Token], close: usize) -> Option<BuiltinFunctionName> {
+    let mut nesting = 0_usize;
+    let mut at = close;
+    loop {
+        match tokens.get(at)? {
+            Token::Gt => {
+                nesting = nesting
+                    .checked_add(1)
+                    .assured("a written type nests fewer angle brackets than it has tokens");
+            }
+            Token::Lt => {
+                nesting = nesting.checked_sub(1)?;
+                if nesting == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        at = at.checked_sub(1)?;
+    }
+    let colons_at = at.checked_sub(1)?;
+    let Some(Token::DoubleColon) = tokens.get(colons_at) else {
+        return None;
+    };
+    let name_at = colons_at.checked_sub(1)?;
+    total_name()
+        .parse(std::slice::from_ref(tokens.get(name_at)?))
         .into_output()
 }
 
@@ -1226,14 +1300,21 @@ mod tests {
         );
         assert_eq!(open("`count`("), ["count"]);
         assert_eq!(open("abs(("), ["abs"]);
+        assert_eq!(open("coalesce(SUM::<I64>("), ["coalesce", "sum"]);
+        assert_eq!(open("mean::<VEC<ARRAY<F64, 2>>>("), ["mean"]);
+        assert_eq!(open("AVG::<F64>(input.x) + avg("), ["avg"]);
         for closed_or_not_a_call in [
             "COUNT(input.x) + ",
             "(",
             "udf::scale(",
             "input.x IN (",
             "TRY_CAST(",
+            "TRY_CAST::<I64>(",
             "JSON_VALUE(",
             "relay_state.limits.ceiling(",
+            "abs::<I64>(",
+            "input.x > 1 AND input.y < (",
+            "SUM::<I64>(input.x) > CAST::<I64>(",
         ] {
             assert!(
                 open(closed_or_not_a_call).is_empty(),
@@ -1550,6 +1631,86 @@ mod tests {
         }
     }
 
+    fn total(
+        function: &str,
+        arguments: Vec<Expression>,
+        result_type: Option<ParseAsType>,
+    ) -> Expression {
+        Expression::Call {
+            function: BuiltinFunctionName::parse(function)
+                .assured("each total spells a valid name"),
+            arguments,
+            result_type,
+        }
+    }
+
+    #[test]
+    fn parses_each_total_with_a_written_or_omitted_result_type() {
+        for spelling in ["SUM", "sum", "Avg", "AVG", "mean", "MeAn"] {
+            let function = spelling.to_ascii_lowercase();
+            assert_eq!(
+                parsed(&format!("{spelling}(input.small)")),
+                total(&function, vec![field("small")], None)
+            );
+            assert_eq!(
+                parsed(&format!("{spelling}::<int64>(input.small)")),
+                total(&function, vec![field("small")], Some(ParseAsType::I64))
+            );
+            assert_eq!(
+                parsed(&format!("{spelling}::<F32>(input.small) > CAST::<F32>(1)")),
+                binary(
+                    BinaryOperator::GreaterThan,
+                    total(&function, vec![field("small")], Some(ParseAsType::F32)),
+                    cast(Expression::Literal(Literal::I64(1)), ParseAsType::F32),
+                )
+            );
+        }
+        assert_eq!(
+            parsed("sum::<U16>(CAST::<VEC<U16>>(input.counts))"),
+            total(
+                "sum",
+                vec![cast(field("counts"), vec_of(ParseAsType::U16))],
+                Some(ParseAsType::U16)
+            )
+        );
+    }
+
+    #[test]
+    fn a_total_is_also_a_name_and_only_a_total_takes_a_written_result_type() {
+        assert_eq!(
+            parsed("sum + mean"),
+            binary(
+                BinaryOperator::Add,
+                Expression::Field(FieldReference::bare(
+                    FieldName::parse("sum").assured("sum is a valid field name")
+                )),
+                Expression::Field(FieldReference::bare(
+                    FieldName::parse("mean").assured("mean is a valid field name")
+                )),
+            )
+        );
+        assert_eq!(
+            parsed("input.avg"),
+            Expression::Field(FieldReference::scoped(
+                FieldScope::Input,
+                FieldName::parse("avg").assured("avg is a valid field name")
+            ))
+        );
+        for source in [
+            "abs::<I64>(input.small)",
+            "count::<I64>(input.small)",
+            "SUM::<I64> input.small",
+            "SUM::<I64(input.small)",
+            "SUM::<>(input.small)",
+            "SUM::<NUMBER>(input.small)",
+            "AVG::<F64>(input.small",
+            "`sum`::<I64>(input.small)",
+            "udf::sum::<I64>(input.small)",
+        ] {
+            assert!(parse_expression(source).is_err(), "{source}");
+        }
+    }
+
     #[test]
     fn a_conversion_takes_the_whole_expression_inside_its_parentheses() {
         let sum = binary(BinaryOperator::Add, field("low"), field("high"));
@@ -1810,6 +1971,7 @@ mod tests {
                     cast(field("pair"), array_of(ParseAsType::F32, 2)),
                     Expression::Literal(Literal::I64(0)),
                 ],
+                result_type: None,
             }
         );
         // The inner conversion supplies the operand of the outer conversion.
@@ -2026,6 +2188,7 @@ mod tests {
         let call = |function: &str, arguments: Vec<Expression>| Expression::Call {
             function: BuiltinFunctionName::parse(function).expect("test functions are valid names"),
             arguments,
+            result_type: None,
         };
         assert_eq!(
             read_at_every_entry_point("first(input.sum) > min(input.last, input.max)"),

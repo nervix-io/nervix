@@ -45,7 +45,7 @@ use sorted_vec::SortedSet;
 use crate::{
     lexer::{Identifier, SpannedToken, Token, Word, lex},
     semantic_program::{
-        CONVERSION_HEAD, Prefix, RouteClause, read_assignment_prefix,
+        Prefix, RouteClause, TYPED_CALL_HEAD, read_assignment_prefix,
         read_assignment_target_prefix, read_assignments_prefix, read_expression_list_prefix,
         read_expression_prefix, read_inheritance_prefix, read_invocation_prefix,
         read_route_construction_prefix,
@@ -1763,7 +1763,7 @@ fn expression_term_word<'src>()
 /// same grammar.
 ///
 /// Where the part cannot begin, the rejection expects `label`. Further inside it, semantic
-/// expression references and conversion heads retain their expectations at their statement
+/// expression references and the heads of typed calls retain their expectations at their statement
 /// positions. A finished part offers the surrounding statement's continuations.
 pub fn embedded<'src, O, R>(
     label: &'static str,
@@ -1797,7 +1797,7 @@ where
 /// `offset`.
 ///
 /// A reader that expected something else at its very first token found nothing of the part, so
-/// the rejection expects the part's `label` there. A conversion head keeps the expectations its
+/// the rejection expects the part's `label` there. A typed call head keeps the expectations its
 /// grammar generated. Other rejections carry the reader's diagnostic and semantic references.
 fn embedded_rejection<'src>(
     errors: Vec<ParseError<'src>>,
@@ -1828,7 +1828,7 @@ fn embedded_rejection<'src>(
         );
     }
     if error.contexts().any(|(pattern, _)| {
-        matches!(pattern, RichPattern::Label(label) if label.as_ref() == CONVERSION_HEAD)
+        matches!(pattern, RichPattern::Label(label) if label.as_ref() == TYPED_CALL_HEAD)
     }) && let RichReason::ExpectedFound { expected, found } = error.reason()
     {
         return <ParseError<'src> as LabelError<'src, &'src [Token], RichPattern<'src, Token>>>::expected_found(
@@ -2134,7 +2134,7 @@ fn parse_name<'src, N: Clone + 'static>(
 }
 
 /// Parse one word as the named concept `N`, rejecting words the surrounding grammar reserves.
-fn parse_name_excluding_reserved<'src, N: Clone + 'static>(
+pub(crate) fn parse_name_excluding_reserved<'src, N: Clone + 'static>(
     label: &'static str,
     reserved: &'static [Identifier],
     parse: fn(&str) -> Result<N, Report<NameError>>,

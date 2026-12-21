@@ -95,12 +95,15 @@ async fn page(
             memory,
             move |memory, cancellation| {
                 PublishedPage::build(
-                    vec![branch],
-                    read_plan,
-                    Timestamp::from_unix_nanos(1),
-                    None,
-                    bounds,
-                    memory,
+                    PublishedPageRequest {
+                        branches: vec![branch],
+                        plan: read_plan,
+                        table: None,
+                        now: Timestamp::from_unix_nanos(1),
+                        after: None,
+                        bounds,
+                        memory,
+                    },
                     cancellation,
                 )
             },
