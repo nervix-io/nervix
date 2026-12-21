@@ -9,8 +9,10 @@ Feature: A branch whose batches are still on their way is not ended by its param
   # The relay's owner holds acme's first batch before it hands it on, and its buffer keeps one more,
   # so the entry point's delivery of acme's third batch waits for room and acme's fourth waits
   # behind it. globex's batch then takes the parametrizer's one branch while acme's deliveries
-  # wait. A batch completes only once the consumer acknowledged every row it carried, so a refused
-  # row shows as a row the consumer never receives and a batch that never completes.
+  # wait: once the table holds globex, it holds acme no longer. acme's queued batch may place acme
+  # anew before the fan-out goes on, when another node's relay owner has taken in the batch ahead of
+  # it. A batch completes only once the consumer acknowledged every row it carried, so a refused row
+  # shows as a row the consumer never receives and a batch that never completes.
   @busy_branch_retirement
   Scenario Outline: A branch the limit retires while its relay is full delivers every row once on <cluster_size> nodes
     Given a <cluster_size> node nervix cluster is started
@@ -61,10 +63,6 @@ Feature: A branch whose batches are still on their way is not ended by its param
     Then within "30s" node "node-1" eventually reports describe relay as "exists"
       """
       DESCRIBE RELAY rotated WHERE (tenant = 'globex');
-      """
-    And within "30s" node "node-1" eventually reports describe relay as "not exists"
-      """
-      DESCRIBE RELAY rotated WHERE (tenant = 'acme');
       """
     When the relay owner fan-out pause for domain "{{domain}}" is released
     Then consumer "output" receives 8 interleaved rows with 16-byte ids exactly once and acknowledges them
