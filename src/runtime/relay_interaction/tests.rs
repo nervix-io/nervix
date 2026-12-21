@@ -11,7 +11,6 @@ use std::num::NonZeroUsize;
 
 use arch_into::ArchInto as _;
 use meticulous::ResultExt as _;
-use nervix_connector::physical_time::PhysicalDeadlineCapability;
 use nervix_models::{
     CreateSchema, FieldName, ModelName, ParseAsType, RelayName, SchemaName, Timestamp,
 };
@@ -158,11 +157,7 @@ async fn event<C: RelayInteractionCommand>(
 }
 
 fn wake_in(timeout: std::time::Duration) -> RuntimeWake {
-    RuntimeWake::never().with_physical(
-        PhysicalDeadlineCapability::operational()
-            .after(timeout)
-            .assured("a fixture timeout fits the monotonic clock range"),
-    )
+    RuntimeWake::after(timeout).assured("a fixture timeout fits the monotonic clock range")
 }
 
 fn wake_now() -> RuntimeWake {
