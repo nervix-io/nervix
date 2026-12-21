@@ -323,6 +323,8 @@ The evidence behind each count:
   - `scripts/unit_test_archive.py run` asks before each test executable in `measured` mode, whose
     grant follows the load. In `full` and `cautious` mode, whose grants do not, it asks once for
     the whole run.
+  - `scripts/kani_runner.py` asks before the proof packages' unit tests, which the `kani` job runs
+    before the proofs.
   - CI's `tests` job runs in `full` mode, because nothing else runs on its runner. It takes all 4
     CPUs of the `tests` runner.
 
@@ -375,12 +377,28 @@ admits each Cargo invocation right before it starts and sizes its compilers:
 - `build-bolero` and `prepare-bolero-shard`
 - `test-licensing-production-smoke`
 - `test-loom-qualification`
+- `install-kani`, `test-kani` and `test-kani-inventory`
 
 They size themselves the same way when run locally. The scenario coverage build starts its builds
 together, and the owner admits each one when the machine has room for it. The native coverage
 collector starts each producer's prepare, build and finish recipes in such a run. It does the same
 for the check of a producer that builds and runs in one step. A check whose producer's separate
 build recipe compiled it runs outside a run, because a test run is sized as one.
+
+**The Kani recipes.** They are the builds of the `kani` job, and they size themselves as above.
+
+- `install-kani` builds the pinned verifier. The owner admits each of its Cargo commands: the
+  install and setup of the released Kani, which bring the backend, and the pinned driver's build.
+- `test-kani` and `test-kani-inventory` run `scripts/kani_runner.py`. The owner admits each of the
+  runner's own Cargo commands, such as the evidence reader's build. It also admits each build the
+  verifier starts for a proof package. The verifier runs the `cargo` it finds on `PATH`, and in the
+  owner's run that is the owner's shim.
+- `scripts/kani_runner.py` starts the proof packages' unit tests as a
+  [test runner](#test-runners) of the owner.
+
+The proofs run one at a time. The runner verifies one harness per run of the verifier, and the
+verifier then checks one harness at a time. That is the proof runner's own contract, which the code
+expresses without a count.
 
 `bench-primitives`, the harness build of `benchmark-ci`, the Miri and mutation recipes, and each
 build of the Deloxide diagnostic lane ask the owner for the compilers of their Cargo invocation.
@@ -403,13 +421,6 @@ decoder.
   It starts every payload's build at once through the Cargo it finds on `PATH`, which in the
   owner's run admits each when the container has room for it.
 
-**The `kani` job.** This job's builds take Cargo's and libtest's own allowance today.
-`tools/kani/install.sh` and `scripts/kani_runner.py` run Cargo outside a run of the owner. So the
-pinned verifier, the evidence reader, the proof packages and the proofs compile with one compiler
-per CPU, and the proof packages' unit tests run one thread per CPU.
-[Build Parallelism 11](https://app.clickup.com/t/1k5v1m7929r) routes them through the owner. The
-proofs themselves run one at a time, which is the model checker's own contract.
-
 **Other recipes.** Every other recipe takes Cargo's usual allowance, one compiler per CPU, unless
 a count is set on its command line.
 
@@ -421,7 +432,8 @@ CI validation shard run it too. It reads the files that start parallel work with
 - the workflows and composite actions under `.github`, including their shell and Python scripts;
 - every `Dockerfile`;
 - the `justfile`, through `just --dump`;
-- the shell and Python scripts under `scripts/`, apart from their tests;
+- the shell and Python scripts under `scripts/` and `tools/`, apart from their tests and the
+  fixtures those tests read;
 - every kache TOML file;
 - `tests/deloxide-inventory.toml`.
 
@@ -514,7 +526,7 @@ jobs in minutes, and memory is the peak of the job's runner-load record.
 | `loom` | 16 CPU, 62.0 GiB | 16.4 | 21.5–27.7 | 24.7 GiB | 13 steps, 1 with a share |
 | `loom-qualification` (1 and 2 of 2) | 16 CPU, 62.0 GiB | 50.1, 39.7 | 56.4–71.0 | 20.2, 20.6 GiB | 46 and 38 steps |
 | `turmoil` | 8 CPU, 30.9 GiB | 15.2 | 18.4–20.4 | 9.3 GiB | 8 steps, 1 with a share |
-| `kani` | 8 CPU, 30.9 GiB | 11.3 | 6.5–7.3 | 3.9 GiB | None ([the `kani` job](#where-each-run-takes-its-count)) |
+| `kani` | 8 CPU, 30.9 GiB | 11.3 | 6.5–7.3 | 3.9 GiB | None. Its builds did not ask the owner yet; [Build Parallelism 11](https://app.clickup.com/t/1k5v1m7929r) made them ask |
 | `bolero-random` | 16 CPU, 62.0 GiB | 20.2 | 21.2–71.4 | 3.2 GiB | 272 steps, 5 with a share |
 | `licensing-smoke` | 16 CPU, 62.0 GiB | 17.1, failed at production activation | 22.7–28.5 | 10.6 GiB | 10 steps, 1 with a share |
 | `build-al2023-amd64` | 16 CPU, 62.0 GiB | 35.3 | 34.5–42.0 | 26.5 GiB | 19 steps, 2 with a share |
