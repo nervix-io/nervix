@@ -2850,7 +2850,7 @@ jobs:
     if: contains(github.event.pull_request.labels.*.name, 'turmoil')
     runs-on: blacksmith-8vcpu-ubuntu-2404
     # The complete server's instrumented build shares the job's emergency bound with the tests
-    # and upload. `just test-turmoil` separately bounds all test execution to eight minutes.
+    # and upload. `just test-turmoil` separately bounds all test execution to ten minutes.
     timeout-minutes: 60
     permissions:
       contents: read
