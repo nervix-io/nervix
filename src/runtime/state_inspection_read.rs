@@ -26,7 +26,12 @@ use nervix_models::{
 
 use super::{
     MaterializedGeneration, MaterializedGenerationRecord, RestoredMaterializedSnapshot, Runtime,
-    RuntimeStateKind, materialized_snapshot::ResidentEncodingPlan,
+    RuntimeStateKind, Timestamp,
+    materialized_snapshot::ResidentEncodingPlan,
+    state_table_filter::{
+        CompiledStateTableFilter, STATE_TABLE_FILTER_CHUNK_ROWS, StateTableFilterError,
+        project_runtime_rows_column, typed_array_from_arrow,
+    },
 };
 use crate::runtime_schema::batch_payload_bytes;
 
@@ -58,6 +63,18 @@ pub(crate) enum StatePageReadError {
     CatalogChanged,
     #[error("capturing the unit's state takes more memory than this node could ever hold")]
     CaptureTooLarge,
+    #[error("evaluating the state-table WHERE filter failed")]
+    Filter,
+}
+
+/// Owner-side compiled `WHERE` filter for a materialized relay's `record` table.
+pub(crate) struct MaterializedStateTableFilter {
+    pub(crate) filter: CompiledStateTableFilter,
+    pub(crate) partition: u32,
+    pub(crate) payload_columns: usize,
+    pub(crate) low_watermark_col: usize,
+    pub(crate) high_watermark_col: usize,
+    pub(crate) now: Timestamp,
 }
 
 /// Effective owner-side bounds after the coordinator and local capability checks.
@@ -74,6 +91,8 @@ pub(crate) struct MaterializedPageQuery {
     pub(crate) bounds: MaterializedPageBounds,
     pub(crate) catalog_requested: bool,
     pub(crate) filter: Option<nervix_interconnect::MaterializedPartitionFilter>,
+    /// Optional owner-side VM `WHERE` predicate. When `None`, zero VM work is performed.
+    pub(crate) where_filter: Option<MaterializedStateTableFilter>,
     /// What selecting the page's rows also sets aside for the reply that carries them.
     pub(crate) reply: MaterializedPageReply,
 }
@@ -142,6 +161,8 @@ pub(crate) struct MaterializedInspectionPage {
     pub(crate) offset: u64,
     pub(crate) last_branch: Option<BranchKeyFingerprint>,
     pub(crate) more: bool,
+    /// For filtered reads, the zero-based examined index of each returned record in order.
+    pub(crate) examined_offsets: Vec<u64>,
     /// What the page set aside for the reply another node reads it through; absent for a page this
     /// node presents.
     pub(crate) reply: Option<MaterializedReplyMemory>,
@@ -343,6 +364,9 @@ impl Runtime {
             catalog,
             memory: selection_memory,
         };
+        if selection.query.where_filter.is_some() {
+            return selection.select_filtered(&executor, source).await;
+        }
         executor
             .run(
                 CpuForm::Behind(CpuSemaphore::Control),
@@ -815,6 +839,254 @@ impl PageSelection {
             catalog_charge,
         })
     }
+
+    /// Selects a filtered page asynchronously, projecting referenced Arrow columns from captured
+    /// live or stored records in bounded chunks and evaluating the VM predicate behind the
+    /// data-path semaphore until `LIMIT` matching rows are collected.
+    async fn select_filtered(
+        self,
+        executor: &Executor,
+        source: PageSource,
+    ) -> Result<MaterializedStateCapture, Report<StatePageReadError>> {
+        let PageSelection {
+            runtime,
+            routing,
+            placement,
+            schema,
+            mut query,
+            catalog,
+            memory,
+        } = self;
+        let where_filter = query
+            .where_filter
+            .take()
+            .ok_or_else(|| Report::new(StatePageReadError::Filter))?;
+        let PageSource {
+            generation,
+            views,
+            stored,
+            sources,
+        } = source;
+        let SelectionMemory {
+            selected: mut metadata,
+            catalog: mut catalog_charge,
+            descriptor,
+        } = memory;
+        let need = SelectionNeed::of(
+            generation.records().len(),
+            query.bounds.rows,
+            query.bounds.bytes,
+            catalog,
+        )?;
+        metadata
+            .grow_to(need.selected)
+            .change_context(StatePageReadError::Admission)?;
+        catalog_charge
+            .grow_to(need.catalog)
+            .change_context(StatePageReadError::Admission)?;
+        let (descriptor, reply) = match descriptor {
+            Some(descriptor) => {
+                let (container, descriptor) = descriptor
+                    .split(0)
+                    .change_context(StatePageReadError::Admission)?;
+                let plan = ResidentEncodingPlan::new(runtime.inspection_executor(), &schema)
+                    .change_context(StatePageReadError::Admission)?;
+                let reply = ReplySetAside { plan, container };
+                (Some(descriptor), Some(reply))
+            }
+            None => (None, None),
+        };
+        let mut walk = PageWalk::new(
+            query,
+            catalog,
+            &placement,
+            sources,
+            generation.records().len(),
+            matches!(stored, StoredSource::Live),
+            reply,
+        );
+        if walk.max_rows == 0 {
+            walk.full = true;
+        }
+        let records = generation.records();
+        let mut chunk: Vec<(usize, u64, u64)> = Vec::with_capacity(STATE_TABLE_FILTER_CHUNK_ROWS);
+        let mut visited = 0_usize;
+        for (record_pos, record) in records.iter().enumerate() {
+            visited += 1;
+            if visited >= STATE_TABLE_FILTER_CHUNK_ROWS {
+                visited = 0;
+                nervix_primitives::task::consume_budget().await;
+            }
+            if !runtime.materialized_stream_key_is_visible(
+                Some(&routing),
+                &placement,
+                &record.branch,
+            ) {
+                continue;
+            }
+            let branch = record.branch.as_ref().map(|branch| branch.fingerprint());
+            if !walk.selects(branch) {
+                continue;
+            }
+            if let Some(form) = walk.catalog_form
+                && let Some(key) = &record.branch
+            {
+                let origin = key.inherited_origin();
+                debug_assert_eq!(
+                    origin.is_some(),
+                    form == KeyCatalogForm::Inherited,
+                    "every key of a relay takes the form its parametrization gives its catalog"
+                );
+                walk.catalog.insert(key.fingerprint(), origin);
+            }
+            if walk.excludes(branch) {
+                continue;
+            }
+            if let Some(resident) = &mut walk.resident {
+                resident.add_private(record.private_state_bytes());
+                let batch = record.row.batch();
+                if walk
+                    .batches
+                    .insert(nervix_primitives::sync::Arc::as_ptr(batch).addr())
+                {
+                    resident.include_input(batch);
+                }
+            }
+            walk.fingerprint_record(record, branch);
+            let bytes =
+                batch_payload_bytes(&record.row.batch().batch().slice(record.row.row_index(), 1));
+            let index = walk.count(branch, bytes)?;
+            if index < walk.start {
+                walk.previous_branch = branch;
+                continue;
+            }
+            if index == walk.start
+                && walk
+                    .after
+                    .is_some_and(|(expected, _)| expected != walk.previous_branch)
+            {
+                return Err(Report::new(StatePageReadError::Position));
+            }
+            if !walk.full {
+                chunk.push((record_pos, bytes, index));
+                if chunk.len() >= STATE_TABLE_FILTER_CHUNK_ROWS {
+                    evaluate_materialized_chunk(
+                        executor,
+                        &where_filter,
+                        records,
+                        &chunk,
+                        &mut walk,
+                    )
+                    .await?;
+                    chunk.clear();
+                }
+            }
+        }
+        if !chunk.is_empty() && !walk.full {
+            evaluate_materialized_chunk(executor, &where_filter, records, &chunk, &mut walk)
+                .await?;
+            chunk.clear();
+        }
+        if !walk.full {
+            walk.next = walk.counts.rows;
+        }
+        drop(views);
+        walk.finish(PageEnd {
+            generation,
+            schema,
+            descriptor,
+            stored,
+            metadata,
+            catalog_charge,
+        })
+    }
+}
+
+async fn evaluate_materialized_chunk(
+    executor: &Executor,
+    where_filter: &MaterializedStateTableFilter,
+    records: &[MaterializedGenerationRecord],
+    chunk: &[(usize, u64, u64)],
+    walk: &mut PageWalk,
+) -> Result<(), Report<StatePageReadError>> {
+    let branch_columns = where_filter
+        .filter
+        .project_mixed_branch_columns(
+            chunk
+                .iter()
+                .map(|&(pos, _, _)| records[pos].branch.as_ref()),
+            chunk.len(),
+        )
+        .map_err(map_filter_error)?;
+    let rows: Vec<&super::RuntimeRow> =
+        chunk.iter().map(|&(pos, _, _)| &records[pos].row).collect();
+    let mut state_columns = Vec::with_capacity(where_filter.filter.state_columns().len());
+    for &col_idx in where_filter.filter.state_columns() {
+        let column = if col_idx < where_filter.payload_columns {
+            project_runtime_rows_column(&rows, col_idx).map_err(map_filter_error)?
+        } else if col_idx == where_filter.low_watermark_col {
+            let array: arrow_array::ArrayRef = nervix_primitives::sync::StdArc::new(
+                arrow_array::TimestampNanosecondArray::from_iter_values(chunk.iter().map(
+                    |&(pos, _, _)| {
+                        records[pos]
+                            .row
+                            .metadata()
+                            .ingested_at_low_watermark()
+                            .unix_nanos()
+                    },
+                ))
+                .with_timezone("+00:00"),
+            );
+            typed_array_from_arrow(array).map_err(map_filter_error)?
+        } else if col_idx == where_filter.high_watermark_col {
+            let array: arrow_array::ArrayRef = nervix_primitives::sync::StdArc::new(
+                arrow_array::TimestampNanosecondArray::from_iter_values(chunk.iter().map(
+                    |&(pos, _, _)| {
+                        records[pos]
+                            .row
+                            .metadata()
+                            .ingested_at_high_watermark()
+                            .unix_nanos()
+                    },
+                ))
+                .with_timezone("+00:00"),
+            );
+            typed_array_from_arrow(array).map_err(map_filter_error)?
+        } else {
+            return Err(Report::new(StatePageReadError::Filter));
+        };
+        state_columns.push(column);
+    }
+    let matched = where_filter
+        .filter
+        .evaluate_chunk(
+            executor,
+            where_filter.partition,
+            branch_columns,
+            state_columns,
+            chunk.len(),
+            where_filter.now,
+        )
+        .await
+        .map_err(map_filter_error)?;
+    for idx in matched {
+        let (pos, bytes, examined_index) = chunk[idx];
+        let record = &records[pos];
+        let branch = record.branch.as_ref().map(|branch| branch.fingerprint());
+        walk.offer_filtered(record, branch, bytes, examined_index)?;
+        if walk.full {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn map_filter_error(error: Report<StateTableFilterError>) -> Report<StatePageReadError> {
+    let context = match error.current_context() {
+        StateTableFilterError::Admission => StatePageReadError::Admission,
+        _ => StatePageReadError::Filter,
+    };
+    error.change_context(context)
 }
 
 /// What a finished walk turns into its page beside what it selected.
@@ -845,6 +1117,7 @@ struct PageWalk {
     resident: Option<super::state_memory::StateMemoryMeasure>,
     batches: ahash::HashSet<usize>,
     selected: Vec<MaterializedGenerationRecord>,
+    examined_offsets: Vec<u64>,
     selected_bytes: u64,
     previous_branch: Option<BranchKeyFingerprint>,
     /// The offset after the last selected record.
@@ -900,6 +1173,7 @@ impl PageWalk {
             resident: live.then(super::state_memory::StateMemoryMeasure::default),
             batches: ahash::HashSet::default(),
             selected: Vec::with_capacity(bounds.rows.min(records)),
+            examined_offsets: Vec::new(),
             selected_bytes: 0,
             previous_branch: None,
             next: start,
@@ -1063,6 +1337,44 @@ impl PageWalk {
         Ok(())
     }
 
+    /// Offers a matched record from a filtered walk at its exact zero-based `examined_index`.
+    fn offer_filtered(
+        &mut self,
+        record: &MaterializedGenerationRecord,
+        branch: Option<BranchKeyFingerprint>,
+        bytes: u64,
+        examined_index: u64,
+    ) -> Result<(), Report<StatePageReadError>> {
+        if self.full || self.selected.len() == self.max_rows {
+            self.full = true;
+            return Ok(());
+        }
+        let Some(total) = self.selected_bytes.checked_add(bytes) else {
+            return Err(Report::new(StatePageReadError::RowTooLarge));
+        };
+        if total > self.max_bytes {
+            self.full = true;
+            return Ok(());
+        }
+        if let Some(reply) = &mut self.reply
+            && !reply.admit(record, self.selected.is_empty())?
+        {
+            self.full = true;
+            return Ok(());
+        }
+        self.selected.push(record.clone());
+        self.examined_offsets.push(examined_index);
+        self.selected_bytes = total;
+        self.previous_branch = branch;
+        self.next = examined_index
+            .checked_add(1)
+            .ok_or_else(|| Report::new(StatePageReadError::Admission))?;
+        if self.selected.len() == self.max_rows {
+            self.full = true;
+        }
+        Ok(())
+    }
+
     /// The page the walk selected, once its position and catalog check out.
     fn finish(self, end: PageEnd) -> Result<MaterializedStateCapture, Report<StatePageReadError>> {
         let PageWalk {
@@ -1075,6 +1387,7 @@ impl PageWalk {
             mut counts,
             resident,
             selected,
+            examined_offsets,
             previous_branch,
             next,
             reply,
@@ -1130,6 +1443,7 @@ impl PageWalk {
                 offset: next,
                 last_branch: previous_branch,
                 more: next < counts.rows,
+                examined_offsets,
                 stage,
                 reply,
                 _metadata: metadata,

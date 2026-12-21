@@ -181,8 +181,8 @@ Feature: RabbitMQ emitter properties follow the declared envelope
 
     Examples:
       | cluster_size | property     | value     | type   |
-      | 1            | priority     | 7         | U8     |
-      | 3            | priority     | 7         | U8     |
+      | 1            | priority     | input.seq | U8     |
+      | 3            | priority     | input.seq | U8     |
       | 1            | content_type | input.seq | STRING |
       | 3            | content_type | input.seq | STRING |
 
