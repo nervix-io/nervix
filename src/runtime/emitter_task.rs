@@ -1680,6 +1680,8 @@ impl EmitterTaskLoop<'_> {
                             kind,
                         )
                         .await;
+                    let deadline_elapsed =
+                        matches!(drained, EmitterStopDrainOutcome::DeadlineElapsed);
                     self.state
                         .deliver_given_up(self.context, &self.batch_context)
                         .await;
@@ -1726,6 +1728,20 @@ impl EmitterTaskLoop<'_> {
                     }
                     if should_stop {
                         clear_emitter_stop_signal(self.stop_signal, deadline);
+                    }
+                    // The deadline may have cut off staged-file cleanup. The stop has its
+                    // answer, and this emitter finishes giving up those rows before it handles
+                    // more work that could stage or commit them.
+                    if deadline_elapsed
+                        && self
+                            .state
+                            .connector
+                            .give_up_staged_if_due(&mut self.state.give_up, &mut self.state.buffer)
+                            .await
+                    {
+                        self.state
+                            .deliver_given_up(self.context, &self.batch_context)
+                            .await;
                     }
                 }
                 RelayInteractionEvent::ForceFlush(completion) => {
