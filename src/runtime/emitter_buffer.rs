@@ -43,9 +43,15 @@ use crate::{
 #[derive(Debug, Default)]
 pub(in crate::runtime) struct EmitterHeldMessages {
     /// The total of what the unit's buffers publish, which wakes a drain registered with it when it
-    /// falls.
+    /// falls, and when a buffer takes messages a force flush releases.
     held: DrainCount,
     undelivered: AtomicUsize,
+    /// How often a buffer of the unit took messages while a drain observed `held`, which only
+    /// rises. A drain that releases work with force flushes compares it across its flushes:
+    /// messages a buffer took after the emitter ran the flush wait for another one, even when
+    /// every count stayed where it was. Messages a buffer took before the drain registered are in
+    /// what its first reading holds.
+    admissions: AtomicU64,
 }
 
 impl EmitterHeldMessages {
@@ -61,9 +67,15 @@ impl EmitterHeldMessages {
         self.held.load(Ordering::Acquire)
     }
 
-    /// The count of `held`, which a drain registers with to wake when the emitter lets messages go.
+    /// The count of `held`, which a drain registers with to wake when the emitter lets messages go
+    /// or a buffer takes messages.
     pub(in crate::runtime) fn drain_count(&self) -> &DrainCount {
         &self.held
+    }
+
+    /// How often a buffer of the unit took messages while a drain observed `held`.
+    pub(in crate::runtime) fn admissions(&self) -> u64 {
+        self.admissions.load(Ordering::Relaxed)
     }
 
     /// What a stop reports: the messages the emitter holds that are neither delivered nor
@@ -81,6 +93,7 @@ impl EmitterHeldMessages {
         let counts = Self {
             held: DrainCount::default(),
             undelivered: AtomicUsize::new(undelivered),
+            admissions: AtomicU64::new(0),
         };
         counts.held.add(held);
         counts
@@ -214,7 +227,9 @@ impl EmitterBufferedMessages {
         let previous = self.contribution.load(Ordering::Relaxed);
         self.contribution.store(held, Ordering::Relaxed);
         if held > previous {
-            self.published.held.add(held - previous);
+            self.published
+                .held
+                .add_announced(held - previous, &self.published.admissions);
         } else if previous > held {
             self.published.held.subtract(previous - held);
         }
