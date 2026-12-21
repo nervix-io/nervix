@@ -702,6 +702,9 @@ impl IngestorDeclaration for KafkaTopicIngestor {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::IngestorInstancingCapability::PerTransportPartition {
             requires: DOMAIN_OWNED_OFFSETS,
+            // Under either offset ownership the topic's partitions are dealt among the instances of
+            // a fixed count, so every count fits beside every choice.
+            competing_requires: &[],
         },
         // A Kafka record carries its headers as a list, in the order written, repeats included.
         headers: Some(

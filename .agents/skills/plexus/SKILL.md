@@ -288,7 +288,8 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   processors and generators. Its owner is internal and has no public placement line.
   Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
   progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
-  `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
+  `INSTANCES` too: a count of competing readers (above one, a Pulsar subscription needs
+  `TYPE SHARED` or `KEY_SHARED`), or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
   `PER TRANSPORT PARTITION`, which deals the topic's partitions among one reader per parametrizer
   partition. NATS, RabbitMQ, SQS, MQTT and Redis have no transport partitions: `NATS SUBJECT`,
   `RABBITMQ QUEUE`, `SQS QUEUE` and `MQTT TOPIC` take a count, while `REDIS PUBSUB` and
