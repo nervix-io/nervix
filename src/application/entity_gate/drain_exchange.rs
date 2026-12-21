@@ -3,8 +3,8 @@
 //! Layer: control plane.
 //! - **Owns.** Multiplexing questions, their progress, answers and cancellation on a management
 //!   stream, and the dispatch of each question to the local owner that answers it.
-//! - **Depends on.** Typed interconnect streams, the local gate owner, the runtime's domain drain
-//!   and drop report owners, and leadership.
+//! - **Depends on.** Typed interconnect streams, the local gate owner, the runtime's domain drain,
+//!   drop report and domain stop owners, and leadership.
 //! - **Must not know.** The work types the node counts while it drains.
 
 #![cfg_attr(
@@ -17,7 +17,7 @@
     )
 )]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, convert::Infallible};
 
 use futures_util::{
     future::BoxFuture,
@@ -28,8 +28,9 @@ use nervix_interconnect::{
     DrainStatus, DrainUpdate, DrainWatch, DuplexItems, DuplexReceiver, DuplexResponses,
     DuplexSender, HandlerRegistrationError, InterconnectDuplexRequest as _,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
-    RequestContext, StreamHandlerError, Transport, TransportError,
+    RecordDeliveryRequest, RequestContext, StreamHandlerError, Transport, TransportError,
     backup::{BackupCutDrainRequest, BackupDrainStatus},
+    domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
     entity_drop::{DropReportAnswer, DropReportRequest},
 };
 use nervix_primitives::{
@@ -160,6 +161,68 @@ impl AskedDrain for DropReportRequest {
             DrainStatus::DropReport(answer) => Some(answer),
             _ => None,
         }
+    }
+}
+
+impl AskedDrain for StopDrainRequest {
+    type Status = StopDrainStatus;
+
+    const KIND: &'static str = "stop drain";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::StopDrain(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::StopDrain(status) => Some(status),
+            _ => None,
+        }
+    }
+}
+
+impl AskedDrain for StopReportRequest {
+    type Status = StopReportAnswer;
+
+    const KIND: &'static str = "stop report";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::StopReport(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::StopReport(answer) => Some(answer),
+            _ => None,
+        }
+    }
+}
+
+/// A node asked to deliver records announces nothing and never answers, so no status is this
+/// question's.
+impl AskedDrain for RecordDeliveryRequest {
+    type Status = Infallible;
+
+    const KIND: &'static str = "record delivery";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::RecordDelivery(self)
+    }
+
+    fn status_of(_: DrainStatus) -> Option<Self::Status> {
+        None
     }
 }
 
@@ -846,6 +909,26 @@ impl SessionServiceImpl {
                 )
                 .await
                 .map(DrainStatus::DropReport),
+            DrainWatch::StopDrain(request) => self
+                .answer_stop_drain(
+                    request.coordination.coordinator(),
+                    &request.domain,
+                    request.step,
+                    |status| progress(DrainStatus::StopDrain(status)),
+                )
+                .await
+                .map(DrainStatus::StopDrain),
+            DrainWatch::StopReport(request) => self
+                .answer_stop_report(
+                    request.coordination.coordinator(),
+                    &request.domain,
+                    request.start_version,
+                )
+                .await
+                .map(DrainStatus::StopReport),
+            DrainWatch::RecordDelivery(request) => {
+                match self.answer_record_delivery(request).await? {}
+            }
             DrainWatch::PartitionTransition(request) => {
                 // Only the leader retires a transition, so only its question is held.
                 self.wait_for_leading_coordinator(
@@ -877,6 +960,7 @@ mod tests {
         PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
         UnitPartitionHoldings,
         backup::{BackupCutDrainRequest, BackupDrainStatus},
+        domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
         entity_drop::{DropReportAnswer, DropReportRequest},
     };
     use nervix_models::{ModelKind, ModelName, NodeRef, Unit, UnitPartitionCounts};
@@ -884,13 +968,15 @@ mod tests {
     use super::AskedDrain;
 
     /// Which questions take `status` as theirs, in the order entity gate, paused domain, backup
-    /// cut, drop report and partition transition.
-    fn takers(status: &DrainStatus) -> [bool; 5] {
+    /// cut, drop report, stop drain, stop report and partition transition.
+    fn takers(status: &DrainStatus) -> [bool; 7] {
         [
             EntityDrainRequest::status_of(status.clone()).is_some(),
             PausedDomainDrainRequest::status_of(status.clone()).is_some(),
             BackupCutDrainRequest::status_of(status.clone()).is_some(),
             DropReportRequest::status_of(status.clone()).is_some(),
+            StopDrainRequest::status_of(status.clone()).is_some(),
+            StopReportRequest::status_of(status.clone()).is_some(),
             PartitionTransitionDrainRequest::status_of(status.clone()).is_some(),
         ]
     }
@@ -925,6 +1011,12 @@ mod tests {
             force_flush_obligations: 10,
         };
         let dropped = DropReportAnswer::Unknown;
+        let stopping = StopDrainStatus {
+            entries: Vec::new(),
+            flush_obligations: 1,
+            motion: 2,
+        };
+        let stopped = StopReportAnswer::Unknown;
         let settled = PartitionTransitionDrainStatus {
             units: vec![UnitPartitionHoldings {
                 entity: NodeRef::new(
@@ -943,23 +1035,31 @@ mod tests {
 
         assert_eq!(
             takers(&DrainStatus::Entity(entity.clone())),
-            [true, false, false, false, false]
+            [true, false, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::PausedDomain(paused.clone())),
-            [false, true, false, false, false]
+            [false, true, false, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::BackupCut(cut.clone())),
-            [false, false, true, false, false]
+            [false, false, true, false, false, false, false]
         );
         assert_eq!(
             takers(&DrainStatus::DropReport(dropped.clone())),
-            [false, false, false, true, false]
+            [false, false, false, true, false, false, false]
+        );
+        assert_eq!(
+            takers(&DrainStatus::StopDrain(stopping.clone())),
+            [false, false, false, false, true, false, false]
+        );
+        assert_eq!(
+            takers(&DrainStatus::StopReport(stopped.clone())),
+            [false, false, false, false, false, true, false]
         );
         assert_eq!(
             takers(&DrainStatus::PartitionTransition(settled.clone())),
-            [false, false, false, false, true]
+            [false, false, false, false, false, false, true]
         );
 
         assert_eq!(
@@ -977,6 +1077,14 @@ mod tests {
         assert_eq!(
             DropReportRequest::status_of(DrainStatus::DropReport(dropped.clone())),
             Some(dropped)
+        );
+        assert_eq!(
+            StopDrainRequest::status_of(DrainStatus::StopDrain(stopping.clone())),
+            Some(stopping)
+        );
+        assert_eq!(
+            StopReportRequest::status_of(DrainStatus::StopReport(stopped.clone())),
+            Some(stopped)
         );
         assert_eq!(
             PartitionTransitionDrainRequest::status_of(DrainStatus::PartitionTransition(

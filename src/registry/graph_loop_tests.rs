@@ -507,6 +507,7 @@ impl GeneratedGraph {
                 resolved_parametrization: None,
                 ingestor_units: None,
                 emitter_units: None,
+                declared_units: crate::registry::unit_placement::DeclaredUnits::One,
             });
             indices.insert(node, index);
         }

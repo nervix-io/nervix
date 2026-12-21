@@ -68,6 +68,39 @@ impl DrainCount {
         self.word.fetch_add(items.arch_into(), Ordering::AcqRel);
     }
 
+    /// Adds `items` that entered a buffer a force flush releases, and announces the arrival. With no
+    /// drain observing, it costs what [`Self::add`] costs, and work that arrived before a drain
+    /// registered is in the work its first reading holds.
+    pub(crate) fn add_announced(&self, items: usize, arrivals: &AtomicU64) {
+        let previous = self.word.fetch_add(items.arch_into(), Ordering::AcqRel);
+        self.announce_arrival(previous, arrivals);
+    }
+
+    /// Subtracts `items` that leave their owner's hands for a place where a force flush finds them,
+    /// and announces the arrival there. With no drain observing, it costs what [`Self::subtract`]
+    /// costs, and what left before a drain registered is in place for the drain's first flush.
+    pub(crate) fn subtract_announced(&self, items: usize, arrivals: &AtomicU64) {
+        let previous = self.withdraw(items);
+        self.announce_arrival(previous, arrivals);
+    }
+
+    /// Counts an arrival in `arrivals` and wakes the drain when one observed the count at the update
+    /// that found `previous`. A drain whose flush ran before the work arrived tells the arrival by
+    /// the change of `arrivals`, and flushes again.
+    fn announce_arrival(&self, previous: u64, arrivals: &AtomicU64) {
+        if previous & OBSERVED == 0 {
+            return;
+        }
+        // A standalone count of arrivals while a drain observes: a billion arrivals a second take
+        // over five centuries to reach its limit.
+        arrivals.fetch_add(1, Ordering::Relaxed);
+        // Publishes the arrival in this word: a drain whose synchronized reading reaches this
+        // update reads the arrival's count too, and a drain whose reading precedes it registered
+        // its wake before this update, which the notification below then reaches.
+        self.word.fetch_add(0, Ordering::AcqRel);
+        self.observers.changed.notify_waiters();
+    }
+
     pub(crate) fn subtract(&self, items: usize) {
         let previous = self.withdraw(items);
         self.notify_if_observed(previous);

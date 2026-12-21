@@ -473,9 +473,17 @@ A planned move holds the input relays of the units it moves, except a relay that
 write into, whichever way they write it, and holds no relay between two moved nodes. Its hold
 follows the same order, narrowed to the units it moves: a held relay closes in the phase that drains
 the first moved node that reads it, so a phase fences a relay only for moved units, and the moved
-ingestors drain first only when their rows reach a held relay. The order names only nodes the domain
+ingestors drain first only when their rows reach a held relay, or when a moved node that runs on
+another cluster node can still hold their records. The order names only nodes the domain
 runs, since a node the change creates has delivered nothing ([Planned Ownership Handoffs And
 Failover](control-plane.md#planned-ownership-handoffs-and-failover)).
+
+The same answer also says what a node does with the acknowledgement of a row it reads. The relay
+answers for a row as it hands it to a `DETACHED` node, a terminal node answers for each row itself,
+and the rows a pass-through node writes carry the acknowledgement on, apart from a record an error
+arm sends. From it the registry decides which cluster nodes can hold a record of the ingestors an
+alteration or a planned move suspends, and those nodes are asked to deliver them while the hold waits
+for their acknowledgements.
 
 An entity swap stops the parts it replaces upstream first. Every part delivers what it holds as it
 stops, with no limit of its own, and the swap holds the input relays of every part it replaces
@@ -738,12 +746,14 @@ unit, including the physical-node contributions retained through ownership hando
 Remote relay-consumer edges are derived from the same planned nodes and inputs as local tasks.
 
 Planned handoff prepares a unit's state between two fingerprints of that unit's ownership. Its base,
-which the move is planned against, covers the domain's Models and the unit's committed placement and
-guest-state generations. Its target, which the move commits, covers the definition of the unit's
-node, with the external partitions an ingestor's units deal among themselves, and the same of the
-unit. A committed change of another unit therefore leaves the preparation valid, and so does a
-definition of another node that commits behind the move before the destination installs either. An
-ingestor's units hand over one state, so each carries the fingerprints of all of them. Reassignment
+which the move is planned against, covers the domain's Models, the topology the leader observed for
+them, and the unit's committed placement and guest-state generations. Its target, which the move
+commits, covers what the unit's node is declared as and the same of the unit. A committed change of
+another unit therefore leaves the preparation valid, and so does a definition of another node that
+commits behind the move before the destination installs either. So does an observed topology: the
+external partitions an ingestor's units deal among themselves, and the partition count an inherited
+parametrizer takes from them, change no state the move hands over. An ingestor's units hand over one
+state, so each carries the fingerprints of all of them. Reassignment
 then activates prepared state under the desired plan, fences the previous owner, and starts or
 retains only the tasks that should execute here. A crash or disconnected owner follows the
 control plane's failover and state-recovery rules; in-flight batches and ACKs do not survive it.

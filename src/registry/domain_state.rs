@@ -36,6 +36,7 @@ use crate::registry::{
     placement::PlacementAnalysis,
     relay_edges::RelayEdgeSite,
     storage::StoredModelRecord,
+    unit_placement::UnitDeclarations,
     validation::{
         connector::{
             effective_emitter_filter_map_schema, effective_ingestor_output_filter_map_schema,
@@ -57,9 +58,9 @@ use crate::registry::{
         message_error::validate_model_error_arms,
         parametrization::{
             add_route_parametrizer_edges, ensure_route_parametrization,
-            infer_stream_parametrizations, model_parametrization, relay_branch_schema,
-            relay_parametrizer, resolve_parametrization, validate_parametrizer_model,
-            validate_processing_parametrizations,
+            infer_stream_parametrizations, model_parametrization, parametrizer_model,
+            relay_branch_schema, relay_parametrizer, resolve_parametrization,
+            validate_parametrizer_model, validate_processing_parametrizations,
         },
         processor::{
             InferencerRegistrySchema as _, effective_processor_output_filter_map_schema,
@@ -162,19 +163,36 @@ impl DomainState {
                     })
                     .transpose()?,
             };
+            let ingestor_units = match model {
+                Model::Ingestor(ingestor) => Some(super::ingestor_units::IngestorUnits::decide(
+                    domain, ingestor, models,
+                )?),
+                _ => None,
+            };
+            let emitter_units = match model {
+                Model::Emitter(emitter) => Some(super::emitter_units::EmitterUnits::decide(
+                    domain, emitter, models,
+                )?),
+                _ => None,
+            };
+            let declarations = UnitDeclarations {
+                kind: key.kind,
+                parametrization: resolved_parametrization.as_ref(),
+                ingestor_units: ingestor_units.as_ref(),
+                emitter_units: emitter_units.as_ref(),
+            };
+            let partitions = declarations
+                .parametrizer()
+                .map(|parametrizer| {
+                    parametrizer_model(domain, &key.identifier, models, parametrizer)
+                        .map(|declaration| declaration.partitions)
+                })
+                .transpose()?;
+            let declared_units = declarations.declared_units(partitions);
             let node = ActiveNode {
-                ingestor_units: match model {
-                    Model::Ingestor(ingestor) => Some(
-                        super::ingestor_units::IngestorUnits::decide(domain, ingestor, models)?,
-                    ),
-                    _ => None,
-                },
-                emitter_units: match model {
-                    Model::Emitter(emitter) => Some(super::emitter_units::EmitterUnits::decide(
-                        domain, emitter, models,
-                    )?),
-                    _ => None,
-                },
+                ingestor_units,
+                emitter_units,
+                declared_units,
                 identifier: key.identifier.clone(),
                 kind: key.kind,
                 config: Arc::new(model.clone()),

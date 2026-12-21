@@ -91,7 +91,6 @@ pub enum Identifier {
     EntityGateDeadline,
     OwnershipForcedRecoveryBudget,
     OwnershipHandoffPollInterval,
-    DomainDrainPollInterval,
     RuntimeReadinessPropagationBound,
     TransactionIdleTimeout,
     TransactionTombstoneRetention,

@@ -239,17 +239,18 @@ async fn parametrization_refuses_inputs_and_keys_of_another_row_count() {
     );
 }
 
-/// A program run that cannot even prepare its input fails the whole batch, and hands back the
-/// acknowledgement of every message it was given for the error policy to resolve.
+/// A program run that cannot even prepare its input fails the whole batch and resolves none of its
+/// acknowledgements, which whoever holds the batch resolves through the error policy.
 #[nervix_primitives::test]
-async fn a_failed_program_run_hands_back_every_acknowledgement() {
+async fn a_failed_program_run_resolves_no_acknowledgement() {
     let schema = test_schema(&[("value", ParseAsType::I64)]);
     let program = validation_filter_map_program(&schema);
     let row = test_runtime_row([("value".to_string(), RuntimeValue::I64(7))]);
     let carrier = row.one_row_batch();
-    let (acks, _completion) = AckSet::root();
+    let (acks, completion) = AckSet::root();
+    let acks = [acks];
 
-    let failure = execute_filter_map_program_on_batch(
+    let error = execute_filter_map_program_on_batch(
         ProgramRun {
             executor: &Executor::default(),
             now: Timestamp::from_unix_nanos(1),
@@ -263,25 +264,28 @@ async fn a_failed_program_run_hands_back_every_acknowledgement() {
             side_inputs: &HashMap::default(),
             ingest_metadata: None,
         },
-        vec![acks],
+        &acks,
         None,
     )
     .await
     .err()
     .expect("a batch without its branch keys cannot be projected");
 
-    assert_eq!(failure.acks.len(), 1);
+    let mut outcome = std::pin::pin!(completion.wait());
+    assert!(
+        futures_util::poll!(outcome.as_mut()).is_pending(),
+        "the failed run leaves the message's acknowledgement to whoever holds it"
+    );
     assert_eq!(
-        failure.error.current_context(),
+        error.current_context(),
         &PlannedGeneralError::PrepareInput {
             operation: MessageErrorOperation::Set,
         }
     );
-    assert!(failure.error.contains::<RuntimeSchemaError>());
+    assert!(error.contains::<RuntimeSchemaError>());
     assert!(
-        format!("{:#}", failure.error).starts_with("failed to prepare FILTER-MAP input batch: "),
-        "{:#}",
-        failure.error
+        format!("{error:#}").starts_with("failed to prepare FILTER-MAP input batch: "),
+        "{error:#}"
     );
 }
 

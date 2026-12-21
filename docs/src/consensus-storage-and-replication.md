@@ -694,8 +694,8 @@ The current emitter Models carry explicit key expressions, source-partition rout
 expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
 construction, and a call of `SUM`, `AVG`, `sum` or `mean` the result type it wrote, if any. The
 dedicated database owns exactly four current keyspaces:
-`raft_81ccbe172957ee1b_logs`, `raft_81ccbe172957ee1b_meta`, `raft_81ccbe172957ee1b_state` and
-`raft_81ccbe172957ee1b_snapshots`, named by the stored-shape marker `81ccbe172957ee1b` ([Keyspace
+`raft_791c15ffa10bf3f9_logs`, `raft_791c15ffa10bf3f9_meta`, `raft_791c15ffa10bf3f9_state` and
+`raft_791c15ffa10bf3f9_snapshots`, named by the stored-shape marker `791c15ffa10bf3f9` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery

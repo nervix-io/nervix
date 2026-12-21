@@ -3181,13 +3181,14 @@ terminal `CommandOutcome`, in the order its parts became ready. `DescribeStarted
 node, the zero-based statement index, how many units will report and the lines of the description
 that need no owner. Each `DescribeUnitRecord` gives a unit's `PlacementUnit`, its owner when it has
 one, the `DescribeUnitResult` union (`StateInspectionCounts`, an inferencer's `InferencerUnitFacts`
-with each scheduled replica's `InferencerReplicaFacts`, or the `StateInspectionRefused` that takes
-their place) and the lines a reader prints for it; units arrive as their owners answer, in no fixed
-order, and a later record for a unit replaces an earlier one. `DescribeMetricsRecord` carries the
-metrics lines the owners reported. The terminal outcome's message is the complete description, units
-in unit order, so a client that ignores the records loses nothing. Such a `DESCRIBE` has no time
-limit and never admits itself, so a `CancelRequest` always stops it, answered as cancelled before
-admission. The records' lines are a presentation; a client reads the typed facts.
+with its state, loaded model sessions and their native memory and each scheduled replica's
+`InferencerReplicaFacts`, or the `StateInspectionRefused` that takes their place) and the lines a
+reader prints for it; units arrive as their owners answer, in no fixed order, and a later record for
+a unit replaces an earlier one. `DescribeMetricsRecord` carries the metrics lines the owners
+reported. The terminal outcome's message is the complete description, units in unit order, so a
+client that ignores the records loses nothing. Such a `DESCRIBE` has no time limit and never admits
+itself, so a `CancelRequest` always stops it, answered as cancelled before admission. The records'
+lines are a presentation; a client reads the typed facts.
 
 `StateInspectionCounts` carries the optional `resident_memory` table in both inspection
 envelopes and typed description records. Its two unsigned byte counts describe private state

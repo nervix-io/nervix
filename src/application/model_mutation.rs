@@ -1460,11 +1460,8 @@ impl SessionServiceImpl {
                 };
                 let deadline = nervix_primitives::time::Instant::now()
                     + self.inner.runtime.entity_gate_deadline();
-                let hold_order = model_gate.hold_order(
-                    expected_schedule
-                        .as_ref()
-                        .map(|expected| &expected.schedule),
-                );
+                let hold_order = model_gate.hold_order(expected_schedule.as_ref());
+                let carriers = model_gate.record_carriers(expected_schedule.as_ref());
                 let gate = match Box::pin(self.engage_cluster_entity_gates_in_order(
                     ClusterEntityGateScope {
                         domain: &domain,
@@ -1472,6 +1469,7 @@ impl SessionServiceImpl {
                         targets: affected_entities,
                         purpose: gate_purpose,
                         participants: EntityGateParticipants::EveryAvailableNode,
+                        carriers: &carriers,
                     },
                     &hold_order,
                     deadline,
