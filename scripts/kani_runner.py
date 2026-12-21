@@ -9,7 +9,8 @@ discovered, selected, executed and completed counts, each package's discovery, e
 outcome with its wall and solver time, the time per proof family and in all, and the largest peak
 memory of a process the run started. The run stops at its first failure, and the record names that
 failure and every proof the run never reached. `--record PATH` also writes the record there, and
-`--owner-tests` first runs the selected packages' ordinary unit tests and records their time.
+`--owner-tests` first runs the selected packages' ordinary unit tests, with the threads the sizing
+owner grants them, and records their time.
 
 `verify RECORD --revision SHA` judges a record as the `kani` CI job does: every registered proof
 discovered and verified on that revision of a clean checkout, with its evidence beside the record.
@@ -38,6 +39,10 @@ ROOT = Path(__file__).resolve().parent.parent
 INVENTORY = ROOT / "tests/kani-inventory.toml"
 WRAPPER_PATCH = ROOT / "tools/kani/retain-wrapper.patch"
 RESULTS = ROOT / "target/kani/results"
+# The sizing owner, which grants the proof packages' unit tests their threads as it grants every
+# other test runner's, and the interpreter a run of it resolved for the scripts it starts.
+SIZING_OWNER = ROOT / "scripts/build_parallelism.py"
+OWNER_INTERPRETER = "NERVIX_PARALLELISM_PYTHON"
 RECORD_SCHEMA = 1
 # Bounds one verifier invocation; each proof's registered timeout bounds the solver inside it.
 INVOCATION_TIMEOUT = 600
@@ -232,12 +237,22 @@ def write_record(record: Mapping[str, object], paths: Sequence[Path]) -> None:
         path.write_text(text)
 
 
+def owner_tests_command(packages: Sequence[str]) -> list[str]:
+    """The selected packages' unit tests, started as a test runner of the sizing owner, as `just test`
+    starts the workspace's. Right before they start, the owner grants them CPUs, and libtest takes
+    one thread for each unless the caller set `RUST_TEST_THREADS`."""
+    interpreter = os.environ.get(OWNER_INTERPRETER) or sys.executable or "python3"
+    return [
+        interpreter, str(SIZING_OWNER), "runner", "unit tests (Kani proof packages)", "--",
+        "cargo", "test", "--lib", *(argument for package in packages for argument in ("-p", package)),
+    ]
+
+
 def run_owner_tests(record: dict, packages: Sequence[str], result_dir: Path) -> None:
     """The selected packages' ordinary unit tests, built and run beside the proofs as the baseline
     their time is read against."""
     log_file = result_dir / "owner-unit-tests.log"
-    command = ["cargo", "test", "--lib", *(argument for package in packages for argument in ("-p", package))]
-    status, seconds = invoke(command, log_file)
+    status, seconds = invoke(owner_tests_command(packages), log_file)
     outcome = "passed" if status == 0 else "timeout" if status is None else "failed"
     record["owner_tests"] = {
         "packages": list(packages), "outcome": outcome, "seconds": seconds, "log": relative(log_file),
@@ -333,6 +348,9 @@ def run(
     if not marker.is_file() or marker.read_text().strip() != build_id:
         raise RuntimeError("Kani build does not match the pinned wrapper integration; run just install-kani")
     lint_manifest = ROOT / "tools/nervix-lint/Cargo.toml"
+    # `just test-kani` starts the runner in a run of the sizing owner, whose cargo shim leads PATH:
+    # this build, the unit tests' build and every build the verifier starts pass through it, so the
+    # owner admits each one and sizes its compilers right before it starts.
     subprocess.run(
         ["cargo", "build", "--quiet", "--manifest-path", str(lint_manifest), "-p", "nervix-kani-evidence"],
         check=True,
@@ -340,6 +358,8 @@ def run(
     evidence_reader = ROOT / "tools/nervix-lint/target/debug/nervix-kani-evidence"
     env = os.environ.copy()
     backend = Path.home() / ".kani" / f"kani-{data['kani_version']}" / "bin"
+    # Neither directory holds a `cargo`, so the `cargo` the verifier starts for each proof package's
+    # build is still the one the rest of PATH names: the owner's shim in a run of the owner.
     env["PATH"] = f"{source_dir / 'scripts'}:{backend}:{env['PATH']}"
     env["RUSTC"] = subprocess.check_output(
         ["rustup", "which", "rustc", "--toolchain", data["rust_toolchain"]], text=True

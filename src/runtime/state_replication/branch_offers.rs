@@ -1,7 +1,7 @@
 //! Layer: data plane.
 //! Owns: the owner's offers of what changed among the branches of a branch-keyed entity, paced by
-//! the publication interval, and a replica's intake of an offer that describes a node's metric
-//! totals whole.
+//! the publication interval, whom an offer of the entity's lifecycle reaches, and a replica's intake
+//! of an offer that describes a node's metric totals whole.
 //! May depend on: the branch lifecycle and checkpoint catalog an owner keeps, checkpoint
 //! replication, the replicated metric totals, routing and the interconnect dispatcher.
 //! Must not know: what a checkpoint holds, how a replica fetches or installs it, Plexus parsing,
@@ -14,6 +14,52 @@
 
 use super::*;
 use crate::runtime::branch_checkpoint_catalog::BranchCheckpointCatalog;
+
+/// Whom an offer of an entity's branch lifecycle would reach, as the node's published state
+/// assignments say now.
+#[derive(Debug)]
+pub(in crate::runtime) enum LifecycleAudience {
+    /// The entity's branches publish no state, so no replica waits for a lifecycle to name them.
+    NoPublishedState,
+    /// No replica is assigned to the entity. The report arrives once one is.
+    NoReplica(oneshot::Receiver<()>),
+    /// The entity has replicas.
+    Replicas,
+}
+
+/// Report once `has_replicas` holds, reading it again after every change of a state assignment
+/// `assignments` announces, until whoever waits for the report is gone.
+///
+/// An owner without replicas leaves this wait to a task of its own, because its recurring loop
+/// would otherwise register with the node's one announcement channel for every batch it takes.
+async fn report_first_replica(
+    mut assignments: watch::Receiver<u64>,
+    mut report: oneshot::Sender<()>,
+    has_replicas: impl Fn() -> bool,
+) {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        // The announcements seen so far are marked before the assignment is read, so one that lands
+        // between the read and the wait still ends the wait.
+        assignments.borrow_and_update();
+        if has_replicas() {
+            report
+                .send(())
+                .means_peer_left("owner that waits for its first replica");
+            return;
+        }
+        nervix_primitives::select! {
+            biased;
+            () = report.closed() => return,
+            changed = assignments.changed() => {
+                if changed.is_err() {
+                    // The runtime that publishes the assignments is gone.
+                    return;
+                }
+            }
+        }
+    }
+}
 
 impl Runtime {
     /// Start, once for each entity whose branch `branch` places a state of, the task that offers
@@ -219,6 +265,68 @@ impl Runtime {
         true
     }
 
+    /// Whom an offer of the branch lifecycle of a processor that `placement` places would reach
+    /// now. The processor asks when a branch appears, after the branch began publishing its state:
+    /// only the replicas of state a branch publishes wait for a lifecycle to name the branch.
+    pub(in crate::runtime) fn lifecycle_audience(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> LifecycleAudience {
+        let publishes = match self.branch_lifecycle(placement) {
+            Some(lifecycle) => lifecycle.offers_changed_branches(),
+            None => false,
+        };
+        if !publishes {
+            return LifecycleAudience::NoPublishedState;
+        }
+        self.replica_audience(placement)
+    }
+
+    /// Whom an offer of the lifecycle `placement` places would reach now: the replicas the
+    /// committed schedule gives it, or, while it gives none, nobody until an assignment gives it
+    /// the first, which the report announces. The lifecycle need not exist on this node yet: the
+    /// store that comes before an offer creates it, and a parametrizer partition whose registry
+    /// did not change since its owner was installed has stored none.
+    pub(in crate::runtime) fn replica_audience(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> LifecycleAudience {
+        if self.assigns_replicas(placement) {
+            return LifecycleAudience::Replicas;
+        }
+        let (report, reported) = oneshot::channel();
+        let runtime = self.clone();
+        let placement = placement.clone();
+        let assignments = self.state_assignment_publications();
+        drop(
+            self.inner
+                .state_replication_tasks
+                .spawn(report_first_replica(assignments, report, move || {
+                    runtime.assigns_replicas(&placement)
+                })),
+        );
+        LifecycleAudience::NoReplica(reported)
+    }
+
+    /// Whether the committed schedule this node installed makes it the owner of `placement` and
+    /// gives the placement a replica, whether or not this node holds the state it places yet.
+    fn assigns_replicas(&self, placement: &RuntimeStatePlacement) -> bool {
+        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
+            return false;
+        };
+        let Some(assignment) = self.inner.state_replication_routing.assignment(placement) else {
+            return false;
+        };
+        let assignment = assignment.load();
+        let Some(assignment) = assignment.as_deref() else {
+            return false;
+        };
+        match assignment.owned_replicas(placement, dispatcher.local_node_id()) {
+            Some(replicas) => !replicas.is_empty(),
+            None => false,
+        }
+    }
+
     /// Whether the committed schedule this node installed gives `placement`, which this node owns,
     /// a replica.
     pub(super) fn placement_has_replicas(&self, placement: &RuntimeStatePlacement) -> bool {
@@ -234,3 +342,7 @@ impl Runtime {
         }
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "branch_offers_shuttle_tests.rs"]
+mod shuttle_tests;

@@ -284,13 +284,13 @@ configuration and leader tenure that requested them. A delayed result cannot rep
 configuration or a successor leader's decision. Publication changes the affected entities while the
 rest of the domain continues running.
 
-A publication may commit while a statement changes the same domain. A statement that has not
-committed yet was planned from the earlier topology, so it is refused. A statement that has committed
-finishes: an observation gives no unit another owner and changes no state a [planned
-handoff](execution-plans.md#placement-resources-and-recovery) carries, so the units the statement
-moved still activate, with what they handed over. A publication that deals a reader's units anew is a
-planned handoff of its own. While another one still holds those units it fails, and the leader
-publishes the topology again at its next observation.
+After Nervix accepts a transaction's plan, a topic update waits while the transaction still has a
+step to commit in that domain. This also applies to a standalone statement, which uses a transaction
+internally. Once the last step commits, the leader can observe and publish the new layout while the
+servers _apply_ the committed change. The units the statement moved still activate with the state
+they took during the [planned handoff](execution-plans.md#placement-resources-and-recovery). A
+publication that rearranges a reader's units has its own handoff. If another handoff still holds
+those units, the leader publishes the topology again at its next observation.
 
 Before readers change, Nervix drains admitted work, including pending key claims, and transfers
 committed offsets into the new reader layout. Intake resumes after the affected owners install the

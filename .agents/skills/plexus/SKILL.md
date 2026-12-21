@@ -637,8 +637,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   that has an `ON INGESTION` program, an answer is decoded value by value as it arrives, its
   messages move on before it ends, `MAX BODY SIZE` limits each value rather than the answer, and a
   larger or malformed value is a decode rejection at its position. Such an ingestor's client must
-  set `idle_timeout_ms`, which bounds each silence of the answer while `timeout_ms` ends at its
-  head, and its programs cannot read `payload.bytes`. Read the
+  set `idle_timeout_ms` in `CONFIG`, which bounds each silence of the answer while `timeout_ms` ends
+  at its head, and its programs cannot read `payload.bytes`. An ingestor whose `ON RESPONSE` arms test
+  the body with `WHERE JAQ` reads every answer whole instead, with any codec. Read the
   [HTTP REQUEST ingestor contract](../../../docs/src/ingestors.md#http-request) for its
   declaration, header model and failures.
 - For RABBITMQ QUEUE, `metadata.timestamp` reads the AMQP timestamp as whole seconds. A publisher
@@ -788,7 +789,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   do: they keep only what they send, and an acknowledged ingestor commits past it once that is
   accepted. To keep the bytes, write an ingestor arm before the first `TO`, such as
   `ON CODEC ERROR SEND TO undecodable SET body = error.payload`, into an optional `SENSITIVE`
-  `BYTES` field; never read `input` in an arm whose class covers `CODEC`. Read `Ingestors` →
+  `BYTES` field; never read `input` in an arm whose class covers `CODEC`, nor, on a polling
+  `HTTP REQUEST` ingestor, in one whose class covers `REFUSED` or `DESTINATION LIMIT` while an
+  `ON RESPONSE` arm refuses an answer as that, or `LIMIT` while the arms test a body. Read `Ingestors` →
   `Errors Before The Routes` before relying on a broker's redelivery or dead-lettering for malformed
   payloads.
 - Unfolding runs behind the node's data-path semaphore, shared with UDF calls and model runs, and
@@ -975,9 +978,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   and the full release of a JetStream pull during suspension or close. A Syslog emitter's client
   bounds each frame write by `timeout_ms`. A TLS Syslog listener's client bounds each accepted
   handshake by `connect_timeout_ms`, 30 seconds without it. A TCP or TLS listener's client may close
-  idle connections with `idle_timeout_ms`. An `HTTP` client needs `idle_timeout_ms` exactly when an
-  `HTTP REQUEST` ingestor reads its answers value by value. Put each key only on a client whose direction performs the
-  wait it bounds. Read `Ingestors` or
+  idle connections with `idle_timeout_ms`. An `HTTP` client needs `idle_timeout_ms`, written in its
+  `CONFIG`, exactly when an `HTTP REQUEST` ingestor reads its answers value by value; for every other
+  poll, and for an emitter whose arms test the body, it is optional and ends a silent body before
+  `timeout_ms` does. Put each key only on a client whose direction performs the wait it bounds. Read `Ingestors` or
   `Emitters` → `Client Deadlines`, and `Connector Capabilities` for each entity's waits and what
   bounds them.
 - An `HTTP REQUEST` emitter or polling ingestor always says what each answer means with ordered
@@ -993,6 +997,20 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   or TLS failure never reaches the arms and stays transient. `ALTER … SET ON RESPONSE …` restates
   the whole list; see [Emitters](../../../docs/src/emitters.md#http-response-arms) and
   [HTTP Poll Responses](../../../docs/src/ingestors.md#http-poll-responses).
+- For a service that answers `200` and reports a failure in the body, write `RESPONSE FORMAT JSON`
+  (or `YAML`, `TOML`, `XML`, `CBOR`, `RAW`) before the arms, followed by `MAX RESPONSE SIZE <bytes>` on an
+  emitter, never on an ingestor, whose `MAX BODY SIZE` already bounds the body. Then give an arm a
+  condition: `ON RESPONSE 200 WHERE JAQ '.ok == false' REFUSED CODE JAQ '.error'`. The first arm that
+  names the status and whose matcher yields neither `null` nor `false` decides; a matcher that fails
+  does not match. Put the arm with the condition before the plain arm for the same status, such as
+  `ON RESPONSE 2xx OK`, which takes what the condition leaves. `ANY` takes no condition. `CODE JAQ`
+  replaces the status in `error.external_code` with a string or number of at most 128 bytes; it needs
+  a condition and is refused on `OK`. Have it select the service's code, never a value of the record.
+  A body above the bound is a `limit` error and one not in the format a `codec` error, with operation
+  `publish` on an emitter and `poll` on an ingestor. `SET RESPONSE FORMAT … ON RESPONSE …` restates the
+  clauses and the arms together; see
+  [HTTP response bodies](../../../docs/src/emitters.md#http-response-bodies) and
+  [HTTP Poll Response Bodies](../../../docs/src/ingestors.md#http-poll-response-bodies).
 - For HTTP polling, keep a credential out of the statement: `SHOW CREATE` prints a `HEADERS` literal.
   Declare a `secret.<name>` key on the `HTTP` client and write
   `'authorization' = CLIENT SECRET 'secret.<name>'`; see
@@ -1009,7 +1027,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   and the producer's `queue.buffering.max.kbytes`. Lower them on a node that runs many such
   entities; each entity's manual lists its buffers and the key that bounds each one.
 - For an HTTP emitter, write `CREATE HTTP REQUEST EMITTER <name> FROM <relay> TO <client> METHOD
-  '<method>' PATH '<path>' [HEADERS { … }] ON RESPONSE <statuses> <outcome> … ON RESPONSE ANY
+  '<method>' PATH '<path>' [HEADERS { … }] [RESPONSE FORMAT <format> MAX RESPONSE SIZE <bytes>]
+  ON RESPONSE <statuses> [WHERE JAQ '<matcher>'] <outcome> [CODE JAQ '<program>'] … ON RESPONSE ANY
   <outcome> MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>` followed by exactly one of
   `ENCODE USING <codec>` or `WITHOUT BODY`. `METHOD` and `PATH` are
   string literals and `HEADERS` has the polling ingestor's form, so the statement fixes the head of

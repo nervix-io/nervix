@@ -834,17 +834,21 @@ impl EmitterTaskState {
 
     /// Gives up every buffered batch and the staged rows whose `GIVE UP AFTER` has passed, and
     /// delivers the failures of everything given up, including what a publish call gave up.
-    /// Answers whether anything was given up.
+    /// Answers whether anything was given up, or `None` when a drop interrupts staged cleanup.
     async fn give_up_due_work(
         &mut self,
         context: &EmitterConnectorContext,
         batch_context: &mut EmitterBatchContext<'_>,
-    ) -> bool {
+    ) -> Option<bool> {
         self.give_up.collect(&mut self.buffer).await;
         self.connector
-            .give_up_staged_if_due(&mut self.give_up, &mut self.buffer)
-            .await;
-        self.deliver_given_up(context, batch_context).await
+            .give_up_staged_until_drop(
+                &mut self.give_up,
+                &mut self.buffer,
+                &batch_context.node_drop,
+            )
+            .await?;
+        Some(self.deliver_given_up(context, batch_context).await)
     }
 
     /// Delivers the failures of everything the emitter gave up since it last delivered, and
@@ -955,9 +959,18 @@ impl EmitterTaskState {
                 // with `GIVE UP AFTER 0s` that is everything the attempt held.
                 self.give_up.record_failure(&mut self.buffer, &error);
                 self.give_up.collect(&mut self.buffer).await;
-                self.connector
-                    .give_up_staged_if_due(&mut self.give_up, &mut self.buffer)
-                    .await;
+                if self
+                    .connector
+                    .give_up_staged_until_drop(
+                        &mut self.give_up,
+                        &mut self.buffer,
+                        &batch_context.node_drop,
+                    )
+                    .await
+                    .is_none()
+                {
+                    return;
+                }
                 let reason = emitter_error_message(&error);
                 self.reconnect_on_wake = self.connector.reconnect_after(&error, context);
                 outcome_context.report_error(context, &reason);
@@ -1721,6 +1734,8 @@ impl EmitterTaskLoop<'_> {
                     let Some(drained) = drained else {
                         break EmitterEnding::Discard;
                     };
+                    let deadline_elapsed =
+                        matches!(drained, EmitterStopDrainOutcome::DeadlineElapsed);
                     self.state
                         .deliver_given_up(self.context, &mut self.batch_context)
                         .await;
@@ -1768,6 +1783,28 @@ impl EmitterTaskLoop<'_> {
                     if should_stop {
                         clear_emitter_stop_signal(self.stop_signal, deadline);
                     }
+                    // The deadline may have cut off staged-file cleanup. The stop has its
+                    // answer, and this emitter finishes giving up those rows before it handles
+                    // more work that could stage or commit them.
+                    if deadline_elapsed {
+                        let Some(gave_up) = self
+                            .state
+                            .connector
+                            .give_up_staged_until_drop(
+                                &mut self.state.give_up,
+                                &mut self.state.buffer,
+                                &self.batch_context.node_drop,
+                            )
+                            .await
+                        else {
+                            break EmitterEnding::Discard;
+                        };
+                        if gave_up {
+                            self.state
+                                .deliver_given_up(self.context, &mut self.batch_context)
+                                .await;
+                        }
+                    }
                 }
                 RelayInteractionEvent::ForceFlush(completion) => {
                     if self.held_messages.held() > 0
@@ -1786,9 +1823,15 @@ impl EmitterTaskLoop<'_> {
                             &reason,
                             self.state.connector.unavailable_code(),
                         );
-                        self.state
+                        if self
+                            .state
                             .give_up_due_work(self.context, &mut self.batch_context)
-                            .await;
+                            .await
+                            .is_none()
+                        {
+                            completion.complete();
+                            break EmitterEnding::Discard;
+                        }
                         let kind = self.state.connector.installation_retry_kind();
                         if self.state.retry.is_active() {
                             let backoff = self.state.backoff.next_delay();
@@ -1986,10 +2029,13 @@ impl EmitterTaskLoop<'_> {
                     }
                     // Work the emitter has retried for as long as its `GIVE UP AFTER` allows fails
                     // now, before any further attempt carries it.
-                    let gave_up = self
+                    let Some(gave_up) = self
                         .state
                         .give_up_due_work(self.context, &mut self.batch_context)
-                        .await;
+                        .await
+                    else {
+                        break EmitterEnding::Discard;
+                    };
                     if gave_up && !self.state.retry.is_active() {
                         continue;
                     }
@@ -2051,9 +2097,14 @@ impl EmitterTaskLoop<'_> {
                                 &reason,
                                 self.state.connector.unavailable_code(),
                             );
-                            self.state
+                            if self
+                                .state
                                 .give_up_due_work(self.context, &mut self.batch_context)
-                                .await;
+                                .await
+                                .is_none()
+                            {
+                                break EmitterEnding::Discard;
+                            }
                             self.state.retry.defer(
                                 self.context,
                                 EmitterRetryDeferral {

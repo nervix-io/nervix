@@ -26,6 +26,11 @@ pub(super) struct ProcessorParts {
     /// The revision of the unit's branch lifecycle, which its replicas order snapshots by. It
     /// advances whenever a branch enters or leaves the unit or accepts input.
     version: u64,
+    /// Changes only when branch lifetimes enter the unit: once for each part it installs in a
+    /// lifetime it did not hold, and once for each pass beside its loop that created parts. A
+    /// branch that leaves, accepts input or keeps its lifetime leaves it as it is, so an owner that
+    /// kept an earlier value knows whether a branch appeared since.
+    appearances: u64,
 }
 
 enum HeldProcessorParts {
@@ -77,6 +82,7 @@ impl ProcessorParts {
             node: template.owner.node.clone(),
             held,
             version: 0,
+            appearances: 0,
         }
     }
 
@@ -148,6 +154,19 @@ impl ProcessorParts {
     pub(super) fn branches_appeared(&mut self, latest: u64) {
         self.version = self.version.max(latest);
         self.bump_version();
+        self.count_appearance();
+    }
+
+    fn count_appearance(&mut self) {
+        self.appearances = self
+            .appearances
+            .checked_add(1)
+            .assured("a unit begins fewer than 2^64 branch lifetimes");
+    }
+
+    /// Changes whenever branch lifetimes entered the unit since an earlier value, and only then.
+    pub(super) fn appearances(&self) -> u64 {
+        self.appearances
     }
 
     fn bump_version(&mut self) {
@@ -208,6 +227,7 @@ impl ProcessorParts {
         last_activity: Timestamp,
         slot: ProcessorBranchSlot,
     ) -> Option<Arc<ProcessorBranchSlot>> {
+        let enters = self.incarnation_of(key) != Some(incarnation);
         let parts = match (&mut self.held, key) {
             (HeldProcessorParts::Unparametrized(parts), None) => {
                 // Unparametrized work runs once outside any branch; each new lifetime of its one
@@ -230,6 +250,9 @@ impl ProcessorParts {
             last_activity,
         };
         drop(parts.install(&self.node, NodePart::Processor(part)));
+        if enters {
+            self.count_appearance();
+        }
         Some(slot)
     }
 
@@ -401,6 +424,7 @@ impl ProcessorParts {
                 owner.unit,
             )),
             version: 0,
+            appearances: 0,
         }
     }
 

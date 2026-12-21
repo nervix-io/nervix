@@ -17,10 +17,12 @@ use std::{collections::BTreeSet, num::NonZeroUsize};
 
 mod follow;
 mod install;
+mod lifecycle_offers;
 mod maintenance;
 mod parts;
 mod requests;
 
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 pub(super) use follow::FollowedPartition;
 use imbl::{GenericHashMap, GenericOrdMap, shared_ptr::DefaultSharedPtr};
@@ -918,6 +920,9 @@ pub(super) struct ParametrizerPartitionService {
     /// Set once a newer service of the same partition unit took this one's place on the node.
     /// Its followers then follow the newer one, whose view holds the same parts.
     superseded: AtomicBool,
+    /// How many branches the published table has created, a claimed key's included. The owner's
+    /// offers of its registry follow it.
+    created: watch::Sender<u64>,
     maintenance: blocking::Mutex<Option<AbortOnDropHandle<()>>>,
 }
 
@@ -960,6 +965,7 @@ impl ParametrizerPartitionService {
             view: ArcSwap::from(StdArc::new(view)),
             changed: watch::channel(version).0,
             superseded: AtomicBool::new(false),
+            created: watch::channel(0).0,
             maintenance: blocking::Mutex::new(None),
         })
     }
@@ -1001,6 +1007,21 @@ impl ParametrizerPartitionService {
         // one, which visits only what changed, so admitting many keys stays linear.
         if valid.get() {
             self.changed.send_replace(self.view.load().version);
+        }
+        // A replica of the partition continues a branch only once the registry it holds names the
+        // branch, so the owner offers its registry as branches are created.
+        let creates: u64 = publication
+            .changes
+            .iter()
+            .filter(|change| change.kind == BranchDecisionKind::Create)
+            .count()
+            .arch_into();
+        if valid.get() && creates > 0 {
+            self.created.send_modify(|created| {
+                *created = created
+                    .checked_add(creates)
+                    .assured("a partition creates fewer than 2^64 branches");
+            });
         }
         valid.get()
     }
@@ -2292,8 +2313,8 @@ impl Runtime {
     }
 }
 
-/// A partition table a follower test controls: the service this node keeps for one partition,
-/// with the scheduled owner's complete table already in its view.
+/// A partition table a test controls: the service this node keeps for one partition, either a
+/// follower's with the scheduled owner's complete table already in its view, or the owner's own.
 #[cfg(test)]
 pub(super) struct TestBranchPartition {
     pub(super) service: Arc<ParametrizerPartitionService>,
@@ -2339,6 +2360,24 @@ impl TestBranchPartition {
             branches,
         ));
     }
+
+    /// Places `key` in the partition this node owns, as its owner does for a first record of the
+    /// key accepted at `at`, and publishes the decision to this node's view. Returns the branch's
+    /// incarnation.
+    pub(super) async fn place(&self, key: &BranchKey, at: Timestamp) -> u64 {
+        let mut guard = self.service.owner.lock().await;
+        let owner = guard
+            .as_mut()
+            .expect("the test partition is owned by this node");
+        let placed = owner.place(key.clone(), at);
+        if let Some(publication) = &placed.publication {
+            assert!(
+                self.service.publish(publication),
+                "the owner's decision applies to the table it publishes"
+            );
+        }
+        placed.incarnation
+    }
 }
 
 #[cfg(test)]
@@ -2378,6 +2417,43 @@ impl Runtime {
             self.install_test_branch_partition_without_table(domain, parametrizer, unit, owner);
         partition.replace(1, branches);
         partition
+    }
+
+    /// Installs the service of `parametrizer`'s partition `unit` in `domain` as this node, `owner`,
+    /// owns it, with an empty registry of up to 64 branches, for a test whose units follow a
+    /// partition this node decides.
+    pub(super) fn install_test_owned_branch_partition(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        owner: ClusterNodeName,
+    ) -> TestBranchPartition {
+        let subject = BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: parametrizer.clone(),
+            unit,
+            epoch: PartitionEpochNumber::FIRST,
+        };
+        let registry = ParametrizerPartition::new(
+            subject.clone(),
+            NonZeroUsize::new(64).expect("64 is positive"),
+            std::time::Duration::from_secs(3600),
+            Vec::new(),
+            BranchRegistry::new(),
+        );
+        let service = ParametrizerPartitionService::new(
+            subject.clone(),
+            Some(registry),
+            owner,
+            RelayPartitioning::Whole,
+            1,
+            None,
+        );
+        self.inner
+            .parametrizer_partitions
+            .insert(partition_key(&subject), service.clone());
+        TestBranchPartition { service }
     }
 
     /// Installs the service of `parametrizer`'s partition `unit` in `domain` on this node before

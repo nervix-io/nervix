@@ -241,6 +241,8 @@ checks = [
   "application::node_records::shuttle_tests::shuttle_a_burst_of_record_commits_needs_only_one_more_publication",
   "application::node_loss::shuttle_tests::shuttle_a_refused_proposal_holds_while_the_probes_and_placement_change",
   "application::node_loss::shuttle_tests::shuttle_a_cleared_refusal_costs_one_judgement_of_the_latest_probes",
+  "application::node_file_reload::shuttle_tests::shuttle_requests_made_while_an_attempt_runs_cost_exactly_one_more_attempt",
+  "application::node_file_reload::shuttle_tests::shuttle_a_stop_racing_requests_and_an_attempt_ends_the_owner_with_no_apply_half_done",
   "application::session::leadership::shuttle_tests::shuttle_a_burst_of_announcements_publishes_only_distinct_values",
   "application::session::leadership::shuttle_tests::shuttle_a_session_subscribing_during_a_change_is_told_each_value_once_and_leaves_no_waiter",
   "application::session::leadership::shuttle_tests::shuttle_an_election_and_its_endpoints_racing_the_owners_pass_are_published",
@@ -264,6 +266,7 @@ checks = [
   "runtime::inferencer::stateful::tests::shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_the_cut",
   "runtime::inferencer::stateful::tests::shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_freeze",
   "runtime::inferencer::stateful::tests::shuttle_initial_tensor_bytes_follow_competing_branches",
+  "runtime::parametrizer_partition::lifecycle_offers::shuttle_tests::shuttle_a_creation_racing_the_partition_offers_is_never_left_unoffered",
   "runtime::parametrizer_partition::shuttle_tests::shuttle_a_follower_sees_whole_eviction_and_a_late_report_cannot_revive_it",
   "runtime::branch_lifecycle_state::shuttle_tests::shuttle_an_announced_branch_racing_the_replica_round_is_never_missed",
   "runtime::branch_lifecycle_state::shuttle_tests::shuttle_announcements_of_one_branch_keep_the_newest_pending",
@@ -335,6 +338,7 @@ checks = [
   "runtime::entity_gate::shuttle_tests::shuttle_a_held_gate_flushes_every_batch_handed_to_a_route_around_its_flush",
   "runtime::entity_gate::shuttle_tests::shuttle_a_held_gate_flushes_every_record_its_graph_node_takes_in_around_its_flush",
   "runtime::entity_gate::shuttle_tests::shuttle_a_released_entity_drain_leaves_no_capture_freeze",
+  "runtime::entity_gate::shuttle_tests::shuttle_a_wait_for_the_end_of_a_hold_registers_before_its_read",
   "runtime::entity_gate::shuttle_tests::shuttle_a_work_item_parked_for_materialized_state_is_never_missing_from_a_drain",
   "runtime::entity_gate::shuttle_tests::shuttle_an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release",
   "runtime::entity_gate::shuttle_tests::shuttle_an_entity_gate_hold_fences_every_relay_and_admits_no_work_until_it_is_released",
@@ -460,6 +464,7 @@ checks = [
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_sweep_waits_for_no_position_a_side_has_not_claimed",
   "runtime::remote_dispatch::shuttle_tests::shuttle_a_terminal_outcome_racing_the_final_sweep_resolves_the_share_once",
   "runtime::shared_clients::tests::shuttle_a_pool_release_racing_a_new_writer_keeps_one_live_slot",
+  "runtime::state_replication::branch_offers::shuttle_tests::shuttle_an_assignment_racing_the_wait_for_a_first_replica_is_never_missed",
   "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_a_replica_ready_again_is_offered_the_newest_revision",
   "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_a_retired_replication_ends_its_announcer",
   "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_an_announcement_racing_the_replica_wait_is_never_missed",
@@ -545,6 +550,7 @@ checks = [
   "node_records::shuttle_tests::shuttle_a_committed_record_racing_its_read_wakes_admission",
   "node_records::shuttle_tests::shuttle_cancelling_an_admission_wait_leaves_no_placement_receiver",
   "node_losses::tests::shuttle_a_committed_loss_verdict_wakes_one_pass_without_a_second_proposal",
+  "partition_topology::shuttle_tests::shuttle_the_last_admitted_step_wakes_the_topology_publication",
 ]
 name = "nervix-consensus"
 

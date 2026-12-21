@@ -118,6 +118,50 @@ async fn a_created_branchs_lifetime_is_covered_by_the_units_revision() {
     assert!(unit.parts.version() > entries[0].incarnation);
 }
 
+/// The unit offers its lifecycle to its replicas when branch lifetimes entered it. A created branch
+/// and a part installed in a lifetime the unit did not hold change its appearances; activity, a
+/// part put back in the lifetime the unit holds and a removal leave them as they are.
+#[nervix_primitives::test]
+async fn only_a_lifetime_that_enters_the_unit_changes_its_appearances() {
+    let (acme, globex) = (tenant("acme"), tenant("globex"));
+    let mut unit = CreatingUnit::new(None, [(acme.clone(), 3)]);
+    let begun = unit.parts.appearances();
+    let followed = unit.follow().await.assured("a branch was created");
+    unit.parts
+        .branches_appeared(followed.created.assured("the pass installed a part"));
+    let created = unit.parts.appearances();
+    assert_ne!(created, begun, "a created branch entered the unit");
+
+    let at = Timestamp::from_unix_nanos(2_000);
+    unit.parts
+        .touch(&Some(acme.clone()), at)
+        .assured("the unit holds the created branch");
+    assert_eq!(
+        unit.parts.appearances(),
+        created,
+        "activity begins no lifetime"
+    );
+
+    let globex = Some(globex);
+    unit.parts
+        .install(&globex, 5, at, ProcessorBranchSlot::Changing)
+        .assured("a parametrized unit holds a part of any key of its partition");
+    let installed = unit.parts.appearances();
+    assert_ne!(installed, created, "a key the unit did not hold entered it");
+
+    unit.parts
+        .install(&globex, 5, at, ProcessorBranchSlot::Changing)
+        .assured("a parametrized unit holds a part of any key of its partition");
+    assert_eq!(
+        unit.parts.appearances(),
+        installed,
+        "a part put back in the lifetime the unit holds begins none"
+    );
+
+    drop(unit.parts.remove(&globex));
+    assert_eq!(unit.parts.appearances(), installed, "a removal begins none");
+}
+
 /// A removal creates nothing and tells the loop to check the parts it holds; the part stays until
 /// the loop has stopped it. A lifetime that begins meanwhile waits for that stop.
 #[nervix_primitives::test]

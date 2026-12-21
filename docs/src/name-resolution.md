@@ -87,8 +87,17 @@ filesystem never stalls a reactor thread, and then builds Hickory's resolver on 
 runtime. The read is one of the declared owners of the blocking pool outside the bounded executor,
 because the Rust client and the CLI load the same resolver without an executor; see
 [Blocking work outside the executor](./execution-primitives.md#blocking-work-outside-the-executor).
-Neither file is read again: a changed resolver configuration or hosts file takes effect when the
-node next starts.
+A node reads both files again only when SIGHUP asks it to [reload its
+files](./node-settings.md#reloading-node-files). The reload reads them with the same grammar and
+settings, the explicit `--dns-name-server` list included, and builds the resolver they configure
+without changing the one in use; once every file of the reload passed its check, the new
+configuration is published. Every clone of the resolver, the ones the node handed to its ingestors,
+emitters, interconnect and trace export included, resolves through it from its next lookup on, and a
+lookup already under way finishes with the configuration it began with. The concurrency bound and
+the hook budget are the node's settings, not the files', so a reload keeps them. Files that hold
+what the resolver uses already change nothing and keep its answer cache; a changed configuration
+starts with an empty cache. A reload that cannot read or build the configuration refuses the whole
+reload, with one of the causes below, and the node keeps resolving as before.
 
 Clones of the resolver share its configuration, hosts snapshot, answer cache and concurrency bound.
 The node hands one clone to the runtime, which hands it to every ingestor and emitter that
@@ -368,7 +377,7 @@ that succeeds, so every IPv4 answer is tried before any IPv6 answer and no attem
 | Syslog TLS sender | `connect_timeout_ms`, 30 seconds by default | TCP connection and TLS | No further step |
 | WebSocket client ingestor | `connect_timeout_ms`, 30 seconds by default | TCP connection, TLS and the opening upgrade | The client's signaling protocol, when it declares one, under that protocol's own `TIMEOUT` |
 | Redis Pub/Sub ingestor | `connect_timeout_ms`, 30 seconds by default | TCP connection and TLS | Redis setup and `SUBSCRIBE` within the same budget |
-| HTTP request emitter | What is left of the attempt's `timeout_ms` when one of its requests starts, of which the lookup takes at most half | TCP connection, to the declared proxy when the client declares one | TLS, the proxy's `CONNECT` tunnel for an `https` target, sending the request and reading its final response headers within the same timeout; a redirect the client follows starts its next request in what is left |
+| HTTP request emitter | What is left of the attempt's `timeout_ms` when one of its requests starts, of which the lookup takes at most half | TCP connection, to the declared proxy when the client declares one | TLS, the proxy's `CONNECT` tunnel for an `https` target, sending the request and reading its final response headers, and the whole body of an answer its `ON RESPONSE` arms test, within the same timeout; a redirect the client follows starts its next request in what is left |
 | MQTT ingestor, emitter or input retirement | The driver's connect timeout, five seconds | TCP connection with the driver's network options | TLS and the MQTT handshake by the driver within the same timeout; retirement's unsubscribe and disconnect also share that budget |
 
 Syslog UDP has no connection to confirm, so a sender binds a socket in the family of each answer in

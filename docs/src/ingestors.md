@@ -659,6 +659,9 @@ failures that happen before any route, each once:
   [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload)
 - a payload its [`RATE LIMIT`](#rate-limits) refuses, class `LIMIT` for a payload that costs more
   than a clause's `BURST` and `EVALUATION` for a measure that fails, operation `rate_limit`
+- an answer to an `HTTP REQUEST` poll that its `ON RESPONSE` arms [refuse](#http-poll-responses),
+  class `REFUSED` or `DESTINATION LIMIT`, or whose body they [cannot
+  read](#http-poll-response-bodies), class `LIMIT` or `CODEC`, operation `poll`
 - a message the ingestor cannot admit: an event timestamp it cannot use, or a metadata value its
   connector hands over that no field of its declared type can hold, class `VALIDATION` and
   operation `admit`
@@ -684,16 +687,18 @@ batch that costs more than a clause's `BURST` is answered `processing_failed` wi
 The ingestor's own arms read the `error` scope, the refused payload's `metadata.<field>` values
 and, where the entity has headers, `read_header` and the other header functions. `error.payload`
 holds the bytes its codec refused (the failing value of a payload read value by value, as [When
-The Codec Refuses A Payload](#when-the-codec-refuses-a-payload) describes) or of a payload its
-`RATE LIMIT` refused, and is null for every other
+The Codec Refuses A Payload](#when-the-codec-refuses-a-payload) describes), those of a payload its
+`RATE LIMIT` refused, or the body of an HTTP poll's answer its `ON RESPONSE` arms
+[refuse](#http-poll-responses) or [cannot read](#http-poll-response-bodies), and is null for every other
 error, for a `CLIENT PRODUCER` batch and for a message a paced poll's connector could not decode.
 It is an optional, `SENSITIVE` `BYTES` value, so an arm stores it into an optional `SENSITIVE`
 field, or leaks it explicitly with `leak_sensitive(...)`; the registry refuses any other
 assignment. Nervix copies a refused payload's bytes only while one of the ingestor's own arms reads
 `error.payload`. An arm may read `input` only when its class covers no error that arrives without a
 row: `CREATE` and `ALTER` refuse an arm that reads `input` when its class covers `CODEC`, `LIMIT`
-while the ingestor writes a `RATE LIMIT`, or `EVALUATION` while one of its clauses has an
-`OF <measure>`. What the arms send goes to an unparametrized relay, at once, since the list belongs
+while the ingestor writes a `RATE LIMIT` or its `ON RESPONSE` arms test a body, `EVALUATION` while
+one of its clauses has an `OF <measure>`, or `REFUSED` or `DESTINATION LIMIT` while an `ON RESPONSE`
+arm refuses an answer as that. What the arms send goes to an unparametrized relay, at once, since the list belongs
 to no route and to no route's `FLUSH`.
 
 ```plexus
@@ -1159,8 +1164,9 @@ from it. Each value is a positive whole number of milliseconds.
 `connect_timeout_ms`, and allow 30 seconds when it is left out. A `WEBSOCKETS` client also reads
 `idle_timeout_ms`: where it is left out, three `ping_interval_ms` intervals bound the silence, or 30
 seconds without configured pings; see [`WEBSOCKETS CONNECTION`](#websockets-connection). An `HTTP`
-client's `idle_timeout_ms` bounds each silence of an answer an `HTTP REQUEST` ingestor reads value
-by value, which requires it; see [`HTTP CLIENT`](#http-client). A `ZEROMQ PULL` ingestor reads
+client's `idle_timeout_ms` bounds each silence of a response body, and an `HTTP REQUEST` ingestor
+that reads its answers value by value requires it; see [`HTTP CLIENT`](#http-client). A `ZEROMQ PULL`
+ingestor reads
 none of these keys, so nothing bounds its connection; see [ZeroMQ](#zeromq). A `RABBITMQ` client's
 deadline covers resolving the broker, the address attempts, TLS, the AMQP handshake, opening the
 ingestor's channel, setting its prefetch window and starting its consumer. A request or connection
@@ -1325,9 +1331,10 @@ One batch is one ingestor acknowledgement unit. It has exactly one terminal outc
 
 Transport receipt is never an outcome. A batch completes under the normal acknowledgement rules: a
 row a filter drops is resolved; a detached boundary resolves where it detaches; and an
-acknowledging emitter resolves its rows at its own success boundary, such as the complete response
-headers of an HTTP emitter. The defects of an invalid batch are `malformed`, `unexpected message`,
-`compressed`, `schema mismatch`, `not one batch`, `too many rows`, `too large`, and `invalid data`.
+acknowledging emitter resolves its rows at its own success boundary, such as an answer an HTTP
+emitter's `ON RESPONSE` arms call `OK`. The defects of an invalid batch are `malformed`,
+`unexpected message`, `compressed`, `schema mismatch`, `not one batch`, `too many rows`,
+`too large`, and `invalid data`.
 
 A row that fails on a route of an admitted batch is handled by that route's error arms exactly as
 for any other ingestor: an arm that ends normally acknowledges it, once every record it sends is
@@ -1473,7 +1480,7 @@ CREATE HTTP REQUEST INGESTOR <name>
   (METHOD 'GET')
   [HEADERS { 'accept' = 'application/json' }]
   [MAX BODY SIZE 1MiB]
-  (ON RESPONSE 2xx OK ON RESPONSE ANY RETRY)
+  (ON RESPONSE 2xx OK ON RESPONSE ANY RETRY | RESPONSE FORMAT JSON ON RESPONSE 200 WHERE JAQ '.ok == false' REFUSED CODE JAQ '.error' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY)
   (EVERY 1s)
   MODE <mode>
   ON QUIESCE <quiesce>
@@ -1488,7 +1495,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Reference | HTTP client |
 | Locator and validation rule | Not offered: The client's endpoint URL names the polled resource, its path and query included, so this body has no separate external-name locator. |
 | Modes (complete bodies after MODE) | NO ACK |
-| Options in statement order | `METHOD 'GET'` (string literal); required<br>`HEADERS { 'accept' = 'application/json' }` (named string literals or client secrets); optional; omitted when unset<br>`MAX BODY SIZE 1MiB` (byte size); optional; default 16MiB<br>`ON RESPONSE 2xx OK ON RESPONSE ANY RETRY` (ordered status arms ending with ANY); required<br>`EVERY 1s` (duration); required |
+| Options in statement order | `METHOD 'GET'` (string literal); required<br>`HEADERS { 'accept' = 'application/json' }` (named string literals or client secrets); optional; omitted when unset<br>`MAX BODY SIZE 1MiB` (byte size); optional; default 16MiB<br>`ON RESPONSE 2xx OK ON RESPONSE ANY RETRY` (ordered status arms ending with ANY); `RESPONSE FORMAT JSON ON RESPONSE 200 WHERE JAQ '.ok == false' REFUSED CODE JAQ '.error' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY` (how a body is read, then ordered arms ending with ANY, some testing the body); required<br>`EVERY 1s` (duration); required |
 | Headers | `read_header`, `read_headers`; `repeats_by_name`, lowercase names: every value of a name, together and in the order written; the order of different names is not declared; a name is recorded in ASCII lowercase, so names that differ only in letter case are one name |
 | Connector events | None declared. |
 | Instancing | single |
@@ -1503,8 +1510,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | External outcomes | statement: the statement's arms name the outcome of every answer, in written order, the last arm every answer the others do not name; the entity declares no outcome of its own |
-| Buffers | response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>the response body, with a codec that reads it whole: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again<br>one value of the response body and the bytes the transport delivered after it, with a codec that reads it value by value: set by MAX BODY SIZE; when exceeded, ends the payload at that value as a decode rejection; the values before it stay sent and nothing after it is read<br>the body of an answer the ON RESPONSE arms refuse, read whole for its error's payload, with either codec: set by MAX BODY SIZE; when exceeded, the error reaches its arms without a payload<br>response bodies retained during a BUFFER pause, per node and ingestor, a body read value by value read whole while it fits: set by ON QUIESCE BUFFER MAX SIZE; when full, drops and counts what does not fit |
-| Network waits | a request and the redirects it follows: name resolution, connection, TLS and each response, up to the final response's head with a codec that reads the body value by value, and the whole body with one that reads it whole: `timeout_ms`; required<br>each next bytes of a body read value by value, not counting time Nervix is not reading: `idle_timeout_ms`; required |
+| Buffers | response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>the response body, with a codec that reads it whole: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again<br>the response body, read whole for either codec where the ON RESPONSE arms test it with WHERE JAQ: set by MAX BODY SIZE; when exceeded, refuses the record or the poll it answers with a limit error<br>one value of the response body and the bytes the transport delivered after it, with a codec that reads it value by value: set by MAX BODY SIZE; when exceeded, ends the payload at that value as a decode rejection; the values before it stay sent and nothing after it is read<br>the body of an answer the ON RESPONSE arms refuse, read whole for its error's payload, with either codec: set by MAX BODY SIZE; when exceeded, the error reaches its arms without a payload<br>response bodies retained during a BUFFER pause, per node and ingestor, a body read value by value read whole while it fits: set by ON QUIESCE BUFFER MAX SIZE; when full, drops and counts what does not fit |
+| Network waits | a request and the redirects it follows: name resolution, connection, TLS and each response, up to the final response's head with a codec that reads the body value by value, and the whole body with one that reads it whole: `timeout_ms`; required<br>each next bytes of a body read value by value, not counting time Nervix is not reading: `idle_timeout_ms`; required<br>each next bytes of a body read whole: `idle_timeout_ms`; when omitted, what is left of timeout_ms bounds it |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused.<br>Redirects and proxies require the client's explicit opt-in. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER idle_timeout_ms` |
 
@@ -1583,7 +1590,9 @@ Each poll sends one request, which the statement's options and its client descri
 - `MAX BODY SIZE <bytes>` bounds the response body; see
   [HTTP Polling Response Bound](#http-polling-response-bound).
 - `ON RESPONSE <status>, … <outcome>` arms, ending with `ON RESPONSE ANY <outcome>`, are required
-  and say what each answer means; see [HTTP Poll Responses](#http-poll-responses).
+  and say what each answer means; see [HTTP Poll Responses](#http-poll-responses). With
+  `RESPONSE FORMAT <format>` before them, an arm can test the answer's body; see
+  [HTTP Poll Response Bodies](#http-poll-response-bodies).
 - `EVERY <duration>` is required and sets the cadence; see
   [HTTP Polling Cadence](#http-polling-cadence).
 
@@ -1608,7 +1617,7 @@ holds it; see [Backup And Restore](backup-and-restore.md).
 or cadence alone with `SET CLIENT`, `SET METHOD`, `SET|DROP HEADERS`, `SET|DROP MAX BODY SIZE`,
 `SET ON RESPONSE … ON RESPONSE ANY …` or `SET EVERY`, or all of them together with
 `SET FROM <complete body>`, and the next poll sends the new request. `SET ON RESPONSE` restates the
-whole list of arms.
+whole list of arms, with `RESPONSE FORMAT` before it where an arm tests the body.
 
 #### HTTP Poll Responses
 
@@ -1632,7 +1641,7 @@ arms as written.
 | --- | --- |
 | `OK` | Delivers the response body as one payload, which the ingestor's codec decodes, whatever the status: an answer the arms call `OK` is data. A `204 No Content` has no body and delivers nothing. The poll succeeded. |
 | `RETRY` | Fails the poll as a transient failure; see [When An HTTP Poll Fails](#when-an-http-poll-fails). The next poll runs at the next due instant, sooner or later as one valid `Retry-After` asks. |
-| `MISCONFIGURED` | Fails the poll as a wrong setup: `DESCRIBE INGESTOR` shows it on its `misconfigured:` line and the next polls wait the ingestor's slowest reconnect backoff, whatever `Retry-After` asks, until a poll succeeds. |
+| `MISCONFIGURED` | Fails the poll as a wrong setup: `DESCRIBE INGESTOR` shows it on its `misconfigured:` line, and the ingestor waits on its [retry cadence](#retry-cadence), longer after each further failure, before it polls at the next due instant, whatever `Retry-After` asks. |
 | `REFUSED` or `REFUSED AS DESTINATION LIMIT` | Raises an error of the class `refused` or `destination_limit` on the ingestor itself, for its own error arms, and takes in nothing; the next poll runs at the next due instant. |
 
 The error of a refused poll has the operation `poll`, a message such as
@@ -1647,6 +1656,9 @@ arm writes it aside like any other error of the ingestor's own:
 ON REJECTED ERROR SEND TO refused_polls
   SET status = error.external_code, body = leak_sensitive(error.payload)
 ```
+
+Such an error never comes with a row of the ingestor's schema, so `CREATE` and `ALTER` refuse an arm
+of the ingestor's own that can receive it and reads `input`.
 
 Only a final response reaches the arms. A request that could not be sent, its TLS handshake
 included, a response head that did not arrive and a body that failed fail the poll as transient
@@ -1669,6 +1681,44 @@ A response whose `content-encoding` is exactly `gzip`, `deflate` or `br` is deco
 Nervix reads it, and its `content-encoding` and `content-length` fields are removed, so the payload
 is the decompressed body and `read_header` reads neither field. A response in any other encoding,
 or in several, arrives as it was sent, with those fields.
+
+#### HTTP Poll Response Bodies
+
+Some services answer `200` to every request and report a failure in the body. Without a rule for it,
+such a report would be decoded as data. An arm can test the body with a JAQ program, and take the
+service's own error code from it:
+
+```plexus,ignore
+RESPONSE FORMAT JSON
+ON RESPONSE 200 WHERE JAQ '.status == "busy"' RETRY
+ON RESPONSE 200 WHERE JAQ '.error' REFUSED CODE JAQ '.error.code'
+ON RESPONSE 2xx OK
+ON RESPONSE ANY RETRY
+```
+
+`RESPONSE FORMAT`, `WHERE JAQ` and `CODE JAQ` mean what they do for an HTTP emitter, whose
+[HTTP response bodies](emitters.md#http-response-bodies) section describes them, the values a matcher
+accepts and the codes a program can give. `RESPONSE FORMAT` is written between `MAX BODY SIZE` and the
+arms, and is required exactly when an arm has a condition. A polling ingestor writes no
+`MAX RESPONSE SIZE`: its `MAX BODY SIZE` bounds every body it reads.
+
+With such an arm, the poll reads the whole body before any arm decides and before any of it is
+decoded, and an answer the arms call `OK` is then decoded from the body already read. So a codec that
+otherwise reads an answer value by value reads it whole here: `MAX BODY SIZE` bounds the whole answer,
+the client needs no `idle_timeout_ms`, and a route can read `payload.bytes`.
+
+| The answer carries | What the poll does |
+| --- | --- |
+| A body larger than `MAX BODY SIZE` | Raises a `limit` error on the ingestor's own arms, without a payload, whichever arm would have accepted the answer. |
+| A body that is not one value of `RESPONSE FORMAT`, when an arm tests it | Raises a `codec` error on the ingestor's own arms, with the body as `error.payload`. |
+| No body at all | Gives the programs `null`, or with `RAW` an empty string. |
+| A body that breaks off, or outlasts `timeout_ms` or `idle_timeout_ms` | Fails the poll as a transient failure. |
+
+Both errors have the operation `poll`, the status as `error.external_code` and a message such as
+`refused poll: the HTTP ingestor cannot read the answer its arms judge: HTTP ingestor response exceeds
+MAX BODY SIZE 1MiB`. The next poll runs at the next due instant. A code an arm takes from the body for
+`RETRY` or `MISCONFIGURED` is shown with the status, such as `HTTP ingestor returned status 200 OK and
+code 'maintenance'`.
 
 #### HTTP Polling Cadence
 
@@ -1703,11 +1753,11 @@ that reads as none, defers nothing.
 | What the poll met | `<failure>` |
 | --- | --- |
 | A status the arms call `RETRY` or `MISCONFIGURED`, a redirect the client does not follow included | `HTTP ingestor returned status 503 Service Unavailable` |
-| A response above `MAX BODY SIZE`, with a codec that reads the body whole | `HTTP ingestor response exceeds MAX BODY SIZE 1MiB` |
+| A response above `MAX BODY SIZE`, with a codec that reads the body whole and no arm that [tests it](#http-poll-response-bodies) | `HTTP ingestor response exceeds MAX BODY SIZE 1MiB` |
 | A request that could not be sent: a name that did not resolve, a connection or TLS session that failed, or a response head that did not arrive within `timeout_ms` | `failed to send HTTP ingestor request: error sending request`, then the transport's causes, such as `client error (Connect): dns error: error resolving DNS: resolving 'api.example.com' failed: the name does not exist`, `client error (Connect): tcp connect error: Connection refused (os error 111)` or `operation timed out` |
 | With a codec that reads the body value by value, a final response head that did not arrive within `timeout_ms` | `failed to send HTTP ingestor request`, then `receiving the final response head did not finish within timeout_ms 5s` |
-| A response body that ended early or outlasted `timeout_ms`, with a codec that reads it whole | `failed to read HTTP ingestor response body`, then the transport's causes, such as `error decoding response body: request or response body error: operation timed out` |
-| A response body read value by value that ended early, or sent nothing for `idle_timeout_ms` while Nervix waited for it | `failed to read HTTP ingestor response body`, then the transport's causes or `waiting for the next bytes of the response body did not finish within idle_timeout_ms 1s` |
+| A response body that ended early, or, read whole, outlasted `timeout_ms` | `failed to read HTTP ingestor response body`, then the transport's causes, such as `error decoding response body: request or response body error: operation timed out` |
+| A response body that sent nothing for the client's `idle_timeout_ms` while Nervix waited for it | `failed to read HTTP ingestor response body`, then `waiting for the next bytes of the response body did not finish within idle_timeout_ms 1s` |
 
 An answer read value by value that fails this way keeps what was decoded before the failure: those
 messages were already sent on.
@@ -1723,25 +1773,26 @@ response body; a statement that leaves it out sets `16MiB`. The size is a whole 
 than zero followed by `B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`, `TB` or `TiB`, and `SHOW CREATE`
 renders it in the unit it was written in. The bound counts the body Nervix reads, after the
 decompression above, so it limits the payload rather than the size of its transfer. What it bounds
-depends on the codec:
+depends on the codec and the arms:
 
-- A codec that reads the body whole bounds the whole response. A response whose `content-length`
-  announces more than the bound fails before its body is read, and one whose body exceeds the bound
-  fails when it does.
-- A codec that reads the body value by value bounds each value: the bytes of one JSON value or CBOR
-  data item, without the space between values. An answer may be far longer than the bound, or never
-  end. A value larger than the bound ends the answer there as a decode rejection, such as
+- A codec that reads the body whole, or an arm that [tests it](#http-poll-response-bodies), bounds the
+  whole response. A response whose `content-length` announces more than the bound fails before its
+  body is read, and one whose body exceeds the bound fails when it does.
+- A codec that reads the body value by value, with no arm that tests it, bounds each value: the bytes
+  of one JSON value or CBOR data item, without the space between values. An answer may be far longer
+  than the bound, or never end. A value larger than the bound ends the answer there as a decode
+  rejection, such as
   `codec 'tenant_event_codec' read a value larger than MAX BODY SIZE 64KiB (input value 2)`, which
   the ingestor's own error arms handle, as they do any
   [payload its codec refuses](#when-the-codec-refuses-a-payload). Nervix holds no more of the
   answer than one value and the bytes that arrived with its last part.
 
-`DESCRIBE INGESTOR` prints the bound in effect, whether the statement wrote it or not, in
-`options: METHOD 'GET' MAX BODY SIZE 16MiB EVERY 1s`, and says what it bounds on its `body:` line:
-`body: read whole, MAX BODY SIZE 16MiB for the whole response` or
-`body: read value by value, MAX BODY SIZE 16MiB for each value`. `DROP MAX BODY SIZE` restores
-that bound, and so does a `SET FROM` whose new body leaves `MAX BODY SIZE` out, because it replaces
-the whole body.
+`DESCRIBE INGESTOR` prints the bound in effect, whether the statement wrote it or not, among its
+options, such as `options: METHOD 'GET' MAX BODY SIZE 16MiB ON RESPONSE 2xx OK ON RESPONSE ANY RETRY
+EVERY 1s`, and says what it bounds on its `body:` line: `body: read whole, MAX BODY SIZE 16MiB for
+the whole response` or `body: read value by value, MAX BODY SIZE 16MiB for each value`. `DROP MAX
+BODY SIZE` restores that bound, and so does a `SET FROM` whose new body leaves `MAX BODY SIZE` out,
+because it replaces the whole body.
 
 #### HTTP Polling Intake And Quiesce
 
@@ -1788,8 +1839,8 @@ ingestors and `HTTP REQUEST` emitters, and each key means the same for both:
 | Key | Required | Value |
 | --- | --- | --- |
 | `endpoint` | Yes | An `http` or `https` URL with a host. A poll is sent to it as written, its path and query included. An [HTTP emitter](emitters.md#http-request-configuration) requires an origin, a scheme, host and optional port with no user information, path beyond `/`, query or fragment, beneath which the emitter's `PATH` names the target of every request. |
-| `timeout_ms` | Yes | A positive whole number of milliseconds that bounds one request and the redirects it follows, as [Client Deadlines](#client-deadlines) defines. For a poll whose codec reads the body whole it covers name resolution, connection setup, TLS, the request and the whole response body; for one whose codec reads the body value by value, and for an emitted request, everything up to the complete final response headers. |
-| `idle_timeout_ms` | For value by value | A positive whole number of milliseconds that bounds each silence of an answer a polling ingestor reads value by value: how long the body may send nothing while Nervix waits for its next bytes, as [Client Deadlines](#client-deadlines) defines. Time Nervix spends not reading, while its graph takes the answer's messages, does not count. An `HTTP REQUEST` ingestor whose codec reads its answers value by value requires it, and `CREATE` and `ALTER` refuse one whose client leaves it out, naming the client and the codec, as in `client 'feed' does not set idle_timeout_ms`. Other ingestors and emitters do not read it. |
+| `timeout_ms` | Yes | A positive whole number of milliseconds that bounds one request and the redirects it follows, as [Client Deadlines](#client-deadlines) defines. For a poll that reads the body whole it covers name resolution, connection setup, TLS, the request and the whole response body; for one that reads it value by value, and for an emitted request, everything up to the complete final response headers. An emitted request whose answer's body the arms [test](emitters.md#http-response-bodies) ends with that body. |
+| `idle_timeout_ms` | For value by value | A positive whole number of milliseconds that bounds each silence of a response body Nervix reads: how long it may send nothing while Nervix waits for its next bytes, as [Client Deadlines](#client-deadlines) defines. Time Nervix spends not reading, while its graph takes the answer's messages, does not count. An `HTTP REQUEST` ingestor that reads its answers value by value requires it, and `CREATE` and `ALTER` refuse one whose client leaves it out, naming the client and the codec, as in `client 'feed' does not set idle_timeout_ms`. Every other ingestor and emitter that reads a body is also bounded by `timeout_ms`, so for them it only ends a silent body sooner. |
 | `follow_redirects` | No | `true` follows a redirect to the client's own origin; `false`, or leaving the key out, makes a redirect the response. See [HTTP client transport](emitters.md#http-client-transport). |
 | `proxy` | No | An `http` or `https` URL with a host, naming the proxy that every request of the client goes through. User information in it is sent to the proxy alone, as `Basic` proxy credentials. |
 | `http2_stream_window_bytes` | No, `2097152` | The HTTP/2 receive window of each response: how many bytes of one response the server may send before Nervix reads them. A whole number from 1 to 2147483647. HTTP/1.1 connections do not read it. |
@@ -1873,8 +1924,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Acknowledgement confirmation | answered |
 | External outcomes | `SASL_AUTHENTICATION_FAILED`: misconfigured<br>`_AUTHENTICATION`: misconfigured<br>`UNSUPPORTED_SASL_MECHANISM`: misconfigured<br>`ILLEGAL_SASL_STATE`: misconfigured<br>`TOPIC_AUTHORIZATION_FAILED`: misconfigured<br>`GROUP_AUTHORIZATION_FAILED`: misconfigured<br>`CLUSTER_AUTHORIZATION_FAILED`: misconfigured<br>`TRANSACTIONAL_ID_AUTHORIZATION_FAILED`: misconfigured<br>`DELEGATION_TOKEN_AUTHORIZATION_FAILED`: misconfigured<br>`UNKNOWN_TOPIC_OR_PART`: misconfigured<br>`UNKNOWN_TOPIC_ID`: misconfigured<br>`_UNKNOWN_TOPIC`: misconfigured<br>`_UNKNOWN_PARTITION`: misconfigured |
 | Buffers | an inherited consumer group's unadmitted native partition position: at most 1 position per inherited group reader; when full, holds back what fills it<br>a read failure report after a gathered prefix: at most 1 report per ingestor instance; when full, holds back what fills it<br>messages librdkafka prefetches for one consumer across its partitions: queued.max.messages.kbytes (default 65536 KiB of 1000 bytes) and queued.min.messages per partition (default 100000); a fetch sent below the bound can overshoot it by one fetch response per broker, each at most fetch.max.bytes, which librdkafka derives as the queue bound capped at 52428800 and raised to message.max.bytes unless set: set by queued.max.messages.kbytes; when full, holds back what fills it<br>a consumer-group rebalance taken from the driver before its native reply: at most 1 partition list per Kafka consumer; when full, holds back what fills it<br>admitted synchronous control jobs waiting for or holding a connector worker: at most 2 jobs per Kafka client; when full, holds back what fills it |
-| Network waits | connector admission and local TLS file reads during client creation: unbounded<br>librdkafka threads initializing during client creation: driver default, 60 s for the driver's threads to start<br>name resolution: unbounded<br>connection setup: TCP, TLS and SASL: driver default, socket.connection.setup.timeout.ms, 30 s<br>a fetch: driver default, socket.timeout.ms, 60 s<br>a consumer-group offset commit: fixed 30s<br>metadata, partition inspection, offset lookups, watermarks and seeks including executor admission: driver default, socket.timeout.ms, 60 s per control job<br>subscribe, assign, pause, resume fetches and unsubscribe: unbounded<br>taking up or giving up a consumer-group assignment, including connector admission: unbounded<br>destroying a consumer that joined its group, for its LeaveGroup answer: driver default, 5 s per LeaveGroup request |
-| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor supplies group.id, auto.offset.reset and enable.auto.commit, and disables enable.partition.eof. The client may set allow.auto.create.topics; otherwise librdkafka's consumer default is false.<br>librdkafka uses reconnect.backoff.ms (100 ms) and reconnect.backoff.max.ms (10 s) to schedule its own broker reconnects. The host's retry policy paces its next call.<br>An inherited consumer-group reader disables automatic offset storage and stores only positions in its committed external partition set. It pauses and rewinds an unadmitted partition through connector control execution, retaining its position until that work finishes. The broker confirms that exact unread starting offset before the reader can retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader after a topology commit admits the partition.<br>Connector control execution uses the node's connector semaphore. librdkafka sends a commit again by itself while the group has no reachable coordinator, and a commit still unanswered after its caller's 30 s deadline retains its worker and the ingestor's one in-flight commit until the native call ends. Native subscribe, assign, pause, resume and unsubscribe from explicit control calls have no cancellable deadline; their caller waits socket.timeout.ms at most. A group rebalance yields its poll until the connector worker finishes the native assignment or revocation, with no separate timer and no new fetch in between.<br>While the host holds the loop, during a read allowance hold or while a payload waits for a data-path permit, a consumer-group ingestor services its group from half of max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes a waiting reader: it pauses fetching and polls through the same control turn. Each job polls once. The driver can discard its own prefetched copies; the next admitted read resumes from its unread position. No record buffer is added.<br>A consumer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s LeaveGroup timeout.<br>A fetch response is at most receive.message.max.bytes, which librdkafka derives as fetch.max.bytes + 512 and at least 100000000 unless set; a larger response fails the broker connection, which librdkafka reconnects. |
+| Network waits | connector admission and local TLS file reads during client creation: unbounded<br>librdkafka threads initializing during client creation: driver default, 60 s for the driver's threads to start<br>name resolution: unbounded<br>connection setup: TCP, TLS and SASL: driver default, socket.connection.setup.timeout.ms, 30 s<br>a fetch: driver default, socket.timeout.ms, 60 s<br>a consumer-group offset commit: fixed 30s<br>the driver giving up a commit whose deadline passed, or the last commit of a consumer it closes in MODE NO ACK: driver default, session.timeout.ms, 45 s, while it finds no coordinator, and socket.timeout.ms, 60 s, for each of at most 3 attempts to send the commit and have it answered<br>metadata, partition inspection, offset lookups, watermarks and seeks including executor admission: driver default, socket.timeout.ms, 60 s per control job<br>subscribe, assign, pause, resume fetches and unsubscribe: unbounded<br>taking up or giving up a consumer-group assignment, including connector admission: unbounded<br>destroying a consumer that joined its group, for its LeaveGroup answer: driver default, 5 s per LeaveGroup request |
+| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor supplies group.id, auto.offset.reset and enable.auto.commit, and disables enable.partition.eof. The client may set allow.auto.create.topics; otherwise librdkafka's consumer default is false.<br>librdkafka uses reconnect.backoff.ms (100 ms) and reconnect.backoff.max.ms (10 s) to schedule its own broker reconnects. The host's retry policy paces its next call.<br>An inherited consumer-group reader disables automatic offset storage and stores only positions in its committed external partition set. It pauses and rewinds an unadmitted partition through connector control execution, retaining its position until that work finishes. The broker confirms that exact unread starting offset before the reader can retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader after a topology commit admits the partition.<br>Connector control execution uses the node's connector semaphore. librdkafka sends a commit again by itself once the group has a reachable coordinator, and a commit still unanswered after its caller's 30 s deadline retains its worker and the ingestor's one in-flight commit until librdkafka ends it. Native subscribe, assign, pause, resume and unsubscribe from explicit control calls have no cancellable deadline; their caller waits socket.timeout.ms at most. A group rebalance yields its poll until the connector worker finishes the native assignment or revocation, with no separate timer and no new fetch in between.<br>While the host holds the loop, during a read allowance hold or while a payload waits for a data-path permit, a consumer-group ingestor services its group from half of max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes a waiting reader: it pauses fetching and polls through the same control turn. Each job polls once. The driver can discard its own prefetched copies; the next admitted read resumes from its unread position. No record buffer is added.<br>A consumer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s LeaveGroup timeout.<br>A fetch response is at most receive.message.max.bytes, which librdkafka derives as fetch.max.bytes + 512 and at least 100000000 unless set; a larger response fails the broker connection, which librdkafka reconnects. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#kafka-topic-ingest).
@@ -2066,9 +2117,11 @@ That costs one commit round trip per batch, which `ACK PARALLEL` spreads over ev
 batch. When a commit fails, `DESCRIBE INGESTOR` shows the outcome. A setup refusal, such as denied
 access to the consumer group, appears as `misconfigured`. A commit the broker has not answered
 within thirty seconds appears as a transient error. After a failed commit the ingestor reads the
-batch again, so its output can repeat. The status clears once a later commit is answered. A
-graceful stop's save and an ownership move wait for the answer to every commit of the work they
-drain, the move within its entity gate deadline.
+batch again, so its output can repeat. The status clears once a later commit is answered. A broker
+restart does not by itself fail a commit that was on its way: the ingestor's client finds the
+group's coordinator again and sends the commit once more. Only an outage that leaves it no time for
+that within the thirty seconds does. A graceful stop's save and an ownership move wait for the
+answer to every commit of the work they drain, the move within its entity gate deadline.
 
 Under `OFFSET BY CONSUMER GROUP`, a consumer that stops heartbeating without leaving its group,
 because its node was killed, paused or cut off from the broker, keeps its partitions until the group
@@ -2079,9 +2132,10 @@ partitions, and records flow again, only after that expiry. A graceful stop or a
 leaves the group first, so its partitions move without that wait. `OFFSET BY DOMAIN` assigns
 partitions through the domain schedule and waits for no group session.
 
-Stopping or dropping a Kafka ingestor returns without waiting for its consumers to be destroyed.
-The node destroys each one in a blocking call behind its connector semaphore, where a consumer that joined its group
-waits up to five seconds for the coordinator to answer its LeaveGroup request; see
+Stopping or dropping a Kafka ingestor returns without waiting for its consumers to be destroyed. The
+node destroys each one in a blocking call behind its connector semaphore, where a consumer that
+joined its group waits up to five seconds for the coordinator to answer its LeaveGroup request,
+under `OFFSET BY CONSUMER GROUP` in `MODE NO ACK` after it committed what it has read once more; see
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement).
 
 Under `OFFSET BY CONSUMER GROUP`, `MODE NO ACK` is the consumer's auto-commit: the consumer

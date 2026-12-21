@@ -1500,8 +1500,9 @@ classes](./errors-and-diagnostics.md#the-message-error-record), `error.node` and
 name the node that failed, and `error.external_code`, when an outside system refused the row with a
 code of its own such as a PostgreSQL SQLSTATE, holds that code and is null otherwise.
 `error.payload`, an optional `SENSITIVE` `BYTES` value, holds the bytes a transport payload's codec
-refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT`
-refused, which only an ingestor's own arms receive, and is null otherwise;
+refused (the value that failed, for a payload read value by value), those of a payload its `RATE
+LIMIT` refused, or the body of an HTTP poll's answer its `ON RESPONSE` arms refuse or cannot read,
+which only an ingestor's own arms receive, and is null otherwise;
 see [Errors Before The Routes](ingestors.md#errors-before-the-routes).
 `error.retry_after` is an optional `DURATION`; a `THROTTLED` rate-limit error fills it with the
 allowance engine's wait for that payload's cost. Its `error.operation_index` names the limiting
