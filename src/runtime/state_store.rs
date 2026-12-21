@@ -737,7 +737,7 @@ pub(in crate::runtime) enum StateIdentityError {
         .identifier.as_str(),
         .domain.as_str()
     )]
-    SchemaFingerprintUnpublished {
+    SchemaFingerprint {
         domain: DomainName,
         kind: ModelKind,
         identifier: ModelName,
@@ -748,7 +748,7 @@ pub(in crate::runtime) enum StateIdentityError {
         .identifier.as_str(),
         .domain.as_str()
     )]
-    GenerationUnpublished {
+    GuestGeneration {
         domain: DomainName,
         kind: ModelKind,
         identifier: ModelName,
@@ -759,7 +759,7 @@ pub(in crate::runtime) enum StateIdentityError {
         .identifier.as_str(),
         .domain.as_str()
     )]
-    CheckpointLineageUnpublished {
+    CheckpointLineage {
         domain: DomainName,
         kind: ModelKind,
         identifier: ModelName,

@@ -1576,30 +1576,26 @@ impl Runtime {
                     .assignment_for_unit(&node)
                     .and_then(|slot| slot.load_full());
                 let Some(assignment) = assignment else {
-                    return Err(Report::new(
-                        StateIdentityError::SchemaFingerprintUnpublished {
-                            domain: domain.clone(),
-                            kind,
-                            identifier,
-                        },
-                    ));
+                    return Err(Report::new(StateIdentityError::SchemaFingerprint {
+                        domain: domain.clone(),
+                        kind,
+                        identifier,
+                    }));
                 };
                 let branch = branch_key.as_ref().map(BranchKey::fingerprint);
                 let Some(state) = assignment.identity.state_of(state, branch.as_ref()) else {
-                    return Err(Report::new(StateIdentityError::GenerationUnpublished {
+                    return Err(Report::new(StateIdentityError::GuestGeneration {
                         domain: domain.clone(),
                         kind,
                         identifier,
                     }));
                 };
                 if !cfg!(test) && assignment.checkpoint_lineage.raft_index() == 0 {
-                    return Err(Report::new(
-                        StateIdentityError::CheckpointLineageUnpublished {
-                            domain: domain.clone(),
-                            kind,
-                            identifier,
-                        },
-                    ));
+                    return Err(Report::new(StateIdentityError::CheckpointLineage {
+                        domain: domain.clone(),
+                        kind,
+                        identifier,
+                    }));
                 }
                 let lineage =
                     self.checkpoint_lineage_for_unit(&node, assignment.checkpoint_lineage);

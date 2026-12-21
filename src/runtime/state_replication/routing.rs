@@ -375,10 +375,10 @@ impl StateReplicationRouting {
     ) {
         let published = self.current.load_full();
         for route in published.routes.values() {
-            if let Some(state) = route.state.load_full() {
-                if let Some(lineage) = lineages.get(&route.placement.unit_ref()) {
-                    state.replication().set_lineage(*lineage);
-                }
+            if let Some(state) = route.state.load_full()
+                && let Some(lineage) = lineages.get(&route.placement.unit_ref())
+            {
+                state.replication().set_lineage(*lineage);
             }
         }
     }

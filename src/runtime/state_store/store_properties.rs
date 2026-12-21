@@ -604,14 +604,18 @@ fn bolero_checkpoint_owner_history_survives_publish_persist_crash_restore_and_ca
             let mut replica_persisted = None::<PersistedRuntimeStateEntry>;
             let mut late_former = None::<PersistedRuntimeStateEntry>;
 
-            for (step_number, step) in bytes.chunks_exact(2).enumerate() {
+            for (step_number, step) in bytes.as_chunks::<2>().0.iter().enumerate() {
                 match step[0] % 7 {
                     0 => {
                         let lsm = published.as_ref().map_or(1, |copy| copy.lsm + 1);
                         published = Some(PersistedRuntimeStateEntry {
                             lineage,
                             lsm,
-                            payload: vec![step[1], step_number as u8],
+                            payload: vec![
+                                step[1],
+                                u8::try_from(step_number)
+                                    .assured("at most 32 generated steps fit in u8"),
+                            ],
                         });
                     }
                     1 => {

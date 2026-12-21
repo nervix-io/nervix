@@ -2745,7 +2745,7 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
         let unpublished = place(state).expect_err("schema-bound state needs a published identity");
         assert!(matches!(
             unpublished.current_context(),
-            StateIdentityError::SchemaFingerprintUnpublished { .. }
+            StateIdentityError::SchemaFingerprint { .. }
         ));
     }
 
@@ -2762,7 +2762,7 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
         .expect_err("a graph publishes no guest-state generation");
     assert!(matches!(
         ungenerated.current_context(),
-        StateIdentityError::GenerationUnpublished { .. }
+        StateIdentityError::GuestGeneration { .. }
     ));
 
     runtime.install_schedule_state_identities(&ScheduledDomain::new(

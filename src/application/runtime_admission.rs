@@ -31,7 +31,7 @@ use tracing::{info, warn};
 use crate::{
     cluster::ClusterHandle,
     registry::InstalledSchedule,
-    runtime::{Runtime, RuntimeError},
+    runtime::{CommittedRuntimeFacts, Runtime, RuntimeError},
 };
 
 /// What this node's runtime applied of the committed schedule.
@@ -121,10 +121,12 @@ impl RuntimeAdmission {
             .apply_planned_cluster_state(
                 local_node_id,
                 state.revision,
-                &state.domains,
-                &state.domain_clock_authorities,
-                &state.mqtt_session_retirements,
-                &state.checkpoint_lineages,
+                CommittedRuntimeFacts {
+                    domains: &state.domains,
+                    domain_clock_authorities: &state.domain_clock_authorities,
+                    mqtt_session_retirements: &state.mqtt_session_retirements,
+                    checkpoint_lineages: &state.checkpoint_lineages,
+                },
                 &planned,
             )
             .await;
