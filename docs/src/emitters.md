@@ -1412,12 +1412,13 @@ the JSON text MySQL binds, a `BYTES` element is padded base64 text.
 `DROP EMITTER <emitter>` removes the emitter at once and waits for nothing it holds, a destination
 that is down or a retry included. Every node that runs it first takes it out of the relays it
 reads, so the relays' other consumers keep their pace, then ends it wherever it is, a publish on
-the wire included, and closes its transport without a finish. The records it had not delivered,
-buffered, waiting for a retry, cut off in an attempt or staged for a commit, are discarded, and the
-emitter's share of each is counted as done: a source whose record the relay's other consumers
-delivered hears it acknowledged. The answer reports them as undelivered records. The
-[connector contract](connector-contract.md) describes what the host does with each emitter's
-client.
+the wire included, and closes its transport without a finish. The records it had not delivered are
+discarded, wherever they are: held for a `REQUIRED WAIT`, waiting for the emitter's filter, route,
+ordering group or envelope to run or for one of its error arms, buffered, waiting for a retry, cut
+off in an attempt, given up or staged for a commit. The emitter's share of each is counted as done:
+a source whose record the relay's other consumers delivered hears it acknowledged. The answer
+reports them as undelivered records. The [connector contract](connector-contract.md) describes what
+the host does with each emitter's client.
 
 ## Altering emitters
 

@@ -341,12 +341,15 @@ impl StateReplicationRouting {
         target: &DomainNodeUnitRef,
         expected: Option<nervix_interconnect::RuntimeState>,
         bytes_per_branch: u64,
+        sessions: crate::metrics::InferencerSessionTotals,
         replicas: Vec<ClusterNodeName>,
     ) -> Result<nervix_models::InferencerStateSummary, Report<RuntimeObservationError>> {
         use nervix_models::{InferencerReplicaProgress, InferencerStateSummary};
         let mut summary = InferencerStateSummary {
             branches: 0,
             state_bytes: 0,
+            sessions: sessions.sessions,
+            session_bytes: sessions.bytes,
             published_revision: None,
             persisted_revision: None,
             replicas: replicas

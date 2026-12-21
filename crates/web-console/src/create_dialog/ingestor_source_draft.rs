@@ -405,7 +405,8 @@ impl IngestorEntityDraft {
 
     /// Whether the form offers `choice` of the option `keywords` opens beside the choices made so
     /// far. `INSTANCES PER TRANSPORT PARTITION` needs the choices its entity declares for it; every
-    /// other choice an option declares needs none.
+    /// other choice an option declares needs none. A count stays offered beside every choice, since
+    /// one instance needs none; a count above one is refused when the draft is built.
     pub(super) fn choice_enabled(&self, keywords: &str, choice: &str) -> bool {
         let Some(kind) = self.kind else {
             return false;
@@ -705,32 +706,34 @@ impl IngestorEntityDraft {
         } else {
             self.instances.trim()
         };
-        if value.eq_ignore_ascii_case(TRANSPORT_PARTITION_INSTANCES) {
-            // Only an entity whose transport keeps partitions offers this form, and only beside
-            // the choices it declares the form requires.
-            let declared = nervix_models::IngestorInstances::PerTransportPartition;
-            let Some(kind) = self.kind else {
-                return Err(Report::new(IngestorEntityDraftError::Instances));
-            };
-            let capability = kind.capabilities().instancing;
-            if !capability.permits(declared) {
-                return Err(Report::new(IngestorEntityDraftError::Instances));
-            }
-            for requirement in capability.requires(declared) {
-                if !self.requirement_met(requirement) {
-                    return Err(Report::new(
-                        IngestorEntityDraftError::InstancingRequirement {
-                            requirement: *requirement,
-                        },
-                    ));
-                }
-            }
-            return Ok(declared);
+        let declared = if value.eq_ignore_ascii_case(TRANSPORT_PARTITION_INSTANCES) {
+            nervix_models::IngestorInstances::PerTransportPartition
+        } else {
+            let count = value.parse::<NonZeroU64>().map_err(|cause| {
+                Report::new(cause).change_context(IngestorEntityDraftError::Instances)
+            })?;
+            nervix_models::IngestorInstances::Count(count)
+        };
+        // Only an entity whose transport keeps partitions offers the transport-partition form, and
+        // each form only beside the choices its entity declares the form requires.
+        let Some(kind) = self.kind else {
+            return Err(Report::new(IngestorEntityDraftError::Instances));
+        };
+        let capability = kind.capabilities().instancing;
+        if !capability.permits(declared) {
+            return Err(Report::new(IngestorEntityDraftError::Instances));
         }
-        let count = value.parse::<NonZeroU64>().map_err(|cause| {
-            Report::new(cause).change_context(IngestorEntityDraftError::Instances)
-        })?;
-        Ok(nervix_models::IngestorInstances::Count(count))
+        for requirement in capability.requires(declared) {
+            if !self.requirement_met(requirement) {
+                return Err(Report::new(
+                    IngestorEntityDraftError::InstancingRequirement {
+                        instances: declared,
+                        requirement: *requirement,
+                    },
+                ));
+            }
+        }
+        Ok(declared)
     }
 
     fn every(&self) -> error_stack::Result<DomainClockPeriod, IngestorEntityDraftError> {
@@ -1088,8 +1091,11 @@ pub(super) enum IngestorEntityDraftError {
     MqttQos,
     #[error("The selected mode requires {}", requirement.phrase())]
     OptionRequirement { requirement: ChoiceRequirement },
-    #[error("INSTANCES PER TRANSPORT PARTITION requires {}", requirement.phrase())]
-    InstancingRequirement { requirement: ChoiceRequirement },
+    #[error("INSTANCES {instances} requires {}", requirement.phrase())]
+    InstancingRequirement {
+        instances: nervix_models::IngestorInstances,
+        requirement: ChoiceRequirement,
+    },
     #[error("Choose an ON QUIESCE mode")]
     Quiesce,
     #[error("This ingestor cannot use the selected ON QUIESCE mode")]
@@ -1601,6 +1607,60 @@ mod tests {
         pulsar.choose_option("INSTANCES", super::TRANSPORT_PARTITION_INSTANCES);
         assert!(pulsar.choice_enabled("INSTANCES", super::TRANSPORT_PARTITION_INSTANCES));
         assert!(pulsar.build().is_ok());
+    }
+
+    /// A count above one makes instances that compete for the whole source, so the form refuses it
+    /// beside choices its entity does not accept for it, naming the requirement, and builds one
+    /// instance and the transport-partition form beside every choice. A Pulsar subscription that
+    /// more than one consumer reads takes any count; one that reads through one consumer takes one
+    /// instance or the transport-partition form, and the form keeps offering both choices.
+    #[test]
+    fn a_count_above_one_needs_the_choices_its_entity_requires() {
+        let three = NonZeroU64::MIN.saturating_add(2);
+        let mut pulsar = complete(IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic));
+        for kind in nervix_models::PulsarSubscriptionType::iter() {
+            pulsar.choose_option("TYPE", kind.keyword());
+            pulsar.choose_option("INSTANCES", "<count>");
+            pulsar.instances = "3".into();
+            assert!(pulsar.choice_enabled("INSTANCES", "<count>"));
+            assert!(pulsar.choice_enabled("INSTANCES", super::TRANSPORT_PARTITION_INSTANCES));
+            match kind {
+                nervix_models::PulsarSubscriptionType::Shared
+                | nervix_models::PulsarSubscriptionType::KeyShared => {
+                    let built = pulsar
+                        .build()
+                        .assured("a type more than one consumer reads takes any count");
+                    assert_eq!(
+                        built.instances(),
+                        Some(nervix_models::IngestorInstances::Count(three))
+                    );
+                }
+                nervix_models::PulsarSubscriptionType::Failover
+                | nervix_models::PulsarSubscriptionType::Exclusive => {
+                    let Err(refused) = pulsar.build() else {
+                        panic!("TYPE {kind} reads through one consumer, which refuses INSTANCES 3");
+                    };
+                    assert_eq!(
+                        refused.current_context().to_string(),
+                        "INSTANCES 3 requires TYPE SHARED or KEY_SHARED"
+                    );
+                }
+            }
+            pulsar.instances = "1".into();
+            let built = pulsar.build().assured("one instance fits every type");
+            assert_eq!(
+                built.instances(),
+                Some(nervix_models::IngestorInstances::ONE)
+            );
+            pulsar.choose_option("INSTANCES", super::TRANSPORT_PARTITION_INSTANCES);
+            let built = pulsar
+                .build()
+                .assured("the transport-partition form fits every type");
+            assert_eq!(
+                built.instances(),
+                Some(nervix_models::IngestorInstances::PerTransportPartition)
+            );
+        }
     }
 
     fn complete(kind: IngestorEntityKind) -> IngestorEntityDraft {
