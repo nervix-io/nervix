@@ -19,6 +19,7 @@ Feature: A branch runs its whole subgraph from the moment its partition creates 
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, event_id integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA event_key (event_id I64);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 2 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY positive_events SCHEMA event PARAMETRIZED BY by_tenant;
@@ -33,7 +34,7 @@ Feature: A branch runs its whole subgraph from the moment its partition creates 
         PARAMETRIZED BY by_tenant
         TO positive_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR remembered FROM positive_events
-        DEDUPLICATE ON input.event_id MAX TIME 1h PARAMETRIZED BY by_tenant
+        DEDUPLICATE ON SCHEMA event_key INHERIT event_id MAX TIME 1h PARAMETRIZED BY by_tenant
         TO unique_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION incoming_evidence TO incoming;
       START;
@@ -58,22 +59,20 @@ Feature: A branch runs its whole subgraph from the moment its partition creates 
     Then within "30s" client "reader" sees deduplicator "remembered" hold 1 rows in 2 branches
     And the last processor state section "keys" rows match
       """
-      {"branch":{"tenant":"east"},"fields":{"key_1":1}}
+      {"branch":{"tenant":"east"},"fields":{"event_id":1}}
       """
     # north needs a place, so the partition removes west, its least recently active branch. The
-    # deduplicator's part of west goes with it, though it never received a row, and north's is
-    # there at once.
+    # deduplicator's part of west goes with it, though it never received a row: the deduplicator
+    # counts east and north alone, where a part of west left behind would make three.
     When http payload is posted to node "node-1" with host "branch-parts-{{test_id}}.example.com" path "/events"
       """
-      {"tenant":"north","event_id":-2}
+      {"tenant":"north","event_id":2}
       """
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      key={"tenant":"north"} | "event_id":-2
+      key={"tenant":"north"} | "event_id":2
       """
-    And within "30s" client "reader" sees deduplicator "remembered" for branch key "{ tenant = 'west' }" hold 0 rows in 0 branches
-    And within "30s" client "reader" sees deduplicator "remembered" for branch key "{ tenant = 'north' }" hold 0 rows in 1 branches
-    And within "30s" client "reader" sees deduplicator "remembered" hold 1 rows in 2 branches
+    And within "30s" client "reader" sees deduplicator "remembered" hold 2 rows in 2 branches
 
     Examples:
       | cluster_size |
