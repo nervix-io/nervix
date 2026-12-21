@@ -14,7 +14,7 @@
     )
 )]
 
-use std::{fs::File, net::IpAddr, path::Path};
+use std::{net::IpAddr, path::Path};
 
 use error_stack::Report;
 use hickory_resolver::{
@@ -38,18 +38,15 @@ pub(crate) struct HostsTable {
 }
 
 impl HostsTable {
-    /// Read the hosts file at `path`. Blocking file I/O.
-    pub(crate) fn read(path: &Path) -> Result<Self, Report<DnsConfigurationError>> {
-        let unreadable = || {
+    /// Parse the hosts file read from `path`.
+    pub(crate) fn parse(path: &Path, bytes: &[u8]) -> Result<Self, Report<DnsConfigurationError>> {
+        let mut hosts = Hosts::default();
+        hosts.read_hosts_conf(bytes).map_err(|error| {
             Report::new(DnsConfigurationError::ReadHostsFile {
                 path: path.to_path_buf(),
             })
-        };
-        let file = File::open(path).map_err(|error| unreadable().attach_printable(error))?;
-        let mut hosts = Hosts::default();
-        hosts
-            .read_hosts_conf(file)
-            .map_err(|error| unreadable().attach_printable(error))?;
+            .attach_printable(error)
+        })?;
         Ok(Self { hosts })
     }
 

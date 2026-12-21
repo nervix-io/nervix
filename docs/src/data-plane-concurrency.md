@@ -488,8 +488,9 @@ updates. After a refusal, wait for the signal that can clear it. For an external
 recovery nothing can announce, the operation uses its own declared retry interval while a retry
 is pending. Include child completion as an input and preserve every announcement the waiter
 depends on. Committed state and typed interconnect messages carry live events. Give channels
-declared capacities and keep the cooperative budget call in each loop. File reloads may retain
-their approved periodic check alongside the watch.
+declared capacities and keep the cooperative budget call in each loop. A node reads its files
+again only when SIGHUP asks it to ([Reloading Node Files](node-settings.md#reloading-node-files)),
+so no file reload watches or polls them.
 
 A wait that keeps a future pinned across the passes of its `select!` polls that future only inside
 the `select!`. Outside it, the wait awaits nothing that future may itself be waiting for, such as a
