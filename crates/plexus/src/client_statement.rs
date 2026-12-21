@@ -1716,7 +1716,12 @@ mod tests {
             "SHOW PLACEMENTS;",
             "SHOW CLUSTER STATUS;",
             "SHOW TRANSACTIONS;",
-            "SHOW RELAY orders MATERIALIZED STATE;",
+            "SHOW RELAY orders MATERIALIZED STATE record;",
+            "SHOW RELAY orders MATERIALIZED STATE record WHERE partition = 0 AND branch.tenant = \
+             'acme' AND state.amount > 10 LIMIT 5 FORMAT JSON;",
+            "SHOW DEDUPLICATOR seen STATE keys WHERE state.txn_id = 21234;",
+            "SHOW WINDOW PROCESSOR latency STATE rows WHERE partition = 3 AND state.latency > \
+             1000;",
             "LOOKUP sites KEY 'edge-7';",
             "ALTER PLACEMENT scoring SET RANK 2;",
             "ALTER PLACEMENT scoring SET POLICY NEUTRAL, DROP RANK;",
@@ -1943,6 +1948,136 @@ mod tests {
         ] {
             let (_, found) = fragment_at_marker(input);
             assert_eq!(found, None, "{input:?} is not a local path");
+        }
+    }
+
+    #[test]
+    fn state_table_completion_offers_tables_and_three_where_scopes() {
+        use meticulous::ResultExt as _;
+        use nervix_models::{
+            BuiltinFunctionScope, FieldName, RelayName, SemanticReference, StateInspectedProcessor,
+            StateTableTarget, WindowProcessorName,
+        };
+
+        let table_cases = [
+            (
+                "SHOW RELAY events MATERIALIZED STATE ",
+                vec![CompletionExpectation::Literal("record".to_string())],
+            ),
+            (
+                "SHOW DEDUPLICATOR seen STATE ",
+                vec![CompletionExpectation::Literal("keys".to_string())],
+            ),
+            (
+                "SHOW REORDERER held STATE ",
+                vec![CompletionExpectation::Literal("pending".to_string())],
+            ),
+            (
+                "SHOW CORRELATOR settle STATE ",
+                vec![
+                    CompletionExpectation::Literal("left".to_string()),
+                    CompletionExpectation::Literal("right".to_string()),
+                ],
+            ),
+            (
+                "SHOW WINDOW PROCESSOR latency STATE ",
+                vec![
+                    CompletionExpectation::Literal("accumulators".to_string()),
+                    CompletionExpectation::Literal("header".to_string()),
+                    CompletionExpectation::Literal("rows".to_string()),
+                ],
+            ),
+            (
+                "SHOW INFERENCER score STATE ",
+                vec![
+                    CompletionExpectation::Literal("header".to_string()),
+                    CompletionExpectation::Literal("state".to_string()),
+                ],
+            ),
+        ];
+        for (input, expected) in table_cases {
+            let suggestions = suggest_client_expectations(input, input.len());
+            for item in expected {
+                assert!(
+                    suggestions.contains(&item),
+                    "{input:?} should offer {item:?}, got {suggestions:?}"
+                );
+            }
+        }
+
+        // WHERE start offers partition, branch., state., and ordinary builtins; UDF:: offers UDFs.
+        let where_input = "SHOW DEDUPLICATOR seen STATE keys WHERE ";
+        let where_suggestions = suggest_client_expectations(where_input, where_input.len());
+        for expected in [
+            CompletionExpectation::Literal("partition".to_string()),
+            CompletionExpectation::Literal("branch.".to_string()),
+            CompletionExpectation::Literal("state.".to_string()),
+            CompletionExpectation::Semantic(SemanticReference::BuiltinFunction(
+                BuiltinFunctionScope::Ordinary,
+            )),
+        ] {
+            assert!(
+                where_suggestions.contains(&expected),
+                "{where_input:?} should offer {expected:?}, got {where_suggestions:?}"
+            );
+        }
+        let udf_input = "SHOW DEDUPLICATOR seen STATE keys WHERE UDF::";
+        assert!(
+            suggest_client_expectations(udf_input, udf_input.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::Model(ModelKind::Udf))
+            ),
+            "{udf_input:?} should offer UDF names"
+        );
+
+        // branch. and state. resolve against the inspected entity and table.
+        let target_relay = StateTableTarget::MaterializedRelay(
+            RelayName::parse("events").assured("valid relay name"),
+        );
+        let branch_input = "SHOW RELAY events MATERIALIZED STATE record WHERE branch.";
+        assert!(
+            suggest_client_expectations(branch_input, branch_input.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableBranchField(
+                    target_relay.clone(),
+                ))
+            )
+        );
+        let state_input = "SHOW RELAY events MATERIALIZED STATE record WHERE state.";
+        assert!(
+            suggest_client_expectations(state_input, state_input.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableColumn {
+                    target: target_relay,
+                    table: FieldName::parse("record").assured("valid table name"),
+                })
+            )
+        );
+
+        let proc_state_input = "SHOW WINDOW PROCESSOR latency STATE accumulators WHERE state.";
+        assert!(
+            suggest_client_expectations(proc_state_input, proc_state_input.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableColumn {
+                    target: StateTableTarget::Processor(StateInspectedProcessor::WindowProcessor(
+                        WindowProcessorName::parse("latency").assured("valid processor name"),
+                    )),
+                    table: FieldName::parse("accumulators").assured("valid table name"),
+                })
+            )
+        );
+
+        // FOR is refused on all six non-WASM SHOW ... STATE statements.
+        for refused in [
+            "SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES;",
+            "SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED;",
+            "SHOW RELAY events MATERIALIZED STATE FOR BRANCH KEY { tenant = 'acme' };",
+            "SHOW DEDUPLICATOR seen STATE FOR ALL BRANCHES;",
+            "SHOW REORDERER held STATE FOR ALL BRANCHES;",
+            "SHOW CORRELATOR settle STATE FOR ALL BRANCHES;",
+            "SHOW WINDOW PROCESSOR latency STATE FOR ALL BRANCHES;",
+            "SHOW INFERENCER score STATE FOR ALL BRANCHES;",
+        ] {
+            assert!(
+                parse_client_statement(refused).is_err(),
+                "{refused:?} must be refused"
+            );
         }
     }
 }

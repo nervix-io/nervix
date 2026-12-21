@@ -30,6 +30,16 @@ fn check_enum_projection(input: &[u8]) {
         host::InspectionUnitKind::from(crate::enums::InspectionUnitKind::from(kind)),
         kind
     );
+    let scopes = [
+        host::InspectionColumnScope::Partition,
+        host::InspectionColumnScope::Branch,
+        host::InspectionColumnScope::State,
+    ];
+    let scope = scopes[choice % scopes.len()];
+    assert_eq!(
+        host::InspectionColumnScope::from(crate::enums::InspectionColumnScope::from(scope)),
+        scope
+    );
 }
 
 #[test]
@@ -142,13 +152,15 @@ assert frame_reference() is None
 #[test]
 fn every_inspection_refusal_is_distinct_from_an_empty_page() {
     for reason in fixture::REJECTIONS {
-        let state = fixture::refused(reason);
+        let state = fixture::refused_with_detail(reason, "offered tables: record");
         let expected_json = state.to_json();
         super::run_with(
             c"
 assert inspection.domain == 'sales'
 assert inspection.entity_name == 'plain'
 assert inspection.rejection == getattr(nx.InspectionRejection, expected_reason)
+assert inspection.rejection_detail == 'offered tables: record'
+assert inspection.table is None
 assert inspection.counts is None
 assert inspection.unit_count is None
 assert inspection.continuation is None
@@ -168,4 +180,67 @@ assert inspection.json == expected_json
             },
         );
     }
+}
+
+#[test]
+fn inspection_state_table_and_frames_outlive_their_python_parents() {
+    let state = fixture::table(true, 99);
+    let expected_json = state.to_json();
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("the fixture constructs a state table");
+    };
+    let expected_frame = table.frames[0].bytes().to_vec();
+    super::run_with(
+        c"
+import gc, weakref
+
+assert inspection.domain == 'sales'
+assert inspection.entity_kind == 'RELAY'
+assert inspection.entity_name == 'events'
+assert inspection.json == expected_json
+assert inspection.rejection is None
+assert inspection.rejection_detail is None
+assert inspection.counts is None
+assert inspection.unit_count is None
+assert inspection.units == []
+assert inspection.continuation == 'opaque' + chr(0) + 'table'
+table = inspection.table
+assert table is not None
+assert table.name == 'record'
+assert table.rows == 1
+assert table.continuation == 'opaque' + chr(0) + 'table'
+assert [(c.scope, c.name, c.display_name) for c in table.columns] == [
+    (nx.InspectionColumnScope.PARTITION, 'partition', 'partition'),
+    (nx.InspectionColumnScope.BRANCH, 'tenant', 'branch.tenant'),
+    (nx.InspectionColumnScope.STATE, 'sequence', 'state.sequence'),
+    (nx.InspectionColumnScope.STATE, 'secret', 'state.secret'),
+    (nx.InspectionColumnScope.STATE, 'note', 'state.note'),
+]
+schema = table.schema
+assert schema.parametrizer is None
+assert [field.name for field in schema.fields] == ['partition', 'tenant', 'sequence', 'secret', 'note']
+assert len(table.frames) == 1
+frame = table.frames[0]
+assert frame.row_count == 1
+view = frame.frame
+assert view.readonly and bytes(view) == expected_frame
+page_reference = weakref.ref(inspection)
+del inspection, table, frame
+gc.collect()
+assert page_reference() is None
+assert bytes(view) == expected_frame
+view.release()
+",
+        |py, globals| {
+            globals.set_item(
+                "inspection",
+                Bound::new(
+                    py,
+                    crate::inspection::Inspection::new(host::Inspection::new(state)),
+                )?,
+            )?;
+            globals.set_item("expected_json", expected_json)?;
+            globals.set_item("expected_frame", PyBytes::new(py, &expected_frame))
+        },
+    );
 }

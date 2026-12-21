@@ -532,26 +532,37 @@ pub struct ShowEmitters;
 )]
 pub struct ShowRelayMaterializedState {
     pub relay: RelayName,
-    pub selection: Option<crate::StateBranchSelection>,
+    pub table: FieldName,
+    pub where_clause: Option<crate::Expression>,
     pub page: Option<StateInspectionPageRequest>,
     pub format: InspectionFormat,
 }
 
-/// `SHOW REORDERER <name> STATE` or `SHOW CORRELATOR <name> STATE`: a bounded read of the rows a
-/// processor's branch tasks hold, with the clauses every state inspection takes.
+/// `SHOW <processor kind> <name> STATE <table>`: a bounded read of one state table of a stateful
+/// processor, optionally filtered with `WHERE`.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct ShowProcessorState {
     pub processor: StateInspectedProcessor,
-    pub selection: Option<crate::StateBranchSelection>,
+    pub table: FieldName,
+    pub where_clause: Option<crate::Expression>,
     pub page: Option<StateInspectionPageRequest>,
     pub format: InspectionFormat,
 }
 
 /// A stateful processor that `SHOW <kind> <name> STATE` reads, named with its kind.
 #[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
 )]
 pub enum StateInspectedProcessor {
     Inferencer(InferencerName),
@@ -559,6 +570,28 @@ pub enum StateInspectedProcessor {
     Correlator(CorrelatorName),
     Deduplicator(DeduplicatorName),
     WindowProcessor(WindowProcessorName),
+}
+
+impl StateInspectedProcessor {
+    pub const fn model_kind(&self) -> ModelKind {
+        match self {
+            Self::Inferencer(_) => ModelKind::Inferencer,
+            Self::Reorderer(_) => ModelKind::Reorderer,
+            Self::Correlator(_) => ModelKind::Correlator,
+            Self::Deduplicator(_) => ModelKind::Deduplicator,
+            Self::WindowProcessor(_) => ModelKind::WindowProcessor,
+        }
+    }
+
+    pub fn node_ref(&self) -> NodeRef {
+        match self {
+            Self::Inferencer(name) => NodeRef::new(ModelKind::Inferencer, name.clone()),
+            Self::Reorderer(name) => NodeRef::new(ModelKind::Reorderer, name.clone()),
+            Self::Correlator(name) => NodeRef::new(ModelKind::Correlator, name.clone()),
+            Self::Deduplicator(name) => NodeRef::new(ModelKind::Deduplicator, name.clone()),
+            Self::WindowProcessor(name) => NodeRef::new(ModelKind::WindowProcessor, name.clone()),
+        }
+    }
 }
 
 #[derive(

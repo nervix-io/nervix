@@ -158,19 +158,22 @@ impl Headers {
         }
     }
 
-    pub(super) fn append(&mut self, retained: &RetainedBranch, bytes: u64) -> ReadResult<()> {
-        let branch = &retained.branch;
+    pub(super) fn append_parts(&mut self, branch: &CapturedBranch, incarnation: u64, bytes: u64) {
         match &branch.key {
             Some(key) => self.fingerprint.append_value(key.fingerprint().to_string()),
             None => self.fingerprint.append_null(),
         }
-        self.incarnation.append_value(retained.value()?.incarnation);
+        self.incarnation.append_value(incarnation);
         self.revision.append_value(branch.revision);
         self.persisted.append_value(branch.persisted);
         self.bytes.append_value(bytes);
         self.confirmed.append_value(branch.confirmed);
         self.replicas.append_value(branch.replicas);
         self.stage.append_value(branch.stage().as_ref());
+    }
+
+    pub(super) fn append(&mut self, retained: &RetainedBranch, bytes: u64) -> ReadResult<()> {
+        self.append_parts(&retained.branch, retained.value()?.incarnation, bytes);
         Ok(())
     }
 
@@ -248,28 +251,74 @@ impl State {
             cancellation
                 .check()
                 .change_context(ProcessorStatePageError::Admission)?;
-            let (shape, tensor) = generation
-                .generation
-                .tensor(index)
-                .change_context(ProcessorStatePageError::Columns)?;
-            let axes_match = shape.len() == binding.schema.dimensions.len()
-                && shape
-                    .iter()
-                    .zip(&binding.schema.dimensions)
-                    .all(|(axis, dimension)| match dimension {
-                        InferencerTensorDimension::Fixed(size) => {
-                            u64::try_from(*axis).is_ok_and(|axis| axis == u64::from(size.get()))
-                        }
-                        InferencerTensorDimension::Dynamic | InferencerTensorDimension::Batch => {
-                            false
-                        }
-                    });
-            if !axes_match || tensor.len() != binding.elements {
-                return Err(Report::new(ProcessorStatePageError::Columns));
-            }
-            values.append_slice(tensor);
+            values.append_slice(Self::field(generation, index, binding)?);
         }
         Ok(())
+    }
+
+    /// Appends one record a filtered read copied with [`Self::field`]: every field's values in the
+    /// plan's order, one after the other.
+    pub(super) fn append_record(&mut self, plan: &InferencerStatePlan, record: &[f32]) {
+        let mut rest = record;
+        for (binding, values) in plan.bindings.iter().zip(&mut self.values) {
+            let (field, next) = rest
+                .split_at_checked(binding.elements)
+                .assured("a copied record holds every field of the plan it was copied for");
+            values.append_slice(field);
+            rest = next;
+        }
+    }
+
+    /// The values of field `index` in `generation`'s record, refusing a tensor of another shape
+    /// than the field's.
+    pub(super) fn field<'a>(
+        generation: &'a InferencerGeneration,
+        index: usize,
+        binding: &InferencerStatePortPlan,
+    ) -> ReadResult<&'a [f32]> {
+        let (shape, tensor) = generation
+            .generation
+            .tensor(index)
+            .change_context(ProcessorStatePageError::Columns)?;
+        let axes_match = shape.len() == binding.schema.dimensions.len()
+            && shape.iter().zip(&binding.schema.dimensions).all(
+                |(axis, dimension)| match dimension {
+                    InferencerTensorDimension::Fixed(size) => {
+                        u64::try_from(*axis).is_ok_and(|axis| axis == u64::from(size.get()))
+                    }
+                    InferencerTensorDimension::Dynamic | InferencerTensorDimension::Batch => false,
+                },
+            );
+        if !axes_match || tensor.len() != binding.elements {
+            return Err(Report::new(ProcessorStatePageError::Columns));
+        }
+        Ok(tensor)
+    }
+
+    /// `values` typed as `binding`'s field: `F32`, or a fixed-size list for each of its axes.
+    /// `ARRAY<F32, 2, 3>` is a list of 2 lists of 3 values, so the innermost axis wraps first.
+    pub(super) fn field_column(
+        binding: &InferencerStatePortPlan,
+        values: Float32Array,
+    ) -> ReadResult<ArrayRef> {
+        let mut column: ArrayRef = StdArc::new(values);
+        for dimension in binding.schema.dimensions.iter().rev() {
+            let InferencerTensorDimension::Fixed(size) = dimension else {
+                return Err(Report::new(ProcessorStatePageError::Columns));
+            };
+            let size =
+                i32::try_from(size.get()).change_context(ProcessorStatePageError::Columns)?;
+            let item = StdArc::new(arrow_schema::Field::new(
+                "item",
+                column.data_type().clone(),
+                false,
+            ));
+            column = StdArc::new(
+                FixedSizeListArray::try_new(item, size, column, None)
+                    .change_context(ProcessorStatePageError::Columns)?,
+            );
+        }
+        Ok(column)
     }
 
     pub(super) fn finish(
@@ -279,25 +328,7 @@ impl State {
     ) -> ReadResult<ProcessorStateSectionColumns> {
         let mut payload = Vec::with_capacity(self.values.len());
         for (binding, mut values) in capacity.plan.bindings.iter().zip(self.values) {
-            let mut column: ArrayRef = StdArc::new(values.finish());
-            // `ARRAY<F32, 2, 3>` is a list of 2 lists of 3 values, so the innermost axis wraps first.
-            for dimension in binding.schema.dimensions.iter().rev() {
-                let InferencerTensorDimension::Fixed(size) = dimension else {
-                    return Err(Report::new(ProcessorStatePageError::Columns));
-                };
-                let size =
-                    i32::try_from(size.get()).change_context(ProcessorStatePageError::Columns)?;
-                let item = StdArc::new(arrow_schema::Field::new(
-                    "item",
-                    column.data_type().clone(),
-                    false,
-                ));
-                column = StdArc::new(
-                    FixedSizeListArray::try_new(item, size, column, None)
-                        .change_context(ProcessorStatePageError::Columns)?,
-                );
-            }
-            payload.push(column);
+            payload.push(Self::field_column(binding, values.finish())?);
         }
         let section = ProcessorStateSectionColumns {
             section: ProcessorStateSection::State,

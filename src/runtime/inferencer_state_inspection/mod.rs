@@ -38,9 +38,11 @@ use super::{
     processor_state_inspection::{
         PageReply, ProcessorStatePage, ProcessorStatePageBounds, ProcessorStatePageError,
         ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateRun,
-        ProcessorStateSectionColumns, ReplyMemory, extend_runs,
+        ProcessorStateSectionColumns, ProcessorStateTableFilter, ReplyMemory, extend_runs,
+        map_processor_filter_error,
     },
     published_generation::Generation,
+    state_table_filter::typed_array_from_arrow,
 };
 use crate::registry::{InferencerStatePlan, InferencerStatePortPlan};
 

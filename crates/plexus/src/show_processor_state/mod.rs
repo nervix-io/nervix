@@ -14,7 +14,10 @@
 
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
-use nervix_models::{ShowProcessorState, ShowWasmProcessorState, StateInspectedProcessor};
+use nervix_models::{
+    FieldName, ShowProcessorState, ShowWasmProcessorState, StateInspectedProcessor,
+    StateTableTarget,
+};
 
 use crate::{
     lexer::{Identifier, Token},
@@ -23,12 +26,14 @@ use crate::{
         inferencer_ref, into_parse_error, kw, kw_phrase2, lex_input, reorderer_ref, suggest_from,
         wasm_processor_ref, window_processor_ref,
     },
-    state_inspection_clauses::{state_inspection_clauses, wasm_state_inspection_clauses},
+    state_inspection_clauses::{
+        state_table_clauses, state_table_ref, wasm_state_inspection_clauses,
+    },
 };
 
-pub fn show_processor_state_parser<'src>()
--> impl Parser<'src, &'src [Token], ShowProcessorState, extra::Err<ParseError<'src>>> + Clone {
-    let processor = choice((
+fn inspected_processor<'src>()
+-> impl Parser<'src, &'src [Token], StateInspectedProcessor, extra::Err<ParseError<'src>>> + Clone {
+    choice((
         kw(Identifier::Inferencer)
             .ignore_then(inferencer_ref())
             .map(StateInspectedProcessor::Inferencer),
@@ -44,17 +49,35 @@ pub fn show_processor_state_parser<'src>()
         kw_phrase2(Identifier::Window, Identifier::Processor)
             .ignore_then(window_processor_ref())
             .map(StateInspectedProcessor::WindowProcessor),
-    ));
+    ))
+}
+
+pub fn show_processor_state_parser<'src>()
+-> impl Parser<'src, &'src [Token], ShowProcessorState, extra::Err<ParseError<'src>>> + Clone {
     kw(Identifier::Show)
-        .ignore_then(processor)
+        .ignore_then(inspected_processor())
         .then_ignore(kw(Identifier::State))
-        .then(state_inspection_clauses())
+        .then(state_table_clauses())
         .map(|(processor, clauses)| ShowProcessorState {
             processor,
-            selection: clauses.selection,
+            table: clauses.table,
+            where_clause: clauses.where_clause,
             page: clauses.page,
             format: clauses.format,
         })
+}
+
+/// Reads the processor head and optional table name from a statement prefix for completion.
+pub(crate) fn state_table_head(tokens: &[Token]) -> Option<(StateTableTarget, Option<FieldName>)> {
+    kw(Identifier::Show)
+        .ignore_then(inspected_processor())
+        .then_ignore(kw(Identifier::State))
+        .then(state_table_ref().or_not())
+        .then_ignore(any().repeated())
+        .then_ignore(end())
+        .parse(tokens)
+        .into_output()
+        .map(|(processor, table)| (StateTableTarget::Processor(processor), table))
 }
 
 pub fn parse_show_processor_state_tokens(
@@ -137,27 +160,44 @@ pub fn suggest_show_wasm_processor_state(input: &str, cursor: usize) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_models::{InspectionFormat, StateBranchSelection, Statement};
+    use nervix_models::{InspectionFormat, Statement};
 
     use super::*;
     use crate::statement::{parse_statement, suggest_statement};
 
     #[test]
-    fn processor_kinds_name_their_state_with_every_clause() {
-        for (head, kind) in [
-            ("SHOW INFERENCER held STATE", "inferencer"),
-            ("SHOW REORDERER held STATE", "reorderer"),
-            ("SHOW CORRELATOR held STATE", "correlator"),
-            ("SHOW DEDUPLICATOR held STATE", "deduplicator"),
-            ("SHOW WINDOW PROCESSOR held STATE", "window_processor"),
+    fn processor_kinds_name_their_state_tables_with_every_clause() {
+        for (head, table, kind) in [
+            ("SHOW INFERENCER held STATE", "state", "inferencer"),
+            ("SHOW INFERENCER held STATE", "header", "inferencer"),
+            ("SHOW REORDERER held STATE", "pending", "reorderer"),
+            ("SHOW CORRELATOR held STATE", "left", "correlator"),
+            ("SHOW CORRELATOR held STATE", "right", "correlator"),
+            ("SHOW DEDUPLICATOR held STATE", "keys", "deduplicator"),
+            (
+                "SHOW WINDOW PROCESSOR held STATE",
+                "rows",
+                "window_processor",
+            ),
+            (
+                "SHOW WINDOW PROCESSOR held STATE",
+                "header",
+                "window_processor",
+            ),
+            (
+                "SHOW WINDOW PROCESSOR held STATE",
+                "accumulators",
+                "window_processor",
+            ),
         ] {
-            for selector in [
-                "FOR ALL BRANCHES",
-                "FOR UNPARAMETRIZED",
-                "FOR BRANCH KEY { tenant = 'alpha', shard = -7 }",
+            for condition in [
+                "partition = 3",
+                "branch.tenant = 'alpha'",
+                "state.latency > 1000 AND branch.shard = -7",
             ] {
                 let text = format!(
-                    "{head} {selector} LIMIT 3 AFTER $cursor$opaque'position$cursor$ FORMAT JSON;"
+                    "{head} {table} WHERE {condition} LIMIT 3 AFTER \
+                     $cursor$opaque'position$cursor$ FORMAT JSON;"
                 );
                 let statement =
                     parse_statement(&text).assured("the clauses are in their declared order");
@@ -182,8 +222,9 @@ mod tests {
                     }
                     (other, _) => panic!("the head names its kind: {other:?}"),
                 }
+                assert_eq!(show.table.as_str(), table);
+                assert!(show.where_clause.is_some());
                 assert_eq!(show.format, InspectionFormat::Json);
-                assert!(show.selection.is_some());
                 let page = show.page.as_ref().assured("a page was requested");
                 assert_eq!(page.limit.get(), 3);
                 assert_eq!(page.after.as_deref(), Some("opaque'position"));
@@ -196,9 +237,10 @@ mod tests {
                 );
             }
         }
-        let show = parse_show_processor_state("show correlator settle state for unparametrized;")
+        let show = parse_show_processor_state("show correlator settle state left;")
             .assured("keywords are case insensitive");
-        assert_eq!(show.selection, Some(StateBranchSelection::Unparametrized));
+        assert_eq!(show.table.as_str(), "left");
+        assert!(show.where_clause.is_none());
         assert_eq!(show.format, InspectionFormat::Text);
         assert!(show.page.is_none());
     }
@@ -208,23 +250,29 @@ mod tests {
         for statement in [
             "SHOW INFERENCER STATE;",
             "SHOW INFERENCER held;",
-            "SHOW INFERENCER held STATE LIMIT 0;",
-            "SHOW INFERENCER held STATE FORMAT JSON LIMIT 1;",
+            "SHOW INFERENCER held STATE;",
+            "SHOW INFERENCER held STATE LIMIT 1;",
+            "SHOW INFERENCER held STATE header LIMIT 0;",
+            "SHOW INFERENCER held STATE header FORMAT JSON LIMIT 1;",
             "SHOW REORDERER STATE;",
             "SHOW REORDERER held;",
-            "SHOW REORDERER held MATERIALIZED STATE;",
-            "SHOW CORRELATOR held STATE LIMIT 0;",
-            "SHOW CORRELATOR held STATE LIMIT -1;",
-            "SHOW CORRELATOR held STATE AFTER 'position';",
-            "SHOW REORDERER held STATE LIMIT 1 AFTER 3;",
-            "SHOW REORDERER held STATE FOR BRANCH KEY {};",
-            "SHOW REORDERER held STATE FORMAT JSON LIMIT 1;",
-            "SHOW REORDERER held STATE FOR UNPARAMETRIZED FOR ALL BRANCHES;",
-            "SHOW REORDERER held STATE FORMAT XML;",
-            "SHOW JUNCTION held STATE;",
-            "SHOW WINDOW held STATE;",
-            "SHOW WINDOW PROCESSOR held STATE LIMIT 0;",
-            "SHOW DEDUPLICATOR held STATE FORMAT JSON LIMIT 1;",
+            "SHOW REORDERER held STATE;",
+            "SHOW REORDERER held MATERIALIZED STATE pending;",
+            "SHOW CORRELATOR held STATE;",
+            "SHOW CORRELATOR held STATE left LIMIT 0;",
+            "SHOW CORRELATOR held STATE left LIMIT -1;",
+            "SHOW CORRELATOR held STATE left AFTER 'position';",
+            "SHOW REORDERER held STATE pending LIMIT 1 AFTER 3;",
+            "SHOW REORDERER held STATE pending FORMAT JSON LIMIT 1;",
+            "SHOW REORDERER held STATE pending FORMAT XML;",
+            "SHOW REORDERER held STATE pending WHERE;",
+            "SHOW REORDERER held STATE pending LIMIT 1 WHERE partition = 0;",
+            "SHOW JUNCTION held STATE pending;",
+            "SHOW WINDOW held STATE rows;",
+            "SHOW WINDOW PROCESSOR held STATE;",
+            "SHOW WINDOW PROCESSOR held STATE rows LIMIT 0;",
+            "SHOW DEDUPLICATOR held STATE;",
+            "SHOW DEDUPLICATOR held STATE keys FORMAT JSON LIMIT 1;",
         ] {
             assert!(parse_statement(statement).is_err(), "{statement}");
         }
@@ -266,11 +314,17 @@ mod tests {
         let input = "SHOW CORRELATOR settle ";
         assert!(suggest_show_processor_state(input, input.len()).contains(&"STATE".to_string()));
         for (prefix, expected) in [
-            ("SHOW REORDERER held STATE FOR ", "ALL BRANCHES"),
-            ("SHOW CORRELATOR held STATE FOR ", "BRANCH KEY"),
-            ("SHOW REORDERER held STATE ", "LIMIT"),
-            ("SHOW CORRELATOR held STATE FORMAT ", "JSON"),
-            ("SHOW REORDERER held STATE LIMIT 1 ", "AFTER"),
+            ("SHOW REORDERER held STATE ", "ref:state_table"),
+            ("SHOW CORRELATOR held STATE ", "ref:state_table"),
+            ("SHOW REORDERER held STATE pending ", "WHERE"),
+            ("SHOW REORDERER held STATE pending ", "LIMIT"),
+            ("SHOW REORDERER held STATE pending ", "FORMAT"),
+            (
+                "SHOW REORDERER held STATE pending WHERE ",
+                "where_expression",
+            ),
+            ("SHOW CORRELATOR held STATE left FORMAT ", "JSON"),
+            ("SHOW REORDERER held STATE pending LIMIT 1 ", "AFTER"),
         ] {
             let suggestions = suggest_statement(prefix, prefix.len());
             assert!(
@@ -280,7 +334,7 @@ mod tests {
             assert!(
                 !suggestions
                     .iter()
-                    .any(|item| item == "CREATE" || item == "MATERIALIZED"),
+                    .any(|item| item == "CREATE" || item == "MATERIALIZED" || item == "FOR"),
                 "{prefix}: {suggestions:?}"
             );
         }

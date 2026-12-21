@@ -118,26 +118,38 @@ jq -n \
     def pair_text: map("\(.branch)/\(.sequence)") | join(", ");
     def outcome_text:
         if .status == "page" then "a page"
+        elif .status == "table" then "a table"
         else .status + (if .rejection != null then " as " + .rejection else "" end)
              + (if .error != null then ": " + .error else "" end) end;
+    def is_answered: .status == "page" or .status == "table";
 
-    # A page agrees with itself: its units and counts match, every branch is one the graph created,
-    # and nothing it selected was left unread.
+    # A page or flat state table agrees with itself: its counts/rows match, every branch is one the
+    # graph created, and nothing it selected was left unread.
     def page_failures:
         read_label as $label
-        | if .status != "page" then ["the \($label) was \(outcome_text)"]
+        | if .family == "wasm" then
+            if .status != "page" then ["the \($label) was \(outcome_text)"]
+            else
+              [ (if .unit_count != (.units | length)
+                 then "the \($label) lists \(.units | length) units for a unit count of \(.unit_count)" else empty end),
+                (if (.units | map(.unit) | unique | length) != (.units | length)
+                 then "the \($label) lists an execution unit twice" else empty end),
+                (if ([.units[].counts.rows] | add // 0) != .counts.rows
+                    or ([.units[].counts.branches] | add // 0) != .counts.branches
+                    or ([.units[].counts.bytes] | add // 0) != .counts.bytes
+                 then "the \($label) has counts that differ from the sum of its units" else empty end),
+                (if any(.rows[]; .branch != null and .branch != "alpha" and .branch != "beta")
+                 then "the \($label) reports a branch the graph never created" else empty end),
+                (if .continuation != null or any(.units[].sections[]; .omitted_rows != 0)
+                 then "the \($label) left selected state unread" else empty end) ]
+            end
+          elif .status != "table" then ["the \($label) was \(outcome_text)"]
           else
-            [ (if .unit_count != (.units | length)
-               then "the \($label) lists \(.units | length) units for a unit count of \(.unit_count)" else empty end),
-              (if (.units | map(.unit) | unique | length) != (.units | length)
-               then "the \($label) lists an execution unit twice" else empty end),
-              (if ([.units[].counts.rows] | add // 0) != .counts.rows
-                  or ([.units[].counts.branches] | add // 0) != .counts.branches
-                  or ([.units[].counts.bytes] | add // 0) != .counts.bytes
-               then "the \($label) has counts that differ from the sum of its units" else empty end),
+            [ (if (.rows | length) != .rows_count
+               then "the \($label) carries \(.rows | length) rows for a row count of \(.rows_count)" else empty end),
               (if any(.rows[]; .branch != null and .branch != "alpha" and .branch != "beta")
                then "the \($label) reports a branch the graph never created" else empty end),
-              (if .continuation != null or any(.units[].sections[]; .omitted_rows != 0)
+              (if .continuation != null
                then "the \($label) left selected state unread" else empty end) ]
           end;
 
@@ -170,7 +182,7 @@ jq -n \
     def profile_failures($version):
         read_label as $label | . as $observation
         | [ ("alpha", "beta") as $branch
-            | if any($observation.rows[]; .section == "records" and .branch == $branch
+            | if any($observation.rows[]; .section == "record" and .branch == $branch
                       and .fields.branch_name == $branch
                       and (.fields.profile_version | type) == "number" and .fields.profile_version >= $version)
               then empty else "the \($label) holds no profile of version \($version) or later for \($branch)" end ];
@@ -203,7 +215,7 @@ jq -n \
     def content_failures($context; $milestone_reads; $stage):
         ($context.batches.held) as $held
         | ($context.batches.held + $context.batches.recovered) as $carried
-        | if .status != "page" then []
+        | if (is_answered | not) then []
           elif .family == "relay" then profile_failures($context.profile_milestone)
           elif .family == "deduplicator" then
               if $stage == "milestone" then branch_failures("keys"; "remembered key")
@@ -252,25 +264,28 @@ jq -n \
           (families[] as $family
            | $milestone_reads[$family]
            | page_failures
-             + (if .status == "page" then
-                   owner_failures($milestone_placement[0]; $milestone_incarnations[0]; null)
-                   + [ .units[] | select(.owner != $context.state_owner)
-                       | "the milestone read of \($family) unit \(.unit) names \(.owner), not the state owner \($context.state_owner)" ]
+             + (if is_answered then
+                   (if .status == "page" then
+                       owner_failures($milestone_placement[0]; $milestone_incarnations[0]; null)
+                       + [ .units[] | select(.owner != $context.state_owner)
+                           | "the milestone read of \($family) unit \(.unit) names \(.owner), not the state owner \($context.state_owner)" ]
+                    else [] end)
                    + content_failures($context; $milestone_reads; "milestone")
                 else [] end)
            | .[]),
-          (if $first_page.status != "page" or $first_page.continuation == null
+          (if $first_page.status != "table" or $first_page.continuation == null
            then "the first page of two deduplicator keys at the milestone carried no continuation" else empty end),
-          # The outage: a typed refusal, or a page a live owner answered.
+          # The outage: a typed refusal, or an answer a live owner served.
           (families[] as $family
            | reads_of($outage[0]; $family; "outage")[0]
            | if .status == "rejected" then
                  (if (.rejection | allowed_refusal) then empty
                   else "the outage read of \($family) was refused as \(.rejection), not as owner_unavailable, not_ready or deadline" end)
-             elif .status == "page" then
-                 (page_failures + owner_failures($failover_placement[0]; $failover_incarnations[0]; $context.killed)) | .[]
+             elif is_answered then
+                 (page_failures
+                  + (if .status == "page" then owner_failures($failover_placement[0]; $failover_incarnations[0]; $context.killed) else [] end)) | .[]
              else "the outage read of \($family) was \(outcome_text)" end),
-          # The failover: refusals until the survivors serve the state, then the new owner names itself.
+          # The failover: refusals until the survivors serve the state, then the new owner answers.
           (families[] as $family
            | reads_of($failover[0]; $family; "failover") as $attempts
            | ($attempts[-1]) as $final
@@ -278,17 +293,17 @@ jq -n \
                | "a failover read of \($family) before its page was \(outcome_text)"] | .[]),
              ($final
               | page_failures
-                + (if .status == "page" then
-                      owner_failures($failover_placement[0]; $failover_incarnations[0]; $context.killed)
+                + (if is_answered then
+                      (if .status == "page" then owner_failures($failover_placement[0]; $failover_incarnations[0]; $context.killed) else [] end)
                       + content_failures($context; $milestone_reads; "failover")
                    else [] end)
               | .[])),
-          # The recovery: the current owner names itself and still reports the durable state.
+          # The recovery: the current owner answers and still reports the durable state.
           (families[] as $family
            | reads_of($recovered[0]; $family; "recovered")[0]
            | page_failures
-             + (if .status == "page" then
-                   owner_failures($recovered_placement[0]; $recovered_incarnations[0]; null)
+             + (if is_answered then
+                   (if .status == "page" then owner_failures($recovered_placement[0]; $recovered_incarnations[0]; null) else [] end)
                    + content_failures($context; $milestone_reads; "recovered")
                 else [] end)
            | .[]),

@@ -225,15 +225,19 @@ Ruby and C owner tests read every variant.
 
 `Outcome::state_inspection()` supplies the existing owned `Inspection`. Its state is the
 verified `StateInspection`, and its cached JSON is that envelope's lossless serialization.
-Bindings retain this owner for page/refusal, entity, complete counts, unit identity, ordered
-replicas, captured origin, section and opaque continuation access. They add no second inspection
+Bindings retain this owner for flat `Table` (`StateTablePage`: table name, returned row count,
+scoped `InspectionColumn` entries with `InspectionColumnScope`, flat schema, verified unparametrized
+`InspectionFrame` handles, and opaque continuation), unit/section `Page` (`StateInspectionPage`:
+complete counts, unit identity, ordered replicas, captured origin, section and opaque continuation),
+and typed `Rejected` (`reason` plus optional `rejection_detail`). They add no second inspection
 representation and derive no typed value from display text. A `SHOW WASM PROCESSOR ... STATE` page
-uses the same page and unit views, and its units have no sections; the bindings have no typed WASM
+uses the unit/section page views, and its units have no sections; the bindings have no typed WASM
 views, so its pinned module and each unit's guest-state facts are read from the lossless JSON.
 
-The same views carry inferencer `header` and `state` sections. Each state field keeps its declared
-`F32` or fixed-size `ARRAY` type; a redacted field cell remains redacted. No host adds an
-inferencer-specific inspection object or parses a value from display text.
+`SHOW INFERENCER ... STATE <table>` returns `header` or `state` through the same flat table views
+(`inspection.table()`). Each state field keeps its declared `F32` or fixed-size `ARRAY` type; a
+redacted field cell remains redacted. No host adds an inferencer-specific inspection object or
+parses a value from display text.
 
 An inspection entity is a domain node, the cluster license or the cluster's waiting operations.
 Domain and entity-name accessors are optional: they retain their values for a domain node and are

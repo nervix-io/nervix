@@ -68,6 +68,11 @@ impl RowBatchView<'_> {
     }
 }
 
+/// Renders a flat state-table row using pre-escaped display column names in column order.
+pub(crate) fn render_state_table_row(cells: CellsView<'_>, names: &[(usize, String)]) -> String {
+    render_object(cells, names)
+}
+
 /// Renders a row or branch key using field names escaped once for the whole batch. The cells were
 /// already held to the schema, so there is one per name.
 fn render_object(cells: CellsView<'_>, names: &[(usize, String)]) -> String {

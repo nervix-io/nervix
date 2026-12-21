@@ -881,3 +881,221 @@ fn bolero_state_sections_keep_every_field_type_and_float_bit() {
             });
         });
 }
+
+/// The publication of `branch` among `publications`, which a page asks for in their canonical
+/// order, so one forward pass serves every request.
+fn next_publication<'a>(
+    publications: &mut impl Iterator<Item = &'a RetainedBranch>,
+    branch: &CapturedBranch,
+) -> Option<RetainedBranch> {
+    let key = branch.key.as_ref().map(BranchKey::fingerprint);
+    for fixture in publications.by_ref() {
+        if fixture.branch.key.as_ref().map(BranchKey::fingerprint) == key {
+            return Some(fixture.clone());
+        }
+    }
+    None
+}
+
+/// Reads `table` of the fixtures' unit through the production single-table owner, or through its
+/// filtered owner when a `condition` is given.
+async fn read_table(
+    executor: &Executor,
+    branches: &[RetainedBranch],
+    plan: &InferencerStatePlan,
+    table: ProcessorStateSection,
+    condition: Option<&ProcessorStateTableFilter>,
+) -> ReadResult<ProcessorStatePage> {
+    let memory = executor
+        .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
+        .assured("fixture admission");
+    let bounds = ProcessorStatePageBounds {
+        rows: 8,
+        bytes: 1_048_576,
+        reply: crate::runtime::PageReply::Local,
+    };
+    if let Some(condition) = condition {
+        let mut captured = Vec::new();
+        for fixture in branches {
+            captured.push(fixture.branch.clone());
+        }
+        let mut publications = branches.iter();
+        let retain = |branch: &CapturedBranch| -> ReadResult<Option<RetainedBranch>> {
+            Ok(next_publication(&mut publications, branch))
+        };
+        let request = page::InferencerTableRequest {
+            captured: page::CapturedBranches {
+                branches: captured,
+                catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
+            },
+            plan,
+            table,
+            after: None,
+            bounds,
+            memory,
+        };
+        return page::build_filtered_table(executor, request, retain, condition).await;
+    }
+    let fixtures = branches.to_vec();
+    let plan = plan.clone();
+    executor
+        .run(
+            nervix_execution::CpuForm::Inline,
+            memory,
+            move |memory, cancellation| {
+                let mut captured = Vec::new();
+                for fixture in &fixtures {
+                    captured.push(fixture.branch.clone());
+                }
+                let mut publications = fixtures.iter();
+                let retain = |branch: &CapturedBranch| -> ReadResult<Option<RetainedBranch>> {
+                    Ok(next_publication(&mut publications, branch))
+                };
+                let request = page::InferencerTableRequest {
+                    captured: page::CapturedBranches {
+                        branches: captured,
+                        catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
+                    },
+                    plan: &plan,
+                    table,
+                    after: None,
+                    bounds,
+                    memory,
+                };
+                page::build_table(request, retain, cancellation)
+            },
+        )
+        .await
+        .assured("bounded production page completes")
+}
+
+/// Every row of `column`, a fixed-size list of `F32`, as the bits of its values.
+fn rows_bits(column: &arrow_array::ArrayRef) -> Vec<Vec<u32>> {
+    let lists = column
+        .as_any()
+        .downcast_ref::<FixedSizeListArray>()
+        .assured("a pair field is a fixed-size list");
+    let mut rows = Vec::with_capacity(lists.len());
+    for row in 0..lists.len() {
+        let value = lists.value(row);
+        let floats = value
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .assured("exact F32 list elements");
+        rows.push(
+            floats
+                .values()
+                .iter()
+                .map(|value| value.to_bits())
+                .collect(),
+        );
+    }
+    rows
+}
+
+#[nervix_primitives::test]
+async fn a_state_table_returns_each_branch_record_as_typed_field_columns() {
+    let executor = Executor::default();
+    let plan = plan(2);
+    let first_bits = [1.5_f32.to_bits(), (-0.0_f32).to_bits()];
+    let second_bits = [0x7fc1_2345, 0x7f80_0000];
+    let branches = vec![
+        branch(&executor, &plan, "alpha", first_bits).await,
+        branch(&executor, &plan, "beta", second_bits).await,
+    ];
+    let page = read_table(
+        &executor,
+        &branches,
+        &plan,
+        ProcessorStateSection::State,
+        None,
+    )
+    .await
+    .assured("the bounded state table fits");
+    assert_eq!(page.offset, 2);
+    assert!(!page.more);
+    assert_eq!(page.runs.iter().map(|run| run.rows).sum::<usize>(), 2);
+    let [state] = page.sections.as_slice() else {
+        panic!("a table read returns one section");
+    };
+    assert_eq!(state.section, ProcessorStateSection::State);
+    let fields = ProcessorStateSection::State.inferencer_fields(&state_fields(&plan), false);
+    let schema = SchemaField::arrow_schema(&fields);
+    assert_eq!(state.payload.len(), 2);
+    for (field, column) in schema.fields().iter().zip(&state.payload) {
+        assert_eq!(field.data_type(), column.data_type());
+        assert_eq!(
+            rows_bits(column),
+            [first_bits.to_vec(), second_bits.to_vec()]
+        );
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_state_condition_returns_the_records_it_read() {
+    use nervix_models::{
+        BinaryOperator, BuiltinFunctionName, Expression, FieldName, FieldReference, FieldScope,
+        Float64Literal, Literal, ParseAsType, Timestamp,
+    };
+
+    let executor = Executor::default();
+    let plan = plan(2);
+    let alpha = [1.0_f32.to_bits(), 2.0_f32.to_bits()];
+    let beta = [10.0_f32.to_bits(), 20.0_f32.to_bits()];
+    let branches = vec![
+        branch(&executor, &plan, "alpha", alpha).await,
+        branch(&executor, &plan, "beta", beta).await,
+    ];
+    let fields = ProcessorStateSection::State.inferencer_fields(&state_fields(&plan), false);
+    let tenant = SchemaField {
+        name: FieldName::parse("tenant").assured("a fixture branch field"),
+        ty: ParseAsType::String,
+        optional: false,
+        sensitive: false,
+    };
+    // max(state.field_1) = 20.0 reads one field of each record.
+    let condition = Expression::Binary {
+        operator: BinaryOperator::Equal,
+        left: Box::new(Expression::Call {
+            function: BuiltinFunctionName::parse("max").assured("a builtin name"),
+            arguments: vec![Expression::Field(FieldReference::scoped(
+                FieldScope::State,
+                FieldName::parse("field_1").assured("a fixture state field"),
+            ))],
+            result_type: None,
+        }),
+        right: Box::new(Expression::Literal(Literal::F64(Float64Literal::new(20.0)))),
+    };
+    let filter = ProcessorStateTableFilter {
+        filter: crate::runtime::state_table_filter::CompiledStateTableFilter::compile(
+            &condition,
+            true,
+            &[tenant],
+            &fields,
+            None,
+        )
+        .assured("the condition compiles against the state table"),
+        partition: 0,
+        now: Timestamp::from_unix_nanos(1),
+    };
+    let page = read_table(
+        &executor,
+        &branches,
+        &plan,
+        ProcessorStateSection::State,
+        Some(&filter),
+    )
+    .await
+    .assured("the filtered state table fits");
+    assert_eq!(page.examined_offsets, [1]);
+    assert_eq!(page.offset, 2);
+    assert!(!page.more);
+    assert_eq!(page.runs.iter().map(|run| run.rows).sum::<usize>(), 1);
+    let [state] = page.sections.as_slice() else {
+        panic!("a table read returns one section");
+    };
+    assert_eq!(state.section, ProcessorStateSection::State);
+    for column in &state.payload {
+        assert_eq!(rows_bits(column), [beta.to_vec()]);
+    }
+}
