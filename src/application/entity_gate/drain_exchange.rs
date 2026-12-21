@@ -17,7 +17,7 @@
     )
 )]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, convert::Infallible};
 
 use futures_util::{
     future::BoxFuture,
@@ -28,7 +28,7 @@ use nervix_interconnect::{
     DrainStatus, DrainUpdate, DrainWatch, DuplexItems, DuplexReceiver, DuplexResponses,
     DuplexSender, HandlerRegistrationError, InterconnectDuplexRequest as _,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
-    RequestContext, StreamHandlerError, Transport, TransportError,
+    RecordDeliveryRequest, RequestContext, StreamHandlerError, Transport, TransportError,
     backup::{BackupCutDrainRequest, BackupDrainStatus},
     domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
     entity_drop::{DropReportAnswer, DropReportRequest},
@@ -203,6 +203,26 @@ impl AskedDrain for StopReportRequest {
             DrainStatus::StopReport(answer) => Some(answer),
             _ => None,
         }
+    }
+}
+
+/// A node asked to deliver records announces nothing and never answers, so no status is this
+/// question's.
+impl AskedDrain for RecordDeliveryRequest {
+    type Status = Infallible;
+
+    const KIND: &'static str = "record delivery";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::RecordDelivery(self)
+    }
+
+    fn status_of(_: DrainStatus) -> Option<Self::Status> {
+        None
     }
 }
 
@@ -901,6 +921,9 @@ impl SessionServiceImpl {
                 )
                 .await
                 .map(DrainStatus::StopReport),
+            DrainWatch::RecordDelivery(request) => {
+                match self.answer_record_delivery(request).await? {}
+            }
             DrainWatch::PartitionTransition(request) => {
                 // Only the leader retires a transition, so only its question is held.
                 self.wait_for_leading_coordinator(

@@ -49,12 +49,14 @@ use super::{
     transaction::{QuiescenceAttempt, TransactionStepImpactRecorder},
 };
 use crate::{
-    registry::{EntityHoldOrder, EntityHoldPhase},
+    registry::{EntityHoldOrder, EntityHoldPhase, RecordCarriers},
     runtime::{DomainDrainStatus, EntityDrainStatus, EntityGateLease, HeldEntityDrain},
 };
 
 mod drain_exchange;
+mod record_delivery;
 pub(super) use drain_exchange::{AskAgain, DrainAskError, DrainPeers, UnansweredDrain};
+use record_delivery::WaitingParticipants;
 
 #[derive(Debug, Clone, Copy, strum::Display)]
 pub(in crate::application) enum EntityGateControlOperation {
@@ -283,6 +285,9 @@ pub(in crate::application) struct ClusterEntityGate {
     /// what still needs releasing and what a repeated attempt must not duplicate, so this is a set.
     nodes: BTreeSet<ClusterNodeName>,
     purpose: EntityGatePurpose,
+    /// Where the records the gate's ingestors wait for can be. These nodes hold nothing for the
+    /// gate unless they are among `nodes` too.
+    carriers: RecordCarriers,
     settlement: HoldSettlement,
     /// Nodes the caller no longer waits for, whose release is sent again until they confirm it.
     background_releases: BTreeSet<ClusterNodeName>,
@@ -338,7 +343,7 @@ pub(in crate::application) enum EntityGateParticipants<'a> {
 }
 
 /// What one cluster-wide entity gate holds: the relays and entities of a domain it fences, why,
-/// and which nodes it asks to hold them.
+/// which nodes it asks to hold them, and where the records it waits for can be.
 #[derive(Clone, Copy)]
 pub(in crate::application) struct ClusterEntityGateScope<'a> {
     pub(in crate::application) domain: &'a DomainName,
@@ -346,6 +351,9 @@ pub(in crate::application) struct ClusterEntityGateScope<'a> {
     pub(in crate::application) targets: &'a EntityGateTargets,
     pub(in crate::application) purpose: EntityGatePurpose,
     pub(in crate::application) participants: EntityGateParticipants<'a>,
+    /// Where the records of the ingestors the gate holds can wait to be finished. These nodes are
+    /// asked to deliver them for as long as a participant waits for their acknowledgements.
+    pub(in crate::application) carriers: &'a RecordCarriers,
 }
 
 /// What one phase of a hold, an alteration's or a planned move's, engages of the subgraph pause
@@ -467,12 +475,14 @@ impl ClusterEntityGate {
         coordination: CoordinationIdentity,
         domain: &DomainName,
         purpose: EntityGatePurpose,
+        carriers: RecordCarriers,
     ) -> Self {
         Self {
             coordination,
             domain: domain.clone(),
             nodes: BTreeSet::new(),
             purpose,
+            carriers,
             settlement: HoldSettlement::Unproposed,
             background_releases: BTreeSet::new(),
             impact_attempt: None,
@@ -1142,6 +1152,7 @@ impl SessionServiceImpl {
             targets,
             purpose,
             participants,
+            carriers,
         } = scope;
         let nodes = self.entity_gate_nodes(participants).await;
         let coordination = self
@@ -1155,7 +1166,13 @@ impl SessionServiceImpl {
                     reason: format!("failed to allocate coordination identity: {error}"),
                 })
             })?;
-        let mut gate = ClusterEntityGate::new(self, coordination.clone(), domain, purpose);
+        let mut gate = ClusterEntityGate::new(
+            self,
+            coordination.clone(),
+            domain,
+            purpose,
+            carriers.clone(),
+        );
         gate.impact_attempt = impact
             .as_ref()
             .map(|(impact, requirement)| impact.request(requirement.clone()));
@@ -1248,6 +1265,12 @@ impl SessionServiceImpl {
         Ok(gate)
     }
 
+    /// Waits until every node that holds `gate` drained its part of it.
+    ///
+    /// An ingestor's part is drained once its records are finished, and another node can hold them.
+    /// While a participant's newest reading shows it waiting for acknowledgements, every node the
+    /// gate's record carriers name therefore keeps delivering what it holds of them. The drain ends
+    /// with the participants' answers alone.
     pub(in crate::application) async fn wait_for_cluster_entity_drain(
         &self,
         gate: &ClusterEntityGate,
@@ -1267,6 +1290,8 @@ impl SessionServiceImpl {
             domain: domain.clone(),
         };
         let request = &request;
+        let (waiting, waiting_participants) = watch::channel(WaitingParticipants::new());
+        let waiting = &waiting;
         let mut pending = BTreeMap::new();
         let mut questions = FuturesUnordered::<BoxFuture<'_, EntityDrainAnswer<'_>>>::new();
         #[cfg(feature = "testing")]
@@ -1279,11 +1304,19 @@ impl SessionServiceImpl {
             questions.push(Box::pin(async move {
                 let answer = self
                     .ask_entity_drain(node, request, |status| {
+                        waiting.send_if_modified(|participants| {
+                            if status.outstanding_acks > 0 {
+                                participants.insert(node.clone())
+                            } else {
+                                participants.remove(node)
+                            }
+                        });
                         progress.send_replace(Some(status));
                         #[cfg(feature = "testing")]
                         observed.notify_waiters();
                     })
                     .await;
+                waiting.send_if_modified(|participants| participants.remove(node));
                 #[cfg(feature = "testing")]
                 if progress.borrow().is_none() {
                     progress.send_replace(Some(empty_drain_status()));
@@ -1308,6 +1341,9 @@ impl SessionServiceImpl {
             let required_owner_lost =
                 self.wait_for_drain_participant_loss(domain, purpose, required_live_nodes);
             tokio::pin!(required_owner_lost);
+            let delivering =
+                self.deliver_unfinished_records(domain, &gate.carriers, waiting_participants);
+            tokio::pin!(delivering);
             loop {
                 nervix_primitives::task::consume_budget().await;
                 #[cfg(feature = "testing")]
@@ -1347,6 +1383,7 @@ impl SessionServiceImpl {
                     error = &mut required_owner_lost => {
                         return Err(error);
                     }
+                    never = &mut delivering => match never {},
                     () = test_observation => {}
                     Some((node, answer)) = questions.next(), if !questions.is_empty() => {
                         match answer {
@@ -1785,6 +1822,7 @@ mod tests {
             coordination.clone(),
             &domain,
             EntityGatePurpose::ModelAlteration,
+            RecordCarriers::default(),
         );
         gate.record_attempt(local.clone());
         service
@@ -1856,6 +1894,7 @@ mod tests {
                 coordination.clone(),
                 &domain,
                 EntityGatePurpose::ModelAlteration,
+                RecordCarriers::default(),
             );
             gate.record_attempt(service.inner.consensus.local_node_id().clone());
             gates.push(gate);
@@ -1910,6 +1949,7 @@ mod tests {
                     targets: &EntityGateTargets::default(),
                     purpose: EntityGatePurpose::OwnershipHandoff,
                     participants: EntityGateParticipants::AvailableAmong(&elsewhere),
+                    carriers: &RecordCarriers::default(),
                 },
                 deadline,
                 None,
@@ -1935,6 +1975,7 @@ mod tests {
                     participants: EntityGateParticipants::AvailableAmong(
                         &coordinator_and_elsewhere,
                     ),
+                    carriers: &RecordCarriers::default(),
                 },
                 deadline,
                 None,
@@ -1987,6 +2028,7 @@ mod tests {
                     targets: &EntityGateTargets::default(),
                     purpose: EntityGatePurpose::OwnershipHandoff,
                     participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                    carriers: &RecordCarriers::default(),
                 },
                 deadline,
                 None,
@@ -2057,6 +2099,7 @@ mod tests {
                     targets: &EntityGateTargets::default(),
                     purpose: EntityGatePurpose::OwnershipHandoff,
                     participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                    carriers: &RecordCarriers::default(),
                 },
                 deadline,
                 None,
@@ -2227,6 +2270,7 @@ mod tests {
                     targets: &targets,
                     purpose: EntityGatePurpose::ModelAlteration,
                     participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
+                    carriers: &RecordCarriers::default(),
                 },
                 &order,
                 deadline,
