@@ -441,7 +441,7 @@ impl<'a> Messages<'a> {
                     checkpoint,
                 })
             }
-            18 => {
+            16 => {
                 let lifecycle_lsm = if self.arbitrary.entropy().flag() {
                     Some(self.number())
                 } else {

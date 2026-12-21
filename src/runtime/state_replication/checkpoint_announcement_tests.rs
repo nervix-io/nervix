@@ -393,6 +393,9 @@ fn every_acknowledgement_reaches_the_replication_of_the_state_it_names() {
         let admitted = route
             .state()
             .assured("a frame can borrow the current state");
+        // Installing the first owner history wakes a replica once so it can read that history.
+        // Consume that wake before checking whether a retired route receives a later one.
+        admitted.replication().next_announcement().now_or_never();
         runtime.inner.state_replication_routing.retire(placement);
         runtime.handle_state_replication_ack(
             &replica,
@@ -462,6 +465,10 @@ fn an_owners_announcement_wakes_the_replica_task_of_the_state_it_names() {
         .replicated_kafka_offset_state(kafka.clone(), None, Vec::new(), 0, None)
         .expect("Kafka offset state initializes");
     let replication = kafka_state.persistence.read().replication();
+    assert!(
+        replication.next_announcement().now_or_never().is_some(),
+        "the initial owner history wakes the replica once"
+    );
     assert!(
         replication.next_announcement().now_or_never().is_none(),
         "nothing was announced yet"

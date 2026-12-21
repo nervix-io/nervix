@@ -426,12 +426,16 @@ impl RuntimeStateStore {
         let chunk_keys = chunks
             .checked_mul(chunk_key_bytes)
             .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
-        // One header, one receipt, and an index whose value is the placement key.
+        // One header, one receipt, and an index whose value is the placement key. The index key
+        // adds a separator, the committed lineage and the local revision to that placement key.
         let metadata_keys = key_bytes
             .checked_mul(4)
             .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
         let metadata_keys = metadata_keys
-            .checked_add(9)
+            .checked_add(
+                u64::try_from(1 + 2 * std::mem::size_of::<u64>())
+                    .verified("fixed index coordinates fit u64"),
+            )
             .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
         let encoded_metadata = u64::try_from(header_bytes)
             .verified("bounded header fits u64")

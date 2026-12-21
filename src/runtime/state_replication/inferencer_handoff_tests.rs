@@ -94,6 +94,20 @@ async fn stopped_inference_releases_its_native_copy_after_the_final_checkpoint()
         placement.clone(),
         crate::runtime::published_generation::PublishedGenerations::restored(0, None),
     ));
+    runtime.publish_state_assignment(
+        placement.entity(),
+        ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+            identity: ScheduledStateIdentity {
+                inferencer_model: Some(nervix_models::InferencerModelFingerprint::from_digest(
+                    [9; 32],
+                )),
+                schema_fingerprint: unchanged_schema_fingerprint(),
+                wasm_state_generations: None,
+            },
+            checkpoint_owners: None,
+        },
+    );
     runtime.publish_state_replication_route(&placement, ReplicatedState::Inferencer(state.clone()));
 
     state.publish(None);

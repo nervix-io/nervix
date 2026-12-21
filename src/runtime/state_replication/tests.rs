@@ -2712,10 +2712,9 @@ fn installing_one_nodes_identities_leaves_every_other_node_as_installed() {
     );
 }
 
-/// Branch-aggregated metrics and Kafka offsets depend on no schema, so they are placed without any
-/// published identity. Every other kind of state is placed only under the schema fingerprint the
-/// committed schedule publishes for its node, and WASM guest state also in the generation it names,
-/// so a node without them reports which one is missing instead of addressing some other state.
+/// Every replicated state needs a published owner history. Branch-aggregated metrics and Kafka
+/// offsets need no schema in that history. Other state also needs the schema fingerprint the
+/// committed schedule publishes, and WASM guest state needs its named generation.
 #[test]
 fn schema_bound_state_is_placed_only_under_a_published_identity() {
     let runtime = Runtime::default();
@@ -2724,17 +2723,9 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
     let place = |state| {
         runtime.state_placement(&domain, state, ModelKind::WasmProcessor, &identifier, None)
     };
-    for (state, placed) in [
-        (
-            RuntimeStateKind::BranchAggregated,
-            RuntimeState::BranchAggregated,
-        ),
-        (RuntimeStateKind::KafkaOffset, RuntimeState::KafkaOffset),
-    ] {
-        let placement = place(state).expect("state that depends on no schema needs no identity");
-        assert_eq!(placement.state, placed);
-    }
     for state in [
+        RuntimeStateKind::BranchAggregated,
+        RuntimeStateKind::KafkaOffset,
         RuntimeStateKind::Correlator,
         RuntimeStateKind::Deduplicator,
         RuntimeStateKind::MaterializedRelay,
@@ -2742,7 +2733,8 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
         RuntimeStateKind::WindowProcessor,
         RuntimeStateKind::BranchLru,
     ] {
-        let unpublished = place(state).expect_err("schema-bound state needs a published identity");
+        let unpublished =
+            place(state).expect_err("replicated state needs a published owner history");
         assert!(matches!(
             unpublished.current_context(),
             StateIdentityError::SchemaFingerprint { .. }
@@ -2751,6 +2743,16 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
 
     let node = wasm_processor_node();
     runtime.install_state_identities_from_graph(&domain, std::slice::from_ref(&node));
+    for (state, placed) in [
+        (
+            RuntimeStateKind::BranchAggregated,
+            RuntimeState::BranchAggregated,
+        ),
+        (RuntimeStateKind::KafkaOffset, RuntimeState::KafkaOffset),
+    ] {
+        let placement = place(state).expect("the owner history needs no state schema");
+        assert_eq!(placement.state, placed);
+    }
     let lifecycle = place(RuntimeStateKind::BranchLru).expect("a graph publishes the fingerprint");
     assert_eq!(
         lifecycle.state,

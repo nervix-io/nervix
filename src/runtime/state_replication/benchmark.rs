@@ -59,7 +59,7 @@ impl StateReplicationBenchmark {
         let owner = ClusterNodeName::parse("node-1").assured("the benchmark node name is valid");
         let replica = ClusterNodeName::parse("node-2").assured("the benchmark node name is valid");
         let offsets_placement = RuntimeStatePlacement {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(1).into(),
             domain: domain.clone(),
             state: RuntimeState::KafkaOffset,
             kind: ModelKind::Ingestor,
@@ -70,7 +70,7 @@ impl StateReplicationBenchmark {
         runtime.publish_state_assignment(
             offsets_placement.entity(),
             ScheduledStateAssignment {
-                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(1),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
@@ -108,7 +108,7 @@ impl StateReplicationBenchmark {
                 deduplicator.clone(),
             ),
             ScheduledStateAssignment {
-                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(1),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
@@ -155,7 +155,7 @@ impl StateReplicationBenchmark {
             });
         }
         let lifecycle = PersistedRuntimeStateEntry {
-            lineage: nervix_models::CheckpointLineage::new(0),
+            lineage: nervix_models::CheckpointLineage::new(1),
             lsm: 1,
             payload: encode_branch_lru_snapshot(&entries)
                 .assured("the benchmark branch lifecycle encodes"),
@@ -335,7 +335,7 @@ impl ReplicaCatchUpBenchmark {
             runtime.publish_state_assignment(
                 identity.clone(),
                 ScheduledStateAssignment {
-                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(1),
                     identity: ScheduledStateIdentity {
                         inferencer_model: None,
                         schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
@@ -388,7 +388,7 @@ impl ReplicaCatchUpBenchmark {
             });
         }
         let lifecycle_snapshot = PersistedRuntimeStateEntry {
-            lineage: nervix_models::CheckpointLineage::new(0),
+            lineage: nervix_models::CheckpointLineage::new(1),
             lsm: 1,
             payload: encode_branch_lru_snapshot(&entries)
                 .assured("the benchmark branch lifecycle encodes"),
