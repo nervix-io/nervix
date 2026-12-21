@@ -1134,13 +1134,14 @@ group in `MODE NO ACK` acknowledges nothing: when intake stops, its ingestor com
 driver delivered since the driver's last commit, and waits for the answer before the consumer
 leaves the group, and a Pulsar subscription in `MODE NO ACK` only queues its acknowledgements.
 
-For Kafka consumer groups, each acknowledged batch's commit has a thirty-second caller deadline.
-An unanswered commit fails the acknowledgement and remains the instance's one native commit until
-its coordinator answers; a later commit waits for that same answer first. Cancelling the caller
-does not cancel or replace that native job. An ingestor whose process ends while its commit is
-unanswered, as a forced exit ends it, can leave the commit's outcome uncertain. `OFFSET BY DOMAIN` instead waits for Nervix's
-assigned state replicas; it commits no consumer-group offset on Kafka. Neither mode's commit
-confirmation waits for native client destruction, which runs separately under the executor's connector semaphore.
+For Kafka consumer groups, each acknowledged batch's commit has a thirty-second caller deadline. An
+unanswered commit fails the acknowledgement and remains the instance's one native commit until its
+coordinator answers or its client gives it up; a later commit waits for that same outcome first.
+Cancelling the caller does not cancel or replace that native job. An ingestor whose process ends
+while its commit is unanswered, as a forced exit ends it, can leave the commit's outcome uncertain.
+`OFFSET BY DOMAIN` instead waits for Nervix's assigned state replicas; it commits no consumer-group
+offset on Kafka. Neither mode's commit confirmation waits for native client destruction, which runs
+separately under the executor's connector semaphore.
 
 RabbitMQ `ACK PARALLEL` retains a separate admitted acknowledgement root for each delivery through
 its own transport operation. A failed transport keeps the remaining admitted graph waits owned
@@ -1509,13 +1510,14 @@ when a process crashes.
 
 Runtime teardown stops a Kafka ingestor's instances like any other ingestor's, and a Kafka emitter
 like any other emitter, and each stopped instance hands its consumer, and each emitter its producer,
-to its retirement under the executor's connector semaphore; see
-[Kafka client retirement](./connector-contract.md#kafka-client-retirement). Teardown does not wait
-for those retirements. The process's runtime does, as it stops once the application has returned: a
-retirement already running finishes, within the five seconds a joined consumer's coordinator has to
-answer its LeaveGroup request, or the half second a producer flushes after its purge, and a client
-still waiting for a worker is destroyed by the runtime's stop, once the runtime runs no async work.
-Their own bounds end both, and a forced ending skips them as it skips every other destructor.
+to its retirement under the executor's connector semaphore; see [Kafka client
+retirement](./connector-contract.md#kafka-client-retirement). Teardown does not wait for those
+retirements. The process's runtime does, as it stops once the application has returned: a retirement
+already running goes on, and a client still waiting for a worker is destroyed by the runtime's stop,
+once the runtime runs no async work. A consumer group's consumer waits up to five seconds for its
+coordinator to answer its LeaveGroup request, in `MODE NO ACK` after its last commit, and a producer
+flushes for half a second after its purge. The process waits for none of them past its [exit
+bound](#process-exit), and a forced ending skips them as it skips every other destructor.
 
 The node's own OTLP trace exporter is a process service. After the application returns, its tracing
 guard closes resolver installation and asks the SDK to flush before the process drops its Tokio
