@@ -153,7 +153,7 @@ impl Cluster {
                 .map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::other("the populated branch has no checkpoint"))?;
             let request = FetchStateCheckpoint {
-                lineage: nervix_models::CheckpointLineage::new(0),
+                lineage: snapshot.lineage,
                 placement,
                 lsm: snapshot.lsm,
                 read: StateCheckpointRead::Published,
@@ -225,7 +225,7 @@ impl SnapshotProbe {
             .fetch(
                 node,
                 FetchStateCheckpoint {
-                    lineage: nervix_models::CheckpointLineage::new(0),
+                    lineage: snapshot.lineage,
                     placement,
                     lsm: revision,
                     read: StateCheckpointRead::Published,
@@ -544,7 +544,9 @@ impl Cluster {
                     .ok_or_else(|| {
                         io::Error::other("the owner has no populated branch checkpoint")
                     })?;
-                if source.lsm < revision.lsm {
+                if source.revision()
+                    < nervix_models::CheckpointRevision::new(revision.lineage, revision.lsm)
+                {
                     return Err(io::Error::other(
                         "the owner checkpoint is behind its catalog",
                     ));
@@ -553,7 +555,7 @@ impl Cluster {
                     .fetch(
                         owner,
                         FetchStateCheckpoint {
-                            lineage: nervix_models::CheckpointLineage::new(0),
+                            lineage: source.lineage,
                             placement: placement.clone(),
                             lsm: source.lsm,
                             read: StateCheckpointRead::Published,
@@ -573,10 +575,10 @@ impl Cluster {
                         )
                         .await?;
                     if let Some(snapshot) = response.result.map_err(io::Error::other)?
-                        && snapshot.lsm >= source.lsm
+                        && snapshot.revision() >= source.revision()
                     {
                         let request = FetchStateCheckpoint {
-                            lineage: nervix_models::CheckpointLineage::new(0),
+                            lineage: snapshot.lineage,
                             placement: placement.clone(),
                             lsm: snapshot.lsm,
                             read: StateCheckpointRead::Published,
