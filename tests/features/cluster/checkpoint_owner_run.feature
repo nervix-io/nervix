@@ -22,6 +22,7 @@ Feature: Checkpoints belong to the owner run that wrote them
       CREATE SCHEMA payment_count (tenant STRING, count I64);
       CREATE SCHEMA features (tenant STRING, vector ARRAY<F32, 2>);
       CREATE SCHEMA scored (tenant STRING, score ARRAY<F32, 1>);
+      CREATE SCHEMA running_state (total ARRAY<F32, 2>);
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT (tenant string, vector array);
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 10m MAX BRANCHES 1024 EVICT LRU;
@@ -49,8 +50,8 @@ Feature: Checkpoints belong to the owner run that wrote them
         TO payment_counts SET tenant = FIRST(input.tenant), count = COUNT(input.payment_id);
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
         PARAMETRIZED BY tenants
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE;

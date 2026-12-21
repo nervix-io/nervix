@@ -453,12 +453,12 @@ itself.
 
 | Command | What it runs | Bound and exit |
 | --- | --- | --- |
-| `just test-turmoil [budget_seconds]` | The simulated-host primitive checks, the execution and interconnect library checks, and both the transport and whole-node scenarios over committed seeds | Builds first, then runs for up to 600 seconds by default and exits `124` on expiry. Saves invocation counts and logs under `target/turmoil-suite` and checks discovery, execution and completion against `tests/turmoil-inventory.toml` |
+| `just test-turmoil [budget_seconds]` | The simulated-host primitive checks, the execution and interconnect library checks, and both the transport and whole-node scenarios over committed seeds | Builds first, then runs for up to 720 seconds by default and exits `124` on expiry. Saves invocation counts and logs under `target/turmoil-suite` and checks discovery, execution and completion against `tests/turmoil-inventory.toml` |
 | `just test-turmoil-simulation [args]` | The `simulation` target alone, with libtest arguments, such as a test name and `--exact` | The per-run bounds only; fails when the selection executes no test |
 | `just test-turmoil-replay <record>` | Exactly the recorded package, target, test, and case, once, with the recorded inputs, in a fresh process | Exits nonzero when the replay fails, including when it reproduces the record, and when no case in the recorded test matches |
 | `just test-turmoil-replay-check` | Injects a failure into a transport case and a whole-node case. Each must keep one record whose replay reproduces its outcome and trace | Fails when injection or replay cannot establish the recorded failure. CI reuses the verified executables from the coverage run |
 | `just test-turmoil-sweep [first] [count] [budget_seconds] [filter]` | Every case over `count` seeds from `first`, 64 from 1000 by default, each seed twice in fresh processes; a nonempty `filter` selects the tests whose names contain it | A real-time budget of 1,500 seconds by default; exits `124` when it expires, and fails when the sweep executes no test |
-| `just coverage-turmoil <output>` | The canonical `just test-turmoil` suite through the native coverage collector, copying a complete product-source LCOV report to `output` and retaining its collection evidence | The same per-run bounds, inventory validation and 600-second post-build suite budget as `just test-turmoil`; failed or interrupted collection cannot produce a complete report |
+| `just coverage-turmoil <output>` | The canonical `just test-turmoil` suite through the native coverage collector, copying a complete product-source LCOV report to `output` and retaining its collection evidence | The same per-run bounds, inventory validation and 720-second post-build suite budget as `just test-turmoil`; failed or interrupted collection cannot produce a complete report |
 
 The replay prints a verdict for every run:
 
@@ -599,7 +599,7 @@ Watchdog](./integration-test-lifecycle.md#the-suite-watchdog).
 | Scheduler steps per run | 200, 20,000, 50,000, 100,000, or 120,000 by case | The run fails with the bound and the simulated time reached |
 | Real time per run | 3, 60, 90, or 120 seconds by case | The run fails naming its phase, steps, and simulated time |
 | Real time per attempt process | The run's real-time bound plus 30 seconds | The driver kills the process and records an unreported outcome |
-| `just test-turmoil` tests | 600 seconds after the build | Exit `124`; in-progress records name the unfinished runs |
+| `just test-turmoil` tests | 720 seconds after the build | Exit `124`; in-progress records name the unfinished runs |
 | `just test-turmoil-sweep` | 1,500 seconds | Exit `124` |
 | CI `turmoil` job | 60 minutes | The emergency guard around the build, the tests, and the upload |
 

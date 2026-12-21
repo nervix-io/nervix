@@ -564,7 +564,7 @@ run_stateful() {
     phase 'stateful: placement'
     local state_owner="${node_names[0]}"
     local ingest_node="${node_names[0]}"
-    local support_node="${state_owner}"
+    local support_node
     if [[ "${node_count}" == 3 ]]; then
         wait_for 'settled cluster before stateful placement' 120 cluster_settled "${case_dir}"
         local leader
@@ -586,6 +586,7 @@ run_stateful() {
                 break
             fi
         done
+        support_node="${state_owner}"
         local selection
         selection="$(printf '%s, ' "${stateful_owned_entities[@]}")"
         if [[ "${fault}" == owner-restart-then-crash ]]; then
@@ -609,6 +610,8 @@ run_stateful() {
         selection="$(printf '%s, ' "${stateful_ingestors[@]}")"
         domain_cli_command "RELOCATE ${selection%, } ONTO NODE ${ingest_node} IGNORE PREFERENCES;" \
             >"${case_dir}/relocate-ingestors.txt" 2>&1
+    else
+        support_node="${state_owner}"
     fi
     wait_for "stateful work on ${state_owner}, ingestion on ${ingest_node}" "${stateful_placement_bound}" \
         stateful_placed_on "${state_owner}" "${ingest_node}" "${case_dir}/placement-before" "${support_node}"

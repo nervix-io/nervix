@@ -992,6 +992,12 @@ scheduling pass prepares the recovery again with a fresh budget. A replica that 
 that answers that it holds nothing, is skipped, and the other failed-preparation policies below
 apply.
 
+On the destination, recovery captures a live checkpoint before checking stored copies. It keeps
+the owner history of the route that published that checkpoint, even when the requested placement
+now has a newer history. This lets a replica promote state published since its last periodic disk
+snapshot without treating a returning former owner's state as new. A durable copy remains eligible
+when a restarted replica has published an empty lifecycle handle but has not loaded the copy yet.
+
 A forced recovery of a WASM processor starts a new guest-state generation for every branch in the
 same schedule publication, and activation publishes the staged checkpoints in that generation. The
 former owner's saves, and those of any replica that missed the recovery, belong to the generation it

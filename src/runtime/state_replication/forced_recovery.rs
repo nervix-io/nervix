@@ -365,7 +365,7 @@ impl Runtime {
         // received, into this node's store, one chunk at a time.
         let mut candidates = Vec::new();
         let mut reset_cause = OwnershipStateResetCause::MissingCheckpoint;
-        match self.capture_local_recovery_checkpoint(placement) {
+        match self.capture_local_recovery_checkpoint(placement).await {
             Ok(Some(source)) => candidates.push(RecoveryCandidate {
                 source: None,
                 descriptor: self.describe_checkpoint_source(&source).await,
@@ -473,13 +473,32 @@ impl Runtime {
     /// A restarted replica publishes its lifecycle handle before its task loads the durable
     /// lifecycle. Forced recovery has validated the installed schedule and may use the store's
     /// selected copy of this exact placement while that handle is still empty.
-    fn capture_local_recovery_checkpoint(
+    async fn capture_local_recovery_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
-        // Recovery runs on a survivor, which can be a returning former owner. Its live route may
-        // still exist under the same physical placement, but only the checkpoint it actually
-        // stored is eligible; capturing that route under the new placement would relabel old bytes.
+        // A survivor can have published state newer than its periodic disk snapshot. Capture it
+        // through the route's own placement so an old live route keeps its actual history when
+        // recovery asks about the same physical state under a newer owner history.
+        if let Some(route) = self.inner.state_replication_routing.resolve(placement)
+            && let Some(state) = route.state()
+        {
+            let published = self
+                .answer_state_sync_request(
+                    StateReplicationRequest {
+                        placement: route.placement().clone(),
+                        state: Some(state),
+                        owner: true,
+                    },
+                    None,
+                )
+                .await?;
+            if published.is_some() {
+                return Ok(published);
+            }
+        }
+        // A restarted replica may publish its empty lifecycle handle before loading the durable
+        // copy. The store also retains a real former-owner copy if its live route has ended.
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
