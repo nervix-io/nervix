@@ -403,7 +403,8 @@ Feature: A planned move keeps every row that is on its way to a graph node it mo
       | node-3 |
 
   # A generator makes new records for as long as the relay it samples is open, so a move has to close
-  # that relay for the generator to stop, also when only the moved junction writes into it.
+  # that relay for the generator to stop, also when only the moved junction writes into it. The test
+  # reads its subscription only within its steps, so the subscription drops what finds no room.
   @moved_chain_generator
   Scenario Outline: A generator moved with the junction that feeds the relay it samples goes on sampling, the junction on <junction> and the generator on <generator>, on 3 nodes
     Given Kafka is running
@@ -441,7 +442,7 @@ Feature: A planned move keeps every row that is on its way to a graph node it mo
       RELOCATE INGESTOR source, RELAY incoming, RELAY sampled, RELAY result ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE JUNCTION first ONTO NODE <junction> IGNORE PREFERENCES;
       RELOCATE GENERATOR synth ONTO NODE <generator> IGNORE PREFERENCES;
-      CREATE SUBSCRIPTION observed TO result;
+      CREATE SUBSCRIPTION observed TO result DROPPING;
       """
     And these Kafka messages are rapidly published to topic "chain_{{test_id}}"
       """
@@ -475,7 +476,9 @@ Feature: A planned move keeps every row that is on its way to a graph node it mo
 
   # `staying` carries the rows of `shared` on into `late`, and the move closes both relays. Once
   # `late` is closed, `staying` soon takes nothing more in, so `shared` has to hand on what it holds
-  # before that. A busy generator keeps it full all the time.
+  # before that. A busy generator keeps it full all the time. The test reads its subscription only
+  # within its steps, so the subscription drops what finds no room: a blocking one would hold the
+  # busy graph back while the move waits for it.
   @moved_chain_staying
   Scenario Outline: A move of <moved> goes through while a junction that stays carries rows from one relay it closes into another, on 3 nodes
     Given Kafka is running
@@ -510,7 +513,7 @@ Feature: A planned move keeps every row that is on its way to a graph node it mo
     When these Plexus commands are executed on the leader node
       """
       RELOCATE INGESTOR source, GENERATOR busy, RELAY seed, RELAY shared, RELAY late, RELAY result_one, RELAY result_two, JUNCTION one, JUNCTION staying, JUNCTION two ONTO NODE node-1 IGNORE PREFERENCES;
-      CREATE SUBSCRIPTION observed TO result_two;
+      CREATE SUBSCRIPTION observed TO result_two DROPPING;
       """
     And these Kafka messages are rapidly published to topic "chain_{{test_id}}"
       """

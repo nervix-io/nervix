@@ -1022,6 +1022,8 @@ impl DrainWatch {
             Self::PausedDomain(_)
             | Self::BackupCut(_)
             | Self::DropReport(_)
+            | Self::StopDrain(_)
+            | Self::StopReport(_)
             | Self::PartitionTransition(_) => None,
         }
     }

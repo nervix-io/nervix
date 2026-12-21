@@ -295,10 +295,14 @@ Feature: Entity-pause model alterations
 
   # `staying` carries the rows of `shared` on into `late`, and the transaction gates both relays.
   # Once `late` is gated, `staying` soon takes nothing more in, so `shared` has to empty before that.
-  # A busy generator keeps `shared` full all the time.
+  # A busy generator keeps `shared` full all the time. The test reads its subscription only within its
+  # steps, so the subscription drops what finds no room: a blocking one would hold the busy graph back
+  # while the transaction waits for it. The generator and `staying` run beside the relays they write
+  # into, and the altered junctions on other servers.
   @entity_pause_reader_between_gated_relays
-  Scenario Outline: A transaction alters two junctions while a third one carries rows from one gated relay into the other
-    Given a <cluster_size> node nervix cluster is started
+  Scenario Outline: A transaction alters two junctions while a third one carries rows from one gated relay into the other, the altered junctions on <one> and <two>
+    Given the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     And the leader node is configured with these Plexus commands
       """
@@ -326,7 +330,10 @@ Feature: Entity-pause model alterations
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SUBSCRIPTION observed TO result_two;
+      RELOCATE GENERATOR busy, JUNCTION staying, RELAY seed, RELAY shared, RELAY late, RELAY spare, RELAY result_one, RELAY result_two ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE JUNCTION one ONTO NODE <one> IGNORE PREFERENCES;
+      RELOCATE JUNCTION two ONTO NODE <two> IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO result_two DROPPING;
       """
     And http payload is posted to node "node-1" with host "http-{{test_id}}-between-gates.example.com" path "/readings"
       """
@@ -359,9 +366,9 @@ Feature: Entity-pause model alterations
       """
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | one    | two    |
+      | 1            | node-1 | node-1 |
+      | 3            | node-2 | node-3 |
 
   @entity_gate_waits_for_parked_required_wait @slots_2
   Scenario Outline: An entity gate waits for the message its junction parked on required materialized state

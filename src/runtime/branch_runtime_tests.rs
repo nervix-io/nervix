@@ -894,7 +894,10 @@ async fn a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_hol
     );
 
     freeze.remove(&gate);
-    let forced = timeout(Duration::from_secs(1), branch_output.recv())
+    let BranchHandOver {
+        batch: forced,
+        work,
+    } = timeout(Duration::from_secs(1), branch_output.recv())
         .await
         .expect("the thawed route flushes what it held")
         .expect("the branch entrypoint channel should remain open");
@@ -902,6 +905,8 @@ async fn a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_hol
     answered()
         .await
         .expect("the thawed route answers the flush it owed");
+    // The hand-over counts the batch until its branch dispatched it.
+    drop(work);
 
     stop.send_replace(Some(RouteStop::Finish));
     timeout(Duration::from_secs(1), task)
