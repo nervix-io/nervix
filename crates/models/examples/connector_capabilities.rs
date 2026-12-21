@@ -21,7 +21,7 @@ use nervix_models::{
     EmitterEntityCapabilities, EmitterEntityKind, EmitterInstancingCapability,
     EmitterReferenceKind, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
     HeaderModel, IngestorDrive, IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, LostInFlightAction,
+    IngestorInstances, IngestorReferenceKind, LocatorDeclaration, LocatorName, LostInFlightAction,
     LostInFlightDeclaration, LostInFlightTransports, OmittedDeadline, OptionDeclaration,
     OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch,
     RateLimitDeclaration, RateLimitHandling, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
@@ -248,9 +248,15 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         kind.phrase(),
         option_template(declared_options),
     );
+    // The transport-partition form names the choices it requires, as a mode does.
+    let instancing = format!(
+        "{}{}",
+        instancing.as_ref(),
+        requirements(instancing.requires(IngestorInstances::PerTransportPartition))
+    );
     json!({
         "entity": kind.phrase(), "connector": kind.connector().keyword(), "events": events,
-        "instancing": instancing.as_ref(), "external_partitions": external_partitions,
+        "instancing": instancing, "external_partitions": external_partitions,
         "payload": payload,
         "reference": reference, "client": client, "locator": locators(&declared_locators),
         "options": options,

@@ -620,7 +620,7 @@ Feature: Window processor runtime behavior
         STEP 3 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO metric_summaries
-        SET tenant = FIRST(input.tenant), first_latency = FIRST(input.latency), last_latency = LAST(input.latency), min_latency = MIN(input.latency), max_latency = MAX(input.latency), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '2s'), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '2s'), sample_count = COUNT(input.latency), total_latency = CAST(SUM(input.latency));
+        SET tenant = FIRST(input.tenant), first_latency = FIRST(input.latency), last_latency = LAST(input.latency), min_latency = MIN(input.latency), max_latency = MAX(input.latency), latency_p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, 100, '2s'), latency_p90 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 90, 10, 0, 100, '2s'), sample_count = COUNT(input.latency), total_latency = SUM(input.latency);
         DESCRIBE WINDOW PROCESSOR described_latency;
       """
     Then the last command output contains
@@ -674,7 +674,7 @@ Feature: Window processor runtime behavior
       """
     And the last command output contains
       """
-      functions: SUM
+      functions: <latency_total>
       """
     And the last command output does not contain
       """
@@ -682,10 +682,10 @@ Feature: Window processor runtime behavior
       """
 
     Examples:
-      | cluster_size | replica_count |
-      | 1            | 0             |
-      | 3            | 0             |
-      | 3            | 1             |
+      | cluster_size | replica_count | latency_total |
+      | 1            | 0             | SUM::<I64>    |
+      | 3            | 0             | SUM::<I64>    |
+      | 3            | 1             | SUM::<I64>    |
 
   Scenario Outline: Linear histogram delay retains removed step buckets for later windows
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -1134,7 +1134,7 @@ Feature: Window processor runtime behavior
         STEP 3 MESSAGES
         PARAMETRIZED BY by_metric_ingestor
         TO metric_totals
-        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), first_latency = FIRST(input.latency), total_latency = CAST(SUM(input.latency))
+        SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency), first_latency = FIRST(input.latency), total_latency = SUM(input.latency)
         TO metric_extremes
         SET tenant = LAST(input.tenant), max_latency = MAX(input.latency), min_latency = MIN(input.latency);
         DESCRIBE WINDOW PROCESSOR route_scoped_latency;
@@ -1161,7 +1161,7 @@ Feature: Window processor runtime behavior
         references: 1
         input: input.latency
       structure 3:
-        functions: SUM
+        functions: <latency_total>
         storage: sum
         references: 1
         input: input.latency
@@ -1226,10 +1226,10 @@ Feature: Window processor runtime behavior
     And the last relay subscription payload contains key fragment '{"tenant":"beta"}'
 
     Examples:
-      | cluster_size | replica_count |
-      | 1            | 0             |
-      | 3            | 0             |
-      | 3            | 1             |
+      | cluster_size | replica_count | latency_total |
+      | 1            | 0             | SUM::<I64>    |
+      | 3            | 0             | SUM::<I64>    |
+      | 3            | 1             | SUM::<I64>    |
 
   # An attached window confirms each row once it accepts it, and its results start fresh: a result
   # that fails downstream carries no share of the rows it was computed from, so their source sends

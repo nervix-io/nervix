@@ -692,9 +692,10 @@ waiter one extra read. Callers subscribe before reading, and a burst coalesces i
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
-construction. The dedicated database owns exactly four current keyspaces:
-`raft_fbb8a798e6e2328c_logs`, `raft_fbb8a798e6e2328c_meta`, `raft_fbb8a798e6e2328c_state` and
-`raft_fbb8a798e6e2328c_snapshots`, named by the stored-shape marker `fbb8a798e6e2328c` ([Keyspace
+construction, and a call of `SUM`, `AVG`, `sum` or `mean` the result type it wrote, if any. The
+dedicated database owns exactly four current keyspaces:
+`raft_6c18cb6e7cfeb4d4_logs`, `raft_6c18cb6e7cfeb4d4_meta`, `raft_6c18cb6e7cfeb4d4_state` and
+`raft_6c18cb6e7cfeb4d4_snapshots`, named by the stored-shape marker `6c18cb6e7cfeb4d4` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -740,7 +741,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 102. It retains the ordered `ON RESPONSE` arms and
+requires the current `ClusterState` encoding, 103. It retains the ordered `ON RESPONSE` arms and
 required `ANY` action of HTTP poll ingestors and emitters. Stored expressions carry the conversion function
 and its optional written result type. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication

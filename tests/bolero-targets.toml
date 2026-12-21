@@ -222,10 +222,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_wrapped_documents_round_trip_exactly/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "storage-keys-wrapped-metadata"
-invariant = "A bounded generated wrapped metadata document of a local, AWS KMS, Google Cloud KMS or Azure Key Vault authority with valid names, key ARN, tenant and key identifier, a Cloud KMS one with the version that wrapped it, a wrapped secret of 1 to 8192 bytes and any binding encodes within the 16 KiB document bound and decodes to the complete original, every member unchanged."
+invariant = "A bounded generated wrapped metadata document of a local, Vault, AWS KMS, Google Cloud KMS or Azure Key Vault authority with valid names, a Vault key's mount and optional namespace, key ARN, tenant and key identifier, a Cloud KMS one with the version that wrapped it, a wrapped secret of 1 to 8192 bytes and any binding encodes within the 16 KiB document bound and decodes to the complete original, every member unchanged."
 manifest = "Cargo.toml"
 max_input_bytes = 16384
 package = "nervix-storage-keys"
@@ -237,7 +237,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_malformed_wrapped_documents_are_refused_or_read_canonically/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "storage-keys-wrapped-metadata-malformed"
 invariant = "Arbitrary bytes are refused as a wrapped metadata document with a typed error and no panic, and a document they are accepted as encodes to a document that decodes to itself."
@@ -252,10 +252,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_providers_configurations_read_back_every_key_exactly/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "storage-keys-providers-config"
-invariant = "A generated providers configuration reads back its scope, local sources, every AWS KMS provider's region, account, profile, endpoint, trust, timeout and key IDs, and every Azure vault, tenant, credential reference and key alias exactly."
+invariant = "A generated providers configuration reads back its scope, local sources, every Vault address, namespace, mount, token file and CA file, every AWS KMS provider's region, account, profile, endpoint, trust, timeout and key IDs, and every Azure vault, tenant, credential reference and key alias exactly."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-storage-keys"
@@ -267,10 +267,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_malformed_providers_configurations_are_refused_without_panicking/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "storage-keys-providers-config-malformed"
-invariant = "Arbitrary bytes are refused as a providers configuration with a typed error and no panic, and every accepted local, AWS KMS or Azure Key Vault provider declares at least one key."
+invariant = "Arbitrary bytes are refused as a providers configuration with a typed error and no panic, every accepted local, AWS KMS or Azure Key Vault provider declares at least one key, and every accepted Vault provider names its token and CA files."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-storage-keys"
@@ -282,10 +282,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/storage-keys/src/provisioning/__fuzz__/provisioning__property_tests__bolero_associations_share_an_encoding_exactly_when_equal/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "storage-keys-association-encoding"
-invariant = "The canonical encoding of a local, AWS KMS, Google Cloud KMS or Azure Key Vault record decodes to the exact scope, authority kind, provider, key, algorithm, any AWS KMS key ARN and any Azure tenant and versioned identifier, and equal encodings imply equal associations."
+invariant = "The canonical encoding of a local, Vault, AWS KMS, Google Cloud KMS or Azure Key Vault record decodes to the exact scope, authority kind, provider, key, algorithm, any Vault namespace and mount, any AWS KMS key ARN and any Azure tenant and versioned identifier, and equal encodings imply equal associations."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-storage-keys"
@@ -337,6 +337,36 @@ package = "nervix-storage-keys"
 random_iterations = 256
 source = "crates/storage-keys/src/provisioning/azure/tests.rs"
 test = "provisioning::azure::tests::bolero_azure_operation_responses_only_return_matching_key_bytes"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/vault/__fuzz__/provisioning__vault__property_tests__bolero_transit_answers_give_back_their_exact_secret_and_ciphertext/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-vault-transit-answers"
+invariant = "A served Transit answer of a 32-byte plaintext and any ciphertext, beside members the client leaves unread, gives back the exact secret and the whole ciphertext as Vault wrote it, and is refused as malformed exactly when the ciphertext is empty or longer than 8192 bytes."
+manifest = "Cargo.toml"
+max_input_bytes = 16384
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/vault/property_tests.rs"
+test = "provisioning::vault::property_tests::bolero_transit_answers_give_back_their_exact_secret_and_ciphertext"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/provisioning/vault/__fuzz__/provisioning__vault__property_tests__bolero_malformed_transit_answers_are_refused_without_panicking/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-vault-transit-answers-malformed"
+invariant = "Arbitrary bytes under any HTTP status are refused or read as a Transit answer without a panic, and only an answer of 200 OK is read."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/provisioning/vault/property_tests.rs"
+test = "provisioning::vault::property_tests::bolero_malformed_transit_answers_are_refused_without_panicking"
 test_target = "lib"
 
 [[target]]
@@ -518,7 +548,6 @@ random_iterations = 256
 source = "tools/nervix-lint/ratchet/src/gate/graph.rs"
 test = "gate::graph::tests::bolero_generated_depth_trees_recover_every_edge_and_feature_and_refuse_skipped_depths"
 test_target = "lib"
-
 
 [[target]]
 case_timeout_seconds = 10
@@ -718,7 +747,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/connector/otel/__fuzz__/connector__otel__tests__bolero_otel_mappings_round_trip_with_literal_domains/corpus"
-domain_version = 2
+domain_version = 3
 features = ["arrow"]
 id = "models-otel-mappings"
 invariant = "Complete OTEL mappings, attributes, resource and scope round-trip through JSON and archives; every declared field admits exactly its reference Arrow type, and signed severity and identifier literals obey independent domain references."
@@ -823,10 +852,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_expression_roundtrip_minimal_parentheses/corpus"
-domain_version = 43
+domain_version = 44
 features = []
 id = "plexus-expression"
-invariant = "A generated current expression of every form, including each conversion with and without a type argument, renders to text that a statement and every standalone expression reader read back as the complete structured expression."
+invariant = "A generated current expression of every form, including each conversion with and without a type argument and each total with and without a written result type, renders to text that a statement and every standalone expression reader read back as the complete structured expression."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-plexus"
@@ -838,7 +867,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_model_roundtrip_canonical_plexus/corpus"
-domain_version = 96
+domain_version = 97
 features = []
 id = "plexus-model"
 invariant = "Canonical Plexus of a generated Model of every family reparses through the client and server grammars to the complete CREATE statement. Named deduplication keys preserve the schema reference, inheritance and exact ordered assignments."
@@ -853,7 +882,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/backup/__fuzz__/backup__tests__bolero_models_exported_through_an_archive_reparse_to_themselves/corpus"
-domain_version = 100
+domain_version = 101
 features = []
 id = "plexus-archive-model"
 invariant = "Complete cluster/domain archives preserve every ordered canonical Model document through export, production restore reads, semantic reparse and byte-exact re-export. Archive model declarations keep every named key schema and ordered construction."
@@ -1108,7 +1137,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_roundtrip_canonical_plexus/corpus"
-domain_version = 114
+domain_version = 115
 features = []
 id = "plexus-statement"
 invariant = "Canonical Plexus of every generated current statement form, session-only forms included, reparses through the client and server grammars to the complete statement. Deduplicator CREATE and ALTER preserve the named key construction and operation order."
@@ -1123,7 +1152,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_expression_text_reads_alike_at_every_entry_point/corpus"
-domain_version = 39
+domain_version = 40
 features = []
 id = "plexus-expression-text"
 invariant = "Edited expression text reads as the same expression through a statement and every standalone expression reader, or none of them reads it as one."
@@ -1168,7 +1197,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus/src/__fuzz__/canonical_round_trip_tests__bolero_statement_text_is_canonical_or_rejected/corpus"
-domain_version = 112
+domain_version = 113
 features = []
 id = "plexus-statement-text"
 invariant = "Edited canonical text is either rejected with located diagnostics or read as statements whose canonical Plexus reparses to them."
@@ -1183,7 +1212,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatted_documents_keep_their_statements/corpus"
-domain_version = 111
+domain_version = 112
 features = []
 id = "plexus-format-document"
 invariant = "Formatting a generated document with gaps, comments and either line ending keeps its statements and comments and is idempotent."
@@ -1198,7 +1227,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/plexus-format/src/__fuzz__/format_round_trip_tests__bolero_formatter_text_is_formatted_or_rejected/corpus"
-domain_version = 110
+domain_version = 111
 features = []
 id = "plexus-format-text"
 invariant = "Edited documents are either refused as unparseable or formatted without changing their statements, idempotently."
@@ -1213,7 +1242,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/names__bolero_names_round_trip_through_every_representation/corpus"
-domain_version = 17
+domain_version = 18
 features = []
 id = "models-names"
 invariant = "Every name type keeps valid text through parsing, display, conversions, JSON, the archive and model-name widening."
@@ -1479,6 +1508,21 @@ random_iterations = 256
 source = "crates/models/src/connector/header_model_tests.rs"
 test = "connector::header_model::tests::bolero_a_header_model_refuses_exactly_the_literal_writes_a_round_trip_would_lose"
 test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/models/tests/representations/__fuzz__/arrow_types__bolero_declared_types_read_back_from_their_arrow_data_type/corpus"
+domain_version = 1
+features = []
+id = "models-arrow-types"
+invariant = "Every generated declared type Plexus reads, each scalar and each list or fixed-length array of declared types nested up to the generator's depth with lengths up to i32::MAX, reads back as itself from the Arrow data type it is carried as."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-models"
+random_iterations = 256
+source = "crates/models/tests/representations/arrow_types.rs"
+test = "arrow_types::bolero_declared_types_read_back_from_their_arrow_data_type"
+test_target = "test:representations"
 
 [[target]]
 case_timeout_seconds = 10
@@ -1768,7 +1812,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/models__bolero_models_and_statements_round_trip_through_their_archives/corpus"
-domain_version = 105
+domain_version = 106
 features = []
 id = "models-archived-models"
 invariant = "Every generated Model family and statement form keeps every field through its archive, including the ordered client settings blocks and the named key schema and ordered construction, and a stored Model widens to requested versions and pins back to itself."
@@ -1975,7 +2019,6 @@ source = "crates/interconnect/src/node_drain.rs"
 test = "node_drain::wire_properties::bolero_stopping_node_drain_messages_round_trip"
 test_target = "lib"
 
-
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/held_memory__tests__bolero_held_memory_messages_round_trip/corpus"
@@ -1990,6 +2033,7 @@ random_iterations = 128
 source = "crates/interconnect/src/held_memory.rs"
 test = "held_memory::tests::bolero_held_memory_messages_round_trip"
 test_target = "lib"
+
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/client_endpoints__tests__bolero_client_endpoints_awaited_messages_round_trip/corpus"
@@ -2004,6 +2048,7 @@ random_iterations = 128
 source = "crates/interconnect/src/client_endpoints.rs"
 test = "client_endpoints::tests::bolero_client_endpoints_awaited_messages_round_trip"
 test_target = "lib"
+
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/runtime_state__wire_properties__bolero_checkpoint_descriptions_round_trip_through_the_replication_wire/corpus"
@@ -2397,7 +2442,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/registry/storage/__fuzz__/registry__storage__tests__bolero_registry_archived_models_round_trip/corpus"
-domain_version = 89
+domain_version = 90
 features = []
 id = "registry-archived-models"
 invariant = "The registry's current tagged Model archive restores the complete generated vocabulary Model, including full-width counts and pinned resource bindings. Named processor keys preserve schema references and full construction across checkpoints."
@@ -3387,7 +3432,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 153
+domain_version = 154
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including each domain's Models with their parametrizer partition epochs and the record of each of its units, completed transaction drop publications and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field."
@@ -3402,7 +3447,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 153
+domain_version = 154
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged."
@@ -3417,7 +3462,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 154
+domain_version = 155
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for."
@@ -3432,7 +3477,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 133
+domain_version = 134
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record."
@@ -3447,7 +3492,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/registry/storage/__fuzz__/registry__storage__properties__bolero_registry_stored_models_list_back_from_memory_and_tables/corpus"
-domain_version = 82
+domain_version = 83
 features = []
 id = "registry-stored-models"
 invariant = "Committed Models named across the whole name rule list back complete and in key order, and read back by their own keys, from a reopened registry serving them from its journal or from the on-disk table a flush moved them into."
@@ -3462,7 +3507,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/registry/storage/__fuzz__/registry__storage__properties__bolero_corrupt_registry_records_fail_typed_or_list_canonically/corpus"
-domain_version = 82
+domain_version = 83
 features = []
 id = "registry-stored-models-corruption"
 invariant = "Damaged registry records free every decoding allocation, and damaged records and keys either fail the listing with the registry's typed storage failure or list Models whose own keys are exactly the stored keys."
@@ -4507,6 +4552,51 @@ package = "nervix-vm"
 random_iterations = 128
 source = "crates/nervix-vm/src/runtime/list_shape/properties.rs"
 test = "runtime::list_shape::properties::bolero_shape_laws_preserve_complete_values_and_validity"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/runtime/__fuzz__/runtime__list_total_tests__bolero_integer_list_sums_are_exact_and_checked_against_every_integer_result_type/corpus"
+domain_version = 1
+features = []
+id = "vm-list-integer-sums"
+invariant = "Over generated null, empty and nonempty lists of every integer element type, with values near zero and near each end of the element type's range, sum in every integer result type equals the exact integer sum of the present elements when it fits that type, and otherwise fails only its own row with overflow and yields null; a null or empty list gives null without an error."
+manifest = "Cargo.toml"
+max_input_bytes = 2048
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/runtime/list_total_tests.rs"
+test = "runtime::list_total_tests::bolero_integer_list_sums_are_exact_and_checked_against_every_integer_result_type"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/runtime/__fuzz__/runtime__list_total_tests__bolero_float_list_sums_are_the_closest_value_of_their_result_type/corpus"
+domain_version = 1
+features = []
+id = "vm-list-float-sums"
+invariant = "Over generated null, empty and nonempty lists of integers scaled by one power of two that an F32 holds, that exceeds an F32's precision, or that exceeds an F32's range, an F32 list summed into F64 and an F64 list summed into F32 or F64 equal by bits the closest value of the result type to the exact sum, and a sum not finite in the result type fails only its own row with invalid_argument."
+manifest = "Cargo.toml"
+max_input_bytes = 2048
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/runtime/list_total_tests.rs"
+test = "runtime::list_total_tests::bolero_float_list_sums_are_the_closest_value_of_their_result_type"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/runtime/__fuzz__/runtime__list_total_tests__bolero_an_f32_mean_is_the_f64_mean_rounded_to_the_closest_f32/corpus"
+domain_version = 1
+features = []
+id = "vm-list-f32-means"
+invariant = "Over generated null, empty and nonempty F64 lists of integers scaled by one power of two, the F32 mean of each list equals by bits the F64 mean rounded to the closest F32, fails only its own row with invalid_argument where that F32 is not finite, and is null without an error where the F64 mean is null."
+manifest = "Cargo.toml"
+max_input_bytes = 2048
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/runtime/list_total_tests.rs"
+test = "runtime::list_total_tests::bolero_an_f32_mean_is_the_f64_mean_rounded_to_the_closest_f32"
 test_target = "lib"
 
 [[target]]
@@ -5666,6 +5756,21 @@ test_target = "bin:nervix-web-console"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/window_accumulator/__fuzz__/runtime__window_accumulator__total_properties__bolero_window_totals_and_averages_match_a_reference_in_every_result_type/corpus"
+domain_version = 1
+features = ["testing"]
+id = "runtime-window-totals"
+invariant = "Over up to 32 admissions, prefix steps and snapshot restores of at most 128 optional rows of one argument of every integer and floating-point type, two SUM calls with result types chosen from every valid pair share one structure and each equals the exact total of the retained values (bit for bit, the closest value of its type for a float), or the window's result fails with SumOverflow naming a result type the total does not fit; totals of no value are null, and an F32 AVG sharing one structure with an F64 AVG equals the lockstep F64 average rounded to the closest F32, failing with StatisticOverflow exactly where that rounding is not finite."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 128
+source = "src/runtime/window_accumulator/total_properties.rs"
+test = "runtime::window_accumulator::total_properties::bolero_window_totals_and_averages_match_a_reference_in_every_result_type"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/window_accumulator/__fuzz__/runtime__window_accumulator__sketches__tests__bolero_pane_sketches_equal_per_pane_admission/corpus"
 domain_version = 1
 features = []
@@ -6429,7 +6534,6 @@ source = "crates/web-console/src/create_dialog/endpoint_draft.rs"
 test = "create_dialog::endpoint_draft::tests::bolero_endpoint_drafts_preserve_the_complete_model"
 test_target = "bin:nervix-web-console"
 
-
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/nats/src/stream/ingestor/__fuzz__/stream__ingestor__metadata_tests__bolero_delivery_metadata_retains_every_wire_field/corpus"
@@ -6444,7 +6548,6 @@ random_iterations = 256
 source = "crates/connectors/nats/src/stream/ingestor/metadata_tests.rs"
 test = "stream::ingestor::metadata_tests::bolero_delivery_metadata_retains_every_wire_field"
 test_target = "lib"
-
 
 [[target]]
 case_timeout_seconds = 10
@@ -7226,7 +7329,6 @@ source = "crates/models/src/entity_labels/tests.rs"
 test = "entity_labels::tests::bolero_label_maps_preserve_every_key_and_exact_value"
 test_target = "lib"
 
-
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/entity_labels/__fuzz__/entity_labels__tests__bolero_label_mutations_match_an_independent_map_after_every_operation/corpus"
@@ -7241,7 +7343,6 @@ random_iterations = 256
 source = "crates/models/src/entity_labels/tests.rs"
 test = "entity_labels::tests::bolero_label_mutations_match_an_independent_map_after_every_operation"
 test_target = "lib"
-
 
 [[target]]
 case_timeout_seconds = 10
@@ -7258,7 +7359,6 @@ source = "crates/models/src/entity_labels/tests.rs"
 test = "entity_labels::tests::bolero_label_decoders_reject_invalid_current_keys_and_duplicate_assignments"
 test_target = "lib"
 
-
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/entity_labels/__fuzz__/entity_labels__tests__bolero_entity_label_views_preserve_the_complete_map_identity_revision_and_policy/corpus"
@@ -7273,7 +7373,6 @@ random_iterations = 256
 source = "crates/client-wire/src/entity_labels/tests.rs"
 test = "entity_labels::tests::bolero_entity_label_views_preserve_the_complete_map_identity_revision_and_policy"
 test_target = "lib"
-
 
 [[target]]
 case_timeout_seconds = 10
