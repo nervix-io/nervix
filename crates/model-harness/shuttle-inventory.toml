@@ -423,6 +423,7 @@ checks = [
   "runtime::processor_state_inspection::shuttle_tests::shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room",
   "runtime::published_generation::shuttle_tests::shuttle_a_branch_change_racing_the_snapshot_task_wait_is_never_missed",
   "runtime::processor_state_inspection::shuttle_tests::shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end",
+  "runtime::processor_state_inspection::shuttle_tests::shuttle_a_branch_whose_key_ends_releases_every_held_row_once_in_the_order_that_admitted_it",
   "runtime::processor_unit_steps::deduplicator_branch_removal_tests::shuttle_checks::shuttle_a_branch_keys_next_lifetime_never_sees_the_removed_branchs_keys",
   "runtime::processor_unit_steps::tests::shuttle_checks::shuttle_a_branch_handed_to_a_step_takes_no_input_while_its_sibling_does",
   "runtime::processor_unit_steps::tests::shuttle_checks::shuttle_a_steps_outcome_survives_every_dropped_wait_and_is_reported_once",

@@ -62,11 +62,21 @@ pub(super) fn scheduled_unit_without_reads(
 ) -> ScheduledNodeTask {
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
+    let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
     ScheduledNodeTask {
         commands,
         reads,
+        held_rows,
         task,
     }
+}
+
+/// The held-row ordering of a unit whose key never ends, for a test that dispatches a unit's input
+/// without the unit's handle: nothing publishes on it, so a branch reads `Continues` and stops
+/// watching.
+pub(super) fn continuing_held_rows() -> watch::Receiver<HeldRowOrdering> {
+    let (_unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
+    held_rows
 }
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
@@ -118,6 +128,44 @@ pub(super) fn vm_input_from_test_rows(
         .collect::<Vec<_>>();
     let carrier = RuntimeRecordBatch::concat(&batches.iter().collect::<Vec<_>>())
         .map_err(|error| error.to_string())?;
+    let keys = vec![None; rows.len()];
+    let side_inputs = HashMap::default();
+    let lookup_columns = HashMap::default();
+    super::project_vm_input_batch(
+        schema,
+        &super::VmInputProjectionSources {
+            carrier: &carrier,
+            namespace_batches: &[],
+            strict_namespaces: &[],
+            keys: &keys,
+            side_inputs: &side_inputs,
+            ingest_metadata: None,
+            lookup_columns: &lookup_columns,
+            uninitialized: None,
+        },
+        None,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// The input `schema`'s program reads from `rows`, each the values of `input`'s fields in their
+/// declaration order, `None` for a null, built as one batch of `input` with its declared types, so
+/// a row may hold an empty list.
+pub(super) fn vm_input_from_schema_rows(
+    input: &super::CompiledSchema,
+    rows: &[Vec<Option<RuntimeValue>>],
+    schema: &StdArc<ArrowSchema>,
+) -> Result<super::VmTypedBatch, String> {
+    let mut builder = input.batch_builder(rows.len());
+    for row in rows {
+        for value in row {
+            builder
+                .append(value.as_ref())
+                .map_err(|error| format!("{error:#}"))?;
+        }
+        builder.finish_row().map_err(|error| format!("{error:#}"))?;
+    }
+    let carrier = builder.finish().map_err(|error| format!("{error:#}"))?;
     let keys = vec![None; rows.len()];
     let side_inputs = HashMap::default();
     let lookup_columns = HashMap::default();

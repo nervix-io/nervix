@@ -1030,9 +1030,8 @@ fn bind_processor_template_programs(
                 *compiled_program = Some(
                     compile_reorderer_program(
                         &processor.processor,
-                        &processor.input_relays,
                         order_by,
-                        primary_schema.arrow_schema(),
+                        primary_schema,
                         udfs,
                         vm_settings,
                     )

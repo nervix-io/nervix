@@ -854,7 +854,10 @@ fn apply_batch_rejects_deduplicator_field_missing_from_schema() {
 
     assert!(matches!(
         err.current_context(),
-        RegistryError::DeduplicatorKey { .. }
+        RegistryError::ProcessorKey {
+            kind: crate::registry::error::KeyedProcessorKind::Deduplicator,
+            ..
+        }
     ));
     assert!(format!("{err}").contains("DEDUPLICATE ON compile failed"));
 

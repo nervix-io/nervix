@@ -133,25 +133,34 @@ pub(crate) fn qualified_field_name<'src>(
     qualified_name(FieldName::parse).labelled(label)
 }
 
-fn parse_scope<'src>(name: &str, span: Span) -> Result<FieldScope, ParseError<'src>> {
+/// The scope a word written before a field's `.` names, in any case, if it names one. A
+/// `relay_state` reference names its relay too, so its scope is read with the relay.
+pub(crate) fn named_scope(name: &str) -> Option<FieldScope> {
     match name.to_ascii_lowercase().as_str() {
-        "message" => Ok(FieldScope::Message),
-        "input" => Ok(FieldScope::Input),
-        "output" => Ok(FieldScope::Output),
-        "branch" => Ok(FieldScope::Branch),
-        "left" => Ok(FieldScope::Left),
-        "right" => Ok(FieldScope::Right),
-        "metadata" => Ok(FieldScope::Metadata),
-        "payload" => Ok(FieldScope::Payload),
-        nervix_models::NODE_SCOPE => Ok(FieldScope::Node),
-        "partial_output" => Ok(FieldScope::PartialOutput),
-        "error" => Ok(FieldScope::Error),
-        "state" => Ok(FieldScope::State),
-        _ => Err(Rich::custom(
+        "message" => Some(FieldScope::Message),
+        "input" => Some(FieldScope::Input),
+        "output" => Some(FieldScope::Output),
+        "branch" => Some(FieldScope::Branch),
+        "left" => Some(FieldScope::Left),
+        "right" => Some(FieldScope::Right),
+        "metadata" => Some(FieldScope::Metadata),
+        "payload" => Some(FieldScope::Payload),
+        nervix_models::NODE_SCOPE => Some(FieldScope::Node),
+        "partial_output" => Some(FieldScope::PartialOutput),
+        "error" => Some(FieldScope::Error),
+        "state" => Some(FieldScope::State),
+        nervix_models::ORDERING_KEY_SCOPE => Some(FieldScope::OrderingKey),
+        _ => None,
+    }
+}
+
+fn parse_scope<'src>(name: &str, span: Span) -> Result<FieldScope, ParseError<'src>> {
+    named_scope(name).ok_or_else(|| {
+        Rich::custom(
             span,
             format!("'{name}' is not an expression scope; relay names cannot qualify fields"),
-        )),
-    }
+        )
+    })
 }
 
 fn field_reference<'src>()
@@ -1036,24 +1045,6 @@ pub(crate) fn read_expression_prefix(
     tokens: &[Token],
 ) -> Result<Prefix<Expression>, Vec<ParseError<'_>>> {
     read_prefix(expression(), tokens)
-}
-
-/// Reads the comma-separated expressions at the front of `tokens`, going on past a comma only where
-/// `separator` accepts it.
-pub(crate) fn read_expression_list_prefix<'src, S>(
-    tokens: &'src [Token],
-    separator: S,
-) -> Result<Prefix<Vec<Expression>>, Vec<ParseError<'src>>>
-where
-    S: Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone + 'src,
-{
-    read_prefix(
-        expression()
-            .separated_by(separator)
-            .at_least(1)
-            .collect::<Vec<_>>(),
-        tokens,
-    )
 }
 
 /// Reads the route construction at the front of `tokens`, which begin just after the keyword of its

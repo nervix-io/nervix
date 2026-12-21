@@ -37,7 +37,9 @@ use crate::{
         model_mutation::{command_error, command_ok},
         session_service::SessionServiceImpl,
     },
-    runtime::state_table_filter::{CompiledStateTableFilter, StateTableWhereError},
+    runtime::state_table_filter::{
+        CompiledStateTableFilter, StateTableScopes, StateTableWhereError,
+    },
     state_inspection_cursor::StateInspectionCursor,
 };
 
@@ -514,28 +516,29 @@ pub(super) fn materialized_record_fields(
 /// Validates a state-table `WHERE` expression once before planning or contacting any owner.
 pub(super) fn validate_state_table_where(
     where_clause: &Expression,
-    parametrized: bool,
-    branch_fields: &[SchemaField],
-    state_fields: &[SchemaField],
+    scopes: StateTableScopes<'_>,
     udf_signatures: nervix_vm::UdfSignatures,
 ) -> Result<(), StateInspectionRefusal> {
-    CompiledStateTableFilter::validate(
-        where_clause,
-        parametrized,
-        branch_fields,
-        state_fields,
-        udf_signatures,
-    )
-    .map_err(|error| match error {
-        StateTableWhereError::UnknownColumn { scope, column } => {
-            let offered = state_table_columns(parametrized, branch_fields, state_fields);
-            StateInspectionRefusal::with_detail(
-                StateInspectionRejection::UnknownColumn,
-                unknown_column_detail(scope, &column, &offered),
-            )
-        }
-        StateTableWhereError::InvalidCondition { detail } => {
-            StateInspectionRefusal::with_detail(StateInspectionRejection::InvalidCondition, detail)
+    CompiledStateTableFilter::validate(where_clause, scopes, udf_signatures).map_err(|error| {
+        match error {
+            StateTableWhereError::UnknownColumn { scope, column } => {
+                let offered = state_table_columns(
+                    scopes.parametrized,
+                    scopes.branch,
+                    scopes.state,
+                    scopes.ordering_key,
+                );
+                StateInspectionRefusal::with_detail(
+                    StateInspectionRejection::UnknownColumn,
+                    unknown_column_detail(scope, &column, &offered),
+                )
+            }
+            StateTableWhereError::InvalidCondition { detail } => {
+                StateInspectionRefusal::with_detail(
+                    StateInspectionRejection::InvalidCondition,
+                    detail,
+                )
+            }
         }
     })
 }

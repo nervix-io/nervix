@@ -1140,10 +1140,15 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     _ => EntityDrainStep::Settle,
                 },
             });
+            let mut ending_orderings = Vec::new();
+            for _ in 0..messages.arbitrary.entropy().count(3) {
+                ending_orderings.push(messages.arbitrary.rule_name());
+            }
             let paused = DrainWatch::PausedDomain(PausedDomainDrainRequest {
                 coordination: coordination.clone(),
                 domain: domain.clone(),
                 revision: messages.number(),
+                ending_orderings,
             });
             let step = match messages.arbitrary.entropy().byte() % 3 {
                 0 => BackupCutDrainStep::Quiet,

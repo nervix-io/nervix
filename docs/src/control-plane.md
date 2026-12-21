@@ -628,9 +628,9 @@ operator `PAUSE` or `RESUME` statement.
   drain before commit.
   Other domain traffic continues. A processor topology change then swaps only the affected node
   tasks and hands pending materialized-state work to their replacements. Deduplicator key changes
-  also purge the old keyspace before the replacement starts; reorderer ordering changes flush the
-  old ordering buffers before swapping. Relay materialized-state changes update membership in
-  place. Emitter source-predicate, emitter, publishing-mode (including any confirmation window,
+  also purge the old keyspace before the replacement starts; a reorderer key change releases the
+  rows each branch holds, in the order of the key that admitted them, as the old task hands over.
+  Relay materialized-state changes update membership in place. Emitter source-predicate, emitter, publishing-mode (including any confirmation window,
   timeout, or retry-policy variable), client, codec, envelope, construction, input-collection,
   attachment and error arm changes drain and replace only the affected emitter
   task, whether `SET TO` restates the destination or an operation changes one part of it in place.
