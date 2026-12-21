@@ -100,6 +100,7 @@ mod tests {
         primary: Option<ClusterNodeName>,
     ) -> ScheduledStateAssignment {
         ScheduledStateAssignment {
+            checkpoint_lineage: CheckpointLineage::new(1),
             identity: ScheduledStateIdentity {
                 inferencer_model: None,
                 schema_fingerprint: schema,
@@ -119,6 +120,7 @@ mod tests {
     fn an_assignment_gives_the_replicas_of_a_placement_it_names_to_its_owner_alone() {
         let schema = SchemaFingerprint::from_digest([1; 32]);
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: CheckpointLineage::new(1).into(),
             domain: domain("owned_replicas"),
             kind: ModelKind::Deduplicator,
             identifier: named("dedup"),

@@ -1827,6 +1827,7 @@ impl Application {
         let parameter_events = events.clone();
         let schedule_rx = consensus.observer().subscribe_schedule();
         let domains_rx = consensus.observer().subscribe_domains();
+        let placement_rx = consensus.observer().subscribe_placement_inputs();
         let consensus_for_schedule = consensus.observer();
         let cluster_for_schedule = cluster.clone();
         let schedule_shutdown = shutdown.clone();
@@ -1837,6 +1838,7 @@ impl Application {
             runtime_reconciliation::RuntimeReconciliation::new(
                 schedule_rx,
                 domains_rx,
+                placement_rx,
                 schedule_shutdown,
                 schedule_service.inner.runtime_admission.retry_interval(),
             )
