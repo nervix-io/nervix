@@ -387,6 +387,7 @@ class InventoryTests(unittest.TestCase):
             "execution-revision-units",
             "registry-model-run-order",
             "branch-partition-hops",
+            "hop-class-observation",
             "registry-graph-loops",
             "registry-entity-hold-order",
             "models-archived-counts",
