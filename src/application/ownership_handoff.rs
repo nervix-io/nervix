@@ -42,8 +42,9 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     ChangeDependencies, ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName,
-    NodePlacement, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateResetCause,
-    OwnershipTransition, PlacedNode, ScheduledDomain, ScheduledNode, Unit,
+    EntityGateTargets, NodePlacement, NodeRef, NodeUnitRef, OwnershipStateRecoveryOutcome,
+    OwnershipStateResetCause, OwnershipTransition, PlacedNode, RelayName, ScheduledDomain,
+    ScheduledNode, Unit,
 };
 use nervix_primitives::{
     sync::StdArc,
