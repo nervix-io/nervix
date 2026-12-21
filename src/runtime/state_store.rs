@@ -2184,7 +2184,7 @@ impl RuntimeStateStore {
         writer.persist(PersistMode::SyncAll)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(in crate::runtime) fn persist_latest_snapshot(
         &self,
         placement: &RuntimeStatePlacement,

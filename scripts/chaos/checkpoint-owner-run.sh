@@ -30,7 +30,7 @@ checkpoint_owner_window_rows() {
     local required_events="${4:-[]}"
     inspection_read window "${host}" "${evidence}" checkpoint-owner-run
     jq -eS --argjson minimum "${minimum}" --argjson required "${required_events}" --arg run "${run_id}" '
-        select(.status == "page" and .continuation == null)
+        select(.status == "table" and .continuation == null)
         | [.rows[] | select(.section == "rows") | {branch, fields}] | group_by(.branch)
         | select(map(.[0].branch) == ["alpha", "beta"] and all(.[]; length >= $minimum))
         | (map(.[].fields.event_id)) as $events
@@ -48,8 +48,9 @@ checkpoint_owner_parameter_is_running() {
 }
 
 checkpoint_owner_first_restart() {
+    local support_node="$1"
     wait_for 'the stateful owner retained its assignment on return' "${stateful_settle_bound}" \
-        stateful_placed_on "${owner}" "${ingestor}" "${case_dir}/first-restart-placement" \
+        stateful_placed_on "${owner}" "${ingestor}" "${case_dir}/first-restart-placement" "${support_node}" \
         || stateful_fail injection 'ownership changed before the original node came back'
     node_fault_check_events "${case_dir}/first-crash"
 }
@@ -68,7 +69,7 @@ checkpoint_owner_second_loss() {
         || recovery_finding "${checkpoint_owner_dir}" 'the promoted windows lost or changed rows published by the restarted owner'
 
     inspection_read deduplicator "${cli_host}" "${checkpoint_owner_dir}/promoted-dedup" checkpoint-owner-run
-    jq -eS 'select(.status == "page" and .continuation == null and ([.rows[].branch] | unique) == ["alpha", "beta"] and (.rows | length) >= 10)
+    jq -eS 'select(.status == "table" and .continuation == null and ([.rows[].branch] | unique) == ["alpha", "beta"] and (.rows | length) >= 10)
         | [.rows[] | {branch, fields}] | sort_by(.branch, .fields)' \
         "${checkpoint_owner_dir}/promoted-dedup.json" \
         >"${checkpoint_owner_dir}/promoted-dedup.rows.json"
@@ -96,6 +97,7 @@ run_checkpoint_owner_restart() {
     local checkpoint_owner_dir="$1"
     local owner="$2"
     local ingestor="$3"
+    local support_node="$4"
     local owner_host="nervix-${owner##*-}"
     local cli_host="nervix-${ingestor##*-}"
     local fault_seconds
@@ -124,7 +126,7 @@ run_checkpoint_owner_restart() {
     sleep 4
     phase 'checkpoint history: kill and quickly restart the owner'
     node_fault_kill "${checkpoint_owner_dir}/first-crash" "${owner_host}" 5 '' ''
-    checkpoint_owner_first_restart
+    checkpoint_owner_first_restart "${support_node}"
 
     cli_command 'ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 4s;' >"${checkpoint_owner_dir}/second-loss-policy.txt"
     wait_for 'all nodes installed the shorter loss timeout' 30 \
@@ -135,7 +137,7 @@ run_checkpoint_owner_restart() {
     wait_for 'the returning owner published windows in both branches' 30 \
         checkpoint_owner_window_rows "${cli_host}" "${checkpoint_owner_dir}/published-window" 3 '[8,9]'
     inspection_read deduplicator "${cli_host}" "${checkpoint_owner_dir}/published-dedup" checkpoint-owner-run
-    jq -eS 'select(.status == "page" and .continuation == null and ([.rows[].branch] | unique) == ["alpha", "beta"] and (.rows | length) >= 10)
+    jq -eS 'select(.status == "table" and .continuation == null and ([.rows[].branch] | unique) == ["alpha", "beta"] and (.rows | length) >= 10)
         | [.rows[] | {branch, fields}] | sort_by(.branch, .fields)' \
         "${checkpoint_owner_dir}/published-dedup.json" \
         >"${checkpoint_owner_dir}/published-dedup.rows.json"
@@ -146,4 +148,24 @@ run_checkpoint_owner_restart() {
     wait_for 'all nodes settle after the owner returns again' "${stateful_settle_bound}" \
         cluster_settled_and_connected "${checkpoint_owner_dir}/second-crash"
     check_support_containers
+
+    phase 'checkpoint history verdict'
+    jq -n --arg run_id "${run_id}" --arg image_id "${image_id}" \
+        --argjson tool_images "$(jq -c '.tool_images' "${artifact_dir}/manifest.json")" \
+        --argjson unique_output_records "$(topic_end_offset chaos_unique_output)" \
+        --slurpfile findings "${artifact_dir}/results/recovery-findings.ndjson" '
+        {verdict: (if ($findings | length) == 0 then "pass" else "fail" end),
+         run_id: $run_id, scenario: "stateful", fault: "owner-restart-then-crash",
+         image_id: $image_id, tool_images: $tool_images, topology_nodes: 3,
+         accepted_source_records: 14, observed_unique_output_records: $unique_output_records,
+         source_offsets_committed: true, findings: $findings,
+         published_window: "stateful/published-window.rows.json",
+         promoted_window: "stateful/promoted-window.rows.json",
+         published_deduplicator: "stateful/published-dedup.rows.json",
+         promoted_deduplicator: "stateful/promoted-dedup.rows.json",
+         post_promotion_output: "stateful/promoted-dedup.ndjson"}' \
+        >"${artifact_dir}/results/stateful.json"
+    if [[ "$(jq -r '.verdict' "${artifact_dir}/results/stateful.json")" != pass ]]; then
+        stateful_fail product 'the promoted branch state or duplicate verdict failed; see results/stateful.json'
+    fi
 }

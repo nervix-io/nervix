@@ -395,7 +395,7 @@ fn every_acknowledgement_reaches_the_replication_of_the_state_it_names() {
             .assured("a frame can borrow the current state");
         // Installing the first owner history wakes a replica once so it can read that history.
         // Consume that wake before checking whether a retired route receives a later one.
-        admitted.replication().next_announcement().now_or_never();
+        let _ = admitted.replication().next_announcement().now_or_never();
         runtime.inner.state_replication_routing.retire(placement);
         runtime.handle_state_replication_ack(
             &replica,

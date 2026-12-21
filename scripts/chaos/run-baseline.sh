@@ -3306,6 +3306,12 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=stateful-scenario.sh
         source "${script_dir}/stateful-scenario.sh"
         run_stateful
+        if [[ "${fault}" == owner-restart-then-crash ]]; then
+            # This focused fault judges its own Kafka input, replicated branch state and output.
+            # The generic tail below reads chaos_input, which this fault does not produce.
+            current_phase="complete"
+            exit 0
+        fi
     elif [[ "${scenario}" == repartition ]]; then
         # shellcheck source=repartition-scenario.sh
         source "${script_dir}/repartition-scenario.sh"
