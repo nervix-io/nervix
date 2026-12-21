@@ -718,7 +718,10 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     .await
     .expect("handoff should publish the flush before waiting for the route");
     let task = nervix_primitives::task::spawn(route_task.run(route_input, stop_rx, force_flush));
-    let forced = timeout(Duration::from_secs(1), branch_output.recv())
+    let BranchHandOver {
+        batch: forced,
+        work,
+    } = timeout(Duration::from_secs(1), branch_output.recv())
         .await
         .expect("the handoff flush must publish admitted route output before freezing")
         .expect("the branch entrypoint remains open");
@@ -726,6 +729,10 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
         row_value(&forced.runtime_row(0).expect("one row"), "user_id"),
         Some(RuntimeValue::U32(11))
     );
+    // The node counts the batch until its branch dispatched it into the root relay, which this
+    // test stands in for by releasing the hand-over.
+    assert_eq!(counters.admitted_work(), 1);
+    drop(work);
     timeout(Duration::from_secs(1), engagement)
         .await
         .expect("handoff should finish after the route flush")
@@ -855,7 +862,10 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
 
     runtime.force_flush_domain(&domain);
 
-    let forced = timeout(Duration::from_secs(1), branch_output.recv())
+    let BranchHandOver {
+        batch: forced,
+        work,
+    } = timeout(Duration::from_secs(1), branch_output.recv())
         .await
         .expect("the force flush should publish the buffered route output")
         .expect("the branch entrypoint channel should remain open");
@@ -885,6 +895,11 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
     })
     .await
     .expect("the route obligation should clear once its output is published");
+    // The flushed output left the route's buffer, and its hand-over counts it until its branch
+    // dispatched it into the root relay, so a drain never reads the node as holding nothing in
+    // between.
+    assert_eq!(counters.admitted_work(), 1);
+    drop(work);
     assert_eq!(counters.admitted_work(), 0);
 
     stop.send_replace(Some(RouteStop::Finish));
@@ -922,8 +937,8 @@ fn a_checkpoint_with_nothing_admitted_before_it_is_answered_at_once() {
 #[test]
 fn a_held_checkpoint_counts_only_the_hand_overs_admitted_before_it() {
     let mut lanes = BranchDispatchLanes::default();
-    let first = lanes.admit(lane_batch(1));
-    let second = lanes.admit(lane_batch(2));
+    let first = lanes.admit(BranchHandOver::counted_apart(lane_batch(1)));
+    let second = lanes.admit(BranchHandOver::counted_apart(lane_batch(2)));
     let earlier = [first.admission, second.admission];
     lanes.queue(None, first);
     lanes.queue(None, second);
@@ -934,7 +949,7 @@ fn a_held_checkpoint_counts_only_the_hand_overs_admitted_before_it() {
     ));
     assert!(lanes.holds_checkpoint());
 
-    let later = lanes.admit(lane_batch(3));
+    let later = lanes.admit(BranchHandOver::counted_apart(lane_batch(3)));
     assert!(later.admission > earlier[1]);
     lanes.release(later.admission);
     lanes.release(earlier[0]);
@@ -952,14 +967,14 @@ fn a_held_checkpoint_counts_only_the_hand_overs_admitted_before_it() {
 #[test]
 fn refusing_queued_hand_overs_releases_a_held_checkpoint() {
     let mut lanes = BranchDispatchLanes::default();
-    let first = lanes.admit(lane_batch(1));
+    let first = lanes.admit(BranchHandOver::counted_apart(lane_batch(1)));
     lanes.queue(None, first);
     let (reply, _answer) = oneshot::channel();
     assert!(matches!(
         lanes.request_checkpoint(reply),
         BranchCheckpointRequest::Held
     ));
-    let later = lanes.admit(lane_batch(2));
+    let later = lanes.admit(BranchHandOver::counted_apart(lane_batch(2)));
     lanes.queue(None, later);
 
     lanes.reject_queued(&None, "branch generation expired before queued dispatch");
@@ -981,7 +996,7 @@ fn a_queued_hand_over_counts_as_waiting_until_the_lanes_hand_it_on() {
         BranchDispatchLanes::new(memory.line(nervix_models::HeldMemoryHolder::WaitingForRoom));
     let batch = crate::runtime::test_fixtures::input_batch();
     let carried = batch.held_bytes();
-    let admitted = lanes.admit(batch);
+    let admitted = lanes.admit(BranchHandOver::counted_apart(batch));
     assert_eq!(
         waiting(),
         0,
