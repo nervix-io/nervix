@@ -87,10 +87,10 @@ Feature: A single server keeps both branches' payment keys after a whole-cluster
       | beta   | paid-1     | before-crash |
     Then batch "before-crash" completes
     And HTTP receiver "payments" eventually receives at least 4 requests
-    Then within "60s" client "app" sees inferencer "running" section "tensor_1" rows matching
+    Then within "60s" client "app" sees inferencer "running" section "state" rows matching
       """
-      {"branch":{"tenant":"alpha"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[1.0,10.0]}}
-      {"branch":{"tenant":"beta"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[100.0,1000.0]}}
+      {"branch":{"tenant":"alpha"},"fields":{"total":[1.0,10.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"total":[100.0,1000.0]}}
       """
     When physical time passes for "4s"
     And all server process cluster nodes are killed by SIGKILL
@@ -100,10 +100,10 @@ Feature: A single server keeps both branches' payment keys after a whole-cluster
     And the last processor state counts 4 rows in 2 branches
     And within "60s" client "after-restart" sees window "payment_window" hold 4 rows
     And the last processor state counts 4 rows in 2 branches
-    Then within "60s" client "after-restart" sees inferencer "running" section "tensor_1" rows matching
+    Then within "60s" client "after-restart" sees inferencer "running" section "state" rows matching
       """
-      {"branch":{"tenant":"alpha"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[1.0,10.0]}}
-      {"branch":{"tenant":"beta"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[100.0,1000.0]}}
+      {"branch":{"tenant":"alpha"},"fields":{"total":[1.0,10.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"total":[100.0,1000.0]}}
       """
     When within "60s" client "after-restart" opens producer "resumed-payments" on ingestor "payments_in" expecting fields "tenant STRING, payment_id STRING, attempt STRING"
     And producer "resumed-payments" submits batch "after-crash" with rows
@@ -124,10 +124,10 @@ Feature: A single server keeps both branches' payment keys after a whole-cluster
       """
       {"tenant":"beta","vector":[200.0,2000.0]}
       """
-    Then within "60s" client "after-restart" sees inferencer "running" section "tensor_1" rows matching
+    Then within "60s" client "after-restart" sees inferencer "running" section "state" rows matching
       """
-      {"branch":{"tenant":"alpha"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[3.0,30.0]}}
-      {"branch":{"tenant":"beta"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[300.0,3000.0]}}
+      {"branch":{"tenant":"alpha"},"fields":{"total":[3.0,30.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"total":[300.0,3000.0]}}
       """
     And within "60s" client "after-restart" sees window "payment_window" hold 6 rows
     And the last processor state counts 6 rows in 2 branches

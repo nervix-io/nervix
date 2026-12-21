@@ -162,10 +162,10 @@ Feature: Checkpoints belong to the owner run that wrote them
       """
       {"tenant":"beta","vector":[300.0,3000.0]}
       """
-    Then within "60s" client "app" sees inferencer "running" section "tensor_1" rows matching
+    Then within "60s" client "app" sees inferencer "running" section "state" rows matching
       """
-      {"branch":{"tenant":"alpha"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[6.0,60.0]}}
-      {"branch":{"tenant":"beta"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[600.0,6000.0]}}
+      {"branch":{"tenant":"alpha"},"fields":{"total":[6.0,60.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"total":[600.0,6000.0]}}
       """
     When physical time passes for "4s"
     And server process node "{{owner}}" receives SIGKILL
@@ -176,10 +176,10 @@ Feature: Checkpoints belong to the owner run that wrote them
     And within "60s" client "app" sees window "payment_window" hold 6 rows
     And the last processor state counts 6 rows in 2 branches
     And within "60s" client "app" sees inferencer "running" hold 2 rows
-    Then within "60s" client "app" sees inferencer "running" section "tensor_1" rows matching
+    Then within "60s" client "app" sees inferencer "running" section "state" rows matching
       """
-      {"branch":{"tenant":"alpha"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[6.0,60.0]}}
-      {"branch":{"tenant":"beta"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[600.0,6000.0]}}
+      {"branch":{"tenant":"alpha"},"fields":{"total":[6.0,60.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"total":[600.0,6000.0]}}
       """
     When these Plexus commands are executed on the server process cluster
       """
@@ -202,10 +202,10 @@ Feature: Checkpoints belong to the owner run that wrote them
     And within "60s" client "app" sees window "payment_window" hold 8 rows
     And the last processor state counts 8 rows in 2 branches
     And within "60s" client "app" sees inferencer "running" hold 2 rows
-    Then within "60s" client "app" sees inferencer "running" section "tensor_1" rows matching
+    Then within "60s" client "app" sees inferencer "running" section "state" rows matching
       """
-      {"branch":{"tenant":"alpha"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[10.0,100.0]}}
-      {"branch":{"tenant":"beta"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[1000.0,10000.0]}}
+      {"branch":{"tenant":"alpha"},"fields":{"total":[10.0,100.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"total":[1000.0,10000.0]}}
       """
     When physical time passes for "4s"
     And server process node "{{owner}}" receives SIGKILL
@@ -227,10 +227,10 @@ Feature: Checkpoints belong to the owner run that wrote them
     And within "60s" client "app" sees window "payment_window" hold 10 rows
     And the last processor state counts 10 rows in 2 branches
     And within "60s" client "app" sees inferencer "running" hold 2 rows
-    Then within "60s" client "app" sees inferencer "running" section "tensor_1" rows matching
+    Then within "60s" client "app" sees inferencer "running" section "state" rows matching
       """
-      {"branch":{"tenant":"alpha"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[10.0,100.0]}}
-      {"branch":{"tenant":"beta"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[1000.0,10000.0]}}
+      {"branch":{"tenant":"alpha"},"fields":{"total":[10.0,100.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"total":[1000.0,10000.0]}}
       """
 
   Scenario: A whole-cluster crash restores the latest payment keys from either disk or a replica
@@ -273,10 +273,10 @@ Feature: Checkpoints belong to the owner run that wrote them
       """
       {"tenant":"beta","vector":[300.0,3000.0]}
       """
-    Then within "60s" client "app" sees inferencer "running" section "tensor_1" rows matching
+    Then within "60s" client "app" sees inferencer "running" section "state" rows matching
       """
-      {"branch":{"tenant":"alpha"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[6.0,60.0]}}
-      {"branch":{"tenant":"beta"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[600.0,6000.0]}}
+      {"branch":{"tenant":"alpha"},"fields":{"total":[6.0,60.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"total":[600.0,6000.0]}}
       """
     When physical time passes for "4s"
     And all server process cluster nodes are killed by SIGKILL
@@ -286,10 +286,10 @@ Feature: Checkpoints belong to the owner run that wrote them
     And the last processor state counts 6 rows in 2 branches
     And within "60s" client "after-restart" sees window "payment_window" hold 6 rows
     And the last processor state counts 6 rows in 2 branches
-    Then within "60s" client "after-restart" sees inferencer "running" section "tensor_1" rows matching
+    Then within "60s" client "after-restart" sees inferencer "running" section "state" rows matching
       """
-      {"branch":{"tenant":"alpha"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[6.0,60.0]}}
-      {"branch":{"tenant":"beta"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[600.0,6000.0]}}
+      {"branch":{"tenant":"alpha"},"fields":{"total":[6.0,60.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"total":[600.0,6000.0]}}
       """
 
   Scenario: A returning former owner cannot replace the state its successor published
@@ -379,10 +379,10 @@ Feature: Checkpoints belong to the owner run that wrote them
       """
       {"tenant":"beta","vector":[300.0,3000.0]}
       """
-    Then within "60s" client "inferencer_owner" sees inferencer "running" section "tensor_1" rows matching
+    Then within "60s" client "inferencer_owner" sees inferencer "running" section "state" rows matching
       """
-      {"branch":{"tenant":"alpha"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[6.0,60.0]}}
-      {"branch":{"tenant":"beta"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[600.0,6000.0]}}
+      {"branch":{"tenant":"alpha"},"fields":{"total":[6.0,60.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"total":[600.0,6000.0]}}
       """
     When physical time passes for "4s"
     And server process node "{{owner}}" receives SIGKILL
@@ -405,10 +405,10 @@ Feature: Checkpoints belong to the owner run that wrote them
       """
       {"tenant":"beta","vector":[400.0,4000.0]}
       """
-    Then within "60s" client "inferencer_reader" sees inferencer "running" section "tensor_1" rows matching
+    Then within "60s" client "inferencer_reader" sees inferencer "running" section "state" rows matching
       """
-      {"branch":{"tenant":"alpha"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[5.0,50.0]}}
-      {"branch":{"tenant":"beta"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[500.0,5000.0]}}
+      {"branch":{"tenant":"alpha"},"fields":{"total":[5.0,50.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"total":[500.0,5000.0]}}
       """
 
     When server process node "{{owner}}" restarts from its existing database
@@ -419,10 +419,10 @@ Feature: Checkpoints belong to the owner run that wrote them
     And physical time passes for "4s"
     And server process node "{{inferencer_replica}}" receives SIGKILL
     Then server process node "{{inferencer_replica}}" is terminated by SIGKILL
-    And within "60s" client "inferencer_reader" sees inferencer "running" section "tensor_1" rows matching
+    And within "60s" client "inferencer_reader" sees inferencer "running" section "state" rows matching
       """
-      {"branch":{"tenant":"alpha"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[5.0,50.0]}}
-      {"branch":{"tenant":"beta"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":[500.0,5000.0]}}
+      {"branch":{"tenant":"alpha"},"fields":{"total":[5.0,50.0]}}
+      {"branch":{"tenant":"beta"},"fields":{"total":[500.0,5000.0]}}
       """
 
   Scenario: A former window owner cannot replace its successor's retained rows
