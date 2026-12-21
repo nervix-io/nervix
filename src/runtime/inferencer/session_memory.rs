@@ -1,10 +1,11 @@
 //! What one native session holds, counted where ONNX Runtime takes it.
 //!
 //! Layer: data plane.
-//! Owns: the count of a session's native memory: what its load left allocated, and what its memory
+//! Owns: the measure of a load on the thread that runs it, and the count of a session's native
+//! memory: what its load left allocated of its own, beside the model it shares, and what its memory
 //! pool keeps for a later run.
 //! Depends on: the process allocator's counters of the calling thread, ONNX Runtime's statistics of
-//! a session's pool, and the unit's inference recorder.
+//! a session's pool, the unit's inference recorder and the node's held memory.
 //! Must not know: Models, tensors, what a run computes or how the count is shown.
 
 #![cfg_attr(
@@ -23,6 +24,7 @@ use std::ffi::CStr;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_execution::{HeldBytes, HeldLine};
 use nervix_models::InferencerWorkingMemory;
 use nervix_recovery::Reported as _;
 use ort::{
@@ -32,7 +34,6 @@ use ort::{
 };
 use tikv_jemalloc_ctl::thread::{self, ThreadLocal};
 
-use super::InferencerError;
 use crate::metrics::{InferencerSessionBytes, InferencerStateMetrics};
 
 /// Why ONNX Runtime's figures for a session's memory pool could not be read. The session runs all
@@ -233,35 +234,37 @@ impl Drop for PoolStatistics {
     }
 }
 
-/// The count of one session's native memory, in the figures of its inferencer's unit. The session
-/// holds it, so the count leaves those figures whenever the session ends, with a panicked run
-/// included.
-pub(super) struct SessionMemory {
-    /// What the load left allocated beside the pool's idle memory. It stays as long as the session.
-    model: u64,
-    /// Nothing for a session that releases its working memory: it keeps none between runs.
-    pool: Option<SessionPool>,
-    counted: InferencerSessionBytes,
+/// A load being measured on the thread that runs it, from before its first allocation: a session's
+/// load, and whatever that thread reads for it on the way, such as the weights of a model its
+/// session shares.
+pub(super) struct LoadMeasure {
+    count: LoadCount,
+    working_memory: InferencerWorkingMemory,
 }
 
-impl SessionMemory {
-    /// Loads a session with `load`, on the calling thread, and counts what the load left allocated.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the caller supplies the one load of a branch's session, \
-                                   which its admitted job runs")
-    )]
-    pub(super) fn count_load(
-        working_memory: InferencerWorkingMemory,
-        metrics: &InferencerStateMetrics,
-        load: impl FnOnce() -> error_stack::Result<Session, InferencerError>,
-    ) -> error_stack::Result<(Session, Self), InferencerError> {
-        let count = LoadCount::begin();
-        let session = load()?;
-        let loaded = count.kept();
-        let pool = match working_memory {
+/// What a measured load left allocated beside the pool of the session it loaded, and that pool.
+pub(super) struct MeasuredLoad {
+    /// It stays allocated for as long as what the load produced lives.
+    kept: u64,
+    /// Nothing for a session that releases its working memory: it keeps none between runs.
+    pool: Option<SessionPool>,
+}
+
+impl LoadMeasure {
+    /// Begins measuring a load on the calling thread, which runs all of it.
+    pub(super) fn begin(working_memory: InferencerWorkingMemory) -> Self {
+        Self {
+            count: LoadCount::begin(),
+            working_memory,
+        }
+    }
+
+    /// Ends the measure on the same thread once the load has `session`.
+    pub(super) fn end(self, session: &Session) -> MeasuredLoad {
+        let loaded = self.count.kept();
+        let pool = match self.working_memory {
             InferencerWorkingMemory::Released => None,
-            InferencerWorkingMemory::Retained => match SessionPool::read(&session) {
+            InferencerWorkingMemory::Retained => match SessionPool::read(session) {
                 Ok(pool) => Some(pool),
                 Err(error) => {
                     Err::<(), _>(error).reported("read a loaded inference session's memory pool");
@@ -269,21 +272,81 @@ impl SessionMemory {
                 }
             },
         };
-        let model = match &pool {
+        let kept = match &pool {
             None => loaded,
             Some(pool) => nervix_primitives::expect_lint!(
                 nervix::clamped_arithmetic,
-                "the thread counted the load and the library its pool, and a model holds no less \
+                "the thread counted the load and the library its pool, and a load keeps no less \
                  than nothing however the two disagree",
                 loaded.saturating_sub(pool.idle)
             ),
         };
-        let memory = Self {
-            model,
-            pool,
-            counted: metrics.track_session(loaded),
+        MeasuredLoad { kept, pool }
+    }
+}
+
+impl MeasuredLoad {
+    /// Counts the session this load loaded as holding all of what the load left: a session that
+    /// loaded nothing it shares.
+    pub(super) fn into_own(
+        self,
+        metrics: &InferencerStateMetrics,
+        sessions: &HeldLine,
+    ) -> SessionMemory {
+        let Self { kept, pool } = self;
+        SessionMemory::new(kept, pool, metrics, sessions)
+    }
+
+    /// Counts the session this load loaded as holding nothing of its own beside its pool, and
+    /// returns what the load left for the model loaded with the session, whose count takes it
+    /// whole: the weights it read and the packed copies, and with them the graph and kernels of
+    /// this first session of the model.
+    pub(super) fn into_model(
+        self,
+        metrics: &InferencerStateMetrics,
+        sessions: &HeldLine,
+    ) -> (SessionMemory, u64) {
+        let Self { kept, pool } = self;
+        (SessionMemory::new(0, pool, metrics, sessions), kept)
+    }
+}
+
+/// The count of one session's native memory beside the model it runs, in the figures of its
+/// inferencer's unit and in the node's held memory. The session holds it, so the count leaves both
+/// whenever the session ends, with a panicked run included.
+pub(super) struct SessionMemory {
+    /// What the session holds of its own beside its pool and the model it shares: its graph and
+    /// kernels. Nothing for the session whose load loaded the model: the model's count took that
+    /// load whole. It stays as long as the session.
+    own: u64,
+    /// Nothing for a session that releases its working memory: it keeps none between runs.
+    pool: Option<SessionPool>,
+    counted: InferencerSessionBytes,
+    /// The same bytes in the node's held memory, on its line for sessions.
+    held: HeldBytes,
+}
+
+impl SessionMemory {
+    /// Counts a session that holds `own` bytes beside `pool`, in the figures of `metrics` and on
+    /// the node's `sessions` line.
+    fn new(
+        own: u64,
+        pool: Option<SessionPool>,
+        metrics: &InferencerStateMetrics,
+        sessions: &HeldLine,
+    ) -> Self {
+        let held = match &pool {
+            None => own,
+            Some(pool) => own
+                .checked_add(pool.idle)
+                .assured("one process never holds 2^64 bytes"),
         };
-        Ok((session, memory))
+        Self {
+            own,
+            pool,
+            counted: metrics.track_session(held),
+            held: sessions.hold(held),
+        }
     }
 
     /// Begins one admitted job of the session on the calling thread. A session without a pool holds
@@ -314,11 +377,12 @@ impl SessionMemory {
         match SessionPool::read(session) {
             Ok(pool) => {
                 let held = self
-                    .model
+                    .own
                     .checked_add(pool.idle)
                     .assured("one process never holds 2^64 bytes");
                 self.pool = Some(pool);
                 self.counted.set(held);
+                self.held.resize(held);
             }
             Err(error) => {
                 Err::<(), _>(error).reported("read an inference session's memory pool");

@@ -65,7 +65,8 @@ mod command_execution;
 mod inferencer;
 mod message_errors;
 pub(crate) use inferencer::{
-    InferencerBranchBytes, InferencerSessionBytes, InferencerSessionTotals, InferencerStateMetrics,
+    InferencerBranchBytes, InferencerModelUse, InferencerSessionBytes, InferencerSessionTotals,
+    InferencerStateMetrics,
 };
 pub(crate) use message_errors::NodeMessageErrors;
 mod connector;

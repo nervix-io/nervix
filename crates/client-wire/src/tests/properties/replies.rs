@@ -377,6 +377,8 @@ impl WireValues<'_> {
                 state_bytes: self.arbitrary.entropy().any_u64(),
                 sessions: self.arbitrary.entropy().any_u64(),
                 session_bytes: self.arbitrary.entropy().any_u64(),
+                model_bytes: self.arbitrary.entropy().any_u64(),
+                run_bytes: self.arbitrary.entropy().any_u64(),
                 published_revision: Some(self.arbitrary.entropy().any_u64()),
                 persisted_revision: None,
                 replicas,

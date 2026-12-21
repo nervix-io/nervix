@@ -33,9 +33,15 @@ pub struct InferencerStateSummary {
     pub state_bytes: u64,
     /// Model sessions the unit's branches have loaded. A branch loads its own on its first batch.
     pub sessions: u64,
-    /// Native memory those sessions hold: their models and the working memory they retain. It
-    /// leaves out the tensors counted in `state_bytes`.
+    /// Native memory those sessions hold of their own beside the model they run: their graphs and
+    /// kernels and the working memory they retain. It leaves out the tensors counted in
+    /// `state_bytes`.
     pub session_bytes: u64,
+    /// Native memory of the loaded model the sessions run, which a node holds once however many
+    /// sessions, units and inferencers run it.
+    pub model_bytes: u64,
+    /// Working memory of the unit's model runs in progress.
+    pub run_bytes: u64,
     /// Maximum branch-local revision observed at this stage; absent when there was no state.
     pub published_revision: Option<u64>,
     pub persisted_revision: Option<u64>,

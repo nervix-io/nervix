@@ -87,6 +87,7 @@ impl WasmRestoreProof<'_> {
                     init.clone(),
                     execution_now,
                     saved,
+                    None,
                 )
                 .await;
             if let Some(needed) = allowance.allowance_shortfall(MemoryClass::StateRead) {

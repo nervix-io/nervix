@@ -12,7 +12,8 @@
 
 use std::path::PathBuf;
 
-use nervix_models::Unit;
+use nervix_execution::HeldMemory;
+use nervix_models::{HeldMemoryHolder, Unit};
 use ort::value::Tensor;
 
 use super::{super::OnnxSessionOptions, *};
@@ -30,24 +31,32 @@ fn recorder() -> InferencerStateMetrics {
     RuntimeMetrics::default().inferencer_state_metrics(&domain, &name, Unit::SINGLE, None)
 }
 
-fn load(
-    file: &str,
-    working_memory: InferencerWorkingMemory,
-    metrics: &InferencerStateMetrics,
-) -> (Session, SessionMemory) {
+/// A measured load of the model in `file`, on the calling thread.
+fn measured(file: &str, working_memory: InferencerWorkingMemory) -> (Session, MeasuredLoad) {
     // The test stands for a node, which loaded ONNX Runtime when it started. That also took the
     // memory the library keeps for the whole process, which no session holds.
     let environment = crate::runtime::loaded_onnx_environment();
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/onnx")
         .join(file);
-    SessionMemory::count_load(working_memory, metrics, || {
-        OnnxSessionOptions::inference(environment, working_memory)
-            .change_context(InferencerError::InitializeSession)?
-            .commit_from_file(&path)
-            .change_context_lazy(|| InferencerError::LoadModel { path: path.clone() })
-    })
-    .assured("`just generate-test-onnx` wrote the model")
+    let measure = LoadMeasure::begin(working_memory);
+    let session = OnnxSessionOptions::inference(environment, working_memory)
+        .assured("the loaded environment builds session options")
+        .commit_from_file(&path)
+        .assured("`just generate-test-onnx` wrote the model");
+    let load = measure.end(&session);
+    (session, load)
+}
+
+/// A session of the model in `file` that shares nothing, so it counts all its load left as its own.
+fn load(
+    file: &str,
+    working_memory: InferencerWorkingMemory,
+    metrics: &InferencerStateMetrics,
+) -> (Session, SessionMemory) {
+    let (session, load) = measured(file, working_memory);
+    let sessions = HeldMemory::new().line(HeldMemoryHolder::Sessions);
+    (session, load.into_own(metrics, &sessions))
 }
 
 fn score(session: &mut Session) {
@@ -142,6 +151,43 @@ fn a_retained_session_is_counted_with_its_pool_and_a_released_one_as_it_was_load
         score(&mut session);
         memory.end_job(&session, job);
         assert!(retained.session_totals().bytes >= after_one);
+    }
+}
+
+/// The first session of a model gives its whole load to the model's count: the weights it read and
+/// the session's graph and kernels with them. The session then counts only its pool, on the node's
+/// line for sessions as in its unit's figures, and both leave with it.
+#[test]
+fn the_first_session_of_a_model_gives_its_load_to_the_model_and_counts_only_its_pool() {
+    for working_memory in [
+        InferencerWorkingMemory::Released,
+        InferencerWorkingMemory::Retained,
+    ] {
+        let held = HeldMemory::new();
+        let sessions = held.line(HeldMemoryHolder::Sessions);
+        let line = || {
+            held.report()
+                .bytes_of(HeldMemoryHolder::Sessions)
+                .assured("the report has a line for sessions")
+        };
+        let metrics = recorder();
+        let (mut session, load) = measured("table_score.onnx", working_memory);
+        let (mut memory, model) = load.into_model(&metrics, &sessions);
+        assert!(
+            (TABLE..TABLE + GRAPH).contains(&model),
+            "{working_memory:?}: {model}"
+        );
+        let own = metrics.session_totals().bytes;
+        assert!(own < GRAPH, "{working_memory:?}: {own}");
+        assert_eq!(line(), own, "{working_memory:?}");
+        let job = memory.begin_job();
+        score(&mut session);
+        memory.end_job(&session, job);
+        assert_eq!(line(), metrics.session_totals().bytes, "{working_memory:?}");
+        drop(session);
+        drop(memory);
+        assert_eq!(line(), 0, "{working_memory:?}");
+        assert_eq!(metrics.session_totals().sessions, 0, "{working_memory:?}");
     }
 }
 

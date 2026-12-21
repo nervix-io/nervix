@@ -35,27 +35,30 @@ use ahash::{HashMap, HashMapExt};
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, HeldLine, MemoryClass};
 use nervix_models::{
-    InferencerExecutionMode, InferencerTensorDeclaration, InferencerWorkingMemory,
+    HeldMemoryHolder, InferencerExecutionMode, InferencerTensorDeclaration, InferencerWorkingMemory,
 };
-use nervix_primitives::sync::{Arc, StdArc};
+use nervix_primitives::sync::{Arc, StdArc, blocking::OnceLock};
 use nervix_roto::UdfExecutor;
 use ort::{
-    session::{Session, SessionInputValue},
+    session::{Session, SessionInputValue, builder::PrepackedWeights},
     value::{DynValue, Tensor},
 };
 
 use super::{
     InferencerError, OnnxSessionOptions, RuntimeTensorSchema,
     columns::{MessageTensor, TensorColumn},
+    loaded_models::{LoadedModels, ModelIdentity, ModelParts, SharedModel},
+    model_weights::{ModelWeights, OnnxSchema},
     onnx_environment,
-    session_memory::SessionMemory,
+    session_memory::{LoadMeasure, SessionMemory},
     stateful::{CarriedState, NativeGeneration, PreparedInitial},
 };
 use crate::{
-    metrics::InferencerStateMetrics,
+    metrics::{InferencerModelUse, InferencerStateMetrics},
     registry::{InferencerMessageInputPlan, InferencerStatePlan},
+    runtime::shared_loads::Acquired,
     runtime_schema::RuntimeRecordBatch,
 };
 
@@ -204,14 +207,35 @@ enum InputSlot {
     State(usize),
 }
 
-/// The branch's native session, with each model port resolved to the declaration it serves, and the
-/// count of the native memory it holds.
+/// A loaded session with each model port resolved to the declaration it serves, and the count of
+/// the native memory it holds of its own.
+struct LoadedSession {
+    session: Session,
+    memory: SessionMemory,
+    inputs: Vec<InputSlot>,
+    public_outputs: Vec<usize>,
+    state_outputs: Vec<usize>,
+}
+
+/// The first session of a model on this node, and what its load read and packed for every later
+/// session of the model.
+struct FirstSession {
+    session: LoadedSession,
+    model: ModelParts,
+}
+
+/// The branch's native session, with each model port resolved to the declaration it serves, the
+/// count of the native memory it holds of its own, and the node's copy of the model it runs.
 struct BoundSession {
     session: Session,
     memory: SessionMemory,
     inputs: Vec<InputSlot>,
     public_outputs: Vec<usize>,
     state_outputs: Vec<usize>,
+    /// The unit's count of the model this session runs, which it gives back before the model.
+    _model_use: InferencerModelUse,
+    /// The node's one copy of the model. Declared last: the session that runs on it is gone first.
+    _model: StdArc<SharedModel>,
 }
 
 /// One branch's model: its native session, loaded on the first admitted batch, and the
@@ -335,35 +359,74 @@ impl InferenceSession {
     }
 
     /// Load the model at `path` behind the node's data-path semaphore and resolve each of its ports
-    /// to the declaration it serves. A held permit or a full bulk memory class waits, because the
-    /// branch already holds the batch that needs the session.
+    /// to the declaration it serves. The session runs the node's one copy of the model `identity`
+    /// names: the first session to need the model loads that copy with itself, and a session that
+    /// needs it while that load runs waits for the load rather than loading a second copy. A held
+    /// permit or a full bulk memory class waits, because the branch already holds the batch that
+    /// needs the session.
     pub(in crate::runtime) async fn load(
         &mut self,
         executor: &Executor,
+        models: &LoadedModels,
+        identity: &ModelIdentity,
         path: &Path,
         prepared: &Arc<PreparedInference>,
     ) -> error_stack::Result<(), InferencerError> {
+        let acquired = models.acquire(identity).await;
         let path = path.to_path_buf();
         let definition = prepared.clone();
         let metrics = self.metrics.clone();
+        let sessions = executor.held_memory().line(HeldMemoryHolder::Sessions);
         // ONNX Runtime allocates a session's memory itself and keeps it for as long as the
         // inferencer holds the session, which no transient budget can stand for, so the load takes
-        // only the admission token behind the data-path semaphore. The session counts what it holds
-        // once it is loaded.
+        // only the admission token behind the data-path semaphore. The session and the model count
+        // what they hold once they are loaded.
         let reservation = executor
             .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(InferencerError::LoadExecution)?;
-        let bound = executor
-            .run(
-                CpuForm::Behind(CpuSemaphore::DataPath),
-                reservation,
-                move |_charge, cancellation| {
-                    BoundSession::load(&path, &definition, &metrics, cancellation)
-                },
-            )
-            .await
-            .change_context(InferencerError::LoadExecution)??;
+        let bound = match acquired {
+            Acquired::Loaded(model) => executor
+                .run(
+                    CpuForm::Behind(CpuSemaphore::DataPath),
+                    reservation,
+                    move |_charge, cancellation| {
+                        BoundSession::join(
+                            &path,
+                            &definition,
+                            &metrics,
+                            &sessions,
+                            model,
+                            cancellation,
+                        )
+                    },
+                )
+                .await
+                .change_context(InferencerError::LoadExecution)??,
+            Acquired::Load(loading) => {
+                let schema = models.schema();
+                let first = executor
+                    .run(
+                        CpuForm::Behind(CpuSemaphore::DataPath),
+                        reservation,
+                        move |_charge, cancellation| {
+                            BoundSession::load_first(
+                                &path,
+                                &definition,
+                                &metrics,
+                                &sessions,
+                                &schema,
+                                cancellation,
+                            )
+                        },
+                    )
+                    .await
+                    .change_context(InferencerError::LoadExecution)??;
+                let FirstSession { session, model } = first;
+                let model = models.complete(loading, model);
+                session.bind(model, &self.metrics)
+            }
+        };
         self.bound = Some(bound);
         Ok(())
     }
@@ -569,10 +632,14 @@ impl InferenceSession {
         carried: Option<Arc<NativeGeneration>>,
         limit: u64,
     ) -> error_stack::Result<ChunkOutcome, InferencerError> {
+        // The run's working memory counts in the node's held memory and in its unit's figures for
+        // as long as the job that runs it lives.
         let charge = executor
             .reserve(MemoryClass::Relay, chunk.charge.max(1))
             .await
-            .change_context(InferencerError::RunExecution)?;
+            .change_context(InferencerError::RunExecution)?
+            .held_as(&executor.held_memory().line(HeldMemoryHolder::Runs));
+        let running = self.metrics.track_run(charge.bytes());
         let bound = self
             .bound
             .take()
@@ -587,6 +654,7 @@ impl InferenceSession {
                 bound,
                 &mut self.bound,
                 move |mut bound, _charge, cancellation| {
+                    let _running = running;
                     let taken = bound.memory.begin_job();
                     let outcome = match definition.mode {
                         InferencerExecutionMode::PerMessage => bound.run_messages(
@@ -630,29 +698,102 @@ impl InferenceSession {
 }
 
 impl BoundSession {
-    /// Load the model and resolve every one of its ports, which validation has already matched to
-    /// the declaration. The session carries the options [`OnnxSessionOptions`] sets on every
-    /// session, keeping the working memory the inferencer states, and counts what it holds in the
-    /// figures of `metrics`.
-    fn load(
+    /// Builds a session of the model at `path`, given `weights` in place of the copies it would load
+    /// from the model and keeping what ONNX Runtime packs in `prepacked`. The session carries the
+    /// options [`OnnxSessionOptions`] sets on every session, keeping the working memory the
+    /// inferencer states.
+    fn open(
+        path: &Path,
+        definition: &PreparedInference,
+        weights: &ModelWeights,
+        prepacked: &PrepackedWeights,
+    ) -> error_stack::Result<Session, InferencerError> {
+        let environment = onnx_environment().change_context(InferencerError::InitializeSession)?;
+        let builder = OnnxSessionOptions::inference(environment, definition.working_memory)
+            .change_context(InferencerError::InitializeSession)?;
+        let builder = weights
+            .give(builder)
+            .change_context(InferencerError::InitializeSession)?;
+        let builder = builder
+            .with_prepacked_weights(prepacked)
+            .map_err(ort::Error::<()>::from)
+            .change_context(InferencerError::InitializeSession)?;
+        let mut builder = builder;
+        builder
+            .commit_from_file(path)
+            .change_context_lazy(|| InferencerError::LoadModel {
+                path: path.to_path_buf(),
+            })
+    }
+
+    /// Loads the model's weights and the first session of it on this node, on the calling thread.
+    /// The model's count takes all of what the load left beside the session's pool: the weights,
+    /// the packed copies and the first session's graph and kernels.
+    fn load_first(
         path: &Path,
         definition: &PreparedInference,
         metrics: &InferencerStateMetrics,
+        sessions: &HeldLine,
+        schema: &OnceLock<OnnxSchema>,
+        cancellation: &Cancellation,
+    ) -> error_stack::Result<FirstSession, InferencerError> {
+        cancellation
+            .check()
+            .change_context(InferencerError::Cancelled)?;
+        // The schema stays for as long as the node, so it is compiled before the load is measured.
+        let schema = schema.get_or_init(|| {
+            OnnxSchema::compile()
+                .assured("the embedded ONNX schema compiles, as its owner test shows")
+        });
+        let measure = LoadMeasure::begin(definition.working_memory);
+        let weights = ModelWeights::of_file(schema, path);
+        let prepacked = PrepackedWeights::new();
+        let session = Self::open(path, definition, &weights, &prepacked)?;
+        let (memory, bytes) = measure.end(&session).into_model(metrics, sessions);
+        let session = LoadedSession::resolve(session, memory, definition)?;
+        Ok(FirstSession {
+            session,
+            model: ModelParts {
+                weights,
+                prepacked,
+                bytes,
+            },
+        })
+    }
+
+    /// Loads one more session of `model` on the calling thread, given the weights and packed copies
+    /// the node keeps for it, and counts what its load left as its own.
+    fn join(
+        path: &Path,
+        definition: &PreparedInference,
+        metrics: &InferencerStateMetrics,
+        sessions: &HeldLine,
+        model: StdArc<SharedModel>,
         cancellation: &Cancellation,
     ) -> error_stack::Result<Self, InferencerError> {
         cancellation
             .check()
             .change_context(InferencerError::Cancelled)?;
-        let environment = onnx_environment().change_context(InferencerError::InitializeSession)?;
-        let (session, memory) =
-            SessionMemory::count_load(definition.working_memory, metrics, || {
-                OnnxSessionOptions::inference(environment, definition.working_memory)
-                    .change_context(InferencerError::InitializeSession)?
-                    .commit_from_file(path)
-                    .change_context_lazy(|| InferencerError::LoadModel {
-                        path: path.to_path_buf(),
-                    })
-            })?;
+        let measure = LoadMeasure::begin(definition.working_memory);
+        let session = Self::open(
+            path,
+            definition,
+            model.value().weights(),
+            model.value().prepacked(),
+        )?;
+        let memory = measure.end(&session).into_own(metrics, sessions);
+        let session = LoadedSession::resolve(session, memory, definition)?;
+        Ok(session.bind(model, metrics))
+    }
+}
+
+impl LoadedSession {
+    /// Resolves every port of `session`, which validation has already matched to the declaration.
+    fn resolve(
+        session: Session,
+        memory: SessionMemory,
+        definition: &PreparedInference,
+    ) -> error_stack::Result<Self, InferencerError> {
         let mut message_ports = HashMap::with_capacity(definition.inputs.len());
         for (index, mapping) in definition.inputs.iter().enumerate() {
             message_ports.insert(mapping.tensor.as_str(), index);
@@ -705,6 +846,28 @@ impl BoundSession {
             public_outputs,
             state_outputs,
         })
+    }
+
+    /// Binds the session to the node's copy of the model it runs, counted once in the unit's
+    /// figures however many of its sessions run it.
+    fn bind(self, model: StdArc<SharedModel>, metrics: &InferencerStateMetrics) -> BoundSession {
+        let Self {
+            session,
+            memory,
+            inputs,
+            public_outputs,
+            state_outputs,
+        } = self;
+        let model_use = metrics.use_model(StdArc::as_ptr(&model).addr(), model.value().bytes());
+        BoundSession {
+            session,
+            memory,
+            inputs,
+            public_outputs,
+            state_outputs,
+            _model_use: model_use,
+            _model: model,
+        }
     }
 }
 

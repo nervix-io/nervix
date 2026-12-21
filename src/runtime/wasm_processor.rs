@@ -328,6 +328,34 @@ impl std::fmt::Display for WasmBranchModule {
 pub(super) struct WasmLiveInstance {
     pub(super) module: WasmBranchModule,
     pub(super) guest: nervix_wasm::BranchWasmGuest,
+    /// The figures of the guest's execution unit, which a branch's guest counts in while it lives;
+    /// none for a guest Nervix creates only to discard it. Declared after the guest, which takes
+    /// its share back first.
+    pub(super) _unit_guests: Option<StdArc<SharedGuestTally>>,
+}
+
+/// One WASM processor unit whose guests this node counts together.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct WasmGuestUnit {
+    pub(super) domain: DomainName,
+    pub(super) processor: ModelName,
+    pub(super) unit: Unit,
+}
+
+/// What the live guests of one unit hold, kept while one of them lives.
+pub(super) type SharedGuestTally =
+    crate::runtime::shared_loads::Shared<WasmGuestUnit, StdArc<nervix_wasm::GuestMemoryTally>>;
+
+impl Runtime {
+    /// The figures of `unit`'s guests on this node, which a new guest of the unit joins.
+    pub(super) async fn wasm_guest_tally(&self, unit: WasmGuestUnit) -> StdArc<SharedGuestTally> {
+        match self.inner.wasm_guests.acquire(&unit).await {
+            crate::runtime::shared_loads::Acquired::Loaded(tally) => tally,
+            crate::runtime::shared_loads::Acquired::Load(loading) => {
+                loading.complete(StdArc::new(nervix_wasm::GuestMemoryTally::default()))
+            }
+        }
+    }
 }
 
 impl WasmCompiledBranchProcessor {
@@ -350,6 +378,7 @@ impl WasmCompiledBranchProcessor {
         init: WasmBranchInit,
         execution_now: Timestamp,
         saved: Option<RestorableGuestState<'_>>,
+        unit_guests: Option<StdArc<SharedGuestTally>>,
     ) -> error_stack::Result<WasmLiveInstance, WasmInstanceError> {
         let mut restored_bytes = None;
         let mut restored_revision = None;
@@ -368,7 +397,16 @@ impl WasmCompiledBranchProcessor {
             )
             .await;
         match instantiation {
-            Ok(guest) => Ok(WasmLiveInstance { module, guest }),
+            Ok(mut guest) => {
+                if let Some(unit_guests) = &unit_guests {
+                    guest.join_tally(StdArc::clone(unit_guests.value()));
+                }
+                Ok(WasmLiveInstance {
+                    module,
+                    guest,
+                    _unit_guests: unit_guests,
+                })
+            }
             Err(error) => Err(module.guest_failure(error, restored_revision)),
         }
     }
@@ -936,6 +974,14 @@ pub(super) async fn ensure_wasm_processor_instance(
         };
         let init = module.branch_init(guest_input_relay, input_schema, output_schemas);
         let saved = replicated_state.restore_guest_state();
+        let unit_guests = branch
+            .runtime
+            .wasm_guest_tally(WasmGuestUnit {
+                domain: branch.domain.clone(),
+                processor: processor.clone(),
+                unit: replicated_state.placement.unit,
+            })
+            .await;
         let instantiation = compiled_module
             .instantiate_branch(
                 branch.runtime.executor(),
@@ -944,6 +990,7 @@ pub(super) async fn ensure_wasm_processor_instance(
                 init,
                 execution_now,
                 saved.restorable(),
+                Some(unit_guests),
             )
             .await;
         let live = match instantiation {

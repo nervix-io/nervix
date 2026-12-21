@@ -32,6 +32,8 @@ use super::{MetricKey, PROMETHEUS_LABELS, RuntimeMetrics, prometheus_label_value
 const STATE_BYTES: &str = "inferencer_state_bytes";
 const SESSIONS: &str = "inferencer_sessions";
 const SESSION_BYTES: &str = "inferencer_session_bytes";
+const MODEL_BYTES: &str = "inferencer_model_bytes";
+const RUN_BYTES: &str = "inferencer_run_bytes";
 const SNAPSHOT_FAILURES: &str = "inferencer_snapshot_failures_total";
 const RESTORED_BRANCHES: &str = "inferencer_restored_branches_total";
 const RESET_BRANCHES: &str = "inferencer_reset_branches_total";
@@ -41,6 +43,8 @@ pub(super) struct InferencerStateMetricSeries {
     bytes: GaugeVec,
     sessions: IntGaugeVec,
     session_bytes: IntGaugeVec,
+    model_bytes: IntGaugeVec,
+    run_bytes: IntGaugeVec,
     failures: IntCounterVec,
     restored: IntCounterVec,
     reset: IntCounterVec,
@@ -56,10 +60,23 @@ struct Children {
     bytes: Gauge,
     sessions: IntGauge,
     session_bytes: IntGauge,
+    model_bytes: IntGauge,
+    run_bytes: IntGauge,
     failures: IntCounter,
     restored: IntCounter,
     reset: IntCounter,
     last_warning: Mutex<Option<Instant>>,
+    /// The loaded models the unit's sessions run, by the address of the shared allocation, which
+    /// stays the model's for as long as a use of it holds it here. A model counts once in
+    /// `model_bytes` however many of the unit's sessions run it.
+    models: DashMap<usize, ModelUsers>,
+}
+
+/// The sessions of one unit that run one loaded model, and the model's bytes.
+#[derive(Debug)]
+struct ModelUsers {
+    sessions: u64,
+    bytes: i64,
 }
 
 /// A weak reference is needed only inside this owner to withdraw children at their last lease.
@@ -81,12 +98,31 @@ pub(crate) struct InferencerSessionBytes {
     bytes: i64,
 }
 
-/// The model sessions one unit's branches have loaded, and the native memory they hold together.
-/// The two are read one after the other while sessions come and go, so they are not one cut.
+/// One session's use of the loaded model it runs, which counts the model once in its unit's
+/// figures for as long as one of the unit's sessions runs it.
+#[derive(Debug)]
+pub(crate) struct InferencerModelUse {
+    metrics: InferencerStateMetrics,
+    model: usize,
+}
+
+/// The working memory one model run is admitted with, counted in its unit's figures while it runs.
+#[derive(Debug)]
+pub(crate) struct InferencerRunBytes {
+    metrics: InferencerStateMetrics,
+    bytes: i64,
+}
+
+/// The model sessions one unit's branches have loaded and the native memory they hold of their
+/// own, the loaded models they run, each once, and the working memory of their runs in progress.
+/// The figures are read one after the other while sessions and runs come and go, so they are not
+/// one cut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InferencerSessionTotals {
     pub(crate) sessions: u64,
     pub(crate) bytes: u64,
+    pub(crate) model_bytes: u64,
+    pub(crate) run_bytes: u64,
 }
 
 impl InferencerStateMetricSeries {
@@ -113,8 +149,20 @@ impl InferencerStateMetricSeries {
             session_bytes: gauge(
                 registry,
                 SESSION_BYTES,
-                "Native memory held by the loaded model sessions of inference branches: their \
-                 models and the working memory they retain.",
+                "Native memory the loaded model sessions of inference branches hold of their own \
+                 beside the models they run: their graphs and kernels and the working memory they \
+                 retain.",
+            ),
+            model_bytes: gauge(
+                registry,
+                MODEL_BYTES,
+                "Native memory of the loaded models the sessions of inference branches run, each \
+                 model once.",
+            ),
+            run_bytes: gauge(
+                registry,
+                RUN_BYTES,
+                "Working memory of the model runs of inference branches in progress.",
             ),
             failures: counter(
                 registry,
@@ -192,10 +240,13 @@ impl InferencerStateMetricSeries {
             bytes: group.bytes.with_label_values(&labels),
             sessions: group.sessions.with_label_values(&labels),
             session_bytes: group.session_bytes.with_label_values(&labels),
+            model_bytes: group.model_bytes.with_label_values(&labels),
+            run_bytes: group.run_bytes.with_label_values(&labels),
             failures: group.failures.with_label_values(&labels),
             restored: group.restored.with_label_values(&labels),
             reset: group.reset.with_label_values(&labels),
             last_warning: Mutex::new(None),
+            models: DashMap::new(),
         })
     }
 
@@ -207,6 +258,12 @@ impl InferencerStateMetricSeries {
             .remove_label_values(labels)
             .assured("the current unit owns its registered labels");
         self.session_bytes
+            .remove_label_values(labels)
+            .assured("the current unit owns its registered labels");
+        self.model_bytes
+            .remove_label_values(labels)
+            .assured("the current unit owns its registered labels");
+        self.run_bytes
             .remove_label_values(labels)
             .assured("the current unit owns its registered labels");
         self.failures
@@ -292,6 +349,8 @@ impl RuntimeMetrics {
             None => InferencerSessionTotals {
                 sessions: 0,
                 bytes: 0,
+                model_bytes: 0,
+                run_bytes: 0,
             },
         }
     }
@@ -317,13 +376,50 @@ impl InferencerStateMetrics {
         }
     }
 
+    /// Count, for as long as the returned use lives, that one of the unit's sessions runs the
+    /// loaded model whose shared allocation is at `model` and holds `bytes`. The unit counts the
+    /// model once however many of its sessions run it.
+    pub(crate) fn use_model(&self, model: usize, bytes: u64) -> InferencerModelUse {
+        let bytes = InferencerSessionBytes::gauge_bytes(bytes);
+        match self.0.models.entry(model) {
+            Entry::Occupied(mut users) => {
+                let users = users.get_mut();
+                users.sessions = users
+                    .sessions
+                    .checked_add(1)
+                    .assured("a unit never runs 2^64 sessions");
+            }
+            Entry::Vacant(users) => {
+                users.insert(ModelUsers { sessions: 1, bytes });
+                self.0.model_bytes.add(bytes);
+            }
+        }
+        InferencerModelUse {
+            metrics: self.clone(),
+            model,
+        }
+    }
+
+    /// Count `bytes` of working memory for one model run of the unit while the returned figure
+    /// lives.
+    pub(crate) fn track_run(&self, bytes: u64) -> InferencerRunBytes {
+        let bytes = InferencerSessionBytes::gauge_bytes(bytes);
+        self.0.run_bytes.add(bytes);
+        InferencerRunBytes {
+            metrics: self.clone(),
+            bytes,
+        }
+    }
+
     pub(crate) fn session_totals(&self) -> InferencerSessionTotals {
         let count = |gauge: &IntGauge| {
-            u64::try_from(gauge.get()).assured("a session only takes back what it added")
+            u64::try_from(gauge.get()).assured("a figure only takes back what it added")
         };
         InferencerSessionTotals {
             sessions: count(&self.0.sessions),
             bytes: count(&self.0.session_bytes),
+            model_bytes: count(&self.0.model_bytes),
+            run_bytes: count(&self.0.run_bytes),
         }
     }
 
@@ -376,6 +472,33 @@ impl Drop for InferencerSessionBytes {
     fn drop(&mut self) {
         self.metrics.0.session_bytes.sub(self.bytes);
         self.metrics.0.sessions.dec();
+    }
+}
+
+impl Drop for InferencerModelUse {
+    fn drop(&mut self) {
+        // The last of the unit's sessions that run the model takes it out of the unit's figures,
+        // under the shard lock a joining session counts itself under.
+        let last = self
+            .metrics
+            .0
+            .models
+            .remove_if_mut(&self.model, |_, users| {
+                users.sessions = users
+                    .sessions
+                    .checked_sub(1)
+                    .assured("a use takes back only the session it added");
+                users.sessions == 0
+            });
+        if let Some((_, users)) = last {
+            self.metrics.0.model_bytes.sub(users.bytes);
+        }
+    }
+}
+
+impl Drop for InferencerRunBytes {
+    fn drop(&mut self) {
+        self.metrics.0.run_bytes.sub(self.bytes);
     }
 }
 

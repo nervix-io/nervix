@@ -638,6 +638,8 @@ class InventoryTests(unittest.TestCase):
             "pulsar-broker-answers",
             "ingestor-describe-envelope",
             "inferencer-describe-envelope",
+            "inferencer-model-weights",
+            "inferencer-model-weights-malformed",
             "dns-operation-budget",
             "held-memory-wire",
             "client-endpoints-awaited-wire",
@@ -728,7 +730,7 @@ class InventoryTests(unittest.TestCase):
         }
         for target, version in {
             "client-wire-entity-labels": 11,
-            "client-wire-node-inspection": 20,
+            "client-wire-node-inspection": 21,
             "client-wire-command-reports": 7,
             "client-host-command-reports": 3,
             "client-python-command-reports": 7,
@@ -788,7 +790,7 @@ class InventoryTests(unittest.TestCase):
             "runtime-state-replication-malformed": 42,
             "client-consumer-stream-frames": 36,
             "client-consumer-stream-frames-malformed": 36,
-            "inferencer-describe-envelope": 2,
+            "inferencer-describe-envelope": 3,
             "inferencer-tensor-columns": 2,
             "inferencer-state-snapshots": 14,
             "backup-inferencer-values": 8,

@@ -58,11 +58,22 @@ pub enum HeldMemoryHolder {
     Generators,
     /// Processor and materialized relay state, including copies retained for publication.
     State,
+    /// An inferencer's loaded models: the weights a model stores, the packed copies ONNX Runtime
+    /// makes of them and the graph of the session whose load read them, once on the node however
+    /// many sessions run the model.
+    Models,
+    /// What each inferencer branch's session holds beside the model it runs: its graph and its
+    /// kernels, and the working memory `WORKING MEMORY RETAINED` keeps between its runs.
+    Sessions,
+    /// The working memory of inferencer model runs in progress, for as long as each runs.
+    Runs,
+    /// A WASM processor guest's linear memory and table, for as long as the guest lives.
+    Guests,
 }
 
 impl HeldMemoryHolder {
     /// Every kind, in the order a report lists them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::Ingest,
         Self::Buffers,
         Self::Relays,
@@ -71,6 +82,10 @@ impl HeldMemoryHolder {
         Self::Emitters,
         Self::Generators,
         Self::State,
+        Self::Models,
+        Self::Sessions,
+        Self::Runs,
+        Self::Guests,
     ];
 
     /// The name a text rendering and a metric label give the kind.
@@ -84,6 +99,10 @@ impl HeldMemoryHolder {
             Self::Emitters => "emitters",
             Self::Generators => "generators",
             Self::State => "state",
+            Self::Models => "models",
+            Self::Sessions => "sessions",
+            Self::Runs => "runs",
+            Self::Guests => "guests",
         }
     }
 
@@ -98,6 +117,10 @@ impl HeldMemoryHolder {
             Self::Emitters => 5,
             Self::Generators => 6,
             Self::State => 7,
+            Self::Models => 8,
+            Self::Sessions => 9,
+            Self::Runs => 10,
+            Self::Guests => 11,
         }
     }
 }
@@ -211,7 +234,7 @@ mod tests {
         assert_eq!(
             report.to_string(),
             "total=40 ingest=1 buffers=2 relays=3 waiting_for_room=4 deliveries=5 emitters=6 \
-             generators=7 state=8"
+             generators=7 state=8 models=9 sessions=10 runs=11 guests=12"
         );
         assert_eq!(report.bytes_of(HeldMemoryHolder::Deliveries), Some(5));
         assert_eq!(

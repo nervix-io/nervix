@@ -147,8 +147,55 @@ async fn every_node_describes_inferencer(
     }
 }
 
+/// Waits until every node's `DESCRIBE INFERENCER` reports a figure on its line that starts with
+/// `label` between `least` and `most`, and, when `sessions` is given, that many loaded model sessions.
+async fn every_node_describes_inferencer_figure(
+    world: &mut ScenarioWorld,
+    within: &str,
+    inferencer: &str,
+    sessions: Option<u64>,
+    label: &str,
+    bytes: std::ops::RangeInclusive<u64>,
+) {
+    let duration = nervix_models::parse_duration_text(within)
+        .assured("the scenario declares a valid duration");
+    let inferencer = expand_placeholders(world, inferencer);
+    let command = format!("DESCRIBE INFERENCER {inferencer};");
+    let nodes = world.cluster().node_ids();
+    for node in nodes {
+        let deadline = PhaseDeadline::after(duration);
+        let mut last = String::new();
+        let mut described = false;
+        while !described && !deadline.has_passed() {
+            consume_budget().await;
+            match run_plexus_commands_on_node(world, &node, &command).await {
+                Ok(output) => {
+                    let figure = reported_count(&output, label);
+                    let counted = match sessions {
+                        Some(sessions) => reported_count(&output, "sessions: ") == Some(sessions),
+                        None => true,
+                    };
+                    described = counted && figure.is_some_and(|figure| bytes.contains(&figure));
+                    last = output;
+                }
+                Err(error) => last = error,
+            }
+            if !described {
+                deadline.pause(Duration::from_millis(50)).await;
+            }
+        }
+        assert!(
+            described,
+            "node {node} did not describe inferencer {inferencer} with {sessions:?} sessions and \
+             '{label}' from {} to {} bytes: {last}",
+            bytes.start(),
+            bytes.end()
+        );
+    }
+}
+
 /// Waits until every node's `DESCRIBE INFERENCER` reports `sessions` loaded model sessions that
-/// together hold from `least` to `most` bytes of native memory.
+/// together hold from `least` to `most` bytes of their own, beside the model they use.
 #[then(
     expr = "within {string} every node describes inferencer {string} with {int} sessions holding \
             from {int} to {int} bytes"
@@ -161,36 +208,39 @@ async fn every_node_describes_inferencer_sessions(
     least: u64,
     most: u64,
 ) {
-    let duration = nervix_models::parse_duration_text(&within)
-        .assured("the scenario declares a valid duration");
-    let inferencer = expand_placeholders(world, &inferencer);
-    let command = format!("DESCRIBE INFERENCER {inferencer};");
-    let nodes = world.cluster().node_ids();
-    for node in nodes {
-        let deadline = PhaseDeadline::after(duration);
-        let mut last = String::new();
-        let mut described = false;
-        while !described && !deadline.has_passed() {
-            consume_budget().await;
-            match run_plexus_commands_on_node(world, &node, &command).await {
-                Ok(output) => {
-                    let bytes = reported_count(&output, "session bytes: ");
-                    described = reported_count(&output, "sessions: ") == Some(sessions)
-                        && bytes.is_some_and(|bytes| (least..=most).contains(&bytes));
-                    last = output;
-                }
-                Err(error) => last = error,
-            }
-            if !described {
-                deadline.pause(Duration::from_millis(50)).await;
-            }
-        }
-        assert!(
-            described,
-            "node {node} did not describe inferencer {inferencer} with {sessions} sessions \
-             holding from {least} to {most} bytes: {last}"
-        );
-    }
+    every_node_describes_inferencer_figure(
+        world,
+        &within,
+        &inferencer,
+        Some(sessions),
+        "session bytes: ",
+        least..=most,
+    )
+    .await;
+}
+
+/// Waits until every node's `DESCRIBE INFERENCER` reports that the model its sessions run holds
+/// from `least` to `most` bytes, once on its server however many sessions use it.
+#[then(
+    expr = "within {string} every node describes inferencer {string} with a model holding from \
+            {int} to {int} bytes"
+)]
+async fn every_node_describes_inferencer_model(
+    world: &mut ScenarioWorld,
+    within: String,
+    inferencer: String,
+    least: u64,
+    most: u64,
+) {
+    every_node_describes_inferencer_figure(
+        world,
+        &within,
+        &inferencer,
+        None,
+        "model bytes: ",
+        least..=most,
+    )
+    .await;
 }
 
 /// The count `output` reports on its line that starts with `label`.

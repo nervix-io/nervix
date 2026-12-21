@@ -44,10 +44,13 @@ use ort::{
 use crate::runtime_schema::RuntimeValue;
 
 mod columns;
+mod loaded_models;
+mod model_weights;
 mod session;
 mod session_memory;
 mod session_options;
 mod stateful;
+pub(crate) use loaded_models::{LoadedModels, ModelIdentity};
 pub(super) use session::{
     InferenceRun, InferenceSession, MessageRefusal, PreparedInference, PreparedInferenceInit,
 };

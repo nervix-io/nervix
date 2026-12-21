@@ -794,8 +794,9 @@ small operations, run one message at a time, measured about 9% slower per run re
 retained. A model whose operators do substantial work, or whose batch sizes vary, gains nothing
 measurable from `RETAINED` and keeps the most memory with it. No executor budget limits the memory
 `RETAINED` keeps, and it is kept once per branch, so choose `RETAINED` only for a model you have
-measured. `DESCRIBE INFERENCER` reports what the loaded models hold, retained working memory
-included, as `session bytes`; see [What A Model Session
+measured. `DESCRIBE INFERENCER` reports the retained working memory with what each session holds of
+its own, as `session bytes`, beside the loaded model the sessions share, as `model bytes`, and the
+working memory of runs in progress, as `run bytes`; see [What A Model Session
 Holds](capacity-planning.md#what-a-model-session-holds).
 
 `SHOW CREATE INFERENCER` renders the clause after `FILE`, and `DESCRIBE INFERENCER` reports it as
@@ -1007,7 +1008,8 @@ zero.
 
 For a running inferencer, the summary reports each execution unit's owner and replicas, the branches
 in its published state and their bytes, the model sessions its branches have loaded and the native
-memory those hold, and publication, persistence and replica progress:
+memory those hold of their own, the loaded model they share, the working memory of their runs in
+progress, and publication, persistence and replica progress:
 
 ```text
 owner: node-1
@@ -1016,7 +1018,9 @@ branches: 2
 state bytes: 16
 private state bytes: 16
 sessions: 2
-session bytes: 8576512
+session bytes: 98304
+model bytes: 4227072
+run bytes: 0
 published revision: 7
 persisted revision: 7
 replica node-2 replicated revision: 7
@@ -1024,8 +1028,8 @@ replica node-2 replicated revision: 7
 
 `branches` counts the branches that publish carried state, so it is zero for a stateless inferencer
 whatever `sessions` reports. [What A Model Session
-Holds](capacity-planning.md#what-a-model-session-holds) says what `session bytes` covers and how it
-is measured.
+Holds](capacity-planning.md#what-a-model-session-holds) says what `session bytes`, `model bytes` and
+`run bytes` cover and how they are measured.
 
 These are observations of immutable publications, not a synchronized state cut. Revisions
 are branch-local: a unit's revision at each stage is the highest branch revision observed at that

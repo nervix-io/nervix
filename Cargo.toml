@@ -161,6 +161,7 @@ fjall = { workspace = true }
 flatbuffers = { workspace = true }
 futures-util = { workspace = true }
 governor = { workspace = true }
+half = { workspace = true }
 hdrhistogram = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
@@ -244,6 +245,7 @@ ordered-float = { workspace = true }
 ort = { workspace = true, features = [
   "api-28",
   "cuda",
+  "half",
   "load-dynamic",
   "ndarray",
   "rocm",
@@ -622,6 +624,7 @@ gloo-net = "0.7"
 googleapis-tonic-google-cloud-kms-v1 = "0.46.0"
 governor = "0.10.4"
 h2 = "0.4.21"
+half = { version = "2.7", default-features = false }
 hdrhistogram = "7.5.4"
 headers = "0.4.1"
 # Hickory's Tokio runtime only. DNS over TLS, HTTPS and QUIC stay disabled, so name resolution adds

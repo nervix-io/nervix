@@ -2037,7 +2037,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/held_memory__tests__bolero_held_memory_messages_round_trip/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "held-memory-wire"
 invariant = "A node's request for another node's held memory and every answer, with its full-width total and the state holder and every other line's holder and full-width bytes in the order the answering node listed them, survive the production typed-request payload encoder and decoder unchanged."
@@ -2081,11 +2081,41 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/inferencer/model_weights/__fuzz__/runtime__inferencer__model_weights__tests__bolero_model_weights_share_exactly_the_initializers_sessions_can_take/corpus"
+domain_version = 1
+features = []
+id = "inferencer-model-weights"
+invariant = "The weights reader shares exactly the initializers of a generated ONNX model a session can take from it: every named, inline tensor that is no graph input and stores raw 16-, 32- or 64-bit float or integer elements, each with its exact name, element type, dimensions and bytes, in model order, and nothing else; an empty or bodiless model shares nothing."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 128
+source = "src/runtime/inferencer/model_weights/tests.rs"
+test = "runtime::inferencer::model_weights::tests::bolero_model_weights_share_exactly_the_initializers_sessions_can_take"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "src/runtime/inferencer/model_weights/__fuzz__/runtime__inferencer__model_weights__tests__bolero_model_weights_refuse_or_share_only_consistent_initializers_from_any_file/corpus"
+domain_version = 1
+features = []
+id = "inferencer-model-weights-malformed"
+invariant = "Any bytes given to the weights reader either fail to decode as an ONNX model, with a typed refusal, or yield only initializers whose element width times the product of their dimensions is exactly the length of their bytes, never a panic or an inconsistent tensor."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 128
+source = "src/runtime/inferencer/model_weights/tests.rs"
+test = "runtime::inferencer::model_weights::tests::bolero_model_weights_refuse_or_share_only_consistent_initializers_from_any_file"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/inferencer_description__tests__bolero_inferencer_descriptions_round_trip_every_field_through_the_wire/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "inferencer-describe-envelope"
-invariant = "Current inference description requests and complete successful or refused responses preserve identity, unit, schema/model fingerprints, branch, state-byte, session and session-byte counts, optional full-width publication and persistence revisions, and ordered replica progress through the production bounded request codec; summaries also preserve every field through JSON."
+invariant = "Current inference description requests and complete successful or refused responses preserve identity, unit, schema/model fingerprints, branch, state-byte, session, session-byte, model-byte and run-byte counts, optional full-width publication and persistence revisions, and ordered replica progress through the production bounded request codec; summaries also preserve every field through JSON."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -2637,7 +2667,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 55
+domain_version = 56
 features = []
 id = "client-replies"
 invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop and stop reports of every kind, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, a producer's credit granted or not granted with its typed refusal included."
@@ -6987,7 +7017,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/__fuzz__/application__held_memory__tests__bolero_described_held_memory_reads_back_whole/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "described-held-memory"
 invariant = "The held memory line DESCRIBE CLUSTER and SHOW NODES print for a node reads back to the exact figures: the full-width total and every line's holder including state and bytes in order, or the whole one-line reason a node gave no figures."
@@ -7452,7 +7482,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/node_inspection/__fuzz__/node_inspection__tests__bolero_node_inspection_preserves_every_committed_and_observed_fact/corpus"
-domain_version = 20
+domain_version = 21
 features = []
 id = "client-wire-node-inspection"
 invariant = "A typed command outcome preserves every membership flag, the presence or absence of each verdict, committed record and held memory, the lost run, time and term of a verdict, all revision and capacity bits, every typed detection, the exact ordered tags, a held memory report's full-width total and every line's holder and bytes in order, and an unavailable node's reason text."

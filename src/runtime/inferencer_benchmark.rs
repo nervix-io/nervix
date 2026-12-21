@@ -612,3 +612,115 @@ impl InferencerBenchmark {
         self.fixture.stop().await;
     }
 }
+
+/// Which load of a model's session one measurement makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InferencerLoadCase {
+    /// The first session of a model on a node, whose load reads the node's copy of the model.
+    First,
+    /// A later session of a model the node already holds, which runs on that copy.
+    Later,
+}
+
+/// Sessions of `table_score`, whose model holds a 4 MiB table, loaded as a branch's first batch
+/// loads its session, for measuring what that batch waits for.
+pub struct InferencerLoadBenchmark {
+    runtime: Runtime,
+    prepared: Arc<super::inferencer::PreparedInference>,
+    identity: super::inferencer::ModelIdentity,
+    path: PathBuf,
+    metrics: crate::metrics::InferencerStateMetrics,
+    /// The node's copies of its models, which `_retained` keeps the table model's copy in.
+    models: super::inferencer::LoadedModels,
+    _retained: super::inferencer::InferenceSession,
+}
+
+impl InferencerLoadBenchmark {
+    pub async fn new() -> Self {
+        // The fixture's runtime stands for a node's, which loaded ONNX Runtime when it started.
+        crate::runtime::loaded_onnx_environment();
+        let runtime = Runtime::new();
+        let fixed = |size: u32| {
+            InferencerTensorDimension::Fixed(
+                std::num::NonZeroU32::new(size).verified("fixture axes are positive"),
+            )
+        };
+        let inputs = [crate::registry::InferencerMessageInputPlan {
+            tensor: "features".to_string(),
+            schema: dense(vec![fixed(2)]),
+            // A load reads no message, so nothing evaluates the mapping.
+            expression: nervix_models::Expression::Literal(nervix_models::Literal::Null),
+        }];
+        let outputs = [InferencerTensorDeclaration {
+            tensor: "score".to_string(),
+            schema: dense(vec![fixed(1)]),
+        }];
+        let prepared = super::inferencer::PreparedInference::prepare(
+            runtime.executor(),
+            super::inferencer::PreparedInferenceInit {
+                inputs: &inputs,
+                outputs: &outputs,
+                mode: nervix_models::InferencerExecutionMode::PerMessage,
+                working_memory: InferencerWorkingMemory::Released,
+                state: None,
+                udfs: None,
+                vm_settings: nervix_vm::VmSettings::default(),
+            },
+        )
+        .await
+        .assured("the table model's definition prepares");
+        let prepared = Arc::new(prepared);
+        let domain: DomainName = name("benchmark");
+        let identity = super::inferencer::ModelIdentity {
+            resource: ResourceId::new(domain.clone(), name("inference"), 1),
+            file: "models/table_score.onnx".to_string(),
+        };
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/onnx")
+            .join("table_score.onnx");
+        let metrics = runtime.inner.metrics.inferencer_state_metrics(
+            &domain,
+            &name("scoring"),
+            Unit::SINGLE,
+            None,
+        );
+        let models = super::inferencer::LoadedModels::new(runtime.executor().held_memory());
+        let mut retained = super::inferencer::InferenceSession::new(None, metrics.clone());
+        retained
+            .load(runtime.executor(), &models, &identity, &path, &prepared)
+            .await
+            .assured("`just generate-test-onnx` wrote the table model");
+        Self {
+            runtime,
+            prepared,
+            identity,
+            path,
+            metrics,
+            models,
+            _retained: retained,
+        }
+    }
+
+    /// Loads one session as `case` says and drops it. The first session of a model loads the
+    /// node's copy with it and releases it again as it ends; a later session leaves the copy the
+    /// fixture keeps.
+    pub async fn load(&self, case: InferencerLoadCase) {
+        let fresh = super::inferencer::LoadedModels::new(self.runtime.executor().held_memory());
+        let models = match case {
+            InferencerLoadCase::First => &fresh,
+            InferencerLoadCase::Later => &self.models,
+        };
+        let mut session = super::inferencer::InferenceSession::new(None, self.metrics.clone());
+        session
+            .load(
+                self.runtime.executor(),
+                models,
+                &self.identity,
+                &self.path,
+                &self.prepared,
+            )
+            .await
+            .assured("the table model loads");
+        drop(session);
+    }
+}

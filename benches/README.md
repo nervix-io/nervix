@@ -351,6 +351,17 @@ revisions, build both before timing and alternate their executables on one host,
 as a Criterion baseline and comparing the second against it. `bench-smoke` runs each body once and
 checks that the processor passed rows on.
 
+### Loading a branch's inference session
+
+`just bench-inferencer inferencer_session_load` measures what a branch's first batch waits for
+while its session loads: `first` loads the first session of `table_score.onnx`, whose model holds a
+4 MiB table, on a node that holds no copy of it, so the load reads the node's copy of the model's
+weights with the session; `later` loads a session of the same model while another session keeps
+the node's copy loaded, so the new session runs on that copy and reads no weights. Each sample drops
+the session it loaded, and a first load's copy goes with it. To compare two revisions, build both
+before timing and alternate their executables on one host, saving the first as a Criterion baseline
+and comparing the second against it. `bench-smoke` loads each case once.
+
 ### Carried inference state on one and three nodes
 
 Run `just bench-inferencer-state-cluster` on an otherwise idle host. It uses the scenario runner's

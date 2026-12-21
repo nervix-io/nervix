@@ -589,12 +589,14 @@ Feature: Inferencer configuration and state summaries
       """
 
   @inferencer_describe @inferencer_session_memory
-  Scenario Outline: Every node reports what an inferencer's model sessions hold, and an evicted branch releases its session
-    # One session holds the model's 4 MiB table, which ONNX Runtime neither packs nor counts in its
-    # own statistics, and one run computes a 4 MiB matrix. Each branch loads a session of its own on
-    # its first record, so two branches hold the table twice. A session that retains its working
-    # memory keeps the matrix's room too. The third tenant's branch takes the place of the one that
-    # was idle longest, so there are still two sessions and what they hold does not grow.
+  Scenario Outline: The branches of an inferencer on one server share one loaded model, which the server counts once beside each branch's session
+    # The model holds a 4 MiB table, which ONNX Runtime neither packs nor counts in its own
+    # statistics, and one run computes a 4 MiB matrix. Each branch runs a session of its own, but
+    # every session of the model on a server takes its weights from one loaded copy: two branches
+    # hold the table once. A session that retains its working memory keeps the matrix's room too,
+    # with the session. The third tenant's branch takes the place of the one that was idle longest,
+    # so there are still two sessions and still one model. A stop releases the sessions and the
+    # model with them.
     Given the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has ONNX fixture resource directory "onnx_model" with "models/table_score.onnx" copied from fixture "table_score.onnx"
@@ -632,6 +634,8 @@ Feature: Inferencer configuration and state summaries
       """
     Then the last cluster status owner for scheduled "inferencer" "scoring" is saved as placeholder "inference_owner"
     And within "60s" every node describes inferencer "scoring" with 0 sessions holding from 0 to 0 bytes
+    And within "60s" every node describes inferencer "scoring" with a model holding from 0 to 0 bytes
+    And node "{{inference_owner}}" eventually reports held memory "models" between 0 and 0 bytes
     When http payload is posted to node "node-1" with host "infer-sessions-{{test_id}}.example.com" path "/features"
       """
       {"tenant":"acme","vector":[1.0,10.0]}
@@ -651,12 +655,12 @@ Feature: Inferencer configuration and state summaries
       key={"tenant":"acme"} | "score":[44.0]
       """
     And within "60s" every node describes inferencer "scoring" with 2 sessions holding from <least_bytes> to <most_bytes> bytes
+    And within "60s" every node describes inferencer "scoring" with a model holding from 4194304 to 5242880 bytes
+    And node "{{inference_owner}}" eventually reports held memory "models" between 4194304 and 5242880 bytes
+    And node "{{inference_owner}}" eventually reports held memory "sessions" between <least_bytes> and <most_bytes> bytes
+    And node "node-1" eventually describes node "{{inference_owner}}" holding "models" between 4194304 and 5242880 bytes
+    And node "node-1" eventually shows node "{{inference_owner}}" holding "models" between 4194304 and 5242880 bytes
     And node "{{inference_owner}}" observability metric "nervix_inferencer_sessions" with labels eventually equals 2
-      """
-      domain="{{active_domain}}"
-      target="scoring"
-      """
-    And node "{{inference_owner}}" observability metric "nervix_inferencer_session_bytes" with labels eventually reaches at least <least_bytes>
       """
       domain="{{active_domain}}"
       target="scoring"
@@ -670,6 +674,8 @@ Feature: Inferencer configuration and state summaries
       key={"tenant":"gamma"} | "score":[66.0]
       """
     And within "60s" every node describes inferencer "scoring" with 2 sessions holding from <least_bytes> to <most_bytes> bytes
+    And within "60s" every node describes inferencer "scoring" with a model holding from 4194304 to 5242880 bytes
+    And node "{{inference_owner}}" eventually reports held memory "models" between 4194304 and 5242880 bytes
     When these Plexus commands are executed on the leader node
       """
       STOP;
@@ -679,10 +685,249 @@ Feature: Inferencer configuration and state summaries
       domain="{{active_domain}}"
       target="scoring"
       """
+    And node "{{inference_owner}}" eventually reports held memory "models" between 0 and 0 bytes
+    And node "{{inference_owner}}" eventually reports held memory "sessions" between 0 and 0 bytes
 
     Examples:
       | cluster_size | working_memory | least_bytes | most_bytes | tensor_type       | input_type    | output_type   |
-      | 1            | RELEASED       | 8388608     | 10485760   | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 1            | RETAINED       | 16777216    | 33554432   | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 3            | RELEASED       | 8388608     | 10485760   | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 3            | RETAINED       | 16777216    | 33554432   | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 1            | RELEASED       | 0           | 1048576    | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 1            | RETAINED       | 8388608     | 33554432   | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 3            | RELEASED       | 0           | 1048576    | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 3            | RETAINED       | 8388608     | 33554432   | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+
+  @inferencer_describe @inferencer_session_memory
+  Scenario Outline: Branches of a stateful inferencer on one server share its model, and each carries its own state until it ends
+    # The running sum carries two F32 values for each branch, eight bytes. Both branches run on the
+    # model's one loaded copy and each keeps its own state. The third tenant's branch takes the place
+    # of the one that was idle longest, and that branch's state goes with it.
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has ONNX fixture resource directory "onnx_model"
+    And the active domain is saved as placeholder "active_domain"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE inference;
+      UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
+      CREATE SCHEMA features ( tenant STRING, vector <input_type> );
+      CREATE SCHEMA scored ( score <output_type> );
+      CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
+      CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 2 EVICT LRU;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge infer-carried-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
+      CREATE HTTP ENDPOINT INGESTOR feature_ingestor
+        FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
+        TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
+      CREATE INFERENCER scoring FROM features
+        USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
+        OUTPUT SCHEMA { 'score' <tensor_type>[1] }
+        PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION scores TO scored;
+      START;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "inferencer" "scoring" is saved as placeholder "inference_owner"
+    When http payload is posted to node "node-1" with host "infer-carried-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"acme","vector":[1.0,10.0]}
+      """
+    And http payload is posted to node "node-1" with host "infer-carried-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"beta","vector":[100.0,1000.0]}
+      """
+    And http payload is posted to node "node-1" with host "infer-carried-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"acme","vector":[2.0,20.0]}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "score":[11.0]
+      key={"tenant":"beta"} | "score":[1100.0]
+      key={"tenant":"acme"} | "score":[33.0]
+      """
+    And within "60s" every node describes inferencer "scoring" with 2 branches and 16 state bytes and <replica_count> replicas
+    And within "60s" every node describes inferencer "scoring" with 2 sessions holding from 0 to 1048576 bytes
+    And within "60s" every node describes inferencer "scoring" with a model holding from 1 to 1048576 bytes
+    And node "{{inference_owner}}" eventually reports held memory "models" between 1 and 1048576 bytes
+    When http payload is posted to node "node-1" with host "infer-carried-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"gamma","vector":[3.0,30.0]}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"gamma"} | "score":[33.0]
+      """
+    And within "60s" every node describes inferencer "scoring" with 2 branches and 16 state bytes and <replica_count> replicas
+    And within "60s" every node describes inferencer "scoring" with 2 sessions holding from 0 to 1048576 bytes
+    And within "60s" every node describes inferencer "scoring" with a model holding from 1 to 1048576 bytes
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then node "{{inference_owner}}" eventually reports held memory "models" between 0 and 0 bytes
+    And node "{{inference_owner}}" eventually reports held memory "sessions" between 0 and 0 bytes
+
+    Examples:
+      | cluster_size | replica_count | tensor_type       | input_type    | output_type   | state_type    |
+      | 1            | 0             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<F32, 2> |
+      | 3            | 1             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<F32, 2> |
+
+  @inferencer_describe @inferencer_session_memory
+  Scenario Outline: Two inferencers that use the same model on one server share it, and each keeps its own sessions
+    # Both inferencers pin the same file of the same resource version. With the other servers
+    # cordoned, both run on node-1, where every branch of both takes its weights from one loaded
+    # copy of the 4 MiB table.
+    Given the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has ONNX fixture resource directory "onnx_model" with "models/table_score.onnx" copied from fixture "table_score.onnx"
+    And the leader node is configured with these Plexus commands
+      """
+      <cordons>
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE inference;
+      UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
+      CREATE SCHEMA features ( tenant STRING, vector <input_type> );
+      CREATE SCHEMA scored ( score <output_type> );
+      CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
+      CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 4 EVICT LRU;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored_again SCHEMA scored PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge infer-shared-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
+      CREATE HTTP ENDPOINT INGESTOR feature_ingestor
+        FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
+        TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE INFERENCER scoring FROM features
+        USING RESOURCE inference VERSION 1 FILE 'models/table_score.onnx' WORKING MEMORY RELEASED
+        INPUTS { 'features' <tensor_type>[2] = input.vector }
+        OUTPUT SCHEMA { 'score' <tensor_type>[1] }
+        PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE;
+      CREATE INFERENCER scoring_again FROM features
+        USING RESOURCE inference VERSION 1 FILE 'models/table_score.onnx' WORKING MEMORY RELEASED
+        INPUTS { 'features' <tensor_type>[2] = input.vector }
+        OUTPUT SCHEMA { 'score' <tensor_type>[1] }
+        PARAMETRIZED BY by_tenant TO scored_again SET score = score FLUSH IMMEDIATE;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION scores TO scored_again;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "infer-shared-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"acme","vector":[1.0,10.0]}
+      """
+    And http payload is posted to node "node-1" with host "infer-shared-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"beta","vector":[100.0,1000.0]}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "score":[22.0]
+      key={"tenant":"beta"} | "score":[2200.0]
+      """
+    And within "60s" every node describes inferencer "scoring" with 2 sessions holding from 0 to 1048576 bytes
+    And within "60s" every node describes inferencer "scoring" with a model holding from 4194304 to 5242880 bytes
+    And within "60s" every node describes inferencer "scoring_again" with 2 sessions holding from 0 to 1048576 bytes
+    And within "60s" every node describes inferencer "scoring_again" with a model holding from 4194304 to 5242880 bytes
+    And node "node-1" eventually reports held memory "models" between 4194304 and 5242880 bytes
+
+    Examples:
+      | cluster_size | cordons                                 | tensor_type       | input_type    | output_type   |
+      | 1            |                                         | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 3            | CORDON NODE node-2; CORDON NODE node-3; | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+
+  @inferencer_describe @inferencer_session_memory
+  Scenario: An inferencer moved to another server loads its model there and leaves none on the server it left
+    Given the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" has ONNX fixture resource directory "onnx_model" with "models/table_score.onnx" copied from fixture "table_score.onnx"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE inference;
+      UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
+      CREATE SCHEMA features ( tenant STRING, vector ARRAY<F32, 2> );
+      CREATE SCHEMA scored ( score ARRAY<F32, 1> );
+      CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
+      CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 2 EVICT LRU;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge infer-moved-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
+      CREATE HTTP ENDPOINT INGESTOR feature_ingestor
+        FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
+        TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE INFERENCER scoring FROM features
+        USING RESOURCE inference VERSION 1 FILE 'models/table_score.onnx' WORKING MEMORY RELEASED
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
+        OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
+        PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION scores TO scored;
+      START;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "inferencer" "scoring" is saved as placeholder "former_owner"
+    And a node other than placeholder "former_owner" is saved as placeholder "new_owner"
+    When http payload is posted to node "node-1" with host "infer-moved-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"acme","vector":[1.0,10.0]}
+      """
+    And http payload is posted to node "node-1" with host "infer-moved-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"beta","vector":[100.0,1000.0]}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "score":[22.0]
+      key={"tenant":"beta"} | "score":[2200.0]
+      """
+    And node "{{former_owner}}" eventually reports held memory "models" between 4194304 and 5242880 bytes
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE INFERENCER scoring ONTO NODE {{new_owner}} IGNORE PREFERENCES;
+      """
+    Then the last command output contains
+      """
+      relocated 1 of 1 execution unit(s) onto node '{{new_owner}}'
+      """
+    When http payload is posted to node "node-1" with host "infer-moved-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"acme","vector":[2.0,20.0]}
+      """
+    And http payload is posted to node "node-1" with host "infer-moved-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"beta","vector":[200.0,1000.0]}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "score":[44.0]
+      key={"tenant":"beta"} | "score":[2400.0]
+      """
+    And within "60s" every node describes inferencer "scoring" with 2 sessions holding from 0 to 1048576 bytes
+    And within "60s" every node describes inferencer "scoring" with a model holding from 4194304 to 5242880 bytes
+    And node "{{new_owner}}" eventually reports held memory "models" between 4194304 and 5242880 bytes
+    And node "{{former_owner}}" eventually reports held memory "models" between 0 and 0 bytes
+    And node "{{former_owner}}" eventually reports held memory "sessions" between 0 and 0 bytes

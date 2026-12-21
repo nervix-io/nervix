@@ -248,6 +248,8 @@ impl Runtime {
                 events,
                 fault_injection,
                 resource_store: ArcSwapOption::empty(),
+                loaded_models: inferencer::LoadedModels::new(executor.held_memory()),
+                wasm_guests: shared_loads::SharedLoads::default(),
                 remote_dispatcher: ArcSwapOption::empty(),
                 remote_dispatch: Arc::new(RemoteDispatchRegistry::new(
                     executor.clone(),
