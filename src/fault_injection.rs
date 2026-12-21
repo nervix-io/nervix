@@ -52,6 +52,7 @@ mod application_progress;
 mod backup_cut;
 #[cfg(test)]
 mod backup_cut_tests;
+mod branch_lists;
 mod client_inspection;
 mod clock_attachment;
 mod cluster_identity;
@@ -537,6 +538,8 @@ struct FaultInjectionState {
     wasm_checkpoint_storage_failing: AtomicBool,
     /// While set, every coordinated WASM reset fails while building its fresh guest instance.
     wasm_state_reset_fresh_initialization_failing: AtomicBool,
+    /// While set, every node keeps the lists of branches it replicates of parametrizer partitions.
+    replicated_branch_lists_kept: AtomicBool,
     /// While set, every node that starts skips draining its admitted work when it shuts down.
     shutdown_drain_skipped: AtomicBool,
     listener_bind_ips: DashMap<ClusterNodeName, IpAddr, RandomState>,
@@ -796,6 +799,7 @@ impl Default for FaultInjection {
                 state_replica_refusals: watch::Sender::new(StateReplicaRefusals::default()),
                 wasm_checkpoint_storage_failing: AtomicBool::new(false),
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
+                replicated_branch_lists_kept: AtomicBool::new(false),
                 shutdown_drain_skipped: AtomicBool::new(false),
                 listener_bind_ips: DashMap::default(),
                 syslog_listener_faults,

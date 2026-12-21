@@ -246,6 +246,7 @@ impl ModelBranch {
             commands: commands.clone(),
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(None),
+            continued_window: false,
         });
         let (batches, batch_requests) = mpsc::channel(1);
         let ended = StdArc::new(AtomicBool::new(false));

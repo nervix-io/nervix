@@ -31,6 +31,10 @@ use crate::{
     PartitionTransitionDrainStatus, PausedDomainDrainRequest, PrepareOwnershipHandoffStateRequest,
     RemoteOperationSubject, TransportError, UnitPartitionHoldings,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
+    domain_stop::{
+        StopDrainRequest, StopDrainStatus, StopDrainStep, StopReportAnswer, StopReportRequest,
+        StopWaitEntry, StopWaitKind,
+    },
     entity_drop::{DropReportAnswer, DropReportRequest},
     request::RkyvMessage,
 };
@@ -1150,6 +1154,21 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                     None
                 },
             });
+            let stop_step = match messages.arbitrary.entropy().byte() % 3 {
+                0 => StopDrainStep::Release,
+                1 => StopDrainStep::Confirm,
+                _ => StopDrainStep::Settle,
+            };
+            let stop_drain = DrainWatch::StopDrain(StopDrainRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                step: stop_step,
+            });
+            let stop_report = DrainWatch::StopReport(StopReportRequest {
+                coordination: coordination.clone(),
+                domain: domain.clone(),
+                start_version: messages.number(),
+            });
             let transition_units = (0..messages.arbitrary.entropy().byte() % 4)
                 .map(|_| {
                     nervix_models::NodeUnitRef::new(
@@ -1213,6 +1232,26 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 parked_required_waits: messages.number(),
                 force_flush_obligations: messages.number(),
             };
+            let publishing_emitter: nervix_models::ModelName = messages.arbitrary.rule_name();
+            let stop_status = StopDrainStatus {
+                entries: vec![
+                    StopWaitEntry {
+                        entity: None,
+                        kind: StopWaitKind::ActiveGenerator,
+                        items: messages.number(),
+                    },
+                    StopWaitEntry {
+                        entity: Some(nervix_models::NodeRef::new(
+                            nervix_models::ModelKind::Emitter,
+                            publishing_emitter,
+                        )),
+                        kind: StopWaitKind::PublishOnTheWire,
+                        items: messages.number(),
+                    },
+                ],
+                flush_obligations: messages.number(),
+                motion: messages.number(),
+            };
             let transition_status = PartitionTransitionDrainStatus {
                 units: transition_units
                     .iter()
@@ -1234,6 +1273,8 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 DrainStatus::PausedDomain(paused_status),
                 DrainStatus::BackupCut(cut_status),
                 DrainStatus::DropReport(DropReportAnswer::Unknown),
+                DrainStatus::StopDrain(stop_status),
+                DrainStatus::StopReport(StopReportAnswer::Unknown),
                 DrainStatus::PartitionTransition(transition_status),
                 DrainStatus::PartitionTransition(PartitionTransitionDrainStatus::default()),
             ];
@@ -1264,7 +1305,15 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 round_trip(&executor, EntityGateRequest::CLASS, &gate).await;
                 let codec = DuplexCodec::of::<DrainExchange>(&executor);
                 round_trip_drain_frame(&codec, DrainExchange).await;
-                for watch in [entity, paused, cut, drop_report, transition] {
+                for watch in [
+                    entity,
+                    paused,
+                    cut,
+                    drop_report,
+                    stop_drain,
+                    stop_report,
+                    transition,
+                ] {
                     round_trip_drain_frame(&codec, DrainQuestion::Watch(watch)).await;
                 }
                 round_trip_drain_frame(&codec, cancel).await;

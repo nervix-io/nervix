@@ -231,6 +231,10 @@ impl ConfiguredFaultInjection {
         false
     }
 
+    pub(in crate::runtime) fn replicated_branch_lists_are_kept(&self) -> bool {
+        false
+    }
+
     pub(in crate::runtime) fn native_metadata_capture_interruption(
         &self,
         _domain: &DomainName,

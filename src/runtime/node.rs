@@ -154,6 +154,9 @@ pub(in crate::runtime) struct RuntimeInner {
     /// it or the domain starts again.
     pub(in crate::runtime) stop_ledgers:
         DashMap<DomainName, domain_stop::StopLedgerEntry, RandomState>,
+    /// Announces every change of `stop_ledgers`, so a node that owes its stop's owner a report
+    /// answers as soon as its teardown ended.
+    pub(in crate::runtime) stop_ledgers_changed: Notify,
     /// What this node discarded for each domain when it destroyed the entities a revision
     /// dropped, kept until the change's coordinator collects it or the domain's execution ends.
     pub(in crate::runtime) drop_ledgers:

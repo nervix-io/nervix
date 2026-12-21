@@ -9,8 +9,8 @@
 )]
 
 use nervix_interconnect::{
-    FetchStateCheckpoint, StateCheckpointRead, StatePlacementEnvelope, StateSnapshotEnvelope,
-    StateSyncRequest,
+    FetchStateCheckpoint, InterconnectRequest, RequestError, StateCheckpointRead,
+    StatePlacementEnvelope, StateSnapshotEnvelope, StateSyncRequest, TransportError,
 };
 use nervix_primitives::{sync::oneshot, task::JoinHandle};
 use nervix_recovery::Discarded as _;
@@ -20,6 +20,18 @@ use crate::common::{
     phase_deadline::PhaseDeadline, port_pool::next_port,
     snapshot_receive_memory::try_hold_snapshot_receive_memory,
 };
+
+/// The list of branches a parametrizer partition kept at a backup's cut, as the archive names it.
+pub(crate) struct ArchivedBranchList {
+    /// Where the partition's units keep the list.
+    pub(crate) placement: StatePlacementEnvelope,
+    /// The revision of the list the cut holds.
+    pub(crate) revision: u64,
+}
+
+/// How long a probe waits for one thing a running node does, so a node that never does it fails the
+/// scenario with what it did not do.
+const PROBE_WAIT: Duration = Duration::from_secs(90);
 
 struct SnapshotProbe {
     transport: Transport,
@@ -128,16 +140,14 @@ impl Cluster {
         for placement in placements {
             nervix_primitives::task::consume_budget().await;
             let described = probe
-                .transport
-                .request(
-                    &node_name(node),
+                .ask(
+                    node,
                     StateSyncRequest {
                         placement: placement.clone(),
                         after_lsm: None,
                     },
                 )
-                .await
-                .map_err(io::Error::other)?;
+                .await?;
             let snapshot = described
                 .result
                 .map_err(io::Error::other)?
@@ -194,16 +204,14 @@ impl SnapshotProbe {
         revision: u64,
     ) -> io::Result<(StateSnapshotEnvelope, Vec<u8>)> {
         let snapshot = self
-            .transport
-            .request(
-                &node_name(node),
+            .ask(
+                node,
                 StateSyncRequest {
                     placement: placement.clone(),
                     after_lsm: None,
                 },
             )
-            .await
-            .map_err(io::Error::other)?
+            .await?
             .result
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::other("the restored typed placement has no checkpoint"))?;
@@ -226,6 +234,44 @@ impl SnapshotProbe {
         Ok((snapshot, bytes))
     }
 
+    /// What `node` answers to `request`. A request whose connection ends under it is sent again, as
+    /// the nodes send theirs: a busy host drops connections that both of their ends still need.
+    async fn ask<M>(&self, node: &str, request: M) -> io::Result<M::Response>
+    where
+        M: InterconnectRequest + Clone,
+    {
+        let node = node_name(node);
+        nervix_primitives::time::timeout(
+            PROBE_WAIT,
+            self.transport
+                .retry::<M>(&node)
+                .until_answered(|| self.transport.request(&node, request.clone())),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "node {node} did not answer '{}' within {PROBE_WAIT:?}",
+                M::NAME
+            ))
+        })?
+        .map_err(io::Error::other)
+    }
+
+    /// One transfer of the checkpoint `request` names, from its opening to its last chunk.
+    async fn transfer(
+        &self,
+        node: &ClusterNodeName,
+        request: FetchStateCheckpoint,
+    ) -> Result<Vec<u8>, Report<RequestError>> {
+        let mut stream = self.transport.request_stream(node, request).await?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next_chunk().await? {
+            nervix_primitives::task::consume_budget().await;
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     async fn shutdown(self) {
         drop(self.end);
         self.cleanup
@@ -243,16 +289,29 @@ impl SnapshotProbe {
             snapshot.length <= 4 * 1024 * 1024,
             "the fixture checkpoint is bounded"
         );
-        let mut stream = self
-            .transport
-            .request_stream(&node_name(node), request)
-            .await
-            .map_err(io::Error::other)?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = stream.next_chunk().await.map_err(io::Error::other)? {
-            nervix_primitives::task::consume_budget().await;
-            bytes.extend_from_slice(&chunk);
-        }
+        let node = node_name(node);
+        let bytes = nervix_primitives::time::timeout(PROBE_WAIT, async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                match self.transfer(&node, request.clone()).await {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(error)
+                        if error
+                            .downcast_ref::<TransportError>()
+                            .is_some_and(TransportError::is_transient) =>
+                    {
+                        nervix_primitives::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    Err(error) => return Err(io::Error::other(error)),
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "node {node} did not transfer a checkpoint within {PROBE_WAIT:?}"
+            ))
+        })??;
         assert_eq!(
             u64::try_from(bytes.len()).assured("the fixture length fits"),
             snapshot.length
@@ -311,6 +370,100 @@ impl Cluster {
         result
     }
 
+    /// Wait until `list` would survive the loss of `owner`: until another node holds it, or a later
+    /// revision of it. That node is a replica of the partition, or the partition's own owner when
+    /// `owner` runs only the processor.
+    ///
+    /// A node promoted in place of `owner` keeps only the branches the newest surviving list names,
+    /// whatever copies of their state it holds, and the list reaches a replica apart from them.
+    pub(crate) async fn wait_for_surviving_branch_list(
+        &self,
+        owner: &str,
+        list: &ArchivedBranchList,
+    ) -> io::Result<()> {
+        let probe = self.probe_beside(owner).await?;
+        let result = nervix_primitives::time::timeout(PROBE_WAIT, async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let held = self
+                    .surviving_branch_list_revision(&probe, owner, list)
+                    .await?;
+                if held.is_some_and(|revision| revision >= list.revision) {
+                    return Ok(());
+                }
+                nervix_primitives::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "no node other than {owner} held revision {} of the partition's list of branches \
+                 within {PROBE_WAIT:?}",
+                list.revision
+            ))
+        });
+        probe.shutdown().await;
+        result?
+    }
+
+    /// The newest revision of `list` that a node other than `owner` holds now, if one holds any.
+    pub(crate) async fn held_branch_list_revision(
+        &self,
+        owner: &str,
+        list: &ArchivedBranchList,
+    ) -> io::Result<Option<u64>> {
+        let probe = self.probe_beside(owner).await?;
+        let held = self
+            .surviving_branch_list_revision(&probe, owner, list)
+            .await;
+        probe.shutdown().await;
+        held
+    }
+
+    /// A probe that reaches every node, those beside `owner` included.
+    async fn probe_beside(&self, owner: &str) -> io::Result<SnapshotProbe> {
+        let probe = self.snapshot_probe(owner).await?;
+        for (node, target) in &self.nodes {
+            if node == owner {
+                continue;
+            }
+            probe.transport.register_outbound_target(
+                node_name(node),
+                PeerTarget::new(target.spec.interconnect_listen_addr(), "localhost").endpoint(),
+            );
+        }
+        Ok(probe)
+    }
+
+    async fn surviving_branch_list_revision(
+        &self,
+        probe: &SnapshotProbe,
+        owner: &str,
+        list: &ArchivedBranchList,
+    ) -> io::Result<Option<u64>> {
+        let mut newest = None;
+        for node in self.nodes.keys() {
+            nervix_primitives::task::consume_budget().await;
+            if node == owner {
+                continue;
+            }
+            let answer = probe
+                .ask(
+                    node,
+                    StateSyncRequest {
+                        placement: list.placement.clone(),
+                        after_lsm: None,
+                    },
+                )
+                .await?;
+            // A node that neither owns nor replicates the partition refuses the request.
+            if let Ok(Some(held)) = answer.result {
+                newest = newest.max(Some(held.lsm));
+            }
+        }
+        Ok(newest)
+    }
+
     /// A public checkpoint listing supplies exact model identities; fetching the replica's bytes
     /// proves it holds the listed generations before the scenario ends their owner.
     pub(crate) async fn wait_for_branch_replica_checkpoints(
@@ -329,22 +482,20 @@ impl Cluster {
             node_name(replica),
             PeerTarget::new(target.spec.interconnect_listen_addr(), "localhost").endpoint(),
         );
-        let result = nervix_primitives::time::timeout(Duration::from_secs(90), async {
+        let result = nervix_primitives::time::timeout(PROBE_WAIT, async {
             // The owner lists a branch once the branch published its state, which follows the
             // rows the scenario posted by up to the publication interval.
             let revisions = loop {
                 nervix_primitives::task::consume_budget().await;
                 let page = probe
-                    .transport
-                    .request(
-                        &node_name(owner),
+                    .ask(
+                        owner,
                         nervix_interconnect::BranchCheckpointListingRequest {
                             lifecycle: lifecycle.clone(),
                             after: None,
                         },
                     )
-                    .await
-                    .map_err(io::Error::other)?
+                    .await?
                     .result
                     .map_err(io::Error::other)?;
                 let page = match page {
@@ -378,16 +529,14 @@ impl Cluster {
                     ..lifecycle.clone()
                 };
                 let source = probe
-                    .transport
-                    .request(
-                        &node_name(owner),
+                    .ask(
+                        owner,
                         StateSyncRequest {
                             placement: placement.clone(),
                             after_lsm: None,
                         },
                     )
-                    .await
-                    .map_err(io::Error::other)?
+                    .await?
                     .result
                     .map_err(io::Error::other)?
                     .ok_or_else(|| {
@@ -412,16 +561,14 @@ impl Cluster {
                 loop {
                     nervix_primitives::task::consume_budget().await;
                     let response = probe
-                        .transport
-                        .request(
-                            &node_name(replica),
+                        .ask(
+                            replica,
                             StateSyncRequest {
                                 placement: placement.clone(),
                                 after_lsm: None,
                             },
                         )
-                        .await
-                        .map_err(io::Error::other)?;
+                        .await?;
                     if let Some(snapshot) = response.result.map_err(io::Error::other)?
                         && snapshot.lsm >= source.lsm
                     {
@@ -451,9 +598,9 @@ impl Cluster {
         })
         .await
         .map_err(|_| {
-            io::Error::other(
-                "replica did not hold both current branch generations within 90 seconds",
-            )
+            io::Error::other(format!(
+                "replica did not hold both current branch generations within {PROBE_WAIT:?}"
+            ))
         });
         probe.shutdown().await;
         result?

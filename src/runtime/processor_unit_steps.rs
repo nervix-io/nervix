@@ -466,14 +466,15 @@ pub(super) fn begin_eviction(
     true
 }
 
-/// Stop exactly the local handles whose lifetime the partition owner removed or replaced.
+/// Stop exactly the local handles whose lifetime the partition owner removed or replaced. Returns
+/// how many of those branches a restore had continued from a running copy of their window.
 pub(super) fn begin_owner_removals(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
     keys: impl IntoIterator<Item = Option<BranchKey>>,
     instances: &mut ProcessorBranches,
     steps: &mut UnitSteps,
-) {
+) -> usize {
     begin_branch_stops(
         context,
         template,
@@ -481,7 +482,7 @@ pub(super) fn begin_owner_removals(
         keys,
         instances,
         steps,
-    );
+    )
 }
 
 /// Whether the unit holds more branches than its limit, counting no branch a step is changing.
@@ -523,7 +524,7 @@ fn begin_branch_stops(
     keys: impl IntoIterator<Item = Option<BranchKey>>,
     instances: &mut ProcessorBranches,
     steps: &mut UnitSteps,
-) {
+) -> usize {
     let mut stopping = Vec::new();
     for key in keys {
         let Some(slot) = instances.get(&key) else {
@@ -560,8 +561,12 @@ fn begin_branch_stops(
         }
     }
     if stopping.is_empty() {
-        return;
+        return 0;
     }
+    let continued_windows = stopping
+        .iter()
+        .filter(|branch| branch.slot.live().is_some_and(|task| task.continued_window))
+        .count();
     steps.start_branch_step(
         cause.reach(),
         stop_branches(
@@ -572,6 +577,7 @@ fn begin_branch_stops(
             context.runtime_handle.graceful_task_stop(),
         ),
     );
+    continued_windows
 }
 
 /// Applies the stops of an expiry or an eviction: each stopped branch leaves the unit.
