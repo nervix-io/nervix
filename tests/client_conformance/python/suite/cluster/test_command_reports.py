@@ -41,13 +41,13 @@ def rows_held_by_a_reorderer(session: nx.Session, domain: str, unique: str) -> I
 
         def held() -> bool:
             outcome = execute(
-                session, f"SHOW REORDERER {reorderer} STATE FOR UNPARAMETRIZED FORMAT JSON;"
+                session, f"SHOW REORDERER {reorderer} STATE pending FORMAT JSON;"
             )
             inspection = outcome.state_inspection
             return (
                 inspection is not None
-                and inspection.counts is not None
-                and inspection.counts.rows == 2
+                and inspection.table is not None
+                and inspection.table.rows == 2
             )
 
         wait_until(held, "the reorderer holding both rows")

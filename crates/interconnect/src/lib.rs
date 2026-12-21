@@ -972,6 +972,18 @@ pub struct PausedDomainDrainRequest {
     pub revision: u64,
 }
 
+/// Asks a node to deliver the rows the named graph nodes hold on it, and those that reach them
+/// later, until the coordinator withdraws the question. The coordinator's hold waits until an
+/// ingestor's records are finished, and these graph nodes can hold them. The node announces
+/// nothing: the coordinator reads what is left from the node that runs the ingestor.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordDeliveryRequest {
+    pub coordination: CoordinationIdentity,
+    pub domain: DomainName,
+    /// The graph nodes that can hold the records, and the relays they read them from.
+    pub graph_nodes: Vec<NodeRef>,
+}
+
 /// What a coordinator asks a node about a drain. Each question has its own coordination identity,
 /// which its readings and its answer carry back. A question either settles, and the node answers
 /// it once it reaches the asked state, or stands, and the node announces each new reading until
@@ -987,9 +999,15 @@ pub enum DrainWatch {
     BackupCut(backup::BackupCutDrainRequest),
     /// Settles once the node applied a drop, with what it discarded.
     DropReport(entity_drop::DropReportRequest),
+    /// One step of a stopping domain's drain, which stands or settles as the step says.
+    StopDrain(domain_stop::StopDrainRequest),
+    /// Settles once the node's teardown of a stopped domain ended, with what it cut.
+    StopReport(domain_stop::StopReportRequest),
     /// Settles once the node's units of a parametrizer's partition transition hold, claim and park
     /// nothing outside their partition, with their holdings.
     PartitionTransition(partition_transition::PartitionTransitionDrainRequest),
+    /// Stands, with no reading: the node keeps delivering the rows of the graph nodes it names.
+    RecordDelivery(RecordDeliveryRequest),
 }
 
 impl DrainWatch {
@@ -999,7 +1017,10 @@ impl DrainWatch {
             Self::PausedDomain(request) => &request.coordination,
             Self::BackupCut(request) => &request.coordination,
             Self::DropReport(request) => &request.coordination,
+            Self::StopDrain(request) => &request.coordination,
+            Self::StopReport(request) => &request.coordination,
             Self::PartitionTransition(request) => &request.coordination,
+            Self::RecordDelivery(request) => &request.coordination,
         }
     }
 
@@ -1009,7 +1030,10 @@ impl DrainWatch {
             Self::PausedDomain(request) => &request.domain,
             Self::BackupCut(request) => &request.domain,
             Self::DropReport(request) => &request.domain,
+            Self::StopDrain(request) => &request.domain,
+            Self::StopReport(request) => &request.domain,
             Self::PartitionTransition(request) => &request.domain,
+            Self::RecordDelivery(request) => &request.domain,
         }
     }
 }
@@ -1028,6 +1052,8 @@ pub enum DrainStatus {
     PausedDomain(DomainDrainStatusEnvelope),
     BackupCut(backup::BackupDrainStatus),
     DropReport(entity_drop::DropReportAnswer),
+    StopDrain(domain_stop::StopDrainStatus),
+    StopReport(domain_stop::StopReportAnswer),
     PartitionTransition(partition_transition::PartitionTransitionDrainStatus),
 }
 

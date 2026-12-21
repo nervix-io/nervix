@@ -55,6 +55,11 @@ Feature: An emitter that ends answers only the messages it has not answered
       CREATE HTTP REQUEST EMITTER copied FROM events
         TO holder_api
           METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;

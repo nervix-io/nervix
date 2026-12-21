@@ -26,6 +26,11 @@ Feature: Typed bytes and native encoding functions
       };
       CREATE HTTP REQUEST EMITTER binary_emitter FROM binary_events
         TO binary_api METHOD 'POST' PATH '/bytes'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING binary_event_codec
         INHERIT ALL

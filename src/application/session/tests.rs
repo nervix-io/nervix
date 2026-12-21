@@ -1358,7 +1358,7 @@ fn bounded_state_inspection_reply_preserves_its_typed_refusal_and_requested_form
         let state = outcome.state.assured("typed state is retained");
         assert_eq!(
             state.result,
-            StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge)
+            StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge.into())
         );
         match format {
             InspectionFormat::Json => assert_eq!(outcome.message, state.to_json()),

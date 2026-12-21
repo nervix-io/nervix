@@ -362,6 +362,13 @@ path = "src/application/process_exit.rs"
 reason = "A forced exit and the exit bound must end the process when runtime workers, the bounded executor, standard output or the process's own exit cannot progress; tests use the same owner."
 
 [[permission]]
+bound = "One watchdog and one diagnostic writer per native server process. The watchdog waits for the first fatal report and then the reported deadline or immediate escalation, with a bounded final diagnostic handoff."
+items = ["thread::spawn_detached"]
+owner = "The native process's fatal shutdown supervisor."
+path = "src/application/process_exit/fatal.rs"
+reason = "The watchdog and its diagnostic writer must remain independent of runtime workers and the bounded executor; a failing entropy caller parks until the native watchdog ends the process."
+
+[[permission]]
 bound = "One supervisor per server process, parked between signals, whose lifetime ends with the process."
 items = ["thread::spawn_detached"]
 owner = "The process termination-signal supervisor."
@@ -388,6 +395,13 @@ items = ["thread::spawn"]
 owner = "Domain routing publication Shuttle checks."
 path = "src/runtime/domain_routing_shuttle_tests.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
+
+[[permission]]
+bound = "Each test creates one thread, with the stack a node declares for each runtime worker, runs the test and the one emitter task it starts there, and joins the thread before it returns."
+items = ["thread::Builder"]
+owner = "The emitter task's drop tests."
+path = "src/runtime/emitter_task/drop_tests.rs"
+reason = "A node runs an emitter's task on its runtime workers, not on the bounded executor, and an unoptimized build needs more stack for that task than a test thread has; only a thread with a chosen stack size gives the test the room the node gives the task."
 
 [[permission]]
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."

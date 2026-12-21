@@ -194,11 +194,11 @@ fn properties(gpus: GpuInventory, cuda: CudaProviderRegistration) -> NodePropert
         architecture: PropertyText::new("x86_64").expect("short text"),
         cpu_model: Detected::Undetected(UndetectedReason::NotReported),
         gpus,
-        onnx: OnnxRuntimeDetection::Loaded(OnnxRuntime {
+        onnx: OnnxRuntime {
             version: Detected::Undetected(UndetectedReason::NotReported),
             providers: Detected::Undetected(UndetectedReason::QueryFailed),
             cuda,
-        }),
+        },
     }
 }
 
@@ -248,11 +248,6 @@ fn cuda_is_available_exactly_with_a_gpu_and_a_registered_provider() {
             case.available
         );
     }
-    let undetected_runtime = NodeProperties {
-        onnx: OnnxRuntimeDetection::Undetected(UndetectedReason::LibraryUnavailable),
-        ..properties(GpuInventory::NoDevice, CudaProviderRegistration::Registered)
-    };
-    assert!(!undetected_runtime.onnx.cuda());
 }
 
 #[test]
@@ -303,7 +298,7 @@ fn properties_read_back_their_json_form_and_every_outcome_has_its_own_text() {
                 .expect("two devices"),
             driver: Detected::Value(text("550.54")),
         },
-        onnx: OnnxRuntimeDetection::Loaded(OnnxRuntime {
+        onnx: OnnxRuntime {
             version: Detected::Value(text("1.30.0")),
             providers: Detected::Value(
                 ExecutionProviders::try_from(vec![
@@ -313,7 +308,7 @@ fn properties_read_back_their_json_form_and_every_outcome_has_its_own_text() {
                 .expect("two providers"),
             ),
             cuda: CudaProviderRegistration::Registered,
-        }),
+        },
     };
     let json = serde_json::to_string(&properties).expect("properties serialize");
     let read = serde_json::from_str::<NodeProperties>(&json).expect("their own form reads back");

@@ -284,6 +284,7 @@ mod mqtt_sessions;
 mod mqtt_subscription_refusal;
 mod mysql_isolation;
 mod mysql_rules;
+mod native_libraries;
 mod nats_authentication;
 mod nats_delivery;
 mod nats_stream_consumers;
@@ -299,6 +300,7 @@ mod password_credentials;
 mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;
+mod process_fatal_shutdown;
 mod processor_state_inspection;
 mod pulsar_delivery;
 mod pulsar_emission;
@@ -720,6 +722,9 @@ struct ScenarioWorld {
     last_broker_time: Option<BrokerRecordTime>,
     /// The typed headers of the last observed broker message: SQS attributes with their data types.
     last_broker_typed_headers: Vec<TypedBrokerHeader>,
+    /// The destination partition each key's payloads arrived in, by the key's docstring fragment,
+    /// as the last step that read the observed broker's payloads by key and partition recorded it.
+    last_key_destination_partitions: BTreeMap<String, i32>,
     /// The times of the last message a step received, where a Pulsar broker delivered it.
     last_pulsar_times: Option<PulsarMessageTimes>,
     clickhouse_table: Option<String>,
@@ -800,6 +805,8 @@ struct ScenarioWorld {
     emitter_clock_installed_at: Option<Instant>,
     /// When a client's background Plexus execution finished, which its task records itself.
     background_plexus_finished_at: Option<StdArc<OnceLock<Instant>>>,
+    /// The questions a stopping domain's owner had asked its nodes when a step counted them.
+    counted_stop_questions: Option<u64>,
     /// The process incarnation each node answered its application progress under when the
     /// scenario saved it.
     saved_application_progress_incarnations:
@@ -906,6 +913,9 @@ struct ScenarioWorld {
     silent_interconnect_peers: Vec<nervix_primitives::net::TcpStream>,
     last_interconnect_attempt_error: Option<String>,
     server_process: Option<ServerProcess>,
+    /// The native libraries of the scenario's server process: the ONNX Runtime library it was
+    /// configured with and its dynamic loader's record.
+    native_libraries: native_libraries::NativeLibraryWorld,
     /// What a server command a scenario ran to its end printed, and how it exited.
     server_command_output: Option<std::process::Output>,
     server_process_cluster: Option<ServerProcessCluster>,
@@ -921,6 +931,8 @@ struct ScenarioWorld {
     /// When the last signal was sent to the server process, taken before the signal is delivered
     /// so an exit measured against it can only look later, never earlier.
     last_server_signal_at: Option<Instant>,
+    /// The instant a test asked a real process to end one of its services.
+    fatal_service_triggered_at: Option<Instant>,
     /// The cross-language client probe a scenario started, until a step reads its report.
     client_probe: Option<ClientProbe>,
     /// The host suite a scenario started on its cluster tier, until a step reads its results.
@@ -5430,24 +5442,6 @@ fn then_server_process_refused_its_start_because_a_probe_did_not_answer(
         probes.contains(&probe.as_str()),
         "the detection refusal names {probes:?}, not the {probe} probe"
     );
-}
-
-#[given("a nervix-server process enforces the FIPS model library policy with a replacement")]
-async fn given_server_enforces_the_fips_model_library_policy(world: &mut ScenarioWorld) {
-    let replacement = std::env::var("ORT_DYLIB_PATH")
-        .assured("the scenario recipe supplies a real ONNX Runtime library outside the image");
-    assert_ne!(replacement, "/usr/local/lib/libonnxruntime.so");
-    let options = [
-        ServerProcessOption::Environment {
-            variable: "NERVIX_TEST_REQUIRE_PACKAGED_ONNX_RUNTIME".to_owned(),
-            value: "1".to_owned(),
-        },
-        ServerProcessOption::Environment {
-            variable: "ORT_DYLIB_PATH".to_owned(),
-            value: replacement,
-        },
-    ];
-    start_ready_server_process(world, &options).await;
 }
 
 /// Starts the scenario's server process without waiting for it to accept commands, for a
@@ -12269,6 +12263,50 @@ async fn then_pending_entity_drain_is_observed(world: &mut ScenarioWorld, domain
     }
 }
 
+/// Saves how many questions the owner of `domain`'s stop asked its nodes so far, its own node
+/// among them, for a later step to compare against.
+#[when(expr = "the questions the stop of domain {string} asked are counted")]
+fn when_stop_questions_are_counted(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    let asked = world.fault_injection.stop_questions(&domain);
+    append_cucumber_log_line(&format!(
+        "the stop of domain {domain} has asked {asked} questions"
+    ));
+    world.counted_stop_questions = Some(asked);
+}
+
+/// Waits `window`, then checks that the owner of `domain`'s stop asked its nodes nothing since
+/// the questions were counted: a stop asks each node once per round, so whatever else the cluster
+/// commits meanwhile asks no node again.
+#[then(expr = "the stop of domain {string} asks no further question within {string}")]
+async fn then_stop_asks_no_further_question(
+    world: &mut ScenarioWorld,
+    domain: String,
+    window: String,
+) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    let window = parse_duration_text(&window).expect("step duration must be a valid duration");
+    let counted = world
+        .counted_stop_questions
+        .verified("a preceding step counted the questions the stop asked");
+    nervix_primitives::time::sleep(window).await;
+    let asked = world.fault_injection.stop_questions(&domain);
+    append_cucumber_log_line(&format!(
+        "the stop of domain {domain} has asked {asked} questions, {counted} when counted"
+    ));
+    assert_eq!(
+        asked,
+        counted,
+        "the stop of domain '{domain}' asked {} further questions: commands that do not concern a \
+         stopping domain ask none of its nodes anything",
+        asked.saturating_sub(counted)
+    );
+}
+
 #[given(expr = "the next domain drain waiting for work in domain {string} is observed")]
 fn given_next_pending_domain_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
     let domain = expand_placeholders(world, &domain);
@@ -16329,15 +16367,10 @@ async fn given_junction_reads_materialized_state_slowly(
     delay: String,
 ) {
     let delay = parse_duration_text(&delay).expect("step duration must be a valid duration");
-    let junction = expand_placeholders(world, &junction);
-    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
-        .assured("the scenario domain is an identifier-shaped name");
-    let junction = nervix_models::ModelName::try_from(junction.as_str())
-        .assured("the scenario junction is an identifier-shaped name");
-    world.fault_injection.delay_materialized_dependency_reads(
-        nervix_models::DomainNodeRef::node_in(domain, nervix_models::ModelKind::Junction, junction),
-        delay,
-    );
+    let junction = materialized_read_junction(world, &junction);
+    world
+        .fault_injection
+        .delay_materialized_dependency_reads(junction, delay);
 }
 
 fn accepted_input_processor(
@@ -16359,6 +16392,7 @@ fn accepted_input_processor(
         "inferencer" => nervix_models::ModelKind::Inferencer,
         "wasm" => nervix_models::ModelKind::WasmProcessor,
         "reingestor" => nervix_models::ModelKind::Reingestor,
+        "emitter" => nervix_models::ModelKind::Emitter,
         _ => panic!("unsupported accepted-input processor kind {kind}"),
     };
     nervix_models::DomainNodeRef::node_in(domain, kind, junction)
@@ -16578,26 +16612,63 @@ async fn when_accepted_work_classes_stay_full(world: &mut ScenarioWorld, duratio
     when_accepted_work_class_released(world).await;
 }
 
+/// The relay processor `junction` names, as the materialized read seam keys it.
+fn materialized_read_junction(
+    world: &ScenarioWorld,
+    junction: &str,
+) -> nervix_models::DomainNodeRef {
+    let junction = expand_placeholders(world, junction);
+    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let junction = nervix_models::ModelName::try_from(junction.as_str())
+        .assured("the scenario junction is an identifier-shaped name");
+    nervix_models::DomainNodeRef::node_in(domain, nervix_models::ModelKind::Junction, junction)
+}
+
 /// The junction's first read of a message's dependency is slowed too, so a payload that reached
 /// the junction's input may still be read rather than parked. This waits until the junction, whose
 /// reads the scenario slowed, has parked a message on `REQUIRED WAIT`.
 #[then(expr = "junction {string} has parked a message on its materialized state")]
 async fn then_junction_parked_a_message(world: &mut ScenarioWorld, junction: String) {
-    let junction = expand_placeholders(world, &junction);
-    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
-        .assured("the scenario domain is an identifier-shaped name");
-    let junction = nervix_models::ModelName::try_from(junction.as_str())
-        .assured("the scenario junction is an identifier-shaped name");
-    let processor =
-        nervix_models::DomainNodeRef::node_in(domain, nervix_models::ModelKind::Junction, junction);
+    then_junction_parked_messages(world, junction, 1).await;
+}
+
+/// Waits until the junction, whose reads the scenario slowed, has parked that many messages on
+/// `REQUIRED WAIT`.
+#[then(expr = "junction {string} has parked {int} messages on its materialized state")]
+async fn then_junction_parked_messages(world: &mut ScenarioWorld, junction: String, messages: u64) {
+    let processor = materialized_read_junction(world, &junction);
     // A loaded runner delays the slowed read and the delivery before it; the wait ends as soon as
-    // the junction parks the message.
+    // the junction parks the messages.
     nervix_primitives::time::timeout(
         Duration::from_secs(60),
-        world.fault_injection.wait_for_materialized_wait(&processor),
+        world
+            .fault_injection
+            .wait_for_materialized_waits(&processor, messages),
     )
     .await
-    .expect("the junction parks the message on its materialized state");
+    .expect("the junction parks the messages on their materialized state");
+}
+
+/// A junction reads the state its parked messages wait for again, at its recheck interval and as
+/// state changes. This waits until that many of its reads, which the scenario slowed, run at once,
+/// so the step that follows meets the junction while it reads. With no input on its way, each of
+/// them reads for a message the junction has parked.
+#[then(expr = "junction {string} is reading its materialized state for {int} parked messages")]
+async fn then_junction_reads_for_parked_messages(
+    world: &mut ScenarioWorld,
+    junction: String,
+    messages: u64,
+) {
+    let processor = materialized_read_junction(world, &junction);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_materialized_reads(&processor, messages),
+    )
+    .await
+    .expect("the junction reads the state its parked messages wait for again");
 }
 
 fn materialized_snapshot_relay(world: &ScenarioWorld, relay: &str) -> nervix_models::DomainNodeRef {
@@ -45194,6 +45265,11 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 close_browser(world).await;
                 if let Some(provisioning) = &mut world.metadata_provisioning {
                     provisioning.cleanup_azure().await;
+                    if let Err(error) = provisioning.clean_up_vault().await {
+                        append_cucumber_log_line(&format!(
+                            "scenario teardown failed: Vault Transit mounts and policies: {error}"
+                        ));
+                    }
                 }
                 world.active_session = None;
                 world.unread_session = None;

@@ -493,7 +493,7 @@ Feature: Stalled peers
         'timeout_ms' = 1000
       };
       CREATE HTTP REQUEST INGESTOR poll_reader
-        FROM poll_source METHOD 'GET' EVERY 1s
+        FROM poll_source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
@@ -502,7 +502,7 @@ Feature: Stalled peers
     Then the silent endpoint "http_peer" eventually accepts a connection
     And within "20s" DESCRIBE INGESTOR "poll_reader" on the leader node contains
       """
-      transient error: failed to read from http ingestor: failed to send HTTP ingestor request
+      transient error: failed to read from HTTP ingestor: failed to send HTTP ingestor request
       """
 
     Examples:

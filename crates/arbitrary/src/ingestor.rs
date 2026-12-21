@@ -178,6 +178,50 @@ impl Arbitrary<'_> {
         headers
     }
 
+    /// A complete list of `ON RESPONSE` arms: up to four arms of one to three patterns each,
+    /// statuses and hundreds at their edges included, with no pattern an earlier one names, and the
+    /// final `ANY` arm.
+    pub fn http_response_rules(&mut self) -> nervix_models::HttpResponseRules {
+        use nervix_models::{HttpResponseArm, HttpResponseOutcome, HttpStatusPattern};
+        let mut written: Vec<HttpStatusPattern> = Vec::new();
+        let mut arms = Vec::new();
+        for _ in 0..self.entropy().count(4) {
+            let mut patterns = Vec::new();
+            for _ in 0..self.entropy().between(1..=3) {
+                let pattern = if self.entropy().flag() {
+                    let status = self.entropy().boundary_biased(
+                        u64::from(nervix_models::HTTP_LOWEST_STATUS)
+                            ..=u64::from(nervix_models::HTTP_HIGHEST_STATUS),
+                    );
+                    HttpStatusPattern::Status(
+                        u16::try_from(status).verified("the range above ends at 599"),
+                    )
+                } else {
+                    let digit = self.entropy().between(1..=5);
+                    HttpStatusPattern::Hundred(
+                        u8::try_from(digit).verified("the range above ends at 5"),
+                    )
+                };
+                let reachable = !written.iter().any(|earlier| earlier.covers(pattern));
+                if reachable {
+                    written.push(pattern);
+                    patterns.push(pattern);
+                }
+            }
+            if patterns.is_empty() {
+                continue;
+            }
+            arms.push(HttpResponseArm {
+                statuses: patterns,
+                outcome: self.entropy().pick(HttpResponseOutcome::ALL),
+            });
+        }
+        nervix_models::HttpResponseRules {
+            arms,
+            any: self.entropy().pick(HttpResponseOutcome::ALL),
+        }
+    }
+
     /// An HTTP request polled on a cadence of domain time.
     pub fn http_request_source(&mut self) -> HttpRequestIngestor {
         let method =
@@ -193,6 +237,7 @@ impl Arbitrary<'_> {
             method,
             headers,
             max_body_size,
+            responses: self.http_response_rules(),
             every: self.clock_period(),
             mode: HttpRequestIngestMode::NoAck,
             quiesce: IngestQuiesceMode::Suspend,
@@ -267,26 +312,31 @@ impl Arbitrary<'_> {
         } else {
             PulsarSubscriptionOwnership::Provisioned
         };
-        let kind = self.pulsar_subscription_type();
-        // A type that reads through one consumer keeps one consumer per topic: one fixed instance,
-        // or the partition topics dealt among the instances.
-        let instances = if kind.reads_through_one_consumer() {
-            if self.entropy.flag() {
-                nervix_models::IngestorInstances::PerTransportPartition
-            } else {
-                nervix_models::IngestorInstances::Count(NonZeroU64::MIN)
-            }
-        } else {
+        let subscription = PulsarSubscription {
+            name,
+            ownership,
+            kind: self.pulsar_subscription_type(),
+        };
+        // The declaration admits a count above one only beside a type more than one consumer reads;
+        // beside the others one consumer per topic remains: one fixed instance, or the partition
+        // topics dealt among the instances.
+        let competing = <PulsarTopicIngestor as nervix_models::IngestorDeclaration>::CAPABILITIES
+            .instancing
+            .competing_requires();
+        let several_fit = nervix_models::ChoiceRequirement::all_met(competing, &|option| {
+            PulsarTopicIngestor::subscription_choice(&subscription, option)
+        });
+        let instances = if several_fit {
             self.ingestor_instances()
+        } else if self.entropy.flag() {
+            nervix_models::IngestorInstances::PerTransportPartition
+        } else {
+            nervix_models::IngestorInstances::Count(NonZeroU64::MIN)
         };
         let source = PulsarTopicIngestor {
             client,
             topic,
-            subscription: PulsarSubscription {
-                name,
-                ownership,
-                kind,
-            },
+            subscription,
             instances,
             mode: self.pulsar_mode(),
             rate_limits: RateLimits::NONE,

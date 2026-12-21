@@ -296,6 +296,14 @@ uuid = { workspace = true, features = ["v7"] }
 webpki-roots = { workspace = true }
 zeroize = { workspace = true }
 
+# ONNX Runtime and the server's other C libraries allocate through jemalloc too, so the process's
+# memory figures cover them and a thread's counters include what they take. A fuzz build keeps the C
+# library's allocator, which its sanitizer stands in for.
+[target.'cfg(not(fuzzing))'.dependencies]
+tikv-jemallocator = { workspace = true, features = [
+  "override_allocator_on_supported_platforms",
+] }
+
 [dev-dependencies]
 alloc_count = { workspace = true }
 # Resource tests build uploaded archives.

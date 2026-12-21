@@ -8,57 +8,25 @@
 use super::*;
 
 impl WindowBranch<'_> {
-    pub(super) fn append_metadata(
+    pub(super) fn build_header_and_accumulators(
         self,
-        page: &mut PublishedPage,
         bytes: u64,
         cancellation: &Cancellation,
-    ) -> ReadResult<()> {
+    ) -> ReadResult<(HeaderRow, Vec<StructureRow>)> {
         let Self {
-            key: branch,
             revision,
             snapshot,
             width,
             ..
         } = self;
         let rows = u64::try_from(snapshot.entries.len()).assured("a retained row count fits u64");
-        let due = match (snapshot.entries.first(), width) {
+        let mut due = match (snapshot.entries.first(), width) {
             (Some(first), Some(width)) => {
                 Some(checked_add_duration_to_timestamp(first.timestamp, width))
             }
             _ => None,
         };
-        let due = self.append_accumulators(page, due, cancellation)?;
-        let first = page.headers.is_empty();
-        let values = page_memory::slots::<u64>(7)?;
-        let nulls = page_memory::bitmap(1, first)?
-            .checked_mul(3)
-            .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
-        let columns = add_bytes(page_memory::fixed_columns(values, 7, first)?, nulls)?;
-        // Three nullable counters carry their validity bits along with their values.
-        let validity = page_memory::slots::<u8>(3)?;
-        page.reserve_metadata(columns, add_bytes(values, validity)?, first)?;
-        page.reserve_run(ProcessorStateSection::Header, branch)?;
-        page_memory::VecGrowth::reserve(&mut page.memory, &mut page.headers)?;
-        page.headers.push(HeaderRow {
-            revision,
-            rows,
-            first: snapshot.entries.first().map(|entry| entry.sequence),
-            next: snapshot.next_sequence,
-            incarnation: snapshot.incarnation,
-            due,
-            bytes,
-        });
-        Ok(())
-    }
-
-    /// Admit each accumulator's facts and find the earliest pending removal for the header.
-    fn append_accumulators(
-        &self,
-        page: &mut PublishedPage,
-        mut due: Option<Timestamp>,
-        cancellation: &Cancellation,
-    ) -> ReadResult<Option<Timestamp>> {
+        let mut structures = Vec::with_capacity(self.plan.demands().len());
         let mut slot = 0_usize;
         for (index, (demand, state)) in self
             .plan
@@ -92,16 +60,7 @@ impl WindowBranch<'_> {
                     });
                 }
             }
-            let first = page.structures.is_empty();
-            let fixed = add_bytes(page_memory::slots::<u32>(1)?, page_memory::slots::<u64>(1)?)?;
-            let text = page_memory::slots::<u8>(demand.storage.as_ref().len())?;
-            let text = add_bytes(text, page_memory::offset_slots(1, first)?)?;
-            let body = add_bytes(fixed, text)?;
-            let columns = add_bytes(page_memory::fixed_columns(fixed, 2, first)?, text)?;
-            page.reserve_metadata(columns, body, first)?;
-            page.reserve_run(ProcessorStateSection::Accumulators, self.key)?;
-            page_memory::VecGrowth::reserve(&mut page.memory, &mut page.structures)?;
-            page.structures.push(StructureRow {
+            structures.push(StructureRow {
                 index: u32::try_from(index)
                     .map_err(|_| Report::new(ProcessorStatePageError::Columns))?,
                 kind: demand.storage,
@@ -111,7 +70,40 @@ impl WindowBranch<'_> {
                 .checked_add(arity)
                 .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))?;
         }
-        Ok(due)
+        let header = HeaderRow {
+            revision,
+            rows,
+            first: snapshot.entries.first().map(|entry| entry.sequence),
+            next: snapshot.next_sequence,
+            incarnation: snapshot.incarnation,
+            due,
+            bytes,
+        };
+        Ok((header, structures))
+    }
+
+    pub(super) fn append_metadata(
+        self,
+        page: &mut PublishedPage,
+        bytes: u64,
+        cancellation: &Cancellation,
+    ) -> ReadResult<()> {
+        let (header, structures) = self.build_header_and_accumulators(bytes, cancellation)?;
+        for structure in structures {
+            let first = page.structures.is_empty();
+            let charge = structure_row_charge(structure.kind, first, 0)?;
+            page.reserve_metadata(charge.columns, charge.body, first)?;
+            page.reserve_run(ProcessorStateSection::Accumulators, self.key)?;
+            page_memory::VecGrowth::reserve(&mut page.memory, &mut page.structures)?;
+            page.structures.push(structure);
+        }
+        let first = page.headers.is_empty();
+        let charge = header_row_charge(first, 0)?;
+        page.reserve_metadata(charge.columns, charge.body, first)?;
+        page.reserve_run(ProcessorStateSection::Header, self.key)?;
+        page_memory::VecGrowth::reserve(&mut page.memory, &mut page.headers)?;
+        page.headers.push(header);
+        Ok(())
     }
 
     /// Count retained rows with present arguments, including every row for a counter.
@@ -148,6 +140,40 @@ impl WindowBranch<'_> {
         }
         Ok(count)
     }
+}
+
+pub(super) fn header_row_charge(first: bool, slot: u64) -> ReadResult<PublishedRowCharge> {
+    let values = page_memory::slots::<u64>(7)?;
+    let nulls = page_memory::bitmap(1, first)?
+        .checked_mul(3)
+        .ok_or_else(|| Report::new(ProcessorStatePageError::Admission))?;
+    let columns = add_bytes(page_memory::fixed_columns(values, 7, first)?, nulls)?;
+    let validity = page_memory::slots::<u8>(3)?;
+    let body = add_bytes(values, validity)?;
+    Ok(PublishedRowCharge {
+        logical: body,
+        columns,
+        slot,
+        body,
+    })
+}
+
+pub(super) fn structure_row_charge(
+    kind: WindowAggregateStorageKind,
+    first: bool,
+    slot: u64,
+) -> ReadResult<PublishedRowCharge> {
+    let fixed = add_bytes(page_memory::slots::<u32>(1)?, page_memory::slots::<u64>(1)?)?;
+    let text = page_memory::slots::<u8>(kind.as_ref().len())?;
+    let text = add_bytes(text, page_memory::offset_slots(1, first)?)?;
+    let body = add_bytes(fixed, text)?;
+    let columns = add_bytes(page_memory::fixed_columns(fixed, 2, first)?, text)?;
+    Ok(PublishedRowCharge {
+        logical: body,
+        columns,
+        slot,
+        body,
+    })
 }
 
 pub(super) fn snapshot_charge(

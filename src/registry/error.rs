@@ -198,15 +198,6 @@ pub(crate) enum ConnectorDeclarationIssue {
         ConnectorKind::Sqs
     )]
     SqsStandardQueueDeduplication { queue: nervix_models::SqsQueueName },
-    #[error(
-        "{} subscription TYPE {kind} reads through one consumer, so it refuses INSTANCES \
-         {instances}",
-        ConnectorKind::Pulsar
-    )]
-    PulsarSingleConsumerType {
-        kind: nervix_models::PulsarSubscriptionType,
-        instances: nervix_models::IngestorInstances,
-    },
     /// An `ON LOST IN FLIGHT` clause the entity or the publishing mode refuses, or one missing
     /// where every transport of the entity can break a transfer partway.
     #[error(transparent)]
@@ -624,6 +615,18 @@ pub(crate) enum RegistryError {
     /// The header refusal is the frame beneath, rendered once in the chain.
     #[error("emitter '{emitter}' in domain '{domain}' cannot use its HEADERS")]
     InvalidHttpEmitterHeaders {
+        domain: DomainName,
+        emitter: ModelName,
+    },
+    /// The refusal of the arms is the frame beneath, rendered once in the chain.
+    #[error("ingestor '{ingestor}' in domain '{domain}' cannot use its ON RESPONSE arms")]
+    InvalidHttpIngestorResponseArms {
+        domain: DomainName,
+        ingestor: ModelName,
+    },
+    /// The refusal of the arms is the frame beneath, rendered once in the chain.
+    #[error("emitter '{emitter}' in domain '{domain}' cannot use its ON RESPONSE arms")]
+    InvalidHttpEmitterResponseArms {
         domain: DomainName,
         emitter: ModelName,
     },

@@ -372,7 +372,8 @@ The shared variables are:
 The per-entity `External outcomes` rows come from each connector's declaration. A definitive
 record rejection goes to the emitter's [error arms](#error-arms). Other records keep their own
 outcomes. An attempt that fails transiently leaves its unanswered records pending. A setup problem,
-such as an HTTP `403 Forbidden`, also keeps those records pending and appears under
+such as an HTTP answer an emitter's `ON RESPONSE` arms call `MISCONFIGURED`, also keeps those records
+pending and appears under
 `misconfigured:` in `DESCRIBE EMITTER` and in connector-interaction metrics. See the
 [shared outcome rules](connector-contract.md#failure-and-observation).
 
@@ -646,6 +647,7 @@ CREATE HTTP REQUEST EMITTER <name>
   (METHOD 'POST')
   (PATH '/events')
   [HEADERS { 'content-type' = 'application/json' }]
+  (ON RESPONSE 2xx OK ON RESPONSE ANY RETRY)
     MODE <mode>
     ENCODE USING <codec> | WITHOUT BODY
   <construction>
@@ -659,7 +661,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Reference | HTTP client |
 | Locator and validation rule | Not offered: The client's endpoint names the origin, and the statement's PATH names the target of every request beneath it; PATH is a request option rather than an external-name locator. |
 | Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |
-| Options in statement order | `METHOD 'POST'` (string literal); required<br>`PATH '/events'` (string literal); required<br>`HEADERS { 'content-type' = 'application/json' }` (named string literals or client secrets); optional; omitted when unset |
+| Options in statement order | `METHOD 'POST'` (string literal); required<br>`PATH '/events'` (string literal); required<br>`HEADERS { 'content-type' = 'application/json' }` (named string literals or client secrets); optional; omitted when unset<br>`ON RESPONSE 2xx OK ON RESPONSE ANY RETRY` (ordered status arms ending with ANY); required |
 | Headers | Not offered: The statement's HEADERS, literals or client secrets, are the fields of every request the emitter sends, so no record writes a header with write_header. |
 | Connector events | None declared. |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
@@ -671,7 +673,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | HTTP status code: three decimal digits; for example `422` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
-| External outcomes | `403`: misconfigured |
+| External outcomes | statement: the statement's arms name the outcome of every answer, in written order, the last arm every answer the others do not name; the entity declares no outcome of its own |
 | Buffers | the request of one record, held whole while it is sent: at most 1 record's request per attempt; when full, holds back what fills it<br>response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it |
 | Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>a request and the redirects it follows: for each, name resolution within half of what is left, each address's connection within an equal share of what is left after it, the proxy's TLS and tunnel, TLS, writing it and its final response headers: `timeout_ms`; required |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused.<br>Redirects and proxies require the client's explicit opt-in. |
@@ -734,8 +736,9 @@ source record, so they do not accept the optional `BATCH` clause. `SHOW CREATE E
 the request head and the explicit body selection.
 
 For example, the first emitter below sends every record of `outgoing` as the same `POST` with two
-declared headers and a JSON body of two of its fields, and the second sends a bodyless `POST` for
-each record of one tenant. `api.example.com` stands for an endpoint the operator has already
+declared headers and a JSON body of two of its fields, and counts a `409`, which this service
+answers for an event it already has, as delivered. The second sends a bodyless `POST` for each
+record of one tenant and retries every answer but a success or a refused login. `api.example.com` stands for an endpoint the operator has already
 provisioned.
 
 ```plexus
@@ -755,6 +758,12 @@ CREATE HTTP REQUEST EMITTER deliver_event
       'content-type' = 'application/json',
       'authorization' = CLIENT SECRET 'secret.api_token'
     }
+    ON RESPONSE 2xx OK
+    ON RESPONSE 409 OK
+    ON RESPONSE 401, 403 MISCONFIGURED
+    ON RESPONSE 408, 429, 5xx RETRY
+    ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+    ON RESPONSE ANY REFUSED
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING event_body_codec
   INHERIT event_id, payload
@@ -766,6 +775,9 @@ CREATE HTTP REQUEST EMITTER notify_north
     METHOD 'POST'
     PATH '/v1/tenants/north/notifications'
     HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' }
+    ON RESPONSE 2xx OK
+    ON RESPONSE 401, 403 MISCONFIGURED
+    ON RESPONSE ANY RETRY
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     WITHOUT BODY
   FLUSH IMMEDIATE;
@@ -834,19 +846,65 @@ An HTTP/1.1 response head may carry at most 100 fields in 417,792 bytes, and an 
 list stays under 16,384 bytes as HTTP/2 counts it, 32 bytes for each field beside its name and
 value; each interim and final head is held to them. Malformed headers or
 final framing, a status above `599` and any exceeded bound fail the attempt, even when the final
-status line says `200`. Complete valid final `200`–`299` headers deliver the
-record, including `202` and `204`; a stalled or failed body after those headers does not reverse
-delivery. The emitter never waits for a body or uses bodies and trailers as graph data.
+status line says `200`. Complete valid final headers are judged by the statement's `ON RESPONSE`
+arms, as [HTTP response arms](#http-response-arms) describes, every `2xx` included: a status the
+arms call `OK`, such as `202` or `204` under `ON RESPONSE 2xx OK`, delivers the record, and a
+stalled or failed body after those headers does not reverse delivery. The emitter never waits for a
+body or uses bodies and trailers as graph data. DNS, connection, TLS, send, timeout,
+malformed response and loss before complete final headers are infrastructure failures, retried like
+an answer the arms call `RETRY`, and so are a declared proxy that cannot be reached and a tunnel
+the proxy refuses. A redirect the client does not follow is judged by its own status. Diagnostics
+include the numeric status but no target, header value, request body or response body.
 
-`408`, `425`, `429`, and `500`–`599` retain the current request and all later work for host retry.
-`401` and `407` retain the work and report a transient authentication failure. A `403` retains
-the work and reports a permission refusal as misconfigured. DNS, connection, TLS, send, timeout, malformed response and loss before complete final
-headers are also infrastructure failures, and so are a declared proxy that cannot be reached and a
-tunnel the proxy refuses. Other `300`–`499` statuses and `101` reject only their record through
-the error arms; later records proceed once the arms resolved it. A redirect the client does
-not follow is such a status, `304` is not delivery, and `409` never implies an earlier delivery.
-Rejection diagnostics include the numeric status but no target, header value, request body or
-response body.
+#### HTTP response arms
+
+Services use HTTP statuses differently: one answers `409` for an event it already has, another for
+a real conflict. So the statement, not Nervix, says what each final status means. Its
+`ON RESPONSE` arms, written after `HEADERS` and before `MODE`, are required:
+
+```plexus,ignore
+ON RESPONSE <status>[, <status>…] <outcome>
+…
+ON RESPONSE ANY <outcome>
+```
+
+A status is three digits from `100` to `599`, such as `409`, or a whole hundred, such as `5xx`. The
+arms are tried in written order and the first one that names the final status decides; the last
+arm names `ANY`, every status the arms above it leave, and no other arm can. `CREATE` and `ALTER`
+refuse a status outside that range and a status an earlier arm already names, which could never
+decide, naming the arm: write `409` before `4xx`, never after it. `SHOW CREATE` and
+`DESCRIBE EMITTER` print the arms as written.
+
+| Outcome | What the emitter does with the record |
+| --- | --- |
+| `OK` | Delivers it. Its acknowledgement completes and the next request is sent. |
+| `RETRY` | Keeps it and every later record, and sends it again under the `RETRY POLICY`, waiting at least one valid `Retry-After` the answer states, up to `MAX`. It becomes an `unavailable` error only when [`GIVE UP AFTER`](#giving-up) passes. |
+| `MISCONFIGURED` | Keeps it and every later record, shows the emitter on the `misconfigured:` line of `DESCRIBE EMITTER`, and sends it again after the retry policy's `MAX`, whatever `Retry-After` asks, until the endpoint accepts it or `GIVE UP AFTER` passes. |
+| `REFUSED` | Refuses it at once with a `refused` error, of the operation `publish`, for the emitter's error arms; the next record is sent. |
+| `REFUSED AS DESTINATION LIMIT` | Refuses it at once as larger than the endpoint takes, with a `destination_limit` error, such as for `413 Content Too Large`. |
+
+Every error and every misconfiguration an answer causes carries its status as
+`error.external_code`, such as `422`, so the error arms can tell answers apart:
+
+```plexus,ignore
+ON REFUSED ERROR WHERE error.external_code = '410' DROP
+ON REFUSED ERROR SEND TO rejected_events SET status = error.external_code
+```
+
+Arms that read HTTP's own meaning of its statuses, retrying a busy or failing server, waiting for a
+fixed login and refusing everything else, are a starting point to adjust for each service:
+
+```plexus,ignore
+ON RESPONSE 2xx OK
+ON RESPONSE 401, 403, 407 MISCONFIGURED
+ON RESPONSE 408, 425, 429, 5xx RETRY
+ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+ON RESPONSE ANY REFUSED
+```
+
+A `304`, a `101` and a redirect the client does not follow mean nothing special: they take whatever
+outcome the arms give them, and `409` implies an earlier delivery only where an arm says so. The
+emitter judges the status alone and never reads a response body.
 
 #### HTTP client transport
 
@@ -907,11 +965,11 @@ neither is sent again, even when its flush held other records that are retried o
 rest of it. The retry resends the unresolved requests exactly as they were first sent, ahead of any
 request prepared later.
 
-Transient retries start at `BACKOFF` and grow up to `MAX`. A `403` follows that same growing
-schedule. A completed flush resets the backoff. The emitter retains unresolved work until it
-resolves, the emitter stops or `GIVE UP AFTER` applies. A transient
-status (`408`, `425`, `429`, `500`–`599`, `401` or `407`) whose final headers carry exactly
-one valid `Retry-After` field asks for a delay of its own: whole seconds, or an HTTP date in
+Transient retries start at `BACKOFF` and grow up to `MAX`, and an answer the arms call
+`MISCONFIGURED` waits `MAX`. A completed flush resets the backoff. The emitter retains unresolved
+work until it resolves, the emitter stops or `GIVE UP AFTER` applies. An answer the arms call
+`RETRY` whose final headers carry exactly one valid `Retry-After` field asks for a delay of its
+own: whole seconds, or an HTTP date in
 IMF-fixdate, RFC 850 or asctime form, compared with actual UTC when the response arrives. A date
 already past asks for no delay. The next attempt waits for the longer of that delay and the
 backoff, up to `MAX` and no further, and the backoff sequence itself continues unchanged. A
@@ -938,15 +996,16 @@ should receive a stable key taken from the record in the body, such as an `event
 codec writes. A value generated during evaluation, such as `uuid_v4()`, stays the same across these
 retries but not across an upstream redelivery.
 
-`ALTER HTTP REQUEST EMITTER ... SET TO` restates the complete method, path, headers, mode and body
-selection. `SET CLIENT` changes the referenced client, `SET METHOD`, `SET PATH`, `SET HEADERS` and
-`DROP HEADERS` change the head of every request, `SET MODE` changes the retry policy, and
+`ALTER HTTP REQUEST EMITTER ... SET TO` restates the complete method, path, headers, response
+arms, mode and body selection. `SET CLIENT` changes the referenced client, `SET METHOD`, `SET PATH`, `SET HEADERS` and
+`DROP HEADERS` change the head of every request, `SET ON RESPONSE … ON RESPONSE ANY …` restates
+the whole list of arms, `SET MODE` changes the retry policy, and
 `SET ENCODE USING` selects a codec body. `ALTER` checks each change as `CREATE` checks the head.
 `DROP ENCODE` is invalid for HTTP; use a complete `SET TO <client> METHOD ... WITHOUT BODY`
 replacement. The retained construction and error scopes must be valid for the new selection.
 
-Changing the HTTP emitter, method, path, headers, client reference, body selection, or publishing
-mode uses `ENTITY_PAUSE`. The emitter drains every admitted request with the client and request
+Changing the HTTP emitter, method, path, headers, response arms, client reference, body selection,
+or publishing mode uses `ENTITY_PAUSE`. The emitter drains every admitted request with the client and request
 head that prepared it before the replacement starts. If that drain fails, the change fails and the old
 definition remains active; an unanswered request is never sent to the proposed destination.
 Changing only `FLUSH` is `DYNAMIC`, while adding or removing a source relay uses `DOMAIN_PAUSE`.
@@ -1003,9 +1062,8 @@ with the `reconnect backoff` the retry waited and the `reconnect wait` still
 left, and the `server back-off` its `Retry-After` asked for, and the node reports it as a runtime
 event. It clears once the pending request is delivered.
 The failure names its cause and, for a response, its status, such as
-`HTTP endpoint answered with retryable status 503`,
-`HTTP endpoint answered with authentication or authorization status 401`,
-`HTTP endpoint answered with authentication or authorization status 403`,
+`HTTP endpoint answered with retryable status 503` for an answer the arms call `RETRY`,
+`HTTP endpoint answered with misconfigured status 401` for one they call `MISCONFIGURED`,
 `HTTP request timed out before complete final response headers`, or
 `HTTP TLS handshake failed: invalid peer certificate: UnknownIssuer`. A DNS, connection, TLS, send
 or response-header failure keeps the cause beneath it, such as the resolver's
@@ -1015,8 +1073,7 @@ keeps attached acknowledgements alive, and a refusal follows the error arms.
 A record's message error names the operation that rejected it: `encode` for a body the codec cannot
 produce, and, for a refused request, the operation `publish` and a message carrying the numeric
 status, such as `HTTP endpoint answered with status 404`, with the class `destination_limit` for
-`413 Content Too Large`, which refuses a request larger than the endpoint takes, and `refused` for
-every other status. Message errors, emitter status, runtime events, logs and metric labels never
+a status the arms refuse `AS DESTINATION LIMIT` and `refused` for one they refuse otherwise. Message errors, emitter status, runtime events, logs and metric labels never
 carry the target, a header value, a credential, a request body or a response body.
 
 The emitter's `sent` counters count each record once, when its request is delivered, however many
@@ -1355,12 +1412,13 @@ the JSON text MySQL binds, a `BYTES` element is padded base64 text.
 `DROP EMITTER <emitter>` removes the emitter at once and waits for nothing it holds, a destination
 that is down or a retry included. Every node that runs it first takes it out of the relays it
 reads, so the relays' other consumers keep their pace, then ends it wherever it is, a publish on
-the wire included, and closes its transport without a finish. The records it had not delivered,
-buffered, waiting for a retry, cut off in an attempt or staged for a commit, are discarded, and the
-emitter's share of each is counted as done: a source whose record the relay's other consumers
-delivered hears it acknowledged. The answer reports them as undelivered records. The
-[connector contract](connector-contract.md) describes what the host does with each emitter's
-client.
+the wire included, and closes its transport without a finish. The records it had not delivered are
+discarded, wherever they are: held for a `REQUIRED WAIT`, waiting for the emitter's filter, route,
+ordering group or envelope to run or for one of its error arms, buffered, waiting for a retry, cut
+off in an attempt, given up or staged for a commit. The emitter's share of each is counted as done:
+a source whose record the relay's other consumers delivered hears it acknowledged. The answer
+reports them as undelivered records. The [connector contract](connector-contract.md) describes what
+the host does with each emitter's client.
 
 ## Altering emitters
 
@@ -5429,7 +5487,7 @@ out the additional mode- and transport-specific duplicate and loss conditions.
 | Syslog COLLECTOR | Retry after a connection or write failure, including a partial frame write or timeout; lost upstream ACK or attached sibling failure can repeat an accepted frame | Local socket acceptance and flush do not establish remote receipt or durable storage; UDP can lose datagrams | None |
 | Sentry | Retry after an ambiguous HTTP result, which sends the same envelope and `event_id` again; lost ACK; or attached sibling failure | Any failure after detached relay acceptance; an accepted event can still be subject to Sentry service policy | None |
 | OTEL | Retry after an ambiguous Export result, which resends the same request bytes; lost ACK; or attached sibling failure | Any failure after detached relay acceptance; `partial_success` acknowledges the whole request, so receiver-rejected records in that response are lost | None |
-| HTTP | Retry after a lost response, failed connection, or timeout following an endpoint that applied the request; a lost ACK or attached sibling failure | Any failure after detached relay acceptance; a `2xx` delivers on its headers, so an endpoint that later fails its own processing loses the record | None; the endpoint can deduplicate by a stable key the codec writes into the body |
+| HTTP | Retry after a lost response, failed connection, or timeout following an endpoint that applied the request; a lost ACK or attached sibling failure | Any failure after detached relay acceptance; a status its `ON RESPONSE` arms call `OK` delivers on its headers, so an endpoint that later fails its own processing loses the record | None; the endpoint can deduplicate by a stable key the codec writes into the body |
 | ClickHouse | `ON LOST IN FLIGHT RESEND` can repeat rows after an insert starts uploading and loses its result. A lost upstream ACK or attached sibling failure can also lead to a retry. | `ASSUME DELIVERED` acknowledges rows ClickHouse may have missed. `FAIL` sends uncertain rows to the error arms. Detached relay acceptance can precede a later delivery failure. | None |
 | Postgres | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
 | MySQL | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |

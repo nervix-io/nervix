@@ -1178,9 +1178,13 @@ pub(crate) fn committed_record(
     record.record.properties.cpu_model =
         nervix_models::Detected::Undetected(nervix_models::UndetectedReason::NotReported);
     record.record.properties.gpus = nervix_models::GpuInventory::NoDevice;
-    record.record.properties.onnx = nervix_models::OnnxRuntimeDetection::Undetected(
-        nervix_models::UndetectedReason::LibraryUnavailable,
-    );
+    record.record.properties.onnx = nervix_models::OnnxRuntime {
+        version: nervix_models::Detected::Undetected(nervix_models::UndetectedReason::NotReported),
+        providers: nervix_models::Detected::Undetected(
+            nervix_models::UndetectedReason::NotReported,
+        ),
+        cuda: nervix_models::CudaProviderRegistration::NotInLibrary,
+    };
     record.record.tags = nervix_models::NodeTags::from_assignments(tags.iter().copied())
         .assured("a fixture names valid tags");
     record

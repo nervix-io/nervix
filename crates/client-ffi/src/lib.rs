@@ -147,8 +147,11 @@ mod tests;
 pub use command_reports::*;
 pub use entity_labels::*;
 pub use inspection::{
-    nx_inspection_counts, nx_inspection_free, nx_inspection_json, nx_inspection_row_frame,
-    nx_inspection_schema, nx_inspection_state_memory, nx_outcome_inspection,
+    NxInspectionColumnScope, nx_inspection_continuation, nx_inspection_counts, nx_inspection_free,
+    nx_inspection_json, nx_inspection_rejection_detail, nx_inspection_row_frame,
+    nx_inspection_schema, nx_inspection_state_memory, nx_inspection_table,
+    nx_inspection_table_column, nx_inspection_table_row_frame, nx_inspection_table_schema,
+    nx_outcome_inspection,
 };
 pub use nervix_client_host::{
     DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection, Inspection,

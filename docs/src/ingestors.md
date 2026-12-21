@@ -1473,6 +1473,7 @@ CREATE HTTP REQUEST INGESTOR <name>
   (METHOD 'GET')
   [HEADERS { 'accept' = 'application/json' }]
   [MAX BODY SIZE 1MiB]
+  (ON RESPONSE 2xx OK ON RESPONSE ANY RETRY)
   (EVERY 1s)
   MODE <mode>
   ON QUIESCE <quiesce>
@@ -1487,7 +1488,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Reference | HTTP client |
 | Locator and validation rule | Not offered: The client's endpoint URL names the polled resource, its path and query included, so this body has no separate external-name locator. |
 | Modes (complete bodies after MODE) | NO ACK |
-| Options in statement order | `METHOD 'GET'` (string literal); required<br>`HEADERS { 'accept' = 'application/json' }` (named string literals or client secrets); optional; omitted when unset<br>`MAX BODY SIZE 1MiB` (byte size); optional; default 16MiB<br>`EVERY 1s` (duration); required |
+| Options in statement order | `METHOD 'GET'` (string literal); required<br>`HEADERS { 'accept' = 'application/json' }` (named string literals or client secrets); optional; omitted when unset<br>`MAX BODY SIZE 1MiB` (byte size); optional; default 16MiB<br>`ON RESPONSE 2xx OK ON RESPONSE ANY RETRY` (ordered status arms ending with ANY); required<br>`EVERY 1s` (duration); required |
 | Headers | `read_header`, `read_headers`; `repeats_by_name`, lowercase names: every value of a name, together and in the order written; the order of different names is not declared; a name is recorded in ASCII lowercase, so names that differ only in letter case are one name |
 | Connector events | None declared. |
 | Instancing | single |
@@ -1501,7 +1502,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | required; the connector resolves every host it dials through it |
 | Position class | none |
 | Acknowledgement confirmation | none |
-| Buffers | response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>the response body, with a codec that reads it whole: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again<br>one value of the response body and the bytes the transport delivered after it, with a codec that reads it value by value: set by MAX BODY SIZE; when exceeded, ends the payload at that value as a decode rejection; the values before it stay sent and nothing after it is read<br>response bodies retained during a BUFFER pause, per node and ingestor, a body read value by value read whole while it fits: set by ON QUIESCE BUFFER MAX SIZE; when full, drops and counts what does not fit |
+| External outcomes | statement: the statement's arms name the outcome of every answer, in written order, the last arm every answer the others do not name; the entity declares no outcome of its own |
+| Buffers | response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>the response body, with a codec that reads it whole: set by MAX BODY SIZE; when exceeded, fails the poll; the next poll reads again<br>one value of the response body and the bytes the transport delivered after it, with a codec that reads it value by value: set by MAX BODY SIZE; when exceeded, ends the payload at that value as a decode rejection; the values before it stay sent and nothing after it is read<br>the body of an answer the ON RESPONSE arms refuse, read whole for its error's payload, with either codec: set by MAX BODY SIZE; when exceeded, the error reaches its arms without a payload<br>response bodies retained during a BUFFER pause, per node and ingestor, a body read value by value read whole while it fits: set by ON QUIESCE BUFFER MAX SIZE; when full, drops and counts what does not fit |
 | Network waits | a request and the redirects it follows: name resolution, connection, TLS and each response, up to the final response's head with a codec that reads the body value by value, and the whole body with one that reads it whole: `timeout_ms`; required<br>each next bytes of a body read value by value, not counting time Nervix is not reading: `idle_timeout_ms`; required |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused.<br>Redirects and proxies require the client's explicit opt-in. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER idle_timeout_ms` |
@@ -1541,6 +1543,10 @@ CREATE HTTP REQUEST INGESTOR order_status_poll
   METHOD 'GET'
   HEADERS { 'accept' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
   MAX BODY SIZE 1MiB
+  ON RESPONSE 2xx OK
+  ON RESPONSE 401, 403 MISCONFIGURED
+  ON RESPONSE 404 REFUSED
+  ON RESPONSE ANY RETRY
   EVERY 30s
   MODE NO ACK
   ON QUIESCE SUSPEND
@@ -1576,6 +1582,8 @@ Each poll sends one request, which the statement's options and its client descri
   `ingestor 'order_status_poll' in domain 'shop' cannot use its HEADERS: header 'X-Event' is set more than once`.
 - `MAX BODY SIZE <bytes>` bounds the response body; see
   [HTTP Polling Response Bound](#http-polling-response-bound).
+- `ON RESPONSE <status>, … <outcome>` arms, ending with `ON RESPONSE ANY <outcome>`, are required
+  and say what each answer means; see [HTTP Poll Responses](#http-poll-responses).
 - `EVERY <duration>` is required and sets the cadence; see
   [HTTP Polling Cadence](#http-polling-cadence).
 
@@ -1596,24 +1604,57 @@ open. A poll sends the value only to the client's origin, because it follows a r
 else. Complete serialization keeps the value, as it keeps every client secret, so a backup archive
 holds it; see [Backup And Restore](backup-and-restore.md).
 
-`ALTER HTTP REQUEST INGESTOR` changes the client, method, headers, response bound or cadence
-alone with `SET CLIENT`, `SET METHOD`, `SET|DROP HEADERS`, `SET|DROP MAX BODY SIZE` or `SET EVERY`,
-or all of them together with `SET FROM <complete body>`, and the next poll sends the new request.
+`ALTER HTTP REQUEST INGESTOR` changes the client, method, headers, response bound, response arms
+or cadence alone with `SET CLIENT`, `SET METHOD`, `SET|DROP HEADERS`, `SET|DROP MAX BODY SIZE`,
+`SET ON RESPONSE … ON RESPONSE ANY …` or `SET EVERY`, or all of them together with
+`SET FROM <complete body>`, and the next poll sends the new request. `SET ON RESPONSE` restates the
+whole list of arms.
 
 #### HTTP Poll Responses
 
-The final response of a poll decides what it delivers:
+Services use HTTP statuses differently, so the statement, not Nervix, says what each answer
+means. Its `ON RESPONSE` arms, written between `MAX BODY SIZE` and `EVERY`, are required:
 
-- A `2xx` status other than `204 No Content` delivers the response body as one payload, which the
-  ingestor's codec decodes. An empty body is an empty payload, which the codec decodes or refuses
-  like any other; see [When The Codec Refuses A Payload](#when-the-codec-refuses-a-payload). A
-  codec that reads value by value decodes each value of the body as soon as it arrived whole and
-  sends its messages on: a value that is malformed, or larger than `MAX BODY SIZE`, ends the answer
-  there as a decode rejection naming its position, the messages of the values before it stay sent,
-  and nothing after it is read. The poll itself succeeded.
-- `204 No Content` delivers nothing. The poll still succeeded.
-- Every other status fails the poll, a redirect the client does not follow included; see
-  [When An HTTP Poll Fails](#when-an-http-poll-fails).
+```plexus,ignore
+ON RESPONSE <status>[, <status>…] <outcome>
+…
+ON RESPONSE ANY <outcome>
+```
+
+A status is three digits from `100` to `599`, such as `404`, or a whole hundred, such as `4xx`. The
+arms are tried in written order and the first one that names the final status decides; the last
+arm names `ANY`, every status the arms above it leave, and no other arm can. `CREATE` and `ALTER`
+refuse a status outside that range and a status an earlier arm already names, which could never
+decide: write `404` before `4xx`, never after it. `SHOW CREATE` and `DESCRIBE INGESTOR` print the
+arms as written.
+
+| Outcome | What the poll does |
+| --- | --- |
+| `OK` | Delivers the response body as one payload, which the ingestor's codec decodes, whatever the status: an answer the arms call `OK` is data. A `204 No Content` has no body and delivers nothing. The poll succeeded. |
+| `RETRY` | Fails the poll as a transient failure; see [When An HTTP Poll Fails](#when-an-http-poll-fails). The next poll runs at the next due instant, sooner or later as one valid `Retry-After` asks. |
+| `MISCONFIGURED` | Fails the poll as a wrong setup: `DESCRIBE INGESTOR` shows it on its `misconfigured:` line and the next polls wait the ingestor's slowest reconnect backoff, whatever `Retry-After` asks, until a poll succeeds. |
+| `REFUSED` or `REFUSED AS DESTINATION LIMIT` | Raises an error of the class `refused` or `destination_limit` on the ingestor itself, for its own error arms, and takes in nothing; the next poll runs at the next due instant. |
+
+The error of a refused poll has the operation `poll`, a message such as
+`refused poll: the source of the HTTP ingestor refused its poll: HTTP ingestor returned status 404
+Not Found`, and the status as `error.external_code`, such as `404`. Its `error.payload` is the
+response body, read whole within `MAX BODY SIZE`, also with a codec that reads value by value, and
+always sensitive; a body above the bound, or one that could not be read, leaves it null and the
+error still reaches the arms. Its metadata fields and `read_header` read the refused response. An
+arm writes it aside like any other error of the ingestor's own:
+
+```plexus,ignore
+ON REJECTED ERROR SEND TO refused_polls
+  SET status = error.external_code, body = leak_sensitive(error.payload)
+```
+
+Only a final response reaches the arms. A request that could not be sent, its TLS handshake
+included, a response head that did not arrive and a body that failed fail the poll as transient
+failures. A redirect the client follows under its
+`follow_redirects` is never judged, and the response it leads to is; a redirect it does not follow
+is judged by its own status. With a codec that reads value by value, a value that is malformed or
+larger than `MAX BODY SIZE` ends an `OK` answer there as a decode rejection naming its position: the
+messages of the values before it stay sent, and nothing after it is read.
 
 A route reads what answered its payload. `read_header` and `read_headers` read the response's
 header fields under their lowercase names, every value of a repeated name together and in the
@@ -1639,14 +1680,15 @@ occurrences it missed into one poll at the newest due instant.
 #### When An HTTP Poll Fails
 
 A poll that cannot deliver its response fails as a whole. `DESCRIBE INGESTOR` shows the failure as
-the ingestor's transient error, in the form `transient error: failed to read from http ingestor:
-<failure>`, and every attached session receives it as a server error. The next poll that succeeds,
-one answered with `204` included, clears it. A failed poll is not sent again: the next poll runs at
+the ingestor's transient error, in the form `transient error: failed to read from HTTP ingestor:
+<failure>`, or, for an answer the arms call `MISCONFIGURED`, on its `misconfigured:` line, and every
+attached session receives it as a server error. The next poll that succeeds, one answered with
+`204` included, clears it. A failed poll is not sent again: the next poll runs at
 the next due instant, so the failed instant delivers nothing.
 
-An answer that asks the ingestor to slow down, a `429 Too Many Requests` or a
-`503 Service Unavailable` with one valid `Retry-After` in whole seconds or as an HTTP date, defers
-the next poll to the instant it names, by at most one `EVERY` interval. A poll whose instant
+An answer the arms call `RETRY` with one valid `Retry-After` in whole seconds or as an HTTP date,
+such as a `429 Too Many Requests` or a `503 Service Unavailable` asking the ingestor to slow down,
+defers the next poll to the instant it names, by at most one `EVERY` interval. A poll whose instant
 passed before its due instant runs as usual. One whose instant falls before the due instant after
 it runs at that instant, and its `metadata.polled_at` stays the instant it was due. One whose
 instant falls at or after the due instant after it is dropped, and the poll due then runs. With
@@ -1654,14 +1696,13 @@ instant falls at or after the due instant after it is dropped, and the poll due 
 12:00:15, and 12:00:20 polls as usual; with `Retry-After: 3600`, 12:00:10 is dropped and 12:00:20
 polls. `DESCRIBE INGESTOR` shows the wait on its `server back-off:` line, such as
 `server back-off: Retry-After 1h`, beside the failure whose answer stated it: the two clear
-together, and a later failure replaces both. Any other failing status, and a `Retry-After` read the
-one way [the connector contract](connector-contract.md#back-off-hints) states that reads as none,
-defers nothing.
+together, and a later failure replaces both. An answer the arms call `MISCONFIGURED`, and a
+`Retry-After` read the one way [the connector contract](connector-contract.md#back-off-hints) states
+that reads as none, defers nothing.
 
 | What the poll met | `<failure>` |
 | --- | --- |
-| A status that is neither `2xx` nor a redirect its client follows | `HTTP ingestor returned status 503 Service Unavailable` |
-| A redirect its client does not follow | `HTTP ingestor returned status 302 Found` |
+| A status the arms call `RETRY` or `MISCONFIGURED`, a redirect the client does not follow included | `HTTP ingestor returned status 503 Service Unavailable` |
 | A response above `MAX BODY SIZE`, with a codec that reads the body whole | `HTTP ingestor response exceeds MAX BODY SIZE 1MiB` |
 | A request that could not be sent: a name that did not resolve, a connection or TLS session that failed, or a response head that did not arrive within `timeout_ms` | `failed to send HTTP ingestor request: error sending request`, then the transport's causes, such as `client error (Connect): dns error: error resolving DNS: resolving 'api.example.com' failed: the name does not exist`, `client error (Connect): tcp connect error: Connection refused (os error 111)` or `operation timed out` |
 | With a codec that reads the body value by value, a final response head that did not arrive within `timeout_ms` | `failed to send HTTP ingestor request`, then `receiving the final response head did not finish within timeout_ms 5s` |
@@ -1819,7 +1860,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Options in statement order | `OFFSET BY DOMAIN` (keyword choice); `OFFSET BY CONSUMER GROUP 'readers' START AT EARLIEST` (string literal checked by kafka_consumer_group); `OFFSET BY CONSUMER GROUP 'readers' START AT LATEST` (string literal checked by kafka_consumer_group); required<br>`INSTANCES 2` (positive count); `INSTANCES PER TRANSPORT PARTITION` (keyword choice); optional; default 1 |
 | Headers | `read_header`, `read_headers`; `ordered_repeats`, exact names: every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included. Nervix reads values as UTF-8, replacing each invalid sequence with U+FFFD. A null value reads as an empty string. Both keep the header in its original position. |
 | Connector events | None declared. |
-| Instancing | per_transport_partition |
+| Instancing | per_transport_partition (PER TRANSPORT PARTITION requires OFFSET BY DOMAIN) |
 | External partitions | Enumerable; native coordinate from metadata.partition |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
 | RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
@@ -2117,7 +2158,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Options in statement order | `SUBSCRIPTION 'readers' OWNED BY INGESTOR START AT EARLIEST` (string literal checked by pulsar_subscription); `SUBSCRIPTION 'readers' OWNED BY INGESTOR START AT LATEST` (string literal checked by pulsar_subscription); `SUBSCRIPTION 'readers' PROVISIONED` (string literal checked by pulsar_subscription); required<br>`TYPE SHARED` (keyword choice); `TYPE KEY_SHARED` (keyword choice); `TYPE FAILOVER` (keyword choice); `TYPE EXCLUSIVE` (keyword choice); required<br>`INSTANCES 2` (positive count); `INSTANCES PER TRANSPORT PARTITION` (keyword choice); optional; default 1 |
 | Headers | `read_header`, `read_headers`; `ordered_repeats`, exact names: every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | Connector events | None declared. |
-| Instancing | per_transport_partition |
+| Instancing | per_transport_partition (a count above one requires TYPE SHARED or KEY_SHARED) |
 | External partitions | Enumerable; native coordinate from metadata.partition |
 | Quiesce (complete bodies after ON QUIESCE) | SUSPEND |
 | RATE LIMIT | Holds its source in `NO ACK`, `ACK SEQUENTIAL`, `ACK PARALLEL`. |
@@ -2238,9 +2279,15 @@ required, and a statement writes it after the subscription's owner:
 | `FAILOVER` | One consumer takes messages while the others stand by. When it leaves, a standby continues from what it has not acknowledged. | One, or `PER TRANSPORT PARTITION` |
 | `EXCLUSIVE` | The broker admits one consumer and refuses any other. | One, or `PER TRANSPORT PARTITION` |
 
-`FAILOVER` and `EXCLUSIVE` permit one fixed instance. More fixed instances are refused at `CREATE`
-and `ALTER`, as in
-`PULSAR subscription TYPE EXCLUSIVE reads through one consumer, so it refuses INSTANCES 2`.
+`FAILOVER` and `EXCLUSIVE` permit one fixed instance: the `PULSAR TOPIC` declaration states that a
+fixed count above one requires `TYPE SHARED` or `KEY_SHARED`. After `TYPE FAILOVER` or
+`TYPE EXCLUSIVE`, completion offers `INSTANCES PER TRANSPORT PARTITION` alone, and the console's
+ingestor form refuses a count above one. The statement grammar refuses such a count where it is
+written, naming the count, the types it needs and the type the statement writes, as in
+`PULSAR TOPIC ingestors write INSTANCES 2 only with TYPE SHARED or KEY_SHARED; the statement writes
+TYPE EXCLUSIVE`. An alteration that would leave the two together, such as `SET TYPE EXCLUSIVE` on an
+ingestor that runs `INSTANCES 3`, is refused with the same message and leaves the stored definition
+unchanged.
 `INSTANCES PER TRANSPORT PARTITION` deals the topic's partition topics among the readers instead,
 for every type and whatever branch the ingestor builds: each reader subscribes only to the
 partition topics dealt to it, so each partition topic still has one consumer of the ingestor. See
@@ -4810,8 +4857,8 @@ The following entities declare `INSTANCES`; presence and defaults follow the voc
 <!-- connector-matrix:instancing:start -->
 | Entity | Capability | INSTANCES |
 | --- | --- | --- |
-| KAFKA TOPIC | per_transport_partition | optional; default 1 |
-| PULSAR TOPIC | per_transport_partition | optional; default 1 |
+| KAFKA TOPIC | per_transport_partition (PER TRANSPORT PARTITION requires OFFSET BY DOMAIN) | optional; default 1 |
+| PULSAR TOPIC | per_transport_partition (a count above one requires TYPE SHARED or KEY_SHARED) | optional; default 1 |
 | MQTT TOPIC | instances | optional; default 1 |
 | NATS SUBJECT | instances | required |
 | RABBITMQ QUEUE | instances | optional; default 1 |
@@ -4862,9 +4909,16 @@ to the partition topics dealt to it, and an instance dealt none stays idle. An i
 nothing and wakes for nothing until Nervix stops, pauses or replaces it. Its instances wait,
 without reading, until the leader has observed the topic's partitions, and a later change of that
 count deals the partition topics again. An unpartitioned topic is one transport partition, read by
-instance `0`.
+instance `0`. A fixed count above one instead requires `TYPE SHARED` or `KEY_SHARED`, as the
+`PULSAR TOPIC` declaration states, because each of those instances joins the whole topic's
+subscription as one more consumer; see [Subscriptions and consumers](#subscriptions-and-consumers).
 
-For Kafka, `PER TRANSPORT PARTITION` requires `OFFSET BY DOMAIN`. Each unit owns the offsets of the
+For Kafka, `PER TRANSPORT PARTITION` requires `OFFSET BY DOMAIN`, as the `KAFKA TOPIC` declaration
+states. Completion and the console's ingestor form offer the form only after `OFFSET BY DOMAIN`, and
+the statement grammar refuses it after `OFFSET BY CONSUMER GROUP`, naming the offsets the form needs
+and the offsets the statement writes. An alteration that would leave the two together, such as
+`SET OFFSET BY CONSUMER GROUP` on an ingestor that runs `INSTANCES PER TRANSPORT PARTITION`, is
+refused with the same message. Each unit owns the offsets of the
 topic partitions dealt to its global index, and commits through the originator on that unit's
 primary. An `OFFSET BY DOMAIN` unit that starts before the leader has committed the topic's
 partitions for it waits, asking the broker nothing, until its node installs the change that commits

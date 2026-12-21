@@ -9,9 +9,10 @@ use magnus::{
     DataTypeFunctions, Error, RArray, RModule, RString, Ruby, TypedData, Value, method, prelude::*,
     typed_data::Obj,
 };
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::wire::{
-    StateInspectionCounts, StateInspectionSection, StateInspectionUnit,
+    StateInspectionCounts, StateInspectionSection, StateInspectionUnit, StateTableColumn,
+    StateTablePage,
 };
 use nervix_client_host as host;
 use nervix_primitives::sync::Arc;
@@ -44,6 +45,14 @@ impl Inspection {
     }
     fn rejection(&self) -> Option<i32> {
         self.owner.rejection().map(enums::InspectionRejection::code)
+    }
+    fn rejection_detail(&self) -> Option<&str> {
+        self.owner.rejection_detail()
+    }
+    fn table(&self) -> Option<InspectionTable> {
+        self.owner.table().map(|_| InspectionTable {
+            owner: self.owner.clone(),
+        })
     }
     fn counts(&self) -> Option<InspectionCounts> {
         self.owner
@@ -238,11 +247,86 @@ impl InspectionFrame {
     }
 }
 
+#[derive(DataTypeFunctions, TypedData)]
+#[magnus(class = "Nervix::Client::InspectionTable", free_immediately)]
+struct InspectionTable {
+    owner: Arc<host::Inspection>,
+}
+
+impl InspectionTable {
+    fn data(&self) -> &StateTablePage {
+        self.owner
+            .table()
+            .assured("the view was constructed from an immutable flat state table")
+    }
+    fn name(&self) -> &str {
+        self.data().table.as_str()
+    }
+    fn rows(&self) -> u64 {
+        self.data().rows
+    }
+    fn continuation(&self) -> Option<&str> {
+        self.data().continuation.as_deref()
+    }
+    fn columns(&self) -> RArray {
+        let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
+        ruby.ary_from_iter(self.data().columns.iter().enumerate().map(|(column, _)| {
+            InspectionColumn {
+                owner: self.owner.clone(),
+                column,
+            }
+        }))
+    }
+    fn schema(&self) -> Schema {
+        Schema::new(
+            self.owner
+                .table_schema()
+                .assured("the view's flat state table has a schema"),
+        )
+    }
+    fn frames(&self) -> Result<RArray, Error> {
+        let ruby = Ruby::get().assured("a native Ruby accessor holds the GVL");
+        let frames = ruby.ary_new_capa(self.data().frames.len());
+        for index in 0..self.data().frames.len() {
+            let frame = self.owner.table_row_frame(index).map_err(errors::raise)?;
+            frames.push(InspectionFrame { frame })?;
+        }
+        Ok(frames)
+    }
+}
+
+#[derive(DataTypeFunctions, TypedData)]
+#[magnus(class = "Nervix::Client::InspectionColumn", free_immediately)]
+struct InspectionColumn {
+    owner: Arc<host::Inspection>,
+    column: usize,
+}
+
+impl InspectionColumn {
+    fn data(&self) -> &StateTableColumn {
+        self.owner
+            .table_columns()
+            .get(self.column)
+            .assured("the view enumerated this immutable state table's columns")
+    }
+    fn scope(&self) -> i32 {
+        enums::InspectionColumnScope::code(self.data().scope)
+    }
+    fn name(&self) -> &str {
+        self.data().field.name.as_str()
+    }
+    fn display_name(&self) -> String {
+        self.data().display_name()
+    }
+}
+
 pub(crate) fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
     Inspection::register(ruby, module)?;
     InspectionCounts::register(ruby, module)?;
     InspectionUnit::register(ruby, module)?;
     InspectionSection::register(ruby, module)?;
+    InspectionTable::register(ruby, module)?;
+    InspectionColumn::register(ruby, module)?;
     InspectionFrame::register(ruby, module)
 }
 
@@ -254,6 +338,8 @@ impl Inspection {
         inspection.define_method("entity_name", method!(Inspection::entity_name, 0))?;
         inspection.define_method("json", method!(Inspection::json, 0))?;
         inspection.define_method("rejection", method!(Inspection::rejection, 0))?;
+        inspection.define_method("rejection_detail", method!(Inspection::rejection_detail, 0))?;
+        inspection.define_method("table", method!(Inspection::table, 0))?;
         inspection.define_method("counts", method!(Inspection::counts, 0))?;
         inspection.define_method("unit_count", method!(Inspection::unit_count, 0))?;
         inspection.define_method("continuation", method!(Inspection::continuation, 0))?;
@@ -326,6 +412,29 @@ impl InspectionSection {
         )?;
         section.define_method("schema", method!(InspectionSection::schema, 0))?;
         section.define_method("frames", method!(InspectionSection::frames, 0))?;
+        Ok(())
+    }
+}
+
+impl InspectionTable {
+    fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
+        let table = crate::class(ruby, module, "InspectionTable")?;
+        table.define_method("name", method!(InspectionTable::name, 0))?;
+        table.define_method("rows", method!(InspectionTable::rows, 0))?;
+        table.define_method("continuation", method!(InspectionTable::continuation, 0))?;
+        table.define_method("columns", method!(InspectionTable::columns, 0))?;
+        table.define_method("schema", method!(InspectionTable::schema, 0))?;
+        table.define_method("frames", method!(InspectionTable::frames, 0))?;
+        Ok(())
+    }
+}
+
+impl InspectionColumn {
+    fn register(ruby: &Ruby, module: RModule) -> Result<(), Error> {
+        let column = crate::class(ruby, module, "InspectionColumn")?;
+        column.define_method("scope", method!(InspectionColumn::scope, 0))?;
+        column.define_method("name", method!(InspectionColumn::name, 0))?;
+        column.define_method("display_name", method!(InspectionColumn::display_name, 0))?;
         Ok(())
     }
 }

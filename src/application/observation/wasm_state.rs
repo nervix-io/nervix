@@ -401,7 +401,7 @@ impl SessionServiceImpl {
         };
         let state = StateInspection {
             entity: entity.into(),
-            result: StateInspectionResult::Rejected(reason),
+            result: StateInspectionResult::Rejected(reason.into()),
         };
         let mut result = rendered_inspection(
             state.clone(),

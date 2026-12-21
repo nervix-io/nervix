@@ -3055,8 +3055,9 @@ names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holde
 
 Typed property choices preserve the differences between a detected value, no GPU device and an
 undetected value with its recorded reason. The GPU inventory retains its per-device model and
-memory detections and driver detection. The ONNX Runtime observation retains its version,
-execution-provider list and CUDA registration state. The decoder validates required flags and
+memory detections and driver detection. The ONNX Runtime observation is the runtime the node
+loaded at startup, which every running node has: it retains its version and execution-provider
+list, each detected or undetected with its reason, and its CUDA registration state. The decoder validates required flags and
 properties, declared choices, unique names, and the bounds of each record and of the reply. An
 empty successful result still carries its envelope. A selector that fails while evaluating one
 node's record excludes that node and includes its diagnostic with the successful outcome.
@@ -3112,14 +3113,31 @@ contracts.
 ## State Inspection Envelope
 
 `CommandOutcome.state` carries `StateInspection`, independently of the display message. [State
-Inspection](./state-inspection.md) owns what a read means: how it is answered, its counts, origins,
-continuations, refusals and bounds; this section owns its wire form. Its result
-is exactly one `Page` or `Rejected` value. A page contains complete counts, unit count, ordered unit
-entries and an optional continuation. Unit entries preserve execution identity, owner, replicas,
-process-bound read origin, complete counts and named sections. A section carries the shared
-`RowSchema`, bounded `NXRB` RowBatch frames, omitted-row count and optional positional watermark
-indices. Watermarks are distinct, non-sensitive datetime columns. Frames conform to their section
-schema, keep branch keys and redaction, and share the verified outer reply's backing bytes.
+Inspection](./state-inspection.md) owns what a read means: how it is answered, its tables, counts,
+origins, continuations, refusals and bounds; this section owns its wire form. Its result
+is exactly one `Page` (`StateInspectionPage`), `Table` (`StateTablePage`), or `Rejected`
+(`StateInspectionRefused`) value.
+
+`StateTablePage` answers `SHOW ... STATE <table>` for materialized relays, deduplicators,
+reorderers, correlators, window processors and inferencers. It carries the table `name`, an
+ordered list of `StateTableColumn` values (each pairing `StateTableColumnScope` — `Partition`,
+`Branch`, or `State` — with its unmodified `RowField`, rendered as `partition`, `branch.<field>`,
+or `state.<column>`), bounded unparametrized `NXRB` RowBatch `frames` conforming positionally to
+those columns, `rows` counting the rows returned in this page, and an optional `continuation`.
+Columns appear in scope order (`Partition` -> `Branch` -> `State`) with unique names within each
+scope; unparametrized nodes carry only `State` columns.
+
+`StateInspectionPage` answers `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and `SHOW WASM PROCESSOR ...
+STATE`. It contains complete counts, unit count, ordered unit entries and an optional continuation.
+Unit entries preserve execution identity, owner, replicas, process-bound read origin, complete
+counts and named sections. A section carries the shared `RowSchema`, bounded `NXRB` RowBatch
+frames, omitted-row count and optional positional watermark indices. Watermarks are distinct,
+non-sensitive datetime columns. Frames conform to their section schema, keep branch keys and
+redaction, and share the verified outer reply's backing bytes.
+
+`StateInspectionRefused` carries the typed `StateInspectionRejection` `reason` and an optional
+human-readable `detail` (for example the offered table names on `UnknownTable` or column names on
+`UnknownColumn`).
 
 The entity is a typed choice between a domain node, the cluster license and the cluster's waiting
 operations. A domain-node entity
@@ -3145,18 +3163,14 @@ null for an unlimited quota, usage at the start and a boolean acknowledgement. I
 retain full timestamp precision. Counts include the rows of all three sections, and a client
 preserves every section through the generic inspection contract.
 
-Stateful processor reads use the same envelope. Deduplicators publish `keys`; windows publish
-retained `rows` plus per-branch `header` and `accumulators` sections. Window metadata consumes
-reply bytes and sections, while complete row counts, `LIMIT` and continuation offsets refer only
-to retained inputs. Metadata can therefore be present when no input is retained. The
-[processor inspection sections](./processors.md#inspect-retained-window-state) define their fields.
-
-For `SHOW INFERENCER ... STATE`, `header` frames contain branch lifecycle and
-checkpoint progress, and `tensor_1` onwards contain the declared ports, `VEC<U64>` shape and
-bit-exact `VEC<F32>` values. Any sensitive input or key makes the complete values cell redacted.
-Tensor rows consume the row limit; header metadata consumes bytes and sections only. Section
-names and schemas follow [inference inspection](processors.md#inspect-carried-inference-state).
-All clients preserve these sections through the existing generic inspection surface.
+Stateful processor reads use `StateTablePage` on the same envelope. Deduplicators offer `keys`;
+reorderers offer `pending`; correlators offer `left` and `right`; windows offer `rows`, `header`
+and `accumulators`; inferencers offer `header` and `tensor_1` onwards in `STATE` declaration order.
+Each statement names one table and optional `WHERE` condition. For inferencers, any sensitive input
+or key makes the complete `values` cell redacted while float bits survive without numeric
+conversion. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
+each table's columns. All clients preserve both `StateTablePage` and `StateInspectionPage` through
+their typed inspection surface.
 
 A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
 relay delivers typed `DescribeRecord` responses under the command's request ID before its one
@@ -3164,13 +3178,14 @@ terminal `CommandOutcome`, in the order its parts became ready. `DescribeStarted
 node, the zero-based statement index, how many units will report and the lines of the description
 that need no owner. Each `DescribeUnitRecord` gives a unit's `PlacementUnit`, its owner when it has
 one, the `DescribeUnitResult` union (`StateInspectionCounts`, an inferencer's `InferencerUnitFacts`
-with each scheduled replica's `InferencerReplicaFacts`, or the `StateInspectionRefused` that takes
-their place) and the lines a reader prints for it; units arrive as their owners answer, in no fixed
-order, and a later record for a unit replaces an earlier one. `DescribeMetricsRecord` carries the
-metrics lines the owners reported. The terminal outcome's message is the complete description, units
-in unit order, so a client that ignores the records loses nothing. Such a `DESCRIBE` has no time
-limit and never admits itself, so a `CancelRequest` always stops it, answered as cancelled before
-admission. The records' lines are a presentation; a client reads the typed facts.
+with its state, loaded model sessions and their native memory and each scheduled replica's
+`InferencerReplicaFacts`, or the `StateInspectionRefused` that takes their place) and the lines a
+reader prints for it; units arrive as their owners answer, in no fixed order, and a later record for
+a unit replaces an earlier one. `DescribeMetricsRecord` carries the metrics lines the owners
+reported. The terminal outcome's message is the complete description, units in unit order, so a
+client that ignores the records loses nothing. Such a `DESCRIBE` has no time limit and never admits
+itself, so a `CancelRequest` always stops it, answered as cancelled before admission. The records'
+lines are a presentation; a client reads the typed facts.
 
 `StateInspectionCounts` carries the optional `resident_memory` table in both inspection
 envelopes and typed description records. Its two unsigned byte counts describe private state
@@ -3226,9 +3241,9 @@ Embedded frames use the session transfer bound; transport frames still obey the 
 bound and the ordinary reply-transfer protocol. The service checks the complete typed outcome plus
 its requested rendering against the actual session limits before publication. Bound overflow yields
 an unsuccessful typed `ReplyTooLarge` inspection in the requested format. Cancellation and the
-single-terminal reply gate still govern that outcome. Other typed reasons are `UnknownEntity`,
-`NotMaterialized`, `InvalidSelection`, `InvalidLimit`, `StaleContinuation`, `OwnerUnavailable`,
-`NotReady` and `Deadline`.
+single-terminal reply gate still govern that outcome. Other typed reasons are `UnknownEntity`, `NotMaterialized`, `InvalidSelection`, `InvalidLimit`,
+`StaleContinuation`, `OwnerUnavailable`, `NotReady`, `Deadline`, `UnknownTable`, `UnknownColumn`,
+and `InvalidCondition`.
 
 The JSON projection preserves cell types: integer values, float bits, datetime nanoseconds, duration
 nanoseconds, base64 bytes, nested typed lists, null and redacted cells. Counts and origin fields

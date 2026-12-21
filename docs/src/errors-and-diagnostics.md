@@ -603,10 +603,12 @@ reported as a typed `ConstructionAlterationError` beneath the alteration's own c
 the route's relay for an ingestor. An emitter's `SET ON CONFLICT` keeps the destination's typed
 conflict-clause error beneath a context naming its entity, since the clause is checked against the
 stored `VALUES` mapping where the alteration applies.
-A Pulsar subscription `TYPE` that reads through one consumer with more than one instance is the
-registry's typed `ConnectorDeclarationIssue::PulsarSingleConsumerType`, which `CREATE` and every
-alteration reach through the same ingestor validation, so `SET TYPE` and `SET FROM` also leave the
-stored definition unchanged.
+A fixed count above one beside a Pulsar subscription `TYPE` that reads through one consumer is the
+vocabulary's typed `UnmetInstancingRequirement`, which names the entity, the count, the types the
+`PULSAR TOPIC` declaration requires for it and the type the statement writes. The grammar raises it
+on a statement it reads whole, a `CREATE` or a `SET FROM`, and the registry raises it beneath
+`IngestorInstancingError::Requirement` for an alteration of one part, such as `SET TYPE`, so every
+alteration leaves the stored definition unchanged.
 An input, route, or dependency operation
 that junctions, deduplicators, reorderers, and reingestors share is reported in the altered
 processor's own error where it is detected, so the report begins at the failure rather than at a
@@ -1042,16 +1044,20 @@ could not be reached, a tunnel request the proxy did not answer or refused with 
 retryable or authentication status with its number. A failure to reach the proxy keeps its own DNS,
 connection or TLS failure beneath `HttpAttemptError::Proxy`. The emitter keeps the resolver's
 `DnsLookupError`, hyper's error for an exchange or a response head hyper could not complete, the
-socket or TLS error, or the `AddressShareElapsed` of an address that accepted no connection within
-its share of `timeout_ms` as the context beneath it, and attaches the
-description of the whole chain, such as
+socket or TLS error, rustls's refusal of a host no certificate can name, or the
+`AddressShareElapsed` of an address that accepted no connection within its share of `timeout_ms` as
+the context beneath it, and attaches the description of the whole chain, such as
 `HTTP TLS handshake failed: invalid peer certificate: UnknownIssuer`, to its publish failure. The
 emitter reports that description as its transient error and runtime event for as long as the
 request stays pending, which `DESCRIBE EMITTER` shows. It names the status or the cause of the
 connection and never the target, a redirect's `Location`, a header value, a credential, the
-proxy's credentials or a body. A refused request is not an attempt failure: it is a record
-rejection with class `refused`, operation `publish` and its numeric status, and so is a redirect
-its client does not follow.
+proxy's credentials or a body. A status its statement's `ON RESPONSE` arms call `MISCONFIGURED`
+is an attempt failure too, `HTTP endpoint answered with misconfigured status <status>`, reported
+as the emitter's misconfiguration. A status the arms refuse is not an attempt failure: it is a
+record rejection with class `refused`, or `destination_limit` for `REFUSED AS DESTINATION LIMIT`,
+operation `publish` and its numeric status as `error.external_code`, whatever the status is, a
+`2xx` or a redirect its client does not follow included. A connection or TLS failure never
+reaches the arms.
 
 A declared header the HTTP emitter cannot carry once its client secrets are rendered, or one beyond
 the cluster's header limits when it opens, is an `InvalidDeclaredHeader` beneath
@@ -2027,7 +2033,9 @@ headers are checked against the host-captured caps at connector open; an over-li
 A polling ingestor's `METHOD` that HTTP cannot send is refused at `CREATE` and `ALTER` in the same
 shape: `HttpRequestFieldError` is the frame beneath the registry's `InvalidHttpRequestMethod`
 context, which names only the ingestor and its domain, as in `ingestor 'polled' in domain 'shop'
-cannot use its METHOD: method is not a supported HTTP token`.
+cannot use its METHOD: method is not a supported HTTP token`. A plan that names such a method all the
+same fails the connector's open as `HttpRequestIngestorError::InvalidMethod`, which names the method
+above the refusal of HTTP's own method type.
 An Iceberg emitter's location refusal names its domain, emitter and `LOCATION`, with the
 vocabulary's typed location failure beneath that context. A malformed URL retains its URL-parser
 cause; a storage-scheme mismatch names the found scheme and the schemes its declared client
@@ -2425,11 +2433,12 @@ a `CapacitySettingsError` beneath `AppError::InvalidCapacitySettings`. A
 setting that a test names for a node but that the server's command line does not read keeps clap's
 error beneath `AppError::ReadSettings`.
 
-A node whose gossip server ends while it runs stops with `AppError::GossipStopped` above a
-`GossipStopped`, whose reason is the server's own error, or that its task returned. The node logs it
-at `error` as `stopping this node` when it requests its own stop, and exits with it once the
-shutdown phases have run. A cluster identifier that is empty or longer than 128 bytes is a
-`ClusterIdError` beneath `AppError::InvalidClusterId`, and the node does not start.
+The unexpected end of a public listener or the gossip server is a `FatalCause` beneath
+`AppError::FatalShutdown`. The record identifies the service and whether it returned or failed.
+The node logs `fatal service failure; stopping this node` at `error` and exits with status `1`
+when safe shutdown finishes or its [fatal deadline](./shutdown.md#fatal-shutdown) expires. A
+cluster identifier that is empty or longer than 128 bytes is a `ClusterIdError` beneath
+`AppError::InvalidClusterId`, and the node does not start.
 
 The startup preflight runs once the settings have converted and before the node binds a listener
 or opens a store. Each check that fails is a `PreflightError` beneath `AppError::Preflight`, and
@@ -2439,9 +2448,13 @@ the memory budgets cannot hold, `Execution` for preflight work the executor coul
 `WatermarkAboveMemory` with the memory limit and where it came from, `DirectoryUnavailable` and
 `DirectoryNotWritable` with the directory and its path, `VolumeUnreadable` for a volume whose size
 cannot be read, `QuotaExceedsVolume` with the setting, the quota, the volume's capacity and the
-directory, and `Resolver` for a name resolver that does not load. A check that failed on an
-operation keeps that operation's report beneath its variant: the operating system's error for a
-directory or a volume, the executor's for its limits or its admission, and the resolver loader's.
+directory, `Resolver` for a name resolver that does not load, and `OnnxRuntimeUnavailable` for
+ONNX Runtime, which every node loads before it serves, that did not load, above the detection's
+`OnnxRuntimeUnavailable` and the load's `OnnxEnvironmentError`: `UnqualifiedLibrary` for a path a
+FIPS server refuses, `LoadLibrary` with the library, above the loader's own error,
+`BuildEnvironment`, or `CreateSession` for a library that created no session in its environment. A check that failed on an operation keeps that operation's report beneath its
+variant: the operating system's error for a directory or a volume, the executor's for its limits or
+its admission, and the resolver loader's.
 The node logs the whole chain at `error` as `the startup preflight refused this node` and exits
 with it. [The Startup Preflight](./node-settings.md#the-startup-preflight) lists the checks.
 
@@ -2782,6 +2795,17 @@ A `CLIENT PRODUCER` batch rejected this way is answered `processing_failed` with
 with a null `error.payload`. A measure that could not run at all, as opposed to failing for one
 payload, ends the intake of its batch as `IngestorIntakeError::RateLimit`, which the host reports as
 an ingestor error before the batch is presented again.
+
+A poll whose answer an [`HTTP REQUEST`](./ingestors.md#http-poll-responses) ingestor's `ON
+RESPONSE` arms refuse ends the poll as `IngestorPollAnswer::Refused`: the connector's typed cause,
+the status, beneath `IngestorError::Refused`, the class the arm names (`refused`, or
+`destination_limit` for `REFUSED AS DESTINATION LIMIT`), the status as `error.external_code`, and
+the body it read whole within `MAX BODY SIZE`. The host offers it to the ingestor's own error arms
+as a message error of operation `poll` whose message renders the whole chain once, such as
+`refused poll: the source of the HTTP ingestor refused its poll: HTTP ingestor returned status 404
+Not Found`, with the body as `error.payload` only while an arm reads that field and a null
+`error.payload` where the body was larger than the bound or could not be read. Nothing of the
+answer enters the graph, and the next poll runs on schedule.
 
 ### Emitter And Emitter Rejections
 
@@ -4657,7 +4681,10 @@ different unit identity. A WASM reset whose selected local unit has no superviso
 `UnitUnavailable` with that unit; cleanup still reaches the other selected units and owners.
 
 The registry owns typed `IngestorInstancingError` causes for unsupported instancing, missing or
-different construction partition structures and Kafka's required domain-offset mode. The
+different construction partition structures, and an instancing form written without the option
+choices its entity declares the form needs, such as Kafka's domain-owned offsets for
+`INSTANCES PER TRANSPORT PARTITION` or a Pulsar subscription type that more than one consumer reads
+for a fixed count above one. The
 surrounding report identifies the domain and ingestor. Correct the declaration before activation.
 A count change uses the ownership-handoff preparation boundary to preserve the offset lifetime.
 Start planning separately validates the complete resolved unit declaration.

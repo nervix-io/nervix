@@ -145,6 +145,10 @@ pub(super) struct ProcessorBranchTask {
     /// enforced stop ends one, ends every branch with it rather than leaving them running without
     /// an owner.
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<AbortOnDropHandle<()>>>,
+    /// Whether a restore continued the branch's window from a running copy, one the branch had
+    /// published while it kept running. When the partition's list of branches then does not name
+    /// the branch, the rows of that copy are lost with it.
+    pub(super) continued_window: bool,
 }
 
 pub(super) struct ProcessorBranchInput {
@@ -1286,6 +1290,7 @@ impl PreparedProcessorBranch {
             commands: command_tx,
             delivery_lifetime,
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            continued_window: false,
         }
     }
 }

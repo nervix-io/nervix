@@ -2,10 +2,11 @@
 //!
 //! Layer: decisions.
 //!
-//! - **Owns.** Pure derivation of the relay gates required by a scheduled entity scope, and of the
-//!   cluster nodes a planned move's gate engages.
+//! - **Owns.** Pure derivation of the relay gates required by a scheduled entity scope, of the
+//!   cluster nodes a planned move's gate engages, and of when a moved ingestor drains.
 //! - **Depends on.** Scheduled Models, the vocabulary's one answer to which relays a Model reads
-//!   rows from and writes rows into, and their typed node identities.
+//!   rows from and writes rows into, how rows travel through one schedule, and their typed node
+//!   identities.
 //! - **Must not know.** Runtime tasks, gate leases, cluster coordination or persistence.
 
 #![cfg_attr(
@@ -24,7 +25,10 @@ use nervix_models::{
 };
 
 use super::{
-    entity_hold_order::EntityHoldOrder, graph::is_schedulable_model, swap_stop_order::RecordFlow,
+    entity_hold_order::{EntityHoldOrder, MovedIngestorTurn},
+    graph::is_schedulable_model,
+    record_carriers::RecordCarriers,
+    swap_stop_order::RecordFlow,
     validation::parametrization::model_parametrization,
 };
 
@@ -53,6 +57,9 @@ impl EntityGatePlan {
         }
     }
 
+    /// The gate of the planned move of `moved_units` that the change from `current` to `desired`
+    /// makes. It holds the moved units and the other members of their placement groups, as far as
+    /// `current` runs their nodes.
     pub(crate) fn for_ownership_handoff(
         current: Option<&ScheduledDomain>,
         desired: Option<&ScheduledDomain>,
@@ -108,19 +115,25 @@ impl EntityGatePlan {
                 break;
             }
         }
+        let Some(current) = current else {
+            // A domain without a schedule runs nothing a move could hold.
+            return Self {
+                targets: EntityGateTargets::Units(Vec::new()),
+                relays: Vec::new(),
+            };
+        };
+        // A node the change creates can join the placement group of a unit that moves. It runs
+        // nothing yet, so it has nothing to drain and nothing to hand over: it stays out of the
+        // hold and starts once the change is in place.
+        affected.retain(|unit| current.node(&unit.node).is_some());
         let affected_entities = affected
             .iter()
             .map(|member| member.node.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let relays = match current {
-            Some(current) => ownership_handoff_relays_for_schedule(
-                &current.schedule,
-                affected_entities.as_slice(),
-            ),
-            None => Vec::new(),
-        };
+        let relays =
+            ownership_handoff_relays_for_schedule(&current.schedule, affected_entities.as_slice());
         Self {
             targets: EntityGateTargets::Units(affected.into_iter().collect()),
             relays,
@@ -141,18 +154,36 @@ impl EntityGatePlan {
 
     /// The order in which this plan's hold closes its relays in the domain that runs `running`: an
     /// alteration's, which holds whole nodes, or a planned move's, which holds the units it moves.
-    pub(crate) fn hold_order(&self, running: Option<&DomainSchedule>) -> EntityHoldOrder {
-        let Some(schedule) = running else {
+    pub(crate) fn hold_order(&self, running: Option<&ScheduledDomain>) -> EntityHoldOrder {
+        let Some(running) = running else {
             return EntityHoldOrder::default();
         };
         match &self.targets {
             EntityGateTargets::Entities(affected) => {
-                EntityHoldOrder::plan(schedule, affected, &self.relays)
+                EntityHoldOrder::plan(&running.schedule, affected, &self.relays)
             }
-            EntityGateTargets::Units(moved) => {
-                EntityHoldOrder::plan_move(schedule, moved, &self.relays)
+            EntityGateTargets::Units(moved) => EntityHoldOrder::plan_move(
+                &running.schedule,
+                moved,
+                &self.relays,
+                moved_ingestor_turn(running, moved),
+            ),
+        }
+    }
+
+    /// Where the records of the ingestors this plan holds can wait for their acknowledgement in the
+    /// domain that runs `running`.
+    pub(crate) fn record_carriers(&self, running: Option<&ScheduledDomain>) -> RecordCarriers {
+        let Some(running) = running else {
+            return RecordCarriers::default();
+        };
+        let mut ingestors = BTreeSet::new();
+        for entity in self.affected_entities() {
+            if entity.kind == ModelKind::Ingestor {
+                ingestors.insert(entity);
             }
         }
+        RecordCarriers::of(running, &ingestors)
     }
 
     pub(crate) fn from_commit_plan(plan: nervix_models::TransactionEntityGatePlan) -> Self {
@@ -160,6 +191,50 @@ impl EntityGatePlan {
             targets: plan.targets,
             relays: plan.relays,
         }
+    }
+}
+
+/// When a planned move of `moved` drains its ingestors, in the domain that runs `running`.
+///
+/// Each participant freezes the units it runs of a move once its own part has drained, and a frozen
+/// node takes no more rows in. A participant whose moved node can hold records of a moved ingestor
+/// could therefore freeze that node while such a record is still on its way to it. One participant
+/// that runs all of them reads them as one part, which drains only once the records are finished.
+fn moved_ingestor_turn(running: &ScheduledDomain, moved: &[NodeUnitRef]) -> MovedIngestorTurn {
+    let mut ingestors = BTreeSet::new();
+    for unit in moved {
+        if unit.node.kind == ModelKind::Ingestor {
+            ingestors.insert(unit.node.clone());
+        }
+    }
+    if ingestors.is_empty() {
+        return MovedIngestorTurn::WithTheHold;
+    }
+    let holders = RecordFlow::of(&running.schedule)
+        .unanswered_rows_of(&ingestors)
+        .holders;
+    let mut participants = BTreeSet::new();
+    let mut a_moved_node_can_hold_records = false;
+    for unit in moved {
+        if holders.contains(&unit.node) {
+            a_moved_node_can_hold_records = true;
+        } else if unit.node.kind != ModelKind::Ingestor {
+            continue;
+        }
+        let Some(placed) = running.node(&unit.node) else {
+            continue;
+        };
+        match placed.unit_execution_node(unit.unit) {
+            Some(cluster_node) => {
+                participants.insert(cluster_node.clone());
+            }
+            None => participants.extend(placed.execution_nodes()),
+        }
+    }
+    if a_moved_node_can_hold_records && participants.len() > 1 {
+        MovedIngestorTurn::BeforeAnyNodeFreezes
+    } else {
+        MovedIngestorTurn::WithTheHold
     }
 }
 
@@ -242,8 +317,13 @@ pub(crate) fn ownership_handoff_relays_for_schedule(
 
 /// The nodes an ownership-handoff gate holds: every node on which the base or the target schedule
 /// runs an affected entity, one of the gated relays, or an entity that writes rows into one of them
-/// in whichever way. Only those nodes can admit work into the moved scope, hold work it must drain,
-/// or run it once the handoff activates, so no other node has anything for the gate to hold.
+/// in whichever way. Only those nodes can admit work into the moved scope, hold work of the moved
+/// units themselves, or run them once the handoff activates, so no other node has anything for the
+/// gate to hold.
+///
+/// Another node can still hold records a moved ingestor admitted, which the gate waits for through
+/// the ingestor's acknowledgements. [`EntityGatePlan::record_carriers`] names those nodes; they are
+/// asked to deliver the records, never to hold the gate.
 pub(crate) fn ownership_handoff_gate_participants(
     base: &ScheduledDomain,
     target: &ScheduledDomain,
@@ -772,6 +852,97 @@ mod tests {
         (base, target, gate)
     }
 
+    /// The creation of `created` brings the running `input`, on node-1, and `elsewhere`, on node-2,
+    /// together in one placement group, so it moves `elsewhere` to node-1. The domain before and
+    /// after it, with the gate of that move.
+    fn creation_that_moves_elsewhere(
+        created: Model,
+    ) -> (ScheduledDomain, ScheduledDomain, EntityGatePlan) {
+        let (domain, models) = example_graph_models("a creation that moves", GATED_GRAPH);
+        let [input, elsewhere] = ["input", "elsewhere"]
+            .map(|name| NodeRef::new(ModelKind::Relay, named::<ModelName>(name)));
+        let mut running = Vec::new();
+        for model in models {
+            let node = if model.node_ref() == elsewhere {
+                "node-2"
+            } else {
+                "node-1"
+            };
+            running.push(placed_on(model, &[node]));
+        }
+        let created = placed_on(created, &["node-1"]);
+        let mut members = vec![
+            NodeUnitRef::new(input, nervix_models::Unit::SINGLE),
+            NodeUnitRef::new(elsewhere.clone(), nervix_models::Unit::SINGLE),
+        ];
+        for unit in created.placement.units.keys() {
+            members.push(NodeUnitRef::new(created.node.identity(), *unit));
+        }
+        let base = ScheduledDomain::new(domain.clone(), running.clone(), Vec::new());
+        running.push(created);
+        let mut target = ScheduledDomain::new(domain, running, vec![PlacementGroup { members }]);
+        target
+            .placement
+            .of_mut(&elsewhere)
+            .assured("the target schedule runs every relay of the graph")
+            .place_every_unit(Some(named("node-1")), vec![named("node-1")]);
+        let gate = EntityGatePlan::for_ownership_handoff(
+            Some(&base),
+            Some(&target),
+            [NodeUnitRef::new(elsewhere, nervix_models::Unit::SINGLE)],
+        );
+        (base, target, gate)
+    }
+
+    /// The created node joins the placement group of the unit its creation moves. It runs nothing
+    /// yet, so the move holds the group's running members alone, closes everything at once and
+    /// asks the nodes that run them.
+    #[test]
+    fn a_move_holds_nothing_of_a_node_the_running_graph_lacks() {
+        for created in [
+            ingestor("created", "input", "codec", "client"),
+            junction("created", &["input"], "elsewhere"),
+            relay("created", "rec"),
+        ] {
+            let kind = created.kind().as_str();
+
+            let (base, target, gate) = creation_that_moves_elsewhere(created);
+
+            let running = ["elsewhere", "input"].map(|name| {
+                NodeUnitRef::new(
+                    NodeRef::new(ModelKind::Relay, named::<ModelName>(name)),
+                    nervix_models::Unit::SINGLE,
+                )
+            });
+            assert_eq!(
+                gate.targets(),
+                &EntityGateTargets::Units(running.to_vec()),
+                "{kind}: the hold covers the running members of the group"
+            );
+            assert_eq!(
+                gate.relays(),
+                ["elsewhere", "input"].map(named::<RelayName>),
+                "{kind}: the hold fences relays that run"
+            );
+            assert_eq!(
+                gate.hold_order(Some(&base)),
+                EntityHoldOrder::default(),
+                "{kind}: no running node has to drain before a relay closes"
+            );
+            let participants = ownership_handoff_gate_participants(
+                &base,
+                &target,
+                &gate.affected_entities(),
+                gate.relays(),
+            );
+            assert_eq!(
+                participants,
+                BTreeSet::from(["node-1", "node-2"].map(named::<ClusterNodeName>)),
+                "{kind}: the nodes that run the moved group before or after the move hold it"
+            );
+        }
+    }
+
     #[test]
     fn a_move_leaves_open_a_relay_only_moved_nodes_write_into_however_they_write_it() {
         for write in WRITES_INTO_ASIDE {
@@ -849,6 +1020,149 @@ mod tests {
             held_by_changing_both("another node's own arm", ModelKind::Junction, nodes),
             [named::<RelayName>("aside"), named("input")],
             "the change holds back the rows the node it leaves alone sends to the relay"
+        );
+    }
+
+    /// The whole hold freezes each moved unit once the cluster node that runs it holds nothing of
+    /// the move, so a moved node on another cluster node than the ingestor could freeze while one of
+    /// the ingestor's records is still on its way to it. The ingestor drains first then. One cluster
+    /// node that runs both drains them as one part.
+    #[test]
+    fn a_moved_ingestor_drains_before_a_moved_node_elsewhere_that_can_hold_its_records_freezes() {
+        struct Case {
+            case: &'static str,
+            /// `changed`, which `input` or `elsewhere` feeds.
+            changed: &'static str,
+            elsewhere: &'static [&'static str],
+            drains_first: bool,
+        }
+
+        for Case {
+            case,
+            changed,
+            elsewhere,
+            drains_first,
+        } in [
+            Case {
+                case: "another cluster node runs a moved reader of its rows",
+                changed: "CREATE JUNCTION changed FROM input UNPARAMETRIZED
+                            TO other INHERIT ALL FLUSH IMMEDIATE;",
+                elsewhere: &["changed"],
+                drains_first: true,
+            },
+            Case {
+                case: "its own cluster node runs the moved reader",
+                changed: "CREATE JUNCTION changed FROM input UNPARAMETRIZED
+                            TO other INHERIT ALL FLUSH IMMEDIATE;",
+                elsewhere: &[],
+                drains_first: false,
+            },
+            Case {
+                case: "the relay answered for each row it handed to the moved reader",
+                changed: "CREATE JUNCTION changed FROM input DETACHED UNPARAMETRIZED
+                            TO other INHERIT ALL FLUSH IMMEDIATE;",
+                elsewhere: &["changed"],
+                drains_first: false,
+            },
+            Case {
+                case: "the moved node elsewhere takes none of its rows",
+                changed: "CREATE JUNCTION changed FROM elsewhere UNPARAMETRIZED
+                            TO other INHERIT ALL FLUSH IMMEDIATE;",
+                elsewhere: &["changed"],
+                drains_first: false,
+            },
+        ] {
+            let source = NodeRef::new(ModelKind::Ingestor, named::<ModelName>("source"));
+            let moved = [
+                source.clone(),
+                NodeRef::new(ModelKind::Junction, named::<ModelName>("changed")),
+            ];
+
+            let (base, _, gate) = move_onto_node_4(
+                case,
+                &format!(
+                    "CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( k string, v integer );
+                     CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
+                     CREATE VHOST edge moves.example.com;
+                     CREATE HTTP ENDPOINT ingress ON edge PATH '/in';
+                     CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK ON QUIESCE
+                       BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rec_codec
+                       TO input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+                     {changed}"
+                ),
+                elsewhere,
+                &moved,
+            );
+
+            let order = gate.hold_order(Some(&base));
+            if !drains_first {
+                assert_eq!(order, EntityHoldOrder::default(), "{case}");
+                continue;
+            }
+            let [phase] = order.phases() else {
+                panic!("{case}: {order:?} drains the ingestor in no phase of its own");
+            };
+            assert!(phase.relays().is_empty(), "{case}: no relay closes early");
+            assert_eq!(
+                phase.targets(),
+                &EntityGateTargets::Units(vec![NodeUnitRef::new(
+                    source,
+                    nervix_models::Unit::SINGLE
+                )]),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_hold_names_where_the_records_of_its_ingestors_can_be_and_none_without_one() {
+        let source = NodeRef::new(ModelKind::Ingestor, named::<ModelName>("source"));
+        let reader = NodeRef::new(ModelKind::Junction, named::<ModelName>("reader"));
+        let nodes = [
+            placed_on(relay("aside", "rec"), &["node-1"]),
+            placed_on(relay("result", "rec"), &["node-1"]),
+            placed_on(ingestor("source", "aside", "codec", "client"), &["node-1"]),
+            placed_on(junction("reader", &["aside"], "result"), &["node-2"]),
+        ];
+        let running = ScheduledDomain::new(named::<DomainName>("default"), nodes, Vec::new());
+        let asked = |plan: EntityGatePlan| {
+            let carriers = plan.record_carriers(Some(&running));
+            carriers
+                .iter()
+                .map(|(cluster_node, graph_nodes)| (cluster_node.clone(), graph_nodes.clone()))
+                .collect::<Vec<_>>()
+        };
+        let on_node_2 = [(
+            named::<ClusterNodeName>("node-2"),
+            BTreeSet::from([
+                reader.clone(),
+                NodeRef::new(ModelKind::Relay, named::<ModelName>("aside")),
+            ]),
+        )];
+
+        let altered = [source.clone()];
+        let alteration = EntityGatePlan::for_model_change(
+            Some(&running.schedule),
+            altered.clone(),
+            altered.clone(),
+        );
+        assert!(
+            alteration.record_carriers(None).iter().next().is_none(),
+            "a domain that runs nothing holds no record"
+        );
+        assert_eq!(
+            asked(alteration),
+            on_node_2,
+            "an alteration of the ingestor"
+        );
+        let move_of = |node: &NodeRef| {
+            let unit = NodeUnitRef::new(node.clone(), nervix_models::Unit::SINGLE);
+            EntityGatePlan::for_ownership_handoff(Some(&running), Some(&running), [unit])
+        };
+        assert_eq!(asked(move_of(&source)), on_node_2, "a move of the ingestor");
+        assert!(
+            asked(move_of(&reader)).is_empty(),
+            "a move of its reader alone"
         );
     }
 }

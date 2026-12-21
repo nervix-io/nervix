@@ -1279,7 +1279,9 @@ is declared as it behaves, and a buffer that nothing bounds yet is declared unbo
 shows each gap until its connector closes it. A `PROMETHEUS QUERY` or `HTTP REQUEST` response is
 bounded by its statement's `MAX BODY SIZE` (16 MiB where omitted). A successful response that exceeds
 the bound fails the poll, which the ingestor reports as its transient error, and the next poll reads
-again. An `HTTP REQUEST` ingestor whose codec reads its payloads value by value, which the decision
+again. The body of an `HTTP REQUEST` answer its `ON RESPONSE` arms refuse is read
+whole within the same bound for the refused poll's error payload; a larger one, or one that cannot
+be read, leaves the error without a payload (`OmitPayload`). An `HTTP REQUEST` ingestor whose codec reads its payloads value by value, which the decision
 layer reads from the codec into the ingestor's plan, bounds each value by `MAX BODY SIZE` instead:
 the poll answers once the final response head arrived, with the body still arriving
 (`IngestorPollAnswer::Arriving`), and the host reads the body only as its decoding needs bytes. It
@@ -1466,7 +1468,7 @@ or scenario registration, but neither substitutes for observing the transport.
 
 | Side | What the entity declares |
 | --- | --- |
-| Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; the [outcomes](#failure-and-observation) it declares for its outside system's answers; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
+| Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; the [outcomes](#failure-and-observation) it declares for its outside system's answers; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; its instancing, with the option choices `INSTANCES PER TRANSPORT PARTITION` requires where the entity offers it and those a fixed count above one requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
 | Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; whether a transfer of several messages can break partway, and if so its transfer unit and the modes and client transports where it can, or that its emitters take no `ON LOST IN FLIGHT`; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, and every entity refuses clauses and keys it does not declare. |
 | Client | Whether it is pooled and bounds its pool with `POOL SIZE` and which other options its statement accepts, such as a WebSocket client's signaling protocol. Every key declares its clause (`CONFIG`, `INGESTOR`, `EMITTER` or `QUERY`), readers, required or optional presence, default, value type, confidentiality, file role and Nervix or driver ownership. The client is validated at `CREATE` and `ALTER`. At a binding, the registry checks shared settings and the block for that entity's use. It refuses keys the entity cannot use and missing required keys, including on an alteration of an already-bound client. An entity can impose an additional rule on its own binding. For example, a SYSLOG LISTENER binds a literal socket address, needs a TLS identity over TLS and can use `connect_timeout_ms` for a TLS handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Validation, composed-grammar completion, public inspection and the generated key reference read this one schema. |
 
@@ -3023,9 +3025,11 @@ Each statement declares the subscription's `TYPE` as a required entity option, a
 it in the subscription. The plan carries it, and the connector passes it to every consumer it
 builds: the data consumers, the non-durable existence probe and the removal consumer. Subscription
 identity ignores it, like ownership and the start position, so `SET TYPE` and a `SET FROM` that
-changes only the type retain the subscription. The registry refuses `FAILOVER` and `EXCLUSIVE` with
-a fixed count other than one at `CREATE` and on every alteration, because those types require one
-consumer per topic. `INSTANCES PER TRANSPORT PARTITION` is accepted with every type: the plan deals
+changes only the type retain the subscription. The `PULSAR TOPIC` declaration requires
+`TYPE SHARED` or `KEY_SHARED` for a fixed count above one, because `FAILOVER` and `EXCLUSIVE` keep
+one consumer per topic: the grammar refuses such a count on a statement it reads whole, and the
+registry's declared instancing check refuses an alteration that would leave the two together.
+`INSTANCES PER TRANSPORT PARTITION` is accepted with every type: the plan deals
 the observed partition topics among the units, and every unit opens its own consumer, with its
 stable global index, on the partition topics dealt to it, so each partition topic has one consumer
 of the ingestor. Until the leader has observed the topic, the units' plans are suspended and open
@@ -3696,14 +3700,15 @@ the emitter's transient error that `DESCRIBE EMITTER` shows and as an error even
 A drop destroys an emitter without a stop and without a finish. The host first removes the
 emitter's registration from every relay it reads, then ends its task's loop wherever it is, a
 publish on the wire or a retry wait included, and releases as done every record the emitter holds:
-the input its relays delivered that it had not buffered, every row of its buffer that no answer
-resolved, a row a cut-off attempt prepared included, and the rows an emitter that commits on its
-own staged. The host reaches staged rows through the lifecycle's `release_staged_as_done`, which
-an emitter that retains acknowledgements implements: it acknowledges what it retained, forgets
-the staged rows without publishing them and answers how many they were, so nothing it does
-afterwards, its own end included, resolves those acknowledgements again. Iceberg forgets its staged
-batches, and its staging directory goes with the emitter. The host then closes the transport
-without finishing it and reports the released records as the drop's undelivered records.
+the input its relays delivered that it had not buffered, a batch whose required state, program or
+error arm it still waited for included, every row of its buffer that no answer resolved, a row a
+cut-off attempt prepared included, and the rows an emitter that commits on its own staged. The host
+reaches staged rows through the lifecycle's `release_staged_as_done`, which an emitter that retains
+acknowledgements implements: it acknowledges what it retained, forgets the staged rows without
+publishing them and answers how many they were, so nothing it does afterwards, its own end included,
+resolves those acknowledgements again. Iceberg forgets its staged batches, and its staging directory
+goes with the emitter. The host then closes the transport without finishing it and reports the
+released records as the drop's undelivered records.
 
 librdkafka sends lingering records at once only while a call to its flush is waiting: each broker
 thread checks that state when it next serves its partitions. rust-rdkafka's `flush` calls
@@ -4270,14 +4275,16 @@ otherwise, so no HTTP is written or parsed by the connector itself. hyper refuse
 response head of more than 100 fields or 417,792 bytes, or an HTTP/2 header list of 16,384 bytes
 or more as HTTP/2 counts it,
 and invalid final framing, before the status is classified, and the connector refuses a status
-above `599`. Complete valid final
-`2xx` headers deliver one request, without awaiting or interpreting its body. `408`, `425`, `429`,
-`5xx`, `401`, `407`, a proxy that cannot be reached or refuses its tunnel, and transport or
-header failures end the attempt as transient, with the current and later requests unresolved.
-The declared `403` outcome leaves the same work unresolved and reports a misconfiguration. All
-three authentication or authorization statuses retain their code. Other `3xx`/`4xx`, including a redirect the
-client does not follow, and `101` reject their one request with a structured external message
-error, then publication continues with the next request. The host applies delivered and rejected
+above `599`. The statement's `ON RESPONSE` arms then judge complete valid final headers, without
+awaiting or interpreting the body: the first arm naming the status decides, and `ON RESPONSE ANY`
+takes every other one, so the connector holds no status table of its own. `OK` delivers the one
+request. `RETRY` ends the attempt as transient, with the current and later requests unresolved.
+`MISCONFIGURED` leaves the same work unresolved and reports a misconfiguration. `REFUSED` and
+`REFUSED AS DESTINATION LIMIT` reject the one request with a structured external message error of
+class `refused` or `destination_limit` that keeps the status as its code, then publication
+continues with the next request. A proxy that cannot be reached or refuses its tunnel, and
+transport, TLS or header failures, never reach the arms: they end the attempt as transient. The
+host applies delivered and rejected
 members, branches and acknowledgements and keeps unresolved prepared bytes for retry.
 
 A failed attempt keeps its cause beneath the attempt's own error: the resolver's lookup failure,
@@ -4289,7 +4296,7 @@ request without reopening it, and the failure stays reported until the request r
 host's sent metrics count a delivered request's codec record as payload, or nothing for a request
 without a body; the method, target and headers are request metadata.
 
-When the final head of a retryable or authentication status carries a `Retry-After`, the
+When the final head of a status the arms call `RETRY` carries a `Retry-After`, the
 connector reads it through the contract's one reading, described in
 [Back-off hints](#back-off-hints), with the actual UTC the contract's physical-time owner reports
 as the response arrives, and attaches the hint to the attempt's failure. An interim head and a
@@ -4344,7 +4351,7 @@ field it was stated in, `BackoffHintSource`.
 
 | Source | Field | Read by |
 | --- | --- | --- |
-| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on transient statuses, the OTLP/HTTP emitter on transient `429` and `5xx` responses, the Sentry emitter on every transient status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
+| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter and ingestor on every status their `ON RESPONSE` arms call `RETRY`, the OTLP/HTTP emitter on transient `429` and `5xx` responses, the Sentry emitter on every transient status, and the PROMETHEUS QUERY ingestor on `429` and `503` |
 | `gRPC RetryInfo` | The `google.rpc.RetryInfo` detail of a gRPC status | The OTLP/gRPC emitter on `RESOURCE_EXHAUSTED` and the codes OTLP lists as retryable |
 | `X-Sentry-Rate-Limits` | Sentry's rate-limit field, the longest wait its quotas name | The Sentry emitter, beside `Retry-After`; the longer of the two is the hint |
 
@@ -4357,7 +4364,9 @@ does any other value (fractional seconds, a signed number, a date in a zone othe
 number beyond 64 bits, a date already past or after 2262, and a delay that would end after 2262.
 A wait of zero states no hint either. `BackoffHint::slow_down` reads the hint of an HTTP answer
 asking its client to slow down, a `429 Too Many Requests` or a `503 Service Unavailable`, and of no
-other status. No connector parses `Retry-After` itself.
+other status; the PROMETHEUS QUERY ingestor reads its answers' hints so. An HTTP REQUEST entity reads
+the hint of every status its `ON RESPONSE` arms call `RETRY` with `BackoffHint::retry_after`. No
+connector parses `Retry-After` itself.
 
 A connector attaches the hint to a transient failure report. The host applies it within the
 entity's own schedule.

@@ -179,16 +179,11 @@ pub enum WindowRouteCompileError {
 
 impl WindowAggregateFunction {
     /// Whether the function returns a value of the argument it reads, rather than a statistic
-    /// computed from it. `ARG_MIN` and `ARG_MAX` return their first argument.
+    /// computed from it. `ARG_MIN` and `ARG_MAX` return their first argument, and `SUM` returns
+    /// the type its call chose.
     const fn returns_argument_value(self) -> bool {
         match self {
-            Self::ArgMax
-            | Self::ArgMin
-            | Self::First
-            | Self::Last
-            | Self::Max
-            | Self::Min
-            | Self::Sum => true,
+            Self::ArgMax | Self::ArgMin | Self::First | Self::Last | Self::Max | Self::Min => true,
             Self::ApproxCountDistinct
             | Self::ApproxQuantile
             | Self::ApproxTopK
@@ -205,6 +200,7 @@ impl WindowAggregateFunction {
             | Self::PercentileLinearHistogram
             | Self::StddevPop
             | Self::StddevSamp
+            | Self::Sum
             | Self::VarPop
             | Self::VarSamp => false,
         }
@@ -787,7 +783,7 @@ mod tests {
     #[test]
     fn inspection_arguments_keep_expression_sensitivity_in_saved_column_order() {
         let construction = nervix_plexus::parse_route_construction(
-            "SET safe = SUM(input.optional_value), private = FIRST(input.sensor), pair = \
+            "SET safe = SUM::<I64>(input.optional_value), private = FIRST(input.sensor), pair = \
              ARG_MAX(input.value, input.sensor)",
         )
         .expect("current aggregate syntax");

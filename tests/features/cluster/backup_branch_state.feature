@@ -300,6 +300,79 @@ Feature: Deduplicator and window state in backup archives
       | 1            | 0             |
       | 3            | 1             |
 
+  # Each branch of a window saves its rows as the domain stops, and every save takes Bulk memory.
+  # With the periodic snapshot ten minutes away, that save is the only copy a stopped cut can read,
+  # so one that finds the memory full waits for room instead of leaving its branch out.
+  Scenario Outline: A stopped cut holds every branch's window when Bulk memory is full as STOP saves them on <cluster_size> nodes
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      {{branch_state_models}}
+      CREATE SUBSCRIPTION source_summaries TO metric_summaries;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "window_processor" "latency_window" is saved as placeholder "window_owner"
+    When http payload is posted to host "backup-branch-state-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"alpha","transaction_id":"txn-1","amount":10}
+      """
+    And http payload is posted to host "backup-branch-state-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"alpha","latency":10}
+      """
+    And http payload is posted to host "backup-branch-state-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"beta","latency":20}
+      """
+    And http payload is posted to host "backup-branch-state-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"gamma","latency":30}
+      """
+    And http payload is posted to host "backup-branch-state-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"alpha","latency":70}
+      """
+    And http payload is posted to host "backup-branch-state-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"beta","latency":80}
+      """
+    And http payload is posted to host "backup-branch-state-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"gamma","latency":90}
+      """
+    # Each window has given its first result and keeps its second row for the next one.
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "total":80 | "latency_p0":15.0
+      key={"tenant":"beta"} | "total":100 | "latency_p0":25.0
+      key={"tenant":"gamma"} | "total":120 | "latency_p0":35.0
+      """
+    Then the current leader node is saved as placeholder "leader"
+    When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "running.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    When bulk memory on every node keeps only "1" bytes free
+    And these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then within "30s" a charge waits for bulk memory on node "{{window_owner}}"
+    And the background Plexus execution is still running after "3s"
+    When bulk memory on every node is released
+    Then the background Plexus execution succeeds
+    When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "stopped.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    # The quiesced cut archived each window as a final copy while its branch kept running; the STOP
+    # publishes the unchanged window once more as its final copy, one generation later.
+    And backup archives "running.nvxb" and "stopped.nvxb" have identical deduplicator and window state, each window published once more as the stop's final copy
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
   @restore_installation @deloxide_stress_restore @long_running @slots_2
   Scenario Outline: A stopped restore re-exports identical deduplicator and window sections, an interrupted installation keeps START gated, and WITHOUT STATE installs neither
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"

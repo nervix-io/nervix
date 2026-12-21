@@ -419,6 +419,15 @@ The [drain exchange](#drain-exchange) carries these questions with every other d
 coordinator asks the participant about. The receiver observes only holds already registered under
 the questions' identities.
 
+A hold of an ingestor also waits until the ingestor's records are finished, wherever they are. While
+a participant's newest counts show outstanding acknowledgements, the coordinator asks each node that
+can hold one of those records, participant or not, one more question over the same exchange. It names
+the domain and the graph nodes whose rows the node is to deliver, and it stands: the node keeps
+delivering until the coordinator withdraws it, and sends neither counts nor an answer. A node answers
+it only for the node it sees leading. A question that ends because the node left, restarted or lost
+its connection is asked again once the node can answer, and the hold never waits for it. [Control
+Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines which nodes are asked.
+
 The gate's `ENTITY_GATE_DEADLINE` bounds engagement and the drain. A participant that is slow while
 it lives costs time. Connection loss can move outstanding questions to the replacement connection
 with the same identities. Engagement retries retain the original identity and complete scope and
@@ -448,22 +457,19 @@ Each receiver lease is a distinct in-memory instance even when an identical requ
 after release. Its deadline task may remove only that exact instance. An earlier deadline can
 therefore neither release nor erase a replacement lease occupying the same logical operation key.
 
-A domain's stop has two management-pool requests from the leader that owns it, each carrying the
-stop owner's coordination identity, which a node answers only while their sender leads.
-`domain_stop_drain` names the domain and one action: release the work in motion the node holds with
-a force-flush generation unless one is running, start the generation that confirms nothing is still
-moving, or only observe. The answer is the node's view of the stopping domain, entity by entity:
-work in motion (an ingestor still admitting, a generator still producing, work a node holds or a
-flush releases, batches a relay delivers, records an emitter's next flush publishes, a publish on
-the wire, a relay admitting during the view) and held work the stop does not wait for (`REQUIRED
-WAIT` messages, records an emitter holds for a retry, rows a reorderer or correlator holds), the
+A domain's stop asks its nodes two kinds of question over the [drain exchange](#drain-exchange),
+from the leader that owns the stop. A stop drain question names the domain and one step of the
+stop's drain, and the node's reading is its view of the stopping domain, entity by entity: work in
+motion (an ingestor still admitting, a generator still producing, work a node holds or a flush
+releases, batches a relay delivers, records an emitter's next flush publishes, a publish on the
+wire, a relay admitting during the view) and held work the stop does not wait for (`REQUIRED WAIT`
+messages, records an emitter holds for a retry, rows a reorderer or correlator holds), the
 force-flush obligations of participants that still take work, and the node's count of relay
 admissions, which the owner compares across its confirming round. A node that has not applied the
-stopping record still runs its intake and reports its ingestors as admitting. `domain_stop_report`
-names the domain and the start version the stop ended it at; the answer is what the node's teardown
-cut, with one count of an entity for each kind, work in motion under the state it was in, that the
-teardown has not ended the domain's tasks yet, or that the node holds no report for that stop
-because it restarted or never ran the domain.
+stopping record still runs its intake and reports its ingestors as admitting. A stop report
+question names the domain and the start version the stop ended it at; the answer is what the node's
+teardown cut, with one count of an entity for each kind, work in motion under the state it was in,
+or that the node holds no report for that stop because it restarted or never ran the domain.
 
 A change that drops entities collects what every node discarded with one management-pool request
 from the leader that committed it, `entity_drop_report`, carrying the coordinator's identity, which
@@ -697,6 +703,7 @@ layout, including the structured conversion function and its optional written re
 inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
 codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
 typed `payload` expression scope, the `list_range` call that selects consecutive list items,
+the ordered `ON RESPONSE` arms and required `ANY` action of HTTP poll ingestors and emitters,
 typed materialized relay inspection, ingestor read interactions,
 corridor/domain-wide placement coverage, pace-only domain configuration, exact partition/instance
 relocation selections, ingestor acknowledgement and connector lifecycle observations, and the current
@@ -713,8 +720,9 @@ receives with that limit, and the dataflow node status that says whether an emit
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
 key counts, and the [drain exchange](#drain-exchange)'s questions of every kind, an entity gate's
-drain, a paused domain's with the revision that paused it, each step of a backup cut's and a
-drop's report, with their readings and answers. It also covers the states a forced recovery reports
+drain, a paused domain's with the revision that paused it, each step of a backup cut's, a
+drop's report and the delivery of the records an ingestor's hold waits for, with their readings and
+answers. It also covers the states a forced recovery reports
 it reset, among them those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with
 the `no_replica` cause, in the committed schedule's ownership transitions and in a destination's
 answer to the recovery's preparation. Peers must match it exactly.
@@ -1172,10 +1180,10 @@ peers.
 
 A coordinator that waits for nodes to reach a state asks each node once, and asks them all at
 once, over the drain exchange: an ordered duplex stream it keeps to each peer while it has a
-question outstanding there. The exchange carries five kinds of question, each with its own
+question outstanding there. The exchange carries eight kinds of question, each with its own
 coordination identity. A question either settles, and the node answers it once it reaches the
-asked state, or stands, and the node announces each new reading until the coordinator withdraws
-it:
+asked state, or stands, and the node acts on it and announces each new reading until the coordinator
+withdraws it:
 
 - **Entity.** Settles once the node's part of an entity gate's hold drained, as
   [The Hold Of A Planned Move](./control-plane.md#the-hold-of-a-planned-move) and the gates of
@@ -1193,21 +1201,33 @@ it:
 - **Drop report.** Settles once the node applied the runtime revision that dropped entities, with
   what it discarded, as the DROP report described under [Remote Relay
   Delivery](#remote-relay-delivery) collects it.
+- **Stop drain.** One step of a domain's stop drain: the release step stands, the confirming
+  force-flush generation settles at once, and the settling step settles once that generation
+  completed on the node, or as soon as the node holds work in motion again. [A Domain's
+  Stop](./shutdown.md#a-domains-stop) owns the steps.
+- **Stop report.** Settles once the node's teardown of the stopped domain ended, with what it cut,
+  or at once when the node holds no report for that stop.
 - **Partition transition.** Settles once every unit the question names, which the leader's
   committed schedule runs on the node, publishes holdings in the parametrizer's epoch that hold,
   claim and park no key outside their partition, with those holdings. The leader asks each node
   that runs a unit of the parametrizer's keyed entities once per transition and retires the
   transition when every node answered, as [Changing The Partition
   Count](./relay.md#changing-the-partition-count) describes.
+- **Record delivery.** Stands, and has no reading. The node keeps delivering the rows the graph
+  nodes the question names hold on it, and those that reach them later, for an entity gate's hold
+  that waits until an ingestor's records are finished. The coordinator reads what is left from the
+  ingestor's own node, as [Planned Ownership Handoffs And
+  Failover](./control-plane.md#planned-ownership-handoffs-and-failover) describes.
 
 The node holds each question registered with the owners of what it reads before it reads them, so
 the state changing between its read and its wait still wakes it, and it streams each new reading as
-progress. While it holds a paused domain's question or a cut's quiet step, it drives the force
-flushes that release the work it holds, including work another node's flush sends it after its
-own part drained; a standing question is how the coordinator keeps every node doing so until the
-last one drains. It takes a backup cut's, a drop report's or a partition transition's question
-only from a coordinator it sees leading, and holds the question until it does. Answering never
-installs runtime state.
+progress. While it holds a paused domain's question, a cut's quiet step or a stop's release step, it
+drives the force flushes that release the work it holds, including work another node's flush sends
+it after its own part drained; a standing question is how the coordinator keeps every node doing so
+until the last one drains. A record delivery question drives flushes of the graph nodes it names
+alone. The node takes a backup cut's, a drop report's, a stop's, a partition transition's or a record
+delivery's question only from a coordinator it sees leading, and holds the question until it
+does. Answering never installs runtime state.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a
 coordinator's questions to that peer, leaving the liveness subquota to probes. Cancelling or
@@ -2126,10 +2146,10 @@ gossip loop or its exchanges with healthy peers. A full destination queue drops 
 and the next gossip round retries. Closing the transport cancels queued work and exchanges in
 flight.
 
-The gossip server runs for as long as the node does. If it ends while the node is running, the node
-logs `stopping this node` at `error` with why, requests its own stop, runs the ordinary shutdown
-phases and returns `AppError::GossipStopped`, because a node without gossip no longer learns which of
-its peers are live.
+The node needs its gossip server to learn which peers are live. If the server ends before cluster
+teardown intentionally stops it, the node records whether it returned or failed. The end starts a
+[fatal shutdown](./shutdown.md#fatal-shutdown) with one deadline for the whole process, including
+when the node has already begun an ordinary stop.
 
 ### How Gossip Judges A Peer
 
@@ -2549,16 +2569,20 @@ placement envelope. Ownership-handoff and forced-recovery requests carry the uni
 part of their transition identity; a destination may prepare and activate one unit without
 replacing a sibling unit's checkpoints.
 A handoff or forced recovery of one unit is bound to two fingerprints of the unit's ownership. The
-base fingerprint covers the domain's Models with those schema fingerprints, and that unit's committed
-placement and generations, so nothing is prepared against another schedule than the move was planned
-from. The target fingerprint covers the definition of the unit's node with its schema fingerprint,
-and the unit's placement and generations as the move commits them, so a preparation staged against an
-earlier schema or generation cannot activate after a later one is committed, and a committed change
-of another unit or of another node's definition leaves it valid. An ingestor's units hand over one
-state, so each carries the fingerprints of all of them. The control plane computes the fingerprints
-of the committed Models before runtime installation and carries them in the complete typed execution
-revision used for activation and reconciliation; a node does not reconstruct them from a second
-schedule view.
+base fingerprint covers the domain's Models with those schema fingerprints and the topology the
+leader observed for them, and that unit's committed placement and generations, so nothing is
+prepared against another schedule than the move was planned from. The target fingerprint covers what
+the unit's node is declared as with its schema fingerprint, and the unit's placement and generations
+as the move commits them, so a preparation staged against an earlier schema or generation cannot
+activate after a later one is committed, and a committed change of another unit or of another node's
+definition leaves it valid. So does a [topology the leader
+observes](partitioned-branches.md#topology-changes-and-state) after the move committed, whether the
+destination installs it after the move or together with it. An ingestor's units hand over one state,
+so each carries the fingerprints of all of them. Nodes that exchange a preparation compute the same
+fingerprints, so what a fingerprint covers is part of the wire contract. The control plane computes
+the fingerprints of the committed Models before runtime installation and carries them in the
+complete typed execution revision used for activation and reconciliation; a node does not
+reconstruct them from a second schedule view.
 Before forced-recovery checkpoint selection, the destination waits for its local execution schedule
 to finish installing within the recovery's budget. It still validates the request's base
 ownership fingerprint and unit against that installed revision. A startup installation wait does not
@@ -3767,10 +3791,15 @@ these totals unchanged.
 
 `read_materialized_state_page` is a process-targeted Bulk stream request using the Snapshot
 subquota. It names domain, relay, execution unit, committed control revision, schema fingerprint,
-resolved branch selector, optional branch/offset position, row/byte limits and exact owner process.
+resolved branch selector, optional `WHERE` condition (`Expression`), optional branch/offset
+position, row/byte limits and exact owner process.
 The handler verifies the current control cut, schema, unit owner and target incarnation before
-capturing shared Arrow views. Selection and row/byte bounds run on the bounded Bulk executor before
-transport; source metadata and stored-column lifetimes retain their memory admission. The owner
+capturing shared Arrow views. When `where_clause` is present, the owner projects only referenced
+columns, evaluates the compiled predicate over bounded Arrow chunks behind `CpuSemaphore::DataPath`,
+applies `LIMIT` to matching rows, and records `examined_offsets` on the descriptor so the
+coordinator advances continuation cursors by examined rows. Selection, filtering and row/byte bounds
+run on the bounded Bulk executor before transport; source metadata and stored-column lifetimes
+retain their memory admission. The owner
 captures the page and encodes its stream as one attempt within allowances of the state-read,
 restore metadata and bulk classes, starting the bulk share from the room the class has free, up to
 the most the page can take: a charge the page requires and its share has no room for runs the
@@ -3861,6 +3890,18 @@ breaks the interconnect's framing therefore loses its connection at the first fr
 frames carry no bytes, so flow control does not bound how many a peer sends, and the limit is never
 switched off.
 
+The builders set every other limit h2 would otherwise choose itself to h2's own default at the
+release Nervix pins (0.4.21), adopted as Nervix's: nothing about the interconnect calls for another
+value, and declaring each one means an h2 upgrade that moves a default revises it here rather than
+changing the interconnect unnoticed. A node remembers a stream it reset for five seconds, so that frames its peer
+sent before it learned of the reset are dropped, and answers a frame for a stream it no longer
+remembers with `RST_STREAM(STREAM_CLOSED)`, which counts toward the connection's reset limit. A
+connection remembers at most twice the streams its peer may open at once, and at least 50, and
+beyond that forgets the stream it reset longest ago: 128 on a management or relay connection and on
+every connection a node accepts, 66 on a commands connection and 50 on a replication or bulk
+connection. Each end announces a 4,096-byte HPACK header table, the size RFC 7541 gives every HTTP/2
+connection.
+
 Liveness uses the running committed unavailability policy. Existing connections receive an
 update through the primitive watch channel; an outstanding ping stays outstanding while its
 remaining deadline changes. Relay retention derives from the total admission budget each delivery
@@ -3875,8 +3916,12 @@ ordering retain their existing owners and guarantees.
 `read_processor_state_page` is the process-targeted Bulk stream request, on the Snapshot subquota,
 that reads one execution unit of a stateful processor from the
 unit's owner. It names the domain, the processor's kind and name, the execution unit, the committed
-control revision, the schema fingerprint, the resolved branch selector, the optional branch/offset
-position, the row and byte limits and the exact owner process. The handler verifies the control
+control revision, the schema fingerprint, the resolved branch selector, optional target `table`
+(`ProcessorStateSection`), optional `WHERE` condition (`Expression`), the optional branch/offset
+position, the row and byte limits and the exact owner process. When `table` and `where_clause` are
+present, the owner projects only the requested table's referenced columns, evaluates the predicate
+behind `CpuSemaphore::DataPath`, counts `LIMIT` against matching rows, and reports
+`examined_offsets` on the descriptor. The handler verifies the control
 cut, the kind, the schema, the unit owner and the target incarnation, then asks the unit's branch
 tasks for bounded copies, as [Data-Plane
 Concurrency](data-plane-concurrency.md#processor-state-inspection-requests) describes, and gathers

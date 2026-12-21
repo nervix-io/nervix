@@ -264,7 +264,7 @@ fn a_retryable_status_carries_only_the_delay_its_retry_after_asks_for() {
     assert_eq!(
         *error.current_context(),
         EmitterWriteError::Publish {
-            connector: HTTP_EMITTER
+            connector: HTTP.keyword()
         }
     );
 
@@ -276,7 +276,7 @@ fn a_retryable_status_carries_only_the_delay_its_retry_after_asks_for() {
 
     let unstated = final_response(401, &[]);
     let error = HttpRequestEmitter::retryable_status_error(
-        HttpAttemptError::Authentication { status: 401 },
+        HttpAttemptError::RetryableStatus { status: 401 },
         &unstated,
     );
     assert!(error.downcast_ref::<BackoffHint>().is_none());
@@ -301,6 +301,30 @@ fn tls_server_name_uses_the_origin_host() {
     assert_eq!(name, ServerName::from(std::net::Ipv4Addr::LOCALHOST));
 }
 
+/// A URL's host can be longer in one label than DNS allows, which no certificate can name. The
+/// attempt then keeps rustls's refusal beneath its own error, and neither names the host.
+#[test]
+fn a_host_no_certificate_can_name_keeps_the_refusal_of_its_tls_name() {
+    let label = "a".repeat(64);
+    let url = Url::parse(&format!("https://{label}.example/events"))
+        .assured("a URL bounds no label of its host");
+
+    let error =
+        HttpRequestEmitter::server_name(&url).expect_err("a label of 64 characters is no DNS name");
+
+    assert!(matches!(
+        error.current_context(),
+        HttpAttemptError::Destination
+    ));
+    assert!(
+        error
+            .downcast_ref::<rustls_pki_types::InvalidDnsNameError>()
+            .is_some(),
+        "the refusal of the TLS name stays beneath: {error:?}"
+    );
+    assert!(!format!("{error:?}").contains(&label), "{error:?}");
+}
+
 /// The description a failed attempt carries, which the emitter reports as its transient error.
 fn description(error: &Report<EmitterWriteError>) -> Option<String> {
     for frame in error.frames() {
@@ -320,7 +344,7 @@ fn a_failed_attempt_describes_its_status_or_every_cause_beneath_it() {
     assert_eq!(
         *status.current_context(),
         EmitterWriteError::Publish {
-            connector: HTTP_EMITTER
+            connector: HTTP.keyword()
         }
     );
     assert_eq!(
@@ -350,6 +374,42 @@ fn a_failed_attempt_describes_its_status_or_every_cause_beneath_it() {
              HTTP defines"
         )
     );
+}
+
+/// Arms a statement could write for a service that reads its statuses as HTTP describes them:
+/// success delivers, a refused login is a wrong setup, a busy or failing server is retried, a
+/// request too large is refused as such, and every other status refuses the record.
+fn status_rules() -> HttpResponseRules {
+    use nervix_models::{
+        HttpResponseArm,
+        HttpStatusPattern::{Hundred, Status},
+    };
+    let arm = |statuses: Vec<nervix_models::HttpStatusPattern>, outcome| HttpResponseArm {
+        statuses,
+        outcome,
+    };
+    HttpResponseRules {
+        arms: vec![
+            arm(vec![Hundred(2)], HttpResponseOutcome::Ok),
+            arm(vec![Status(403)], HttpResponseOutcome::Misconfigured),
+            arm(
+                vec![
+                    Status(401),
+                    Status(407),
+                    Status(408),
+                    Status(425),
+                    Status(429),
+                    Hundred(5),
+                ],
+                HttpResponseOutcome::Retry,
+            ),
+            arm(
+                vec![Status(413)],
+                HttpResponseOutcome::RefusedAsDestinationLimit,
+            ),
+        ],
+        any: HttpResponseOutcome::Refused,
+    }
 }
 
 /// The handle of a node that provides `dns` as its resolver, with the default outward TLS policy.
@@ -400,6 +460,7 @@ async fn emitter_with(
         HttpRequestEmitterConfig {
             config: declared,
             head,
+            responses: status_rules(),
             header_limits: HttpHeaderLimits::default(),
         },
         host_resolving_through(dns),
@@ -415,6 +476,7 @@ async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_r
         HttpRequestEmitterConfig {
             config: Vec::new(),
             head: post_to("https://api.example.com", "/events"),
+            responses: status_rules(),
             header_limits: HttpHeaderLimits::default(),
         },
         nervix_connector_fake::FakeEmitterHost::default().host(),
@@ -429,7 +491,7 @@ async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_r
     assert_eq!(
         *error.current_context(),
         EmitterOpenError::Initialize {
-            connector: HTTP_EMITTER
+            connector: HTTP.keyword()
         }
     );
     assert_eq!(
@@ -886,7 +948,8 @@ async fn an_http2_exchange_ends_its_connection_even_while_its_writes_are_blocked
         _ = HttpRequestEmitter::exchange(
             established,
             prepared,
-            nervix_connector::Http2Windows::read(&[], "http").assured("the declared defaults"),
+            nervix_connector::Http2Windows::read(&[], HTTP.keyword())
+                .assured("the declared defaults"),
         ) => {
             panic!("an endpoint that never answers settles no exchange")
         }
@@ -1011,6 +1074,7 @@ async fn emitter_resolving_through(
                 value: timeout_ms,
             }],
             head,
+            responses: status_rules(),
             header_limits: HttpHeaderLimits::default(),
         },
         host_resolving_through(dns),

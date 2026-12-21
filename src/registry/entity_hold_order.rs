@@ -35,6 +35,16 @@ pub(crate) struct EntityHoldOrder {
     phases: Vec<EntityHoldPhase>,
 }
 
+/// When a planned move drains the ingestors it moves whose rows reach no relay it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MovedIngestorTurn {
+    /// Under the whole hold, beside every other moved node.
+    WithTheHold,
+    /// In a phase of their own before the whole hold, which is the first to freeze a moved node
+    /// that takes their records in.
+    BeforeAnyNodeFreezes,
+}
+
 /// One phase of a hold: what it closes, and what has to drain before the next phase closes more.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntityHoldPhase {
@@ -105,35 +115,51 @@ impl EntityHoldOrder {
     ///   with the whole hold. Every moved node whose rows reach the relay drains in an earlier phase,
     ///   since a node drains no sooner than the relays it reads close in `plan`'s order, and no reader
     ///   of it drains before it closes.
-    /// - The moved ingestors drain first only when their rows reach a relay the move holds. Every
-    ///   other one drains under the whole hold.
-    pub(crate) fn plan_move(
+    /// - The moved ingestors drain first only when their rows reach a relay the move holds, or when
+    ///   `ingestors` asks for it. Every other one drains under the whole hold.
+    ///
+    /// The order names only nodes `existing` runs: a node it lacks has delivered nothing, so no
+    /// phase waits for it.
+    pub(super) fn plan_move(
         existing: &DomainSchedule,
         moved: &[NodeUnitRef],
         held: &[RelayName],
+        ingestors: MovedIngestorTurn,
     ) -> Self {
-        if held.is_empty() {
+        if held.is_empty() && ingestors == MovedIngestorTurn::WithTheHold {
             return Self::default();
         }
         let flow = RecordFlow::of(existing);
         let leading = flow.relays_leading_into(held);
-        let mut ingestors = BTreeSet::new();
+        let mut moved_ingestors = BTreeSet::new();
         let mut nodes = BTreeSet::new();
         for unit in moved {
-            let entity = &unit.node;
-            if entity.kind != ModelKind::Ingestor {
-                nodes.insert(entity);
-                continue;
+            if unit.node.kind == ModelKind::Ingestor {
+                moved_ingestors.insert(&unit.node);
+            } else {
+                nodes.insert(&unit.node);
             }
-            for write in &flow.access(entity).writes {
-                if leading.contains(write.relay) {
-                    ingestors.insert(entity.clone());
+        }
+        let mut drained_first = BTreeSet::new();
+        match ingestors {
+            MovedIngestorTurn::BeforeAnyNodeFreezes => {
+                for ingestor in moved_ingestors {
+                    if existing.nodes.contains_key(ingestor) {
+                        drained_first.insert(ingestor.clone());
+                    }
+                }
+            }
+            MovedIngestorTurn::WithTheHold => {
+                for writer in flow.writers_into(&leading) {
+                    if moved_ingestors.contains(writer) {
+                        drained_first.insert(writer.clone());
+                    }
                 }
             }
         }
         let mut drained = Vec::new();
-        if !ingestors.is_empty() {
-            drained.push(ingestors);
+        if !drained_first.is_empty() {
+            drained.push(drained_first);
         }
         for phase in Self::upstream_first(&flow, &nodes, held) {
             drained.push(phase.targets.entities().into_iter().collect());

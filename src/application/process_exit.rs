@@ -27,6 +27,9 @@ use signal_hook::low_level;
 #[cfg(not(feature = "shuttle"))]
 use tracing::warn;
 
+#[cfg(not(feature = "shuttle"))]
+pub(in crate::application) mod fatal;
+
 /// How long a forced exit waits for its log record before exiting without it. Writing the record
 /// normally takes microseconds; the bound matters only when standard output has stopped draining.
 #[cfg_attr(
@@ -83,9 +86,9 @@ pub(in crate::application) trait ProcessExit:
     ///
     /// For a process whose dynamic loader may be held forever, as by a library load that never
     /// returns: starting a thread and a thread's first log record can each wait for the loader's
-    /// lock, so this exit starts no watchdog and logs nothing. The record goes out through plain
-    /// `write` calls, and standard error that refuses it leaves only the status to say why. With no
-    /// watchdog, standard error that has stopped draining holds this exit up.
+    /// lock, so this method writes through plain `write` calls. Standard error that refuses the
+    /// record leaves only the status to say why. The caller arms any deadline for these writes
+    /// before the loader can become blocked.
     fn exit_after_writing(&self, status: c_int, record: &str) -> ! {
         UnloggedRecord(record).write_to(std::io::stderr());
         self.exit(status)
