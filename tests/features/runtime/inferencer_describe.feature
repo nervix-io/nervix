@@ -519,6 +519,8 @@ Feature: Inferencer configuration and state summaries
       partition {{stopped_partition}} private state bytes: unavailable (owner_unavailable)
       partition {{stopped_partition}} sessions: unavailable (owner_unavailable)
       partition {{stopped_partition}} session bytes: unavailable (owner_unavailable)
+      partition {{stopped_partition}} model bytes: unavailable (owner_unavailable)
+      partition {{stopped_partition}} run bytes: unavailable (owner_unavailable)
       partition {{stopped_partition}} published revision: unavailable (owner_unavailable)
       partition {{stopped_partition}} persisted revision: unavailable (owner_unavailable)
       """
@@ -584,6 +586,8 @@ Feature: Inferencer configuration and state summaries
       private state bytes: unavailable (owner_unavailable)
       sessions: unavailable (owner_unavailable)
       session bytes: unavailable (owner_unavailable)
+      model bytes: unavailable (owner_unavailable)
+      run bytes: unavailable (owner_unavailable)
       published revision: unavailable (owner_unavailable)
       persisted revision: unavailable (owner_unavailable)
       """
