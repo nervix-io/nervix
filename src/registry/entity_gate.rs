@@ -750,14 +750,14 @@ impl<'n> EngagementHandoffs<'n> {
     /// and the first by name goes that hands batches, directly or through others of `waiting`, to
     /// each one of `waiting` that hands it batches.
     fn next(&self, waiting: &BTreeSet<&'n ClusterNodeName>) -> Option<&'n ClusterNodeName> {
-        for node in waiting {
+        for &node in waiting {
             if !self.is_handed_batches_by_any(node, waiting) {
-                return Some(*node);
+                return Some(node);
             }
         }
-        for node in waiting {
-            if self.reaches_its_senders(*node, waiting) {
-                return Some(*node);
+        for &node in waiting {
+            if self.reaches_its_senders(node, waiting) {
+                return Some(node);
             }
         }
         None
