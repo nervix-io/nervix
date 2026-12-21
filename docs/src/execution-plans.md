@@ -242,6 +242,15 @@ configuration. HTTP and WebSockets endpoint plans remain distinct entities while
 host's intake lifetime mechanism. Labels are derived from declarations and retained at plan/start
 time, without an allocation per published batch.
 
+A connector plan is made of vocabulary types and checked values only. The ingestor planner and the
+emitter start planner depend on the vocabulary and the shared connector contract, never on a
+connector crate, and the compiler refuses a decision that names a crate declaring
+`nervix::connector(implementation)`. The capabilities they check are the entity declarations the
+host reads too, so planning and execution read one family. The server converts each leaf into its
+connector's own plan as it opens the unit, and registered Bolero properties hold each conversion to
+read back as its declaration. [Plans and the composition
+root](./connector-contract.md#plans-and-the-composition-root) owns that boundary.
+
 An HTTP polling leaf carries the validated method, header declarations with literal values or
 client-secret keys, and effective response size limit together with its cadence and client reference.
 Runtime composition renders the client and its mount once and captures the current HTTP header
@@ -885,8 +894,9 @@ resume operation and never changes the plan or the ownership of retained records
 ## Outward TLS Construction
 
 A committed TLS policy is a validated pair of resolved algorithm selections. Runtime installation
-projects the pair once into the node-owned TLS engine; connector composition passes that engine's
-handle as a construction input, alongside its existing DNS and execution handles. A connector reads
-no Model and reparses no algorithm text. Its retained rustls template resolves an immutable crypto
+projects the pair once into the node-owned TLS engine, and a connector takes that engine's handle
+from the `tls_policy` service of its [host handle](./connector-contract.md#host-handles-and-declared-services),
+as it takes the node's resolver and executor. A connector reads no Model and reparses no algorithm
+text. Its retained rustls template resolves an immutable crypto
 snapshot when a new connection is constructed. Certificate/trust/ALPN owners and driver lifetimes
 stay independent of that publication. See [Algorithm Policy](cryptography.md#algorithm-policy).

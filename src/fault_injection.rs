@@ -106,6 +106,7 @@ mod ownership_handoff_release;
 mod partition_observation;
 mod pause;
 mod payload_decoding_hold;
+mod planned_move_hold_request;
 mod processor_branch_restore;
 mod processor_flush;
 mod processor_forward;

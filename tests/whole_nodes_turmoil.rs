@@ -5,8 +5,12 @@
 //! - **Depends on.** The complete server composition, native client, and the Turmoil scenario driver.
 //! - **Must not know.** The internal representation of the stores the restarted node reopens.
 
+#[path = "whole_nodes_turmoil/credential_reload.rs"]
+mod credential_reload;
 #[path = "common/node_detection.rs"]
 mod node_detection;
+#[path = "common/presented_certificate.rs"]
+mod presented_certificate;
 #[path = "../crates/interconnect/tests/simulation/runner.rs"]
 mod runner;
 #[path = "../crates/interconnect/tests/simulation/scenario.rs"]
@@ -151,6 +155,22 @@ fn whole_nodes_replace_admission_verdicts_when_leadership_moves() {
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::Admission(AdmissionFault::LeaderChange))
+    });
+}
+
+#[test]
+fn whole_nodes_trust_a_leader_that_reloaded_renewed_credentials() {
+    Scenario {
+        name: "the leader reloads renewed interconnect credentials",
+        fault_plan: "renew the leader's certificate and reload it, then restart a follower and \
+                     cut off the other, so every commit needs the restarted follower and the \
+                     renewed leader to trust each other",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::CredentialReload)
     });
 }
 
@@ -642,6 +662,7 @@ enum Check {
     Barrier(BarrierFault),
     ReplicaFreshness,
     BranchFollowing,
+    CredentialReload,
     FilteredStateTable,
     Retirement(RetirementFault),
     UnreplicatedState,
@@ -844,6 +865,16 @@ impl Fixture {
             self.provision(name)
                 .assured("the fixture can provision its declared node")
         });
+        if check == Check::CredentialReload {
+            for name in NODES {
+                credential_reload::stage_renewal(
+                    &self.root.path().join(name),
+                    |certificate, key| self.issue(name, certificate, key),
+                )
+                .assured("the fixture can renew its declared node");
+            }
+        }
+        let reloads = credential_reload::ReloadHandles::new();
         let launch_newcomer = StdArc::new(Notify::new());
         if matches!(check, Check::Admission(_)) {
             nodes[2].cluster_bootstrap_host = Some(format!("{}:{INTERCONNECT_PORT}", NODES[1]));
@@ -871,11 +902,13 @@ impl Fixture {
                 let fault = host_faults.clone();
                 let host_trace = trace.clone();
                 let launch_newcomer = launch_newcomer.clone();
+                let host_reloads = reloads.clone();
                 simulation.host(name, move || {
                     let identity = identity.clone();
                     let fault = fault.clone();
                     let trace = host_trace.clone();
                     let launch_newcomer = launch_newcomer.clone();
+                    let reloads = host_reloads.clone();
                     let first_start = !started.replace(true);
                     let transport_seed = stream.next_u64();
                     let entropy = SimulatedEntropy::new(transport_seed, "interconnect");
@@ -893,7 +926,9 @@ impl Fixture {
                         } else {
                             trace.record(name, "restarting the node with its own files");
                         }
-                        Self::application(identity, fault, first_start, check)?
+                        let application = Self::application(identity, fault, first_start, check)?;
+                        reloads.started(name, application.file_reloads.clone());
+                        application
                             .run(seeds)
                             .await
                             .map_err(|report| io::Error::other(format!("{report:#}")))
@@ -906,7 +941,7 @@ impl Fixture {
                         return admission_fault_plan(trace, faults, pauses, launch_newcomer, fault)
                             .await;
                     }
-                    exercise(trace, check, faults, pauses, resource_dir).await
+                    exercise(trace, check, faults, pauses, resource_dir, reloads).await
                 })
                 .await
             });
@@ -927,6 +962,7 @@ impl Fixture {
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
+            | Check::CredentialReload
             | Check::FilteredStateTable
             | Check::Retirement(_)
             | Check::UnreplicatedState
@@ -1070,6 +1106,14 @@ impl Fixture {
     }
 
     fn certificate(&self, name: &str, directory: &Path) -> io::Result<(PathBuf, PathBuf)> {
+        let certificate_path = directory.join("certificate.pem");
+        let key_path = directory.join("key.pem");
+        self.issue(name, &certificate_path, &key_path)?;
+        Ok((certificate_path, key_path))
+    }
+
+    /// Issues node `name` a certificate and key from the fixture's authority, into the two files.
+    fn issue(&self, name: &str, certificate_path: &Path, key_path: &Path) -> io::Result<()> {
         let mut params =
             CertificateParams::new(vec![name.to_string()]).map_err(io::Error::other)?;
         let identity = format!("nervix://cluster/{CLUSTER}/node/{name}");
@@ -1085,11 +1129,8 @@ impl Fixture {
         let certificate = params
             .signed_by(&key, &self.authority, &self.key)
             .map_err(io::Error::other)?;
-        let certificate_path = directory.join("certificate.pem");
-        let key_path = directory.join("key.pem");
-        fs::write(&certificate_path, certificate.pem())?;
-        fs::write(&key_path, key.serialize_pem())?;
-        Ok((certificate_path, key_path))
+        fs::write(certificate_path, certificate.pem())?;
+        fs::write(key_path, key.serialize_pem())
     }
 }
 
@@ -1103,6 +1144,7 @@ async fn exercise(
     faults: mpsc::Sender<FaultRequest>,
     pauses: ConfiguredFaultInjection,
     resource_dir: PathBuf,
+    reloads: credential_reload::ReloadHandles,
 ) -> io::Result<()> {
     let first = ready(NODES[0]).await?;
     let second = ready(NODES[1]).await?;
@@ -1158,6 +1200,15 @@ async fn exercise(
         }
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
+        }
+        Check::CredentialReload => {
+            let root = resource_dir
+                .parent()
+                .assured("the resource fixture lies in the fixture's root");
+            return credential_reload::credential_reload_plan(
+                trace, &first, faults, reloads, root, leader,
+            )
+            .await;
         }
         Check::FilteredStateTable => {
             return filtered_state_table_plan(trace, [&first, &second, &third], &faults, &leader)
