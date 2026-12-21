@@ -1090,6 +1090,9 @@ mod tests {
 
     /// A decimal column stores 16 or 32 bytes for each row, a missing value's included. A present
     /// decimal counts the wider column's bytes, since a key part does not know its column's digits.
+    /// Each key here also counts 8 bytes for its first-seen time and 8 for its `U64`, so under 64
+    /// bytes two keys missing a narrow decimal (32 each) share a group and two missing a wide one
+    /// (48 each) do not.
     #[nervix_primitives::test]
     async fn decimal_keys_count_their_column_width_in_each_archive_group() {
         for (decimal, expected) in [
@@ -1125,7 +1128,7 @@ mod tests {
             let stored = mapped_keyspace(&executor, 1, &generation.value, &schema).await;
             let published = CapturedDeduplicatorKeyspace::from_generation(generation);
             for keyspace in [published, stored] {
-                assert_eq!(keyspace.groups(&schema, 48).assured("groups fit"), expected);
+                assert_eq!(keyspace.groups(&schema, 64).assured("groups fit"), expected);
             }
         }
     }
