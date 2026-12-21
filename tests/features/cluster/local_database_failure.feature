@@ -13,11 +13,11 @@ Feature: A node stops at once when one of its local databases cannot read, write
     And the server process log contains "fatal failure requires immediate process exit: cause=<cause>"
 
     Examples:
-      | operation                  | cause                                                    |
-      | node:registry:open         | local node database failed to open the registry          |
-      | node:runtime_state:open    | local node database failed to open runtime state         |
-      | node:runtime_state:read    | local node database failed to read runtime state         |
-      | consensus:engine:open      | local consensus database failed to open the database     |
+      | operation               | cause                                                |
+      | node:registry:open      | local node database failed to open the registry      |
+      | node:runtime_state:open | local node database failed to open runtime state     |
+      | node:runtime_state:read | local node database failed to read runtime state     |
+      | consensus:engine:open   | local consensus database failed to open the database |
 
   Scenario: A follower whose node database fails a write leaves the cluster serving
     Given a 3 node process cluster can fail local database operation "node:registry:write"
