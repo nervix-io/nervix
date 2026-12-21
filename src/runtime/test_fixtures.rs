@@ -226,8 +226,13 @@ pub(super) fn with_inherit_all(mut outputs: ProcessorOutputs) -> ProcessorOutput
     outputs
 }
 
-pub(super) fn window_aggregate(set: &str) -> nervix_vm::window::WindowAggregateProgram {
-    lower_window_assignments(&construction(set), &arrow_schema::Schema::empty())
+/// The window program of `set`, whose `SUM` and `AVG` calls take their result types from the
+/// fields of `output` they fill.
+pub(super) fn window_aggregate(
+    set: &str,
+    output: &arrow_schema::Schema,
+) -> nervix_vm::window::WindowAggregateProgram {
+    lower_window_assignments(&construction(set), output)
         .expect("window route construction should lower")
         .inner
 }
@@ -271,9 +276,9 @@ pub(super) fn window_plan(
     input_type: ParseAsType,
     output_fields: &[(&str, ParseAsType)],
 ) -> super::WindowAccumulatorPlan {
-    let aggregate = window_aggregate(set);
-    let compiled =
-        compile_window_aggregate_for_test(&aggregate, input_type, &test_schema(output_fields));
+    let output = test_schema(output_fields);
+    let aggregate = window_aggregate(set, &output.arrow_schema());
+    let compiled = compile_window_aggregate_for_test(&aggregate, input_type, &output);
     super::WindowAccumulatorPlan::new([&compiled.route], None, None)
 }
 
@@ -732,7 +737,7 @@ impl TestWindow {
             (output_relay.clone(), output_schema.clone()),
         ]);
         let compiled = CompiledWindowAggregateProgram::compile(
-            &window_aggregate(set),
+            &window_aggregate(set, &output_schema.arrow_schema()),
             &[input_relay],
             &output_relay,
             &relay_schemas,
@@ -1907,6 +1912,23 @@ impl FilledCpuPlace {
         for job in self.jobs {
             job.await
                 .assured("the fixture's jobs end once the fill is released");
+        }
+    }
+}
+
+/// Lets the work a modeled drop races take some turns first, in half of the schedules. A drop takes
+/// far fewer turns than the work it ends, so without them nearly every schedule finds that work where
+/// it waited as the race began, and none finds it further on.
+#[cfg(feature = "shuttle")]
+pub(super) async fn let_the_raced_work_go_on() {
+    use shuttle::rand::{Rng as _, thread_rng};
+
+    const MOST_TURNS: usize = 64;
+
+    if thread_rng().gen_bool(0.5) {
+        for _ in 0..thread_rng().gen_range(0..MOST_TURNS) {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::task::yield_now().await;
         }
     }
 }

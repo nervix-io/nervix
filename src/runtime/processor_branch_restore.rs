@@ -75,6 +75,14 @@ struct BuiltBranch {
     lifetime: BranchSnapshotEntry<Option<BranchKey>>,
 }
 
+/// What installing every branch of one restore left its unit.
+struct InstalledBranches {
+    /// The revision of the lifecycle the branches resumed.
+    lsm: u64,
+    /// The window branches among them that continued from running copies.
+    recoveries: WindowRecoveries,
+}
+
 impl PendingProcessorBranchRestore {
     /// The restore a new processor task performs first: the branches its previous task handed
     /// over, or the branches its lifecycle checkpoint names when there are none.
@@ -205,7 +213,8 @@ impl PendingProcessorBranchRestore {
     }
 
     /// Install every branch `attempt` built into `instances` and release the lifecycle that names
-    /// them, all of them or none.
+    /// them, all of them or none. Returns the window branches among them that continued from running
+    /// copies.
     ///
     /// A failed attempt leaves `instances`, the lifecycle and the handed-over input as they were,
     /// and schedules the next attempt after the backoff.
@@ -224,7 +233,7 @@ impl PendingProcessorBranchRestore {
         template: &BranchTemplate,
         instances: &mut ProcessorBranches,
         last_persisted_lru_lsm: &mut u64,
-    ) -> error_stack::Result<(), ProcessorBranchTaskError> {
+    ) -> error_stack::Result<WindowRecoveries, ProcessorBranchTaskError> {
         let built = attempt
             .into_outcome()
             .verified("the task finishes an attempt only once its build has ended");
@@ -235,12 +244,15 @@ impl PendingProcessorBranchRestore {
                 return Err(error);
             }
         };
-        if let Some(built) = built {
-            // The restored lifecycle is the revision this node last persisted or had transferred
-            // to it, so the task writes it again only once it changes.
-            *last_persisted_lru_lsm = built.start(context, template, instances, &mut self.source);
-        }
-        Ok(())
+        let Some(built) = built else {
+            return Ok(WindowRecoveries::default());
+        };
+        let InstalledBranches { lsm, recoveries } =
+            built.start(context, template, instances, &mut self.source);
+        // The restored lifecycle is the revision this node last persisted or had transferred to
+        // it, so the task writes it again only once it changes.
+        *last_persisted_lru_lsm = lsm;
+        Ok(recoveries)
     }
 }
 
@@ -288,14 +300,14 @@ impl RestorePlan {
 
 impl BuiltBranches {
     /// Start every built branch under its lifetime, with the input a handed-over branch still had
-    /// pending, then release the lifecycle they resume and return its revision.
+    /// pending, then release the lifecycle they resume.
     fn start(
         self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
         instances: &mut ProcessorBranches,
         source: &mut ProcessorBranchRestoreSource,
-    ) -> u64 {
+    ) -> InstalledBranches {
         let Self {
             lifecycle,
             branches,
@@ -310,7 +322,8 @@ impl BuiltBranches {
         // A window reports once for the restore every branch that continued from a running copy.
         let mut recoveries = WindowRecoveries::default();
         for mut built in branches {
-            if let Some(published_at) = built.branch.take_window_recovery(template) {
+            let continued_from = built.branch.take_window_recovery(template);
+            if let Some(published_at) = continued_from {
                 recoveries.observe(published_at);
             }
             let pending_materialized = match handed_over.as_mut() {
@@ -323,7 +336,8 @@ impl BuiltBranches {
                 }
                 None => VecDeque::new(),
             };
-            let task = built.branch.start(pending_materialized);
+            let mut task = built.branch.start(pending_materialized);
+            task.continued_window = continued_from.is_some();
             runtime.observe_branch_created(
                 &context.domain,
                 template.parametrizer.as_ref(),
@@ -344,7 +358,7 @@ impl BuiltBranches {
         let lsm = lifecycle.lsm();
         instances.set_version(lsm);
         runtime.release_restored_branch_lru_snapshot(lifecycle);
-        lsm
+        InstalledBranches { lsm, recoveries }
     }
 }
 

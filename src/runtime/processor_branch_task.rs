@@ -145,6 +145,10 @@ pub(super) struct ProcessorBranchTask {
     /// enforced stop ends one, ends every branch with it rather than leaving them running without
     /// an owner.
     pub(super) task: nervix_primitives::sync::blocking::Mutex<Option<AbortOnDropHandle<()>>>,
+    /// Whether a restore continued the branch's window from a running copy, one the branch had
+    /// published while it kept running. When the partition's list of branches then does not name
+    /// the branch, the rows of that copy are lost with it.
+    pub(super) continued_window: bool,
 }
 
 pub(super) struct ProcessorBranchInput {
@@ -376,6 +380,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     }
 }
 
+mod lifecycle_offers;
 mod node_runtime;
 pub(super) use node_runtime::run_processor_node_runtime;
 
@@ -878,6 +883,16 @@ impl PendingBranchBuild {
     }
 }
 
+impl BranchTemplate {
+    /// Whether a new branch of this processor offers the processor's lifecycle to its replicas as
+    /// the branch is installed: a WASM processor's, whose branch acknowledges nothing before its
+    /// replicas hold its checkpoint, and an unparametrized processor's, whose one branch is all of
+    /// its work. The unit of every other processor offers the branches that appeared from its loop.
+    fn offers_lifecycle_as_branches_appear(&self) -> bool {
+        self.owner.node.kind == ModelKind::WasmProcessor || self.parametrizer.is_none()
+    }
+}
+
 impl FirstBatch {
     /// Begin building the batch's branch as an attempt, opening its retained state through an
     /// executor handle that tells the attempt while the build waits for a place or for room.
@@ -993,8 +1008,9 @@ impl FirstBatch {
         // branch's state before they hold any lifecycle. A forced recovery continues only the
         // branches a surviving lifecycle names, so the branch is offered as it appears too, and a
         // promoted replica continues from the copy it holds.
-        let offers_lifecycle =
-            template.owner.node.kind == ModelKind::WasmProcessor || template.parametrizer.is_none();
+        // The unit's loop stores and offers the new branches of every other processor whose
+        // branches publish state, at most once every publication interval.
+        let offers_lifecycle = template.offers_lifecycle_as_branches_appear();
         if offers_lifecycle
             && let Err(error) =
                 publish_branch_lru_snapshot(runtime_handle, domain, template, instances)
@@ -1274,6 +1290,7 @@ impl PreparedProcessorBranch {
             commands: command_tx,
             delivery_lifetime,
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            continued_window: false,
         }
     }
 }

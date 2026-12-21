@@ -131,12 +131,6 @@ impl<'src> OfferedAssignments<'src> {
                 ClusterParameterChange::OwnershipHandoffPollInterval,
             ),
             assignment(
-                ClusterParameterKey::DomainDrainPollInterval,
-                Identifier::DomainDrainPollInterval,
-                duration_value(),
-                ClusterParameterChange::DomainDrainPollInterval,
-            ),
-            assignment(
                 ClusterParameterKey::RuntimeReadinessPropagationBound,
                 Identifier::RuntimeReadinessPropagationBound,
                 duration_value(),

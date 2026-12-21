@@ -29,10 +29,10 @@ use nervix_client_core::{
     ProducerOutcome, SubmissionId,
 };
 use nervix_client_wire::{
-    CellView, Leadership, StateInspectionPage, StateInspectionResult, StateInspectionUnit,
+    CellView, Leadership, StateInspectionResult, StateTableColumnScope, StateTablePage,
 };
 use nervix_dns::{DnsResolver, DnsSettings};
-use nervix_interconnect::TransportEntropy;
+use nervix_interconnect::{TransportEntropy, domain_stop::StopDrainStep};
 use nervix_model_harness::turmoil;
 use nervix_models::{
     AdmissionVerdict, ClientConsumerLimits, ClientProducerLimits, ClusterNodeName, DomainName,
@@ -184,6 +184,55 @@ fn whole_nodes_hold_domain_drain_questions_across_partitions_restarts_and_depart
 }
 
 #[test]
+fn whole_nodes_finish_an_ingestors_move_once_the_node_holding_its_row_is_reachable_again() {
+    let plan = "partition the node that holds a moved ingestor's row while it is asked to deliver \
+                it, then repair it";
+    Scenario {
+        name: plan,
+        fault_plan: plan,
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::RecordDelivery)
+    });
+}
+
+#[test]
+fn whole_nodes_hold_stop_questions_across_partitions_restarts_and_leader_changes() {
+    for (fault, plan) in [
+        (
+            DomainDrainFault::StopPartition,
+            "partition a node while it holds a stop's release step, then repair it",
+        ),
+        (
+            DomainDrainFault::StopReportRestart,
+            "restart a node that owes a stop's report",
+        ),
+        (
+            DomainDrainFault::StopLeaderPartition,
+            "partition the stop's owner while a node holds the settling step, then repair it",
+        ),
+        (
+            DomainDrainFault::StopReportLeaderPartition,
+            "partition the stop's owner while a node owes its report, then repair it",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::DomainDrain(fault))
+        });
+    }
+}
+
+#[test]
 fn whole_nodes_retire_a_partition_transition_through_lost_answers_restarts_and_leader_changes() {
     for (fault, plan) in [
         (
@@ -307,6 +356,23 @@ fn whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin()
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::Resources)
+    });
+}
+
+#[test]
+fn whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link() {
+    Scenario {
+        name: "a replica catches up with the checkpoint it missed while its link was down",
+        fault_plan: "partition the deduplicator's replica, publish a second key and let a save \
+                     offer it, repair the link within the node unavailability timeout, check the \
+                     node is still the replica, wait past the ping bound, then crash the owner \
+                     and read both keys from the promoted replica",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ReplicaFreshness)
     });
 }
 
@@ -484,6 +550,22 @@ fn whole_nodes_confirm_https_listeners_through_their_progress_records() {
     }
 }
 
+#[test]
+fn whole_nodes_read_filtered_state_table_from_remote_owner() {
+    Scenario {
+        name: "a filtered state-table read is answered by an owner on another node",
+        fault_plan: "place a parametrized deduplicator on one non-leader node and run filtered \
+                     state-table reads by state column and by branch key from another node, \
+                     including after a held interconnect link recovers",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::FilteredStateTable)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -514,6 +596,7 @@ enum Check {
     Disrupt,
     Drain(DrainFault),
     DomainDrain(DomainDrainFault),
+    RecordDelivery,
     ClockWrite,
     Resources,
     ResourceJoin,
@@ -522,7 +605,9 @@ enum Check {
     OneWayLoss(OneWayLossTarget),
     BackupOwnerDeparture,
     Barrier(BarrierFault),
+    ReplicaFreshness,
     BranchFollowing,
+    FilteredStateTable,
     Retirement(RetirementFault),
     UnreplicatedState,
     Listener(ListenerFault),
@@ -613,6 +698,15 @@ enum DomainDrainFault {
     CutRestart,
     /// The node crashes while it owes a drop's report.
     DropReportDeparture,
+    /// The node is partitioned while it holds the release step of a stop's drain.
+    StopPartition,
+    /// The node crashes while it owes a stop's report, and restarts.
+    StopReportRestart,
+    /// The leader that owns a stop is partitioned while the node holds the settling step of the
+    /// stop's drain.
+    StopLeaderPartition,
+    /// The leader that owns a stop is partitioned while the node owes the stop's report.
+    StopReportLeaderPartition,
 }
 
 enum Fault {
@@ -778,14 +872,17 @@ impl Fixture {
             | Check::Disrupt
             | Check::Drain(_)
             | Check::DomainDrain(_)
+            | Check::RecordDelivery
             | Check::ClockWrite
             | Check::Resources
             | Check::ResourceJoin
             | Check::BackupOwnerDeparture
             | Check::Placement
+            | Check::ReplicaFreshness
             | Check::OneWayLoss(_)
             | Check::Barrier(_)
             | Check::BranchFollowing
+            | Check::FilteredStateTable
             | Check::Retirement(_)
             | Check::UnreplicatedState
             | Check::Listener(_)
@@ -854,6 +951,24 @@ impl Fixture {
         }
         if check == Check::ForwardedConsumers {
             settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
+        }
+        if check == Check::ReplicaFreshness {
+            // Checkpoints are saved every second until the scenario stops them, and no replica
+            // asks its owner within the scenario, so a replica holds only what its owner offers.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
+                Some(Duration::from_secs(1)),
+                None,
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
+            settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
+                nervix_models::DataPlaneSettingOverrides {
+                    replication_poll: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
         }
         if check == Check::BranchFollowing {
             settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
@@ -967,7 +1082,13 @@ async fn exercise(
         Check::ForwardedConsumers => {
             return forwarded_consumers_plan(trace, &first, &second).await;
         }
+        Check::RecordDelivery => {
+            return record_delivery_plan(trace, faults, pauses, leader).await;
+        }
         Check::Placement => return placement_fault_plan(trace, faults, pauses, leader).await,
+        Check::ReplicaFreshness => {
+            return replica_freshness_plan(trace, [&first, &second, &third], faults, leader).await;
+        }
         Check::OneWayLoss(target) => {
             return one_way_loss_plan(
                 trace,
@@ -981,6 +1102,10 @@ async fn exercise(
         }
         Check::BranchFollowing => {
             return branch_following_plan(trace, [&first, &second, &third], &faults, &leader).await;
+        }
+        Check::FilteredStateTable => {
+            return filtered_state_table_plan(trace, [&first, &second, &third], &faults, &leader)
+                .await;
         }
         Check::Retirement(fault) => {
             return retirement_fault_plan(trace, faults, pauses, leader, fault).await;
@@ -1039,13 +1164,7 @@ async fn exercise(
     command(&first, "START;").await?;
     command(&first, &format!("UNCORDON NODE {initial_leader};")).await?;
     publish(&first, EVENT_KEY).await?;
-    let page = wait_for_state(&first, None).await?;
-    let owner = page
-        .units
-        .first()
-        .assured("the running deduplicator reports a unit")
-        .owner
-        .clone();
+    let owner = wait_for_state(&first, None).await?;
     trace.record(
         "observer",
         format!("record acknowledged, deduplicator owner {owner} has the key"),
@@ -2805,8 +2924,8 @@ async fn unreplicated_state_plan(
     for (tenant, value) in [("acme", 1), ("beta", 1), ("acme", 2), ("beta", 2)] {
         publish_tenant(leader_session, tenant, value).await?;
     }
-    wait_for_held_rows(leader_session, "REORDERER held", 4).await?;
-    wait_for_held_rows(leader_session, "CORRELATOR pairs", 4).await?;
+    wait_for_held_rows(leader_session, "REORDERER held", "pending", 4).await?;
+    wait_for_held_rows(leader_session, "CORRELATOR pairs", "left", 4).await?;
     trace.record(
         "observer",
         format!("the reorderer and the correlator on {owner} hold the rows of acme and beta"),
@@ -2904,16 +3023,17 @@ fn status_resets<'a>(fields: &[&'a str]) -> Vec<&'a str> {
     resets.split(',').collect()
 }
 
-/// Waits until `node`, a kind and a name such as `REORDERER held`, reports holding `rows` rows.
-async fn wait_for_held_rows(client: &Client, node: &str, rows: u64) -> io::Result<()> {
-    let statement = format!("SHOW {node} STATE;");
+/// Waits until `node`, a kind and a name such as `REORDERER held`, reports holding `rows` rows in
+/// `table`.
+async fn wait_for_held_rows(client: &Client, node: &str, table: &str, rows: u64) -> io::Result<()> {
+    let statement = format!("SHOW {node} STATE {table};");
     timeout(READY, async {
         loop {
             consume_budget().await;
             if let Ok(outcome) = command(client, &statement).await
                 && let Some(state) = outcome.state
-                && let StateInspectionResult::Page(page) = state.result
-                && page.counts.rows == rows
+                && let StateInspectionResult::Table(page) = state.result
+                && page.rows == rows
             {
                 return;
             }
@@ -2969,31 +3089,250 @@ async fn publish_tenant(client: &Client, tenant: &str, value: i64) -> io::Result
     Ok(())
 }
 
+/// A parametrized deduplicator runs on one non-leader node while another node serves filtered
+/// `SHOW ... STATE keys WHERE ...` reads over the simulated interconnect, including after a held
+/// link between reader and owner is released.
+async fn filtered_state_table_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; 3],
+    faults: &mpsc::Sender<FaultRequest>,
+    leader: &ClusterNodeName,
+) -> io::Result<()> {
+    let mut others = NODES
+        .into_iter()
+        .zip(sessions)
+        .filter(|(name, _)| *name != leader.as_str());
+    let (Some((owner_name, _owner_session)), Some((reader_name, reader_session)), None) =
+        (others.next(), others.next(), others.next())
+    else {
+        return Err(io::Error::other(format!(
+            "the leader {leader} is not one of the three simulated nodes"
+        )));
+    };
+    let leader_session = sessions[NODES
+        .into_iter()
+        .position(|name| name == leader.as_str())
+        .assured("the leader is one of the simulated nodes")];
+    command(leader_session, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    for session in sessions {
+        session.set_domain(Some(domain())).await;
+    }
+    command(leader_session, "BEGIN;").await?;
+    command(
+        leader_session,
+        &format!(
+            "
+            CREATE SCHEMA tenant_key ( tenant STRING );
+            CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 10m MAX BRANCHES 64 EVICT LRU;
+            CREATE SCHEMA tenant_event ( tenant STRING, value I64 );
+            CREATE SCHEMA value_key ( value I64 );
+            CREATE RELAY inbound SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+            CREATE RELAY deduped SCHEMA tenant_event PARAMETRIZED BY by_tenant;
+            CREATE CLIENT PRODUCER INGESTOR tenant_in FROM SCHEMA tenant_event
+                MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+                ON QUIESCE SUSPEND
+                TIMESTAMP NOW TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
+                SET tenant = message.tenant FLUSH IMMEDIATE;
+            CREATE DEDUPLICATOR dedupe FROM inbound
+                DEDUPLICATE ON SCHEMA value_key INHERIT value MAX TIME 10m
+                PARAMETRIZED BY by_tenant
+                TO deduped INHERIT ALL FLUSH IMMEDIATE;
+            CREATE PLACEMENT pin_dedupe FOR dedupe REQUIRE NODES WHERE node.name = '{owner_name}';
+            "
+        ),
+    )
+    .await?;
+    command(leader_session, "COMMIT;").await?;
+    command(leader_session, "START;").await?;
+
+    publish_tenant(leader_session, "alpha", 10).await?;
+    publish_tenant(leader_session, "alpha", 20).await?;
+    publish_tenant(leader_session, "beta", 30).await?;
+
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(outcome) = command(
+                reader_session,
+                "SHOW DEDUPLICATOR dedupe STATE keys FORMAT JSON;",
+            )
+            .await
+                && let Some(state) = outcome.state
+                && let StateInspectionResult::Table(table) = state.result
+                && table.rows == 3
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other("deduplicator never held all 3 keys"))?;
+
+    let described = command(reader_session, "DESCRIBE DEDUPLICATOR dedupe;").await?;
+    let actual_owner = described_owner(&described.message).ok_or_else(|| {
+        io::Error::other(format!("DESCRIBE reported no owner: {}", described.message))
+    })?;
+    if actual_owner != owner_name {
+        return Err(io::Error::other(format!(
+            "dedupe owner {actual_owner} does not match pinned {owner_name}"
+        )));
+    }
+    trace.record(
+        "observer",
+        format!("dedupe runs on {owner_name}; running filtered reads from remote {reader_name}"),
+    );
+
+    let state_filtered = command(
+        reader_session,
+        "SHOW DEDUPLICATOR dedupe STATE keys WHERE state.value = 20 FORMAT JSON;",
+    )
+    .await?;
+    assert_filtered_dedupe_row(&state_filtered, "alpha", 20)?;
+
+    let branch_filtered = command(
+        reader_session,
+        "SHOW DEDUPLICATOR dedupe STATE keys WHERE branch.tenant = 'beta' FORMAT JSON;",
+    )
+    .await?;
+    assert_filtered_dedupe_row(&branch_filtered, "beta", 30)?;
+
+    let empty_filtered = command(
+        reader_session,
+        "SHOW DEDUPLICATOR dedupe STATE keys WHERE state.value = 999 FORMAT JSON;",
+    )
+    .await?;
+    assert_empty_filtered_dedupe(&empty_filtered)?;
+
+    request(faults, Fault::Hold(reader_name, owner_name)).await?;
+    request(faults, Fault::Release(reader_name, owner_name)).await?;
+    let recovered = command(
+        reader_session,
+        "SHOW DEDUPLICATOR dedupe STATE keys WHERE branch.tenant = 'alpha' AND state.value > 15 \
+         FORMAT JSON;",
+    )
+    .await?;
+    assert_filtered_dedupe_row(&recovered, "alpha", 20)?;
+    trace.record(
+        "observer",
+        format!("remote filtered state-table reads succeeded on {reader_name} from {owner_name}"),
+    );
+    Ok(())
+}
+
+fn assert_empty_filtered_dedupe(outcome: &CommandOutcome) -> io::Result<()> {
+    let StateInspectionResult::Table(empty_table) = outcome
+        .state
+        .as_deref()
+        .ok_or_else(|| io::Error::other("empty filtered read returned no state"))?
+        .result
+        .clone()
+    else {
+        return Err(io::Error::other("empty filtered read returned no table"));
+    };
+    if empty_table.rows != 0 || !empty_table.frames.is_empty() {
+        return Err(io::Error::other(format!(
+            "expected 0 matching rows, got {}",
+            empty_table.rows
+        )));
+    }
+    Ok(())
+}
+
+fn assert_filtered_dedupe_row(
+    outcome: &CommandOutcome,
+    expected_tenant: &str,
+    expected_value: i64,
+) -> io::Result<()> {
+    let Some(state) = outcome.state.as_deref() else {
+        return Err(io::Error::other("filtered read returned no typed state"));
+    };
+    let StateInspectionResult::Table(table) = &state.result else {
+        return Err(io::Error::other(format!(
+            "filtered read returned no flat table: {:?}",
+            state.result
+        )));
+    };
+    if table.table.as_str() != "keys" || table.rows != 1 || table.continuation.is_some() {
+        return Err(io::Error::other(format!(
+            "unexpected table header: table={} rows={} continuation={:?}",
+            table.table, table.rows, table.continuation
+        )));
+    }
+    let tenant_index = table
+        .columns
+        .iter()
+        .position(|column| {
+            column.scope == StateTableColumnScope::Branch && column.field.name.as_str() == "tenant"
+        })
+        .ok_or_else(|| io::Error::other("missing branch.tenant column"))?;
+    let value_index = table
+        .columns
+        .iter()
+        .position(|column| {
+            column.scope == StateTableColumnScope::State && column.field.name.as_str() == "value"
+        })
+        .ok_or_else(|| io::Error::other("missing state.value column"))?;
+    let mut matched = false;
+    for frame in &table.frames {
+        for row in frame.batch().rows() {
+            if row.get(tenant_index) == Some(CellView::String(expected_tenant))
+                && row.get(value_index) == Some(CellView::I64(expected_value))
+            {
+                matched = true;
+            }
+        }
+    }
+    if !matched {
+        return Err(io::Error::other(format!(
+            "expected ({expected_tenant}, {expected_value}) in {}",
+            outcome.message
+        )));
+    }
+    Ok(())
+}
+
+fn described_owner(output: &str) -> Option<&str> {
+    let owner = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("owner: "))?
+        .trim();
+    if owner == "-" { None } else { Some(owner) }
+}
+
 /// Whether the materialized relay's unit on `owner` holds a row of `tenant`.
 async fn tenant_row_held(client: &Client, owner: &str, tenant: &str) -> io::Result<bool> {
-    let outcome = command(client, "SHOW RELAY tenant_state MATERIALIZED STATE;").await?;
+    let described = command(client, "DESCRIBE RELAY tenant_state;").await?;
+    let actual_owner = described_owner(&described.message).ok_or_else(|| {
+        io::Error::other(format!(
+            "the materialized relay reported no owner: {}",
+            described.message
+        ))
+    })?;
+    if actual_owner != owner {
+        return Err(io::Error::other(format!(
+            "the materialized relay runs on {actual_owner}, not on {owner}"
+        )));
+    }
+    let outcome = command(client, "SHOW RELAY tenant_state MATERIALIZED STATE record;").await?;
     let Some(state) = outcome.state else {
         return Err(io::Error::other("the relay state read returned no state"));
     };
-    let StateInspectionResult::Page(page) = state.result else {
-        return Err(io::Error::other("the relay state read returned no page"));
+    let StateInspectionResult::Table(table) = state.result else {
+        return Err(io::Error::other("the relay state read returned no table"));
     };
-    let Some(unit) = page.units.first() else {
-        return Err(io::Error::other("the materialized relay reported no unit"));
-    };
-    if unit.owner.as_str() != owner {
-        return Err(io::Error::other(format!(
-            "the materialized relay runs on {}, not on {owner}",
-            unit.owner
-        )));
-    }
-    Ok(unit.sections.iter().any(|section| {
-        section.frames.iter().any(|frame| {
-            frame
-                .batch()
-                .rows()
-                .any(|row| row.get(0) == Some(CellView::String(tenant)))
+    let tenant_index = table
+        .columns
+        .iter()
+        .position(|column| {
+            column.scope == StateTableColumnScope::State && column.field.name.as_str() == "tenant"
         })
+        .ok_or_else(|| io::Error::other("the relay table lacks state.tenant"))?;
+    Ok(table.frames.iter().any(|frame| {
+        frame
+            .batch()
+            .rows()
+            .any(|row| row.get(tenant_index) == Some(CellView::String(tenant)))
     }))
 }
 
@@ -3241,6 +3580,146 @@ async fn fault_plan(
     trace.record(
         "observer",
         format!("deduplicator on {destination} kept its key after the move"),
+    );
+    Ok(())
+}
+
+/// The deduplicator's owner saves a second key while its replica is cut off from every peer, and
+/// offers the checkpoint while the link is down. The link is repaired within the node
+/// unavailability timeout, no later save makes a revision, and the replica never asks within the
+/// scenario, so it holds the key only because the offer waits for the replica's answer and is sent
+/// again over the connection that replaces the broken one: nothing offers on a timer. After the
+/// owner crashes, the promoted replica serves both keys.
+async fn replica_freshness_plan(
+    trace: SemanticTrace,
+    sessions: [&Client; NODES.len()],
+    faults: mpsc::Sender<FaultRequest>,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    let [first, ..] = sessions;
+    let coordinator = host_name(&leader)?;
+    // The leader takes no unit, so neither the owner nor the replica is the node that decides the
+    // failover.
+    command(first, &format!("CORDON NODE {coordinator};")).await?;
+    command(first, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    first.set_domain(Some(domain())).await;
+    command(first, "BEGIN;").await?;
+    command(first, GRAPH).await?;
+    command(first, "COMMIT;").await?;
+    command(first, "START;").await?;
+    publish(first, EVENT_KEY).await?;
+    let owner = wait_for_state(first, None).await?;
+    let described = command(first, "DESCRIBE DEDUPLICATOR dedupe;").await?;
+    let replica = described
+        .message
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("replicas: "))
+        .and_then(|replicas| replicas.split(',').map(str::trim).find(|name| *name != "-"))
+        .ok_or_else(|| io::Error::other("the deduplicator has no replica"))?
+        .to_owned();
+    let replica_host = NODES
+        .into_iter()
+        .find(|name| *name == replica)
+        .ok_or_else(|| io::Error::other(format!("the replica {replica} is no fixture node")))?;
+    let owner_host = host_name(&owner)?;
+    trace.record(
+        "observer",
+        format!("deduplicator owned by {owner_host} with replica {replica_host}"),
+    );
+    // The ingestor and both relays run beside the owner, so cutting the replica off leaves the
+    // owner its input and its output.
+    for relocation in [
+        format!("RELOCATE INGESTOR ingest ONTO NODE {owner_host} IGNORE PREFERENCES;"),
+        format!("RELOCATE RELAY inbound ONTO NODE {owner_host} IGNORE PREFERENCES;"),
+        format!("RELOCATE RELAY deduped ONTO NODE {owner_host} IGNORE PREFERENCES;"),
+    ] {
+        consume_budget().await;
+        command(first, &relocation).await?;
+    }
+    request(&faults, Fault::Partition(replica_host)).await?;
+    publish(first, EVENT_KEY + 1).await?;
+    // A one-second save takes the key and offers it to the replica, whose link is down. A save
+    // makes a revision only when the state changed, so no later save offers anything. The link is
+    // repaired well within the node unavailability timeout, so membership keeps the replica.
+    sleep(Duration::from_secs(3)).await;
+    trace.record(
+        "observer",
+        format!("saved a second key while {replica_host} was cut off"),
+    );
+    request(&faults, Fault::Repair(replica_host)).await?;
+    // The offer the save made waits for the replica's answer over a connection the partition broke.
+    // Once pings end that connection, the owner sends the offer again over a new one.
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            if let Ok(described) = command(first, "DESCRIBE DEDUPLICATOR dedupe;").await
+                && described.message.lines().any(|line| {
+                    line.trim()
+                        .strip_prefix("replicas: ")
+                        .is_some_and(|replicas| {
+                            replicas.split(',').any(|name| name.trim() == replica)
+                        })
+                })
+            {
+                return;
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("{replica_host} left the deduplicator's replicas")))?;
+    trace.record("observer", format!("{replica_host} is still the replica"));
+    // Pings find the broken connection within one ping interval and timeout of the partition, 5 s
+    // and 2.5 s at the 10 s node unavailability timeout; dialing again, the offer and one catch-up
+    // round take well under the rest.
+    sleep(Duration::from_secs(15)).await;
+    let (_, survivor) = NODES
+        .into_iter()
+        .zip(sessions)
+        .find(|(name, _)| *name != owner_host)
+        .assured("two of the three nodes survive the owner");
+    survivor.set_domain(Some(domain())).await;
+    request(&faults, Fault::Crash(owner_host)).await?;
+    trace.record("observer", format!("crashed owner {owner_host}"));
+    let promoted: ClusterNodeName = replica.parse().assured("the replica is a valid node name");
+    let last_seen = StdArc::new(nervix_primitives::sync::blocking::Mutex::new(String::new()));
+    let seen = last_seen.clone();
+    timeout(READY, async move {
+        loop {
+            consume_budget().await;
+            match command(survivor, "SHOW DEDUPLICATOR dedupe STATE keys;").await {
+                Ok(outcome) => {
+                    if let Some(state) = outcome.state
+                        && let StateInspectionResult::Table(table) = state.result
+                    {
+                        let owner = command(survivor, "DESCRIBE DEDUPLICATOR dedupe;")
+                            .await
+                            .ok()
+                            .and_then(|described| {
+                                described_owner(&described.message)
+                                    .and_then(|owner| owner.parse::<ClusterNodeName>().ok())
+                            });
+                        *seen.lock() = format!("rows {} owner {owner:?}", table.rows);
+                        if table.rows == 2 && owner.as_ref() == Some(&promoted) {
+                            return;
+                        }
+                    }
+                }
+                Err(error) => *seen.lock() = error.to_string(),
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other(format!(
+            "the promoted replica never served both keys its owner published; last seen: {}",
+            last_seen.lock()
+        ))
+    })?;
+    trace.record(
+        "observer",
+        format!("{replica_host} took over with both keys"),
     );
     Ok(())
 }
@@ -3575,6 +4054,13 @@ async fn domain_drain_fault_plan(
             nervix_interconnect::backup::BackupCutDrainStep::StillQuiet,
         ),
         DomainDrainFault::DropReportDeparture => HeldDomainQuestion::DropReport,
+        DomainDrainFault::StopPartition => HeldDomainQuestion::StopDrain(StopDrainStep::Release),
+        DomainDrainFault::StopLeaderPartition => {
+            HeldDomainQuestion::StopDrain(StopDrainStep::Settle)
+        }
+        DomainDrainFault::StopReportRestart | DomainDrainFault::StopReportLeaderPartition => {
+            HeldDomainQuestion::StopReport
+        }
     };
     pauses.pause_domain_question_on(owner.clone(), domain.clone(), question);
     let archive = tempfile::tempdir()?;
@@ -3587,6 +4073,10 @@ async fn domain_drain_fault_plan(
             archive.path().join("cut.nvxb").display()
         ),
         DomainDrainFault::DropReportDeparture => "DROP DEDUPLICATOR dedupe;".to_string(),
+        DomainDrainFault::StopPartition
+        | DomainDrainFault::StopReportRestart
+        | DomainDrainFault::StopLeaderPartition
+        | DomainDrainFault::StopReportLeaderPartition => "STOP;".to_string(),
     };
     let running = AbortOnDropHandle::new(spawn(async move { client.execute(&statement).await }));
     timeout(
@@ -3667,6 +4157,56 @@ async fn domain_drain_fault_plan(
             );
             return Ok(());
         }
+        DomainDrainFault::StopPartition => {
+            request(&faults, Fault::Partition(held)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            sleep(DRAIN_PARTITION).await;
+            request(&faults, Fault::Repair(held)).await?;
+            trace.record(
+                "observer",
+                format!("{held} was partitioned holding the stop's release step and repaired"),
+            );
+        }
+        DomainDrainFault::StopReportRestart => {
+            request(&faults, Fault::Crash(held)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            request(&faults, Fault::Restart(held)).await?;
+            // The restarted run holds no report for the stop, and what the crashed run cut left
+            // with it, so the stop names the node unreported, through membership or the new run's
+            // answer, never through a timer.
+            let outcome = timeout(READY, running)
+                .await
+                .map_err(|_| io::Error::other("the stop did not answer"))?
+                .map_err(io::Error::other)?
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            assert!(
+                outcome.succeeded(),
+                "the stop answered: {}",
+                outcome.message
+            );
+            assert!(
+                outcome.message.contains(&format!("not reported by {held}")),
+                "{}",
+                outcome.message
+            );
+            trace.record(
+                "observer",
+                format!("the stop named {held} as not reporting after its restart"),
+            );
+            return Ok(());
+        }
+        DomainDrainFault::StopLeaderPartition | DomainDrainFault::StopReportLeaderPartition => {
+            // The statement waits on the node it runs on for the committed end of the stop, so it
+            // answers once the stop's next owner ends the stop and records its report.
+            request(&faults, Fault::Partition(coordinator)).await?;
+            pauses.release_domain_question_pause(&owner, &domain, question);
+            sleep(DRAIN_PARTITION).await;
+            request(&faults, Fault::Repair(coordinator)).await?;
+            trace.record(
+                "observer",
+                format!("the stop's owner {coordinator} was partitioned and repaired"),
+            );
+        }
         DomainDrainFault::DropReportDeparture => {
             let crashed = Instant::now();
             request(&faults, Fault::Crash(held)).await?;
@@ -3711,6 +4251,117 @@ async fn domain_drain_fault_plan(
     trace.record(
         "observer",
         "the operation finished once every node answered",
+    );
+    Ok(())
+}
+
+/// [`GRAPH`] with a deduplicator whose route keeps a row for an hour, so the batch of a producer
+/// completes only once something makes the deduplicator flush.
+fn resting_graph() -> String {
+    let resting = "TO deduped INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;";
+    let graph = GRAPH.replace("TO deduped INHERIT ALL FLUSH IMMEDIATE;", resting);
+    assert!(
+        graph.contains(resting),
+        "the graph's deduplicator has one route"
+    );
+    graph
+}
+
+/// A planned move of the client ingestor waits for a row that rests on a node taking no part in the
+/// move. That node is partitioned from the others while the leader asks it to deliver the row, so the
+/// question ends with its link. The leader asks again once the node is reachable, the row is
+/// delivered, its producer hears that the batch completed, and the move finishes within the entity
+/// gate's deadline.
+async fn record_delivery_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    pauses: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+) -> io::Result<()> {
+    let coordinator = host_name(&leader)?;
+    let mut others = NODES.into_iter().filter(|name| *name != coordinator);
+    let (Some(holding), Some(destination), None) = (others.next(), others.next(), others.next())
+    else {
+        return Err(io::Error::other(format!(
+            "the leader {leader} is not one of the three simulated nodes"
+        )));
+    };
+    let holder: ClusterNodeName = holding.parse().assured("the simulated holder is named");
+    let domain = domain();
+    let client = ready(coordinator).await?;
+    command(&client, "CREATE UNPACED DOMAIN replay_domain;").await?;
+    client.set_domain(Some(domain.clone())).await;
+    command(&client, "BEGIN;").await?;
+    command(&client, &resting_graph()).await?;
+    command(&client, "COMMIT;").await?;
+    command(&client, "START;").await?;
+    for placed in [
+        format!(
+            "RELOCATE INGESTOR ingest, RELAY inbound ONTO NODE {coordinator} IGNORE PREFERENCES;"
+        ),
+        format!(
+            "RELOCATE DEDUPLICATOR dedupe, RELAY deduped ONTO NODE {holding} IGNORE PREFERENCES;"
+        ),
+    ] {
+        consume_budget().await;
+        command(&client, &placed).await?;
+    }
+    let producer = open_event_producer(&client).await?;
+    let sending =
+        AbortOnDropHandle::new(spawn(async move { send_event(&producer, EVENT_KEY).await }));
+    wait_for_state(&client, Some(&holder)).await?;
+    assert!(
+        !sending.is_finished(),
+        "the batch waits for the row to be delivered"
+    );
+    trace.record("observer", format!("the row rests on {holding}"));
+
+    let question = HeldDomainQuestion::RecordDelivery;
+    pauses.pause_domain_question_on(holder.clone(), domain.clone(), question);
+    let moving = client.clone();
+    let statement = format!("RELOCATE INGESTOR ingest ONTO NODE {destination} IGNORE PREFERENCES;");
+    let running = AbortOnDropHandle::new(spawn(async move { moving.execute(&statement).await }));
+    timeout(
+        READY,
+        pauses.wait_for_domain_question_pause(&holder, &domain, question),
+    )
+    .await
+    .map_err(|_| io::Error::other("the leader did not ask the node that holds the row"))?;
+    trace.record(
+        "observer",
+        format!("the move asks {holding}, which takes no part in it, to deliver the row"),
+    );
+    request(&faults, Fault::Partition(holding)).await?;
+    pauses.release_domain_question_pause(&holder, &domain, question);
+    sleep(DRAIN_PARTITION).await;
+    assert!(
+        !running.is_finished(),
+        "the move finished while its ingestor's row was out of reach"
+    );
+    request(&faults, Fault::Repair(holding)).await?;
+    trace.record(
+        "observer",
+        format!("{holding} was partitioned and repaired"),
+    );
+
+    let outcome = timeout(READY, running)
+        .await
+        .map_err(|_| io::Error::other("the move did not answer"))?
+        .map_err(io::Error::other)?
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    assert!(
+        outcome.succeeded(),
+        "the move answered: {}",
+        outcome.message
+    );
+    let sent = timeout(READY, sending)
+        .await
+        .map_err(|_| io::Error::other("the producer never heard of its batch"))?
+        .map_err(io::Error::other)??;
+    assert_eq!(sent, ProducerOutcome::Completed);
+    trace.record(
+        "observer",
+        "the row was delivered, its batch completed and the move finished",
     );
     Ok(())
 }
@@ -3994,20 +4645,22 @@ async fn send_event(producer: &Producer, key: i64) -> io::Result<ProducerOutcome
 async fn wait_for_state(
     client: &Client,
     owner: Option<&ClusterNodeName>,
-) -> io::Result<StateInspectionPage> {
+) -> io::Result<ClusterNodeName> {
     timeout(READY, async {
         loop {
             consume_budget().await;
-            if let Ok(outcome) = command(client, "SHOW DEDUPLICATOR dedupe STATE;").await
+            if let Ok(outcome) = command(client, "SHOW DEDUPLICATOR dedupe STATE keys;").await
                 && let Some(state) = outcome.state
-                && let StateInspectionResult::Page(page) = state.result
-                && page.counts.rows == 1
-                && let Some(unit) = page.units.first()
-                && contains_key(unit)
+                && let StateInspectionResult::Table(table) = state.result
+                && table.rows == 1
+                && contains_key(&table)
+                && let Ok(described) = command(client, "DESCRIBE DEDUPLICATOR dedupe;").await
+                && let Some(actual_owner) = described_owner(&described.message)
+                && let Ok(actual_owner) = actual_owner.parse::<ClusterNodeName>()
             {
                 match owner {
-                    None => return page,
-                    Some(expected) if expected == &unit.owner => return page,
+                    None => return actual_owner,
+                    Some(expected) if expected == &actual_owner => return actual_owner,
                     Some(_) => {}
                 }
             }
@@ -4022,16 +4675,19 @@ async fn wait_for_state(
     })
 }
 
-fn contains_key(unit: &StateInspectionUnit) -> bool {
-    for section in &unit.sections {
-        for frame in &section.frames {
-            if frame
-                .batch()
-                .rows()
-                .any(|row| row.get(0) == Some(CellView::I64(EVENT_KEY)))
-            {
-                return true;
-            }
+fn contains_key(table: &StateTablePage) -> bool {
+    let Some(key_index) = table.columns.iter().position(|column| {
+        column.scope == StateTableColumnScope::State && column.field.name.as_str() == "event_id"
+    }) else {
+        return false;
+    };
+    for frame in &table.frames {
+        if frame
+            .batch()
+            .rows()
+            .any(|row| row.get(key_index) == Some(CellView::I64(EVENT_KEY)))
+        {
+            return true;
         }
     }
     false

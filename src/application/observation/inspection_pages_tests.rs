@@ -517,7 +517,7 @@ fn a_projection_past_the_session_limit_answers_reply_too_large_in_its_format() {
         let rendered = answered.state.assured("a read carries its envelope");
         let refused = StateInspection {
             entity: state.entity.clone(),
-            result: StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge),
+            result: StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge.into()),
         };
         assert_eq!(rendered.inspection, refused, "{format:?}");
         assert_eq!(rendered.format, format);

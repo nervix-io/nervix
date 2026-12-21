@@ -25,9 +25,13 @@ fn units_register_all_families_at_zero_and_keep_state_bytes_per_session() {
     assert_eq!(unit.0.failures.get(), 0);
     assert_eq!(unit.0.restored.get(), 0);
     assert_eq!(unit.0.reset.get(), 0);
+    assert_eq!(unit.0.sessions.get(), 0);
+    assert_eq!(unit.0.session_bytes.get(), 0);
     let text = metrics.prometheus_text();
     for family in [
         STATE_BYTES,
+        SESSIONS,
+        SESSION_BYTES,
         SNAPSHOT_FAILURES,
         RESTORED_BRANCHES,
         RESET_BRANCHES,
@@ -50,6 +54,46 @@ fn units_register_all_families_at_zero_and_keep_state_bytes_per_session() {
     assert_eq!(unit.0.bytes.get(), 8.0);
     drop(second);
     assert_eq!(unit.0.bytes.get(), 0.0);
+}
+
+/// Each session counts what it holds now, and takes exactly that back when it ends.
+#[test]
+fn a_unit_counts_its_sessions_and_what_each_holds_until_it_ends() {
+    let metrics = RuntimeMetrics::default();
+    let unit = recorder(&metrics);
+    let mut first = unit.track_session(100);
+    let second = unit.track_session(40);
+    let totals = |sessions, bytes| InferencerSessionTotals { sessions, bytes };
+    assert_eq!(unit.session_totals(), totals(2, 140));
+    first.set(250);
+    assert_eq!(unit.session_totals(), totals(2, 290));
+    first.set(30);
+    assert_eq!(unit.session_totals(), totals(2, 70));
+    drop(first);
+    assert_eq!(unit.session_totals(), totals(1, 40));
+    drop(second);
+    assert_eq!(unit.session_totals(), totals(0, 0));
+}
+
+/// A description reads a unit that runs nothing on this node as one without sessions.
+#[test]
+fn reading_a_units_sessions_registers_nothing() {
+    let metrics = RuntimeMetrics::default();
+    let domain = "observations".parse().assured("the domain is valid");
+    let name = "scoring".parse().assured("the inferencer is valid");
+    let physical = "node-1".parse().assured("the node is valid");
+    let read = || metrics.inferencer_session_totals(&domain, &name, Unit::SINGLE, Some(&physical));
+    let totals = |sessions, bytes| InferencerSessionTotals { sessions, bytes };
+    assert_eq!(read(), totals(0, 0));
+    assert!(metrics.series.inferencer.children.is_empty());
+    let unit = recorder(&metrics);
+    let session = unit.track_session(64);
+    assert_eq!(read(), totals(1, 64));
+    drop(unit);
+    assert_eq!(read(), totals(1, 64));
+    drop(session);
+    assert_eq!(read(), totals(0, 0));
+    assert!(metrics.series.inferencer.children.is_empty());
 }
 
 #[test]

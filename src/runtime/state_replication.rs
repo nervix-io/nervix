@@ -94,6 +94,7 @@ mod preparation;
 mod published_branch_state;
 mod replicated_states;
 
+pub(in crate::runtime) use branch_offers::LifecycleAudience;
 pub(in crate::runtime) use checkpoint_announcement::CheckpointAnnouncementTasks;
 pub(in crate::runtime) use checkpoint_listing::OwnerCheckpointListing;
 use handoff::OwnershipHandoffTransitionRef;
@@ -108,7 +109,8 @@ pub(in crate::runtime) use preparation::{
 };
 pub(in crate::runtime) use published_branch_state::PublishedBranchState;
 use replica_branch_checkpoints::{BranchStep, Held, ReplicaBranchCheckpoints, StepOutcome};
-use replica_catch_up::RemoteStateOwner;
+use replica_catch_up::{CatchUpRound, RemoteStateOwner};
+pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
 pub(in crate::runtime) use tasks::{CheckpointWriter, StateSnapshotTasks};
@@ -494,6 +496,16 @@ impl Runtime {
                 "runtime state replica installation failed",
             ));
         }
+        if placement.kind == ModelKind::Parametrizer
+            && self
+                .inner
+                .fault_injection
+                .replicated_branch_lists_are_kept()
+        {
+            return Err(RuntimeStateOperationError::replication(
+                "the replica keeps the list of branches it holds",
+            ));
+        }
         self.validate_ownership_handoff_snapshot(placement, snapshot)
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))
     }
@@ -711,34 +723,32 @@ impl Runtime {
         }));
     }
 
-    /// Wait for what should make a replica task synchronize again: the owner announcing a newer
-    /// checkpoint through `replication`, or the poll interval passing. Returns `false` once the
-    /// task should stop.
+    /// Wait for what should make a replica task synchronize again: its first synchronization, or
+    /// the owner offering a newer checkpoint through `replication`. Returns `false` once the task
+    /// should stop.
+    ///
+    /// Nothing else wakes the task. The owner offers each newer checkpoint until it is delivered,
+    /// and a replica that cannot take an offer tells the owner so and says when it can again, which
+    /// has the owner offer its newest checkpoint then.
     async fn wait_for_state_replica_sync_trigger(
         &self,
         shutdown_rx: &mut watch::Receiver<bool>,
         replication: &CheckpointReplication,
-        poll_interval: Duration,
         initial_sync_pending: bool,
     ) -> bool {
-        if initial_sync_pending && !self.inner.fault_injection.state_replica_polling_is_paused() {
+        if initial_sync_pending
+            && !self
+                .inner
+                .fault_injection
+                .state_replicas_skip_first_synchronization()
+        {
             return true;
         }
-        if self.inner.fault_injection.state_replica_polling_is_paused() {
-            nervix_primitives::select! {
-                changed = shutdown_rx.changed() => {
-                    changed.is_ok() && !*shutdown_rx.borrow()
-                }
-                _ = replication.next_announcement() => true,
+        nervix_primitives::select! {
+            changed = shutdown_rx.changed() => {
+                changed.is_ok() && !*shutdown_rx.borrow()
             }
-        } else {
-            nervix_primitives::select! {
-                changed = shutdown_rx.changed() => {
-                    changed.is_ok() && !*shutdown_rx.borrow()
-                }
-                _ = replication.next_announcement() => true,
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Replica sync trigger (hybrid). https://app.clickup.com/t/86bd9gucu", sleep(poll_interval)) => true,
-            }
+            _ = replication.next_announcement() => true,
         }
     }
 
@@ -2919,11 +2929,14 @@ impl Runtime {
 
 #[cfg(feature = "benchmarks")]
 pub mod benchmark;
+mod branch_offers;
 mod checkpoint_announcement;
 mod checkpoint_listing;
 mod lifecycle;
+mod owner_requests;
 mod replica_branch_checkpoints;
 mod replica_catch_up;
+mod replica_readiness;
 pub(in crate::runtime) mod routing;
 mod schedule_installation;
 mod tasks;

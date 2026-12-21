@@ -40,7 +40,10 @@ pub use self::{
 pub use crate::program::{WindowAggregateFunction, WindowAggregateInvocation};
 use crate::{
     frontend::{AssignmentTypes, DeclaredResult, SemanticScopePolicy, lower_result},
-    program::{Expr, FieldRef, FunctionName, Literal, Span, SpannedExpr, SpannedNode, spanned},
+    program::{
+        Expr, FieldRef, FunctionName, Literal, Span, SpannedExpr, SpannedNode, TotalFunction,
+        spanned,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -255,11 +258,26 @@ fn invalid_window_aggregate(message: impl Into<String>) -> Report<WindowAggregat
 }
 
 impl WindowAggregateFunction {
+    /// The aggregate a call names. `SUM` and `AVG` are aggregates only as a lowered total, which
+    /// carries the result type its call settled on.
     fn parse_name(function: &FunctionName) -> Option<Self> {
-        if let FunctionName::Udf(_) = function {
-            None
-        } else {
-            function.as_str().parse().ok()
+        match function {
+            FunctionName::Udf(_) => None,
+            FunctionName::Total(total) => Self::of_total(total.function),
+            _ => match function.as_str().parse() {
+                Ok(Self::Sum | Self::Avg) | Err(_) => None,
+                Ok(aggregate) => Some(aggregate),
+            },
+        }
+    }
+
+    /// The aggregate a total is in a window route: `SUM` and `AVG`, while `mean` stays the list
+    /// function.
+    const fn of_total(total: TotalFunction) -> Option<Self> {
+        match total {
+            TotalFunction::Sum => Some(Self::Sum),
+            TotalFunction::Avg => Some(Self::Avg),
+            TotalFunction::Mean => None,
         }
     }
 
@@ -328,6 +346,16 @@ impl WindowAggregateStorageKind {
 impl WindowAggregateProgram {
     pub fn demands(&self) -> &[WindowAggregateDemand] {
         &self.demands
+    }
+
+    /// Every aggregate call of the assignments, in written order, each with the demand it reads
+    /// and, for `SUM` and `AVG`, the result type it settled on.
+    pub fn invocations(&self) -> Vec<&WindowAggregateInvocation> {
+        let mut invocations = Vec::new();
+        for assignment in &self.assignments {
+            assignment.value.inner.collect_invocations(&mut invocations);
+        }
+        invocations
     }
 
     pub fn demand_reference_counts(&self) -> Vec<usize> {
@@ -525,6 +553,17 @@ fn validate_window_input_scope(
 }
 
 impl WindowAggregateExpr {
+    fn collect_invocations<'a>(&'a self, invocations: &mut Vec<&'a WindowAggregateInvocation>) {
+        match self {
+            Self::Scalar(expr) => collect_expr_invocations(&expr.inner, invocations),
+            Self::Array(items) => {
+                for item in items {
+                    item.inner.collect_invocations(invocations);
+                }
+            }
+        }
+    }
+
     fn collect_demand_references(&self, counts: &mut [usize]) {
         match self {
             Self::Scalar(expr) => collect_expr_demand_references(&expr.inner, counts),
@@ -592,6 +631,58 @@ fn offset_expr_demand_references(expr: &mut Expr, offset: usize) {
             offset_expr_demand_references(&mut operand.inner, offset);
             offset_expr_demand_references(&mut low.inner, offset);
             offset_expr_demand_references(&mut high.inner, offset);
+        }
+        Expr::Literal(_) | Expr::FieldRef(_) | Expr::InternalFieldRef(_) => {}
+    }
+}
+
+fn collect_expr_invocations<'a>(
+    expr: &'a Expr,
+    invocations: &mut Vec<&'a WindowAggregateInvocation>,
+) {
+    match expr {
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Json { document: expr, .. } => {
+            collect_expr_invocations(&expr.inner, invocations);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_invocations(&left.inner, invocations);
+            collect_expr_invocations(&right.inner, invocations);
+        }
+        Expr::Call { function, args } => {
+            if let FunctionName::WindowAggregate(invocation) = function {
+                invocations.push(invocation);
+                return;
+            }
+            for arg in args {
+                collect_expr_invocations(&arg.inner, invocations);
+            }
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_result,
+        } => {
+            if let Some(operand) = operand {
+                collect_expr_invocations(&operand.inner, invocations);
+            }
+            for branch in branches {
+                collect_expr_invocations(&branch.when.inner, invocations);
+                collect_expr_invocations(&branch.result.inner, invocations);
+            }
+            if let Some(else_result) = else_result {
+                collect_expr_invocations(&else_result.inner, invocations);
+            }
+        }
+        Expr::Membership { operand, set } => {
+            collect_expr_invocations(&operand.inner, invocations);
+            for element in set {
+                collect_expr_invocations(&element.inner, invocations);
+            }
+        }
+        Expr::Between { operand, low, high } => {
+            collect_expr_invocations(&operand.inner, invocations);
+            collect_expr_invocations(&low.inner, invocations);
+            collect_expr_invocations(&high.inner, invocations);
         }
         Expr::Literal(_) | Expr::FieldRef(_) | Expr::InternalFieldRef(_) => {}
     }
@@ -1011,10 +1102,15 @@ fn assign_vm_expr_demands(expr: &mut SpannedExpr, demands: &mut Vec<WindowAggreg
                 demands.push(WindowAggregateDemand { id, ..demand });
                 id
             };
+            let result_type = match function {
+                FunctionName::Total(total) => Some(total.result.clone()),
+                _ => None,
+            };
             *function = FunctionName::WindowAggregate(WindowAggregateInvocation {
                 demand_id,
                 function: aggregate_function,
                 percentile,
+                result_type,
             });
         }
         Expr::Case {
@@ -1274,7 +1370,7 @@ mod tests {
     #[test]
     fn conditional_window_results_collect_all_aggregate_demands() {
         let parsed = lower_aggregate_program(
-            "result = CASE WHEN COUNT(input.value) > 0 THEN SUM(input.value) ELSE 0 END",
+            "result = CASE WHEN COUNT(input.value) > 0 THEN SUM::<I64>(input.value) ELSE 0 END",
         )
         .expect("conditional aggregate expression must parse");
 
@@ -1378,7 +1474,7 @@ mod tests {
     #[test]
     fn statistics_over_the_same_arguments_share_one_structure() {
         let parsed = lower_aggregate_program(
-            "mean = AVG(input.value), spread = VAR_SAMP(input.value), deviation = \
+            "mean = AVG::<F64>(input.value), spread = VAR_SAMP(input.value), deviation = \
              STDDEV_POP(input.value), covariance = COVAR_POP(input.value, input.load), \
              correlation = CORR(input.value, input.load), reversed = COVAR_POP(input.load, \
              input.value), healthy = COUNT_IF(input.healthy), all_healthy = \
@@ -1466,7 +1562,7 @@ mod tests {
         let error = lower_aggregate_program("correlation = CORR(input.value)")
             .expect_err("CORR needs two arguments");
         assert_eq!(error, "CORR expects 2 argument(s), found 1");
-        let error = lower_aggregate_program("mean = AVG(input.value, input.load)")
+        let error = lower_aggregate_program("mean = AVG::<F64>(input.value, input.load)")
             .expect_err("AVG takes one argument");
         assert_eq!(error, "AVG expects 1 argument(s), found 2");
     }
@@ -1543,7 +1639,7 @@ mod tests {
 
     #[test]
     fn rejects_nested_aggregate_calls() {
-        lower_aggregate_program("p = SUM(COUNT(input.latency))")
+        lower_aggregate_program("p = SUM::<I64>(COUNT(input.latency))")
             .expect_err("aggregate calls must not be nested");
     }
 

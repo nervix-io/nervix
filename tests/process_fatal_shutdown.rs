@@ -141,22 +141,21 @@ async fn verify_saved_row(world: &mut ScenarioWorld, sequence: i64) {
     let output = cluster
         .run_commands(
             &world.domain,
-            "SHOW RELAY saved_events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;",
+            "SHOW RELAY saved_events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;",
         )
         .await
         .expect("the process reads its recovered relay");
     let page: serde_json::Value =
-        serde_json::from_str(output.trim()).expect("the reply is a JSON state page");
+        serde_json::from_str(output.trim()).expect("the reply is a JSON state table");
     assert_eq!(
-        page.pointer("/counts/rows")
-            .and_then(serde_json::Value::as_u64),
+        page.pointer("/rows").and_then(serde_json::Value::as_u64),
         Some(1)
     );
     assert_eq!(
-        page.pointer("/units/0/sections/0/frames/0/rows/0/0/value")
+        page.pointer("/frames/0/rows/0/0/value")
             .and_then(serde_json::Value::as_i64),
         Some(sequence),
-        "the saved sequence is present in the page: {page}"
+        "the saved sequence is present in the table: {page}"
     );
 }
 

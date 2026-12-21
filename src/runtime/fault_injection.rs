@@ -206,12 +206,17 @@ impl ConfiguredFaultInjection {
         configured
     }
 
-    pub(in crate::runtime) fn state_replica_polling_is_paused(&self) -> bool {
+    pub(in crate::runtime) fn state_replicas_skip_first_synchronization(&self) -> bool {
         false
     }
 
-    pub(in crate::runtime) fn state_checkpoint_announcements_are_lost(&self) -> bool {
+    pub(in crate::runtime) fn state_replicas_decline_offers(&self) -> bool {
         false
+    }
+
+    /// Nothing has nodes decline offers in a build without the harness, so nothing ends.
+    pub(in crate::runtime) async fn state_replica_offer_declines_ended(&self) {
+        std::future::pending::<()>().await;
     }
 
     pub(in crate::runtime) fn wasm_checkpoint_storage_fails(&self) -> bool {
@@ -223,6 +228,10 @@ impl ConfiguredFaultInjection {
     }
 
     pub(in crate::runtime) fn state_replica_installation_fails(&self) -> bool {
+        false
+    }
+
+    pub(in crate::runtime) fn replicated_branch_lists_are_kept(&self) -> bool {
         false
     }
 

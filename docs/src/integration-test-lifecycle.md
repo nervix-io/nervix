@@ -1540,7 +1540,7 @@ almost no margin when the first scan precedes the branch's expiry and the next s
 Focused TTL scenarios configure the existing branch expiration scan override to 100 milliseconds
 before cluster startup, keeping the declared TTL and the absence assertions intact. The stateful
 inferencer TTL outline uses this cadence on one and three nodes and still requires both returning
-branches to start from `INITIAL` after their relay presence and retained state have disappeared.
+branches to start from `INITIALIZE` after their relay presence and retained state have disappeared.
 
 Two kinds of deadline meet in every scenario.
 

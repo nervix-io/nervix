@@ -45,6 +45,7 @@ use crate::runtime_schema::RuntimeValue;
 
 mod columns;
 mod session;
+mod session_memory;
 mod session_options;
 mod stateful;
 pub(super) use session::{
@@ -991,8 +992,8 @@ mod tests {
     use nervix_crypto::provider::ModuleMode;
     use nervix_execution::{Executor, MemoryClass};
     use nervix_models::{
-        InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
-        InferencerTensorRepresentation, InferencerTensorSchema, ParseAsType,
+        InferencerTensorDimension, InferencerTensorElementType, InferencerTensorRepresentation,
+        InferencerTensorSchema, ParseAsType,
     };
     use nonzero_ext::nonzero;
     use ordered_float::OrderedFloat;
@@ -1545,7 +1546,7 @@ mod tests {
 
     #[test]
     fn inferencer_inputs_reject_tensor_names_that_are_not_fields() {
-        let mapping = InferencerTensorMapping {
+        let mapping = crate::registry::InferencerMessageInputPlan {
             tensor: "not a field".to_string(),
             schema: dense(Vec::new()),
             expression: expression("input.score"),

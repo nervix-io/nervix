@@ -295,33 +295,39 @@ not observe these separate host processes.
 
 Typed inspection parity for Python, Ruby and JVM runs in
 `tests/features/runtime/native_binding_inspection.feature`: one and three nodes per host, empty
-and refused reads, two sensitive branches through `LIMIT 1`/`AFTER`, complete counts, unit/origin
-metadata, schemas and read-only frames retained after the originating session and outcomes end.
-The same host probes read `DESCRIBE LICENSE` as a cluster-license page with two typed rows and
-no branches. Its domain and model name are absent, its entity kind is `LICENSE`, and its
-`summary`, `capabilities` and `transitions` sections use the same Row sections. The conformance
-clusters run under the free policy and commit no licensing transition, so the two rows are the
-summary row and the row of the catalog's one capability. Each probe reports the three sections'
-columns in order, one typed and nullable or required column per fact, and the scenario states them
-once for every host: an empty `transitions` section keeps its schema, with each quota as a kind and
-a nullable bound and the acknowledgement as a boolean. The Python probe also checks that its one
-unit lists exactly those three sections in that order, and that `transitions` carries no frames
-and omits no rows. Go, Node.js and Bun decode the typed entity
-union in the shared corpus, including a cluster-license `NotReady` refusal.
+and refused reads (`NOT_MATERIALIZED` and `UNKNOWN_TABLE` with refusal detail), two sensitive
+branches read as a flat `StateTablePage` through `SHOW RELAY … MATERIALIZED STATE record` with
+`LIMIT 1`/`AFTER` and `WHERE` filtering, typed `Partition`/`Branch`/`State` column scopes,
+schemas and read-only frames retained after the originating session and outcomes end.
+The same host probes read `DESCRIBE LICENSE` as a cluster-license `StateInspectionPage` on the
+same `StateInspection` envelope with typed rows and no branches. Its domain and model name are
+absent, its entity kind is `LICENSE`, and its `summary`, `capabilities` and `transitions`
+sections use the same Row sections. Each probe reports the three sections' columns in order, one
+typed and nullable or required column per fact, and the scenario states them once for every host:
+an empty `transitions` section keeps its schema, with each quota as a kind and a nullable bound
+and the acknowledgement as a boolean. The Python probe also checks that its one unit lists
+exactly those three sections in that order, and that `transitions` carries no frames and omits no
+rows. Go, Node.js and Bun decode the typed entity union, `StateTablePage` with scoped columns,
+`StateInspectionPage`, and `StateInspectionRefusal` (with optional detail, including
+`UNKNOWN_TABLE` and a cluster-license `NotReady` refusal) in the shared corpus.
 It is part of `just test-client-conformance` and has the focused
 `just test-native-binding-inspection` runner. The host suites register
 `test_inspection_metadata_and_verified_frames_survive_their_parents` (pytest/minitest) and
 `inspectionMetadataAndVerifiedFramesSurviveTheirParents` (JUnit); the corresponding host guides
-include their `inspection` anchors. Those tests read license facts by column name and type, as an
-application does: a string, an unsigned integer, a datetime and a boolean. The C contract's
-`test_inspection_retains_typed_state_after_its_outcome_is_released`, which C++ runs too, reads
-`licensing_time` as a datetime and `acknowledged` as a boolean. Native owner tests additionally
-check u64 boundaries, all refusal variants, exact complete JSON/frame bytes and independent schema
-and slice lifetimes.
+include their `inspection` anchors. Those tests read both `SHOW RELAY … MATERIALIZED STATE record`
+flat tables (including `WHERE` filtering and scoped columns) and `DESCRIBE LICENSE` facts by
+column name and type, as an application does: a string, an unsigned integer, a datetime and a
+boolean. The C contract's `test_inspection_retains_typed_state_after_its_outcome_is_released`,
+which C++ runs too, reads the flat state table and `DESCRIBE LICENSE` (`licensing_time` as a
+datetime and `acknowledged` as a boolean). Native owner tests additionally check u64 boundaries,
+all refusal variants and detail text, `StateTablePage` column scopes, exact complete JSON/frame
+bytes and independent schema and slice lifetimes.
 The shared host property `client-host-inspection-views` is registered for 64 cases with 32-byte
-inputs; it does not add a wire format or synchronization owner.
-`client-python-inspection-enums` separately registers the new bidirectional enum conversions
-for 32 cases with 8-byte inputs; deterministic vocabulary checks name every canonical code.
+inputs covering `StateTablePage`, `StateInspectionPage`, and `StateInspectionRefusal` with
+detail; it does not add a wire format or synchronization owner.
+`client-python-inspection-enums` separately registers the bidirectional enum conversions
+(including `InspectionColumnScope` and the state-table refusal codes) for 32 cases with 8-byte
+inputs; deterministic vocabulary checks name every canonical code.
 
 ## Drop and stop reports
 

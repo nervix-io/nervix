@@ -127,10 +127,10 @@ public final class CommandReportTests {
 
     private static long heldRows(Nervix.Session owner, String reorderer) {
         try (var cancel = deadline();
-                var outcome = owner.command("SHOW REORDERER " + reorderer + " STATE FOR UNPARAMETRIZED FORMAT JSON;", cancel);
-                var inspection = outcome.stateInspection()) {
-            var counts = inspection == null ? null : inspection.counts();
-            return counts == null ? 0 : counts.rows();
+                var outcome = owner.command("SHOW REORDERER " + reorderer + " STATE pending FORMAT JSON;", cancel);
+                var inspection = outcome.stateInspection();
+                var table = inspection == null ? null : inspection.table()) {
+            return table == null ? 0 : table.rows();
         }
     }
 }

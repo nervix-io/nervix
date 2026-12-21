@@ -40,7 +40,10 @@ use super::super::{
     subscription::SessionSubscriptions,
     test_fixtures::{TestService, build_test_service, named, test_execution_reference},
 };
-use crate::{registry::Registry, runtime::EntityGateLease};
+use crate::{
+    registry::{RecordCarriers, Registry},
+    runtime::EntityGateLease,
+};
 
 /// How long a test waits for a step the service takes on its own, on a loaded machine.
 const SERVICE_STEP: Duration = Duration::from_secs(60);
@@ -514,6 +517,7 @@ async fn a_dropped_coordinator_settles_its_proposed_move_before_it_releases_the_
                 participants: EntityGateParticipants::AvailableAmong(
                     &std::collections::BTreeSet::from([local]),
                 ),
+                carriers: &RecordCarriers::default(),
             },
             Instant::now() + SERVICE_STEP,
             None,
@@ -574,6 +578,7 @@ async fn a_gate_whose_move_may_be_recorded_is_released_only_once_that_is_settled
                 participants: EntityGateParticipants::AvailableAmong(
                     &std::collections::BTreeSet::from([local]),
                 ),
+                carriers: &RecordCarriers::default(),
             },
             Instant::now() + SERVICE_STEP,
             None,

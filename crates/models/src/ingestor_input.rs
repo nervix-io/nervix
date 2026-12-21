@@ -54,6 +54,20 @@ pub struct TransportIngestorInput {
 }
 
 impl IngestorInput {
+    /// Whether `codec` decodes this input's payloads value by value as they arrive. A codec that
+    /// can does, except for a polled request whose arms test each answer's body: they need all of
+    /// it before any of it is decoded.
+    pub fn decodes_value_by_value(&self, codec: &crate::CreateCodec) -> bool {
+        if let Self::Transport(TransportIngestorInput {
+            source: crate::IngestorEntity::Http(crate::HttpIngestor::Request(polled)),
+            ..
+        }) = self
+        {
+            return polled.body_reading(codec).is_value_by_value();
+        }
+        codec.wire_format.decodes_value_by_value()
+    }
+
     /// The units declared by an instance-capable ingestor; a client or single transport has none.
     pub fn instances(&self) -> Option<crate::IngestorInstances> {
         match self {
@@ -177,6 +191,15 @@ impl IngestorInput {
     pub fn unmet_delivery(&self) -> Option<crate::UnmetDeliveryRequirement> {
         match self {
             Self::Transport(input) => input.source.unmet_delivery(),
+            Self::Client(_) => None,
+        }
+    }
+
+    /// The requirement of a transport's instancing form its statement leaves unmet, as its entity
+    /// declares the form. A client ingestor runs as one ingestor and writes no form.
+    pub fn unmet_instancing(&self) -> Option<crate::UnmetInstancingRequirement> {
+        match self {
+            Self::Transport(input) => input.source.unmet_instancing(),
             Self::Client(_) => None,
         }
     }

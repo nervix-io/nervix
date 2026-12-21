@@ -94,7 +94,7 @@ CREATE SCHEMA attempt (
   [duration literal](filter-map-functions.md#duration-literals), such as `30s`, `250ms` or `1h 30m`,
   and unary minus makes it negative, `-30s`. The same literal binds a `DURATION` branch key field in
   a subscription or a `DESCRIBE RELAY`, `WHERE (window = 5m)`, and names one in a
-  [state read](state-inspection.md#selecting-branches), `FOR BRANCH KEY { window = 5m }`. Every unit
+  [state read](state-inspection.md#filtering-with-where-and-direct-lookups), `WHERE branch.window = 5m`. Every unit
   has a fixed length and a day is 24 hours, so no literal, duration function or codec counts months
   or years.
 - **Reading one.** Text, the CLI, the web console and the JSON text of a row show a duration as its
@@ -375,6 +375,36 @@ Kafka offsets and the counters behind a node's metrics survive a schema change o
 Persisted schema-bound state is keyed by the fingerprint of the schemas it was written under, so a
 stale layout is never restored as the new type. Relay subscriptions closed by the rebuild report
 that they must be recreated against the current schema.
+
+An inferencer's [carried state](processors.md#carried-state) is laid out by the schema its
+`STATE SCHEMA` names, so an alteration of that schema is validated against the inferencer's
+`INITIALIZE`, `SAVE` and `state.<field>` bindings and starts every branch from `INITIALIZE`. An
+alteration that adds, drops or renames a state field changes what the declaration must cover, so
+alter the schema and recreate the inferencer in one transaction:
+
+```plexus
+BEGIN;
+ALTER SCHEMA running_state RENAME FIELD total TO sum;
+DROP INFERENCER running_total;
+CREATE INFERENCER running_total
+  FROM features
+  USING RESOURCE scoring VERSION 1
+  FILE 'running_sum.onnx'
+  WORKING MEMORY RELEASED
+  INPUTS {
+    'features' DENSE TENSOR<F32>[2] = input.features,
+    'state_in' DENSE TENSOR<F32>[2] = state.sum
+  }
+  STATE SCHEMA running_state
+    INITIALIZE { sum = ZEROS }
+    SAVE { sum = 'state_out' DENSE TENSOR<F32>[2] }
+  OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
+  PARAMETRIZED BY by_tenant
+  TO scores SET score = score FLUSH IMMEDIATE;
+COMMIT;
+```
+
+`DROP SCHEMA` is refused while an inferencer names the schema for its state.
 
 ## Codecs
 

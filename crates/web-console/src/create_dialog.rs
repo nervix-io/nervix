@@ -32,10 +32,8 @@ use nervix_client_wire::{
     ChoiceValue, DomainPaceChoice,
 };
 use nervix_models::{
-    CanonicalPlexusError, CreateDomain, CreateResource, CreateStatement, CreateSubscription,
-    CreateUser, DomainClockPeriod, DomainClockSkew, DomainConfig, DomainName, DomainPace,
-    IngestorName, Model, ModelKind, ModelName, RelayName, RequestedResourceVersion, ResourceName,
-    Statement, SubscriptionName, UserName,
+    CanonicalPlexusError, CreateStatement, CreateSubscription, DomainName, IngestorName, Model,
+    ModelKind, ModelName, RelayName, RequestedResourceVersion, Statement, SubscriptionName,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_recovery::Discarded as _;
@@ -56,6 +54,7 @@ mod creation_family;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod creation_matrix_tests;
+mod domain_draft;
 mod emitter_choices;
 mod emitter_construction_editor;
 mod emitter_destination_draft;
@@ -136,6 +135,7 @@ mod relay_editor;
 mod render_stack_tests;
 mod resource_binding_draft;
 mod resource_binding_editor;
+mod resource_draft;
 mod resource_pin_draft;
 mod response_arms;
 mod schema_draft;
@@ -146,6 +146,7 @@ mod subscription_draft;
 mod subscription_editor;
 mod udf_draft;
 mod udf_editor;
+mod user_draft;
 mod vhost_draft;
 mod vhost_editor;
 #[cfg(test)]
@@ -163,6 +164,7 @@ use client_editor::ClientEditor;
 use codec_draft::{CodecDraft, CodecDraftError, CodecFormatDraft, CodecFormatKind};
 use codec_editor::CodecEditor;
 pub(crate) use creation_family::CreateKind;
+use domain_draft::DomainDraft;
 use emitter_draft::{EmitterDraft, EmitterDraftError};
 use emitter_editor::EmitterEditor;
 use endpoint_draft::{EndpointDraft, EndpointDraftError};
@@ -187,6 +189,7 @@ use processor_draft::{ProcessorDraft, ProcessorDraftError, ProcessorFamily};
 use processor_editor::ProcessorEditor;
 use relay_draft::{RelayDraft, RelayDraftError};
 use relay_editor::RelayEditor;
+use resource_draft::ResourceDraft;
 use schema_draft::{SchemaDraftError, StructuredDrafts, WireFormat};
 use schema_editor::{ParametrizerEditor, SchemaEditor, WireSchemaEditor};
 use signaling_draft::{SignalingDraft, SignalingDraftError, SignalingFormatDraft};
@@ -195,6 +198,7 @@ use subscription_draft::{SubscriptionDraft, SubscriptionDraftError};
 use subscription_editor::SubscriptionEditor;
 use udf_draft::{UdfDraft, UdfDraftError};
 use udf_editor::UdfEditor;
+use user_draft::UserDraft;
 use vhost_draft::{VhostDraft, VhostDraftError};
 use vhost_editor::VhostEditor;
 
@@ -286,6 +290,12 @@ pub(crate) enum ChoiceControl {
     ProcessorResourceVersion,
     /// Inserts a live input field into the inferencer `INPUTS` mapping being edited.
     InferencerInputField,
+    /// The internal schema an inferencer's `STATE SCHEMA` names.
+    InferencerStateSchema,
+    /// Lists a field of the inferencer's state schema in its carried state.
+    InferencerStateField,
+    /// The field of the state schema the inferencer `INPUTS` mapping being edited reads whole.
+    InferencerInputStateField,
     /// Inserts a field of the branch's key into the last output assignment.
     ProcessorBranchKeyField,
     /// Inserts a WASM guest's output field, aligned to the route's relay, into the last output
@@ -365,6 +375,9 @@ impl ChoiceControl {
             | Self::ProcessorResource
             | Self::ProcessorResourceVersion
             | Self::InferencerInputField
+            | Self::InferencerStateSchema
+            | Self::InferencerStateField
+            | Self::InferencerInputStateField
             | Self::ProcessorBranchKeyField
             | Self::WasmGuestField => CreateKind::Model(ModelKind::Junction),
         }
@@ -491,6 +504,9 @@ struct ChoiceControls {
     processor_resource: ChoiceControlSignals,
     processor_resource_version: ChoiceControlSignals,
     inferencer_input_field: ChoiceControlSignals,
+    inferencer_state_schema: ChoiceControlSignals,
+    inferencer_state_field: ChoiceControlSignals,
+    inferencer_input_state_field: ChoiceControlSignals,
     processor_branch_key_field: ChoiceControlSignals,
     wasm_guest_field: ChoiceControlSignals,
 }
@@ -570,6 +586,9 @@ impl ChoiceControls {
             processor_resource: ChoiceControlSignals::new(),
             processor_resource_version: ChoiceControlSignals::new(),
             inferencer_input_field: ChoiceControlSignals::new(),
+            inferencer_state_schema: ChoiceControlSignals::new(),
+            inferencer_state_field: ChoiceControlSignals::new(),
+            inferencer_input_state_field: ChoiceControlSignals::new(),
             processor_branch_key_field: ChoiceControlSignals::new(),
             wasm_guest_field: ChoiceControlSignals::new(),
         }
@@ -649,6 +668,9 @@ impl ChoiceControls {
             ChoiceControl::ProcessorResource => self.processor_resource,
             ChoiceControl::ProcessorResourceVersion => self.processor_resource_version,
             ChoiceControl::InferencerInputField => self.inferencer_input_field,
+            ChoiceControl::InferencerStateSchema => self.inferencer_state_schema,
+            ChoiceControl::InferencerStateField => self.inferencer_state_field,
+            ChoiceControl::InferencerInputStateField => self.inferencer_input_state_field,
             ChoiceControl::ProcessorBranchKeyField => self.processor_branch_key_field,
             ChoiceControl::WasmGuestField => self.wasm_guest_field,
         }
@@ -745,164 +767,6 @@ impl CreateProgress {
                 | Self::QueuedTransaction { .. }
                 | Self::Completed
         )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DomainDraft {
-    name: String,
-    if_not_exists: bool,
-    pace: DomainPaceChoice,
-    period: String,
-    skew: String,
-}
-
-impl Default for DomainDraft {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            if_not_exists: false,
-            pace: DomainPaceChoice::Unpaced,
-            period: "1s".to_string(),
-            skew: "0s".to_string(),
-        }
-    }
-}
-
-impl DomainDraft {
-    fn submission(
-        &self,
-        labels: nervix_models::EntityLabels,
-    ) -> error_stack::Result<CreateSubmission, CreateDraftError> {
-        let name = DomainName::parse(self.name.trim())
-            .map_err(|cause| cause.change_context(CreateDraftError::DomainName))?;
-        let pace = match self.pace {
-            DomainPaceChoice::Unpaced => DomainPace::Unpaced,
-            DomainPaceChoice::Paced => DomainPace::Paced {
-                period: self
-                    .period
-                    .trim()
-                    .parse::<DomainClockPeriod>()
-                    .map_err(|_| Report::new(CreateDraftError::Period))?,
-                skew: self
-                    .skew
-                    .trim()
-                    .parse::<DomainClockSkew>()
-                    .map_err(|_| Report::new(CreateDraftError::Skew))?,
-            },
-        };
-        let statement = Statement::CreateDomain(CreateStatement::new(
-            CreateDomain {
-                labels,
-                id: name.clone(),
-                config: DomainConfig { pace },
-            },
-            self.if_not_exists,
-        ));
-        let query = statement
-            .to_canonical_plexus()
-            .change_context(CreateDraftError::CanonicalPlexus)?;
-        Ok(CreateSubmission {
-            kind: CreateKind::Domain,
-            presentation: query.clone(),
-            dispatch: CreateDispatch::Command(CommandDispatch {
-                query,
-                domain: None,
-                resource: None,
-                created_domain: Some(name),
-            }),
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct UserDraft {
-    name: String,
-    password: String,
-    if_not_exists: bool,
-}
-
-impl UserDraft {
-    /// The submitted statement carries the password; its presentation masks it, so the cleartext
-    /// never reaches the preview or the terminal.
-    fn submission(
-        &self,
-        labels: nervix_models::EntityLabels,
-    ) -> error_stack::Result<CreateSubmission, CreateDraftError> {
-        let name = UserName::parse(self.name.trim())
-            .map_err(|cause| cause.change_context(CreateDraftError::UserName))?;
-        if self.password.is_empty() {
-            return Err(Report::new(CreateDraftError::PasswordRequired));
-        }
-        let statement = Statement::CreateUser(CreateStatement::new(
-            CreateUser {
-                labels: labels.clone(),
-                name: name.clone(),
-                password: self.password.clone(),
-            },
-            self.if_not_exists,
-        ));
-        let presentation_statement = Statement::CreateUser(CreateStatement::new(
-            CreateUser {
-                labels,
-                name,
-                password: "********".to_string(),
-            },
-            self.if_not_exists,
-        ));
-        Ok(CreateSubmission {
-            kind: CreateKind::User,
-            presentation: presentation_statement
-                .to_canonical_plexus()
-                .change_context(CreateDraftError::CanonicalPlexus)?,
-            dispatch: CreateDispatch::Command(CommandDispatch {
-                query: statement
-                    .to_canonical_plexus()
-                    .change_context(CreateDraftError::CanonicalPlexus)?,
-                domain: None,
-                resource: None,
-                created_domain: None,
-            }),
-        })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct ResourceDraft {
-    name: String,
-    if_not_exists: bool,
-}
-
-impl ResourceDraft {
-    fn submission(
-        &self,
-        captured_domain: Option<DomainName>,
-        labels: nervix_models::EntityLabels,
-    ) -> error_stack::Result<CreateSubmission, CreateDraftError> {
-        let scope =
-            captured_domain.ok_or_else(|| Report::new(CreateDraftError::ResourceDomainRequired))?;
-        let name = ResourceName::parse(self.name.trim())
-            .map_err(|cause| cause.change_context(CreateDraftError::ResourceName))?;
-        let statement = Statement::CreateResource(CreateStatement::new(
-            CreateResource {
-                labels,
-                identifier: name.clone(),
-            },
-            self.if_not_exists,
-        ));
-        let query = statement
-            .to_canonical_plexus()
-            .change_context(CreateDraftError::CanonicalPlexus)?;
-        Ok(CreateSubmission {
-            kind: CreateKind::Resource,
-            presentation: query.clone(),
-            dispatch: CreateDispatch::Command(CommandDispatch {
-                query,
-                domain: Some(scope),
-                resource: Some(name.to_string()),
-                created_domain: None,
-            }),
-        })
     }
 }
 
@@ -1992,6 +1856,9 @@ impl CreateSignals {
             | ChoiceControl::ProcessorResource
             | ChoiceControl::ProcessorResourceVersion
             | ChoiceControl::InferencerInputField
+            | ChoiceControl::InferencerStateSchema
+            | ChoiceControl::InferencerStateField
+            | ChoiceControl::InferencerInputStateField
             | ChoiceControl::ProcessorBranchKeyField
             | ChoiceControl::WasmGuestField => self.processor_choice_query(control),
         }

@@ -95,9 +95,9 @@ module RubySuite
         builder.fixed(0, 0, [1, 2].pack('L2'))
         writing.submit(builder.finish, cancel: RubySuite.deadline)
         RubySuite.wait_until('the reorderer did not hold both rows') do
-          state = execute("SHOW REORDERER #{reorderer} STATE FOR UNPARAMETRIZED FORMAT JSON;", owner)
-          counts = state.state_inspection&.counts
-          !counts.nil? && counts.rows == 2
+          state = execute("SHOW REORDERER #{reorderer} STATE pending FORMAT JSON;", owner)
+          table = state.state_inspection&.table
+          !table.nil? && table.rows == 2
         end
         yield reorderer, ordered
       ensure

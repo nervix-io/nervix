@@ -15,27 +15,29 @@ Feature: Bounded typed materialized relay inspection
       """
     And these Plexus commands are executed through the client on node "node-1"
       """
-      SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
       """
     Then the last command output is a JSON document where
       """
       /entity/name = "events"
-      /counts/rows = 0
+      /table = "record"
+      /rows = 0
       """
     And the last typed state inspection is empty
     When the CLI successfully executes this JSON inspection
       """
-      SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
       """
     Then the last command output is a JSON document where
       """
       /entity/name = "events"
-      /counts/rows = 0
-      /outcome = "page"
+      /table = "record"
+      /rows = 0
+      /outcome = "table"
       """
     When the CLI refuses this JSON inspection
       """
-      SHOW RELAY absent MATERIALIZED STATE FORMAT JSON;
+      SHOW RELAY absent MATERIALIZED STATE record FORMAT JSON;
       """
     Then the last command output is a JSON document where
       """
@@ -210,17 +212,17 @@ Feature: Bounded typed materialized relay inspection
     Given client "reader" is connected to node "node-1"
     When client "reader" submits this Plexus command request
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record FORMAT JSON;
       """
     Then the typed inspection refuses the read with "reply_too_large"
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection has 1 returned rows and 64 complete rows
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES FORMAT TEXT;
+      SHOW RELAY events MATERIALIZED STATE record FORMAT TEXT;
       """
     Then the last typed inspection has 64 returned rows and 64 complete rows
 
@@ -292,7 +294,7 @@ Feature: Bounded typed materialized relay inspection
     Given client "reader" is connected to node "node-1"
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT JSON;
       """
     Then the last typed inspection has 2 returned rows and 2 complete rows
     And the last state page reports private bytes and shared input
@@ -306,7 +308,7 @@ Feature: Bounded typed materialized relay inspection
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection has 1 returned rows and 2 complete rows
     And the typed inspection used its unit owner and a remote page when the cluster permits it
@@ -324,7 +326,7 @@ Feature: Bounded typed materialized relay inspection
     And the inspection continuation is saved with its complete counts and rows
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR BRANCH KEY { tenant = 'beta-private' } LIMIT 1 FORMAT TEXT;
+      SHOW RELAY events MATERIALIZED STATE record WHERE branch.tenant = 'beta-private' LIMIT 1 FORMAT TEXT;
       """
     Then the last typed inspection has 1 returned rows and 1 complete rows
     And the last inspection TEXT uses its typed rows after the owner header
@@ -337,7 +339,7 @@ Feature: Bounded typed materialized relay inspection
     And the completed inspection has exactly 2 distinct rows with unchanged complete counts
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
       """
     Then the inspection continuation is saved with its complete counts and rows
     When http payload is posted to node "node-1" with host "typed-state-{{test_id}}.example.com" path "/events"
@@ -357,24 +359,24 @@ Feature: Bounded typed materialized relay inspection
     Then the typed inspection refuses the read with "stale_continuation"
     When client "reader" submits this Plexus command request
       """
-      SHOW RELAY plain MATERIALIZED STATE FORMAT JSON;
+      SHOW RELAY plain MATERIALIZED STATE record FORMAT JSON;
       """
     Then the typed inspection refuses the read with "not_materialized"
     When client "reader" submits this Plexus command request
       """
-      SHOW RELAY absent MATERIALIZED STATE FORMAT JSON;
+      SHOW RELAY absent MATERIALIZED STATE record FORMAT JSON;
       """
     Then the typed inspection refuses the read with "unknown_entity"
     When client "reader" submits this Plexus command request
       """
-      SHOW RELAY events MATERIALIZED STATE LIMIT 18446744073709551615 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 18446744073709551615 FORMAT JSON;
       """
     Then the typed inspection refuses the read with "invalid_limit"
     When client "reader" submits this Plexus command request
       """
-      SHOW RELAY events MATERIALIZED STATE FOR BRANCH KEY { absent = 'value' } FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record WHERE branch.absent = 'value' FORMAT JSON;
       """
-    Then the typed inspection refuses the read with "invalid_selection"
+    Then the typed inspection refuses the read with "unknown_column"
     When http payload is posted to node "node-1" with host "typed-state-{{test_id}}.example.com" path "/root"
       """
       {"tenant":"root-private","secret":"root-secret","seq":99,"ingested_at_low_watermark":17}
@@ -385,7 +387,7 @@ Feature: Bounded typed materialized relay inspection
       """
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY root_events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;
+      SHOW RELAY root_events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection has 1 returned rows and 1 complete rows
     And the last inspection JSON is the complete typed envelope
@@ -400,7 +402,7 @@ Feature: Bounded typed materialized relay inspection
       """
     And client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT JSON;
       """
     Then the last typed inspection has 2 returned rows and 2 complete rows
     And client "reader" describes relay "events" with the last inspection's exact counts
@@ -451,7 +453,7 @@ Feature: Bounded typed materialized relay inspection
     Given client "reader" is connected to node "node-1"
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT JSON;
       """
     Then the last typed inspection has 2 returned rows and 2 complete rows
     And client "reader" describes relay "events" with the last inspection's exact counts
@@ -465,7 +467,7 @@ Feature: Bounded typed materialized relay inspection
       """
     And client "reader" submits this Plexus command request
       """
-      SHOW RELAY unavailable MATERIALIZED STATE FORMAT JSON;
+      SHOW RELAY unavailable MATERIALIZED STATE record FORMAT JSON;
       """
     Then the typed inspection refuses the read with "owner_unavailable"
     When client "reader" executes these Plexus commands
@@ -572,7 +574,7 @@ Feature: Bounded typed materialized relay inspection
     Given client "reader" is connected to node "node-1"
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT JSON;
       """
     Then the last typed inspection has 2 returned rows and 2 complete rows
     # The reading node keeps room for the page's descriptor, which it reads under twice its few
@@ -582,7 +584,7 @@ Feature: Bounded typed materialized relay inspection
     And bulk memory on the reading node keeps only "3072" bytes free
     And client "reader" begins executing these Plexus commands in the background
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT JSON;
       """
     Then the background Plexus execution is still running after "2s"
     When bulk memory on the reading node is released
@@ -662,11 +664,11 @@ Feature: Bounded typed materialized relay inspection
       """
 
     Examples:
-      | cluster_size | read                                                                       | answer                   |
-      | 1            | SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT TEXT; | "tenant":"beta"          |
-      | 3            | SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT TEXT; | "tenant":"beta"          |
-      | 1            | DESCRIBE RELAY events;                                                     | partition 1: branches: 1 |
-      | 3            | DESCRIBE RELAY events;                                                     | partition 1: branches: 1 |
+      | cluster_size | read                                                             | answer                   |
+      | 1            | SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT TEXT; | "branch.tenant":"beta"   |
+      | 3            | SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT TEXT; | "branch.tenant":"beta"   |
+      | 1            | DESCRIBE RELAY events;                                           | partition 1: branches: 1 |
+      | 3            | DESCRIBE RELAY events;                                           | partition 1: branches: 1 |
 
   @materialized_state_inspection
   Scenario: A materialized page read from another node waits for the owner's bulk memory to hold its first row
@@ -697,7 +699,7 @@ Feature: Bounded typed materialized relay inspection
     Given client "reader" is connected to node "node-1"
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT JSON;
       """
     Then the last typed inspection has 2 returned rows and 2 complete rows
     # The owner keeps room for the page's descriptor, but not for encoding its first row, which
@@ -708,7 +710,7 @@ Feature: Bounded typed materialized relay inspection
     Then client "reader" describes relay "events" with the last inspection's exact counts
     When client "reader" begins executing these Plexus commands in the background
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 2 FORMAT JSON;
       """
     Then the background Plexus execution is still running after "2s"
     # Once the memory is released, the owner's page runs again within the share its first row

@@ -16,19 +16,21 @@
 use ahash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_jaq::StatefulJaqProgram;
+use nervix_jaq::{CompiledJaqProgram, StatefulJaqProgram};
 use nervix_models::{
     Assignment, AssignmentTarget, ClientConfigBlock, ClientConfigEntity, ClientConfigEntry,
     ClientDeadline, ClientIngestMode, CodecBatchContainer, CreateClientHttp, CreateCodec,
     CreateEmitter, CreateIngestor, CreateSchema, CreateSignalingProtocol, DomainName,
     EmitterEntity, EmitterEntityModel, EmitterEnvelope, EndpointName, EnvelopeClauseForm,
-    EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FieldScope, HttpBodyMode,
-    HttpEmitter, HttpMethod, HttpOrigin, IcebergCatalogProperties, IcebergStorageBackend,
-    IcebergTableEmitter, IngestTimestampSource, IngestorEntity, IngestorInput,
-    IngestorMetadataType, LiteralHeaderWrite, Model, ModelIndex, ModelKind, ModelName, NodeRef,
-    OtelEmitter, OtelMappings, OtelMetricKind, OtelMetricsEmitter, ParseAsType, ProcessorOutput,
-    PropertyType, RelayName, RouteConstruction, SQS_DELAY_MAXIMUM, SchemaField, SchemaName,
-    SignalingWireFormat, SqsEmitter, SqsQueueEmitter, SqsQueueName, VhostName, parse_duration_text,
+    EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FieldScope,
+    HTTP_BODY_CODE_CLAUSE, HTTP_BODY_CONDITION_CLAUSE, HttpBodyMode, HttpEmitter, HttpMethod,
+    HttpOrigin, HttpRequestIngestor, HttpResponseReader, HttpResponseRules,
+    IcebergCatalogProperties, IcebergStorageBackend, IcebergTableEmitter, IngestTimestampSource,
+    IngestorEntity, IngestorInput, IngestorMetadataType, LiteralHeaderWrite, Model, ModelIndex,
+    ModelKind, ModelName, NodeRef, OtelEmitter, OtelMappings, OtelMetricKind, OtelMetricsEmitter,
+    ParseAsType, ProcessorOutput, PropertyType, RelayName, RouteConstruction, SQS_DELAY_MAXIMUM,
+    SchemaField, SchemaName, SignalingWireFormat, SqsEmitter, SqsQueueEmitter, SqsQueueName,
+    VhostName, parse_duration_text,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -113,22 +115,6 @@ pub(in crate::registry) fn validate_ingestor_source(
                 ingestor: identifier.clone(),
             }
         })?;
-    }
-    if let Some(nervix_models::IngestorEntity::Pulsar(nervix_models::PulsarIngestor::Topic(source))) =
-        ingestor.input.transport_entity()
-        && !source.instances_fit_subscription()
-    {
-        return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
-            domain: domain.clone(),
-            node: nervix_models::NodeRef::new(
-                nervix_models::ModelKind::Ingestor,
-                identifier.clone(),
-            ),
-            issue: ConnectorDeclarationIssue::PulsarSingleConsumerType {
-                kind: source.subscription.kind,
-                instances: source.instances,
-            },
-        }));
     }
     if let Some(unmet) = ingestor.input.unmet_delivery() {
         return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
@@ -1335,9 +1321,10 @@ pub(in crate::registry) fn validate_http_emitter_client(
     Ok(origin)
 }
 
-/// Holds an HTTP emitter's fixed request head to what every request it sends can carry: its
+/// Holds an HTTP emitter's fixed request head to what every request it sends can carry, its
 /// `METHOD` for the body it selects, its `PATH` on `origin`, the origin of its `client`, and its
-/// `HEADERS`, each client secret read from `client`.
+/// `HEADERS`, each client secret read from `client`; and its `ON RESPONSE` arms to ones that can
+/// judge every answer.
 pub(in crate::registry) fn validate_http_request_head(
     domain: &DomainName,
     identifier: &ModelName,
@@ -1378,12 +1365,82 @@ pub(in crate::registry) fn validate_http_request_head(
             emitter: identifier.clone(),
         }
     })?;
-    request.responses.validate().change_context_lazy(|| {
-        RegistryError::InvalidHttpEmitterResponseArms {
+    request
+        .responses
+        .validate(HttpResponseReader::Emitter)
+        .change_context_lazy(|| RegistryError::InvalidHttpEmitterResponseArms {
             domain: domain.clone(),
             emitter: identifier.clone(),
+        })?;
+    ensure_response_programs_compile(&request.responses, |clause, arm| {
+        RegistryError::InvalidHttpEmitterResponseProgram {
+            domain: domain.clone(),
+            emitter: identifier.clone(),
+            clause,
+            arm,
+        }
+    })
+}
+
+/// Holds a polled request to what its `client` can send, its arms can judge and `codec` can read of
+/// its answers. It is checked against the client and codec the ingestor reads through now, so
+/// changing either is refused too when it leaves the pair unable to read its answers.
+pub(in crate::registry) fn ensure_http_poll_is_valid(
+    domain: &DomainName,
+    identifier: &ModelName,
+    polled: &HttpRequestIngestor,
+    client: &CreateClientHttp,
+    codec: &CreateCodec,
+) -> Result<(), Report<RegistryError>> {
+    polled.validate_headers(client).change_context_lazy(|| {
+        RegistryError::InvalidHttpRequestHeaders {
+            domain: domain.clone(),
+            ingestor: identifier.clone(),
         }
     })?;
+    polled
+        .responses
+        .validate(HttpResponseReader::PollingIngestor)
+        .change_context_lazy(|| RegistryError::InvalidHttpIngestorResponseArms {
+            domain: domain.clone(),
+            ingestor: identifier.clone(),
+        })?;
+    ensure_response_programs_compile(&polled.responses, |clause, arm| {
+        RegistryError::InvalidHttpIngestorResponseProgram {
+            domain: domain.clone(),
+            ingestor: identifier.clone(),
+            clause,
+            arm,
+        }
+    })?;
+    polled
+        .validate_answer_reading(client, codec)
+        .change_context_lazy(|| RegistryError::InvalidHttpRequestAnswers {
+            domain: domain.clone(),
+            ingestor: identifier.clone(),
+        })
+}
+
+/// Compiles every JAQ program `responses` writes, so that none reaches a node that cannot run it.
+/// `refusal` names the clause that writes a program that does not compile and its arm, counted from
+/// 1 as the statement writes them.
+fn ensure_response_programs_compile(
+    responses: &HttpResponseRules,
+    refusal: impl Fn(&'static str, usize) -> RegistryError,
+) -> Result<(), Report<RegistryError>> {
+    for (index, arm) in responses.arms.iter().enumerate() {
+        let Some(condition) = &arm.condition else {
+            continue;
+        };
+        let mut programs = vec![(HTTP_BODY_CONDITION_CLAUSE, &condition.matcher)];
+        if let Some(code) = &condition.code {
+            programs.push((HTTP_BODY_CODE_CLAUSE, code));
+        }
+        for (clause, program) in programs {
+            CompiledJaqProgram::compile(program)
+                .change_context_lazy(|| refusal(clause, index + 1))?;
+        }
+    }
     Ok(())
 }
 
@@ -1686,7 +1743,7 @@ fn refuse_undeclared_payload_reads(
         let Some(codec_model) = models.configured::<CreateCodec>(ModelName::from(codec)) else {
             continue;
         };
-        if !declared.offers_with(fact, codec_model.wire_format.decodes_value_by_value()) {
+        if !declared.offers_with(fact, input.decodes_value_by_value(codec_model)) {
             return Err(Report::new(RegistryError::WithheldIngestorPayload {
                 domain: domain.clone(),
                 ingestor: identifier.clone(),
@@ -2243,10 +2300,6 @@ pub(in crate::registry) fn validate_iceberg_client_pairing(
 #[cfg(test)]
 #[path = "connector_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "connector_pulsar_tests.rs"]
-mod pulsar_tests;
 
 #[cfg(test)]
 #[path = "connector_lost_in_flight_tests.rs"]

@@ -21,10 +21,11 @@ use nervix_models::{
     EmitterEntityCapabilities, EmitterEntityKind, EmitterInstancingCapability,
     EmitterReferenceKind, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
     HeaderModel, IngestorDrive, IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy,
-    IngestorReferenceKind, LocatorDeclaration, LocatorName, LostInFlightAction,
-    LostInFlightDeclaration, LostInFlightTransports, OmittedDeadline, OptionDeclaration,
-    OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch,
-    RateLimitDeclaration, RateLimitHandling, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
+    IngestorInstances, IngestorInstancingCapability, IngestorReferenceKind, LocatorDeclaration,
+    LocatorName, LostInFlightAction, LostInFlightDeclaration, LostInFlightTransports,
+    OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence, OptionValue, OtelEmitterEntity,
+    OtelValueField, PollIntakeBatch, RateLimitDeclaration, RateLimitHandling, SYSLOG_FRAME_LIMITS,
+    SyslogEmitterEntity, WaitBound,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;
@@ -103,6 +104,9 @@ fn option_value(value: OptionValue) -> String {
         OptionValue::Clause => "composed clause".to_owned(),
         OptionValue::Size => "byte size".to_owned(),
         OptionValue::ResponseArms => "ordered status arms ending with ANY".to_owned(),
+        OptionValue::ResponseBodyArms => "how a body is read, then ordered arms ending with ANY, \
+                                          some testing the body"
+            .to_owned(),
     }
 }
 
@@ -141,6 +145,32 @@ fn requirements(requirements: &[ChoiceRequirement]) -> String {
         " (requires {})",
         ChoiceRequirement::conjunction(requirements)
     )
+}
+
+/// The choices each instancing form of `instancing` requires, named by its form, such as
+/// ` (PER TRANSPORT PARTITION requires OFFSET BY DOMAIN)`. Empty where no form requires any.
+fn instancing_requirements(instancing: IngestorInstancingCapability) -> String {
+    let forms = [
+        ("a count above one", instancing.competing_requires()),
+        (
+            IngestorInstances::PerTransportPartition.choice(),
+            instancing.requires(IngestorInstances::PerTransportPartition),
+        ),
+    ];
+    let mut phrases = Vec::new();
+    for (form, requires) in forms {
+        if requires.is_empty() {
+            continue;
+        }
+        phrases.push(format!(
+            "{form} requires {}",
+            ChoiceRequirement::conjunction(requires)
+        ));
+    }
+    if phrases.is_empty() {
+        return String::new();
+    }
+    format!(" ({})", phrases.join("; "))
 }
 
 fn ingestor(kind: IngestorEntityKind) -> Value {
@@ -248,9 +278,15 @@ fn ingestor(kind: IngestorEntityKind) -> Value {
         kind.phrase(),
         option_template(declared_options),
     );
+    // Each instancing form names the choices it requires, as a mode does.
+    let instancing = format!(
+        "{}{}",
+        instancing.as_ref(),
+        instancing_requirements(instancing)
+    );
     json!({
         "entity": kind.phrase(), "connector": kind.connector().keyword(), "events": events,
-        "instancing": instancing.as_ref(), "external_partitions": external_partitions,
+        "instancing": instancing, "external_partitions": external_partitions,
         "payload": payload,
         "reference": reference, "client": client, "locator": locators(&declared_locators),
         "options": options,
@@ -377,6 +413,9 @@ fn buffer_bound(bound: BufferBound) -> String {
              refused again"
         }
         BufferOverflow::FailPoll => "when exceeded, fails the poll; the next poll reads again",
+        BufferOverflow::RefuseUnjudged => {
+            "when exceeded, refuses the record or the poll it answers with a limit error"
+        }
         BufferOverflow::OmitPayload => {
             "when exceeded, the error reaches its arms without a payload"
         }

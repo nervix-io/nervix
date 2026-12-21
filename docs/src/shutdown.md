@@ -517,12 +517,25 @@ replication and checkpoints, ownership-handoff coordination, and the interconnec
 handlers. Work admitted before the listeners closed can therefore still take execution snapshots,
 wait on logical deadlines, and reach its emitters.
 
-Nervix repeatedly force-flushes ingestor route buffers, processor collections and route buffers,
+Nervix force-flushes ingestor route buffers, processor collections and route buffers,
 message-error routes, reingestors, and emitters, whatever their `FLUSH EACH` cadence, until nothing
 remains in motion: no relay batch a consumer takes, no runtime-node work item, no emitter buffer
 its next flush publishes, and no publish on the wire. A stopped or extremely slow domain clock
 cannot hold rows out of the save, because the force flush does not wait for a logical cadence to
-come due.
+come due. The save registers with every owner of its domains' work before it looks at them, and
+looks again only when one of them announces that work left (a count fell, a relay handed a batch
+on or a consumer took one, a force flush finished, an ingestor's quiesce changed, an emitter's retry
+began or ended) or that an owner came or went, never on a timer. While a domain holds work in
+motion, the save starts a force-flush generation unless one is running, and another only once work
+moved since it requested the previous one (a count of work fell, a relay took or handed on a batch,
+or work arrived where a flush releases it, which also wakes the save), so a publish on the wire
+costs the save one generation rather than one for every look. Such an arrival counts
+only while a drain observes it, so a save that registers afresh, as a newly applied revision or an
+emitter task that comes or goes makes it, flushes again while a domain holds work. A batch an ingestor's route hands to its branch execution
+stays counted until the root relay holds it, so the save never reads a node as resting while such a
+batch is on its way. Once the work rests, the save waits for every ingestor to finish
+confirming on its transport the positions its graph acknowledged, registered with the count of
+those confirmations, so the last one ending wakes it.
 
 An emitter force flush publishes a partial batch without waiting for either batching limit to be
 filled. Prepared attempts keep their original bytes and source members through the save. A
@@ -633,7 +646,8 @@ stop's teardown stops it: each emitter finishes what its client holds within the
 timeout, every task ends, and every placement writes its final checkpoint.
 
 Each scheduled parametrizer partition has a background task that expires idle branches and
-publishes its branch table to follower nodes. After the graph's tasks end, the stop ends this
+publishes its branch table to follower nodes, and the task that offers the partition's registry to
+its replicas as branches are created ends with it. After the graph's tasks end, the stop ends this
 background task and writes the partition registry's last membership and activity order. It does
 this before waiting for the domain's final checkpoint writes. The task cannot keep a stopped node's
 database open, and a restart or promoted replica reads the last completed branch registry.
@@ -848,6 +862,15 @@ where shutdown differs from `DRAIN NODE`, `RELOCATE`, and placement consolidatio
 activate the destination only once every live node has prepared the revision and is ready at it,
 which is their completion barrier and has no stopping node's budget to keep.
 
+The save ended the sessions of the node's ingestors, but a record one of them admitted can rest on
+another node, in an emitter or a junction that keeps it for longer than a move may take. Its
+acknowledgement stays open until that node has finished it, and the ingestor's move waits for that.
+So the leader asks every node that can hold such a record to deliver it, as
+[Control Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines for every move,
+and the other node's cadence never turns the stop into a disruption. The ended session confirms
+nothing on its transport any more, so the node that takes the ingestor over can read the record
+again, as it does any record whose acknowledgement was open when the save ended.
+
 Each participant closes intake and boundary gates, requests a force flush and confirms its
 admission hold. The coordinator asks all participants at once when their part of the hold drains.
 Each participant tracks its own admitted work and keeps flushing it as it moves. It publishes its
@@ -987,10 +1010,10 @@ survivor refused because it had not yet started the consumer the failover gave i
 redelivers that row, and every refused attempt counts as an update (see [Planned Ownership
 Handoffs And Failover](control-plane.md#planned-ownership-handoffs-and-failover)). Inference is
 therefore at least once across failover. A branch the recovered lifecycle
-names, but whose tensors no surviving node holds, starts from its declared `INITIAL` tensors, and
+names, but whose tensors no surviving node holds, starts from its declared `INITIALIZE` record, and
 `SHOW CLUSTER STATUS` reports `state_recovery=reset` with `inferencer:missing_checkpoint`. When no
 surviving node holds the branch lifecycle either, as after losing an owner that had no replica,
-every branch starts from `INITIAL` and the resets name `branch_lifecycle:missing_checkpoint` and
+every branch starts from `INITIALIZE` and the resets name `branch_lifecycle:missing_checkpoint` and
 `inferencer:expired_branch_metadata`. A former owner that returns is fenced by the committed
 schedule and runs none of the recovered branches. A later planned handoff onto it replaces every
 checkpoint it stored for that unit with the ones the handoff carries, so it never resumes from the
@@ -1322,28 +1345,47 @@ A domain's `STOP` ends the domain's tasks through the same teardown, without sto
 drains before it does. Its owner, the leader, commits the domain `stopping`: every node stops the
 domain's intake as a terminating node stops its own, whatever each ingestor's `ON QUIESCE` says,
 while the graph and the domain clock keep running. The owner then drains across the cluster in
-rounds, as a backup cut does: each node that holds work in motion releases it with a force-flush
-generation, and once no node holds any, every node starts the generation that confirms nothing is
-still moving. A node asked for a round before it applied the stop answers with its view and releases
-nothing, starting no generation until it has applied the stop, so the owner asks again. Each of its
-ingestors that still admits holds the drain open in that view, while a node with no intake and
-nothing in motion does not hold it open, even while its installation of the stop waits. A node that
-does not answer a round within the request's deadline holds the domain stopping, as one that holds
-work in motion does, and a request's clause still acts at its time: the owner abandons a round that
-a late node holds when an `ENFORCE AFTER`, a `CANCEL AFTER` or the
-licensing stop's fixed time comes due, acts on it, and drains again from a releasing round. The
+rounds, as a backup cut does, asking every node at once over the [drain
+exchange](./interconnect.md#drain-exchange). First each node holds the release step: it releases
+the work in motion it holds with force-flush generations and announces each new view of the domain,
+until every node's newest view shows none. Every node then starts the generation that confirms
+nothing is still moving, and answers the settling step once that generation completed on it, or as
+soon as it holds work in motion again. The round rests when every settled view is quiet with every
+obligation complete, and no relay of any node admitted a batch between its confirming view and its
+settled one; any other round starts again from the release step. A node holds each step registered
+with every owner of the domain's work, so it looks at the domain again only when work left an owner
+or an owner came or went, never on a timer, and it starts a further generation only once work moved
+since it requested the previous one. A node that holds the release step before it applied the stop
+announces its view and releases nothing, starting no generation until it has applied the stop, which
+it does as soon as it applies the stopping record. Each of its ingestors that still admits holds the
+drain open in that view, while a node with no intake and nothing in motion does not hold it open,
+even while its installation of the stop waits. A node whose question ends without an answer holds
+the domain stopping, as one that holds work in motion does, and is asked again once it can answer: a
+node that left once it is live again, and any other once the run the question reached ended. A node
+the schedule assigns the domain's work holds the stop open while it does not answer, and a node that
+left the cluster holding none of the domain's work drops out of the drain. A request's clause acts at
+its time while the drain goes on: when an `ENFORCE AFTER`, a `CANCEL AFTER` or the licensing stop's
+fixed time comes due, the owner acts on it without starting the drain over. Between its steps only a
+change of the domain's stop record, or of the committed licensing time while the stop has a
+licensing request, wakes the owner, so a command about another domain asks the stopping domain's
+nodes nothing. A write consensus refuses the owner (withdrawing a request whose `CANCEL AFTER`
+acted, ending the stop, or recording its report) is proposed again once its cause can have cleared:
+a quorum confirms the leader's lease again, the log has room again, the stop's record changes, or
+leadership moves, which retires the owner and leaves the stop to the next leader's. The
 drain has no time limit: the domain drain timeout bounds neither it nor the publish attempts on the
 wire it waits for. Work that cannot move on, held by a `REQUIRED WAIT`, an emitter's retry, or a
 reorderer or correlator until its time or its partner, never holds it open, and the rows a window
 retains are state rather than held work. During a stop, an emitter that a generation finds waiting
 for a retry completes the generation at once, and one whose publish fails during a generation hands
-the records to its retry schedule rather than retrying inline. Only then does the owner commit the
+the records to its retry schedule rather than retrying inline. The retry's start announces that its
+records became held work, so the node's question reads the domain again. Only then does the owner commit the
 domain stopped, and each node tears the domain down. The teardown is part of the node's installation
 of the stopped domain, whichever application installs it: the node's own reconciliation, or the
 handler of another node's request, such as a drain-status request. Once begun, it runs to its end
 even when that handler is dropped because its requester's deadline passed.
 
-A completed stop's teardown first lets a publish already on the wire run to its outcome, records
+A completed stop's teardown first lets a publish already on the wire run to its outcome, registered
+with each emitter's count of publishes on the wire so the last one ending wakes it, records
 what it is about to cut, and then ends the domain's tasks with the final snapshot writes described
 above. Each node records its cut while the domain's tasks still run, before it installs the stopped
 domain clock that the same committed revision carries, because a branch that loses its clock ends
@@ -1354,7 +1396,11 @@ generator, reingestor and placement task ends where it is, and each deduplicator
 inferencer and WASM processor branch keeps the last snapshot it took before the stop instead of
 writing what it published since; a window that continues from a running copy after `START` is
 reported as [What Survives](#what-survives) describes. Each node keeps what its teardown cut, by
-entity and kind, until the owner collects it into the stop's report. See [Stopping A
+entity and kind, until the owner collects it into the stop's report. The owner asks every node for
+its report at once over the drain exchange, and a node answers as soon as its teardown ended,
+announced by its record of the cut. A node that left before it answered, or that restarted or never
+ran the domain and so holds no report for that stop, is unreported, and a node that becomes live
+while the owner collects is asked too. See [Stopping A
 Domain](./domains-and-time.md#stopping-a-domain) for the statement, its clauses and its answers.
 
 Generators and reingestors are waited for together. A generator reads its source relay from the
@@ -1609,7 +1655,7 @@ Durability is not uniform across those rows, and the difference is operationally
 Branch-local processor state survives only to its latest publication. A branch task that an enforced
 stop or a forced exit ends keeps what it had published and loses the changes it made afterwards.
 Stateful inference publishes after every admitted batch. Eviction publishes an empty final
-generation, so a returning branch begins with `INITIAL`; dropping the inferencer removes its
+generation, so a returning branch begins with `INITIALIZE`; dropping the inferencer removes its
 snapshots.
 
 A window confirms each row as it admits it. After a crash, a forced ending, a forced recovery or a
@@ -1620,7 +1666,10 @@ states for carried inferencer tensors. Every copy records whether it is the bran
 which a graceful shutdown, a stop or a handoff always leaves even when the window has not changed
 since its last periodic save, or a running copy with the domain time it was published at. A branch
 that continues from a running copy is reported at `info` with the copy's age and counted in
-`nervix_window_state_recoveries_total`; see [Window Acknowledgements And
+`nervix_window_state_recoveries_total`. The list of branches of the parametrizer's partition survives
+apart from those copies and can be older than they are. A branch it does not name ends with every
+row its copy held, which is reported at `info` and counted in `nervix_window_lost_branches_total`;
+see [Window Acknowledgements And
 Recovery](processors.md#window-acknowledgements-and-recovery).
 
 Route buffers live in memory, and a failover or forced recovery elsewhere in the domain does not
@@ -1792,7 +1841,8 @@ fingerprint of the schemas its entity lays records out by, and WASM guest state 
 generation. Window state additionally includes the current window model in its identity, so a
 replacement that changes `WIDTH`, `STEP`, or aggregate expressions begins with an empty window even
 when its schemas are unchanged. Inferencer state additionally names an `InferencerModelFingerprint`
-over the resource, pinned version, file and ordered `STATE` declarations, so a different binding
+over the resource, pinned version, file, state declaration and the inputs that read state, so a
+different binding
 cannot reopen its tensors. Its frame records the snapshot revision, tensor shapes, exact float
 bits and branch incarnation. A checkpoint written under a replaced fingerprint is never restored
 as the new layout, served, replicated, handed over, or selected by a forced recovery. Applying the
