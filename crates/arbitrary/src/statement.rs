@@ -344,9 +344,6 @@ impl Arbitrary<'_> {
             nervix_models::ClusterParameterChange::OwnershipHandoffPollInterval(
                 std::time::Duration::from_millis(self.entropy.between(1..=1000)),
             ),
-            nervix_models::ClusterParameterChange::DomainDrainPollInterval(
-                std::time::Duration::from_millis(self.entropy.between(1..=1000)),
-            ),
             nervix_models::ClusterParameterChange::RuntimeReadinessPropagationBound(
                 std::time::Duration::from_millis(self.entropy.between(1..=1000)),
             ),

@@ -153,6 +153,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_window_state_recoveries_total{domain,window,physical_node_id}`: restores of a window
   processor's branches in which some continued from a running copy and lost the rows the window
   confirmed after it, described under [Window State Recoveries](#window-state-recoveries)
+- `nervix_window_lost_branches_total{domain,window,physical_node_id}`: window branches such a restore
+  brought back that ended, with every row their copies held, because their parametrizer's list of
+  branches does not name them
 - `nervix_session_subscriptions`: open session subscriptions the node delivers from a relay. The
   node advertises interest in the relay to the cluster exactly while this is above zero, and the
   series stays at `0` once the relay's last subscription on the node closes
@@ -1116,6 +1119,16 @@ copy are lost`, whose `branches`, `oldest_copy_published_at` and `oldest_copy_ag
 many branches continued from a running copy and how old the oldest copy was in domain time. No label
 or field carries a branch key. A restore whose every branch continues from a final copy, the copy a
 planned ending or a quiesced backup cut leaves, counts nothing.
+
+Such a restore can bring back a branch that the recovered list of branches of its parametrizer's
+partition does not name. That branch ends, and every row its copy held is lost
+([Window Acknowledgements And
+Recovery](processors.md#window-acknowledgements-and-recovery)).
+`nervix_window_lost_branches_total{domain,window,physical_node_id}` counts these branches on the
+physical node. An `info` event reports them, `window branches ended because their parametrizer's list
+of branches does not name them; every row their copies held is lost`, and its `branches` field says
+how many ended. The `branches` of the recovery event includes them, because their windows did come
+back from copies.
 
 ## Branch Lifecycle Signals
 

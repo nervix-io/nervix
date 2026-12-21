@@ -524,6 +524,7 @@ Feature: Stateful inferencer state follows its branches across owners
     When node "{{former_owner}}" is stopped
     Then node "{{successor}}" eventually observes a stable leader
     And within "60s" node "{{successor}}" eventually reports scheduled "inferencer" "running" owner equals placeholder "successor"
+    And within "90s" node "{{successor}}" eventually reports status containing "raft member '{{former_owner}}' is not currently visible in gossip"
     When these Plexus commands are executed on node "{{successor}}"
       """
       CREATE SUBSCRIPTION promoted TO scored;

@@ -4,7 +4,11 @@ Feature: A window that continues from an older copy reports the rows it lost
   than its last confirmed row has lost the rows after that copy. Nothing sends them again, nothing
   counts them twice, and the node that continues the window reports the recovery.
 
-  Scenario: A promoted replica continues from its last copy, reports the recovery and counts no row twice
+  The list that says which branches exist belongs to their parametrizer's partition, and reaches a
+  replica apart from the copies of their windows. A branch that the promoted replica's list does not
+  name ends there with every row its copy holds, and the node reports that as well.
+
+  Background:
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -38,6 +42,8 @@ Feature: A window that continues from an older copy reports the rows it lost
       """
     Then the last cluster status owner for scheduled "window_processor" "copied_window" is saved as placeholder "owner"
     And the first replica for scheduled "window_processor" "copied_window" in the last cluster status is saved as placeholder "replica"
+
+  Scenario: A promoted replica continues from its last copy, reports the recovery and counts no row twice
     When http payload is posted to node "{{replica}}" with host "copy-recovery-{{test_id}}.example.com" path "/readings"
       """
       {"tenant":"acme","value":10}
@@ -67,6 +73,9 @@ Feature: A window that continues from an older copy reports the rows it lost
       physical_node_id="{{replica}}"
       """
     And node "{{replica}}" eventually observes a stable leader
+    # A subscription waits for every node its own node counts as a member, so the stopped owner has
+    # to be gone from that count first.
+    And within "90s" node "{{replica}}" eventually reports status containing "raft member '{{owner}}' is not currently visible in gossip"
     When these Plexus commands are executed on node "{{replica}}"
       """
       CREATE SUBSCRIPTION recovered_summaries TO summaries;
@@ -93,4 +102,69 @@ Feature: A window that continues from an older copy reports the rows it lost
       """
       key={"tenant":"acme"} | "samples":3 | "total":80
       key={"tenant":"beta"} | "samples":3 | "total":800
+      """
+
+  Scenario: A promoted replica ends a branch its list of branches lacks, reports it and starts its next window empty
+    When http payload is posted to node "{{replica}}" with host "copy-recovery-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","value":10}
+      """
+    Then within "30s" a client of every node sees window "copied_window" hold 1 rows
+    Given a node other than "{{owner}}" holds the current list of branches of parametrizer "by_tenant"
+    # From here the replica keeps the list that names only acme, and goes on taking the copies of
+    # the windows.
+    When replicas keep the lists of branches they hold
+    And http payload is posted to node "{{replica}}" with host "copy-recovery-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":100}
+      """
+    Then within "30s" a client of every node sees window "copied_window" hold 2 rows
+    Given window processor "copied_window" has complete checkpoints for both branches on replica "{{replica}}" of owner "{{owner}}", beside an older list of branches
+    When runtime state replicas stop following their owners
+    And node "{{owner}}" is stopped
+    Then within "90s" node "{{replica}}" eventually reports scheduled "window_processor" "copied_window" owner equals placeholder "replica"
+    And node "{{replica}}" observability metric "nervix_window_state_recoveries_total" with labels eventually equals 1
+      """
+      domain="{{domain}}"
+      window="copied_window"
+      physical_node_id="{{replica}}"
+      """
+    And node "{{replica}}" observability metric "nervix_window_lost_branches_total" with labels eventually equals 1
+      """
+      domain="{{domain}}"
+      window="copied_window"
+      physical_node_id="{{replica}}"
+      """
+    And node "{{replica}}" eventually observes a stable leader
+    And within "90s" node "{{replica}}" eventually reports status containing "raft member '{{owner}}' is not currently visible in gossip"
+    When these Plexus commands are executed on node "{{replica}}"
+      """
+      CREATE SUBSCRIPTION recovered_summaries TO summaries;
+      """
+    And http payload is posted to node "{{replica}}" with host "copy-recovery-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","value":30}
+      """
+    And http payload is posted to node "{{replica}}" with host "copy-recovery-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":300}
+      """
+    And http payload is posted to node "{{replica}}" with host "copy-recovery-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","value":40}
+      """
+    And http payload is posted to node "{{replica}}" with host "copy-recovery-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":400}
+      """
+    And http payload is posted to node "{{replica}}" with host "copy-recovery-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":500}
+      """
+    # The branch of beta ended with the row 100 its copy held: its next window counts only what came
+    # after the takeover.
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "samples":3 | "total":80
+      key={"tenant":"beta"} | "samples":3 | "total":1200
       """

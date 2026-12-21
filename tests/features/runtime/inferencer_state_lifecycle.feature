@@ -484,6 +484,7 @@ Feature: Stateful inference state lifetimes
     And node "{{infer_owner}}" is stopped
     Then node "{{infer_replica}}" eventually observes a stable leader
     And within "60s" node "{{infer_replica}}" eventually reports scheduled "inferencer" "running" owner equals placeholder "infer_replica"
+    And within "90s" node "{{infer_replica}}" eventually reports status containing "raft member '{{infer_owner}}' is not currently visible in gossip"
     When these Plexus commands are executed on node "{{infer_replica}}"
       """
       CREATE SUBSCRIPTION recovered TO scored
