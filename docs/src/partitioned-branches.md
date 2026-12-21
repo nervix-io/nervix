@@ -351,7 +351,8 @@ Each ingestor entity declares how it may run, and the
   the same subject, queue or topic.
 - **Per transport partition.** `KAFKA TOPIC` and `PULSAR TOPIC` accept `INSTANCES <n>` and also
   `INSTANCES PER TRANSPORT PARTITION`. Kafka requires `OFFSET BY DOMAIN` for it; Pulsar accepts it
-  with every subscription type.
+  with every subscription type, and a fixed count above one only with `TYPE SHARED` or
+  `KEY_SHARED`.
 
 `INSTANCES <n>` schedules instances `0` through `n - 1` as independent units, and the scheduler
 spreads them over the eligible nodes. Which instance reads a record depends on the transport, not
