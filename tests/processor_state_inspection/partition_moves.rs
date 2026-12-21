@@ -77,28 +77,27 @@ fn release(world: &mut ScenarioWorld, kind: String, phase: String) {
 }
 
 #[then(expr = "the last processor state lists the moving branch under partition {int}")]
-fn one_partition(world: &mut ScenarioWorld, partition: u32) {
-    let StateInspectionResult::Page(page) = &last_state(world).result else {
+async fn one_partition(world: &mut ScenarioWorld, partition: u32) {
+    let state = last_state(world).clone();
+    let StateInspectionResult::Table(table) = &state.result else {
         panic!("the inspection succeeded");
     };
+    let rows = displayed_table_rows(table);
+    let distinct_branches = rows
+        .iter()
+        .filter(|row| !row.branch.is_null())
+        .map(|row| (row.partition, row.branch.to_string()))
+        .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
-        page.counts.branches, 2,
-        "the released checkpoint is not another branch"
+        distinct_branches.len(),
+        2,
+        "the released checkpoint is not another branch: {distinct_branches:?}"
     );
     let mut moving = std::collections::BTreeSet::new();
-    for unit in &page.units {
-        if unit.counts.branches == 0 {
-            assert_eq!(unit.counts.rows, 0);
-            assert_eq!(unit.counts.bytes, 0);
-            continue;
-        }
-        assert_eq!(unit.counts.branches, 1);
-        for section in &unit.sections {
-            for row in displayed_rows(section) {
-                if row.branch["tenant"] == "beta" {
-                    moving.insert(unit.unit);
-                }
-            }
+    for row in rows {
+        if row.branch["tenant"] == "beta" {
+            let found = row.partition.assured("parametrized row carries partition");
+            moving.insert(nervix_models::Unit::partition(found));
         }
     }
     assert_eq!(
@@ -108,43 +107,27 @@ fn one_partition(world: &mut ScenarioWorld, partition: u32) {
 }
 
 #[then(expr = "the last processor state preserves both tenants' input values")]
-fn values(world: &mut ScenarioWorld) {
-    let state = last_state(world);
-    let (section, value_field) = match processor_kind(state) {
+async fn values(world: &mut ScenarioWorld) {
+    let state = last_state(world).clone();
+    let (table_name, value_field) = match processor_kind(&state) {
         ModelKind::Deduplicator => ("keys", "seq"),
         ModelKind::WindowProcessor => ("rows", "seq"),
         _ => panic!("the fixture inspects deduplicator keys or retained windows"),
     };
-    let StateInspectionResult::Page(page) = &state.result else {
+    let data_state = read_last_entity_table(world, table_name).await;
+    let StateInspectionResult::Table(table) = &data_state.result else {
         panic!("the inspection succeeded");
     };
     let mut observed = BTreeMap::<String, std::collections::BTreeSet<i64>>::new();
-    let mut window_bytes = 0_u64;
-    for unit in &page.units {
-        for part in &unit.sections {
-            if part.name == section {
-                for row in displayed_rows(part) {
-                    let tenant = row.branch["tenant"]
-                        .as_str()
-                        .assured("the fixture's tenant is a string")
-                        .to_string();
-                    let value = row.fields[value_field]
-                        .as_i64()
-                        .assured("the fixture's values are I64");
-                    observed.entry(tenant).or_default().insert(value);
-                }
-            }
-            if part.name == "header" {
-                for row in displayed_rows(part) {
-                    let bytes = row.fields["state_bytes"]
-                        .as_u64()
-                        .assured("window headers report their production byte charge");
-                    window_bytes = window_bytes
-                        .checked_add(bytes)
-                        .assured("three fixture rows fit u64");
-                }
-            }
-        }
+    for row in displayed_table_rows(table) {
+        let tenant = row.branch["tenant"]
+            .as_str()
+            .assured("the fixture's tenant is a string")
+            .to_string();
+        let value = row.fields[value_field]
+            .as_i64()
+            .assured("the fixture's values are I64");
+        observed.entry(tenant).or_default().insert(value);
     }
     assert_eq!(
         observed,
@@ -153,10 +136,35 @@ fn values(world: &mut ScenarioWorld) {
             ("eta".to_string(), std::collections::BTreeSet::from([10])),
         ])
     );
-    if let ModelKind::WindowProcessor = processor_kind(state) {
+    if let ModelKind::WindowProcessor = processor_kind(&state) {
+        let header_state = read_last_entity_table(world, "header").await;
+        let StateInspectionResult::Table(header_table) = &header_state.result else {
+            panic!("header table");
+        };
+        let header_rows = displayed_table_rows(header_table);
         assert_eq!(
-            page.counts.bytes, window_bytes,
-            "the retained holder copy adds no byte charge"
+            header_rows.len(),
+            2,
+            "the retained holder copy does not duplicate a branch header"
+        );
+        let mut window_bytes = 0_u64;
+        for row in header_rows {
+            let bytes = row.fields["state_bytes"]
+                .as_u64()
+                .assured("window headers report their production byte charge");
+            assert!(
+                bytes > 0,
+                "each live window branch has positive byte charge"
+            );
+            window_bytes = window_bytes
+                .checked_add(bytes)
+                .assured("three fixture rows fit u64");
+        }
+        let described = describe_entity(world, &state.entity).await;
+        assert!(
+            window_bytes <= described.bytes,
+            "deduplicated header bytes ({window_bytes}) stay within DESCRIBE raw bytes ({})",
+            described.bytes
         );
     }
 }

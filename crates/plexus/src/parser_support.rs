@@ -2161,7 +2161,7 @@ fn parse_name<'src, N: Clone + 'static>(
 }
 
 /// Parse one word as the named concept `N`, rejecting words the surrounding grammar reserves.
-fn parse_name_excluding_reserved<'src, N: Clone + 'static>(
+pub(crate) fn parse_name_excluding_reserved<'src, N: Clone + 'static>(
     label: &'static str,
     reserved: &'static [Identifier],
     parse: fn(&str) -> Result<N, Report<NameError>>,

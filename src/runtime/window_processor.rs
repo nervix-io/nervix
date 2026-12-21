@@ -411,10 +411,15 @@ impl WindowRecoveries {
         };
     }
 
+    /// Whether any branch continued from a running copy.
+    pub(super) fn any(&self) -> bool {
+        self.oldest.is_some()
+    }
+
     /// Report the restore of `window` in `domain` at `info`, and count it, when any branch
     /// continued from a running copy. The oldest copy's age is measured in the domain's time, and
     /// left out when the domain's clock cannot be read or stands before the copy.
-    pub(super) fn report(self, runtime: &Runtime, domain: &DomainName, window: &ModelName) {
+    pub(super) fn report(&self, runtime: &Runtime, domain: &DomainName, window: &ModelName) {
         let Some(oldest) = self.oldest else {
             return;
         };
@@ -439,6 +444,39 @@ impl WindowRecoveries {
                  a copy are lost"
             ),
         }
+    }
+
+    /// Report at `info`, and count, the `branches` branches of `window` in `domain` that ended
+    /// although a restore had brought them back, because their parametrizer partition's list of
+    /// branches does not name them.
+    ///
+    /// A node recovers that list apart from the window's copies, so the newest list that survived
+    /// can be older than they are. A branch the cluster lost its record of ends, and every row its
+    /// copy held is lost with it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "one processor restore compares its branches with their partition's list once"
+        )
+    )]
+    pub(super) fn report_lost_branches(
+        runtime: &Runtime,
+        domain: &DomainName,
+        window: &ModelName,
+        branches: usize,
+    ) {
+        if branches == 0 {
+            return;
+        }
+        runtime.observe_lost_window_branches(domain, window, branches);
+        info!(
+            domain = domain.as_str(),
+            window = window.as_str(),
+            branches,
+            "window branches ended because their parametrizer's list of branches does not name \
+             them; every row their copies held is lost"
+        );
     }
 
     /// How long before the domain's current time `published_at` was, when that can be told.

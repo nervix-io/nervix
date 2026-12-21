@@ -91,11 +91,11 @@ Feature: Declared data-plane runtime settings
     When 98304 distinct materialized rows in batches of 64 are acknowledged through host "runtime-materialized-{{test_id}}.example.com" path "/events"
     And these Plexus commands are executed on the leader node
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      DESCRIBE RELAY events;
       """
-    Then the last command output is a JSON document where
+    Then the last command output contains
       """
-      /counts/rows = 98304
+      rows: 98304
       """
     And the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}} --timeout 5m" from node "{{leader}}" into "runtime-materialized.nvxb" reporting JSON
@@ -113,16 +113,16 @@ Feature: Declared data-plane runtime settings
     Given the active domain is "{{domain}}_copy"
     When these Plexus commands are executed on the leader node
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      DESCRIBE RELAY events;
       """
-    Then the last command output is a JSON document where
+    Then the last command output contains
       """
-      /counts/rows = 98304
+      rows: 98304
       """
     Given client "reader" is connected to the leader node
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR BRANCH KEY { id = 98303 } LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record WHERE branch.id = 98303 LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection rows match
       """
