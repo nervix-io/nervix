@@ -1781,6 +1781,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/registry/__fuzz__/registry__unit_placement__tests__bolero_a_hop_admits_the_same_policies_under_every_observed_count/corpus"
+domain_version = 1
+features = []
+id = "hop-class-observation"
+invariant = "The policies each placement hop admits while an inherited parametrizer awaits its topology equal those it admits under every observed count, a rule accepted when it was committed never fails when the count is observed, and no route from error arms to an error relay is a placement hop."
+manifest = "Cargo.toml"
+max_input_bytes = 32
+package = "nervix-server"
+random_iterations = 128
+source = "src/registry/unit_placement.rs"
+test = "registry::unit_placement::tests::bolero_a_hop_admits_the_same_policies_under_every_observed_count"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/registry/__fuzz__/registry__graph_loop__tests__bolero_the_search_finds_a_loop_exactly_when_the_hops_hold_a_cycle/corpus"
 domain_version = 1
 features = []
