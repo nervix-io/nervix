@@ -1084,13 +1084,13 @@ Show commands:
 SHOW CREATE <kind> <name>;
 SHOW CREATE PARAMETRIZER by_tenant;
 SHOW PLACEMENTS;
-SHOW RELAY <name> MATERIALIZED STATE [<state clauses>];
-SHOW DEDUPLICATOR <name> STATE [<state clauses>];
-SHOW REORDERER <name> STATE [<state clauses>];
-SHOW CORRELATOR <name> STATE [<state clauses>];
-SHOW WINDOW PROCESSOR <name> STATE [<state clauses>];
-SHOW INFERENCER <name> STATE [<state clauses>];
-SHOW WASM PROCESSOR <name> STATE [<state clauses>];
+SHOW RELAY <name> MATERIALIZED STATE <table> [<state table clauses>];
+SHOW DEDUPLICATOR <name> STATE <table> [<state table clauses>];
+SHOW REORDERER <name> STATE <table> [<state table clauses>];
+SHOW CORRELATOR <name> STATE <table> [<state table clauses>];
+SHOW WINDOW PROCESSOR <name> STATE <table> [<state table clauses>];
+SHOW INFERENCER <name> STATE <table> [<state table clauses>];
+SHOW WASM PROCESSOR <name> STATE [<wasm state clauses>];
 SHOW CLUSTER STATUS;
 SHOW NODES [WHERE <expression>] [FORMAT TEXT | JSON];
 DESCRIBE CLUSTER;
@@ -1105,9 +1105,11 @@ RELOCATE <selection> ONTO NODE <node_id>
   [FOR <kind> <name> FOLLOW PREFERENCES | IGNORE PREFERENCES ...];
 ```
 
-`<state clauses>` are, in this order, an optional selector, `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED` or
-`FOR BRANCH KEY { <field> = <literal>, ... }`, an optional `LIMIT <n> [AFTER '<continuation>']` and
-an optional `FORMAT TEXT | JSON`. Every state read returns one typed envelope; see
+`<state table clauses>` are, in this order, an optional `WHERE <condition>` over `partition`,
+`branch.<field>` and `state.<column>`, an optional `LIMIT <n> [AFTER '<continuation>']` and an
+optional `FORMAT TEXT | JSON`. `<wasm state clauses>` keep the optional `FOR ALL BRANCHES`,
+`FOR UNPARAMETRIZED` or `FOR BRANCH KEY { <field> = <literal>, ... }` selector, `LIMIT` and
+`FORMAT TEXT | JSONL`. Every state read returns one typed envelope; see
 [Inspect Materialized State](relay.md#inspect-materialized-state) for the clauses and
 [State Inspection](state-inspection.md) for how a read is answered. The continuation a read returns
 is sealed with a secret only the cluster keeps, so a client passes it back without reading or
@@ -1154,10 +1156,12 @@ without finishing it: whatever the work already passed on stays passed on, as do
 confirmation of each row it already admitted, and the processor's share of each other message the
 work was handling, the batch's own and any row the work had taken out of what the branch holds, is
 refused rather than released, so a source that redelivers sends that message again and the relay's
-other consumers may receive it twice. The entity's stored state is removed on every node, a node
-that applies the drop later included, so an entity created later under the same name starts empty.
-Parametrizers, signaling protocols and the other kinds that run nowhere by themselves remove no
-runtime.
+other consumers may receive it twice. A branch reads the state a `REQUIRED WAIT` message waits for
+again from time to time, and the message still waits while it does: a drop that arrives then
+releases and counts it like every other waiting message. The entity's stored state is removed on
+every node, a node that applies the drop later included, so an entity created later under the same
+name starts empty. Parametrizers, signaling protocols and the other kinds that run nowhere by
+themselves remove no runtime.
 
 A model run that only drops entities pauses, drains and rebuilds nothing, and every other entity
 keeps running (see [Transaction Quiescence And Impact

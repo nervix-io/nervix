@@ -239,18 +239,21 @@ reference lookup, placement members, contextual create actions, and transaction 
 Creation Coverage section for which form creates each statement.
 
 For materialized relay inspection, read [Relay → Inspect Materialized State](../../../docs/src/relay.md#inspect-materialized-state)
-for selector, LIMIT/AFTER and FORMAT clause order, typed rows, sensitivity and stale continuations.
-Use `DESCRIBE RELAY <relay>` for per-unit branch, row and byte counts.
-Before explaining a refusal, a count or a continuation of any `SHOW ... STATE` read, read
+for required table name (`record`), `WHERE` filtering over `partition` (`U32`), `branch.<field>`,
+and `state.<column>`, `LIMIT/AFTER` and `FORMAT` clause order, typed flat-table rows, sensitivity
+and stale continuations. Use `DESCRIBE RELAY <relay>` for per-unit branch, row, byte and resident
+memory counts.
+Before explaining a refusal (including `unknown_table`, `unknown_column`, `invalid_condition`), a
+count or a continuation of any `SHOW ... STATE` read, read
 [State Inspection](../../../docs/src/state-inspection.md) for how the read is answered. A
 continuation is sealed: pass it back verbatim, never decode or build one, and expect
 `stale_continuation` after `ROTATE CONTINUATION SECRET;`, which [State Inspection →
 Continuations](../../../docs/src/state-inspection.md#continuations) describes.
-For the rows a reorderer holds or a correlator's pending records, read
-[Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows) and
-[Inspect Pending Records](../../../docs/src/processors.md#inspect-pending-records); they take the
-same clauses and envelope. Read the CLI chapter for one-shot JSON output; programs consume
-`CommandOutcome.state` directly.
+For stateful processor tables (`keys`, `pending`, `left`/`right`, `rows`/`header`/`accumulators`,
+`header`/`tensor_1..N`), read [Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows)
+and sibling inspection sections; all six non-WASM statements use `STATE <table> [WHERE <condition>]`
+and reject `FOR` clauses (only `SHOW WASM PROCESSOR` and `RESET WASM PROCESSOR` use `FOR`). Read
+the CLI chapter for one-shot JSON output; programs consume `CommandOutcome.state` directly.
 
 For Model, domain, logical resource and user metadata, read [Entity Labels](../../../docs/src/entity-labels.md)
 for supported targets, limits, staged resource and Model reads, and administrative admission.

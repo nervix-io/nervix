@@ -231,7 +231,7 @@ Feature: Work no caller waits on waits for the capacity it needs
     When control execution on node "{{window_owner}}" is saturated
     And these Plexus commands begin executing in the background
       """
-      SHOW WINDOW PROCESSOR sliding_readings STATE FOR UNPARAMETRIZED FORMAT JSON;
+      SHOW WINDOW PROCESSOR sliding_readings STATE rows FORMAT JSON;
       """
     Then within "30s" a control job waits for a place on node "{{window_owner}}"
     And the background Plexus execution is still running after "1s"
@@ -239,7 +239,7 @@ Feature: Work no caller waits on waits for the capacity it needs
     Then the background Plexus execution succeeds
     And the last command output contains
       """
-      "outcome": "page"
+      "outcome": "table"
       """
     And the last command output contains
       """

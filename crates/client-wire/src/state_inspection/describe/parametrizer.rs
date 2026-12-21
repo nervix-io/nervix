@@ -246,6 +246,7 @@ fn encode_refusal<'fbb>(
         encoder.fbb(),
         &wire::StateInspectionRefusedArgs {
             reason: Some(reason.into()),
+            detail: None,
         },
     )
 }

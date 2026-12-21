@@ -340,6 +340,7 @@ fn encode_result(
                 encoder.fbb(),
                 &wire::StateInspectionRefusedArgs {
                     reason: Some(wire::StateInspectionRejection::from(*reason)),
+                    detail: None,
                 },
             ),
         ),
