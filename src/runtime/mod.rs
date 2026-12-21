@@ -328,6 +328,7 @@ pub mod native_checkpoint_inspection;
 )]
 mod native_checkpoint_properties;
 mod node;
+mod node_drop;
 mod node_settings;
 mod observability;
 mod ownership_handoff_error;
@@ -551,8 +552,9 @@ pub(in crate::runtime) use events::RuntimeEvents;
 use filter_map::{
     ExecutedFilterMap, FilterMapBatchInputs, FilterMapOutcomeInputs, InferencerFilterMapTensors,
     ProgramRun, VmUninitializedInput, append_filter_map_nested_value, evaluate_filter_map_on_batch,
-    evaluate_parametrization_program, execute_filter_map_program_on_batch,
-    expression_reads_sensitive_source, plan_emitter_filter_map_batch, plan_filter_map_messages,
+    evaluate_parametrization_program, execute_emitter_filter_map,
+    execute_filter_map_program_on_batch, expression_reads_sensitive_source,
+    plan_filter_map_messages, settle_emitter_filter_map,
 };
 use force_flush::{
     DomainForceFlush, DomainForceFlushCompletion, DomainForceFlushParticipant,
@@ -631,6 +633,7 @@ use nervix_connector::DomainOffsetPosition;
 pub(in crate::runtime) use nervix_models::IngestorMetadataDeclaration;
 use nervix_models::{DeduplicatorName, ReingestorName};
 pub(in crate::runtime) use node::{RuntimeInner, WeakRuntime};
+use node_drop::NodeDrop;
 use planning::{
     ProcessorPlanBindingContext, bind_published_processor_plans,
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,

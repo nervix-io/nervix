@@ -987,31 +987,37 @@ impl EmitterConnectorState {
         Ok(PublishReport::merge_optional(flushed, committed))
     }
 
-    pub(super) async fn publish_batch(
+    /// Takes `batch` into `buffer` and publishes what the buffer's flush policy releases with it.
+    ///
+    /// The buffer takes the batch as this is called, before the publish is first polled. So whoever
+    /// ends the publish, at one of its waits or before it began, finds the batch in the buffer.
+    pub(super) fn publish_batch(
         &mut self,
         context: &EmitterConnectorContext,
         control: &mut EmitterPublishControl<'_>,
         buffer: &mut EmitterBatchBuffer,
         batch: EmitterPublishBatch,
-    ) -> EmitterPublishResult {
-        if !buffer
+    ) -> impl std::future::Future<Output = EmitterPublishResult> {
+        let releases = buffer
             .push(context, batch)
-            .map_err(EmitterPublishFailure::caller)?
-        {
-            return Ok(None);
+            .map_err(EmitterPublishFailure::caller);
+        async move {
+            if !releases? {
+                return Ok(None);
+            }
+            let flushed = self
+                .flush_buffer(context, control, buffer, EmitterPublishAttemptKind::Initial)
+                .await
+                .map_err(EmitterPublishFailure::buffer)?;
+            // The write may have reached the emitter's commit boundary, which publishes here rather
+            // than waiting for the next wake. Its failure belongs to the emitter: the rows it staged
+            // are no longer in this buffer.
+            let committed = self
+                .commit_staged_once(context, control, buffer, EmitterCommitReason::Cadence)
+                .await
+                .map_err(EmitterPublishFailure::connector)?;
+            Ok(PublishReport::merge_optional(flushed, committed))
         }
-        let flushed = self
-            .flush_buffer(context, control, buffer, EmitterPublishAttemptKind::Initial)
-            .await
-            .map_err(EmitterPublishFailure::buffer)?;
-        // The write may have reached the emitter's commit boundary, which publishes here rather than
-        // waiting for the next wake. Its failure belongs to the emitter: the rows it staged are no
-        // longer in this buffer.
-        let committed = self
-            .commit_staged_once(context, control, buffer, EmitterCommitReason::Cadence)
-            .await
-            .map_err(EmitterPublishFailure::connector)?;
-        Ok(PublishReport::merge_optional(flushed, committed))
     }
 
     /// Publishes what the emitter staged when its commit boundary is reached, retrying a failed
@@ -1380,9 +1386,10 @@ impl OpenEmitterConnector {
         if !self.staged_give_up.has_run_out() {
             return false;
         }
+        let staged = self.connector.lifecycle().staged_messages();
         let acks = self.connector.lifecycle_mut().abandon_staged().await;
         buffer.report_staged_messages(self.connector.lifecycle().staged_messages());
-        give_up.collect_staged(acks);
+        give_up.collect_staged(acks, staged);
         self.commit_cadence.clear();
         self.staged_give_up = GiveUpClock::NotStarted;
         true

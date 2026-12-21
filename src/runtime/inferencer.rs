@@ -45,6 +45,7 @@ use crate::runtime_schema::RuntimeValue;
 
 mod columns;
 mod session;
+mod session_memory;
 mod session_options;
 mod stateful;
 pub(super) use session::{

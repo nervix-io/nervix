@@ -288,7 +288,8 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   processors and generators. Its owner is internal and has no public placement line.
   Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
   progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
-  `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
+  `INSTANCES` too: a count of competing readers (above one, a Pulsar subscription needs
+  `TYPE SHARED` or `KEY_SHARED`), or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
   `PER TRANSPORT PARTITION`, which deals the topic's partitions among one reader per parametrizer
   partition. NATS, RabbitMQ, SQS, MQTT and Redis have no transport partitions: `NATS SUBJECT`,
   `RABBITMQ QUEUE`, `SQS QUEUE` and `MQTT TOPIC` take a count, while `REDIS PUBSUB` and
@@ -310,7 +311,9 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
 - Every `CREATE INFERENCER` needs `WORKING MEMORY RELEASED` or `WORKING MEMORY RETAINED` right after
   `FILE`; there is no default. Read `Runtime Nodes` → `Inferencer` → `Working memory` before
   choosing: prefer `RELEASED`, and choose `RETAINED` only for a measured model of many small
-  operations, since it keeps working memory per branch that no budget counts.
+  operations, since it keeps working memory per branch that no budget limits. Every branch loads its
+  own copy of the model: `DESCRIBE INFERENCER <name>;` reports `sessions` and `session bytes`, and
+  `Capacity Planning` → `What A Model Session Holds` says what they cover.
 - For inference with model-carried state, read `Runtime Nodes` → `Inferencer` → `State tensors`
   and `Shutdown And Recovery` → `What Survives` before choosing port bindings, initialization,
   branch isolation or recovery guarantees, and `Inferencer State And Recovery` → `Guarantees And
@@ -843,7 +846,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `REQUIRE COLOCATION` only for a hard same-cluster-node constraint; `PREFER COLOCATION` and
   `SUGGEST SEPARATION` are soft, `NEUTRAL` leaves scheduler heuristics active, and no hard
   separation policy exists. Lower `RANK` values are stronger, unranked rules are the weakest rule
-  tier, and equal-rank different-policy claims conflict.
+  tier, and equal-rank different-policy claims conflict. A route from error arms to an error relay
+  is no placement hop: no rule covers it, a domain-wide rule included, and no corridor runs through
+  it. A hop's class follows from the declarations alone, so `PARTITIONS INHERITED` counts as
+  several partitions before and after its count is observed.
 - For partitioned processors and generators, read [Processors → Partitioned processing](../../../docs/src/processors.md#partitioned-processing)
   and [Placement Policies](../../../docs/src/placement.md). Verify the owner and replicas of every
   unit with `SHOW CLUSTER STATUS` or the node's `DESCRIBE`; size branch retention and buffering for

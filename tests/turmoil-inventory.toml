@@ -135,6 +135,7 @@ tests = [
   "whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link",
   "whole_nodes_end_a_pending_backup_section_when_its_owner_leaves",
   "whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling",
+  "whole_nodes_finish_an_ingestors_move_once_the_node_holding_its_row_is_reachable_again",
   "whole_nodes_forward_consumers_both_ways_between_two_full_nodes",
   "whole_nodes_hold_domain_drain_questions_across_partitions_restarts_and_departures",
   "whole_nodes_hold_stop_questions_across_partitions_restarts_and_leader_changes",

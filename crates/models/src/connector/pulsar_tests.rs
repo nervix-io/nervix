@@ -171,6 +171,7 @@ fn the_subscription_is_required_with_its_owner_and_instances_are_optional() {
     };
     assert_eq!(types.len(), PulsarSubscriptionType::iter().count());
     for (choice, kind) in types.iter().zip(PulsarSubscriptionType::iter()) {
+        assert_eq!(kind.keyword(), kind.to_string());
         assert_eq!(choice.name, kind.keyword());
         assert_eq!(choice.value, None);
         assert_eq!(choice.example, format!("TYPE {kind}"));
@@ -178,16 +179,29 @@ fn the_subscription_is_required_with_its_owner_and_instances_are_optional() {
     assert_eq!(*instances, OptionDeclaration::TRANSPORT_PARTITION_INSTANCES);
 }
 
+/// Each instance of a fixed count joins the whole topic's subscription, so the declaration requires a
+/// type more than one consumer reads for a count above one: it refuses such a count beside
+/// `FAILOVER` and `EXCLUSIVE`, naming the count, the types it needs and the type the statement
+/// writes, and requires nothing of one instance or of the transport-partition form beside any type.
 #[rstest]
 #[case(PulsarSubscriptionType::Shared, false)]
 #[case(PulsarSubscriptionType::KeyShared, false)]
 #[case(PulsarSubscriptionType::Failover, true)]
 #[case(PulsarSubscriptionType::Exclusive, true)]
-fn only_the_types_that_read_through_one_consumer_refuse_more_instances(
+fn only_the_types_that_read_through_one_consumer_refuse_a_count_above_one(
     #[case] kind: PulsarSubscriptionType,
     #[case] one_consumer: bool,
 ) {
-    assert_eq!(kind.reads_through_one_consumer(), one_consumer);
+    assert_eq!(
+        PulsarTopicIngestor::CAPABILITIES.instancing,
+        crate::IngestorInstancingCapability::PerTransportPartition {
+            requires: &[],
+            competing_requires: &[ChoiceRequirement {
+                option: "TYPE",
+                choices: &["SHARED", "KEY_SHARED"],
+            }],
+        }
+    );
 
     let mut ingestor = PulsarTopicIngestor {
         client: ClientName::parse("broker").assured("the fixture name is valid"),
@@ -202,15 +216,35 @@ fn only_the_types_that_read_through_one_consumer_refuse_more_instances(
         rate_limits: crate::RateLimits::NONE,
         quiesce: IngestQuiesceMode::Suspend,
     };
-    assert!(ingestor.instances_fit_subscription());
+    assert_eq!(ingestor.chosen("TYPE"), Some(kind.keyword()));
+    assert_eq!(ingestor.chosen("INSTANCES"), Some("<count>"));
+    assert_eq!(ingestor.chosen("SUBSCRIPTION"), None);
+    assert_eq!(ingestor.unmet_instancing(), None);
 
-    ingestor.instances =
-        crate::IngestorInstances::Count(NonZeroU64::new(2).assured("two is greater than zero"));
-    assert_eq!(ingestor.instances_fit_subscription(), !one_consumer);
+    for count in [2, 3, u64::MAX] {
+        ingestor.instances = crate::IngestorInstances::Count(
+            NonZeroU64::new(count).assured("the counts are greater than zero"),
+        );
+        let unmet = ingestor.unmet_instancing();
+        if !one_consumer {
+            assert_eq!(unmet, None, "{kind} reads any count");
+            continue;
+        }
+        let Some(unmet) = unmet else {
+            panic!("{kind} reads through one consumer yet accepts INSTANCES {count}");
+        };
+        assert_eq!(
+            unmet.to_string(),
+            format!(
+                "PULSAR TOPIC ingestors write INSTANCES {count} only with TYPE SHARED or \
+                 KEY_SHARED; the statement writes TYPE {kind}"
+            )
+        );
+    }
     // Transport-partition reading deals the partition topics among the instances, so each partition
     // topic keeps one consumer, which fits every type on every branch.
     ingestor.instances = crate::IngestorInstances::PerTransportPartition;
-    assert!(ingestor.instances_fit_subscription());
+    assert_eq!(ingestor.unmet_instancing(), None);
 }
 
 #[test]

@@ -1142,6 +1142,17 @@ held memory. A drop that comes while the task still waits for its domain's routi
 task's relay delivered to it. A stop and a force flush still wait for the batch in hand, which they
 order behind in the data stream.
 
+An emitter's task answers its drop apart from the work it runs, and every wait of its loop ends at
+the drop. While the task waits for input, publishes, retries, commits or reopens its client, its
+buffer and its connector hold every record, and the drop releases them there: the buffer takes a
+batch before the batch's publish begins. Other rows are in hand, outside both: those of a batch that
+waits for required materialized state, or for a data worker, a data-path permit or memory while the
+emitter's source filter, ordering group, route or envelope runs, and those an error arm has not
+answered yet, the rows of a failed or given-up publish included. The step that waits answers none of
+the rows it holds before its wait ends, so it releases exactly those as done, and the report counts
+each record once. A stop still waits for the batch in hand, and terminal teardown still races the
+whole task, as [Emitter payload assembly](#emitter-payload-assembly) describes.
+
 A parametrized entry point, the supervisor of an ingestor's or a reingestor's keyed route, answers
 its commands apart from its data work. It hands each accepted batch to its branch on a dispatch task
 of its own, so a hand-over waiting for room in a full relay waits beside the supervisor, and the
@@ -1181,12 +1192,22 @@ not repeatedly acquire the registry guard.
 
 The runtime closes intake and the affected boundary gates, then requests a force flush and
 confirms the admission hold. Each participant registers with the affected owners and reads the
-work counts. When those owners see work leave, they wake the participant to read again and flush
-what remains. The participant sends updated counts for timeout diagnostics and publishes its
+work counts. When those owners see work leave, or arrive where a flush releases it, they wake the
+participant to read again and flush what remains. The participant sends updated counts for timeout
+diagnostics and publishes its
 ownership freeze when the local scope drains. Capture requires both the held operation and its
 own coordination identity's freeze. The observation retains the operation's registry guard through
 publication, so release cannot withdraw its hold between observing drain and publishing capture
 readiness.
+
+A hold closes and observes only the relays it names, so a held graph node can still take a batch in
+from another relay after it flushed, as when the node in front of it moves too and the relay between
+them runs on another cluster node. Work therefore arrives at two moments: as it enters a route's
+flush buffer or what a processor collects or buffers for its routes, and as a batch a graph node
+took in from a relay leaves the node's hands. The second moment covers what nothing else announces:
+a batch a reingestor or an emitter collects, the messages an emitter counts apart, and a row a WASM
+guest keeps, which no count shows. The update that counts the batch as gone also tells whether a
+drain observes the node, so without one the arrival costs nothing more.
 
 Relay consumers reuse the notification that wakes publishers when a queue frees room. The relay
 transit, quiesce and acknowledgement counts hold the observer bit in their existing atomic word.
@@ -1199,7 +1220,11 @@ generation requires evidence that work moved since the last flush. This lets a p
 retry finish on its own wake.
 
 The force-flush and quiesce checks cover completion visibility. Freeze checks cover publication
-and wakeup order.
+and wakeup order. `shuttle_a_held_gate_flushes_every_batch_handed_to_a_route_around_its_flush` covers
+a batch an ingestor hands its route around the route's flush, which moves between two counts of one
+unit and changes neither total.
+`shuttle_a_held_gate_flushes_every_record_its_graph_node_takes_in_around_its_flush` covers records a
+graph node takes in from a relay around its flush and keeps where no count shows them.
 The ownership drain reads force-flush obligations before admitted-work counts. Acquiring a
 completed flush therefore makes a parked message that the flush resumed visible to that drain.
 `loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion` exercises the production
@@ -1233,14 +1258,16 @@ follow the revision that started it.
 
 While the node holds any work of the domain, the question requests a force-flush generation unless
 one is running, and another only once work moved since the previous one: a count of work fell, a
-relay took or handed on a batch, or work entered a buffer a flush releases (a route's flush buffer,
-what a processor collects or buffers for its routes, an emitter's buffer), which also wakes the
+relay took or handed on a batch, or work arrived where a flush releases it (a route's flush buffer,
+what a processor collects or buffers for its routes, an emitter's buffer, or wherever else a graph
+node keeps a batch it took in from a relay), which also wakes the
 question. The last counts although the node's work stays where it was: a batch an ingestor hands
 its route moves between two counts of the same node through no relay, and a batch a relay hands a
 processor or an emitter that already ran the generation waits in its buffer for the next one. Such
-an arrival counts, and wakes anything, only while a drain observes the count it enters, which its
-add reads in the same word, so with no drain registered it costs the hot path nothing beyond the
-add; work that entered before the question registered is in the work its first reading holds, and
+an arrival counts, and wakes anything, only while a drain observes the count it changes, which its
+update reads in the same word, so with no drain registered it costs the hot path nothing beyond the
+update; work that arrived before the question registered is in the work its first reading holds, or in
+place for its first flush, and
 a question that registers afresh compares no motion with an earlier flush. A flush's own work in
 hand neither wakes the question nor counts, so a generation that moved nothing earns no other. A
 paused domain's drain,
@@ -1253,12 +1280,32 @@ reach their state. A paused domain's question and a drop's report first wait for
 the runtime revision they name, so neither is answered from a state older than the pause or the
 drop.
 
+One question names graph nodes instead of the whole domain: deliver what they hold, for a hold on
+another node that waits until an ingestor's records are finished ([Planned Ownership Handoffs And
+Failover](control-plane.md#planned-ownership-handoffs-and-failover)). It registers with the counts of
+those graph nodes' units, the transit of the relays they read and what their emitters hold, stands
+until its coordinator withdraws it and announces no reading, because its coordinator reads what is
+left from the ingestor's own node. It has those units flush at once and again whenever something moved
+in them since, even when their counts show no work, since a row inside a WASM guest shows in none.
+Only the participants of those units owe that flush, and each is asked on its own. One that has not
+begun the flush it already owes covers the request with it, one that is flushing flushes once more
+when it finishes, and none waits for another. An emitter retrying a destination that is down
+therefore holds up its own flush alone, whether or not the question names it. The domain's own
+generation ends once no participant owes it, whatever newer flush of its unit one of them owes. Every
+participant waits on one announcement of both kinds, and one that is asked for nothing waits on. A
+unit that a planned move holds on the node is left out: the move's own drain flushes it and freezes it
+once it holds nothing, and a frozen unit finishes no flush until the move ends.
+
 The production-owner Shuttle checks
 `shuttle_a_paused_domain_question_announces_its_part_drained_once_its_last_work_leaves`,
 `shuttle_a_paused_domain_question_waits_for_the_pausing_revision`,
-`shuttle_a_cancelled_paused_domain_question_leaves_no_registration` and
-`shuttle_a_burst_of_releases_costs_one_more_read` explore the registration before the read, a
-release between the read and the wait, the revision wait, withdrawal and coalescing.
+`shuttle_a_cancelled_paused_domain_question_leaves_no_registration`,
+`shuttle_a_burst_of_releases_costs_one_more_read`,
+`shuttle_a_delivery_question_delivers_every_row_that_arrives_around_its_flushes` and
+`shuttle_a_cancelled_delivery_question_leaves_no_registration` explore the registration before the
+read, a release between the read and the wait, a row that arrives around a flush, the revision wait,
+withdrawal and coalescing. `shuttle_a_request_for_a_unit_is_covered_by_a_flush_that_begins_after_it`
+explores a request that falls into a flush under way.
 
 A node's save waits for every domain it runs with one registration of this kind for each domain,
 made afresh before each look at them, so work that leaves any of them wakes the save's next look.
@@ -4531,6 +4578,7 @@ A family of names means each member runs independently through the recipe.
 | SQS receive cancellation (`crates/connectors/sqs/src/queue/ingestor_shuttle_tests.rs`; `crates/connectors/sqs/src/queue/ingestor.rs`) | `shuttle_a_cancelled_read_hands_over_every_message_its_receives_took` lets the host cancel an SQS read at any point while a service task answers its receives through the ingestor's receive seam: a receive that brings a message, or one that brings nothing and a second that brings a message. Every message the service took off the queue for a receive reaches the host, and a cancelled read sends at most the one receive it had already decided to send. `shuttle_a_cancelled_read_waits_for_an_unanswered_receive_only_until_its_budget` lets a service take the read's receive and never answer it while the host cancels the read and a clock expires its deadlines at any point: the read ends only after the host cancelled it, with the typed unanswered-receive failure, or interrupted before it sent a receive. The first check fails under a read that abandons the receive it has in flight when the host cancels it. |
 | TLS trust shared by a client's connections (`crates/connector/src/tls/replacement_ca/shuttle_tests.rs`; `crates/connector/src/tls/replacement_ca.rs`) | `shuttle_connections_opening_at_once_never_share_the_trust_of_another_reading` opens two connections at once of one TLS client that reads its host's trust store for each of them, one that read the store before it changed and one after, at any point of their readings' publication. Whichever finding is published pairs a configuration with the anchors it was made from, each connection keeps a configuration of its own reading, and a later connection that reads the store as it is now shares only a configuration of those anchors. The publication is one complete immutable value that a connection compares with its own reading, so a finding that loses the race costs the next connection one more configuration and never another store's trust. Reading the store, rustls and the handshake are outside the claim; the owner tests replace a child process's real trust store between connections. |
 | Redis command pool minimum (`crates/connectors/redis/src/pubsub/pool_minimum/shuttle_tests.rs`; `crates/connectors/redis/src/pubsub/pool_minimum.rs`) | `shuttle_a_connection_closing_while_the_keeper_reads_its_pool_is_restored` closes one of a pool's connections and signals its keeper at any point while the production keeper reads the pool, decides and waits; `shuttle_connections_closing_together_are_all_restored` closes two of three at once, one of them possibly while a restoration is in progress. The keeper registers for the closure signal before it reads the pool, so a closure after its reading wakes the wait that follows, and the pool returns to its minimum after the last closure in every schedule; a closure the keeper slept through leaves the check waiting forever, which fails it. The scripted pool stands in for `bb8`, whose checkouts and accounting are outside the claim; the Redis owner tests run the keeper against a counting Redis stand-in. |
+| Dropping an emitter (`src/runtime/emitter_task/drop_tests.rs`) | `shuttle_a_drop_racing_a_batch_the_emitter_prepares_accounts_for_each_record_once` races a client emitter's drop and the release of a full data path against a batch whose source filter waits for that data path, on its way through the route into the emitter's buffer and a publish that waits for a consumer. Wherever the drop finds the batch, it counts each record once, the source hears each record done, a second consumer's share of it stays that consumer's to answer, and no program is left waiting for a permit. |
 | Emitter batch payloads (`src/runtime/emitter_record_writes_shuttle_tests.rs`) | `shuttle_a_retried_payload_acknowledges_each_fanned_in_member_once_after_every_emitter` and `shuttle_a_sibling_failure_resolves_each_fanned_in_member_once_despite_a_retry` fan two ingestor messages out to a batching emitter and a sibling: each ingestor acknowledgement completes once, successfully only after both emitters confirmed it, and the retry writes the retained payload's first bytes and hands the connector its envelope unchanged. `shuttle_a_cancelled_attempt_leaves_each_member_to_resolve_once` cuts an attempt short at any point and requires the next one to write only unanswered payloads and deliver each rejected member's message error once. `shuttle_a_drain_never_finds_the_emitter_empty_while_a_member_is_retained` races a drain's reads against a stalled write and the force flush that repeats it. `shuttle_a_stop_never_leaves_out_a_member_its_source_was_not_answered_for` races a stop's reads of both counts against the answers that resolve a batch one member at a time: each member the count leaves out has been answered, and the emitter never reads as holding nothing before it lets the batch go. |
 | Client ingestors (`src/runtime/client_ingestor_shuttle_tests.rs`) | `shuttle_a_batch_racing_a_quiesce_is_either_counted_by_its_drain_or_refused_undispatched` races the admission fence against an engagement and its drain: no batch is dispatched after the drain concluded. `shuttle_a_batch_racing_the_stop_is_either_counted_by_its_drain_or_refused_undispatched` races it against a domain stop's intake engagement, under a `BUFFER` mode the stop does not consult, and the stop's drain: a batch is either counted, so the drain waits for it, or refused with its root resolved, none is retained, and a stop called off admits batches again. `shuttle_a_closing_producer_answers_every_admitted_batch_once_before_its_release` and `shuttle_an_ending_endpoint_answers_every_batch_once_and_ends_its_producer_last` race a close or an endpoint end against the worker's admission reports and the batches' acknowledgements: every batch is answered exactly once, a close answers each with its real outcome before the release, and an end reports no admitted batch as not admitted and comes last. `shuttle_a_detach_racing_a_clearance_admits_only_a_cleared_batch_and_returns_its_slot` races a forwarded producer's detach against the clearance of its batch while a local producer waits for the window's one slot: the forwarded batch reaches the worker only after its clearance was recorded, and the local batch is admitted whichever comes first, so no slot leaks. `shuttle_an_end_racing_clearances_reports_a_batch_not_admitted_exactly_when_the_worker_never_took_it` races an endpoint end against the clearance of two batches while the worker holds the first without reporting it: each batch is answered once, not admitted exactly when the worker never took it, whether it was still being cleared or cleared and waiting for the worker, and of unknown outcome when it did. |
 | Rust client submission slots (`crates/client-core/src/producer/slots_shuttle_tests.rs`) | `shuttle_a_wait_racing_its_resolution_takes_the_outcome_once_and_returns_the_credit`, `shuttle_a_cancelled_wait_loses_neither_the_outcome_nor_the_credit`, and `shuttle_a_release_racing_its_resolution_returns_the_credit_exactly_once` race a submission's resolution against the application's wait, an aborted wait followed by a new one, and a release: the outcome is taken at most once, a cancelled wait leaves it retrievable, and the credit comes back exactly once. |
@@ -4724,6 +4772,7 @@ against reports and announcements.
 | `runtime.local-drain.handed-on-batch` | A batch a relay's owner hands on to its consumer while a drain observes the domain is never missing from the observation: the consumer admits the batch before the owner hands it on, the observation reads the relay's transit before its consumers' queues, and handing on releases the consumer's admission to the observation that acquires it | `loom_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it` (`src/runtime/local_drain_loom_models.rs`); fails when `self.handed_on.fetch_add(1, Ordering::Release);` weakened to `self.handed_on.fetch_add(1, Ordering::Relaxed);` |
 | `runtime.local-drain.flush-completion` | A message a force flush resumed is admitted work to a drain observation that sees the flush complete: the participant resumes the message before it completes its obligation, the observation reads the obligations before the node's work, and acquiring the completion makes the resumed message visible | `loom_a_message_a_flush_resumed_is_seen_by_a_drain_that_sees_the_flush_complete` (`src/runtime/local_drain_loom_models.rs`); fails when `self.force_flushes.load(Ordering::Acquire)` weakened to `self.force_flushes.load(Ordering::Relaxed)` |
 | `runtime.local-drain.buffered-arrival` | A batch a route takes into a buffer a force flush releases while a drain observes the node's admitted work, and whose arrival ends before the drain arms its next wake (the window between two of a drain's passes, in which no wake of it is armed, so the arrival's announcement reaches nothing), is in the work the drain's synchronized reading holds, and when the arrival saw the registration the reading also reads its count: the arrival counts itself before it publishes the arrival with a second update of the work-count word, which the drain's synchronization acquires. The drain registers as the domain drain does, with the node's admitted work and then the relay's transit, before it arms any wake. With no drain registered, the arrival counts nothing beyond the work. Notification is outside every Loom model, so the model holds the arrival in that window rather than relying on its wake | `loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it` (`src/runtime/local_drain_loom_models.rs`); fails when `self.word.fetch_add(0, Ordering::AcqRel);` in `src/runtime_drain_count.rs` weakened to `self.word.fetch_add(0, Ordering::Relaxed);` |
+| `runtime.local-drain.kept-arrival` | A batch a node took in from a relay that leaves the node's hands while a drain observes the node's admitted work, and has left them before the drain arms its next wake, is either still in the work the drain's synchronized reading holds, or, when the leaving saw the registration, its arrival is read: the leaving counts the arrival before it publishes the arrival with a second update of the work-count word, which the drain's synchronization acquires. A batch that left before the drain registered is in place for the drain's first flush. Notification is outside every Loom model, so the model holds the leaving in that window rather than relying on its wake | `loom_a_batch_that_left_a_nodes_hands_is_counted_for_the_drain_that_reads_after_it` (`src/runtime/local_drain_loom_models.rs`); fails when `self.word.fetch_add(0, Ordering::AcqRel);` in `src/runtime_drain_count.rs` weakened to `self.word.fetch_add(0, Ordering::Relaxed);` |
 | `runtime.ownership-handoff.flush-completion` | The ownership handoff's drain sees either an unfinished flush or the admitted message it resumed: it acquires flush completion before it reads admitted work. Parked work is retained for transfer and does not hold this drain | `loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion` (`src/runtime/local_drain_loom_models.rs`); fails when `self.force_flushes.load(Ordering::Acquire)` in `src/runtime/entity_gate.rs` weakened to `self.force_flushes.load(Ordering::Relaxed)` |
 | `server.state-assignment.drained-publication` | A state-assignment drain observes every write an operation admitted under the superseded assignment completed before it returns; `ArcSwap` internals stay opaque | `loom_assignment_drain_observes_every_completed_materialized_publication` (`src/runtime/state_store_loom_models.rs`); fails when `.fetch_sub(1, Ordering::Release)` in `src/runtime/state_store.rs` weakened to `.fetch_sub(1, Ordering::Relaxed)` |
 | `interconnect.relay.irreversible-admission` | Concurrent runtime admission and transport cancellation choose exactly one irreversible relay verdict, and a later participant cannot overwrite the winner | `loom_admission_and_cancellation_choose_one_irreversible_verdict` (`crates/interconnect/src/connection/relay_admission_choice.rs`); fails when the verdict's `compare_exchange` from pending is weakened to a `swap` |
