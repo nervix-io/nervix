@@ -398,7 +398,7 @@ precision in eight bytes. Decoding validates the same declaration before publish
 value.
 
 Consensus's `raft_a94c7b077f0ed4a3_` keyspaces and `ClusterState`
-metadata encoding 104 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+metadata encoding 105 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,

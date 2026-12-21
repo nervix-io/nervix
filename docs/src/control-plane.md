@@ -82,11 +82,11 @@ maintenance has no cadence, as [The Leader's Maintenance](#the-leaders-maintenan
 defaults and inspection of these capabilities.
 
 Coordination guarantees use the committed parameter record: forced-recovery budgets, handoff
-reconciliation polling, domain-drain polling and readiness propagation. An operation captures its
+reconciliation polling and readiness propagation. An operation captures its
 applicable values at admission. A polling tick never restarts or extends the operation's deadline.
-An entity gate, a paused domain's drain, a backup cut's drain and a DROP's report ask every node
-at once, and each node replies, or announces its reading, as soon as it reaches the state they wait
-for. An exchange an operation sends
+An entity gate, a paused domain's drain, a backup cut's drain, a DROP's report, a STOP's drain and
+a STOP's report ask every node at once, and each node replies, or announces its reading, as soon as
+it reaches the state they wait for. An exchange an operation sends
 waits for its peer for as long as the peer lives, bounded only by the operation's remaining budget, as
 [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) states. Startup subscribes to
 gossip when it needs settings from a running peer and to committed parameter changes when it needs

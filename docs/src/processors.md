@@ -619,9 +619,18 @@ order, `RELOCATE`, `DRAIN NODE`, a [partition move](relay.md#changing-the-partit
 quiesced backup and its restore cut nothing and send nothing again. After a crash, a forced
 recovery, an enforced stop, a power loss or a restore from a `WITHOUT PAUSE` backup, a window branch
 continues from the newest surviving copy of its window. Rows the window confirmed after that copy
-are lost: no source sends them again, so nothing is counted twice. A crash loses at most the rows
-accepted since the window's newest copy, which is the contract [Inferencer State And
-Recovery](inferencer-state.md#replay-skips-and-duplicates) states for carried tensors.
+are lost: no source sends them again, so nothing is counted twice. While the branch itself
+continues, a crash loses at most the rows accepted since the window's newest copy, which is the
+contract [Inferencer State And Recovery](inferencer-state.md#replay-skips-and-duplicates) states for
+carried tensors.
+
+A window continues only in a branch that still exists. Its parametrizer's partition keeps the list
+of branches, and that list reaches a replica apart from the copies of their windows. When the node
+that ran the partition is lost, the newest list that survives decides, and it can be older than the
+copies. A branch it does not name [has ended](#deduplicator), and every row of its window is lost,
+the copied ones included. For example, a replica holds a window of `acme` and a window of `beta`
+with one row each, and a list that names only `acme`. Once the replica takes over, `acme` continues
+with its row, and the next record of `beta` starts a new branch with an empty window.
 
 Every copy a window branch publishes records whether it is the branch's final copy, published as the
 branch stopped or handed over or taken by a quiesced backup cut, after which the window confirmed
@@ -640,6 +649,14 @@ age in domain time, left out when the domain's clock cannot be read or stands be
 branch key appears. The counter
 [`nervix_window_state_recoveries_total`](metrics-and-observability.md#window-state-recoveries)
 counts these reports.
+
+Some of those branches can be missing from the list of branches their parametrizer's partition
+recovered. The processor ends them once its node knows the list, and reports it at `info`: `window
+branches ended because their parametrizer's list of branches does not name them; every row their
+copies held is lost`, with the `domain`, the `window` and the number of `branches` that ended. The
+counter [`nervix_window_lost_branches_total`](metrics-and-observability.md#window-state-recoveries)
+counts them. A branch its partition had just removed when the node was lost can be among them,
+because the list no longer names it either.
 
 ### Inspect Retained Window State
 
