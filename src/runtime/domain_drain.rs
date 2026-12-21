@@ -20,6 +20,10 @@
 //! new reading until its coordinator withdraws it, because only the coordinator sees every node's
 //! readings, and a node whose part drained still releases the work another node's flush sends it
 //! later. A settling question answers with the first reading that settles it.
+//!
+//! One question names graph nodes instead: deliver the rows they hold, for a hold elsewhere that
+//! waits until an ingestor's records are finished. It stands too, and announces nothing, because
+//! its coordinator reads what is left from the ingestor's own node.
 
 #![cfg_attr(
     nervix_lint,
@@ -82,6 +86,11 @@ pub(in crate::runtime) enum FlushDemand {
     /// running, and another once work moved since the previous one, so a flush that finds nothing
     /// to move is not repeated until something does.
     WhileHolding,
+    /// The node has every unit the question reaches flush at once, and again once work moved in them
+    /// since, whatever its counts hold: the coordinator asks because records are unfinished
+    /// somewhere, and a WASM guest can hold one that no count shows. Units that finish their flushes
+    /// at different times never wait for each other.
+    WhileAsked,
     /// The question starts no generation of its own.
     None,
 }
@@ -303,10 +312,32 @@ const ADMISSIONS_WITHIN_A_RUN: &str = "the buffers of one domain take a billion 
                                        for over five centuries before their admissions reach \
                                        u64::MAX";
 
-/// One question a node holds about its domain: what it reads, when that reading settles it, and
-/// whether it releases what it waits for.
+/// Whose work in a domain a held question registers with and releases.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::runtime) enum DrainReach<'a> {
+    /// Everything the node holds of the domain.
+    Domain,
+    /// What the node holds in these graph nodes, in every unit of them it runs apart from the ones
+    /// a planned move holds here. That move's own drain flushes those, and freezes them once they
+    /// hold nothing, after which a unit completes no flush until the move ends. A relay stands for
+    /// the batches the node holds of it for its consumers.
+    GraphNodes(&'a BTreeSet<NodeRef>),
+}
+
+impl DrainReach<'_> {
+    fn covers(self, node: &NodeRef) -> bool {
+        match self {
+            Self::Domain => true,
+            Self::GraphNodes(nodes) => nodes.contains(node),
+        }
+    }
+}
+
+/// One question a node holds about its domain: whose work it is about, what it reads, when that
+/// reading settles it, and whether it releases what it waits for.
 pub(in crate::runtime) struct DomainQuestion<'a, Read, Settled> {
     pub(in crate::runtime) domain: &'a DomainName,
+    pub(in crate::runtime) reach: DrainReach<'a>,
     /// The acknowledgement count the reading reads, which the question registers with; none for a
     /// reading that reads no acknowledgement count.
     pub(in crate::runtime) acknowledgements: Option<DomainAcknowledgements>,
@@ -360,6 +391,7 @@ impl Runtime {
             self.hold_domain_question(
                 DomainQuestion {
                     domain,
+                    reach: DrainReach::Domain,
                     acknowledgements: Some(DomainAcknowledgements::Every),
                     flush: FlushDemand::WhileHolding,
                     read: |runtime: &Self| runtime.domain_drain_status(domain),
@@ -386,6 +418,7 @@ impl Runtime {
             self.hold_domain_question(
                 DomainQuestion {
                     domain,
+                    reach: DrainReach::Domain,
                     acknowledgements: Some(DomainAcknowledgements::ExceptParked),
                     flush: FlushDemand::WhileHolding,
                     read: |runtime: &Self| runtime.local_domain_drain_status(domain),
@@ -420,6 +453,7 @@ impl Runtime {
         self.hold_domain_question(
             DomainQuestion {
                 domain,
+                reach: DrainReach::Domain,
                 acknowledgements: Some(DomainAcknowledgements::ExceptParked),
                 flush: FlushDemand::None,
                 read: |runtime: &Self| runtime.local_domain_drain_status(domain),
@@ -430,6 +464,37 @@ impl Runtime {
             progress,
         )
         .await
+    }
+
+    /// Delivers the rows `graph_nodes` hold on this node, and those that reach them later, until
+    /// the coordinator withdraws the question. The coordinator's hold waits until the records of an
+    /// ingestor are finished, and these nodes can hold them.
+    ///
+    /// Only `graph_nodes` are flushed. Everything else this node runs of the domain keeps its
+    /// cadence, and what it is doing holds up no flush of theirs. A unit of them that a planned move
+    /// holds on this node is left to that move's own drain, which flushes it.
+    pub(crate) async fn deliver_rows_of(
+        &self,
+        domain: &DomainName,
+        graph_nodes: &BTreeSet<NodeRef>,
+    ) -> Infallible {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Nothing settles a standing question, so its hold ends only when the coordinator
+            // withdraws it.
+            self.hold_domain_question(
+                DomainQuestion {
+                    domain,
+                    reach: DrainReach::GraphNodes(graph_nodes),
+                    acknowledgements: None,
+                    flush: FlushDemand::WhileAsked,
+                    read: |_: &Self| (),
+                    settled: |(): &()| false,
+                },
+                |()| {},
+            )
+            .await;
+        }
     }
 
     /// Reads the domain until `question` settles, registered with every owner of its work so that
@@ -446,6 +511,7 @@ impl Runtime {
     {
         let DomainQuestion {
             domain,
+            reach,
             acknowledgements,
             flush,
             read,
@@ -459,7 +525,7 @@ impl Runtime {
             // An emitter task registers its status and confirmation counts once it runs, which can
             // follow the revision that started it, so the question registers afresh when one does.
             let mut emitters_changed = std::pin::pin!(self.inner.emitter_registrations.notified());
-            let owners = self.domain_drain_owners(domain);
+            let owners = self.domain_drain_owners(domain, reach);
             let registration = owners.register(acknowledgements);
             let mut last_flush = None::<DomainMotion>;
             loop {
@@ -473,17 +539,27 @@ impl Runtime {
                 if settled(&status) {
                     return status;
                 }
-                if flush == FlushDemand::WhileHolding
+                if flush != FlushDemand::None
                     && let Some(flushes) = &owners.flushes
                 {
                     let motion = owners.motion(acknowledgements);
-                    if motion.holds_work()
-                        && last_flush
-                            .as_ref()
-                            .is_none_or(|before| motion.progressed_since(before))
-                        && flushes.request_for_drain()
-                    {
-                        tracing::trace!(%domain, "a domain drain requested a force flush");
+                    let moved = last_flush
+                        .as_ref()
+                        .is_none_or(|before| motion.progressed_since(before));
+                    let requested = match flush {
+                        FlushDemand::WhileHolding => {
+                            moved && motion.holds_work() && flushes.request_for_drain()
+                        }
+                        FlushDemand::WhileAsked => {
+                            if moved {
+                                flushes.request_for_units(&owners.counters);
+                            }
+                            moved
+                        }
+                        FlushDemand::None => false,
+                    };
+                    if requested {
+                        tracing::trace!(%domain, ?reach, "a domain drain requested a force flush");
                         last_flush = Some(motion);
                     }
                 }
@@ -518,7 +594,7 @@ impl Runtime {
             let mut emitters_changed = std::pin::pin!(self.inner.emitter_registrations.notified());
             let mut owners = Vec::with_capacity(domains.len());
             for domain in domains {
-                owners.push(self.domain_drain_owners(domain));
+                owners.push(self.domain_drain_owners(domain, DrainReach::Domain));
             }
             let mut registrations = Vec::with_capacity(owners.len());
             for domain_owners in &owners {
@@ -550,7 +626,8 @@ impl Runtime {
     /// The work of `domain` this node holds that a force flush could move on, which a drain that
     /// releases work compares with the motion of its previous flush.
     pub(in crate::runtime) fn domain_motion(&self, domain: &DomainName) -> DomainMotion {
-        self.domain_drain_owners(domain).motion(None)
+        self.domain_drain_owners(domain, DrainReach::Domain)
+            .motion(None)
     }
 
     /// Requests a force-flush generation of `domain` for a drain unless one is running, and tells
@@ -562,19 +639,28 @@ impl Runtime {
         }
     }
 
-    /// Every owner of `domain`'s work on this node, as the node holds them now.
-    fn domain_drain_owners(&self, domain: &DomainName) -> DomainDrainOwners {
+    /// Every owner of the work of `domain` within `reach` on this node, as the node holds them now.
+    /// The domain's acknowledgement roots and its generators' activity are counted for the whole
+    /// domain, so only a question about the whole domain has them.
+    fn domain_drain_owners(&self, domain: &DomainName, reach: DrainReach<'_>) -> DomainDrainOwners {
+        let (acks, generators) = match reach {
+            DrainReach::Domain => (
+                self.inner
+                    .in_flight_by_domain
+                    .get(domain)
+                    .map(|acks| acks.value().clone()),
+                self.inner
+                    .generator_activity_by_domain
+                    .get(domain)
+                    .map(|generators| generators.value().clone()),
+            ),
+            DrainReach::GraphNodes(_) => (None, None),
+        };
+        let covers =
+            |entity: &DomainNodeRef| &entity.domain == domain && reach.covers(&entity.node);
         let mut owners = DomainDrainOwners {
-            acks: self
-                .inner
-                .in_flight_by_domain
-                .get(domain)
-                .map(|acks| acks.value().clone()),
-            generators: self
-                .inner
-                .generator_activity_by_domain
-                .get(domain)
-                .map(|generators| generators.value().clone()),
+            acks,
+            generators,
             // A domain without a force-flush coordinator has no participant on this node to flush.
             // A participant creates the coordinator as a revision starts it, and the question then
             // registers afresh.
@@ -585,35 +671,48 @@ impl Runtime {
                 .map(|flushes| flushes.value().clone()),
             ..DomainDrainOwners::default()
         };
+        let moving = match reach {
+            DrainReach::Domain => Vec::new(),
+            DrainReach::GraphNodes(_) => self.ownership_holds(),
+        };
         for counters in self.inner.node_quiesce_counters.iter() {
-            if &counters.key().entity.domain == domain {
-                owners.counters.push(counters.value().clone());
+            let key = counters.key();
+            if !covers(&key.entity) {
+                continue;
             }
+            let unit = NodeUnitRef::new(key.entity.node.clone(), key.unit);
+            if moving
+                .iter()
+                .any(|hold| &hold.domain == domain && hold.targets.contains(&unit))
+            {
+                continue;
+            }
+            owners.counters.push(counters.value().clone());
         }
         for fanout in self.inner.relay_boundary_fanouts.iter() {
-            if &fanout.key().domain == domain {
+            if covers(fanout.key()) {
                 owners.relays.push(fanout.value().clone());
             }
         }
         for messages in self.inner.emitter_buffers.iter() {
-            if &messages.key().entity.domain == domain {
+            if covers(&messages.key().entity) {
                 owners.emitter_messages.push(messages.value().clone());
             }
         }
         for confirmations in self.inner.emitter_confirmation_waits.iter() {
-            if &confirmations.key().entity.domain == domain {
+            if covers(&confirmations.key().entity) {
                 owners
                     .emitter_confirmations
                     .push(confirmations.value().clone());
             }
         }
         for status in self.inner.emitter_statuses.iter() {
-            if &status.key().entity.domain == domain {
+            if covers(&status.key().entity) {
                 owners.emitter_statuses.push(status.value().clone());
             }
         }
         for control in self.inner.ingestor_quiescence.iter() {
-            if &control.key().entity.domain == domain {
+            if covers(&control.key().entity) {
                 owners.ingestors.push(control.value().clone());
             }
         }
@@ -627,9 +726,14 @@ impl Runtime {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use nervix_interconnect::EntityGatePurpose;
+    use nervix_models::{CoordinationIdentity, EntityGateTargets};
     use nervix_primitives::sync::watch;
 
-    use super::*;
+    use super::{
+        super::force_flush::{DomainForceFlushCompletion, DomainForceFlushParticipant},
+        *,
+    };
 
     /// Waits for the reading the question announces after `seen` readings.
     async fn next_reading(
@@ -678,6 +782,118 @@ mod tests {
                 .is_none(),
             "a node holding no admitted work requested a force-flush generation"
         );
+        question.abort();
+    }
+
+    /// A junction of `domain` on one node: its work counts and its registration with the domain's
+    /// force flushes.
+    struct FlushedJunction {
+        node: NodeRef,
+        counters: Arc<NodeQuiesceCounters>,
+        flushes: DomainForceFlushParticipant,
+    }
+
+    impl FlushedJunction {
+        fn on(runtime: &Runtime, domain: &DomainName, name: &str) -> Self {
+            let node = NodeRef::new(ModelKind::Junction, named::<ModelName>(name));
+            let counters = runtime.node_quiesce_counters(domain, node.clone());
+            Self {
+                flushes: runtime.force_flush_participant(domain, counters.clone()),
+                node,
+                counters,
+            }
+        }
+
+        async fn next_flush(&mut self) -> DomainForceFlushCompletion {
+            let flush = self.flushes.changed().await;
+            flush.assured("the domain's flush coordinator stays open while the test runs")
+        }
+
+        fn owes_a_flush(&mut self) -> bool {
+            let owed = self.flushes.pending_completion();
+            owed.assured("the domain's flush coordinator stays open while the test runs")
+                .is_some()
+        }
+    }
+
+    /// Asks `runtime` to deliver the rows of `graph_nodes` until the returned task is aborted.
+    fn deliver(
+        runtime: &Runtime,
+        domain: &DomainName,
+        graph_nodes: &[&NodeRef],
+    ) -> nervix_primitives::task::JoinHandle<Infallible> {
+        let asking = runtime.clone();
+        let asked = domain.clone();
+        let graph_nodes = graph_nodes
+            .iter()
+            .map(|node| (*node).clone())
+            .collect::<BTreeSet<_>>();
+        nervix_primitives::task::spawn(
+            async move { asking.deliver_rows_of(&asked, &graph_nodes).await },
+        )
+    }
+
+    /// The junction collects a row only once its previous flush ran, so each row would rest there
+    /// for as long as the junction collects if the question did not ask for another flush. The
+    /// question flushes once although no count shows a row, since a WASM guest can hold one.
+    #[nervix_primitives::test]
+    async fn a_delivery_question_flushes_named_graph_nodes_for_every_row_that_reaches_them() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        let mut collecting = FlushedJunction::on(&runtime, &domain, "collecting");
+        let mut beside = FlushedJunction::on(&runtime, &domain, "beside");
+        let mut collected = OutputBufferQuiesceGauge::new(collecting.counters.clone());
+
+        let question = deliver(&runtime, &domain, &[&collecting.node]);
+
+        assert!(collecting.next_flush().await.complete());
+        for _ in 0..3 {
+            collected.add_batch();
+            let flush = collecting.next_flush().await;
+            collected.remove_batches(1);
+            assert!(flush.complete());
+        }
+        assert!(
+            !beside.owes_a_flush(),
+            "a graph node the question does not name keeps its cadence"
+        );
+        question.abort();
+    }
+
+    /// A unit a planned move holds freezes once it holds nothing, and a frozen unit completes no
+    /// flush until the move ends. The move's own drain flushes it before that.
+    #[nervix_primitives::test]
+    async fn a_delivery_question_leaves_a_unit_a_planned_move_holds_to_that_moves_drain() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        let mut moving = FlushedJunction::on(&runtime, &domain, "moving");
+        let mut staying = FlushedJunction::on(&runtime, &domain, "staying");
+        let coordination = CoordinationIdentity::new(named("coordinator"), 1, 1);
+        runtime
+            .engage_entity_gate_operation(
+                &coordination,
+                &domain,
+                &[],
+                &EntityGateTargets::Units(vec![NodeUnitRef::new(
+                    moving.node.clone(),
+                    Unit::SINGLE,
+                )]),
+                EntityGatePurpose::OwnershipHandoff,
+                EntityGateLease {
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    reason: "a planned move of one of two junctions",
+                },
+            )
+            .await
+            .assured("the hold of a unit this node runs engages");
+        // Engaging the hold flushes the whole domain once.
+        assert!(moving.next_flush().await.complete());
+        assert!(staying.next_flush().await.complete());
+
+        let question = deliver(&runtime, &domain, &[&moving.node, &staying.node]);
+
+        assert!(staying.next_flush().await.complete());
+        assert!(!moving.owes_a_flush());
         question.abort();
     }
 

@@ -46,6 +46,8 @@ pub enum HeldDomainQuestion {
     StopReport,
     /// The leader's question about the units of a partition transition the node runs.
     PartitionTransition,
+    /// The question that has a node deliver the records another node's hold waits for.
+    RecordDelivery,
 }
 
 impl HeldDomainQuestion {
@@ -60,6 +62,7 @@ impl HeldDomainQuestion {
             DrainWatch::StopDrain(request) => Some(Self::StopDrain(request.step)),
             DrainWatch::StopReport(_) => Some(Self::StopReport),
             DrainWatch::PartitionTransition(_) => Some(Self::PartitionTransition),
+            DrainWatch::RecordDelivery(_) => Some(Self::RecordDelivery),
         }
     }
 }

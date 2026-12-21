@@ -419,6 +419,15 @@ The [drain exchange](#drain-exchange) carries these questions with every other d
 coordinator asks the participant about. The receiver observes only holds already registered under
 the questions' identities.
 
+A hold of an ingestor also waits until the ingestor's records are finished, wherever they are. While
+a participant's newest counts show outstanding acknowledgements, the coordinator asks each node that
+can hold one of those records, participant or not, one more question over the same exchange. It names
+the domain and the graph nodes whose rows the node is to deliver, and it stands: the node keeps
+delivering until the coordinator withdraws it, and sends neither counts nor an answer. A node answers
+it only for the node it sees leading. A question that ends because the node left, restarted or lost
+its connection is asked again once the node can answer, and the hold never waits for it. [Control
+Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines which nodes are asked.
+
 The gate's `ENTITY_GATE_DEADLINE` bounds engagement and the drain. A participant that is slow while
 it lives costs time. Connection loss can move outstanding questions to the replacement connection
 with the same identities. Engagement retries retain the original identity and complete scope and
@@ -711,8 +720,9 @@ receives with that limit, and the dataflow node status that says whether an emit
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
 key counts, and the [drain exchange](#drain-exchange)'s questions of every kind, an entity gate's
-drain, a paused domain's with the revision that paused it, each step of a backup cut's and a
-drop's report, with their readings and answers. It also covers the states a forced recovery reports
+drain, a paused domain's with the revision that paused it, each step of a backup cut's, a
+drop's report and the delivery of the records an ingestor's hold waits for, with their readings and
+answers. It also covers the states a forced recovery reports
 it reset, among them those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with
 the `no_replica` cause, in the committed schedule's ownership transitions and in a destination's
 answer to the recovery's preparation. Peers must match it exactly.
@@ -1170,10 +1180,10 @@ peers.
 
 A coordinator that waits for nodes to reach a state asks each node once, and asks them all at
 once, over the drain exchange: an ordered duplex stream it keeps to each peer while it has a
-question outstanding there. The exchange carries seven kinds of question, each with its own
+question outstanding there. The exchange carries eight kinds of question, each with its own
 coordination identity. A question either settles, and the node answers it once it reaches the
-asked state, or stands, and the node announces each new reading until the coordinator withdraws
-it:
+asked state, or stands, and the node acts on it and announces each new reading until the coordinator
+withdraws it:
 
 - **Entity.** Settles once the node's part of an entity gate's hold drained, as
   [The Hold Of A Planned Move](./control-plane.md#the-hold-of-a-planned-move) and the gates of
@@ -1203,14 +1213,20 @@ it:
   that runs a unit of the parametrizer's keyed entities once per transition and retires the
   transition when every node answered, as [Changing The Partition
   Count](./relay.md#changing-the-partition-count) describes.
+- **Record delivery.** Stands, and has no reading. The node keeps delivering the rows the graph
+  nodes the question names hold on it, and those that reach them later, for an entity gate's hold
+  that waits until an ingestor's records are finished. The coordinator reads what is left from the
+  ingestor's own node, as [Planned Ownership Handoffs And
+  Failover](./control-plane.md#planned-ownership-handoffs-and-failover) describes.
 
 The node holds each question registered with the owners of what it reads before it reads them, so
 the state changing between its read and its wait still wakes it, and it streams each new reading as
 progress. While it holds a paused domain's question, a cut's quiet step or a stop's release step, it
 drives the force flushes that release the work it holds, including work another node's flush sends
 it after its own part drained; a standing question is how the coordinator keeps every node doing so
-until the last one drains. It takes a backup cut's, a drop report's, a stop's or a partition
-transition's question only from a coordinator it sees leading, and holds the question until it
+until the last one drains. A record delivery question drives flushes of the graph nodes it names
+alone. The node takes a backup cut's, a drop report's, a stop's, a partition transition's or a record
+delivery's question only from a coordinator it sees leading, and holds the question until it
 does. Answering never installs runtime state.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a
