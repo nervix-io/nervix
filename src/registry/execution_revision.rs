@@ -1208,6 +1208,50 @@ mod tests {
         assert_ne!(target(&redefined, &staying), target(&before, &staying));
     }
 
+    /// What a node's parametrization declares is part of its target, a partition count its
+    /// parametrizer declares included. The count an inherited parametrizer takes from its topics is
+    /// observed, so the target is the same before the first observation and under every count.
+    #[test]
+    fn a_target_covers_a_declared_partition_count_and_no_observed_one() {
+        use nervix_models::ResolvedParametrizerPartitions::{Direct, Inherited};
+
+        let owner = named::<ClusterNodeName>("node-1");
+        let moved = NodeUnitRef::new(relay(), Unit::SINGLE);
+        let target = |partitions: Option<nervix_models::ResolvedParametrizerPartitions>| {
+            let mut scheduled = schedule(nonzero!(2usize));
+            place_relay(&mut scheduled, &owner);
+            let key_schema = scheduled
+                .schedule
+                .configured::<CreateSchema>(named::<ModelName>("event"))
+                .assured("the schedule declares its key schema")
+                .clone();
+            let awaiting =
+                ResolvedParametrization::awaiting_topology(named("by_value"), key_schema);
+            scheduled
+                .schedule
+                .nodes
+                .get_mut(&relay())
+                .assured("the fixture schedules its relay")
+                .resolved_parametrization = Some(match partitions {
+                Some(partitions) => awaiting.with_partitions(partitions),
+                None => awaiting,
+            });
+            OwnershipFingerprints::of(&scheduled)
+                .assured("the fixture schedule fingerprints")
+                .target(&moved)
+        };
+        let unobserved = target(None);
+        for count in [nonzero!(1u16), nonzero!(2u16), nonzero!(u16::MAX)] {
+            assert_eq!(target(Some(Inherited(count))), unobserved);
+            assert_ne!(target(Some(Direct(count))), unobserved);
+        }
+        assert_ne!(
+            target(Some(Direct(nonzero!(2u16)))),
+            target(Some(Direct(nonzero!(4u16)))),
+            "another declared count places the unit's keys otherwise"
+        );
+    }
+
     #[test]
     fn bolero_execution_revision_preserves_unit_placement_and_reassignment() {
         bolero::check!()
@@ -1296,10 +1340,16 @@ mod tests {
                     ScheduleDelta::EntitySwap { reassignments, .. }
                         if reassignments == vec![NodeUnitRef::new(relay.clone(), unit)]
                 ));
+                let mut observed = before.clone();
+                observed.schedule.partition_topology = arbitrary.partition_topology();
+                let observes =
+                    observed.schedule.partition_topology != before.schedule.partition_topology;
                 let committed =
                     OwnershipFingerprints::of(&before).assured("the schedule fingerprints");
                 let moved =
                     OwnershipFingerprints::of(&after).assured("the moved schedule fingerprints");
+                let observed = OwnershipFingerprints::of(&observed)
+                    .assured("the observed schedule fingerprints");
                 for (key, assignment) in &before.placement.of(&relay).units {
                     let member = NodeUnitRef::new(relay.clone(), *key);
                     assert_eq!(revision.ownership_base(&member), committed.base(&member));
@@ -1307,6 +1357,8 @@ mod tests {
                         revision.ownership_target(&member),
                         committed.target(&member)
                     );
+                    assert_eq!(committed.base(&member) != observed.base(&member), observes);
+                    assert_eq!(committed.target(&member), observed.target(&member));
                     if *key == unit {
                         assert_ne!(committed.base(&member), moved.base(&member));
                         assert_ne!(committed.target(&member), moved.target(&member));

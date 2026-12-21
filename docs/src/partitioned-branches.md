@@ -284,6 +284,14 @@ configuration and leader tenure that requested them. A delayed result cannot rep
 configuration or a successor leader's decision. Publication changes the affected entities while the
 rest of the domain continues running.
 
+A publication may commit while a statement changes the same domain. A statement that has not
+committed yet was planned from the earlier topology, so it is refused. A statement that has committed
+finishes: an observation gives no unit another owner and changes no state a [planned
+handoff](execution-plans.md#placement-resources-and-recovery) carries, so the units the statement
+moved still activate, with what they handed over. A publication that deals a reader's units anew is a
+planned handoff of its own. While another one still holds those units it fails, and the leader
+publishes the topology again at its next observation.
+
 Before readers change, Nervix drains admitted work, including pending key claims, and transfers
 committed offsets into the new reader layout. Intake resumes after the affected owners install the
 new schedule. Kafka observation follows the leader's `control-plane-kafka-partition-watch-interval`
@@ -431,13 +439,25 @@ the two sides correspond:
 | --- | --- | --- |
 | `identity` | Unit for unit: both sides single, two graph nodes of one parametrizer, an ingestor's `INSTANCES PER TRANSPORT PARTITION` instances and the relays it constructs, or an input relay and an emitter's `INSTANCES PER PARTITION` instances. | All four. |
 | `fiber` | A declared mapping from a relay to an emitter: every partition to a single emitter, or partition `p` to instance `p mod n`. | All four, applied to each fiber. |
-| `single↔many` | One side has one unit and the other several, with no declared mapping, such as a partitioned relay that a reingestor reads. | `NEUTRAL` and `SUGGEST SEPARATION`. |
+| `single↔many` | One side has one unit and the other several, with no declared mapping, such as a relay of several partitions that a reingestor reads. | `NEUTRAL` and `SUGGEST SEPARATION`. |
 | `data-dependent` | The unit a record reaches depends on its data or on competing readers: an ingestor or reingestor writing a relay of several units, except the identity case above. | `NEUTRAL` only. |
 
 A rule is validated hop by hop on the policy that wins rank resolution, and a refusal names the
 hop and its class. Every change to the graph classifies every rule again against the candidate
 graph, including changes to a partition count, to instancing, to parametrization and to routes, and
 a change that would leave a rule inapplicable is refused.
+
+The class depends on the declarations alone, never on a count Nervix observes. `PARTITIONS
+INHERITED` counts as several partitions before the first observation and under every observed
+count, one included, and `PARTITIONS n INHERITED` counts as its `n`. A relay of an inherited
+parametrizer feeding a single emitter is therefore a fiber from the moment the rule is created, and
+observing the transport partitions, or a change to their number, never makes a committed rule
+inapplicable.
+
+A route from a graph node's error arms to its error relay is no placement hop: no rule covers it
+and no corridor runs through it, so a rule never places an error relay with the graph node whose
+errors it receives. [Path-gated coverage](placement.md#understanding-path-gated-coverage) lists the
+relationships placement follows.
 
 A domain has no default placement. `CREATE PLACEMENT <name> DOMAIN WIDE <policy> [RANK <n>]` covers
 every eligible hop, with the same rank precedence and the same hop validation as a corridor, so a
