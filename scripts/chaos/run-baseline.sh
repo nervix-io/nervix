@@ -154,6 +154,11 @@ declare -A scenario_verdict_symptoms=(
         changed-records unexpected-records'
     [inferencer-errors]='inferencer-scores inferencer-audit inferencer-error-duplicates
         inferencer-error-records negative-acknowledgements emitter-failures'
+    [credential-renewal]='reload-outcome-missing reload-outcome-repeated unchanged-reload-changed
+        renewal-presented-early renewal-not-applied renewal-not-presented refused-reload-not-reported
+        refusal-changed-certificate output-stalled node-restarted cluster-not-whole ownership-moved
+        leadership-changed duplicate-records missing-records changed-records unexpected-records
+        negative-acknowledgements emitter-failures error-events'
 )
 
 # Prints the symptoms the verdict of SCENARIO can name, one per line, or nothing.
@@ -289,7 +294,8 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=180
                 overall_timeout=1200
             elif [[ "${scenario}" == capability-roll || "${scenario}" == parameter-return \
-                || "${scenario}" == parameter-live || "${scenario}" == prerequisite-refusal ]]; then
+                || "${scenario}" == parameter-live || "${scenario}" == prerequisite-refusal \
+                || "${scenario}" == credential-renewal ]]; then
                 record_count=1000
                 overall_timeout=1800
             fi
@@ -586,7 +592,7 @@ fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | alteration-handover | key-failures) ;;
     correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | acknowledgements | inferencer-errors) ;;
-    capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition) ;;
+    capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | credential-renewal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
 # The node-settings scenarios start every node through node-launch.sh, which applies the settings
@@ -669,7 +675,7 @@ esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures) recovery_scenario=true ;;
     correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | acknowledgements | inferencer-errors) recovery_scenario=true ;;
-    repartition) recovery_scenario=true ;;
+    repartition | credential-renewal) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -696,10 +702,11 @@ case "${scenario}" in
     restore-fault) restore_guest_bytes=$((2 * 1024 * 1024)) ;;
     restore-volume) restore_guest_bytes=$((40 * 1024 * 1024)) ;;
 esac
-# Every scenario that injects a fault drives Pumba through the local Docker daemon.
+# Every scenario that injects a fault drives Pumba through the local Docker daemon. A credential
+# renewal only signals its nodes, through Docker itself.
 uses_pumba=true
 case "${scenario}" in
-    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | alteration-handover | key-failures | correlator-comparison | window-result | parameter-live | acknowledgements | inferencer-errors) uses_pumba=false ;;
+    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | alteration-handover | key-failures | correlator-comparison | window-result | parameter-live | acknowledgements | inferencer-errors | credential-renewal) uses_pumba=false ;;
 esac
 if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
@@ -798,6 +805,9 @@ if [[ "${scenario}" == restore-volume && "${outage_option_set}" == true ]]; then
 fi
 if [[ "${node_settings_scenario}" == true && "${outage_option_set}" == true ]]; then
     setup_error "${scenario} holds each node down until its own conditions; --outage-seconds is for crash and cluster-restart scenarios"
+fi
+if [[ "${scenario}" == credential-renewal && "${outage_option_set}" == true ]]; then
+    setup_error 'credential-renewal stops no node; --outage-seconds is for crash and cluster-restart scenarios'
 fi
 if [[ "${scenario}" == restore-fault && "${fault}" == leader-partition && "${outage_option_set}" == true ]]; then
     setup_error 'leader-partition holds its isolation until the restore ends; --outage-seconds is for the crash faults'
@@ -1013,7 +1023,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1308,6 +1318,10 @@ elif [[ "${scenario}" == domain-time ]]; then
     compose_args+=(--profile paced)
 elif [[ "${scenario}" == alteration-handover || "${scenario}" == key-failures || "${scenario}" == correlator-comparison ]]; then
     compose_args+=(--profile events)
+elif [[ "${scenario}" == credential-renewal ]]; then
+    # The error-event observers and the helper that probes the certificate each interconnect
+    # listener presents.
+    compose_args+=(--profile events --profile credential-renewal)
 fi
 if [[ "${node_settings_scenario}" == true ]]; then
     compose_args+=(--file "${script_dir}/compose.node-settings.yaml")
@@ -1942,9 +1956,10 @@ finish() {
             if [[ "${outage_option_set}" == true ]]; then
                 reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
             fi
-        elif [[ "${scenario}" == graceful-stop || "${scenario}" == key-failures || "${scenario}" == observed-handoff ]]; then
-            # A graceful stop, the key failures and an observed handoff run only on three nodes, and
-            # an expected failure is part of their run.
+        elif [[ "${scenario}" == graceful-stop || "${scenario}" == key-failures || "${scenario}" == observed-handoff \
+            || "${scenario}" == credential-renewal ]]; then
+            # A graceful stop, the key failures, an observed handoff and a credential renewal run only
+            # on three nodes, and an expected failure is part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -2094,7 +2109,7 @@ finish() {
             local case_directory
             for case_directory in stale former-owner restart stateful repartition endpoints lifetimes domain-time mixed graceful-stop \
                 alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch observed-handoff inferencer-errors capability-roll parameter-return \
-                parameter-live prerequisite-refusal; do
+                parameter-live prerequisite-refusal credential-renewal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
                     evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
@@ -2102,6 +2117,13 @@ finish() {
                     \( -name '*.json' -o -name '*.ndjson' -o -name 'pumba*.txt' -o -name '*.log' \) \
                     -size +0c 2>/dev/null | sort)
             done
+            # A credential renewal's steps: each step's record, signal, logs and probe documents.
+            if [[ -d "${artifact_dir}/credential-renewal/steps" ]]; then
+                while IFS= read -r evidence_path; do
+                    evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
+                done < <(find "${artifact_dir}/credential-renewal/steps" -mindepth 2 -maxdepth 2 -type f \
+                    \( -name '*.json' -o -name '*.ndjson' -o -name '*.log' \) -size +0c 2>/dev/null | sort)
+            fi
         fi
         if [[ "${scenario}" == degraded-links ]]; then
             for evidence_path in results/degraded-progress.json results/degraded-links.json \
@@ -2335,10 +2357,15 @@ select_run_network() {
         --arg three "${CHAOS_NODE_3_ADDRESS}"
 }
 
+# Issues NODE_ID a key and a certificate from the run's authority that name HOSTNAME and the node's
+# nervix://cluster/CLUSTER/node/NODE_ID identity, appending OpenSSL's output to DIAGNOSTICS. The key,
+# request, extension and certificate are STEM-key.pem, STEM.csr, STEM.ext and STEM.pem in the run's
+# TLS directory, STEM being NODE_ID unless a fifth argument names another, as a renewal of the same
+# identity does.
 issue_interconnect_certificate() {
-    local cluster="$1" node_id="$2" hostname="$3" diagnostics="$4"
+    local cluster="$1" node_id="$2" hostname="$3" diagnostics="$4" stem="${5:-$2}"
     local tls_dir="${artifact_dir}/tls"
-    local extension="${tls_dir}/${node_id}.ext"
+    local extension="${tls_dir}/${stem}.ext"
     cat >"${extension}" <<EOF
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,${interconnect_leaf_key_usage}
@@ -2347,15 +2374,15 @@ subjectAltName=DNS:${hostname},URI:nervix://cluster/${cluster}/node/${node_id}
 EOF
     run_bounded 30 openssl req -newkey "${interconnect_key_algorithm}" "${interconnect_digest_args[@]}" -nodes \
         -subj "/CN=${hostname}" \
-        -keyout "${tls_dir}/${node_id}-key.pem" \
-        -out "${tls_dir}/${node_id}.csr" >>"${diagnostics}" 2>&1
+        -keyout "${tls_dir}/${stem}-key.pem" \
+        -out "${tls_dir}/${stem}.csr" >>"${diagnostics}" 2>&1
     run_bounded 30 openssl x509 -req "${interconnect_digest_args[@]}" -days 2 \
-        -in "${tls_dir}/${node_id}.csr" \
+        -in "${tls_dir}/${stem}.csr" \
         -CA "${tls_dir}/ca.pem" \
         -CAkey "${tls_dir}/ca-key.pem" \
         -CAcreateserial \
         -extfile "${extension}" \
-        -out "${tls_dir}/${node_id}.pem" >>"${diagnostics}" 2>&1
+        -out "${tls_dir}/${stem}.pem" >>"${diagnostics}" 2>&1
 }
 
 generate_tls() {
@@ -2595,7 +2622,8 @@ if [[ "${uses_pumba}" == true ]]; then
     resolve_tool_image pumba "${CHAOS_PUMBA_IMAGE}"
     pumba_image_id="${tool_image_ids[pumba]}"
 fi
-if [[ "${scenario}" == endpoints || ( "${scenario}" == leader-crash && "${node_count}" == "3" ) ]]; then
+if [[ "${scenario}" == endpoints || ( "${scenario}" == leader-crash && "${node_count}" == "3" ) \
+    || "${scenario}" == credential-renewal ]]; then
     resolve_tool_image python "${CHAOS_PYTHON_IMAGE}"
 fi
 if [[ -n "${binding_image_ref}" ]]; then
@@ -3370,6 +3398,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=node-settings-scenario.sh
         source "${script_dir}/node-settings-scenario.sh"
         run_node_settings
+    elif [[ "${scenario}" == credential-renewal ]]; then
+        # shellcheck source=credential-renewal-scenario.sh
+        source "${script_dir}/credential-renewal-scenario.sh"
+        run_credential_renewal
     elif [[ "${scenario}" == mixed-instability ]]; then
         # shellcheck source=mixed-scenario.sh
         source "${script_dir}/mixed-scenario.sh"
@@ -3477,17 +3509,23 @@ ledger_args=()
 # window result and observed handoff scenarios use their own domains, so their baseline paths keep a
 # strict ledger. The
 # node-settings scenarios crash no node. Their graceful stops or parameter changes retain
-# every accepted payload, so their ledger is strict too.
+# every accepted payload, so their ledger is strict too, as is a credential renewal's, which only
+# retires connections.
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != alteration-handover && "${scenario}" != key-failures \
         && "${scenario}" != correlator-comparison && "${scenario}" != window-result \
-        && "${scenario}" != inferencer-errors && "${scenario}" != observed-handoff && "${node_settings_scenario}" != true ]]; then
+        && "${scenario}" != inferencer-errors && "${scenario}" != observed-handoff && "${node_settings_scenario}" != true \
+        && "${scenario}" != credential-renewal ]]; then
     ledger_args+=(--allow-replay-duplicates)
 fi
 # A live parameter change also takes the strict verdict of the baseline path, with the counters and
 # error events of its window as inputs, and records every symptom as a finding first.
 if [[ "${scenario}" == parameter-live ]]; then
     parameter_live_delivery_verdict
+fi
+# So does a credential renewal, whose verdict, and the symptoms it names, join the strict verdict's.
+if [[ "${scenario}" == credential-renewal ]]; then
+    credential_renewal_delivery_verdict
 fi
 "${script_dir}/verify-ledger.sh" \
     "${artifact_dir}/traffic/accepted-input.ndjson" \

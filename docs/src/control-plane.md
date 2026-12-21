@@ -1332,6 +1332,16 @@ The drain reading that finds the participant drained freezes its state for captu
 up, and from then on no deadline ends it. A participant lets only the node it sees leading engage or
 take up such a hold, because only the leader coordinates planned moves.
 
+A leader asks for a hold as soon as it leads, and a participant can learn of that election later. The
+participant therefore keeps the engagement waiting until it sees the asking node leading, and refuses
+it only once the preparation deadline it carries has passed. A coordinator whose leadership ends
+while it still engages participants gives the move up at once, which ends the requests that wait for
+it. The destination of that move may still keep the hold its predecessor's move took up over the
+same unit, until the new leader's reconciliation ends it. The destination waits for that end too, and
+does not refuse the new preparation for it. An operator's `RELOCATE` that a new leader runs again
+after an election therefore does not fail because one node heard of the election last, or caught up
+with it last.
+
 A hold ends in one of two ways:
 
 - **Its coordinator ends it.** A move whose schedule was not proposed, or was refused, releases its

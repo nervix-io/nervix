@@ -232,6 +232,34 @@ impl ClusterDns {
         self.authority.set(&name, answer);
     }
 
+    /// Rewrite the hosts file so it gives `node_id`'s name `listen_ip`, as an administrator edits
+    /// the file the nodes read. The file is replaced by one rename, so a reader sees the old file or
+    /// the new one. A node reads it again only when it is asked to reload its files.
+    pub(crate) fn name_in_hosts_file(&self, node_id: &str, listen_ip: IpAddr) -> io::Result<()> {
+        let name = qualified_name(node_id);
+        let current = std::fs::read_to_string(&self.configuration.hosts_file)?;
+        let mut renamed = false;
+        let mut lines = Vec::new();
+        for line in current.lines() {
+            if line.split_whitespace().nth(1) == Some(name.as_str()) {
+                lines.push(format!("{listen_ip} {name}"));
+                renamed = true;
+            } else {
+                lines.push(line.to_owned());
+            }
+        }
+        if !renamed {
+            return Err(io::Error::other(format!(
+                "the hosts file lists no '{name}'"
+            )));
+        }
+        let mut contents = lines.join("\n");
+        contents.push('\n');
+        let staged = self.configuration.hosts_file.with_extension("staged");
+        std::fs::write(&staged, contents)?;
+        std::fs::rename(staged, &self.configuration.hosts_file)
+    }
+
     /// Answer `node_id`'s name with `answer` from the next question on.
     pub(crate) fn answer(&self, node_id: &str, answer: FixtureAnswer) {
         self.answer_name(&qualified_name(node_id), answer);
