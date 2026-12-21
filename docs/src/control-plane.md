@@ -977,6 +977,11 @@ cluster's membership finds that it left, the coordinator stops asking whether it
 never asks a node that had left before the hold engaged. A participant the coordinator cannot reach
 while it stays a member still fails the unit when that deadline passes.
 
+The coordinator asks the participants to engage one after another. A participant that hands batches
+to the owner of a fenced relay on another node goes before that owner, so that the batches it still
+has on their way enter the relay rather than hold the participant's own part of the hold back
+([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)).
+
 **A moved unit freezes only when nothing can still reach it.** Its capture carries what the unit has
 taken in by then, and nothing that arrives later. One participant cannot tell that moment on its
 own: it can hold nothing while the owner of a fenced relay, on another node, still has accepted

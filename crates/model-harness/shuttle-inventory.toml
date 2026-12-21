@@ -427,6 +427,7 @@ checks = [
   "runtime::reingestor::tests::drop_shuttle::shuttle_a_drop_racing_a_batch_waiting_for_a_data_worker_accounts_for_each_message_once",
   "runtime::relay_boundary::branch_following_shuttle_tests::shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_removed",
   "runtime::relay_boundary::branch_following_shuttle_tests::shuttle_an_observer_reads_every_table_publication_whole_and_never_an_older_one",
+  "runtime::relay_boundary::hold_shuttle_tests::shuttle_a_hold_engages_while_a_writer_on_another_cluster_node_sends_into_a_relay_it_closes",
   "runtime::relay_boundary::shuttle_tests::shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once",
   "runtime::relay_boundary::shuttle_tests::shuttle_a_detached_consumer_joins_during_attached_backpressure",
   "runtime::relay_boundary::shuttle_tests::shuttle_a_partition_handoff_fences_its_delivery_and_materialized_reads_while_its_sibling_flows",

@@ -3,7 +3,8 @@
 //! Layer: decisions.
 //!
 //! - **Owns.** Pure derivation of the relay gates required by a scheduled entity scope, of the
-//!   cluster nodes a planned move's gate engages, and of when a moved ingestor drains.
+//!   cluster nodes a planned move's gate engages, of the order in which a gate engages its cluster
+//!   nodes, and of when a moved ingestor drains.
 //! - **Depends on.** Scheduled Models, the vocabulary's one answer to which relays a Model reads
 //!   rows from and writes rows into, how rows travel through one schedule, and their typed node
 //!   identities.
@@ -193,6 +194,18 @@ impl EntityGatePlan {
             }
         }
         RecordCarriers::of(running, &ingestors)
+    }
+
+    /// The order in which this plan's gate engages its cluster nodes in the domain that runs
+    /// `running`.
+    pub(crate) fn engagement_order(
+        &self,
+        running: Option<&ScheduledDomain>,
+    ) -> EntityGateEngagementOrder {
+        let Some(running) = running else {
+            return EntityGateEngagementOrder::default();
+        };
+        EntityGateEngagementOrder::of(running, &self.relays)
     }
 
     pub(crate) fn from_commit_plan(plan: nervix_models::TransactionEntityGatePlan) -> Self {
@@ -556,6 +569,245 @@ pub(crate) fn ownership_handoff_gate_participants(
         }
     }
     participants
+}
+
+/// The order in which a gate engages the cluster nodes that hold it.
+///
+/// A cluster node engages by closing its gates and waiting until no batch keeps a permit of one of
+/// them. A graph node that sends a batch to the owner of a relay unit on another cluster node keeps
+/// its own cluster node's permit until the owner admits the batch, and the owner admits the batches
+/// of one sender one after another, each once the one before has entered the relay. Once the owner's
+/// gate is closed, an earlier batch can wait at that gate, and the sender's next batch behind it with
+/// the permit. Were the owner to engage first, the sender's cluster node would wait for that batch,
+/// and the batch for the gate, until the hold's deadline. So each cluster node that hands batches to
+/// the owner of a relay the gate closes engages before that owner, while what it still sends can
+/// enter the relay.
+///
+/// Cluster nodes that hand batches to each other, directly or through others, cannot each go after
+/// the others. Once every cluster node still to go waits for another, one of them goes first: the
+/// first by name that only such cluster nodes hand batches to, so a cluster node outside them still
+/// goes before the one it hands batches to. The cluster nodes nothing orders keep name order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EntityGateEngagementOrder {
+    /// For each relay, the cluster nodes that run its units, each with the other cluster nodes that
+    /// hand those units batches.
+    senders: BTreeMap<RelayName, BTreeMap<ClusterNodeName, BTreeSet<ClusterNodeName>>>,
+}
+
+impl EntityGateEngagementOrder {
+    /// The order of a gate that closes some of `relays` in the domain that runs `running`. A unit of
+    /// a graph node hands batches to a unit of a relay it writes into, in whichever way, when rows
+    /// can pass between the two and they run on different cluster nodes.
+    pub(crate) fn of(running: &ScheduledDomain, relays: &[RelayName]) -> Self {
+        let closed = relays.iter().collect::<BTreeSet<_>>();
+        let mut order = Self::default();
+        for writer in running.nodes() {
+            for write in writer.node.config.relay_access().writes {
+                if !closed.contains(write.relay) {
+                    continue;
+                }
+                let Some(owner) = running.node(&NodeRef::new(ModelKind::Relay, write.relay)) else {
+                    continue;
+                };
+                order.record_writer(&writer, &owner, write.relay);
+            }
+        }
+        order
+    }
+
+    /// `nodes`, in the order a gate that closes `relays` engages them: each one after every one of
+    /// them that hands it batches of those relays, unless it hands batches to that one in turn,
+    /// directly or through others, and otherwise by name.
+    pub(crate) fn arrange(
+        &self,
+        nodes: &BTreeSet<ClusterNodeName>,
+        relays: &[RelayName],
+    ) -> Vec<ClusterNodeName> {
+        let handoffs = self.handoffs_among(nodes, relays);
+        let mut waiting = nodes.iter().collect::<BTreeSet<_>>();
+        let mut order = Vec::with_capacity(nodes.len());
+        while let Some(first) = waiting.first().copied() {
+            // Some waiting cluster node always qualifies: one no other hands batches to, or else one
+            // of several that hand batches to each other. Name order only stands in for it.
+            let next = handoffs.next(&waiting).unwrap_or(first);
+            waiting.remove(next);
+            order.push(next.clone());
+        }
+        order
+    }
+
+    /// Records each cluster node a unit of `writer` runs on that hands batches of `relay` to a unit
+    /// of `owner`, the relay's scheduled node, on another cluster node.
+    fn record_writer(
+        &mut self,
+        writer: &PlacedNode<'_>,
+        owner: &PlacedNode<'_>,
+        relay: &RelayName,
+    ) {
+        for written_by in writer.placement.units.keys() {
+            let sent_from = Self::sending_nodes(writer, *written_by);
+            for unit in owner.placement.units.keys() {
+                if !units_exchange_rows(writer, *written_by, *unit) {
+                    continue;
+                }
+                let Some(owned_on) = owner.unit_execution_node(*unit) else {
+                    continue;
+                };
+                for sender in &sent_from {
+                    self.record(relay, sender, owned_on);
+                }
+            }
+        }
+    }
+
+    /// The cluster nodes `unit` of `placed` sends batches from: each one it is assigned to, for a
+    /// graph node that runs on every cluster node, and otherwise the one it executes on.
+    fn sending_nodes(placed: &PlacedNode<'_>, unit: Unit) -> Vec<ClusterNodeName> {
+        if placed.node.executes_on_every_cluster_node() {
+            let Some(scheduled) = placed.placement.unit(unit) else {
+                return Vec::new();
+            };
+            return scheduled.assigned_nodes.clone();
+        }
+        let Some(node) = placed.unit_execution_node(unit) else {
+            return Vec::new();
+        };
+        vec![node.clone()]
+    }
+
+    /// Records that `sender` hands batches of `relay` to the unit of it `owner` runs, unless the two
+    /// are one cluster node.
+    fn record(&mut self, relay: &RelayName, sender: &ClusterNodeName, owner: &ClusterNodeName) {
+        if sender == owner {
+            return;
+        }
+        self.senders
+            .entry(relay.clone())
+            .or_default()
+            .entry(owner.clone())
+            .or_default()
+            .insert(sender.clone());
+    }
+
+    /// Which of `nodes` hand batches of one of `relays` to which others of them.
+    fn handoffs_among<'n>(
+        &self,
+        nodes: &'n BTreeSet<ClusterNodeName>,
+        relays: &[RelayName],
+    ) -> EngagementHandoffs<'n> {
+        let mut handoffs = EngagementHandoffs::default();
+        for relay in relays {
+            let Some(owners) = self.senders.get(relay) else {
+                continue;
+            };
+            for (owner, senders) in owners {
+                let Some(owner) = nodes.get(owner) else {
+                    continue;
+                };
+                for sender in senders {
+                    if let Some(sender) = nodes.get(sender) {
+                        handoffs.insert(sender, owner);
+                    }
+                }
+            }
+        }
+        handoffs
+    }
+}
+
+#[cfg(test)]
+impl EntityGateEngagementOrder {
+    /// An order in which each `(relay, sender, owner)` hands batches of `relay` from `sender` to
+    /// the unit of it `owner` runs, for a test of what carries an order out.
+    pub(crate) fn handing<'a>(
+        handoffs: impl IntoIterator<Item = (&'a RelayName, &'a ClusterNodeName, &'a ClusterNodeName)>,
+    ) -> Self {
+        let mut order = Self::default();
+        for (relay, sender, owner) in handoffs {
+            order.record(relay, sender, owner);
+        }
+        order
+    }
+}
+
+/// Which cluster nodes of one engagement hand batches to which others of it.
+#[derive(Debug, Default)]
+struct EngagementHandoffs<'n> {
+    /// For each cluster node, the others that hand it batches.
+    senders: BTreeMap<&'n ClusterNodeName, BTreeSet<&'n ClusterNodeName>>,
+    /// For each cluster node, the others it hands batches to.
+    owners: BTreeMap<&'n ClusterNodeName, BTreeSet<&'n ClusterNodeName>>,
+}
+
+impl<'n> EngagementHandoffs<'n> {
+    fn insert(&mut self, sender: &'n ClusterNodeName, owner: &'n ClusterNodeName) {
+        self.senders.entry(owner).or_default().insert(sender);
+        self.owners.entry(sender).or_default().insert(owner);
+    }
+
+    /// The one of `waiting` that engages next: the first by name that none of the others hands
+    /// batches to. When each of them waits for another, some of them hand batches to each other,
+    /// and the first by name goes that hands batches, directly or through others of `waiting`, to
+    /// each one of `waiting` that hands it batches.
+    fn next(&self, waiting: &BTreeSet<&'n ClusterNodeName>) -> Option<&'n ClusterNodeName> {
+        for node in waiting {
+            if !self.is_handed_batches_by_any(node, waiting) {
+                return Some(*node);
+            }
+        }
+        for node in waiting {
+            if self.reaches_its_senders(*node, waiting) {
+                return Some(*node);
+            }
+        }
+        None
+    }
+
+    /// Whether one of `waiting` hands `node` batches.
+    fn is_handed_batches_by_any(
+        &self,
+        node: &ClusterNodeName,
+        waiting: &BTreeSet<&'n ClusterNodeName>,
+    ) -> bool {
+        let Some(senders) = self.senders.get(node) else {
+            return false;
+        };
+        !senders.is_disjoint(waiting)
+    }
+
+    /// Whether `node` hands batches, directly or through others of `waiting`, to each one of
+    /// `waiting` that hands it batches.
+    fn reaches_its_senders(
+        &self,
+        node: &'n ClusterNodeName,
+        waiting: &BTreeSet<&'n ClusterNodeName>,
+    ) -> bool {
+        let mut unreached = BTreeSet::new();
+        if let Some(senders) = self.senders.get(node) {
+            for sender in senders {
+                if waiting.contains(sender) {
+                    unreached.insert(*sender);
+                }
+            }
+        }
+        let mut seen = BTreeSet::from([node]);
+        let mut frontier = vec![node];
+        while !unreached.is_empty() {
+            let Some(current) = frontier.pop() else {
+                return false;
+            };
+            let Some(owners) = self.owners.get(current) else {
+                continue;
+            };
+            for owner in owners {
+                if waiting.contains(owner) && seen.insert(*owner) {
+                    unreached.remove(owner);
+                    frontier.push(*owner);
+                }
+            }
+        }
+        true
+    }
 }
 
 fn model_change_relays_for_schedule(
@@ -1298,26 +1550,22 @@ mod tests {
           TO result INHERIT ALL FLUSH IMMEDIATE;
     ";
 
-    /// The relays a move of `moved` holds in `PARTITIONED_CHAIN`. Every partition 0 runs on node-1
-    /// and every partition 1 on node-2, but the units `elsewhere` names run on node-3.
-    fn held_by_moving_partitions(
-        case: &str,
-        elsewhere: &[(&str, u32)],
-        moved: &[(&str, u32)],
-    ) -> Vec<RelayName> {
-        let partition = |name: &str, index: u32| {
-            NodeUnitRef::new(
-                NodeRef::new(
-                    if matches!(name, "changed" | "reader") {
-                        ModelKind::Junction
-                    } else {
-                        ModelKind::Relay
-                    },
-                    named::<ModelName>(name),
-                ),
-                nervix_models::Unit::partition(index),
-            )
+    /// Partition `index` of the node `name` of `PARTITIONED_CHAIN`.
+    fn chain_partition(name: &str, index: u32) -> NodeUnitRef {
+        let kind = if matches!(name, "changed" | "reader") {
+            ModelKind::Junction
+        } else {
+            ModelKind::Relay
         };
+        NodeUnitRef::new(
+            NodeRef::new(kind, named::<ModelName>(name)),
+            nervix_models::Unit::partition(index),
+        )
+    }
+
+    /// `PARTITIONED_CHAIN`, with every partition 0 on node-1 and every partition 1 on node-2, but
+    /// the units `elsewhere` names on node-3.
+    fn partitioned_chain(case: &str, elsewhere: &[(&str, u32)]) -> ScheduledDomain {
         let (domain, models) = example_graph_models(case, PARTITIONED_CHAIN);
         let mut scheduled = Vec::new();
         for model in models {
@@ -1336,13 +1584,25 @@ mod tests {
                 } else {
                     named(home)
                 };
-                let placed = base.placement.unit_mut(&partition(name, index));
+                let placed = base.placement.unit_mut(&chain_partition(name, index));
                 let placed = placed.assured("the chain schedules both partitions of every node");
                 placed.primary_node = Some(node.clone());
                 placed.assigned_nodes = vec![node];
             }
         }
-        let units = moved.iter().map(|(name, index)| partition(name, *index));
+        base
+    }
+
+    /// The relays a move of `moved` holds in [`partitioned_chain`].
+    fn held_by_moving_partitions(
+        case: &str,
+        elsewhere: &[(&str, u32)],
+        moved: &[(&str, u32)],
+    ) -> Vec<RelayName> {
+        let base = partitioned_chain(case, elsewhere);
+        let units = moved
+            .iter()
+            .map(|(name, index)| chain_partition(name, *index));
         EntityGatePlan::for_ownership_handoff(Some(&base), Some(&base), units)
             .relays()
             .to_vec()
@@ -1581,6 +1841,198 @@ mod tests {
         assert!(
             asked(move_of(&reader)).is_empty(),
             "a move of its reader alone"
+        );
+    }
+
+    fn cluster_nodes(names: &[&str]) -> BTreeSet<ClusterNodeName> {
+        names
+            .iter()
+            .map(|name| named::<ClusterNodeName>(name))
+            .collect()
+    }
+
+    fn engaged(names: &[&str]) -> Vec<ClusterNodeName> {
+        names
+            .iter()
+            .map(|name| named::<ClusterNodeName>(name))
+            .collect()
+    }
+
+    /// node-1 runs `shared`, node-2 the junction `reader` that reads it, and `writer_on` the junction
+    /// `writer` that writes into it.
+    fn writer_into_shared(writer_on: &str) -> ScheduledDomain {
+        ScheduledDomain::new(
+            named::<DomainName>("default"),
+            vec![
+                placed_on(relay("input", "event_schema"), &["node-1"]),
+                placed_on(relay("shared", "event_schema"), &["node-1"]),
+                placed_on(relay("output", "event_schema"), &["node-2"]),
+                placed_on(junction("writer", &["input"], "shared"), &[writer_on]),
+                placed_on(junction("reader", &["shared"], "output"), &["node-2"]),
+            ],
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn a_cluster_node_that_hands_batches_to_the_owner_of_a_closed_relay_engages_before_it() {
+        let running = writer_into_shared("node-3");
+        let reader = NodeRef::new(ModelKind::Junction, named::<ModelName>("reader"));
+        let plan =
+            EntityGatePlan::for_model_change(Some(&running.schedule), [reader.clone()], [reader]);
+        let shared: RelayName = named("shared");
+        assert_eq!(plan.relays(), std::slice::from_ref(&shared));
+        let order = plan.engagement_order(Some(&running));
+        let all = cluster_nodes(&["node-1", "node-2", "node-3"]);
+
+        assert_eq!(
+            order.arrange(&all, plan.relays()),
+            engaged(&["node-2", "node-3", "node-1"]),
+            "node-3 sends what `writer` writes to node-1, which owns `shared`, so node-3 engages \
+             first"
+        );
+        assert_eq!(
+            order.arrange(&all, &[]),
+            engaged(&["node-1", "node-2", "node-3"]),
+            "a phase that closes no relay keeps name order"
+        );
+        assert_eq!(
+            order.arrange(&cluster_nodes(&["node-1", "node-2"]), plan.relays()),
+            engaged(&["node-1", "node-2"]),
+            "a writer the gate does not engage orders nothing"
+        );
+        assert_eq!(
+            plan.engagement_order(None),
+            EntityGateEngagementOrder::default(),
+            "a domain that runs nothing hands nothing on"
+        );
+    }
+
+    #[test]
+    fn a_writer_beside_the_relay_it_writes_into_hands_nothing_on() {
+        let running = writer_into_shared("node-1");
+
+        assert_eq!(
+            EntityGateEngagementOrder::of(&running, &[named("shared")]),
+            EntityGateEngagementOrder::default(),
+            "`writer` and `shared` both run on node-1"
+        );
+    }
+
+    #[test]
+    fn a_listener_hands_its_relays_owner_batches_from_every_other_cluster_node_it_runs_on() {
+        let every_node = ["node-1", "node-2", "node-3", "node-4"];
+        let (base, _) = bystander_handoff(vec![placed_on(
+            listener_ingestor("listener", "input"),
+            &every_node,
+        )]);
+        let input: RelayName = named("input");
+
+        assert_eq!(
+            EntityGateEngagementOrder::of(&base, std::slice::from_ref(&input))
+                .arrange(&cluster_nodes(&every_node), std::slice::from_ref(&input)),
+            engaged(&["node-2", "node-3", "node-4", "node-1"]),
+            "the listener writes into `input` on every node, and node-1 owns `input`"
+        );
+    }
+
+    #[test]
+    fn only_the_partitions_a_unit_writes_into_decide_whom_it_hands_batches_to() {
+        let aside: RelayName = named("aside");
+        let all = cluster_nodes(&["node-1", "node-2", "node-3"]);
+        let beside = partitioned_chain("every partition beside the one it writes into", &[]);
+        let away = partitioned_chain("partition 0 of the writer elsewhere", &[("changed", 0)]);
+
+        assert_eq!(
+            EntityGateEngagementOrder::of(&beside, std::slice::from_ref(&aside))
+                .arrange(&all, std::slice::from_ref(&aside)),
+            engaged(&["node-1", "node-2", "node-3"]),
+            "each partition of `changed` writes into the partition of `aside` beside it"
+        );
+        assert_eq!(
+            EntityGateEngagementOrder::of(&away, std::slice::from_ref(&aside))
+                .arrange(&all, std::slice::from_ref(&aside)),
+            engaged(&["node-2", "node-3", "node-1"]),
+            "partition 0 of `changed` runs on node-3 and writes into partition 0 of `aside` on \
+             node-1"
+        );
+    }
+
+    #[test]
+    fn a_chain_of_handoffs_engages_from_its_first_sender_to_its_last_owner() {
+        let first: RelayName = named("first");
+        let second: RelayName = named("second");
+        let one = named::<ClusterNodeName>("node-1");
+        let two = named::<ClusterNodeName>("node-2");
+        let three = named::<ClusterNodeName>("node-3");
+        let order =
+            EntityGateEngagementOrder::handing([(&first, &three, &two), (&second, &two, &one)]);
+        let all = cluster_nodes(&["node-1", "node-2", "node-3"]);
+
+        assert_eq!(
+            order.arrange(&all, &[first, second.clone()]),
+            engaged(&["node-3", "node-2", "node-1"]),
+            "node-3 hands batches of `first` to node-2, and node-2 batches of `second` to node-1"
+        );
+        assert_eq!(
+            order.arrange(&all, std::slice::from_ref(&second)),
+            engaged(&["node-2", "node-1", "node-3"]),
+            "a phase that closes `second` alone orders only node-2 before node-1"
+        );
+    }
+
+    /// node-1 runs `source`, and each of `relays` on the cluster node beside it. Each of `writers`
+    /// is a junction from `source` into a relay, on a cluster node.
+    fn handing_into(relays: &[(&str, &str)], writers: &[(&str, &str, &str)]) -> ScheduledDomain {
+        let mut nodes = vec![placed_on(relay("source", "event_schema"), &["node-1"])];
+        for (name, owner) in relays {
+            nodes.push(placed_on(relay(name, "event_schema"), &[owner]));
+        }
+        for (name, into, on) in writers {
+            nodes.push(placed_on(junction(name, &["source"], into), &[on]));
+        }
+        ScheduledDomain::new(named::<DomainName>("default"), nodes, Vec::new())
+    }
+
+    #[test]
+    fn cluster_nodes_that_hand_batches_to_each_other_keep_name_order() {
+        let running = handing_into(
+            &[("left", "node-1"), ("right", "node-2")],
+            &[
+                ("to_right", "right", "node-1"),
+                ("to_left", "left", "node-2"),
+                ("also_to_left", "left", "node-3"),
+            ],
+        );
+        let closed = [named::<RelayName>("left"), named("right")];
+
+        assert_eq!(
+            EntityGateEngagementOrder::of(&running, &closed)
+                .arrange(&cluster_nodes(&["node-1", "node-2", "node-3"]), &closed),
+            engaged(&["node-3", "node-1", "node-2"]),
+            "node-3 hands batches to node-1 alone and goes first, while node-1 and node-2 hand \
+             batches to each other and keep name order"
+        );
+    }
+
+    #[test]
+    fn an_owner_outside_cluster_nodes_that_hand_batches_to_each_other_still_engages_after_them() {
+        let running = handing_into(
+            &[("far", "node-1"), ("left", "node-2"), ("right", "node-3")],
+            &[
+                ("to_right", "right", "node-2"),
+                ("to_left", "left", "node-3"),
+                ("to_far", "far", "node-2"),
+            ],
+        );
+        let closed = [named::<RelayName>("far"), named("left"), named("right")];
+
+        assert_eq!(
+            EntityGateEngagementOrder::of(&running, &closed)
+                .arrange(&cluster_nodes(&["node-1", "node-2", "node-3"]), &closed),
+            engaged(&["node-2", "node-1", "node-3"]),
+            "node-2 and node-3 hand batches to each other, so one of them goes first: node-2, \
+             which also hands batches to node-1, and not node-1, though it comes first by name"
         );
     }
 }
