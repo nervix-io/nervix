@@ -2,7 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The pacing of the registry offers a partition owner makes as its table creates
-//!   branches, the store that comes before each, and the wait for its first replica.
+//!   branches, the store that comes before each, the wait for its first replica, and the end of
+//!   the offers once an offer finds no owner.
 //! - **Depends on.** The production offer task, a partition owner service, a state store and a
 //!   loopback cluster of one node.
 //! - **Must not know.** How a replica fetches or installs the registry.
@@ -209,4 +210,34 @@ async fn a_partition_offers_its_branches_once_an_assignment_gives_it_a_replica()
         BTreeSet::from([named::<ClusterNodeName>("node-2")]),
     );
     until_offered(&runtime, &partition, &["acme"]).await;
+}
+
+/// The registry of a partition this node does not own: it has a replica, but an offer finds no
+/// owner whose registry it could store.
+struct UnownedRegistry;
+
+impl RegistryOffers for UnownedRegistry {
+    fn audience(&self) -> LifecycleAudience {
+        LifecycleAudience::Replicas
+    }
+
+    async fn offer(&self) -> Option<u64> {
+        None
+    }
+
+    fn interval(&self) -> Duration {
+        Duration::ZERO
+    }
+}
+
+/// A follow whose offer finds no owner of the partition on this node ends, rather than owing that
+/// offer for ever.
+#[nervix_primitives::test]
+async fn the_follow_of_a_partition_ends_once_an_offer_finds_no_owner() {
+    let (creations, created) = watch::channel(1_u64);
+    timeout(WAIT, follow_partition_creations(created, UnownedRegistry))
+        .await
+        .expect("the follow ends once an offer finds no owner of the partition");
+    // The count stays open until the follow ended, so the missing owner alone ended it.
+    drop(creations);
 }

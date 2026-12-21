@@ -91,6 +91,76 @@ mod tests {
     use super::*;
     use crate::runtime::{state_replication::StateReplicationError, *};
 
+    /// An assignment of a deduplicator's state of `schema`, whose checkpoints `primary` owns, or,
+    /// without one, both of its executors `node-1` and `node-2`, and `node-3` replicates.
+    fn deduplicator_assignment(
+        schema: SchemaFingerprint,
+        primary: Option<ClusterNodeName>,
+    ) -> ScheduledStateAssignment {
+        ScheduledStateAssignment {
+            identity: ScheduledStateIdentity {
+                inferencer_model: None,
+                schema_fingerprint: schema,
+                wasm_state_generations: None,
+            },
+            checkpoint_owners: Some(CheckpointOwners {
+                primary,
+                executors: BTreeSet::from([named("node-1"), named("node-2")]),
+                replicas: BTreeSet::from([named("node-3")]),
+            }),
+        }
+    }
+
+    /// An assignment gives the replicas of a placement it names to the placement's owner alone:
+    /// its primary, or any of its executors while it names no primary.
+    #[test]
+    fn an_assignment_gives_the_replicas_of_a_placement_it_names_to_its_owner_alone() {
+        let schema = SchemaFingerprint::from_digest([1; 32]);
+        let placement = RuntimeStatePlacement {
+            domain: domain("owned_replicas"),
+            kind: ModelKind::Deduplicator,
+            identifier: named("dedup"),
+            unit: nervix_models::Unit::SINGLE,
+            branch_key: None,
+            state: RuntimeState::Deduplicator { schema },
+        };
+        let replicas = BTreeSet::from([named::<ClusterNodeName>("node-3")]);
+
+        let with_primary = deduplicator_assignment(schema, Some(named("node-1")));
+        assert_eq!(
+            with_primary.owned_replicas(&placement, &named("node-1")),
+            Some(&replicas)
+        );
+        assert_eq!(
+            with_primary.owned_replicas(&placement, &named("node-2")),
+            None,
+            "an executor beside the primary owns nothing"
+        );
+
+        let without_primary = deduplicator_assignment(schema, None);
+        assert_eq!(
+            without_primary.owned_replicas(&placement, &named("node-2")),
+            Some(&replicas)
+        );
+        assert_eq!(
+            without_primary.owned_replicas(&placement, &named("node-3")),
+            None,
+            "a replica that executes nothing owns nothing"
+        );
+
+        let replaced = deduplicator_assignment(SchemaFingerprint::from_digest([2; 32]), None);
+        assert_eq!(
+            replaced.owned_replicas(&placement, &named("node-1")),
+            None,
+            "an assignment of another state gives this placement nothing"
+        );
+        let unowned = ScheduledStateAssignment {
+            checkpoint_owners: None,
+            ..without_primary
+        };
+        assert_eq!(unowned.owned_replicas(&placement, &named("node-1")), None);
+    }
+
     #[test]
     fn retained_checkpoint_assignment_fences_replaced_identity_and_entity_removal() {
         let runtime = Runtime::new();

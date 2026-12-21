@@ -76,6 +76,12 @@ async fn a_unit_without_a_replica_offers_once_it_has_its_first() {
         !offers.asks_audience(2),
         "the unit already waits for its first replica"
     );
+    offers.follow(2, LifecycleAudience::Replicas);
+    assert!(
+        offers.awaits_replica(),
+        "an audience the unit did not ask for leaves its wait for a replica in place"
+    );
+    assert_eq!(offers.due(), None);
     // The unit's loop drops its wait whenever other work comes first, and waits again after it.
     assert!(offers.until_replicated().now_or_never().is_none());
 
@@ -112,6 +118,10 @@ async fn a_unit_whose_branches_publish_no_state_owes_no_offer() {
     offers.follow(1, LifecycleAudience::NoPublishedState);
     assert_eq!(offers.due(), None);
     assert!(!offers.awaits_replica());
+    assert!(
+        offers.until_replicated().now_or_never().is_none(),
+        "a unit that awaits no replica is never woken for one"
+    );
 }
 
 #[nervix_primitives::test(start_paused = true)]
