@@ -45,6 +45,14 @@ impl EmitterLifecycle for EmitterWaitingToAbandon {
         nervix_models::EmitterEntityKind::Iceberg(nervix_models::IcebergEmitterEntity::Table)
     }
 
+    async fn finish(&mut self, _deadline: Instant) -> EmitterFinishResult {
+        assert!(
+            self.staged.is_none(),
+            "the host finishes after releasing staged rows"
+        );
+        Ok(EmitterFinish::NothingHeld)
+    }
+
     fn staged_messages(&self) -> u64 {
         self.staged.as_ref().map_or(0, |(rows, _)| *rows)
     }
@@ -102,8 +110,11 @@ async fn a_drop_interrupts_staged_cleanup_and_the_connector_releases_the_rows() 
     let mut buffer = EmitterBatchBuffer::default();
 
     {
-        let mut cleanup =
-            std::pin::pin!(connector.give_up_staged_if_due(&mut give_up, &mut buffer, &node_drop));
+        let mut cleanup = std::pin::pin!(connector.give_up_staged_until_drop(
+            &mut give_up,
+            &mut buffer,
+            &node_drop
+        ));
         let first =
             std::future::poll_fn(|context| Poll::Ready(cleanup.as_mut().poll(context))).await;
         assert!(

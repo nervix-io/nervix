@@ -842,7 +842,7 @@ impl EmitterTaskState {
     ) -> Option<bool> {
         self.give_up.collect(&mut self.buffer).await;
         self.connector
-            .give_up_staged_if_due(
+            .give_up_staged_until_drop(
                 &mut self.give_up,
                 &mut self.buffer,
                 &batch_context.node_drop,
@@ -961,7 +961,7 @@ impl EmitterTaskState {
                 self.give_up.collect(&mut self.buffer).await;
                 if self
                     .connector
-                    .give_up_staged_if_due(
+                    .give_up_staged_until_drop(
                         &mut self.give_up,
                         &mut self.buffer,
                         &batch_context.node_drop,
@@ -1790,7 +1790,7 @@ impl EmitterTaskLoop<'_> {
                         let Some(gave_up) = self
                             .state
                             .connector
-                            .give_up_staged_if_due(
+                            .give_up_staged_until_drop(
                                 &mut self.state.give_up,
                                 &mut self.state.buffer,
                                 &self.batch_context.node_drop,
