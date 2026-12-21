@@ -4885,6 +4885,17 @@ them through its host handle. OTEL entities delegate to one private encoder.
 The HTTP and WebSockets endpoint wrappers share an intake owner whose drop still ends the exact
 binding lifetime. Their existing host Shuttle checks and lifecycle Deloxide lanes remain the
 concurrency evidence; moving these owners requires current inventory paths, not a new protocol model.
+The client producer hands its batches to the same request intake, and
+`shuttle_each_request_gets_its_own_acknowledgement_through_the_shared_intake` drives that production
+intake with an HTTP request and a client batch at once, decided differently, and holds each sender to
+the outcome of its own acknowledgement root. The end of a connector's instance is its host's to
+publish: `shuttle_a_connectors_instance_ends_for_it_only_after_its_host_loop_closed_it` explores a
+host loop that reads, takes a message in and meets a stop at any point while a task of its connector
+waits on the token of its handle's `cancellation` service. The token is cancelled only after the loop
+has closed the instance and let its host go, so a connector that watches the token never cuts work a
+planned stop still waits for.
+[One lifecycle on both sides](./connector-contract.md#one-lifecycle-on-both-sides) states the
+contract these checks hold.
 
 ## Independent Ingestor Units
 
