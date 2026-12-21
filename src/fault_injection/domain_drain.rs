@@ -2,11 +2,12 @@
 //!
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** A scenario's observation that the drain of a paused domain, or of a backup cut,
-//!   found some node still holding work, the drain of a paused domain a scenario forces to time out
-//!   and the execution each such timeout refuses, and the questions of those drains, and of a
-//!   drop's report, that a test holds on one node as they arrive.
-//! - **Depends on.** Vocabulary identities, the durable domain mutation owner, the drain exchange's
-//!   questions and the shared test pause.
+//!   found some node still holding work, a paused domain's drain a scenario forces to time out
+//!   and the execution each such timeout refuses, the questions of those drains, of a drop's
+//!   report and of a domain's stop, that a test holds on one node as they arrive, and the count of
+//!   questions a stopping domain's owner asked its nodes.
+//! - **Depends on.** Vocabulary identities, the durable domain mutation owner, the drain
+//!   exchange's questions and the shared test pause.
 //! - **Must not know.** Domain pauses, backup cuts or the runtime.
 
 #![cfg_attr(
@@ -17,7 +18,7 @@
 use ahash::RandomState;
 use meticulous::OptionExt as _;
 use nervix_consensus::DomainMutationOwner;
-use nervix_interconnect::{DrainWatch, backup::BackupCutDrainStep};
+use nervix_interconnect::{DrainWatch, backup::BackupCutDrainStep, domain_stop::StopDrainStep};
 use nervix_models::{ClusterNodeName, DomainName};
 use nervix_primitives::collections::{DashMap, dash_map::Entry};
 
@@ -33,6 +34,8 @@ pub(super) struct DomainDrainFaults {
     /// Timeouts a drain meets after the durable domain pause engaged. Each keeps refusing the drain
     /// of a step while the execution that first met it owns the domain's mutation.
     forced_timeouts: DashMap<DomainName, ForcedDomainDrainTimeout, RandomState>,
+    /// The questions each stopping domain's owner asked its nodes, its own node among them.
+    stop_questions: DashMap<DomainName, u64, RandomState>,
 }
 
 /// A forced timeout of the drain of one paused domain.
@@ -61,6 +64,8 @@ pub enum HeldDomainQuestion {
     PausedDomain,
     BackupCut(BackupCutDrainStep),
     DropReport,
+    StopDrain(StopDrainStep),
+    StopReport,
     /// The leader's question about the units of a partition transition the node runs.
     PartitionTransition,
 }
@@ -74,6 +79,8 @@ impl HeldDomainQuestion {
             DrainWatch::PausedDomain(_) => Some(Self::PausedDomain),
             DrainWatch::BackupCut(request) => Some(Self::BackupCut(request.step)),
             DrainWatch::DropReport(_) => Some(Self::DropReport),
+            DrainWatch::StopDrain(request) => Some(Self::StopDrain(request.step)),
+            DrainWatch::StopReport(_) => Some(Self::StopReport),
             DrainWatch::PartitionTransition(_) => Some(Self::PartitionTransition),
         }
     }
@@ -167,6 +174,27 @@ impl FaultInjection {
         };
         observation.wait_until_reached().await;
         self.inner.domain_drain.pending_observations.remove(domain);
+    }
+
+    /// Counts one question the owner of `domain`'s stop asked one of its nodes.
+    pub(crate) fn record_stop_question(&self, domain: &DomainName) {
+        let mut asked = self
+            .inner
+            .domain_drain
+            .stop_questions
+            .entry(domain.clone())
+            .or_default();
+        *asked = asked
+            .checked_add(1)
+            .assured("a scenario's stop asks far fewer questions than a u64 counts");
+    }
+
+    /// The questions the owner of `domain`'s stop asked its nodes so far.
+    pub fn stop_questions(&self, domain: &DomainName) -> u64 {
+        match self.inner.domain_drain.stop_questions.get(domain) {
+            Some(asked) => *asked.value(),
+            None => 0,
+        }
     }
 
     /// Records that a drain of `domain` found a node still holding work.

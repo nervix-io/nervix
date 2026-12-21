@@ -805,6 +805,8 @@ struct ScenarioWorld {
     emitter_clock_installed_at: Option<Instant>,
     /// When a client's background Plexus execution finished, which its task records itself.
     background_plexus_finished_at: Option<StdArc<OnceLock<Instant>>>,
+    /// The questions a stopping domain's owner had asked its nodes when a step counted them.
+    counted_stop_questions: Option<u64>,
     /// The process incarnation each node answered its application progress under when the
     /// scenario saved it.
     saved_application_progress_incarnations:
@@ -12244,6 +12246,50 @@ async fn then_pending_entity_drain_is_observed(world: &mut ScenarioWorld, domain
     {
         panic!("the coordinator did not observe the pending entity drain for {domain}");
     }
+}
+
+/// Saves how many questions the owner of `domain`'s stop asked its nodes so far, its own node
+/// among them, for a later step to compare against.
+#[when(expr = "the questions the stop of domain {string} asked are counted")]
+fn when_stop_questions_are_counted(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    let asked = world.fault_injection.stop_questions(&domain);
+    append_cucumber_log_line(&format!(
+        "the stop of domain {domain} has asked {asked} questions"
+    ));
+    world.counted_stop_questions = Some(asked);
+}
+
+/// Waits `window`, then checks that the owner of `domain`'s stop asked its nodes nothing since
+/// the questions were counted: a stop asks each node once per round, so whatever else the cluster
+/// commits meanwhile asks no node again.
+#[then(expr = "the stop of domain {string} asks no further question within {string}")]
+async fn then_stop_asks_no_further_question(
+    world: &mut ScenarioWorld,
+    domain: String,
+    window: String,
+) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    let window = parse_duration_text(&window).expect("step duration must be a valid duration");
+    let counted = world
+        .counted_stop_questions
+        .verified("a preceding step counted the questions the stop asked");
+    nervix_primitives::time::sleep(window).await;
+    let asked = world.fault_injection.stop_questions(&domain);
+    append_cucumber_log_line(&format!(
+        "the stop of domain {domain} has asked {asked} questions, {counted} when counted"
+    ));
+    assert_eq!(
+        asked,
+        counted,
+        "the stop of domain '{domain}' asked {} further questions: commands that do not concern a \
+         stopping domain ask none of its nodes anything",
+        asked.saturating_sub(counted)
+    );
 }
 
 #[given(expr = "the next domain drain waiting for work in domain {string} is observed")]
