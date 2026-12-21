@@ -5511,8 +5511,10 @@ scheduled, so a capped hint reads shorter there.
 ## Failure and observation
 
 A connector keeps the typed cause of a failed external answer and classifies it once into one of
-three outcomes. For example, an HTTP service's `403 Forbidden` refusal means the operator needs
-to fix access. It belongs to misconfiguration and leaves the emitter's unresolved work pending.
+three outcomes. For example, a Sentry or OTLP/HTTP service's `403 Forbidden` refusal means the
+operator needs to fix access. Both entities declare it a misconfiguration, which leaves the
+emitter's unresolved work pending. An `HTTP REQUEST` entity declares no outcome of its own: the
+statement's `ON RESPONSE` arms give every answer, a `403` included, the outcome they name.
 
 - A record rejection identifies the record that cannot be accepted. The host resolves that
   record through its error arms and keeps the outcomes of the other records independent.

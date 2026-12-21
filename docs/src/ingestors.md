@@ -1331,9 +1331,10 @@ One batch is one ingestor acknowledgement unit. It has exactly one terminal outc
 
 Transport receipt is never an outcome. A batch completes under the normal acknowledgement rules: a
 row a filter drops is resolved; a detached boundary resolves where it detaches; and an
-acknowledging emitter resolves its rows at its own success boundary, such as the complete response
-headers of an HTTP emitter. The defects of an invalid batch are `malformed`, `unexpected message`,
-`compressed`, `schema mismatch`, `not one batch`, `too many rows`, `too large`, and `invalid data`.
+acknowledging emitter resolves its rows at its own success boundary, such as an answer an HTTP
+emitter's `ON RESPONSE` arms call `OK`. The defects of an invalid batch are `malformed`,
+`unexpected message`, `compressed`, `schema mismatch`, `not one batch`, `too many rows`,
+`too large`, and `invalid data`.
 
 A row that fails on a route of an admitted batch is handled by that route's error arms exactly as
 for any other ingestor: an arm that ends normally acknowledges it, once every record it sends is

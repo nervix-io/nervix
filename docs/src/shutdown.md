@@ -1200,7 +1200,8 @@ attached upstream ingestor may replay after restart, including a batch whose app
 happened but whose ACK was lost. No durable consumer cursor is restored.
 
 An HTTP emitter force-flushes its collected records into one request per eligible record, then
-waits for complete successful final response headers. A request on the wire runs to its outcome,
+waits for each request's answer: its complete final response headers, or its whole body where an
+`ON RESPONSE` arm tests it, judged by those arms. A request on the wire runs to its outcome,
 bounded by its client's request timeout, even in a paced domain, and a record whose request failed
 waits for a retry, which the save cuts. A request still unanswered when its emitter's task ends is
 not marked delivered. Its prepared bytes, selected destination, headers, and
