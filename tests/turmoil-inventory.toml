@@ -136,6 +136,7 @@ tests = [
   "whole_nodes_end_drain_questions_through_membership_leadership_or_the_ceiling",
   "whole_nodes_forward_consumers_both_ways_between_two_full_nodes",
   "whole_nodes_hold_domain_drain_questions_across_partitions_restarts_and_departures",
+  "whole_nodes_hold_stop_questions_across_partitions_restarts_and_leader_changes",
   "whole_nodes_join_after_resource_upload_fetches_the_committed_version",
   "whole_nodes_keep_a_branch_on_another_node_until_its_delayed_removal_arrives",
   "whole_nodes_name_the_state_no_replica_keeps_when_its_owner_is_lost",
