@@ -1449,8 +1449,7 @@ mod tests {
             let graph = registry.active_graph(&domain).expect("graph should exist");
             let node = NodeRef::new(ModelKind::WindowProcessor, named::<ModelName>("window"));
             let index = graph.indices[&node];
-            let fingerprint = graph.schema_fingerprint_for_index(index);
-            fingerprint
+            graph.schema_fingerprint_for_index(index)
         }
 
         assert_ne!(fingerprint(10), fingerprint(12));
