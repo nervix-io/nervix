@@ -646,7 +646,8 @@ stop's teardown stops it: each emitter finishes what its client holds within the
 timeout, every task ends, and every placement writes its final checkpoint.
 
 Each scheduled parametrizer partition has a background task that expires idle branches and
-publishes its branch table to follower nodes. After the graph's tasks end, the stop ends this
+publishes its branch table to follower nodes, and the task that offers the partition's registry to
+its replicas as branches are created ends with it. After the graph's tasks end, the stop ends this
 background task and writes the partition registry's last membership and activity order. It does
 this before waiting for the domain's final checkpoint writes. The task cannot keep a stopped node's
 database open, and a restart or promoted replica reads the last completed branch registry.
