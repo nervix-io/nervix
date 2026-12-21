@@ -214,6 +214,7 @@ async fn a_branch_task_ends_with_the_handle_its_processor_task_holds() {
         commands,
         delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
         task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+        continued_window: false,
     };
 
     drop(entry);
@@ -262,6 +263,7 @@ async fn waiting_branch_task_for_test(
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            continued_window: false,
         },
         has_ended,
     )
@@ -734,6 +736,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            continued_window: false,
         }),
     );
 
@@ -806,6 +809,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            continued_window: false,
         }),
     );
     let domain_clock = runtime

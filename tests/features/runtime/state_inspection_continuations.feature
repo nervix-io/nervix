@@ -48,7 +48,7 @@ Feature: Sealed state inspection continuations
     Given client "reader" is connected to node "node-1"
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection has 1 returned rows and 3 complete rows
     And the inspection continuation is saved with its complete counts and rows
@@ -59,7 +59,7 @@ Feature: Sealed state inspection continuations
     Then the typed inspection refuses the read with "stale_continuation"
     When client "reader" submits this Plexus command request
       """
-      SHOW RELAY events MATERIALIZED STATE FOR BRANCH KEY { tenant = 'alpha' } LIMIT 1 AFTER '{{continuation}}' FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record WHERE branch.tenant = 'alpha' LIMIT 1 AFTER '{{continuation}}' FORMAT JSON;
       """
     Then the typed inspection refuses the read with "stale_continuation"
     When a node other than "node-1", when the cluster has one, is saved as placeholder "elsewhere"
@@ -122,7 +122,7 @@ Feature: Sealed state inspection continuations
     Given client "issuer" is connected to node "node-2"
     When client "issuer" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection has 1 returned rows and 3 complete rows
     And the inspection continuation is saved with its complete counts and rows
@@ -174,7 +174,7 @@ Feature: Sealed state inspection continuations
     Given client "reader" is connected to node "node-1"
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection has 1 returned rows and 2 complete rows
     And the inspection continuation is saved with its complete counts and rows
@@ -190,7 +190,7 @@ Feature: Sealed state inspection continuations
     Then the typed inspection refuses the read with "stale_continuation"
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection has 1 returned rows and 2 complete rows
     And the inspection continuation is saved with its complete counts and rows
