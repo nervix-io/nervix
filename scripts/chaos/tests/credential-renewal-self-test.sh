@@ -142,6 +142,9 @@ start_server() {
     local stem="$2"
     local protocol="$3"
     local log="${tmp_dir}/server-${name}.log"
+    # The server starts in the background, so the loop below can read its log before the server's
+    # shell opened it. The log exists from here on, and an empty one is read again.
+    : >"${log}"
     timeout 60 openssl s_server -www -accept 127.0.0.1:0 -naccept 1 "${protocol}" -Verify 1 \
         -CAfile "${pki}/ca.pem" -cert "${pki}/${stem}.pem" -key "${pki}/${stem}-key.pem" \
         >"${log}" 2>&1 </dev/null &
