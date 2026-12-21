@@ -101,7 +101,7 @@ impl DrainCount {
         // Publishes the arrival in this word: a drain whose synchronized reading reaches this
         // update reads the arrival's count too, and a drain whose reading precedes it registered
         // its wake before this update, which the notification below then reaches.
-        self.word.fetch_add(0, Ordering::AcqRel);
+        self.synchronize();
         self.observers.changed.notify_waiters();
     }
 

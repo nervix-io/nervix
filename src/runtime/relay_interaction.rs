@@ -564,13 +564,21 @@ impl RelayInteractionInputs {
                 closed: false,
             });
         }
-        let queued = quiesce_counters.as_ref().map(|counters| {
-            let mut queues = Vec::with_capacity(sources.len());
-            for source in &sources {
-                queues.push((source.relay.clone(), source.receiver.backlog()));
+        let queued = match quiesce_counters.as_ref() {
+            Some(counters) => {
+                let mut queues = Vec::with_capacity(sources.len());
+                for source in &sources {
+                    queues.push((source.relay.clone(), source.receiver.backlog()));
+                }
+                Some(nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "a relay interaction registers the queues of its inputs once, as its task is \
+                     built and before it reads any of them",
+                    NodeQuiesceInputs::register(counters.clone(), queues)
+                ))
             }
-            NodeQuiesceInputs::register(counters.clone(), queues)
-        });
+            None => None,
+        };
         Ok(Self {
             _queued: queued,
             sources,

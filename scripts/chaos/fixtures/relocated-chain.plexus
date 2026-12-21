@@ -83,8 +83,7 @@ CREATE KAFKA TOPIC INGESTOR chain_direct
     FLUSH IMMEDIATE;
 
 CREATE JUNCTION chain_collect
-  FROM chain_input
-  COLLECT FOR 10m MAX BATCH SIZE 1MiB
+  FROM chain_input COLLECT FOR 10m MAX BATCH SIZE 1MiB
   ATTACHED
   PARAMETRIZED BY by_chain_key
   TO chain_collected
