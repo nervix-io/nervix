@@ -1093,6 +1093,7 @@ impl IngestorConnectorPlan {
                     headers: headers.clone(),
                     response: nervix_models::HttpBodyReading::of(
                         polled.max_body_size_in_effect(),
+                        responses,
                         codec.decodes_value_by_value(),
                     ),
                     responses: responses.clone(),

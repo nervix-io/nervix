@@ -483,36 +483,45 @@ impl Cluster {
             PeerTarget::new(target.spec.interconnect_listen_addr(), "localhost").endpoint(),
         );
         let result = nervix_primitives::time::timeout(PROBE_WAIT, async {
-            let page = probe
-                .ask(
-                    owner,
-                    nervix_interconnect::BranchCheckpointListingRequest {
-                        lifecycle: lifecycle.clone(),
-                        after: None,
-                    },
-                )
-                .await?
-                .result
-                .map_err(io::Error::other)?;
-            let page = match page {
-                nervix_interconnect::BranchCheckpointListing::Restarted(page)
-                | nervix_interconnect::BranchCheckpointListing::Continued(page) => page,
-                nervix_interconnect::BranchCheckpointListing::Absent => {
+            // The owner lists a branch once the branch published its state, which follows the
+            // rows the scenario posted by up to the publication interval.
+            let revisions = loop {
+                nervix_primitives::task::consume_budget().await;
+                let page = probe
+                    .ask(
+                        owner,
+                        nervix_interconnect::BranchCheckpointListingRequest {
+                            lifecycle: lifecycle.clone(),
+                            after: None,
+                        },
+                    )
+                    .await?
+                    .result
+                    .map_err(io::Error::other)?;
+                let page = match page {
+                    nervix_interconnect::BranchCheckpointListing::Restarted(page)
+                    | nervix_interconnect::BranchCheckpointListing::Continued(page) => page,
+                    nervix_interconnect::BranchCheckpointListing::Absent => {
+                        return Err(io::Error::other(
+                            "the populated owner has no branch catalog",
+                        ));
+                    }
+                };
+                if page.more {
                     return Err(io::Error::other(
-                        "the populated owner has no branch catalog",
+                        "the fixture must list both retained branches in one page",
                     ));
                 }
+                let revisions = page
+                    .revised
+                    .into_iter()
+                    .filter(|entry| entry.state.kind() == kind)
+                    .collect::<Vec<_>>();
+                if revisions.len() == 2 {
+                    break revisions;
+                }
+                nervix_primitives::time::sleep(Duration::from_millis(25)).await;
             };
-            let revisions = page
-                .revised
-                .into_iter()
-                .filter(|entry| entry.state.kind() == kind)
-                .collect::<Vec<_>>();
-            if page.more || revisions.len() != 2 {
-                return Err(io::Error::other(
-                    "the fixture must list both retained branches in one page",
-                ));
-            }
             for revision in revisions {
                 let placement = StatePlacementEnvelope {
                     state: revision.state,

@@ -51,8 +51,8 @@ pub(super) struct FinalResponse {
 
 impl FinalResponse {
     /// The final response `response` is, which hyper delivers once its head is complete, as it
-    /// arrived at `received_at`, the actual UTC its `Retry-After` date is compared with. Its body
-    /// is neither awaited nor read.
+    /// arrived at `received_at`, the actual UTC its `Retry-After` date is compared with. This reads
+    /// the head alone.
     pub(super) fn read<B>(
         response: &Response<B>,
         received_at: Timestamp,

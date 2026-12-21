@@ -21,4 +21,4 @@ mod progress;
 mod replication;
 
 pub use progress::ReplicaProgress;
-pub use replication::{Announcer, AnnouncerStep, CheckpointReplication};
+pub use replication::{Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch};
