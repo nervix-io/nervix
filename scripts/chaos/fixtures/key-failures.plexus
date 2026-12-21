@@ -89,7 +89,7 @@ CREATE REORDERER chaos_keys_order
   FROM chaos_keys_incoming
   ATTACHED
   BY SCHEMA chaos_evaluated_key
-    SET quotient = input.sequence / input.divisor
+  SET quotient = input.sequence / input.divisor
   MAX TIME 1s
   PARAMETRIZED BY chaos_keys_branch
   TO chaos_keys_ordered

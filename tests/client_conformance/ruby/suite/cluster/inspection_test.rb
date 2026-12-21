@@ -145,7 +145,8 @@ module RubySuite
                 'FLUSH IMMEDIATE;')
       writing = producer(session, ingestor)
       begin
-        submission = writing.submit(build(writing.schema, 73), cancel: RubySuite.deadline)
+        # The key negates the row's amount, so the held row's key reads -5 beside its own 5.
+        submission = writing.submit(build(writing.schema, 73, amount: 5), cancel: RubySuite.deadline)
         assert_equal NX::SubmissionResult::COMPLETED, writing.rejoin(submission, cancel: RubySuite.deadline).result
       ensure
         writing.close(cancel: RubySuite.deadline)

@@ -601,6 +601,35 @@ fn assert_whole_reversed_batches(copy: BranchStateCopy) {
     }
 }
 
+/// Asserts what an inspection of a branch whose key may end answers. While the key continues, a
+/// copy holds the whole batches the branch had handled, in arrival order. A branch releases what it
+/// holds only once it sees the end, all at once, so a copy without rows can follow the end only:
+/// `key_ended` is the unit's signal as the inspector read it after the answer arrived, which the
+/// end the branch saw had changed before the branch answered.
+fn assert_copy_under_key(copy: BranchStateCopy, key_ends: KeyEnds, key_ended: bool) {
+    let HeldRowsKind::Reorderer { rows, .. } = &copy.held.kind else {
+        panic!("a reorderer answers with reorderer rows");
+    };
+    match key_ends {
+        KeyEnds::Never => assert_whole_reversed_batches(copy),
+        KeyEnds::BeforeRows => assert!(
+            rows.is_empty(),
+            "a row that arrives under an ended key leaves with its own batch, so the branch never \
+             holds one"
+        ),
+        KeyEnds::BeforeHandoff => {
+            if key_ended && rows.is_empty() {
+                assert_eq!(
+                    copy.events, BATCHES,
+                    "a branch releases its rows at the end, which follows every batch"
+                );
+            } else {
+                assert_whole_reversed_batches(copy);
+            }
+        }
+    }
+}
+
 /// When the key of a model branch's rows ends, as the change that replaces it ends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyEnds {
@@ -617,8 +646,9 @@ enum KeyEnds {
 /// the handoff. Every row leaves once, under the key that admitted it: the rows the branch held
 /// when the key ended leave together, in that key's order, whether the branch sees the end before
 /// the handoff or only at its finalizing flush, and a row that arrives after the end leaves with
-/// its own batch. Every inspection answers whole batches in arrival order or is refused once the
-/// branch ends. A change that keeps the key leaves every row held for the lifecycle in effect.
+/// its own batch. Every inspection answers the whole batches the branch holds in arrival order,
+/// nothing once the branch has released them, or is refused once the branch ends. A change that
+/// keeps the key leaves every row held for the lifecycle in effect.
 fn a_branch_releases_its_held_rows_once_when_its_key_ends(key_ends: KeyEnds) {
     shuttle::future::block_on(async move {
         let batch_count = usize::try_from(BATCHES).assured("the model's batch count fits usize");
@@ -651,6 +681,7 @@ fn a_branch_releases_its_held_rows_once_when_its_key_ends(key_ends: KeyEnds) {
         let inspector = {
             let task = task.clone();
             let ended = ended.clone();
+            let key = held_rows.subscribe();
             nervix_primitives::task::spawn(async move {
                 for _ in 0..INSPECTIONS {
                     let ended_before = ended.load(Ordering::Relaxed);
@@ -660,9 +691,8 @@ fn a_branch_releases_its_held_rows_once_when_its_key_ends(key_ends: KeyEnds) {
                                 !ended_before,
                                 "a branch task that ended before the request answered it"
                             );
-                            if key_ends != KeyEnds::BeforeRows {
-                                assert_whole_reversed_batches(copy);
-                            }
+                            let key_ended = HeldRowOrdering::current(&key) == HeldRowOrdering::Ends;
+                            assert_copy_under_key(copy, key_ends, key_ended);
                         }
                         Err(error) => assert!(
                             matches!(error.current_context(), BranchStateReadError::Ended),

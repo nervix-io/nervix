@@ -123,7 +123,8 @@ def test_held_rows_name_the_columns_of_their_ordering_key(
         FROM SCHEMA suite_row MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW TO {held} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;""")
     with session.open_ingestor(cluster.domain, ingestor, input_fields(), batches=2, bytes=1 << 20, cancel=deadline()) as producer:
-        submission = producer.submit(build(producer.schema, [Row(73)]), cancel=deadline())
+        # The key negates the row's amount, so the held row's key reads -5 beside its own 5.
+        submission = producer.submit(build(producer.schema, [Row(73, amount=5)]), cancel=deadline())
         assert producer.rejoin(submission, cancel=deadline()).result == nx.SubmissionResult.COMPLETED
     # ANCHOR: ordering_key
     def held_rows() -> nx.InspectionTable:

@@ -2132,9 +2132,9 @@ impl RelayProcessorNode {
             else {
                 return;
             };
-            for output_index in 0..output_buffers.len() {
+            for (output_index, output_buffer) in output_buffers.iter_mut().enumerate() {
                 nervix_primitives::task::consume_budget().await;
-                if output_buffers[output_index].is_empty() {
+                if output_buffer.is_empty() {
                     continue;
                 }
                 flush_branch_reorderer_output(
@@ -2146,7 +2146,7 @@ impl RelayProcessorNode {
                         materialized_state: &self.materialized_state,
                         execution_now,
                     },
-                    &mut output_buffers[output_index],
+                    output_buffer,
                     output_index,
                 )
                 .await;

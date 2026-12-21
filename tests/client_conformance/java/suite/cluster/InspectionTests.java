@@ -158,8 +158,9 @@ public final class InspectionTests {
             completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " FROM SCHEMA suite_row "
                 + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
                 + "TIMESTAMP NOW TO " + held + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+            // The key negates the row's amount, so the held row's key reads -5 beside its own 5.
             try (var writing = cluster.producer(session, ingestor); var schema = writing.schema();
-                    var batch = build(schema, 73); var cancel = deadline()) {
+                    var batch = build(schema, 73, 5); var cancel = deadline()) {
                 long submission = writing.submit(batch, cancel);
                 try (var result = writing.rejoin(submission, cancel)) {
                     assertEquals(Nervix.SubmissionResult.COMPLETED, result.info().result());

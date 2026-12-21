@@ -20,7 +20,7 @@ CREATE REORDERER chaos_reorderer
   FROM chaos_inspect_records
   ATTACHED
   BY SCHEMA chaos_inspect_order
-    INHERIT sequence
+  INHERIT sequence
   MAX TIME 1h
   PARAMETRIZED BY chaos_state_branch
   TO chaos_released
