@@ -28,8 +28,23 @@ fn refused(index: usize) -> Result<crate::inspection::Inspection, Error> {
         ));
     };
     Ok(crate::inspection::Inspection::new(host::Inspection::new(
-        fixture::refused(*reason),
+        fixture::refused_with_detail(*reason, "offered tables: record"),
     )))
+}
+
+fn table_state() -> nervix_client_core::wire::StateInspection {
+    fixture::table(true, 99)
+}
+
+fn table() -> crate::inspection::Inspection {
+    crate::inspection::Inspection::new(host::Inspection::new(table_state()))
+}
+
+fn table_frame(ruby: &Ruby) -> RString {
+    let StateInspectionResult::Table(table) = table_state().result else {
+        panic!("the fixture constructs a table");
+    };
+    ruby.str_from_slice(table.frames[0].bytes())
 }
 
 fn json() -> String {
@@ -46,6 +61,8 @@ fn frame(ruby: &Ruby) -> RString {
 pub(super) fn check(ruby: &Ruby) -> Result<(), Error> {
     let fixture = ruby.define_module("RubyInspectionFixture")?;
     fixture.define_singleton_method("page", function!(page, 0))?;
+    fixture.define_singleton_method("table", function!(table, 0))?;
+    fixture.define_singleton_method("table_frame", function!(table_frame, 0))?;
     fixture.define_singleton_method("refused", function!(refused, 1))?;
     fixture.define_singleton_method("json", function!(json, 0))?;
     fixture.define_singleton_method("frame", function!(frame, 0))?;
@@ -90,12 +107,29 @@ raise 'retained schema' unless schema.fields.fetch(0).name == 'sequence'
 buffer = nil
 GC.start
 raise 'retained slice' unless slice.get_string == expected.byteslice(3..)
-%w[UNKNOWN_ENTITY NOT_MATERIALIZED INVALID_SELECTION INVALID_LIMIT STALE_CONTINUATION OWNER_UNAVAILABLE NOT_READY DEADLINE REPLY_TOO_LARGE].each_with_index do |name, index|
+%w[UNKNOWN_ENTITY NOT_MATERIALIZED INVALID_SELECTION INVALID_LIMIT STALE_CONTINUATION OWNER_UNAVAILABLE NOT_READY DEADLINE REPLY_TOO_LARGE UNKNOWN_TABLE UNKNOWN_COLUMN INVALID_CONDITION].each_with_index do |name, index|
   refused = RubyInspectionFixture.refused(index)
   raise 'typed refusal' unless refused.rejection == nx::InspectionRejection.const_get(name)
+  raise 'refusal detail' unless refused.rejection_detail == 'offered tables: record'
+  raise 'refusal has no table' unless refused.table.nil?
   raise 'refusal has no page' unless refused.counts.nil? && refused.unit_count.nil? && refused.continuation.nil? && refused.units.empty?
   raise 'refused identity' unless refused.domain == 'sales' && refused.entity_name == 'plain'
 end
+table_inspection = RubyInspectionFixture.table
+raise 'table continuation' unless table_inspection.continuation == "opaque\0table"
+table = table_inspection.table
+raise 'table metadata' unless table.name == 'record' && table.rows == 1 && table.continuation == "opaque\0table"
+cols = table.columns.map { |c| [c.scope, c.name, c.display_name] }
+raise 'table columns' unless cols == [
+  [nx::InspectionColumnScope::PARTITION, 'partition', 'partition'],
+  [nx::InspectionColumnScope::BRANCH, 'tenant', 'branch.tenant'],
+  [nx::InspectionColumnScope::STATE, 'sequence', 'state.sequence'],
+  [nx::InspectionColumnScope::STATE, 'secret', 'state.secret'],
+  [nx::InspectionColumnScope::STATE, 'note', 'state.note'],
+]
+raise 'table schema' unless table.schema.fields.map(&:name) == %w[partition tenant sequence secret note]
+table_buf = table.frames.fetch(0).frame
+raise 'table frame' unless table_buf.readonly? && table_buf.get_string == RubyInspectionFixture.table_frame
 "#,
     )?;
     Ok(())

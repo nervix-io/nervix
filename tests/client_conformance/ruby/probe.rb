@@ -992,47 +992,56 @@ module Probe
     license.units.fetch(0).sections.each do |section|
       fields(section.schema, PART_ROWS).each { |field| report(field.line("INSPECTION license #{section.name}")) }
     end
-    execution = session.native.prepare('SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;')
+    execution = session.native.prepare('SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;')
     outcome = session.native.execute(execution)
     inspection = outcome.state_inspection
     raise 'inspection domain' unless inspection.domain == ENV.fetch('NERVIX_PROBE_DOMAIN')
     raise 'inspection identity' unless inspection.entity_name == 'events'
-    raise 'empty page counts' unless inspection.counts.rows.zero? && inspection.rejection.nil?
+    raise 'empty table' unless inspection.table && inspection.table.name == 'record' && inspection.table.rows.zero? && inspection.table.frames.empty?
+    raise 'table is not refusal' unless inspection.counts.nil? && inspection.rejection.nil?
     report('INSPECTION page rows=0')
-    refused_outcome = session.native.execute(session.native.prepare('SHOW RELAY plain MATERIALIZED STATE FORMAT JSON;'))
+    refused_outcome = session.native.execute(session.native.prepare('SHOW RELAY plain MATERIALIZED STATE record FORMAT JSON;'))
     refused = refused_outcome.state_inspection
-    unless refused.rejection == NX::InspectionRejection::NOT_MATERIALIZED && refused.counts.nil?
+    unless refused.rejection == NX::InspectionRejection::NOT_MATERIALIZED && refused.counts.nil? && refused.table.nil?
       raise 'typed inspection refusal'
     end
     report('INSPECTION refused not_materialized')
-    query = 'SHOW RELAY populated MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1'
+    query = 'SHOW RELAY populated MATERIALIZED STATE record LIMIT 1'
     first = session.native.execute(session.native.prepare(query + ' FORMAT JSON;')).state_inspection
-    raise 'complete page counts' unless first.counts.rows == 2 && first.counts.branches == 2 && first.continuation
-    unit = first.units.fetch(0)
-    raise 'unit identity' unless unit.kind == NX::InspectionUnitKind::SINGLE && unit.index.nil?
-    raise 'read origin' unless unit.owner == unit.origin_node && unit.origin_incarnation.positive? && unit.origin_fingerprint.bytesize == 32 && unit.origin_stage == NX::InspectionStage::LIVE
-    section = unit.sections.fetch(0)
-    schema = section.schema
-    raise 'branch sensitivity' unless schema.parametrizer == 'by_tenant' && schema.key_fields.fetch(0).sensitive
-    raise 'schema order' unless schema.fields.first(3).map(&:name) == %w[tenant secret sequence]
-    raise 'field metadata' unless schema.fields.fetch(0).sensitive && schema.fields.fetch(1).sensitive && schema.fields.fetch(2).type == NX::FieldType::I64
-    raise 'section metadata' unless section.omitted_rows == 1 && section.watermark_low != section.watermark_high
-    frame = section.frames.fetch(0)
-    raise 'frame schema' unless frame.row_count == 1 && frame.schema.parametrizer == schema.parametrizer
+    first_table = first.table
+    raise 'first table page' unless first_table && first_table.name == 'record' && first_table.rows == 1 && first.continuation && first_table.continuation == first.continuation
+    columns = first_table.columns.first(5).map { |c| [c.scope, c.name, c.display_name] }
+    raise 'table columns' unless columns == [
+      [NX::InspectionColumnScope::PARTITION, 'partition', 'partition'],
+      [NX::InspectionColumnScope::BRANCH, 'tenant', 'branch.tenant'],
+      [NX::InspectionColumnScope::STATE, 'tenant', 'state.tenant'],
+      [NX::InspectionColumnScope::STATE, 'secret', 'state.secret'],
+      [NX::InspectionColumnScope::STATE, 'sequence', 'state.sequence'],
+    ]
+    schema = first_table.schema
+    raise 'flat schema' unless schema.parametrizer.nil? && schema.fields.fetch(1).sensitive && schema.fields.fetch(2).sensitive && schema.fields.fetch(3).sensitive && schema.fields.fetch(4).type == NX::FieldType::I64
+    frame = first_table.frames.fetch(0)
+    raise 'frame schema' unless frame.row_count == 1 && frame.schema.parametrizer.nil?
     buffer = frame.frame
     expected = buffer.get_string
     raise 'verified read-only bytes' unless buffer.readonly? && !expected.empty?
     token = first.continuation.gsub("'", "''")
     second = session.native.execute(session.native.prepare(query + " AFTER '#{token}' FORMAT JSON;")).state_inspection
-    raise 'continuation page' unless second.continuation.nil? && second.counts.rows == 2 && second.units.fetch(0).sections.fetch(0).frames.fetch(0).row_count == 1
+    raise 'continuation page' unless second.continuation.nil? && second.table && second.table.rows == 1 && second.table.frames.fetch(0).row_count == 1
     raise 'distinct redacted pages' unless first.json != second.json && !first.json.include?('alpha-private') && !first.json.include?('first-private')
     report('INSPECTION parametrized rows=2 pages=2')
+    filtered = session.native.execute(session.native.prepare("SHOW RELAY populated MATERIALIZED STATE record WHERE branch.tenant = 'alpha-private' AND state.sequence = 1 FORMAT JSON;")).state_inspection
+    raise 'filtered table' unless filtered.table && filtered.table.rows == 1 && !filtered.json.include?('alpha-private') && !filtered.json.include?('first-private')
+    report('INSPECTION filtered rows=1')
+    unknown_table = session.native.execute(session.native.prepare('SHOW RELAY populated MATERIALIZED STATE missing FORMAT JSON;')).state_inspection
+    raise 'unknown table refusal' unless unknown_table.rejection == NX::InspectionRejection::UNKNOWN_TABLE && unknown_table.rejection_detail&.include?('record')
+    report('INSPECTION refused unknown_table')
     session.close
-    outcome = refused_outcome = first = second = unit = section = frame = nil
+    outcome = refused_outcome = first = first_table = second = filtered = unknown_table = frame = nil
     GC.start
-    raise 'retained inspection' unless inspection.counts.rows.zero? && !inspection.json.empty?
+    raise 'retained inspection' unless inspection.table && inspection.table.rows.zero? && !inspection.json.empty?
     raise 'retained refusal' unless refused.rejection == NX::InspectionRejection::NOT_MATERIALIZED
-    raise 'retained verified frame and schema' unless buffer.get_string == expected && schema.fields.fetch(2).name == 'sequence'
+    raise 'retained verified frame and schema' unless buffer.get_string == expected && schema.fields.fetch(4).name == 'sequence'
     report('INSPECTION retained')
   end
 

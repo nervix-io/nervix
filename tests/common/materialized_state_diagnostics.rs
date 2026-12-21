@@ -10,6 +10,7 @@ use std::{future::Future, io, time::Duration};
 
 use nervix_client_wire::{
     CellView, CellsView, StateInspection, StateInspectionResult, StateInspectionSection,
+    StateTableColumn, StateTableColumnScope,
 };
 use nervix_models::ClusterNodeName;
 use nervix_primitives::time::{Instant, timeout};
@@ -66,30 +67,75 @@ pub(crate) fn summarize(state: &StateInspection) -> String {
         None => "cluster license".to_string(),
     };
     let mut lines = vec![format!("entity: {entity}")];
-    let StateInspectionResult::Page(page) = &state.result else {
-        if let StateInspectionResult::Rejected(reason) = &state.result {
-            lines.push(format!("rejection: {}", reason.as_ref()));
+    match &state.result {
+        StateInspectionResult::Rejected(refusal) => {
+            lines.push(format!("rejection: {}", refusal.reason.as_ref()));
+            return lines.join("\n");
         }
-        return lines.join("\n");
-    };
-    lines.push(format!("rows: {}", page.counts.rows));
-    for unit in &page.units {
-        lines.push(format!(
-            "unit: {:?} owner: {} replicas: {:?} origin: {:?}",
-            unit.unit, unit.owner, unit.replicas, unit.origin
-        ));
-        for section in &unit.sections {
-            for frame in &section.frames {
-                let batch = frame.batch();
-                let key = serde_json::to_string(&batch.branch_key())
-                    .unwrap_or_else(|error| format!("unreadable branch: {error}"));
-                for row in batch.rows() {
-                    lines.push(summarize_row(&key, section, row));
+        StateInspectionResult::Table(table) => {
+            lines.push(format!("table: {} rows: {}", table.table, table.rows));
+            for frame in &table.frames {
+                for row in frame.batch().rows() {
+                    lines.push(summarize_table_row(&table.columns, row));
+                }
+            }
+            return lines.join("\n");
+        }
+        StateInspectionResult::Page(page) => {
+            lines.push(format!("rows: {}", page.counts.rows));
+            for unit in &page.units {
+                lines.push(format!(
+                    "unit: {:?} owner: {} replicas: {:?} origin: {:?}",
+                    unit.unit, unit.owner, unit.replicas, unit.origin
+                ));
+                for section in &unit.sections {
+                    for frame in &section.frames {
+                        let batch = frame.batch();
+                        let key = serde_json::to_string(&batch.branch_key())
+                            .unwrap_or_else(|error| format!("unreadable branch: {error}"));
+                        for row in batch.rows() {
+                            lines.push(summarize_row(&key, section, row));
+                        }
+                    }
                 }
             }
         }
     }
     lines.join("\n")
+}
+
+fn summarize_table_row(columns: &[StateTableColumn], row: CellsView<'_>) -> String {
+    let state_cell = |name: &str| {
+        columns
+            .iter()
+            .position(|column| {
+                column.scope == StateTableColumnScope::State && column.field.name.as_str() == name
+            })
+            .and_then(|index| row.get(index))
+    };
+    let branch_summary: Vec<String> = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.scope == StateTableColumnScope::Branch)
+        .map(|(index, column)| format!("{}={:?}", column.field.name, row.get(index)))
+        .collect();
+    let key = format!("[{}]", branch_summary.join(","));
+    let Some(CellView::I64(round)) = state_cell("round") else {
+        return format!("key={key}: fixture round is not I64");
+    };
+    let Some(CellView::String(value)) = state_cell("value") else {
+        return format!("key={key}: fixture value is not a string");
+    };
+    let timestamp = |name: &str| match state_cell(name) {
+        Some(CellView::Datetime(value)) => Some(value.unix_nanos()),
+        _ => None,
+    };
+    format!(
+        "key={key} round={round} value_bytes={} low={:?} high={:?}",
+        value.len(),
+        timestamp("ingested_at_low_watermark"),
+        timestamp("ingested_at_high_watermark")
+    )
 }
 
 fn summarize_row(key: &str, section: &StateInspectionSection, row: CellsView<'_>) -> String {

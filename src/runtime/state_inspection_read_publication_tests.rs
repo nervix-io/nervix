@@ -123,6 +123,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
                     bounds: bounds(),
                     catalog_requested: false,
                     filter: None,
+                    where_filter: None,
                     reply: crate::runtime::MaterializedPageReply::Local,
                 },
             )
@@ -169,6 +170,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
                     bounds: bounds(),
                     catalog_requested: false,
                     filter: None,
+                    where_filter: None,
                     reply: crate::runtime::MaterializedPageReply::Local,
                 },
             )
@@ -220,6 +222,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
                     bounds: bounds(),
                     catalog_requested: false,
                     filter: None,
+                    where_filter: None,
                     reply: crate::runtime::MaterializedPageReply::Local,
                 },
             )
@@ -353,6 +356,7 @@ fn page_query(
         },
         catalog_requested: false,
         filter: None,
+        where_filter: None,
         reply,
     }
 }
@@ -577,6 +581,7 @@ async fn a_remote_materialized_page_encodes_its_reply_from_what_it_set_aside() {
         offset: page.offset,
         last_branch: page.last_branch,
         more: page.more,
+        examined_offsets: page.examined_offsets.clone(),
     };
     let held = hold_all_but(runtime, 0);
     let streamed = timeout(

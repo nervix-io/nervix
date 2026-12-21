@@ -211,7 +211,7 @@ Feature: A committed move finishes while the leader observes the topic its graph
     When client "inspector" selects domain "{{domain}}"
     And client "inspector" executes these Plexus commands
       """
-      SHOW RELAY orders MATERIALIZED STATE FOR ALL BRANCHES FORMAT JSON;
+      SHOW RELAY orders MATERIALIZED STATE record FORMAT JSON;
       """
     Then the last typed inspection has 4 returned rows and 4 complete rows
     And the last typed inspection rows match

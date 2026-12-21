@@ -1620,7 +1620,10 @@ states for carried inferencer tensors. Every copy records whether it is the bran
 which a graceful shutdown, a stop or a handoff always leaves even when the window has not changed
 since its last periodic save, or a running copy with the domain time it was published at. A branch
 that continues from a running copy is reported at `info` with the copy's age and counted in
-`nervix_window_state_recoveries_total`; see [Window Acknowledgements And
+`nervix_window_state_recoveries_total`. The list of branches of the parametrizer's partition survives
+apart from those copies and can be older than they are. A branch it does not name ends with every
+row its copy held, which is reported at `info` and counted in `nervix_window_lost_branches_total`;
+see [Window Acknowledgements And
 Recovery](processors.md#window-acknowledgements-and-recovery).
 
 Route buffers live in memory, and a failover or forced recovery elsewhere in the domain does not

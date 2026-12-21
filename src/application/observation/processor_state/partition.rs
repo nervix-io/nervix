@@ -240,6 +240,8 @@ impl SessionServiceImpl {
                         control_revision: plan.control_revision,
                         schema: plan.layout.scheduled.node.schema_fingerprint,
                         selection: plan.selection,
+                        table: None,
+                        where_clause: None,
                         partition_exclusions: Some(BTreeSet::new()),
                         after: None,
                         max_rows: 0,
