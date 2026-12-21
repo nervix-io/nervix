@@ -2,11 +2,13 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The fixture that runs the task of one planned emitter, and what a drop answers and
-//!   tells the sources of the rows the task took from its relay and has neither buffered nor
-//!   answered.
+//!   tells the sources of the rows the task took from its relay and has not answered yet, wherever
+//!   the task holds them.
 //! - **Depends on.** The Plexus parser, the domain's planner, the emitter task and the drop handle
-//!   its coordinator holds, and the executor whose permits a test keeps busy.
-//! - **Must not know.** How a connector publishes a record, or how a statement reaches a drop.
+//!   its coordinator holds, and the executor whose permits a test keeps busy and whose memory a
+//!   client delivery holds while it waits for a consumer.
+//! - **Must not know.** How a connector encodes or sends a record, beyond that memory, or how a
+//!   statement reaches a drop.
 
 #![cfg_attr(
     nervix_lint,
@@ -330,22 +332,6 @@ impl RunningEmitter {
         );
     }
 
-    /// How many records the emitter's buffer holds that no answer has resolved.
-    fn buffered_records(&self) -> usize {
-        let emitter = DomainNodeRef::node_in(
-            domain("edge"),
-            ModelKind::Emitter,
-            named::<EmitterName>("published"),
-        );
-        let held = self
-            .runtime
-            .inner
-            .emitter_buffers
-            .get(&DomainNodeUnitRef::new(emitter, Unit::SINGLE))
-            .assured("a running emitter registered its buffer's count");
-        held.held()
-    }
-
     /// Waits until a program of the emitter waits for the data-path permit the test holds, behind
     /// the job the fill queued itself.
     async fn wait_until_a_program_waits(&self) {
@@ -588,28 +574,28 @@ fn a_drop_releases_the_given_up_records_an_error_arm_waits_for() {
     });
 }
 
-/// A drop ends a publish that waits for its destination, here a client emitter nobody reads, and then
-/// closes the emitter's open client without a finish. The records of the publish are released like
-/// every other, and the close is how a dropped emitter ends, not a failure the node reports.
-#[test]
-fn a_drop_ends_a_waiting_publish_and_closes_the_open_client() {
-    on_a_node_worker_stack(async {
-        let emitter = EmitterSetup::new(
-            "CREATE CLIENT CONSUMER EMITTER published FROM orders TO SCHEMA order MODE ACK \
-             SEQUENTIAL ACK TIMEOUT 10m RETRY POLICY BACKOFF 10m MAX 10m INHERIT ALL BATCH MAX \
-             MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;",
-        )
-        .start()
-        .await;
+/// The task of the client emitter `statement` creates, which nobody reads, dropped while a publish
+/// of the batch `orders` waits for a consumer to take it.
+///
+/// The drop ends the publish and releases the batch's records like every other, and the publish
+/// gives back what it held for the payload. The drop then closes the emitter's open client without
+/// a finish, which is how a dropped emitter ends, not a failure the node reports.
+fn assert_a_waiting_publish_releases_its_batch(statement: &'static str) {
+    on_a_node_worker_stack(async move {
+        let emitter = EmitterSetup::new(statement).start().await;
+        let executor = emitter.executor.clone();
         // The node outlives the emitter it drops, and so does the channel its events arrive on.
         let runtime = emitter.runtime.clone();
-        let mut events = runtime.subscribe_events();
         let rows = emitter.deliver(&[PLAIN, PLAIN, PLAIN]).await;
+        // A client delivery takes the payload's memory as its publish begins and keeps it until a
+        // consumer answers, and nothing else of the emitter takes memory of that class.
         emitter
-            .wait_until("the batch's publish waits for a consumer", |emitter| {
-                emitter.buffered_records() == 3
-            })
+            .wait_until(
+                "a publish holds the batch's payload for a consumer",
+                |emitter| emitter.executor.snapshot().bulk_memory.reserved_bytes > 0,
+            )
             .await;
+        let mut events = runtime.subscribe_events();
 
         let released = emitter.drop_it().await;
 
@@ -620,7 +606,39 @@ fn a_drop_ends_a_waiting_publish_and_closes_the_open_client() {
         );
         assert_each_row_released_once(rows).await;
         assert_no_runtime_events(&mut events).await;
+        let returned = async {
+            while executor.snapshot().bulk_memory.reserved_bytes > 0 {
+                nervix_primitives::task::consume_budget().await;
+                nervix_primitives::task::yield_now().await;
+            }
+        };
+        assert!(
+            timeout(OBSERVATION, returned).await.is_ok(),
+            "the ended publish gives back the memory its payload held"
+        );
     });
+}
+
+/// A batch whose size reaches its flush boundary as the buffer takes it starts its publish at once.
+/// A drop ends that publish while it waits for a consumer.
+#[test]
+fn a_drop_ends_a_publish_that_waits_for_a_consumer_and_closes_the_open_client() {
+    assert_a_waiting_publish_releases_its_batch(
+        "CREATE CLIENT CONSUMER EMITTER published FROM orders TO SCHEMA order MODE ACK SEQUENTIAL \
+         ACK TIMEOUT 10m RETRY POLICY BACKOFF 10m MAX 10m INHERIT ALL BATCH MAX MESSAGES 16 MAX \
+         SIZE 1MiB FLUSH EACH 10m MAX BATCH SIZE 1B;",
+    );
+}
+
+/// Under `FLUSH IMMEDIATE` the buffer holds a batch until its short flush deadline, and the flush
+/// that deadline starts publishes it. A drop ends that flush while it waits for a consumer.
+#[test]
+fn a_drop_ends_a_timed_flush_that_waits_for_a_consumer() {
+    assert_a_waiting_publish_releases_its_batch(
+        "CREATE CLIENT CONSUMER EMITTER published FROM orders TO SCHEMA order MODE ACK SEQUENTIAL \
+         ACK TIMEOUT 10m RETRY POLICY BACKOFF 10m MAX 10m INHERIT ALL BATCH MAX MESSAGES 16 MAX \
+         SIZE 1MiB FLUSH IMMEDIATE;",
+    );
 }
 
 /// The buffer takes a batch as its publish is called. So a drop that was requested before the
@@ -679,11 +697,14 @@ mod shuttle_checks {
     /// The production task of a client emitter nobody reads, and a batch whose source filter and
     /// route wait behind a full data path, while the emitter's drop and the release of the data path
     /// race the batch from its filter's wait through the route into the emitter's buffer and the
-    /// publish that waits for a consumer.
+    /// publish that waits for a consumer. The batch reaches its flush boundary as the buffer takes
+    /// it, so its publish begins at once: a model's timer never fires, and a flush deadline would
+    /// keep the batch in the buffer.
     ///
     /// Whatever the order, the drop finds each record in exactly one place: in hand where a program
-    /// waits, or in the buffer. So it counts each record once, the emitter answers its share of each
-    /// once and as done, and no program is left waiting for a permit.
+    /// waits, or in the buffer, which keeps a batch while its publish waits. So it counts each
+    /// record once, the emitter answers its share of each once and as done, and no program is left
+    /// waiting for a permit.
     ///
     /// Shuttle models no broadcast channel, which a node reports its events on, and a client that
     /// cannot open is such an event. A client emitter opens without a network.
@@ -699,7 +720,8 @@ mod shuttle_checks {
             let mut setup = EmitterSetup::new(
                 "CREATE CLIENT CONSUMER EMITTER published FROM orders WHERE input.amount > 0 TO \
                  SCHEMA order MODE ACK SEQUENTIAL ACK TIMEOUT 10m RETRY POLICY BACKOFF 10m MAX \
-                 10m INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;",
+                 10m INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH EACH 10m MAX BATCH \
+                 SIZE 1B;",
             );
             setup.vm = offloaded_vm_settings();
             let executor = setup.executor.clone();
