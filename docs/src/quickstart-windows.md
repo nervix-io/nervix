@@ -51,6 +51,11 @@ COMMIT;
 - Each aggregate reads the branch's retained rows. A result that can be null, such as a
   variance over a one-row sample, needs an `OPTIONAL` output field or a value chosen with
   `coalesce`. [Window Aggregates](filter-map-functions.md#window-aggregates).
+- `SUM` and `AVG` return the type of the field they fill: `total_amount` is an `I64` and
+  `avg_amount` an `F64` because the schema says so, and a total of small `U8` amounts could fill
+  an `I64` field just as well. Inside a larger expression, write the type after the name, as in
+  `SUM::<I64>(input.amount) > 1000`.
+  [Result Types Of Totals](filter-map-functions.md#result-types-of-totals).
 - `COLLECT_VEC` puts the retained amounts in one list field. If a model needs a fixed length,
   use a count-only window and `COLLECT_ARRAY`.
   [Collect samples for a fixed tensor](quickstart-generators.md#collect-samples-for-a-fixed-tensor).

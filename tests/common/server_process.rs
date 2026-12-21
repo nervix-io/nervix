@@ -174,6 +174,8 @@ pub(crate) enum ServerProcessOption {
     StateSnapshotInterval(Duration),
     /// `--shutdown-timeout`.
     ShutdownTimeout(Duration),
+    /// Arm both service-ending controls at separate paths in each child process's private directory.
+    FatalShutdownTriggers,
     /// The first bootstrap's `--transaction-idle-timeout` seed.
     TransactionIdleTimeout(Duration),
     /// The first bootstrap's `--transaction-tombstone-retention` seed.
@@ -298,6 +300,21 @@ impl ServerProcessOption {
                 command
                     .arg("--shutdown-timeout")
                     .arg(humantime::format_duration(*timeout).to_string());
+            }
+            Self::FatalShutdownTriggers => {
+                command
+                    .env(
+                        "NERVIX_TEST_FATAL_LISTENER_TRIGGER",
+                        root.join("end-test-listener"),
+                    )
+                    .env(
+                        "NERVIX_TEST_FATAL_GOSSIP_TRIGGER",
+                        root.join("end-test-gossip"),
+                    )
+                    .env(
+                        "NERVIX_TEST_FATAL_IMMEDIATE_TRIGGER",
+                        root.join("fail-test-generator"),
+                    );
             }
             Self::TransactionIdleTimeout(timeout) => {
                 command
@@ -1282,6 +1299,20 @@ impl ServerProcess {
         };
         let pid = i32::try_from(pid).map_err(io::Error::other)?;
         kill(Pid::from_raw(pid), signal).map_err(io::Error::other)
+    }
+
+    pub(crate) fn trigger_fatal_service_exit(&self, service: &str) -> io::Result<()> {
+        let file = match service {
+            "public listener" => "end-test-listener",
+            "gossip service" => "end-test-gossip",
+            "secure generator" => "fail-test-generator",
+            _ => {
+                return Err(io::Error::other(format!(
+                    "unknown vital test service {service:?}"
+                )));
+            }
+        };
+        std::fs::write(self.root.path().join(file), b"")
     }
 
     pub(crate) async fn wait_for_exit(&mut self) -> io::Result<ExitStatus> {

@@ -72,6 +72,8 @@ Feature: Typed state inspection through the native host libraries
       INSPECTION page rows=0
       INSPECTION refused not_materialized
       INSPECTION parametrized rows=2 pages=2
+      INSPECTION filtered rows=1
+      INSPECTION refused unknown_table
       INSPECTION retained
       PASS
       """

@@ -43,8 +43,6 @@ stream for each of the four.
 
 | Representation | Target | Complete oracle |
 | --- | --- | --- |
-| Declared type: the Arrow data type a schema field of each declared type is carried as, read back by the vocabulary's one inverse | `models-declared-arrow-types` | The declared type read from its Arrow data type is the original, list levels, element types and fixed lengths included |
-| Arrow data types a declared type is not carried as | `models-arrow-type-reading` | The reading an independent reference gives: the declared type a canonical timestamp zone or element field represents, a fixed point through its own Arrow type, or the typed refusal of the first non-positive length or the innermost unrepresented type |
 | Relay body: one Arrow IPC section of a relay batch, decoded against the relay's schema or without one | `runtime-arrow-bodies` | The decoded batch is the encoded one; a body of several sections is refused by the decoders that take one section and concatenated by the one that takes any number; no charge outlives a body |
 | Sealed snapshot section: one Arrow IPC section of a runtime snapshot | `runtime-arrow-bodies` | The decoded section is the encoded batch under its expected schema |
 | Damaged relay bodies and snapshot sections | `runtime-arrow-bodies-malformed` | `Framing` with the defect of the stream's framing, `Decode`, `TooManySections`, `NoSection` or `DecodedTooLarge`, never `Admission` or `Execution`; or a batch of the expected schema that encodes and decodes back to itself |

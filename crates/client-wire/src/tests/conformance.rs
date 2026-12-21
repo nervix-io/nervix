@@ -638,7 +638,7 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                     outcome.state = Some(Box::new(crate::StateInspection {
                         entity: crate::StateInspectionEntity::ClusterLicense,
                         result: crate::StateInspectionResult::Rejected(
-                            crate::StateInspectionRejection::NotReady,
+                            crate::StateInspectionRejection::NotReady.into(),
                         ),
                     }));
                     outcome
@@ -654,7 +654,7 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                     outcome.state = Some(Box::new(crate::StateInspection {
                         entity: crate::StateInspectionEntity::ClusterOperations,
                         result: crate::StateInspectionResult::Rejected(
-                            crate::StateInspectionRejection::NotReady,
+                            crate::StateInspectionRejection::NotReady.into(),
                         ),
                     }));
                     outcome
@@ -734,9 +734,31 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                     let mut outcome = command_outcome(CommandDisposition::Failed);
                     let mut state = crate::state_inspection::tests::inspection(1);
                     state.result = crate::StateInspectionResult::Rejected(
-                        crate::StateInspectionRejection::StaleContinuation,
+                        crate::StateInspectionRefusal::with_detail(
+                            crate::StateInspectionRejection::UnknownTable,
+                            "unknown table 'bogus'; available tables: record",
+                        ),
                     );
                     outcome.state = Some(Box::new(state));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_state_table.nxsm",
+            reply(
+                34,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.state = Some(Box::new(
+                        crate::state_inspection::tests::state_table_inspection(
+                            true,
+                            42,
+                            Some("cursor-1".to_string()),
+                        ),
+                    ));
                     outcome
                 })),
             ),
@@ -2689,12 +2711,45 @@ fn render_state_inspection(state: &crate::StateInspection, lines: &mut Vec<Strin
             lines.push("STATE scope=cluster_operations kind=OPERATIONS".to_string())
         }
     }
+    match &state.result {
+        crate::StateInspectionResult::Rejected(refusal) => {
+            match &refusal.detail {
+                Some(detail) => {
+                    lines.push(format!("STATE_REFUSED {:?} {detail}", refusal.reason));
+                }
+                None => lines.push(format!("STATE_REFUSED {:?}", refusal.reason)),
+            }
+            return;
+        }
+        crate::StateInspectionResult::Table(table) => {
+            lines.push(format!(
+                "STATE_TABLE table={} rows={} continuation={}",
+                table.table,
+                table.rows,
+                table.continuation.as_deref().unwrap_or("none")
+            ));
+            for column in &table.columns {
+                lines.push(field_line(
+                    &format!("COLUMN {:?}", column.scope),
+                    &column.field,
+                ));
+            }
+            let fields: Vec<SchemaField> = table
+                .columns
+                .iter()
+                .map(|column| column.field.clone())
+                .collect();
+            for frame in &table.frames {
+                for row in frame.batch().rows() {
+                    lines.push(format!("ROW [] {}", cells(row, &fields)));
+                }
+            }
+            return;
+        }
+        crate::StateInspectionResult::Page(_) => {}
+    }
     let crate::StateInspectionResult::Page(page) = &state.result else {
-        let crate::StateInspectionResult::Rejected(reason) = &state.result else {
-            unreachable!()
-        };
-        lines.push(format!("STATE_REFUSED {reason:?}"));
-        return;
+        unreachable!()
     };
     lines.push(format!(
         "STATE_PAGE branches={} rows={} bytes={} units={} continuation={}",

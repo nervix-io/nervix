@@ -264,9 +264,11 @@ facts; private cluster keys never enter its Row sections.
 does not depend on which digest byte differs; the width is public.
 
 The boundary's random fill returns only a complete value. AWS-LC's `RAND_bytes` contract aborts
-if sufficient entropy cannot be obtained, and otherwise returns success; it provides no partial,
-default or deterministic substitute. The transport still accepts an environment-owned entropy
-callback for deterministic simulation, without changing the production cryptographic generator.
+if sufficient entropy cannot be obtained and otherwise returns success. An unexpected error
+returned to Rust takes the immediate process exit path. A controlled exit uses status `1`,
+including before the runtime starts. An abort in the provider keeps the operating system's
+termination signal. The transport's deterministic simulation callback belongs to the simulation
+and production draws from AWS-LC. [AWS-LC random generator contract](https://aws.github.io/aws-lc/rand.h.html)
 
 ## Password Credentials
 
@@ -512,6 +514,15 @@ through AWS-LC and sends it to the trusted vault over TLS. The Azure Identity SD
 credential, and its transport and the vault connection use the Nervix outbound TLS policy.
 The wrapped document's binding authenticates the exact vault key version and tenant. The
 offline CLI never uses the key identifier in a document as a network destination.
+
+HashiCorp Vault Transit wrapping uses the provisioned `aes256-gcm96` key at that service: Transit's
+`datakey/plaintext` operation generates a fresh metadata secret, and `encrypt` and `decrypt` wrap and
+open an existing one, so the secret travels to the configured Vault address over TLS. That HTTPS
+client takes the Nervix outbound TLS policy and trusts only the certificate authorities of the
+provider's declared CA file. The request body and answer that carry the secret, and the token, are
+held in buffers that never grow and are cleared when dropped; the copies the HTTP and TLS stack makes
+are outside that reach. The wrapped document's binding authenticates the key's mount and namespace,
+and a document never names a network destination.
 
 Google Cloud KMS wrapping uses `GOOGLE_SYMMETRIC_ENCRYPTION` at that service. Nervix generates the
 metadata secret through AWS-LC and sends it to the configured Cloud KMS endpoint over TLS within the
@@ -997,11 +1008,12 @@ stopped the operation before its effect. For a non-security or unreachable opera
 call path or build and configuration evidence that justifies the classification. A checksum
 with a documented non-security purpose needs no approved-service indication.
 
-For the optional ONNX engine, exercise the CPU provider and the CUDA provider where the image
-ships it. Observe the native dependencies the providers load as well as the main model library.
-The FIPS server refuses a configured replacement path before it opens the library. A successful
-run must still identify the actual packaged bytes and the provider libraries from the image
-identified by its digest. Mounted replacements for image files fall outside the reviewed
+For the ONNX engine, which every server loads at startup whether or not it runs an inferencer,
+exercise the CPU provider and the CUDA provider where the image ships it. Observe the native
+dependencies the providers load as well as the main model library; the server loads all of them
+before it serves, and none afterwards. The FIPS server refuses a configured replacement path before
+it opens the library, and so refuses to start. A successful run must still identify the actual
+packaged bytes and the provider libraries from the image identified by its digest. Mounted replacements for image files fall outside the reviewed
 deployment. See [Detected node properties](node-settings.md#detected-properties).
 
 The official engine also carries its own HTTPS client, a static libcurl with mbedTLS, for its
@@ -1022,6 +1034,10 @@ an approved service or an exercised refusal before it can take effect.
 For offline Azure metadata provisioning, exercise the vault and Microsoft Entra HTTPS
 connections from the packaged CLI and record the negotiated TLS parameters. The deployment
 qualifies the configured Azure Key Vault service and key for its RSA-OAEP-256 operations.
+
+For offline Vault metadata provisioning, exercise the Vault HTTPS connection from the packaged CLI
+and record the negotiated TLS parameters. The deployment qualifies the configured Vault server and
+its Transit key for its `aes256-gcm96` operations.
 
 For offline AWS KMS metadata provisioning, the deployment qualifies the configured AWS KMS endpoint
 and key, the credential sources the SDK's default chain reaches and the SDK's request signing, as

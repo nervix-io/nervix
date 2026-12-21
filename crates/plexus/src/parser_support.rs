@@ -1790,7 +1790,7 @@ fn expression_term_word<'src>()
 /// same grammar.
 ///
 /// Where the part cannot begin, the rejection expects `label`. Further inside it, semantic
-/// expression references and conversion heads retain their expectations at their statement
+/// expression references and the heads of typed calls retain their expectations at their statement
 /// positions. A finished part offers the surrounding statement's continuations.
 pub fn embedded<'src, O, R>(
     label: &'static str,
@@ -1824,8 +1824,8 @@ where
 /// `offset`.
 ///
 /// A reader that expected something else at its very first token found nothing of the part, so
-/// the rejection expects the part's `label` there. The head of a call that may write its result
-/// type keeps the expectations its grammar generated. Other rejections carry the reader's diagnostic and semantic references.
+/// the rejection expects the part's `label` there. A typed call head keeps the expectations its
+/// grammar generated. Other rejections carry the reader's diagnostic and semantic references.
 fn embedded_rejection<'src>(
     errors: Vec<ParseError<'src>>,
     label: &'static str,
@@ -2161,7 +2161,7 @@ fn parse_name<'src, N: Clone + 'static>(
 }
 
 /// Parse one word as the named concept `N`, rejecting words the surrounding grammar reserves.
-fn parse_name_excluding_reserved<'src, N: Clone + 'static>(
+pub(crate) fn parse_name_excluding_reserved<'src, N: Clone + 'static>(
     label: &'static str,
     reserved: &'static [Identifier],
     parse: fn(&str) -> Result<N, Report<NameError>>,

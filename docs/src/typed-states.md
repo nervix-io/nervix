@@ -360,9 +360,11 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX JSONRANGE` archive signature identifies the current Model layout.
-Expressions carry the conversion function and its optional written type, and the optional written
-type of each `JSON_VALUE` and `TRY_JSON_VALUE` read, including in statements preserved by
+The registry's `NERVIX JSONTOTAL` archive signature identifies the current Model layout. It keeps
+the ordered `ON RESPONSE` arms and required `ANY` action of HTTP poll ingestors and emitters.
+Expressions carry the conversion function and its optional written type, and a call of `SUM`,
+`AVG`, `sum` or `mean` and each `JSON_VALUE` and `TRY_JSON_VALUE` read its optional written
+result type, including in statements preserved by
 transactions. The layout also carries
 the shared and per-use client settings blocks and the order of entries in each block,
 the optional positive `MAX REQUESTS` count on `HTTP` and `CLICKHOUSE` clients,
@@ -394,8 +396,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_7c8359d97a9ca94f_` keyspaces and `ClusterState`
-metadata encoding 98 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_9a378ebbe88d7503_` keyspaces and `ClusterState`
+metadata encoding 103 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,

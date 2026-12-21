@@ -1,10 +1,11 @@
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The declared result an assignment supplies to a conversion or a JSON value read that
-//!   writes no type, settling conversion result types from written types or declared assignments,
-//!   and lowering the conversion's operation and failure policy.
+//! - **Owns.** Settling the result type of a conversion or a total from its written type or the
+//!   declared assignment it fills, the declared result an assignment supplies to a JSON value read
+//!   that writes no type, and lowering the conversion's operation and failure policy.
 //! - **Depends on.** Semantic expressions, Arrow schemas, and the VM frontend and program types.
-//! - **Must not know.** Parser state, registry storage, or the values a conversion reads.
+//! - **Must not know.** Parser state, registry storage, or the values a conversion or a total
+//!   reads.
 
 #![cfg_attr(
     nervix_lint,
@@ -15,7 +16,10 @@
 )]
 
 use arrow_schema::{DataType, Schema};
-use nervix_models::{ConversionFunction, Expression as ModelExpression, FieldName, ParseAsType};
+use nervix_models::{
+    BuiltinFunctionName, ConversionFunction, Expression as ModelExpression, FieldName, ParseAsType,
+    TotalFunction,
+};
 
 use super::{
     FrontendError, FrontendErrorKind, FrontendResult, SemanticScopePolicy,
@@ -23,7 +27,7 @@ use super::{
 };
 use crate::{
     cast::ConversionKind,
-    program::{CastFailure, Expr, Span, SpannedExpr},
+    program::{CastFailure, Expr, FunctionName, Span, SpannedExpr, Total},
 };
 
 /// The result position of an assignment, shared by the full value and its conditional results.
@@ -103,6 +107,38 @@ pub(super) fn lower_conversion(
         data_type,
         kind,
         on_failure,
+    })
+}
+
+/// Lowers a call of `total`, written `function`, over the lowered `args`. Its result type is the
+/// type the call wrote after its name or the type of the declared assignment the whole call fills.
+pub(super) fn lower_total(
+    function: &BuiltinFunctionName,
+    total: TotalFunction,
+    written: Option<&ParseAsType>,
+    args: Vec<SpannedExpr>,
+    span: Span,
+    declared_result: Option<DeclaredResult<'_>>,
+) -> FrontendResult<Expr> {
+    let result = match (written, declared_result) {
+        (Some(written), _) => written.arrow_data_type(),
+        (None, Some(declared)) => declared.data_type(span)?,
+        (None, None) => {
+            return Err(FrontendError::report(
+                span,
+                FrontendErrorKind::MissingTotalResultType {
+                    function: function.clone(),
+                    total,
+                },
+            ));
+        }
+    };
+    Ok(Expr::Call {
+        function: FunctionName::Total(Total {
+            function: total,
+            result,
+        }),
+        args,
     })
 }
 
@@ -269,5 +305,128 @@ mod tests {
                 },
             );
         }
+    }
+
+    fn settled_total(lowered: &SpannedExpr) -> (&Total, usize) {
+        let Expr::Call {
+            function: FunctionName::Total(total),
+            args,
+        } = &lowered.inner
+        else {
+            panic!("a total lowers to a total call, found {lowered:?}");
+        };
+        (total, args.len())
+    }
+
+    #[test]
+    fn a_whole_total_and_each_whole_conditional_result_take_the_declared_field_type() {
+        let scope = SemanticScopePolicy::read_only("input");
+        for (source, function) in [
+            ("SUM(input.small)", TotalFunction::Sum),
+            ("avg(input.small)", TotalFunction::Avg),
+            ("mean(input.values)", TotalFunction::Mean),
+        ] {
+            let lowered = lower_assignment_value(
+                &expression(source),
+                scope,
+                DeclaredResult::Type(&DataType::Int64),
+            )
+            .assured("a whole total takes the declared field type");
+            let (total, arguments) = settled_total(&lowered);
+            assert_eq!(total.function, function);
+            assert_eq!(total.result, DataType::Int64);
+            assert_eq!(arguments, 1);
+        }
+        let lowered = lower_assignment_value(
+            &expression("IF input.big THEN SUM(input.small) ELSE sum::<I16>(input.values) END"),
+            scope,
+            DeclaredResult::Type(&DataType::UInt16),
+        )
+        .assured("each whole result arm takes the declared field type unless it writes one");
+        let Expr::Case {
+            branches,
+            else_result,
+            ..
+        } = &lowered.inner
+        else {
+            panic!("the assignment is an IF");
+        };
+        assert_eq!(
+            settled_total(&branches[0].result).0.result,
+            DataType::UInt16
+        );
+        assert_eq!(
+            settled_total(else_result.as_deref().assured("the IF writes ELSE"))
+                .0
+                .result,
+            DataType::Int16
+        );
+    }
+
+    #[test]
+    fn a_written_result_type_needs_no_declared_assignment() {
+        let lowered = lower_expression(
+            &expression("SUM::<U64>(input.small)"),
+            SemanticScopePolicy::read_only("input"),
+        )
+        .assured("a written result type settles the total anywhere");
+        assert_eq!(settled_total(&lowered).0.result, DataType::UInt64);
+    }
+
+    #[test]
+    fn only_a_whole_assignment_value_or_result_arm_can_omit_a_total_result_type() {
+        let scope = SemanticScopePolicy::read_only("input");
+        for (source, written, total) in [
+            ("SUM(input.small) > 300", "sum", TotalFunction::Sum),
+            ("abs(AVG(input.small))", "avg", TotalFunction::Avg),
+            ("[mean(input.values)]", "mean", TotalFunction::Mean),
+            ("CAST::<I64>(sum(input.values))", "sum", TotalFunction::Sum),
+            (
+                "IF sum(input.values) > 0 THEN 1 ELSE 0 END",
+                "sum",
+                TotalFunction::Sum,
+            ),
+        ] {
+            assert_frontend_error(
+                lower_assignment_value(
+                    &expression(source),
+                    scope,
+                    DeclaredResult::Type(&DataType::Int64),
+                ),
+                FrontendErrorKind::MissingTotalResultType {
+                    function: BuiltinFunctionName::parse(written)
+                        .assured("each total spells a valid name"),
+                    total,
+                },
+            );
+        }
+        assert_frontend_error(
+            lower_expression(&expression("SUM(input.small)"), scope),
+            FrontendErrorKind::MissingTotalResultType {
+                function: BuiltinFunctionName::parse("sum").assured("sum is a valid name"),
+                total: TotalFunction::Sum,
+            },
+        );
+        let missing = lower_expression(&expression("AVG(input.small) > 1.0"), scope)
+            .expect_err("an average inside a comparison needs a written type");
+        assert_eq!(
+            missing.current_context().kind.to_string(),
+            "avg needs a result type here. Write avg::<F64>(...) with the intended type"
+        );
+    }
+
+    #[test]
+    fn a_written_result_type_after_any_other_builtin_is_refused() {
+        let abs = ModelExpression::Call {
+            function: BuiltinFunctionName::parse("abs").assured("abs is a valid name"),
+            arguments: vec![expression("input.small")],
+            result_type: Some(ParseAsType::I64),
+        };
+        assert_frontend_error(
+            lower_expression(&abs, SemanticScopePolicy::read_only("input")),
+            FrontendErrorKind::UnchosenResultType {
+                function: BuiltinFunctionName::parse("abs").assured("abs is a valid name"),
+            },
+        );
     }
 }

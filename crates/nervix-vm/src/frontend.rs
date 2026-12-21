@@ -20,10 +20,10 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator as ModelBinaryOperator,
-    CaseBranch as ModelCaseBranch, ConversionFunction, DurationValue,
+    BuiltinFunctionName, CaseBranch as ModelCaseBranch, ConversionFunction, DurationValue,
     Expression as ModelExpression, FieldName, FieldReference, FieldScope, Inheritance, JsonPath,
     Literal as ModelLiteral, MembershipOperator, ParseAsType, RangeOperator, RouteConstruction,
-    UnaryOperator as ModelUnaryOperator,
+    TotalFunction, UnaryOperator as ModelUnaryOperator,
 };
 use strum::VariantNames as _;
 use thiserror::Error;
@@ -99,6 +99,34 @@ pub enum FrontendErrorKind {
     NodeScopeOutsideSelector,
     #[error("{found:?} is unavailable in a node selector. Use the node scope")]
     ScopeUnavailableInNodeSelector { found: FieldScope },
+    #[error("the state scope is available only in state table conditions")]
+    StateScopeOutsideStateTable,
+    #[error(
+        "{found:?} is unavailable in a state table condition. Use {}",
+        if *parametrized {
+            "partition, branch, or state"
+        } else {
+            "the state scope"
+        }
+    )]
+    ScopeUnavailableInStateTable {
+        found: FieldScope,
+        parametrized: bool,
+    },
+    #[error("{found} is unavailable on an unparametrized node. Use the state scope")]
+    UnparametrizedStateTableScope { found: &'static str },
+    #[error(
+        "bare field '{field}' is unavailable in a state table condition; use {}",
+        if *parametrized {
+            "partition, branch.<field>, or state.<column>"
+        } else {
+            "state.<column>"
+        }
+    )]
+    BareFieldUnavailableInStateTable {
+        field: FieldName,
+        parametrized: bool,
+    },
     #[error("INHERIT is not valid for set-only routes")]
     InheritInSetOnlyRoute,
     #[error("INVOKE is not valid for internal set-only routes")]
@@ -188,6 +216,18 @@ pub enum FrontendErrorKind {
     MissingJsonTarget { operation: JsonOperation },
     #[error("{operation} cannot read the declared type it is assigned to")]
     UndeclaredJsonTarget { operation: JsonOperation },
+    /// A total that neither writes its result type nor fills a declared field as a whole.
+    #[error(
+        "{function} needs a result type here. Write {function}::<{}>(...) with the intended type",
+        crate::total::example_result_type(*total)
+    )]
+    MissingTotalResultType {
+        function: BuiltinFunctionName,
+        total: TotalFunction,
+    },
+    /// A type written after the name of a builtin that returns its one result type.
+    #[error("function '{function}' returns its one result type and takes no written type")]
+    UnchosenResultType { function: BuiltinFunctionName },
     #[error("could not read the declared type of '{field}'")]
     DeclaredTypeUnavailable { field: FieldName },
     #[error("{operation} cannot read {defect}")]
@@ -379,6 +419,9 @@ pub enum SemanticScopePolicy<'a> {
         namespace: &'a str,
     },
     NodeSelector,
+    StateTable {
+        parametrized: bool,
+    },
     Unavailable,
 }
 
@@ -398,6 +441,10 @@ impl<'a> SemanticScopePolicy<'a> {
         Self::WriteOnly { namespace }
     }
 
+    pub const fn state_table(parametrized: bool) -> Self {
+        Self::StateTable { parametrized }
+    }
+
     pub const fn unavailable() -> Self {
         Self::Unavailable
     }
@@ -406,9 +453,13 @@ impl<'a> SemanticScopePolicy<'a> {
         match self {
             Self::ReadWrite { read_namespace, .. } => Ok(read_namespace),
             Self::ReadOnly { namespace } => Ok(namespace),
-            Self::WriteOnly { .. } | Self::NodeSelector | Self::Unavailable => Err(
-                FrontendError::report(span, FrontendErrorKind::BareFieldReadUnavailable),
-            ),
+            Self::WriteOnly { .. }
+            | Self::NodeSelector
+            | Self::StateTable { .. }
+            | Self::Unavailable => Err(FrontendError::report(
+                span,
+                FrontendErrorKind::BareFieldReadUnavailable,
+            )),
         }
     }
 
@@ -418,9 +469,13 @@ impl<'a> SemanticScopePolicy<'a> {
                 write_namespace, ..
             } => Ok(write_namespace),
             Self::WriteOnly { namespace } => Ok(namespace),
-            Self::ReadOnly { .. } | Self::NodeSelector | Self::Unavailable => Err(
-                FrontendError::report(span, FrontendErrorKind::BareSetTargetUnavailable),
-            ),
+            Self::ReadOnly { .. }
+            | Self::NodeSelector
+            | Self::StateTable { .. }
+            | Self::Unavailable => Err(FrontendError::report(
+                span,
+                FrontendErrorKind::BareSetTargetUnavailable,
+            )),
         }
     }
 }
@@ -446,6 +501,7 @@ pub fn lower_transforming_route(
                     function: nervix_models::BuiltinFunctionName::parse("leak_sensitive")
                         .assured("leak_sensitive is a language-defined built-in function"),
                     arguments: vec![input],
+                    result_type: None,
                 }
             } else {
                 input
@@ -645,7 +701,8 @@ pub fn lower_parametrization(
                 | FieldScope::Payload
                 | FieldScope::PartialOutput
                 | FieldScope::Node
-                | FieldScope::Error => Err(FrontendError::report(
+                | FieldScope::Error
+                | FieldScope::State => Err(FrontendError::report(
                     span,
                     FrontendErrorKind::ScopeUnavailableDuringParametrization {
                         found: reference.scope.clone(),
@@ -1281,12 +1338,14 @@ fn resolve_expression(
         ModelExpression::Call {
             function,
             arguments,
+            result_type,
         } => ModelExpression::Call {
             function: function.clone(),
             arguments: arguments
                 .iter()
                 .map(|argument| resolve_expression(argument, resolve_field))
                 .collect::<FrontendResult<Vec<_>>>()?,
+            result_type: result_type.clone(),
         },
         ModelExpression::UdfCall {
             function,
@@ -1503,6 +1562,56 @@ pub(crate) fn lower_result(
             ModelLiteral::Null => Literal::Null,
         }),
         ModelExpression::Field(reference) => {
+            if let SemanticScopePolicy::StateTable { parametrized } = scope_policy {
+                let (relay, field) = match &reference.scope {
+                    FieldScope::Bare
+                        if reference.field.as_str().eq_ignore_ascii_case("partition") =>
+                    {
+                        if !parametrized {
+                            return Err(FrontendError::report(
+                                span,
+                                FrontendErrorKind::UnparametrizedStateTableScope {
+                                    found: "partition",
+                                },
+                            ));
+                        }
+                        ("partition".to_string(), "partition".to_string())
+                    }
+                    FieldScope::Bare => {
+                        return Err(FrontendError::report(
+                            span,
+                            FrontendErrorKind::BareFieldUnavailableInStateTable {
+                                field: reference.field.clone(),
+                                parametrized,
+                            },
+                        ));
+                    }
+                    FieldScope::Branch => {
+                        if !parametrized {
+                            return Err(FrontendError::report(
+                                span,
+                                FrontendErrorKind::UnparametrizedStateTableScope {
+                                    found: "branch",
+                                },
+                            ));
+                        }
+                        ("branch".to_string(), reference.field.as_str().to_string())
+                    }
+                    FieldScope::State => {
+                        ("state".to_string(), reference.field.as_str().to_string())
+                    }
+                    other => {
+                        return Err(FrontendError::report(
+                            span,
+                            FrontendErrorKind::ScopeUnavailableInStateTable {
+                                found: other.clone(),
+                                parametrized,
+                            },
+                        ));
+                    }
+                };
+                return Ok(spanned(Expr::FieldRef(FieldRef { relay, field }), span));
+            }
             if scope_policy == SemanticScopePolicy::NodeSelector
                 && reference.scope != FieldScope::Node
             {
@@ -1536,6 +1645,12 @@ pub(crate) fn lower_result(
                         ));
                     }
                     nervix_models::NODE_SCOPE.to_string()
+                }
+                FieldScope::State => {
+                    return Err(FrontendError::report(
+                        span,
+                        FrontendErrorKind::StateScopeOutsideStateTable,
+                    ));
                 }
             };
             Expr::FieldRef(FieldRef {
@@ -1628,12 +1743,29 @@ pub(crate) fn lower_result(
         ModelExpression::Call {
             function,
             arguments,
+            result_type,
         } => {
             let args = arguments
                 .iter()
                 .map(|argument| lower_expression_with_span(argument, scope_policy, span))
                 .collect::<FrontendResult<Vec<_>>>()?;
-            if let Ok(shape) = function
+            if let Some(total) = TotalFunction::of(function) {
+                conversion::lower_total(
+                    function,
+                    total,
+                    result_type.as_ref(),
+                    args,
+                    span,
+                    declared_result,
+                )?
+            } else if result_type.is_some() {
+                return Err(FrontendError::report(
+                    span,
+                    FrontendErrorKind::UnchosenResultType {
+                        function: function.clone(),
+                    },
+                ));
+            } else if let Ok(shape) = function
                 .as_str()
                 .parse::<crate::program::ListShapeFunctionName>()
             {
@@ -2207,841 +2339,18 @@ fn declared_json_type(
     span: Span,
 ) -> FrontendResult<ParseAsType> {
     let data_type = declared.data_type(span)?;
-    ParseAsType::try_from(&data_type).map_err(|undeclared| {
-        Report::new(undeclared).change_context(FrontendError {
+    match ParseAsType::of_arrow_data_type(&data_type) {
+        Some(declared) => Ok(declared),
+        None => Err(Report::new(FrontendError {
             span,
             kind: FrontendErrorKind::UndeclaredJsonTarget { operation },
-        })
-    })
+        })),
+    }
 }
 
 #[cfg(test)]
-#[cfg_attr(
-    nervix_lint,
-    nervix::layer(harness, reason = "test module remains outside product execution")
-)]
-mod tests {
-    use arrow_schema::Field;
-    use nervix_models::InheritedField;
-
-    use super::*;
-    use crate::cast::ConversionKind;
-
-    fn field(name: &str) -> FieldName {
-        FieldName::parse(name).assured("test field names use the language name alphabet")
-    }
-
-    pub(super) fn expression(source: &str) -> ModelExpression {
-        nervix_plexus::parse_expression(source).assured("test expressions are valid Plexus")
-    }
-
-    pub(super) fn construction(source: &str) -> RouteConstruction {
-        nervix_plexus::parse_route_construction(source)
-            .assured("test route constructions are valid Plexus")
-    }
-
-    pub(super) fn nullable_schema(fields: &[(&str, DataType)]) -> Schema {
-        Schema::new(
-            fields
-                .iter()
-                .map(|(name, data_type)| Field::new(*name, data_type.clone(), true))
-                .collect::<Vec<_>>(),
-        )
-    }
-
-    fn assignment(scope: AssignmentTargetScope, target: &str, value: &str) -> Assignment {
-        Assignment {
-            target: AssignmentTarget {
-                scope,
-                field: field(target),
-            },
-            value: expression(value),
-        }
-    }
-
-    pub(super) fn assert_frontend_error<T: std::fmt::Debug>(
-        result: FrontendResult<T>,
-        expected: FrontendErrorKind,
-    ) {
-        let error = result.expect_err("the invalid construction must be rejected");
-        assert_eq!(&error.current_context().kind, &expected);
-    }
-
-    #[test]
-    fn unknown_transforming_set_target_carries_the_typed_field() {
-        let missing = field("missing");
-        let construction = RouteConstruction {
-            assignments: vec![Assignment {
-                target: AssignmentTarget::bare(missing.clone()),
-                value: ModelExpression::Literal(ModelLiteral::I64(1)),
-            }],
-            ..RouteConstruction::default()
-        };
-
-        let error = lower_transforming_route(&construction, &Schema::empty(), &Schema::empty())
-            .expect_err("an unknown output field must be rejected");
-
-        assert_eq!(
-            error.current_context(),
-            &FrontendError {
-                span: operation_span(0),
-                kind: FrontendErrorKind::UnknownOutputSetTarget { field: missing },
-            }
-        );
-    }
-
-    #[test]
-    fn frontend_failure_span_identifies_the_failing_operation() {
-        let missing = field("missing");
-        let output = nullable_schema(&[("value", DataType::Int64)]);
-        let construction = RouteConstruction {
-            assignments: vec![
-                assignment(AssignmentTargetScope::Bare, "value", "1"),
-                Assignment {
-                    target: AssignmentTarget::bare(missing.clone()),
-                    value: ModelExpression::Literal(ModelLiteral::I64(2)),
-                },
-            ],
-            ..RouteConstruction::default()
-        };
-
-        let error = lower_transforming_route(&construction, &Schema::empty(), &output)
-            .expect_err("the second assignment targets an unknown output field");
-
-        assert_eq!(
-            error.current_context(),
-            &FrontendError {
-                span: operation_span(1),
-                kind: FrontendErrorKind::UnknownOutputSetTarget { field: missing },
-            }
-        );
-    }
-
-    #[test]
-    fn inheritance_type_mismatch_carries_both_arrow_contracts() {
-        let input = Schema::new(vec![Field::new("value", DataType::Int64, false)]);
-        let output = Schema::new(vec![Field::new("value", DataType::Utf8, true)]);
-        let construction = RouteConstruction {
-            inherit: Some(Inheritance::All),
-            ..RouteConstruction::default()
-        };
-
-        let error = lower_transforming_route(&construction, &input, &output)
-            .expect_err("different field contracts must not be inherited");
-
-        assert_eq!(
-            error.current_context(),
-            &FrontendError {
-                span: operation_span(0),
-                kind: FrontendErrorKind::IncompatibleInheritedField {
-                    field: "value".to_string(),
-                    expected_type: DataType::Utf8,
-                    expected_nullable: true,
-                    found_type: DataType::Int64,
-                    found_nullable: false,
-                },
-            }
-        );
-    }
-
-    #[test]
-    fn route_contract_failures_have_semantic_contexts() {
-        let branch_target = RouteConstruction {
-            assignments: vec![assignment(AssignmentTargetScope::Branch, "value", "1")],
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_transforming_route(&branch_target, &Schema::empty(), &Schema::empty()),
-            FrontendErrorKind::BranchTargetOutsideParametrization,
-        );
-
-        let inherited = construction("INHERIT ALL");
-        assert_frontend_error(
-            lower_set_only_route(&inherited, &Schema::empty()),
-            FrontendErrorKind::InheritInSetOnlyRoute,
-        );
-        assert_frontend_error(
-            lower_generated_route(&inherited, &Schema::empty(), &Schema::empty()),
-            FrontendErrorKind::InheritInGeneratedRoute,
-        );
-
-        let invoked = construction("INVOKE write_header(\"name\", \"value\")");
-        assert_frontend_error(
-            lower_set_only_route(&invoked, &Schema::empty()),
-            FrontendErrorKind::InvokeInSetOnlyRoute,
-        );
-        assert_frontend_error(
-            lower_generated_route(&invoked, &Schema::empty(), &Schema::empty()),
-            FrontendErrorKind::InvokeInGeneratedRoute,
-        );
-
-        let invalid_set_target = RouteConstruction {
-            assignments: vec![assignment(AssignmentTargetScope::Message, "value", "1")],
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_set_only_route(&invalid_set_target, &Schema::empty()),
-            FrontendErrorKind::InvalidSetOnlySetTarget {
-                expected: AssignmentTargetSet::BareOrOutput,
-                found: AssignmentTargetScope::Message,
-            },
-        );
-
-        let invalid_generated_target = RouteConstruction {
-            assignments: vec![assignment(AssignmentTargetScope::Branch, "value", "1")],
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_generated_route(
-                &invalid_generated_target,
-                &Schema::empty(),
-                &Schema::empty(),
-            ),
-            FrontendErrorKind::InvalidGeneratedSetTarget {
-                expected: AssignmentTargetSet::BareOrOutput,
-                found: AssignmentTargetScope::Branch,
-            },
-        );
-
-        let missing = field("missing");
-        let unknown_target = RouteConstruction {
-            assignments: vec![Assignment {
-                target: AssignmentTarget::bare(missing.clone()),
-                value: ModelExpression::Literal(ModelLiteral::I64(1)),
-            }],
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_set_only_route(&unknown_target, &Schema::empty()),
-            FrontendErrorKind::UnknownOutputSetTarget {
-                field: missing.clone(),
-            },
-        );
-        assert_frontend_error(
-            lower_generated_route(&unknown_target, &Schema::empty(), &Schema::empty()),
-            FrontendErrorKind::UnknownOutputSetTarget { field: missing },
-        );
-    }
-
-    #[test]
-    fn branch_reference_failures_have_semantic_contexts() {
-        let branch = nullable_schema(&[("target", DataType::Int64), ("later", DataType::Int64)]);
-        let output = nullable_schema(&[("value", DataType::Int64)]);
-        let input = nullable_schema(&[("value", DataType::Int64)]);
-
-        assert_frontend_error(
-            lower_parametrization(
-                &[assignment(AssignmentTargetScope::Output, "target", "1")],
-                &branch,
-                &output,
-                &input,
-            ),
-            FrontendErrorKind::InvalidParametrizationTarget {
-                expected: AssignmentTargetSet::BareOrBranch,
-                found: AssignmentTargetScope::Output,
-            },
-        );
-        assert_frontend_error(
-            lower_parametrization(
-                &[assignment(AssignmentTargetScope::Bare, "missing", "1")],
-                &branch,
-                &output,
-                &input,
-            ),
-            FrontendErrorKind::UnknownParametrizationTarget {
-                field: field("missing"),
-            },
-        );
-        assert_frontend_error(
-            lower_parametrization(
-                &[assignment(
-                    AssignmentTargetScope::Bare,
-                    "target",
-                    "branch.missing",
-                )],
-                &branch,
-                &output,
-                &input,
-            ),
-            FrontendErrorKind::UnknownBranchField {
-                field: field("missing"),
-            },
-        );
-        assert_frontend_error(
-            lower_parametrization(
-                &[assignment(
-                    AssignmentTargetScope::Bare,
-                    "target",
-                    "branch.later",
-                )],
-                &branch,
-                &output,
-                &input,
-            ),
-            FrontendErrorKind::UninitializedBranchField {
-                field: field("later"),
-            },
-        );
-        assert_frontend_error(
-            lower_parametrization(
-                &[assignment(
-                    AssignmentTargetScope::Bare,
-                    "target",
-                    "input.missing",
-                )],
-                &branch,
-                &output,
-                &input,
-            ),
-            FrontendErrorKind::UnknownInputField {
-                field: field("missing"),
-            },
-        );
-        assert_frontend_error(
-            lower_parametrization(
-                &[assignment(
-                    AssignmentTargetScope::Bare,
-                    "target",
-                    "left.value",
-                )],
-                &branch,
-                &output,
-                &input,
-            ),
-            FrontendErrorKind::ScopeUnavailableDuringParametrization {
-                found: FieldScope::Left,
-            },
-        );
-    }
-
-    #[test]
-    fn generated_and_set_only_references_have_semantic_contexts() {
-        let output = nullable_schema(&[("target", DataType::Int64), ("source", DataType::Int64)]);
-        let generated = nullable_schema(&[("base", DataType::Int64)]);
-
-        let generated_cases = [
-            (
-                "missing",
-                FrontendErrorKind::UnknownGeneratedField {
-                    field: field("missing"),
-                },
-            ),
-            (
-                "output.missing",
-                FrontendErrorKind::UnknownOutputField {
-                    field: field("missing"),
-                },
-            ),
-            (
-                "output.source",
-                FrontendErrorKind::UninitializedOutputField {
-                    field: field("source"),
-                },
-            ),
-            (
-                "message.source",
-                FrontendErrorKind::MessageUnavailableInGeneratedRoute,
-            ),
-            (
-                "input.source",
-                FrontendErrorKind::InputUnavailableInGeneratedRoute,
-            ),
-        ];
-        for (value, expected) in generated_cases {
-            let route = RouteConstruction {
-                assignments: vec![assignment(AssignmentTargetScope::Bare, "target", value)],
-                ..RouteConstruction::default()
-            };
-            assert_frontend_error(lower_generated_route(&route, &output, &generated), expected);
-        }
-
-        let finalized_unknown = RouteConstruction {
-            where_clause: Some(expression("missing = 1")),
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_generated_route(&finalized_unknown, &output, &generated),
-            FrontendErrorKind::UnknownOutputField {
-                field: field("missing"),
-            },
-        );
-
-        let set_only_cases = [
-            (
-                "missing",
-                FrontendErrorKind::UnknownOutputField {
-                    field: field("missing"),
-                },
-            ),
-            (
-                "output.source",
-                FrontendErrorKind::UninitializedOutputField {
-                    field: field("source"),
-                },
-            ),
-            (
-                "message.source",
-                FrontendErrorKind::MessageUnavailableInSetOnlyRoute,
-            ),
-            (
-                "input.source",
-                FrontendErrorKind::InputUnavailableInSetOnlyRoute,
-            ),
-        ];
-        for (value, expected) in set_only_cases {
-            let route = RouteConstruction {
-                assignments: vec![assignment(AssignmentTargetScope::Bare, "target", value)],
-                ..RouteConstruction::default()
-            };
-            assert_frontend_error(lower_set_only_route(&route, &output), expected);
-        }
-
-        assert_frontend_error(
-            lower_finalized_output_filter(&expression("message.source = 1"), &output),
-            FrontendErrorKind::MessageUnavailableAfterSetOnlyFinalization,
-        );
-        assert_frontend_error(
-            lower_finalized_output_filter(&expression("input.source = 1"), &output),
-            FrontendErrorKind::InputUnavailableAfterSetOnlyFinalization,
-        );
-
-        let unavailable_bare_read = RouteConstruction {
-            where_clause: Some(expression("source = 1")),
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_route_construction(
-                &unavailable_bare_read,
-                SemanticScopePolicy::write_only("output"),
-            ),
-            FrontendErrorKind::BareFieldReadUnavailable,
-        );
-
-        let unavailable_bare_target = RouteConstruction {
-            assignments: vec![assignment(AssignmentTargetScope::Bare, "target", "1")],
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_route_construction(
-                &unavailable_bare_target,
-                SemanticScopePolicy::read_only("output"),
-            ),
-            FrontendErrorKind::BareSetTargetUnavailable,
-        );
-    }
-
-    #[test]
-    fn inheritance_failures_have_semantic_contexts() {
-        let value_schema = nullable_schema(&[("value", DataType::Int64)]);
-        let missing = field("missing");
-        let excluded = RouteConstruction {
-            inherit: Some(Inheritance::AllExcept(vec![missing.clone()])),
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_transforming_route(&excluded, &value_schema, &value_schema),
-            FrontendErrorKind::UnknownInheritanceExclusion {
-                field: missing.clone(),
-            },
-        );
-
-        let named_missing = RouteConstruction {
-            inherit: Some(Inheritance::Fields(vec![InheritedField {
-                field: missing,
-                leak_sensitive: false,
-            }])),
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_transforming_route(&named_missing, &Schema::empty(), &Schema::empty()),
-            FrontendErrorKind::UnknownInheritedInputField {
-                field: "missing".to_string(),
-            },
-        );
-
-        let all = RouteConstruction {
-            inherit: Some(Inheritance::All),
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_transforming_route(&all, &value_schema, &Schema::empty()),
-            FrontendErrorKind::MissingInheritedOutputField {
-                field: "value".to_string(),
-            },
-        );
-
-        let invalid_name = nullable_schema(&[("not valid", DataType::Int64)]);
-        assert_frontend_error(
-            lower_transforming_route(&all, &invalid_name, &invalid_name),
-            FrontendErrorKind::InvalidInheritedFieldName {
-                field: "not valid".to_string(),
-            },
-        );
-
-        let leaked = RouteConstruction {
-            inherit: Some(Inheritance::Fields(vec![InheritedField {
-                field: field("value"),
-                leak_sensitive: true,
-            }])),
-            ..RouteConstruction::default()
-        };
-        lower_transforming_route(&leaked, &value_schema, &value_schema)
-            .expect("explicit sensitive inheritance must lower");
-    }
-
-    #[test]
-    fn transforming_reference_failures_have_semantic_contexts() {
-        let target = nullable_schema(&[("target", DataType::Int64)]);
-        let source = nullable_schema(&[("source", DataType::Int64)]);
-        let target_and_source =
-            nullable_schema(&[("target", DataType::Int64), ("source", DataType::Int64)]);
-
-        let route = |value| RouteConstruction {
-            assignments: vec![assignment(AssignmentTargetScope::Bare, "target", value)],
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_transforming_route(&route("missing"), &Schema::empty(), &target),
-            FrontendErrorKind::UninitializedWorkingMessageField {
-                field: field("missing"),
-            },
-        );
-        assert_frontend_error(
-            lower_transforming_route(&route("source"), &source, &target),
-            FrontendErrorKind::WorkingMessageFieldNotOutput {
-                field: field("source"),
-            },
-        );
-
-        let incompatible_output =
-            nullable_schema(&[("target", DataType::Int64), ("source", DataType::Utf8)]);
-        assert_frontend_error(
-            lower_transforming_route(&route("source"), &source, &incompatible_output),
-            FrontendErrorKind::IncompatibleWorkingMessageFallback {
-                field: field("source"),
-                expected_type: DataType::Utf8,
-                expected_nullable: true,
-                found_type: DataType::Int64,
-                found_nullable: true,
-            },
-        );
-        assert_frontend_error(
-            lower_transforming_route(
-                &route("output.source"),
-                &Schema::empty(),
-                &target_and_source,
-            ),
-            FrontendErrorKind::UninitializedOutputField {
-                field: field("source"),
-            },
-        );
-
-        let finalized_unknown = RouteConstruction {
-            where_clause: Some(expression("missing = 1")),
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_transforming_route(&finalized_unknown, &Schema::empty(), &target),
-            FrontendErrorKind::UnknownOutputField {
-                field: field("missing"),
-            },
-        );
-    }
-
-    #[test]
-    fn expression_shape_failures_have_semantic_contexts() {
-        let unexpanded = RouteConstruction {
-            inherit: Some(Inheritance::All),
-            ..RouteConstruction::default()
-        };
-        assert_frontend_error(
-            lower_route_construction(
-                &unexpanded,
-                SemanticScopePolicy::read_write("input", "output"),
-            ),
-            FrontendErrorKind::UnexpandedInheritance,
-        );
-    }
-
-    #[test]
-    fn lowers_a_conversion_to_a_list_type_to_the_list_type_a_schema_field_declares() {
-        for (source, on_failure) in [
-            (
-                "CAST::<ARRAY<F32, 64, 2>>(input.readings)",
-                CastFailure::Error,
-            ),
-            (
-                "TRY_CAST::<VEC<VEC<I32>>>(input.readings)",
-                CastFailure::Null,
-            ),
-        ] {
-            let parsed = expression(source);
-            let target = match &parsed {
-                ModelExpression::Conversion {
-                    target: Some(target),
-                    ..
-                } => target,
-                other => panic!("`{source}` parses to a conversion, found {other:?}"),
-            };
-            let lowered = lower_expression(&parsed, SemanticScopePolicy::read_only("input"))
-                .assured("the conversion reads an input field");
-            let Expr::Cast {
-                expr: operand,
-                data_type,
-                kind: ConversionKind::Cast,
-                on_failure: lowered_failure,
-            } = &lowered.inner
-            else {
-                panic!("`{source}` lowers to a cast, found {lowered:?}");
-            };
-            assert_eq!(*data_type, target.arrow_data_type(), "{source}");
-            assert_eq!(*lowered_failure, on_failure, "{source}");
-            assert_eq!(input_field(operand), "readings");
-        }
-    }
-
-    #[test]
-    fn lowers_a_tolerant_conversion_to_a_cast_that_yields_null_for_a_failure() {
-        let lowered = lower_expression(
-            &expression("CAST::<U8>(TRY_PARSE::<I64>(input.raw))"),
-            SemanticScopePolicy::read_only("input"),
-        )
-        .assured("the conversion reads an input field");
-        let Expr::Cast {
-            expr: operand,
-            data_type: DataType::UInt8,
-            kind: ConversionKind::Cast,
-            on_failure: CastFailure::Error,
-        } = &lowered.inner
-        else {
-            panic!("CAST reports its failures, found {lowered:?}");
-        };
-        let Expr::Cast {
-            data_type: DataType::Int64,
-            kind: ConversionKind::Parse,
-            on_failure: CastFailure::Null,
-            ..
-        } = &operand.inner
-        else {
-            panic!("TRY_PARSE yields null on a failed read, found {operand:?}");
-        };
-    }
-
-    fn lowered_call(source: &str) -> (FunctionName, Vec<SpannedExpr>) {
-        let lowered =
-            lower_expression(&expression(source), SemanticScopePolicy::read_only("input"))
-                .assured("the test call has valid literal arguments");
-        let Expr::Call { function, args } = lowered.inner else {
-            panic!("`{source}` lowers to a call");
-        };
-        (function, args)
-    }
-
-    fn input_field(expr: &SpannedExpr) -> &str {
-        let Expr::FieldRef(FieldRef { relay, field }) = &expr.inner else {
-            panic!("expected an input field reference, found {expr:?}");
-        };
-        assert_eq!(relay, "input");
-        field
-    }
-
-    #[test]
-    fn datetime_calls_keep_only_their_row_valued_arguments() {
-        let (function, args) = lowered_call("DATE_BIN('Minute', 15, input.occurred_at, origin)");
-        let width = DateBinWidth::new(
-            NonZeroU64::new(15).assured("fifteen is positive"),
-            FixedTimeUnit::Minute,
-        )
-        .assured("fifteen minutes is shorter than i64::MAX nanoseconds");
-        assert_eq!(
-            function,
-            FunctionName::Datetime(DatetimeFunction::DateBin(width))
-        );
-        assert_eq!(
-            args.iter().map(input_field).collect::<Vec<_>>(),
-            ["occurred_at", "origin"]
-        );
-
-        let calls = [
-            (
-                "date_part('iso_day_of_week', input.occurred_at)",
-                DatetimeFunction::DatePart {
-                    part: DatePart::IsoDayOfWeek,
-                    zone: Zone::UTC,
-                },
-                vec!["occurred_at"],
-            ),
-            (
-                "date_trunc('week', input.occurred_at)",
-                DatetimeFunction::DateTrunc {
-                    unit: DatetimeUnit::Fixed(FixedTimeUnit::Week),
-                    zone: Zone::UTC,
-                },
-                vec!["occurred_at"],
-            ),
-            (
-                "date_add('millisecond', input.delay, input.occurred_at)",
-                DatetimeFunction::DateAdd {
-                    unit: DatetimeUnit::Fixed(FixedTimeUnit::Millisecond),
-                    zone: Zone::UTC,
-                },
-                vec!["delay", "occurred_at"],
-            ),
-            (
-                "date_diff('second', input.started_at, input.occurred_at)",
-                DatetimeFunction::DateDiff {
-                    unit: DatetimeUnit::Fixed(FixedTimeUnit::Second),
-                    zone: Zone::UTC,
-                },
-                vec!["started_at", "occurred_at"],
-            ),
-            (
-                "to_unix('microsecond', input.occurred_at)",
-                DatetimeFunction::ToUnix(FixedTimeUnit::Microsecond),
-                vec!["occurred_at"],
-            ),
-            (
-                "from_unix('nanosecond', input.epoch)",
-                DatetimeFunction::FromUnix(FixedTimeUnit::Nanosecond),
-                vec!["epoch"],
-            ),
-        ];
-        for (source, expected, fields) in calls {
-            let (function, args) = lowered_call(source);
-            assert_eq!(function, FunctionName::Datetime(expected), "{source}");
-            assert_eq!(args.iter().map(input_field).collect::<Vec<_>>(), fields);
-        }
-
-        let (function, args) = lowered_call("date_bin('minute', 15, input.occurred_at, now())");
-        assert!(matches!(function, FunctionName::Datetime(_)));
-        assert!(matches!(
-            args[1].inner,
-            Expr::Call {
-                function: FunctionName::Now,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn datetime_literal_argument_failures_have_semantic_contexts() {
-        let past_widest_weeks = NonZeroU64::new(15_251).assured("15,251 is positive");
-        let failures = [
-            (
-                "date_trunc('fortnight', input.occurred_at)",
-                FrontendErrorKind::UnknownTimeUnit {
-                    function: DatetimeFunctionName::DateTrunc,
-                    unit: "fortnight".to_string(),
-                },
-            ),
-            (
-                "date_part('weekday', input.occurred_at)",
-                FrontendErrorKind::UnknownDatePart {
-                    part: "weekday".to_string(),
-                },
-            ),
-            (
-                "date_add(input.unit, 1, input.occurred_at)",
-                FrontendErrorKind::NonLiteralDatetimeArgument {
-                    function: DatetimeFunctionName::DateAdd,
-                    argument: DatetimeLiteral::TimeUnit,
-                },
-            ),
-            (
-                "date_part(input.part, input.occurred_at)",
-                FrontendErrorKind::NonLiteralDatetimeArgument {
-                    function: DatetimeFunctionName::DatePart,
-                    argument: DatetimeLiteral::DatePart,
-                },
-            ),
-            (
-                "date_bin('minute', input.width, input.occurred_at, input.origin)",
-                FrontendErrorKind::NonLiteralDatetimeArgument {
-                    function: DatetimeFunctionName::DateBin,
-                    argument: DatetimeLiteral::Width,
-                },
-            ),
-            (
-                "date_bin('minute', 0, input.occurred_at, input.origin)",
-                FrontendErrorKind::NonPositiveDateBinWidth { width: 0 },
-            ),
-            (
-                "date_bin('minute', -5, input.occurred_at, input.origin)",
-                FrontendErrorKind::NonPositiveDateBinWidth { width: -5 },
-            ),
-            (
-                "date_bin('week', 15251, input.occurred_at, input.origin)",
-                FrontendErrorKind::DateBinWidthOutOfRange {
-                    count: past_widest_weeks,
-                    unit: FixedTimeUnit::Week,
-                },
-            ),
-            (
-                "from_unix(input.count)",
-                FrontendErrorKind::DatetimeArity {
-                    function: DatetimeFunctionName::FromUnix,
-                    expected: ArgumentCount { fewest: 2, most: 2 },
-                    found: 1,
-                },
-            ),
-            (
-                "date_diff('second', input.started_at)",
-                FrontendErrorKind::DatetimeArity {
-                    function: DatetimeFunctionName::DateDiff,
-                    expected: ArgumentCount { fewest: 3, most: 4 },
-                    found: 2,
-                },
-            ),
-        ];
-        for (source, kind) in failures {
-            assert_frontend_error(
-                lower_expression(&expression(source), SemanticScopePolicy::read_only("input")),
-                kind,
-            );
-        }
-    }
-
-    #[test]
-    fn datetime_literal_argument_failures_name_what_the_call_accepts() {
-        let messages = [
-            (
-                FrontendErrorKind::UnknownTimeUnit {
-                    function: DatetimeFunctionName::DateTrunc,
-                    unit: "fortnight".to_string(),
-                },
-                "function 'date_trunc' does not accept time unit 'fortnight'; expected one of \
-                 nanosecond, microsecond, millisecond, second, minute, hour, day, week, month, \
-                 quarter, year",
-            ),
-            (
-                FrontendErrorKind::UnknownDatePart {
-                    part: "weekday".to_string(),
-                },
-                "function 'date_part' does not accept date part 'weekday'; expected one of year, \
-                 quarter, month, day, hour, minute, second, millisecond, microsecond, nanosecond, \
-                 day_of_week, day_of_year, iso_year, iso_week, iso_day_of_week",
-            ),
-            (
-                FrontendErrorKind::NonLiteralDatetimeArgument {
-                    function: DatetimeFunctionName::DateBin,
-                    argument: DatetimeLiteral::Width,
-                },
-                "function 'date_bin' requires its width to be an integer literal",
-            ),
-            (
-                FrontendErrorKind::DateBinWidthOutOfRange {
-                    count: NonZeroU64::new(15_251).assured("15,251 is positive"),
-                    unit: FixedTimeUnit::Week,
-                },
-                "function 'date_bin' width of 15251 weeks is longer than 9223372036854775807 \
-                 nanoseconds",
-            ),
-        ];
-        for (kind, message) in messages {
-            assert_eq!(kind.to_string(), message);
-        }
-    }
-}
+#[path = "frontend_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "frontend_datetime_tests.rs"]

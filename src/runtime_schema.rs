@@ -2999,26 +2999,47 @@ impl RuntimeSchemaError {
     }
 }
 
-/// The schema type a column of `data_type` holds, read by the vocabulary's one inverse of the Arrow
-/// representation of schema types.
 pub(crate) fn parse_as_type_from_arrow(
     data_type: &ArrowDataType,
 ) -> error_stack::Result<ParseAsType, RuntimeSchemaError> {
-    let undeclared = match ParseAsType::try_from(data_type) {
-        Ok(declared) => return Ok(declared),
-        Err(undeclared) => undeclared,
-    };
-    let context = match &undeclared {
-        nervix_models::UndeclaredArrowType::Unrepresented(data_type) => {
-            RuntimeSchemaError::UnsupportedArrowType {
-                data_type: data_type.clone(),
-            }
+    match data_type {
+        ArrowDataType::UInt8 => Ok(ParseAsType::U8),
+        ArrowDataType::Int8 => Ok(ParseAsType::I8),
+        ArrowDataType::UInt16 => Ok(ParseAsType::U16),
+        ArrowDataType::Int16 => Ok(ParseAsType::I16),
+        ArrowDataType::UInt32 => Ok(ParseAsType::U32),
+        ArrowDataType::Int32 => Ok(ParseAsType::I32),
+        ArrowDataType::UInt64 => Ok(ParseAsType::U64),
+        ArrowDataType::Int64 => Ok(ParseAsType::I64),
+        ArrowDataType::Boolean => Ok(ParseAsType::Bool),
+        ArrowDataType::Utf8 => Ok(ParseAsType::String),
+        ArrowDataType::Binary => Ok(ParseAsType::Bytes),
+        ArrowDataType::Timestamp(ArrowTimeUnit::Nanosecond, _) => Ok(ParseAsType::Datetime),
+        ArrowDataType::Duration(ArrowTimeUnit::Nanosecond) => Ok(ParseAsType::Duration),
+        ArrowDataType::Float32 => Ok(ParseAsType::F32),
+        ArrowDataType::Float64 => Ok(ParseAsType::F64),
+        ArrowDataType::List(element) => Ok(ParseAsType::Vec {
+            element: Box::new(parse_as_type_from_arrow(element.data_type())?),
+        }),
+        ArrowDataType::FixedSizeList(element, len) => {
+            let size = match u32::try_from(*len) {
+                Ok(size) => NonZeroU32::new(size),
+                Err(_) => None,
+            };
+            let Some(size) = size else {
+                return Err(Report::new(RuntimeSchemaError::EmptyFixedSizeList {
+                    len: *len,
+                }));
+            };
+            Ok(ParseAsType::Array {
+                element: Box::new(parse_as_type_from_arrow(element.data_type())?),
+                len: size,
+            })
         }
-        nervix_models::UndeclaredArrowType::NonPositiveLength(len) => {
-            RuntimeSchemaError::EmptyFixedSizeList { len: *len }
-        }
-    };
-    Err(Report::new(undeclared).change_context(context))
+        other => Err(Report::new(RuntimeSchemaError::UnsupportedArrowType {
+            data_type: other.clone(),
+        })),
+    }
 }
 
 impl RuntimeRecordMetadata {

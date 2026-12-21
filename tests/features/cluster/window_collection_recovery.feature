@@ -159,6 +159,7 @@ Feature: Collected window sequences survive state lifecycle changes
     When node "{{owner}}" is stopped
     Then within "90s" node "{{replica}}" eventually reports scheduled "window_processor" "collection_window" owner equals placeholder "replica"
     Then node "{{replica}}" eventually observes a stable leader
+    And within "90s" node "{{replica}}" eventually reports status containing "raft member '{{owner}}' is not currently visible in gossip"
     When these Plexus commands are executed on node "{{replica}}"
       """
       CREATE SUBSCRIPTION recovered_histories TO histories;

@@ -163,18 +163,24 @@ C++ can own both handles with a typed deleter.
 
 ### Read Materialized State
 
-`SHOW RELAY <relay> MATERIALIZED STATE` returns its typed result with the command's outcome.
-`DESCRIBE LICENSE;` uses the same result for cluster scope. Its JSON has
-`"scope": "cluster_license"`, and its `summary`, `capabilities` and `transitions` sections hold one
-summary row, one row per catalog capability, and one row per condition under a committed licensing
-transition. Each fact is a typed column of its section, under the names
-[Cluster Licensing](node-settings.md#cluster-licensing) lists. `SHOW OPERATIONS;` uses it too, with
-`"scope": "cluster_operations"` and the `operations` and `waits` sections
-[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
+`SHOW RELAY <relay> MATERIALIZED STATE record [WHERE <condition>]` and the five stateful processor
+`SHOW ... STATE <table> [WHERE <condition>]` statements return a flat `StateTablePage` inside the
+command outcome's `nx_inspection` handle. `nx_inspection_table` reports the table name, returned
+row count, column count, frame count, and optional continuation; `nx_inspection_table_column`
+reports each column's scope (`NX_INSPECTION_COLUMN_SCOPE_PARTITION`, `BRANCH`, or `STATE`), field
+name, and display name (`partition`, `branch.<field>`, `state.<column>`);
+`nx_inspection_table_schema` returns an owned flat schema; and `nx_inspection_table_row_frame`
+borrows each verified `NXRB` Row batch frame. `nx_inspection_rejection_detail` reads any refusal
+detail string (such as offered table names for `UNKNOWN_TABLE` or column names for
+`UNKNOWN_COLUMN`).
+
+`DESCRIBE LICENSE;`, `SHOW OPERATIONS;` and `SHOW WASM PROCESSOR <processor> STATE` continue to use
+the unit/section `StateInspectionPage` form on the same `nx_inspection` handle. `DESCRIBE LICENSE;`
+has `"scope": "cluster_license"` and `summary`, `capabilities` and `transitions` sections;
+`SHOW OPERATIONS;` has `"scope": "cluster_operations"` and `operations` and `waits` sections.
 `nx_outcome_inspection` retains that result as an `nx_inspection` you own: it outlives the outcome
 and is released with `nx_inspection_free`. `nx_inspection_counts` reads the branches, rows and bytes
-of the complete selected cut, and returns false for a refused read, whose outcome is a failed
-disposition that still carries the inspection and its reason. `nx_inspection_json` borrows one
+of a page result, and returns false for a table or refused read. `nx_inspection_json` borrows one
 lossless JSON document of the whole result, `nx_inspection_schema` returns an owned schema for one
 section of a unit, and `nx_inspection_row_frame` borrows one verified `NXRB` Row batch frame of that
 section. Borrowed bytes stay valid until the inspection is released, and an index outside the result
@@ -182,11 +188,11 @@ fails with `NX_ERROR_INVALID_ARGUMENT`. [Reading Typed Materialized
 State](client-implementation-manual.md#reading-typed-materialized-state) states what a client must
 preserve.
 
-`SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
-identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
-`tensor_2` and subsequent sections carry input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values. The whole values cell is redacted when any input or branch-key field is sensitive.
-See [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
+`SHOW INFERENCER <name> STATE <table>` reads `header` (branch publication and persistence/replica
+progress) or `tensor_1`, `tensor_2`, ... (input/output ports, `VEC<U64>` shape and bit-exact
+`VEC<F32>` values) as flat tables through the same `nx_inspection_table*` accessors. The whole
+values cell is redacted when any input or branch-key field is sensitive. See
+[Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
 `SHOW WASM PROCESSOR <processor> STATE` returns the same inspection handle. Its units have no
 sections; the JSON document carries the processor's pinned module as `wasm_binding` and each unit's

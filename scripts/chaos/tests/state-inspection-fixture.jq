@@ -2,9 +2,8 @@
 # inspection self-test. $spec names the family, the answer and its units:
 #   {family, error?, rejection?, continuation?, units: [{unit, owner, replicas, origin: {node,
 #    incarnation, stage}, rows: [{section, branch, fields}], wasm?: {total, failed, checkpoints}}]}
-# An `error` is the object the CLI prints when the command fails without a typed envelope.
-# A row's fields become its section's schema in key order: strings are STRING cells and numbers
-# I64 cells.
+# WASM produces a unit-page (`outcome: "page"`); the six non-WASM state-table families produce a
+# flat state table (`outcome: "table"`).
 def entity:
     {relay: {kind: "Relay", name: "chaos_profiles"},
      deduplicator: {kind: "Deduplicator", name: "chaos_dedup"},
@@ -14,10 +13,20 @@ def entity:
      wasm: {kind: "WasmProcessor", name: "chaos_counter"},
      inferencer: {kind: "Inferencer", name: "chaos_running"}}[$spec.family]
     | {domain: "chaos_baseline"} + .;
+def table_name:
+    {relay: "record", deduplicator: "keys", window: "rows",
+     reorderer: "pending", correlator: "left", inferencer: "header"}[$spec.family];
 def cell: if type == "string" then {type: "string", value: .} else {type: "i64", value: .} end;
 def field($name; $value): {name: $name, ty: (if ($value | type) == "string" then "String" else "I64" end),
                            optional: false, sensitive: false};
+def table_col($scope; $name; $ty):
+    {scope: $scope, name: $name,
+     display_name: (if $scope == "partition" then "partition"
+                    elif $scope == "branch" then "branch.\($name)"
+                    else "state.\($name)" end),
+     type: $ty, optional: false, sensitive: false};
 def unit_value: if . == "single" then "Single" else {Partition: (ltrimstr("partition-") | tonumber)} end;
+def partition_num: if . == "single" then 0 else (ltrimstr("partition-") | tonumber) end;
 def section($name; $rows):
     ($rows[0].fields | to_entries) as $schema
     | {name: $name,
@@ -41,15 +50,30 @@ def unit_answer:
                             checkpoint: {generation: 1, committed_revision: ., latest_revision: .,
                                          stage: "replica_confirmed", required_replicas: 1,
                                          confirmed_replicas: 1}}]}} end);
+def table_answer:
+    [$spec.units[] as $unit | ($unit.rows // [])[] | . + {partition: ($unit.unit | partition_num)}] as $rows
+    | (if ($rows | length) > 0 then ($rows[0].fields | to_entries) else [{key: "placeholder", value: 0}] end) as $state_fields
+    | {outcome: "table",
+       table: table_name,
+       columns: ([table_col("partition"; "partition"; "U32"), table_col("branch"; "branch_name"; "String")]
+                 + [$state_fields[] | table_col("state"; .key; (if (.value | type) == "string" then "String" else "I64" end))]),
+       frames: (if ($rows | length) == 0 then [] else
+           [{branch_key: null,
+             rows: [$rows[] | [{type: "u32", value: .partition}, {type: "string", value: .branch}]
+                              + [.fields | to_entries[] | .value | cell]]}]
+           end),
+       rows: ($rows | length),
+       continuation: ($spec.continuation // null)};
 
 if $spec.error != null then {error: $spec.error}
 else {scope: "domain_node", entity: entity}
 + if $spec.rejection != null then {outcome: "rejected", rejection: $spec.rejection}
-  else
+  elif $spec.family == "wasm" then
     [$spec.units[] | unit_answer] as $units
     | {outcome: "page",
        counts: {branches: ([$units[].counts.branches] | add // 0), rows: ([$units[].counts.rows] | add // 0),
                 bytes: ([$units[].counts.bytes] | add // 0)},
        unit_count: ($units | length), units: $units, continuation: ($spec.continuation // null)}
+  else table_answer
   end
 end

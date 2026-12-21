@@ -2,10 +2,9 @@
 //!
 //! Layer: vocabulary.
 //!
-//! - **Owns.** The one mapping from a schema type to its Arrow data type and its one inverse, from
-//!   an Arrow data type to the schema type it represents, from declared fields to the canonical
-//!   Arrow schema a batch of them carries, and from an entity's declared metadata and payload
-//!   fields to the Arrow fields and schema they are carried as.
+//! - **Owns.** The one mapping from a schema type to its Arrow data type, from declared fields
+//!   to the canonical Arrow schema a batch of them carries, and from an entity's declared metadata
+//!   and payload fields to the Arrow fields and schema they are carried as.
 //! - **Depends on.** The schema Models, the ingest declarations, and Arrow's schema types.
 //! - **Must not know.** Arrow arrays, how a batch is built, decoded or validated, or who reads it.
 //!
@@ -23,7 +22,6 @@ use std::num::NonZeroU32;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use meticulous::ResultExt as _;
 use nervix_primitives::sync::StdArc;
-use thiserror::Error;
 
 use crate::{IngestorMetadataDeclaration, IngestorMetadataField, ParseAsType, SchemaField};
 
@@ -61,36 +59,12 @@ impl ParseAsType {
             ))),
         }
     }
-}
 
-/// Why an Arrow data type is the representation of no schema type.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[cfg_attr(
-    nervix_lint,
-    nervix::error_boundary(
-        outcome,
-        reason = "reading the schema type an Arrow data type represents returns a pure type \
-                  refusal"
-    )
-)]
-pub enum UndeclaredArrowType {
-    /// An Arrow data type no schema type is carried as, the innermost one of a list.
-    #[error("Arrow type {0} represents no schema type")]
-    Unrepresented(DataType),
-    /// A fixed-size list whose length is not a positive count, which no `ARRAY` has.
-    #[error("fixed-size list length {0} is not a positive count")]
-    NonPositiveLength(i32),
-}
-
-impl TryFrom<&DataType> for ParseAsType {
-    type Error = UndeclaredArrowType;
-
-    /// The schema type a value of `data_type` is: the inverse of
-    /// [`ParseAsType::arrow_data_type`]. A timestamp in nanoseconds is a `DATETIME` whatever zone it
-    /// names, and a list element's field name and nullability are not part of the type. A
-    /// fixed-size list is read by its length before its element.
-    fn try_from(data_type: &DataType) -> Result<Self, Self::Error> {
-        let declared = match data_type {
+    /// The type whose Arrow data type is `data_type`, the inverse of
+    /// [`ParseAsType::arrow_data_type`]: `None` for an Arrow type no schema type is carried as, a
+    /// list whose elements may be null included.
+    pub fn of_arrow_data_type(data_type: &DataType) -> Option<Self> {
+        let ty = match data_type {
             DataType::UInt8 => Self::U8,
             DataType::Int8 => Self::I8,
             DataType::UInt16 => Self::U16,
@@ -102,31 +76,37 @@ impl TryFrom<&DataType> for ParseAsType {
             DataType::Boolean => Self::Bool,
             DataType::Utf8 => Self::String,
             DataType::Binary => Self::Bytes,
-            DataType::Timestamp(TimeUnit::Nanosecond, _) => Self::Datetime,
+            DataType::Timestamp(TimeUnit::Nanosecond, Some(zone)) if zone.as_ref() == "+00:00" => {
+                Self::Datetime
+            }
             DataType::Duration(TimeUnit::Nanosecond) => Self::Duration,
             DataType::Float32 => Self::F32,
             DataType::Float64 => Self::F64,
-            DataType::List(element) => Self::Vec {
-                element: Box::new(Self::try_from(element.data_type())?),
-            },
-            DataType::FixedSizeList(element, length) => {
-                let positive = match u32::try_from(*length) {
-                    Ok(length) => NonZeroU32::new(length),
-                    Err(_) => None,
-                };
-                let Some(len) = positive else {
-                    return Err(UndeclaredArrowType::NonPositiveLength(*length));
+            DataType::FixedSizeList(element, len) => {
+                let element = Self::of_list_element(element)?;
+                let Ok(len) = u32::try_from(*len) else {
+                    return None;
                 };
                 Self::Array {
-                    element: Box::new(Self::try_from(element.data_type())?),
-                    len,
+                    element: Box::new(element),
+                    len: NonZeroU32::new(len)?,
                 }
             }
-            unrepresented => {
-                return Err(UndeclaredArrowType::Unrepresented(unrepresented.clone()));
-            }
+            DataType::List(element) => Self::Vec {
+                element: Box::new(Self::of_list_element(element)?),
+            },
+            _ => return None,
         };
-        Ok(declared)
+        Some(ty)
+    }
+
+    /// The element type of a list whose Arrow element field is `element`, as
+    /// [`ParseAsType::arrow_data_type`] builds it: named `item` and never null.
+    fn of_list_element(element: &Field) -> Option<Self> {
+        if element.name() != "item" || element.is_nullable() {
+            return None;
+        }
+        Self::of_arrow_data_type(element.data_type())
     }
 }
 
@@ -229,6 +209,55 @@ mod tests {
             ty,
             optional,
             sensitive: false,
+        }
+    }
+
+    #[test]
+    fn every_declared_type_reads_back_from_its_arrow_data_type() {
+        let length = NonZeroU32::new(4).assured("four is not zero");
+        let mut types = ParseAsType::scalar_variants().to_vec();
+        for scalar in ParseAsType::scalar_variants() {
+            types.push(ParseAsType::Vec {
+                element: Box::new(scalar.clone()),
+            });
+            types.push(ParseAsType::Array {
+                element: Box::new(ParseAsType::Vec {
+                    element: Box::new(scalar.clone()),
+                }),
+                len: length,
+            });
+        }
+        for ty in types {
+            assert_eq!(
+                ParseAsType::of_arrow_data_type(&ty.arrow_data_type()),
+                Some(ty.clone()),
+                "{ty}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_arrow_type_no_schema_type_is_carried_as_reads_as_none() {
+        let nullable = |data_type: DataType| StdArc::new(Field::new("item", data_type, true));
+        for data_type in [
+            DataType::Float16,
+            DataType::Null,
+            DataType::LargeUtf8,
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            DataType::Timestamp(TimeUnit::Millisecond, Some("+00:00".into())),
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            DataType::Duration(TimeUnit::Second),
+            DataType::List(nullable(DataType::Int64)),
+            DataType::List(StdArc::new(Field::new("element", DataType::Int64, false))),
+            DataType::FixedSizeList(nullable(DataType::Int64), 2),
+            DataType::FixedSizeList(StdArc::new(Field::new("item", DataType::Int64, false)), 0),
+            DataType::List(StdArc::new(Field::new("item", DataType::Float16, false))),
+        ] {
+            assert_eq!(
+                ParseAsType::of_arrow_data_type(&data_type),
+                None,
+                "{data_type:?}"
+            );
         }
     }
 

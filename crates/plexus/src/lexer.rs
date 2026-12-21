@@ -481,6 +481,11 @@ pub enum Identifier {
     JsonValue,
     TryJsonValue,
     JsonExists,
+    /// `AVG`, the window average whose call chooses its result type. `SUM`, the other total a
+    /// window computes, is declared with the OpenTelemetry metric kinds. Neither is reserved.
+    Avg,
+    /// `mean`, the list average whose call chooses its result type. It is not reserved.
+    Mean,
     Deduplicate,
     Match,
     Correlate,

@@ -181,6 +181,15 @@ impl IngestorInput {
         }
     }
 
+    /// The requirement of a transport's instancing form its statement leaves unmet, as its entity
+    /// declares the form. A client ingestor runs as one ingestor and writes no form.
+    pub fn unmet_instancing(&self) -> Option<crate::UnmetInstancingRequirement> {
+        match self {
+            Self::Transport(input) => input.source.unmet_instancing(),
+            Self::Client(_) => None,
+        }
+    }
+
     /// The acknowledgement a transport's delivery mode declares. A client ingestor acknowledges
     /// through its own window, which [`ClientIngestMode`](crate::ClientIngestMode) describes.
     pub fn transport_acknowledgement(&self) -> Option<IngestAcknowledgement<'_>> {
