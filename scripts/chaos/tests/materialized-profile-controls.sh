@@ -43,7 +43,7 @@ check_materialized_profile_reader() {
         cli_host=nervix-1
         profile_read || fail "${profile_reader} refused a complete ${partitions}-unit profile inspection"
         [[ "${cli_host}" == nervix-1 ]] || fail 'the profile reader did not restore the selected CLI host'
-        [[ "$(cat "${tmp_dir}/profile-command.txt")" == "$(printf 'nervix-2\nSHOW RELAY %s MATERIALIZED STATE FORMAT JSON;\n%s' "${relay}" "${tmp_dir}/profile-read.stderr")" ]] \
+        [[ "$(cat "${tmp_dir}/profile-command.txt")" == "$(printf 'nervix-2\nSHOW RELAY %s MATERIALIZED STATE record FORMAT JSON;\n%s' "${relay}" "${tmp_dir}/profile-read.stderr")" ]] \
             || fail 'the profile reader did not request the selected relay and host as JSON with its stderr kept apart'
         jq -e --argjson branches "${branches}" --argjson lifetime "${lifetime}" '
             (map(.key.branch_name) | sort) == $branches
@@ -56,7 +56,7 @@ check_materialized_profile_reader() {
     done
 
     # A complete empty observation is valid, but cannot satisfy the loaded-profile predicate.
-    jq '.counts = {branches:0,rows:0,bytes:0} | .units |= map(.counts = {branches:0,rows:0,bytes:0} | .sections = [])' \
+    jq '.rows = 0 | .frames = []' \
         "${tmp_dir}/profile-complete.json" >"${profile_reply_file}"
     if profile_read; then fail 'an empty observation satisfied the loaded-profile predicate'; fi
     jq -e '. == []' "${tmp_dir}/profile-read.json" >/dev/null || fail 'a complete empty observation was not preserved'
@@ -69,17 +69,14 @@ check_materialized_profile_reader() {
     for mutation in \
         '.continuation = "more-rows"' \
         'del(.continuation)' \
-        '.counts.rows += 1' \
-        '.units[0].counts.rows += 1' \
-        '.units[0].sections[0].omitted_rows = 1' \
-        '.units |= .[:-1]' \
-        '.units[1].unit = .units[0].unit' \
-        '.units[0].sections = []' \
-        '.units[0].sections[0].frames[0].rows[0] |= .[:-1]' \
-        '.units[0].sections[0].frames[0].rows[0][1].type = "string"' \
-        '.units[0].sections[0].frames[0].branch_key = null' \
-        '.units[0].sections[0].schema.fields[1].name = "branch_name"' \
-        '.units[0].sections[0].schema.fields[1].name = "unexpected_version"' \
+        '.rows += 1' \
+        '.table = "keys"' \
+        '.frames = []' \
+        '.frames[0].rows[0] |= .[:-1]' \
+        '.frames[0].rows[0][3].type = "string"' \
+        '.frames[0].branch_key = [{"type":"string","value":"alpha"}]' \
+        '.columns[3].name = "branch_name" | .columns[3].display_name = "state.branch_name"' \
+        '.columns[3].name = "unexpected_version" | .columns[3].display_name = "state.unexpected_version"' \
         '.entity.name = "another_relay"' \
         '{entity, outcome:"rejected", rejection:"not_ready"}'; do
         jq "${mutation}" "${tmp_dir}/profile-complete.json" >"${profile_reply_file}"

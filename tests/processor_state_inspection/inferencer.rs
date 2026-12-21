@@ -19,7 +19,7 @@ async fn published(
     let duration = parse_duration_text(&duration).assured("the scenario names a valid bound");
     let name = expand_placeholders(world, &name);
     let statement = format!(
-        "SHOW INFERENCER {name} STATE FOR BRANCH KEY {{ tenant = '{tenant}' }} FORMAT JSON;"
+        "SHOW INFERENCER {name} STATE header WHERE branch.tenant = '{tenant}' FORMAT JSON;"
     );
     let deadline = Instant::now() + duration;
     loop {
@@ -52,10 +52,10 @@ async fn published(
 }
 
 fn publication(state: &StateInspection) -> Option<(String, u64)> {
-    let StateInspectionResult::Page(page) = &state.result else {
+    let StateInspectionResult::Table(table) = &state.result else {
         return None;
     };
-    if page.counts.branches != 1 {
+    if table.table.as_str() != "header" || table.rows != 1 {
         return None;
     }
     let rows = section_rows(state, "header");
@@ -73,52 +73,45 @@ fn publication(state: &StateInspection) -> Option<(String, u64)> {
 }
 
 #[then("the last inference headers identify each returned tensor publication")]
-fn publication_headers(world: &mut ScenarioWorld) {
-    let state = last_state(world);
-    assert_eq!(processor_kind(state), nervix_models::ModelKind::Inferencer);
-    let StateInspectionResult::Page(page) = &state.result else {
-        panic!("a successful inference read returns a page");
+async fn publication_headers(world: &mut ScenarioWorld) {
+    let state = read_last_entity_table(world, "header").await;
+    assert_eq!(processor_kind(&state), nervix_models::ModelKind::Inferencer);
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("a successful inference read returns a table");
     };
+    let described = describe_entity(world, &state.entity).await;
     let mut headers = 0_u64;
-    for unit in &page.units {
-        for section in unit
-            .sections
-            .iter()
-            .filter(|section| section.name == "header")
-        {
-            for row in displayed_rows(section) {
-                headers = headers.checked_add(1).assured("fixture headers fit u64");
-                let fields = &row.fields;
-                let fingerprint = fields["branch_fingerprint"]
-                    .as_str()
-                    .assured("a parametrized header names its fingerprint");
-                assert_eq!(fingerprint.len(), 64);
-                assert!(fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()));
-                assert!(fields["incarnation"].as_u64().assured("typed incarnation") > 0);
-                let revision = fields["publication_revision"]
-                    .as_u64()
-                    .assured("typed revision");
-                assert!(revision > 0 && revision <= unit.origin.generation);
-                assert!(
-                    fields["persisted_revision"]
-                        .as_u64()
-                        .assured("typed persistence revision")
-                        <= revision
-                );
-                let confirmed = fields["confirmed_replicas"]
-                    .as_u64()
-                    .assured("typed replica progress");
-                let replicas = fields["replica_count"]
-                    .as_u64()
-                    .assured("typed replica count");
-                assert!(confirmed <= replicas);
-                assert_eq!(fields["state_bytes"].as_u64(), Some(8));
-                assert!(matches!(
-                    fields["stage"].as_str(),
-                    Some("PUBLISHED" | "PERSISTED" | "REPLICA_CONFIRMED")
-                ));
-            }
-        }
+    for row in displayed_table_rows(table) {
+        headers = headers.checked_add(1).assured("fixture headers fit u64");
+        let fields = &row.fields;
+        let fingerprint = fields["branch_fingerprint"]
+            .as_str()
+            .assured("a parametrized header names its fingerprint");
+        assert_eq!(fingerprint.len(), 64);
+        assert!(fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(fields["incarnation"].as_u64().assured("typed incarnation") > 0);
+        let revision = fields["publication_revision"]
+            .as_u64()
+            .assured("typed revision");
+        assert!(revision > 0);
+        assert!(
+            fields["persisted_revision"]
+                .as_u64()
+                .assured("typed persistence revision")
+                <= revision
+        );
+        let confirmed = fields["confirmed_replicas"]
+            .as_u64()
+            .assured("typed replica progress");
+        let replicas = fields["replica_count"]
+            .as_u64()
+            .assured("typed replica count");
+        assert!(confirmed <= replicas);
+        assert_eq!(fields["state_bytes"].as_u64(), Some(8));
+        assert!(matches!(
+            fields["stage"].as_str(),
+            Some("PUBLISHED" | "PERSISTED" | "REPLICA_CONFIRMED")
+        ));
     }
-    assert_eq!(headers, page.counts.branches);
+    assert_eq!(headers, described.branches);
 }

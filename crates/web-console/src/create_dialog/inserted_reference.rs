@@ -34,6 +34,7 @@ impl InsertedReference {
             Self::Call { function, argument } => Expression::Call {
                 function: function.clone(),
                 arguments: vec![Expression::Field(argument.clone())],
+                result_type: None,
             },
         }
     }

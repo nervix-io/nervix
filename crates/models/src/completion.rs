@@ -13,10 +13,34 @@
 )]
 
 use crate::{
-    BuiltinFunctionName, CodecWireFormat, CreateRelay, EmitterEntityKind, IngestorEntityKind,
-    IngestorReferenceKind, ModelKind, ParametrizerName, RelayName, RelayParametrization,
-    SchemaName, WindowBound, WindowStateLimit, WireSchemaName,
+    BuiltinFunctionName, CodecWireFormat, CreateRelay, EmitterEntityKind, FieldName,
+    InferencerName, IngestorEntityKind, IngestorReferenceKind, ModelKind, NodeRef,
+    ParametrizerName, RelayName, RelayParametrization, SchemaName, StateInspectedProcessor,
+    WindowBound, WindowStateLimit, WireSchemaName,
 };
+
+/// The graph node named by a `SHOW <kind> <name> [MATERIALIZED] STATE` statement.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StateTableTarget {
+    MaterializedRelay(RelayName),
+    Processor(StateInspectedProcessor),
+}
+
+impl StateTableTarget {
+    pub const fn model_kind(&self) -> ModelKind {
+        match self {
+            Self::MaterializedRelay(_) => ModelKind::Relay,
+            Self::Processor(processor) => processor.model_kind(),
+        }
+    }
+
+    pub fn node_ref(&self) -> NodeRef {
+        match self {
+            Self::MaterializedRelay(name) => NodeRef::new(ModelKind::Relay, name.clone()),
+            Self::Processor(processor) => processor.node_ref(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BuiltinFunctionScope {
@@ -57,6 +81,15 @@ pub enum SemanticReference {
     RelayField(RelayName),
     /// Fields of the first (schema-equivalent) input of an existing deduplicator.
     DeduplicatorInputField(crate::DeduplicatorName),
+    /// Dynamic `tensor_<n>` state tables declared by an inferencer.
+    InferencerStateTable(InferencerName),
+    /// Branch key fields of the graph node a state-table `WHERE` filters.
+    StateTableBranchField(StateTableTarget),
+    /// Columns of the named state table in a state-table `WHERE`.
+    StateTableColumn {
+        target: StateTableTarget,
+        table: FieldName,
+    },
     BuiltinFunction(BuiltinFunctionScope),
     Resource,
     ResourceVersion,

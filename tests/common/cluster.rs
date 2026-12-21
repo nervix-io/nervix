@@ -72,6 +72,7 @@ use nervix_primitives::{
 };
 use nervix_test_environment::workspace_root;
 use paced_interconnect::PacedInterconnect;
+pub(crate) use snapshot_receive::ArchivedBranchList;
 use status::ClusterStatus;
 
 /// Cucumber node ids are fixed strings from the feature files, so they always parse.
@@ -1352,7 +1353,7 @@ impl TestClusterConfig {
             )
             .map_err(|report| io::Error::other(format!("{report:#}")))?,
             memory_pressure: self.memory_pressure_settings()?,
-            shutdown: ShutdownSettings::resolve(Some(self.shutdown_timeout), None),
+            shutdown: ShutdownSettings::resolve(Some(self.shutdown_timeout), None, None),
             ..NodeSettings::default()
         };
         settings.runtime.data_plane =

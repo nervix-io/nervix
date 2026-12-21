@@ -209,6 +209,7 @@ impl TestDependencies {
         start_otel_collector => "otel-collector",
         start_jaeger => "jaeger",
         start_sentry => "sentry",
+        start_vault => "vault",
     }
 
     /// Gives `user` a SCRAM-SHA-512 credential for `password` on the suite's Kafka broker.

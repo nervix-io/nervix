@@ -2,8 +2,8 @@
 
 *Plexus, the Nervix graph definition language.*
 
-Shutdown is the ordered transition from a running node to a stopped process. It has one owner, four
-phases, and one declared limit. The owner establishes that the node is terminating, stops new
+Shutdown is the ordered transition from a running node to a stopped process. It has one owner and
+four phases. The owner establishes that the node is terminating, stops new
 intake, saves what the node holds, moves the node's units to other nodes within the shutdown
 timeout, and only then tears down the node's own tasks, connections, and storage.
 
@@ -22,13 +22,12 @@ for the delivery consequences at each emitter.
 
 ## Stop Requests
 
-A node begins shutting down for exactly four reasons:
+A node begins graceful shutdown for these reasons:
 
 - It receives its first `SIGINT` or `SIGTERM`.
-- One of its public listeners stops, whether it failed or returned.
-- Its gossip server ends while the node is running. The node logs `stopping this node` at `error`
-  with why the server ended, and returns `AppError::GossipStopped`, because without gossip it no
-  longer learns which of its peers are live.
+- Its gossip server or a public listener ends unexpectedly. The node logs the vital service and
+  starts a [fatal stop](#fatal-shutdown). Gossip tells the node which peers are live. A public
+  listener ending as admission closes is an ordinary part of shutdown.
 - It is refused as it joins the cluster: a connection it dials is refused, before any has completed,
   because the two nodes cannot run together; the leader's verdict refuses its run because it cannot
   run beside a live voter, or because the membership already has its largest size; a live member of
@@ -76,9 +75,9 @@ Shutdown reports four phases in order. Each logs when it finishes and with what 
 | Terminal teardown | `shutdown terminal-teardown phase finished` | Stopping the node's tasks, then the runtime, failure detection, consensus, cluster membership, and the interconnect, and releasing its storage |
 
 ```text
-stop request                                                    exit 0, or exit 1 when
-(first SIGINT or SIGTERM,                                       the moves disrupted
- or a public listener that stopped)                             the cluster
+ordinary stop request                                          exit 0, or exit 1 when
+(first SIGINT or SIGTERM)                                       the moves disrupted
+                                                               the cluster
        |                                                                ^
        v                                                                |
   StopRequested ---> Saving ---> Moving ---> TerminalTeardown ---> Finished
@@ -89,8 +88,9 @@ stop request                                                    exit 0, or exit 
          (the remaining phases do not run)
 ```
 
-Once terminal teardown has finished, the process exits within the task grace period, as [Process
-Exit](#process-exit) describes.
+Once terminal teardown has finished after an ordinary stop, the process exits within the task
+grace period, as [Process Exit](#process-exit) describes. A fatal stop uses its own
+[whole-process deadline](#fatal-shutdown) through these phases.
 
 Stop admission, the save and terminal teardown each report one of two outcomes:
 
@@ -113,7 +113,7 @@ sign that the process did not shut down gracefully.
 
 ## The Shutdown Timeout
 
-One limit is declared: the shutdown timeout, `--shutdown-timeout` (`NERVIX_SHUTDOWN_TIMEOUT`,
+The ordinary move limit is `--shutdown-timeout` (`NERVIX_SHUTDOWN_TIMEOUT`,
 default `10m`). It bounds only the moves of the node's units to other nodes, measured on the
 process monotonic clock from the moment the save ends, and the node logs
 `moving this node's units to other nodes within the shutdown timeout` with its value when the moves
@@ -127,9 +127,9 @@ ingestor still admitting, a generator still producing, work a node has in hand o
 relay still delivers, records an emitter's next flush publishes, and a publish on the wire. Such work
 ends on its own. The save never waits for held work, which only a timer or further input could move;
 it cuts that work and reports it, as [Saving What The Node Holds](#saving-what-the-node-holds)
-describes. A save that never ends, such as one behind a disk that stops answering, is ended by the
-platform that supervises the node, when its grace period ends, as [Deployment Grace
-Periods](#deployment-grace-periods) describes.
+describes. During an ordinary stop, a save that never ends, such as one behind a disk that stops
+answering, is ended by the platform that supervises the node when its grace period ends. See
+[Deployment Grace Periods](#deployment-grace-periods).
 
 Every other wait of a shutdown has a bound of its own:
 
@@ -168,13 +168,39 @@ capability, so each node applies its own, and the cluster's `DOMAIN_DRAIN_TIMEOU
 `ENTITY_GATE_DEADLINE` may not exceed the shutdown timeout of any member; see
 [Node Settings](./node-settings.md).
 
-### Exit Status
+## Fatal Shutdown
+
+A fatal service failure starts a single deadline for the whole process. Nervix starts the clock
+when it detects the first failure. Closing admission, saving, moving work, tearing down and
+exiting all use that budget. A fatal failure during an ordinary stop adds the fatal deadline to
+the stop already in progress. Later reports keep the first cause and deadline.
+
+The default is 30 seconds. Set `--shutdown-fatal-timeout` or `NERVIX_SHUTDOWN_FATAL_TIMEOUT` when
+starting a node to change it. The startup log and `DESCRIBE CLUSTER` show the resolved value.
+Use `0s` to request immediate exit on a vital service failure. Managed Kubernetes nodes get this
+setting through [their cluster configuration](installation-kubernetes.md#shutdown-and-grace-periods).
+
+When it is safe to save, a node follows the usual shutdown phases and exits with status `1`
+as soon as it finishes. When the deadline expires, a watchdog on its own operating-system thread
+ends the process with status `1`. A short diagnostic handoff of up to 25 milliseconds lets the
+node report the forced exit when the output can take it. A blocked logger, runtime worker or
+library exit handler cannot hold the process open. An unsafe failure, such as a stuck startup
+probe or a secure generator failure returned to the process, takes the immediate exit path.
+An abort inside the native provider is visible as the operating system's termination signal.
+
+Peers recover work using the usual liveness, placement and durable state rules. The failing node's
+local output records the cause. A forced ending leaves the last trustworthy durable state for
+recovery and may interrupt work in flight.
+
+## Exit Status
 
 | Ending | Status |
 | --- | --- |
 | Graceful shutdown finished: every unit moved, or no other node could take the units | `0` |
 | Graceful shutdown finished, but units that could have moved did not move within the shutdown timeout, or their move failed: a cluster disruption | `1` |
 | A public listener, cluster shutdown, or storage release reported an error | `1` |
+| A controlled fatal shutdown completed, reached its deadline or required immediate exit | `1` |
+| The native cryptographic generator aborted inside the provider | Terminated by signal, no exit status |
 | Termination signal handlers could not be registered at startup | `1` |
 | The [startup preflight](./node-settings.md#the-startup-preflight) refused the node before it bound a listener or opened a store | `1` |
 | The node was refused as it joined the cluster, once its shutdown phases have run | `1` |
@@ -1230,9 +1256,9 @@ Terminal teardown begins once the moves end, whatever they came to.
 
 It stops the node's background tasks, giving each at most the configured cooperative task-stop
 grace; the service work the node ended when it began turning off has already ended before the save.
-Failure detection, the application-health probes and the view of live peers they publish, is the one
-background task that does not stop then: it goes on judging the node's peers until the runtime has
-stopped, because a delivery the runtime's stop ends may wait for it to judge the receiver gone.
+Failure detection keeps judging peers until the runtime has stopped. A delivery that the runtime
+is ending may still need it to judge the receiver gone. Gossip supervision stays active until the
+cluster intentionally stops its gossip service.
 An installation of the committed state that one of those tasks, a service task or a request handler
 had begun is not cut short with it: it runs in a task of the runtime admission that holds the node's
 installation turn. Terminal teardown takes that turn and keeps it before it stops the runtime, so it
@@ -1474,7 +1500,7 @@ A forced ending skips the protocol close; peers see an abrupt stream or connecti
 
 ### Process Exit
 
-Once terminal teardown has finished, the process has the task grace period,
+Once terminal teardown has finished after an ordinary stop, the process has the task grace period,
 `--shutdown-task-grace-period` (`NERVIX_SHUTDOWN_TASK_GRACE_PERIOD`, default `2s`), to exit. In
 that time it waits for the jobs its protected blocking threads still run, flushes its trace export
 when it has a collector, stops the native runtime, which waits for the blocking calls its blocking
@@ -1503,14 +1529,12 @@ teardown has already released the node's tasks, connections and storage. The ste
 
 A node whose run ends before its shutdown begins, such as one the [startup
 preflight](./node-settings.md#the-startup-preflight) refuses, exits within the same bound, counted
-from the end of its run. The exception is a preflight that refuses the node because its property
-detection did not finish. A probe that never answered may hold the dynamic loader's lock, which this
-bound's watchdog, the native runtime's stop and the exit handlers can all wait for, so the process
-writes the refusal straight to standard error and exits with `1` at once, starting no watchdog and
-logging nothing. No thread starts on the way to that refusal either: the preflight hands every probe
-to its thread before any probe begins, as [Detected
-properties](./node-settings.md#detected-properties) describes. Standard error that has stopped
-draining holds that exit up.
+from the end of its run. A preflight that finds a stuck property probe requests an immediate fatal
+exit. Preflight gives each probe its thread before any probe begins, as [Detected
+properties](./node-settings.md#detected-properties) describes. A probe may hold the dynamic
+loader's lock, so the process writes the detailed refusal directly to standard error. The fatal
+watchdog starts before the probes run and ends the process with status `1` even if the report
+cannot be written.
 
 ## What Survives
 
@@ -1596,7 +1620,10 @@ states for carried inferencer tensors. Every copy records whether it is the bran
 which a graceful shutdown, a stop or a handoff always leaves even when the window has not changed
 since its last periodic save, or a running copy with the domain time it was published at. A branch
 that continues from a running copy is reported at `info` with the copy's age and counted in
-`nervix_window_state_recoveries_total`; see [Window Acknowledgements And
+`nervix_window_state_recoveries_total`. The list of branches of the parametrizer's partition survives
+apart from those copies and can be older than they are. A branch it does not name ends with every
+row its copy held, which is reported at `info` and counted in `nervix_window_lost_branches_total`;
+see [Window Acknowledgements And
 Recovery](processors.md#window-acknowledgements-and-recovery).
 
 Route buffers live in memory, and a failover or forced recovery elsewhere in the domain does not

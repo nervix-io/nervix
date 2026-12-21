@@ -159,19 +159,22 @@ impl Headers {
         }
     }
 
-    pub(super) fn append(&mut self, retained: &RetainedBranch, bytes: u64) -> ReadResult<()> {
-        let branch = &retained.branch;
+    pub(super) fn append_parts(&mut self, branch: &CapturedBranch, incarnation: u64, bytes: u64) {
         match &branch.key {
             Some(key) => self.fingerprint.append_value(key.fingerprint().to_string()),
             None => self.fingerprint.append_null(),
         }
-        self.incarnation.append_value(retained.value()?.incarnation);
+        self.incarnation.append_value(incarnation);
         self.revision.append_value(branch.revision);
         self.persisted.append_value(branch.persisted);
         self.bytes.append_value(bytes);
         self.confirmed.append_value(branch.confirmed);
         self.replicas.append_value(branch.replicas);
         self.stage.append_value(branch.stage().as_ref());
+    }
+
+    pub(super) fn append(&mut self, retained: &RetainedBranch, bytes: u64) -> ReadResult<()> {
+        self.append_parts(&retained.branch, retained.value()?.incarnation, bytes);
         Ok(())
     }
 
@@ -253,6 +256,22 @@ impl Tensors {
                 false,
             ))),
         })
+    }
+
+    pub(super) fn append_parts(
+        &mut self,
+        plan: &InferencerStatePortPlan,
+        shape: &[u64],
+        values: &[f32],
+    ) {
+        self.input.append_value(&plan.input);
+        self.output.append_value(&plan.output);
+        for &axis in shape {
+            self.shape.values().append_value(axis);
+        }
+        self.shape.append(true);
+        self.values.values().append_slice(values);
+        self.values.append(true);
     }
 
     pub(super) fn append(

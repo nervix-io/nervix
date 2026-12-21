@@ -28,22 +28,27 @@ pub mod local;
 pub mod operation;
 pub mod output;
 mod outward;
+pub mod vault;
 pub mod wrapped;
 
 pub use authority::{Authority, AuthorityError, GeneratedSecret, WrappingAuthority};
 pub use aws_kms::{AwsKmsAuthority, AwsKmsProvider};
 pub use config::{
     ConfigLocation, LookupError, ProviderDeclaration, ProvidersConfig, ProvidersConfigError,
+    VaultRefusal,
 };
 pub use google_cloud_kms::{CryptoKeyName, GoogleCloudKmsAuthority, GoogleCloudKmsDeclaration};
 pub use local::LocalAuthority;
 pub use operation::{Provisioner, ProvisioningError, read_secret_file};
 pub use output::{Existing, Output, OutputError};
 pub use outward::Outward;
+pub use vault::{
+    VaultAddress, VaultAuthority, VaultDeclaration, VaultNamespace, VaultPath, VaultSetupError,
+};
 pub use wrapped::{
     Association, AuthorityKind, AuthorityRecord, AwsKmsAlgorithm, Binding, GoogleAlgorithm, KeyArn,
-    KeyArnError, KeyVersion, KeyVersionError, LocalAlgorithm, MAX_KEY_ARN_BYTES, WrappedMetadata,
-    WrappedMetadataError, WrappedSecret, WrappedSecretError,
+    KeyArnError, KeyVersion, KeyVersionError, LocalAlgorithm, MAX_KEY_ARN_BYTES, VaultAlgorithm,
+    WrappedMetadata, WrappedMetadataError, WrappedSecret, WrappedSecretError,
 };
 
 #[cfg(all(test, not(feature = "shuttle")))]

@@ -249,7 +249,7 @@ Feature: A moving processor key has one inspection partition
     And <memory> memory on the reading node keeps only "1" bytes free
     And client "reader" begins executing these Plexus commands in the background
       """
-      SHOW WINDOW PROCESSOR remembered STATE FORMAT JSON;
+      SHOW WINDOW PROCESSOR remembered STATE rows FORMAT JSON;
       """
     Then within "60s" a charge waits for <memory> memory on the reading node
     And within "30s" the reading node grants its whole bulk memory

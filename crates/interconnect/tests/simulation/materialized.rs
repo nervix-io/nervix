@@ -343,6 +343,7 @@ async fn open_state_stream(
                     control_revision: revision,
                     schema: SchemaFingerprint::from_digest([7; 32]),
                     selection: StateInspectionBranchSelection::All,
+                    where_clause: None,
                     after: None,
                     max_rows: 3,
                     max_bytes: 4 * 1024 * 1024,

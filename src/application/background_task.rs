@@ -23,7 +23,9 @@ use tracing::{info, warn};
 use super::{
     error,
     error::AppError,
-    shutdown::{ShutdownCoordinator, ShutdownPhaseOutcome},
+    shutdown::{
+        FatalCause, PublicListenerKind, ServiceEnd, ShutdownCoordinator, ShutdownPhaseOutcome,
+    },
 };
 use crate::task_shutdown::JoinShutdown as _;
 
@@ -53,25 +55,47 @@ impl BackgroundTask {
 pub(in crate::application) async fn request_shutdown_on_completion<F>(
     server: F,
     shutdown: ShutdownCoordinator,
+    service: PublicListenerKind,
 ) -> Result<(), Report<AppError>>
 where
     F: Future<Output = Result<(), Report<AppError>>>,
 {
     let result = server.await;
-    shutdown.request_stop();
+    match &result {
+        Ok(()) => report_unexpected_return(&shutdown, service),
+        Err(failure) if matches!(failure.current_context(), AppError::Serve) => {
+            shutdown.stop_after_fatal_service_failure(FatalCause::Listener {
+                service,
+                end: ServiceEnd::Failed,
+            });
+        }
+        Err(_) => {
+            // A refused listener configuration still ends startup with its original error.
+            shutdown.request_stop();
+        }
+    }
     result
 }
 
-/// Requests the node's stop once a listener that cannot fail returns, which it does only once the
-/// node closes admission.
+/// A listener that returns normally should stay up until the node closes admission.
 pub(in crate::application) async fn request_shutdown_on_return<F>(
     listener: F,
     shutdown: ShutdownCoordinator,
+    service: PublicListenerKind,
 ) where
     F: Future<Output = ()>,
 {
     listener.await;
-    shutdown.request_stop();
+    report_unexpected_return(&shutdown, service);
+}
+
+fn report_unexpected_return(shutdown: &ShutdownCoordinator, service: PublicListenerKind) {
+    if !shutdown.admission_token().is_cancelled() {
+        shutdown.stop_after_fatal_service_failure(FatalCause::Listener {
+            service,
+            end: ServiceEnd::Returned,
+        });
+    }
 }
 
 /// What joining the public listeners reported once admission closed.

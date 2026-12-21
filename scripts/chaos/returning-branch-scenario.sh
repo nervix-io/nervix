@@ -137,7 +137,7 @@ returning_branch_interval_installed() {
 returning_branch_observe() {
     local case_dir="$1"
     local label="$2"
-    returning_branch_cli 'SHOW WINDOW PROCESSOR returning_window STATE FOR ALL BRANCHES LIMIT 100 FORMAT JSON;' \
+    returning_branch_cli 'SHOW WINDOW PROCESSOR returning_window STATE rows LIMIT 100 FORMAT JSON;' \
         >"${case_dir}/window-state-${label}.txt" 2>&1 || true
     returning_branch_cli 'DESCRIBE PARAMETRIZER by_returning_key;' \
         >"${case_dir}/parametrizer-${label}.txt" 2>&1 || true

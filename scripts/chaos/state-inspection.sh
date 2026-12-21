@@ -10,13 +10,13 @@
 # The families and the statement that reads each of them. A read selects every branch under the
 # serving node's default row bound, which the fixtures stay far below, so a page is complete.
 inspection_families=(
-    'relay|SHOW RELAY chaos_profiles MATERIALIZED STATE'
-    'deduplicator|SHOW DEDUPLICATOR chaos_dedup STATE'
-    'window|SHOW WINDOW PROCESSOR chaos_window STATE'
-    'reorderer|SHOW REORDERER chaos_reorderer STATE'
-    'correlator|SHOW CORRELATOR chaos_correlator STATE'
+    'relay|SHOW RELAY chaos_profiles MATERIALIZED STATE record'
+    'deduplicator|SHOW DEDUPLICATOR chaos_dedup STATE keys'
+    'window|SHOW WINDOW PROCESSOR chaos_window STATE rows'
+    'reorderer|SHOW REORDERER chaos_reorderer STATE pending'
+    'correlator|SHOW CORRELATOR chaos_correlator STATE left'
     'wasm|SHOW WASM PROCESSOR chaos_counter STATE'
-    'inferencer|SHOW INFERENCER chaos_running STATE'
+    'inferencer|SHOW INFERENCER chaos_running STATE header'
 )
 # The inspection graph's entities, placed with the stateful work, and its ingestor, placed with the
 # stateful ingestors.
@@ -175,7 +175,7 @@ inspection_holds() {
         def held($observation; $section):
             [$observation.rows[] | select(.section == $section) | {branch, sequence: .fields.sequence}] | unique;
         ($expected | map({branch: .branch_name, sequence}) | unique) as $want
-        | $reorderer[0].status == "page" and $correlator[0].status == "page"
+        | $reorderer[0].status == "table" and $correlator[0].status == "table"
           and ($want - held($reorderer[0]; "pending") | length) == 0
           and ($want - held($correlator[0]; "left") | length) == 0
     ' >/dev/null
@@ -263,7 +263,7 @@ inspection_after_failover() {
         attempt=1
         while true; do
             inspection_read "${family}" "${host}" "${dir}/reads/${family}-${attempt}" failover
-            if jq -e '.status == "page"' "${dir}/reads/${family}-${attempt}.json" >/dev/null; then
+            if jq -e '.status == "page" or .status == "table"' "${dir}/reads/${family}-${attempt}.json" >/dev/null; then
                 break
             fi
             ((SECONDS < deadline && SECONDS < overall_deadline)) || break

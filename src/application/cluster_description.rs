@@ -548,7 +548,7 @@ fn capability_line(record: &NodeCapabilityRecord) -> String {
     format!(
         "  capabilities: committed {} node-cpu-count={cpu} memory-bytes={memory} \
          database-volume-bytes={} execution-data-path-permits={} execution-password-permits={} \
-         execution-control-permits={} {} {} {} {} shutdown-timeout={} \
+         execution-control-permits={} {} {} {} {} shutdown-timeout={} shutdown-fatal-timeout={} \
          shutdown-task-grace-period={} listeners={:?} {operational}",
         record.identity,
         capabilities.database_volume_bytes,
@@ -566,6 +566,7 @@ fn capability_line(record: &NodeCapabilityRecord) -> String {
             .collect::<Vec<_>>()
             .join(" "),
         timing_text(capabilities.shutdown.shutdown_timeout),
+        timing_text(capabilities.shutdown.fatal_shutdown_timeout),
         timing_text(capabilities.shutdown.task_grace_period),
         capabilities.listeners,
     )
