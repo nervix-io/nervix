@@ -4383,8 +4383,8 @@ bench-admitted-work-executable executable *args:
     {{ quote(executable) }} {{ quote(args) }}
 
 # Measure one inferencer branch admitting a batch, from INPUTS through the model to its route's
-# dispatch: one message at a time, batched, and with STATE. Extra arguments are forwarded to
-# Criterion.
+# dispatch: one message at a time, batched, with STATE, and one message at a time in a session that
+# retains its working memory. Extra arguments are forwarded to Criterion.
 bench-inferencer *args: build-web-console download-onnxruntime generate-test-onnx
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo bench --package nervix-server --bench inferencer --features benchmarks -- {{ args }}
 
@@ -6337,8 +6337,8 @@ generate-dev-tls:
     set -euo pipefail
     bash scripts/generate_dev_tls.sh
 
-generate-test-onnx output="tests/fixtures/onnx/simple_score.onnx" alternate_output="tests/fixtures/onnx/alternate_score.onnx" batch_output="tests/fixtures/onnx/batch_score.onnx" f64_output="tests/fixtures/onnx/f64_score.onnx" matrix_output="tests/fixtures/onnx/matrix_identity.onnx" dynamic_batch_output="tests/fixtures/onnx/dynamic_batch_score.onnx" scalar_output="tests/fixtures/onnx/scalar_identity.onnx" running_sum_output="tests/fixtures/onnx/running_sum.onnx" checked_running_sum_output="tests/fixtures/onnx/checked_running_sum.onnx" wide_running_sum_output="tests/fixtures/onnx/wide_running_sum.onnx" slow_score_output="tests/fixtures/onnx/slow_score.onnx":
-    python3 scripts/train_simple_onnx.py --output {{ output }} --alternate-output {{ alternate_output }} --batch-output {{ batch_output }} --f64-output {{ f64_output }} --matrix-output {{ matrix_output }} --dynamic-batch-output {{ dynamic_batch_output }} --scalar-output {{ scalar_output }} --running-sum-output {{ running_sum_output }} --checked-running-sum-output {{ checked_running_sum_output }} --wide-running-sum-output {{ wide_running_sum_output }} --slow-score-output {{ slow_score_output }}
+generate-test-onnx output="tests/fixtures/onnx/simple_score.onnx" alternate_output="tests/fixtures/onnx/alternate_score.onnx" batch_output="tests/fixtures/onnx/batch_score.onnx" f64_output="tests/fixtures/onnx/f64_score.onnx" matrix_output="tests/fixtures/onnx/matrix_identity.onnx" dynamic_batch_output="tests/fixtures/onnx/dynamic_batch_score.onnx" scalar_output="tests/fixtures/onnx/scalar_identity.onnx" running_sum_output="tests/fixtures/onnx/running_sum.onnx" checked_running_sum_output="tests/fixtures/onnx/checked_running_sum.onnx" wide_running_sum_output="tests/fixtures/onnx/wide_running_sum.onnx" slow_score_output="tests/fixtures/onnx/slow_score.onnx" table_score_output="tests/fixtures/onnx/table_score.onnx":
+    python3 scripts/train_simple_onnx.py --output {{ output }} --alternate-output {{ alternate_output }} --batch-output {{ batch_output }} --f64-output {{ f64_output }} --matrix-output {{ matrix_output }} --dynamic-batch-output {{ dynamic_batch_output }} --scalar-output {{ scalar_output }} --running-sum-output {{ running_sum_output }} --checked-running-sum-output {{ checked_running_sum_output }} --wide-running-sum-output {{ wide_running_sum_output }} --slow-score-output {{ slow_score_output }} --table-score-output {{ table_score_output }}
 
 # Install a CPU or CUDA 13 runtime. The `host` platform selects the current machine.
 download-onnxruntime flavor="cpu" platform="host":
