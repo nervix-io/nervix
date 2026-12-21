@@ -908,6 +908,25 @@ A caller keeps the storage report beneath its own context:
 `OwnershipHandoffError::Persistence` for a handoff, and the domain build's `ExecutionBuildError`
 step, which names the node and the state kind, for a state assignment.
 
+### Local Database Failures
+
+Every storage call of the node and consensus databases' owners classifies the storage engine's
+error where the engine returns it. A genuine failure, which is every engine error except a
+keyspace another owner of the same database deleted meanwhile and a database another process holds
+open, is a `LocalDatabaseFailure` the owner reports to the node before it returns the error: the
+database (`node` or `consensus`), the store (`LocalDatabaseStore`: the registry, runtime state, the
+consensus log, the consensus state machine, consensus snapshots, or the engine for an open, a close
+and background work), the operation (`LocalDatabaseOperation`: open, read, iterate, write, sync,
+close or background) and a `LocalDatabaseFault` that keeps only the innermost operating-system
+error kind and number, or names the engine's own failure. The node makes it its immediate
+`FatalCause::LocalDatabase`, so the process exits with status `1` at once, and the reporting thread
+waits for the exit; see [Local Database Failures](./shutdown.md#local-database-failures). The
+storage engine's background failures reach the node through its poison listener with the engine as
+the store and `background` as the operation. A node without a process watchdog, such as one a test
+runs in its own process, records the cause and returns the typed storage error beneath its usual
+context, so its tests observe both. An absent value, a decoding issue, an admission or staging
+refusal and a cancellation are not storage engine errors and are never reported.
+
 A shortfall of the share a materialized backup's capture draws its checkpoint reads and group
 metadata from retains `AdmissionError` beneath `MaterializedSnapshotError::Admission`, and a staged
 file operation's charge larger than its class retains it beneath `SnapshotStagingError::Admission`.
@@ -2432,7 +2451,8 @@ setting that a test names for a node but that the server's command line does not
 error beneath `AppError::ReadSettings`.
 
 The unexpected end of a public listener or the gossip server is a `FatalCause` beneath
-`AppError::FatalShutdown`. The record identifies the service and whether it returned or failed.
+`AppError::FatalShutdown`, and so is a [local database failure](#local-database-failures), which
+requires immediate exit. The record identifies the service and whether it returned or failed.
 The node logs `fatal service failure; stopping this node` at `error` and exits with status `1`
 when safe shutdown finishes or its [fatal deadline](./shutdown.md#fatal-shutdown) expires. A
 cluster identifier that is empty or longer than 128 bytes is a `ClusterIdError` beneath
@@ -4029,8 +4049,9 @@ checkpoint footprint; `RestoreStagingSize` rejects an unrepresentable accounting
 failure remains a storage failure beneath the admitted restore step and leaves its activation gate
 closed.
 
-Node-local maintenance logs admission, cancellation or storage failure and retries on its next sweep
-without changing the command outcome or gate. Metrics are updated only for a completed sweep, so a
+Node-local maintenance logs an admission or cancellation failure and retries on its next sweep
+without changing the command outcome or gate; a read, write or sync its database fails is a
+[local database failure](#local-database-failures) that stops the node. Metrics are updated only for a completed sweep, so a
 partial cancelled deletion cannot claim a completed reclamation count. Maintenance treats an absent
 or inline selected header, or another selected checkpoint revision, as ordinary chunk
 unreachability. Malformed chunk coordinates or bounded checkpoint headers keep their typed storage

@@ -17,9 +17,12 @@
 
 use std::io::{self, Cursor, Read};
 
+use nervix_models::{LocalDatabaseFailures, LocalDatabaseOperation};
+
 #[cfg(any(test, feature = "testing"))]
 use super::generation::read_checkpoint;
 use super::{
+    RUNTIME_STATE,
     generation::{
         ArchivedStoredCheckpoint, CheckpointMetadata, RESTORE_STATE_CHUNK_BYTES, StoredCheckpoint,
         chunk_prefix,
@@ -38,6 +41,9 @@ pub(in crate::runtime) enum CheckpointReader {
         buffer: Cursor<Vec<u8>>,
         /// Non-security BLAKE3: checks segmented checkpoint consistency, not store authenticity.
         hasher: Box<blake3::Hasher>,
+        /// Reports a genuine failure of a chunk read, which the reader's caller only sees as an
+        /// I/O error.
+        failures: LocalDatabaseFailures,
     },
 }
 
@@ -49,6 +55,7 @@ impl CheckpointReader {
         chunks: Keyspace,
         key: &[u8],
         checkpoint: StoredCheckpoint,
+        failures: LocalDatabaseFailures,
     ) -> Self {
         match checkpoint {
             StoredCheckpoint::Inline(entry) => Self::Inline(Cursor::new(entry.payload)),
@@ -60,6 +67,7 @@ impl CheckpointReader {
                 offset: 0,
                 buffer: Cursor::new(Vec::new()),
                 hasher: Box::new(blake3::Hasher::new()),
+                failures,
             },
         }
     }
@@ -70,8 +78,15 @@ impl CheckpointReader {
         chunks: Keyspace,
         key: &[u8],
         metadata: CheckpointMetadata,
+        failures: LocalDatabaseFailures,
     ) -> Self {
-        Self::select(view, chunks, key, StoredCheckpoint::Segmented(metadata))
+        Self::select(
+            view,
+            chunks,
+            key,
+            StoredCheckpoint::Segmented(metadata),
+            failures,
+        )
     }
 
     /// Read the checkpoint again from its first byte, its checksum started afresh.
@@ -121,6 +136,7 @@ impl Read for CheckpointReader {
                 offset,
                 buffer,
                 hasher,
+                failures,
             } => {
                 if output.is_empty() {
                     return Ok(0);
@@ -138,6 +154,7 @@ impl Read for CheckpointReader {
                     key.extend_from_slice(&offset.to_be_bytes());
                     let chunk = view
                         .get(&*chunks, key)
+                        .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
                         .map_err(io::Error::other)?
                         .ok_or_else(|| io::Error::other("checkpoint chunk is missing"))?;
                     let expected = (metadata.length - *offset)
@@ -181,12 +198,19 @@ impl RuntimeStateStore {
         placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<Option<SelectedCopy>, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace =
-            backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
+        let namespace = backup::active_namespace(
+            &self.failures,
+            &view,
+            &self.restore_publications,
+            &placement.domain,
+        )?;
         let key = namespace.key(placement)?;
-        let Some(raw) = view.get(&self.latest, &key).map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-        })?
+        let Some(raw) = view
+            .get(&self.latest, &key)
+            .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+            .map_err(|cause| {
+                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+            })?
         else {
             return Ok(None);
         };
@@ -206,6 +230,7 @@ impl RuntimeStateStore {
                 self.checkpoint_chunks.clone(),
                 &key,
                 checkpoint,
+                self.failures.clone(),
             ),
         }))
     }
@@ -216,12 +241,19 @@ impl RuntimeStateStore {
         placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<Option<CheckpointReader>, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace =
-            backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
+        let namespace = backup::active_namespace(
+            &self.failures,
+            &view,
+            &self.restore_publications,
+            &placement.domain,
+        )?;
         let key = namespace.key(placement)?;
-        let Some(raw) = view.get(&self.latest, &key).map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-        })?
+        let Some(raw) = view
+            .get(&self.latest, &key)
+            .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+            .map_err(|cause| {
+                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+            })?
         else {
             return Ok(None);
         };
@@ -241,6 +273,7 @@ impl RuntimeStateStore {
             self.checkpoint_chunks.clone(),
             key,
             checkpoint,
+            self.failures.clone(),
         ))
     }
 }
@@ -255,6 +288,8 @@ pub(in crate::runtime) struct ListedCheckpoint {
     chunks: Keyspace,
     key: Vec<u8>,
     raw_bytes: u64,
+    /// Reports a genuine failure of the reads that open the checkpoint later.
+    failures: LocalDatabaseFailures,
 }
 
 /// A checkpoint's revision and its whole payload in one allocation aligned for archived access.
@@ -274,6 +309,7 @@ impl ListedCheckpoint {
         chunks: Keyspace,
         key: Vec<u8>,
         raw_bytes: u32,
+        failures: LocalDatabaseFailures,
     ) -> Self {
         Self {
             placement,
@@ -282,6 +318,7 @@ impl ListedCheckpoint {
             chunks,
             key,
             raw_bytes: u64::from(raw_bytes),
+            failures,
         }
     }
 
@@ -304,9 +341,13 @@ impl ListedCheckpoint {
     }
 
     fn raw(&self) -> error_stack::Result<fjall::Slice, RuntimePersistenceError> {
-        let raw = self.view.get(&self.latest, &self.key).map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-        })?;
+        let raw = self
+            .view
+            .get(&self.latest, &self.key)
+            .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+            .map_err(|cause| {
+                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+            })?;
         // A value the listing's snapshot listed stays readable through it, so its absence is a
         // storage failure rather than a checkpoint that ended.
         raw.ok_or_else(|| Report::new(RuntimePersistenceError::ReadValue))
@@ -334,6 +375,7 @@ impl ListedCheckpoint {
                 self.chunks.clone(),
                 &self.key,
                 checkpoint,
+                self.failures.clone(),
             ),
         ))
     }
@@ -343,7 +385,13 @@ impl ListedCheckpoint {
     pub(in crate::runtime) fn read_entry(
         &self,
     ) -> error_stack::Result<PersistedRuntimeStateEntry, RuntimePersistenceError> {
-        read_checkpoint(&self.view, &self.chunks, &self.key, &self.raw()?)
+        read_checkpoint(
+            &self.failures,
+            &self.view,
+            &self.chunks,
+            &self.key,
+            &self.raw()?,
+        )
     }
 
     /// The whole checkpoint in one allocation aligned for archived access. An inline payload is
@@ -387,6 +435,7 @@ impl ListedCheckpoint {
             self.chunks.clone(),
             &self.key,
             StoredCheckpoint::Segmented(metadata),
+            self.failures.clone(),
         );
         let mut payload = rkyv::util::AlignedVec::<16>::with_capacity(length);
         let mut block = vec![0_u8; RESTORE_STATE_CHUNK_BYTES.min(length).max(1)];
@@ -451,6 +500,7 @@ pub(super) mod tests {
             Database::builder(path).open().assured("database opens"),
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .assured("store opens")
     }

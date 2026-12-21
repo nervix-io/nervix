@@ -39,7 +39,11 @@ fn open_storage(path: &Path) -> ModelStorage {
     let database = Database::builder(path)
         .open()
         .assured("a temporary test directory holds a database");
-    ModelStorage::from_database(database).assured("a test database opens the models keyspace")
+    ModelStorage::from_database(
+        database,
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
+    )
+    .assured("a test database opens the models keyspace")
 }
 
 /// Commits `records` through the registry's batch, one batch per domain as a registry commit

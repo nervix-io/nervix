@@ -5,6 +5,7 @@ mod blocking_admission_tests;
 mod cluster_identity_tests;
 mod keyspace_name_tests;
 mod licensing_tests;
+mod local_database_tests;
 mod log_read_charge_tests;
 mod management_working_set_tests;
 mod placement_tests;
@@ -349,6 +350,7 @@ impl Harness {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             licensing.clone(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await?;
         Ok(Self {
@@ -372,6 +374,7 @@ impl Harness {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             licensing.clone(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await?;
         Ok(Self {
@@ -2923,6 +2926,7 @@ async fn current_record_storage_requires_its_metadata() -> TestResult {
         crate::RaftOperationSettings::default(),
         crate::RaftRetentionSettings::default(),
         crate::LicensingEnvironment::default(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
     )
     .await;
     assert!(matches!(result, Err(error) if error.to_string().contains("recreate")));
@@ -2942,6 +2946,7 @@ async fn current_consensus_storage_rejects_an_unknown_keyspace() -> TestResult {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await;
         let Err(error) = result else {

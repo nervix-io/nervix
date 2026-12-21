@@ -225,6 +225,28 @@ impl ServerProcessCluster {
         self.member(node)?.trigger_fatal_service_exit(service)
     }
 
+    pub(crate) fn trigger_local_database_failure(
+        &self,
+        node: &str,
+        background: bool,
+    ) -> io::Result<()> {
+        self.member(node)?
+            .trigger_local_database_failure(background)
+    }
+
+    /// A running member that does not lead, so the cluster keeps its leader while that member
+    /// stops.
+    pub(crate) async fn follower(&self) -> io::Result<String> {
+        let (leader, _) = self.leader_entry().await?;
+        self.nodes
+            .iter()
+            .find(|(node_id, process)| {
+                *node_id != leader && !process.has_exited() && !self.frozen.contains(*node_id)
+            })
+            .map(|(node_id, _)| node_id.clone())
+            .ok_or_else(|| io::Error::other("the process cluster has no running follower"))
+    }
+
     pub(crate) async fn wait_for_log(&mut self, node: &str, fragment: &str) -> io::Result<()> {
         self.member_mut(node)?.wait_for_log(fragment).await
     }

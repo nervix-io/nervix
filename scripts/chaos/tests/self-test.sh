@@ -982,6 +982,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/recovery-self-test.sh"
 "${script_dir}/node-settings-self-test.sh"
 "${script_dir}/stateful-self-test.sh"
+"${script_dir}/database-failure-self-test.sh"
 "${script_dir}/repartition-self-test.sh"
 "${script_dir}/state-inspection-self-test.sh"
 "${script_dir}/endpoint-self-test.sh"

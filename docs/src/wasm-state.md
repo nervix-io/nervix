@@ -895,7 +895,10 @@ Nervix guarantees:
    acknowledgement until the checkpoint covering it is synchronized on the owner and on every
    replica its boundary requires.
 2. **Failed checkpoints change nothing committed.** A checkpoint that fails leaves the committed
-   checkpoint in place, negatively acknowledges what it covers, and discards the instance.
+   checkpoint in place, negatively acknowledges what it covers, and discards the instance. A write
+   or synchronization the node's database fails instead stops the node at once, with nothing
+   acknowledged; the branch's next owner recovers whichever checkpoint reached the disk, see
+   [Local Database Failures](shutdown.md#local-database-failures).
 3. **Branch isolation.** Every branch has its own instance, checkpoints, holds, and lifetime; a
    reset of one branch leaves every sibling's generation and task intact.
 4. **One lifetime per request.** Retrying, forwarding, or resuming a reset under its request

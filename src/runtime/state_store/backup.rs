@@ -21,9 +21,9 @@
 use std::io::Read;
 
 use nervix_interconnect::backup::RestoreStateInventory;
-use nervix_models::RestoreStateAuthority;
+use nervix_models::{LocalDatabaseFailures, LocalDatabaseOperation, RestoreStateAuthority};
 
-use super::{generation::*, *};
+use super::{RUNTIME_STATE, generation::*, *};
 
 /// One domain's stored checkpoints of the selected kinds, listed from one database snapshot. The
 /// listing requests only keys and lengths: a checkpoint value is requested through the same
@@ -49,12 +49,14 @@ struct RestorePublication {
     nervix::dispatch(reason = "the storage owner supplies one immutable Fjall snapshot view")
 )]
 fn publication(
+    failures: &LocalDatabaseFailures,
     view: &impl Readable,
     publications: &Keyspace,
     domain: &DomainName,
 ) -> error_stack::Result<Option<RestorePublication>, RuntimePersistenceError> {
     let Some(raw) = view
         .get(publications, domain.as_str().as_bytes())
+        .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
         .map_err(|cause| Report::new(cause).change_context(RuntimePersistenceError::ReadValue))?
     else {
         return Ok(None);
@@ -67,11 +69,12 @@ fn publication(
 }
 
 pub(super) fn active_namespace(
+    failures: &LocalDatabaseFailures,
     view: &impl Readable,
     publications: &Keyspace,
     domain: &DomainName,
 ) -> error_stack::Result<StateNamespace, RuntimePersistenceError> {
-    match publication(view, publications, domain)? {
+    match publication(failures, view, publications, domain)? {
         Some(record) => Ok(StateNamespace::Restored(record.authority.generation)),
         None => Ok(StateNamespace::Initial),
     }
@@ -83,7 +86,12 @@ impl RuntimeStateStore {
         domain: &DomainName,
         authority: &RestoreStateAuthority,
     ) -> error_stack::Result<Option<RestorePublication>, RuntimePersistenceError> {
-        let published = publication(&self.db.snapshot(), &self.restore_publications, domain)?;
+        let published = publication(
+            &self.failures,
+            &self.db.snapshot(),
+            &self.restore_publications,
+            domain,
+        )?;
         if let Some(record) = &published
             && record.authority != *authority
             && record.authority.generation >= authority.generation
@@ -146,15 +154,22 @@ impl RuntimeStateStore {
                 self.restore_staging_usage.forget();
             }
             // A failed retry cannot leave the receipt of a different byte stream marked complete.
-            self.restore_staging.remove(&receipt_key).map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-            })?;
+            self.restore_staging
+                .remove(&receipt_key)
+                .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Write)
+                .map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+                })?;
             let mut all_chunks = placement_key.clone();
             all_chunks.push(0);
-            self.latest.remove(&placement_key).map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-            })?;
+            self.latest
+                .remove(&placement_key)
+                .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Write)
+                .map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+                })?;
             remove_bounded(
+                &self.failures,
                 &self.db,
                 &self.lsm_index,
                 &all_chunks,
@@ -162,6 +177,7 @@ impl RuntimeStateStore {
                 &mut check,
             )?;
             remove_bounded(
+                &self.failures,
                 &self.db,
                 &self.checkpoint_chunks,
                 &all_chunks,
@@ -197,9 +213,12 @@ impl RuntimeStateStore {
                 key.extend_from_slice(&offset.to_be_bytes());
                 let mut batch = self.db.batch();
                 batch.insert(&self.checkpoint_chunks, key, &buffer[..size]);
-                batch.commit().map_err(|cause| {
-                    Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-                })?;
+                batch
+                    .commit()
+                    .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Write)
+                    .map_err(|cause| {
+                        Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+                    })?;
                 offset = offset
                     .checked_add(u64::try_from(size).verified("bounded chunk fits"))
                     .ok_or(RuntimePersistenceError::InvalidCheckpointChunks)?;
@@ -218,9 +237,12 @@ impl RuntimeStateStore {
                 placement_key,
             );
             batch.insert(&self.restore_staging, receipt_key, encoded.to_vec());
-            batch.commit().map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-            })?;
+            batch
+                .commit()
+                .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Write)
+                .map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+                })?;
             // The admitted footprint is exactly the keys and values written above.
             self.restore_staging_usage.keep(staged);
             Ok(())
@@ -239,6 +261,7 @@ impl RuntimeStateStore {
         for whole in [&self.restore_staging, &self.latest] {
             if whole
                 .contains_key(placement_key)
+                .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
                 .change_context(RuntimePersistenceError::ReadValue)?
             {
                 return Ok(true);
@@ -250,6 +273,11 @@ impl RuntimeStateStore {
             if let Some(entry) = prefixed.prefix(&entries).next() {
                 entry
                     .key()
+                    .stop_on_failure(
+                        &self.failures,
+                        RUNTIME_STATE,
+                        LocalDatabaseOperation::Iterate,
+                    )
                     .change_context(RuntimePersistenceError::ReadValue)?;
                 return Ok(true);
             }
@@ -269,9 +297,16 @@ impl RuntimeStateStore {
         let namespace = StateNamespace::Restored(authority.generation);
         for item in view.prefix(&self.restore_staging, namespace.prefix(domain)) {
             check()?;
-            let (key, raw) = item.into_inner().map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-            })?;
+            let (key, raw) = item
+                .into_inner()
+                .stop_on_failure(
+                    &self.failures,
+                    RUNTIME_STATE,
+                    LocalDatabaseOperation::Iterate,
+                )
+                .map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+                })?;
             if raw.len() > RESTORE_STATE_CHUNK_BYTES {
                 return Err(Report::new(
                     RuntimePersistenceError::CheckpointPlacementTooLarge,
@@ -294,9 +329,12 @@ impl RuntimeStateStore {
                 ));
             }
             let placement_key = key;
-            let Some(raw) = view.get(&self.latest, &placement_key).map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-            })?
+            let Some(raw) = view
+                .get(&self.latest, &placement_key)
+                .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+                .map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+                })?
             else {
                 return Err(Report::new(
                     RuntimePersistenceError::InvalidCheckpointChunks,
@@ -309,6 +347,7 @@ impl RuntimeStateStore {
                 ));
             }
             visit_chunks(
+                &self.failures,
                 &view,
                 &self.checkpoint_chunks,
                 &placement_key,
@@ -327,9 +366,15 @@ impl RuntimeStateStore {
         let mut headers = 0_u64;
         for item in view.prefix(&self.latest, namespace.prefix(domain)) {
             check()?;
-            item.key().map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-            })?;
+            item.key()
+                .stop_on_failure(
+                    &self.failures,
+                    RUNTIME_STATE,
+                    LocalDatabaseOperation::Iterate,
+                )
+                .map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+                })?;
             headers = headers
                 .checked_add(1)
                 .ok_or(RuntimePersistenceError::ReadValue)?;
@@ -370,9 +415,16 @@ impl RuntimeStateStore {
                 }
                 _ => {
                     self.validate_restore_inventory(domain, authority, expected, &mut check)?;
-                    self.db.persist(PersistMode::SyncAll).map_err(|cause| {
-                        Report::new(cause).change_context(RuntimePersistenceError::Synchronize)
-                    })?;
+                    self.db
+                        .persist(PersistMode::SyncAll)
+                        .stop_on_failure(
+                            &self.failures,
+                            RUNTIME_STATE,
+                            LocalDatabaseOperation::Sync,
+                        )
+                        .map_err(|cause| {
+                            Report::new(cause).change_context(RuntimePersistenceError::Synchronize)
+                        })?;
                     check()?;
                     let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&RestorePublication {
                         authority: authority.clone(),
@@ -385,16 +437,26 @@ impl RuntimeStateStore {
                         domain.as_str().as_bytes(),
                         encoded.to_vec(),
                     );
-                    batch.commit().map_err(|cause| {
-                        Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-                    })?;
+                    batch
+                        .commit()
+                        .stop_on_failure(
+                            &self.failures,
+                            RUNTIME_STATE,
+                            LocalDatabaseOperation::Write,
+                        )
+                        .map_err(|cause| {
+                            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+                        })?;
                 }
             }
             // A cancellation or failure after pointer commit leaves START closed. Retry makes
             // that same publication durable before any handle can attach to it.
-            self.db.persist(PersistMode::SyncAll).map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::Synchronize)
-            })?;
+            self.db
+                .persist(PersistMode::SyncAll)
+                .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Sync)
+                .map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::Synchronize)
+                })?;
             check()?;
             self.clean_published_restore(domain, authority.generation, &mut check)
         });
@@ -412,6 +474,7 @@ impl RuntimeStateStore {
         let prefix = domain_prefix(domain);
         for keyspace in [&self.latest, &self.lsm_index, &self.checkpoint_chunks] {
             remove_bounded(
+                &self.failures,
                 &self.db,
                 keyspace,
                 &prefix,
@@ -423,6 +486,7 @@ impl RuntimeStateStore {
             )?;
         }
         remove_bounded(
+            &self.failures,
             &self.db,
             &self.restore_staging,
             &prefix,
@@ -454,7 +518,8 @@ impl RuntimeStateStore {
         cancellation: &nervix_execution::Cancellation,
     ) -> error_stack::Result<Option<u64>, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace = active_namespace(&view, &self.restore_publications, domain)?;
+        let namespace =
+            active_namespace(&self.failures, &view, &self.restore_publications, domain)?;
         let mut largest = None;
         for placement in placements {
             cancellation
@@ -469,6 +534,11 @@ impl RuntimeStateStore {
             };
             let raw_bytes = item
                 .size()
+                .stop_on_failure(
+                    &self.failures,
+                    RUNTIME_STATE,
+                    LocalDatabaseOperation::Iterate,
+                )
                 .change_context(RuntimePersistenceError::ReadValue)?;
             let (_, stored) = physical_placement(&key)?;
             let checkpoint = checkpoint_reader::ListedCheckpoint::new(
@@ -478,6 +548,7 @@ impl RuntimeStateStore {
                 self.checkpoint_chunks.clone(),
                 key,
                 raw_bytes,
+                self.failures.clone(),
             );
             let bytes = checkpoint.stored_bytes()?;
             largest = largest.max(Some(bytes));
@@ -493,7 +564,8 @@ impl RuntimeStateStore {
         kinds: &[RuntimeStateKind],
     ) -> error_stack::Result<BackupCheckpointView, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace = active_namespace(&view, &self.restore_publications, domain)?;
+        let namespace =
+            active_namespace(&self.failures, &view, &self.restore_publications, domain)?;
         let mut checkpoints = Vec::new();
         let prefix = namespace.prefix(domain);
         // Both iterators traverse the same immutable view in key order. The first requests only
@@ -502,17 +574,31 @@ impl RuntimeStateStore {
             .prefix(&self.latest, &prefix)
             .zip(view.prefix(&self.latest, &prefix))
         {
-            let key = key_item.key().map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-            })?;
+            let key = key_item
+                .key()
+                .stop_on_failure(
+                    &self.failures,
+                    RUNTIME_STATE,
+                    LocalDatabaseOperation::Iterate,
+                )
+                .map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+                })?;
             let (_, stored) = physical_placement(&key)?;
             // The runtime supplies the fixed backup selection of at most six kinds.
             if !kinds.contains(&stored.state.kind()) {
                 continue;
             }
-            let raw_bytes = size_item.size().map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-            })?;
+            let raw_bytes = size_item
+                .size()
+                .stop_on_failure(
+                    &self.failures,
+                    RUNTIME_STATE,
+                    LocalDatabaseOperation::Iterate,
+                )
+                .map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+                })?;
             checkpoints.push(checkpoint_reader::ListedCheckpoint::new(
                 stored,
                 view.clone(),
@@ -520,6 +606,7 @@ impl RuntimeStateStore {
                 self.checkpoint_chunks.clone(),
                 key.to_vec(),
                 raw_bytes,
+                self.failures.clone(),
             ));
         }
         Ok(BackupCheckpointView { checkpoints })
@@ -746,6 +833,7 @@ mod tests {
             Database::builder(path).open().assured("database opens"),
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .assured("state store opens")
     }
@@ -896,6 +984,7 @@ mod tests {
             .assured("previous guest exists");
         assert_eq!(
             read_checkpoint(
+                &store.failures,
                 &previous,
                 &store.checkpoint_chunks,
                 &StateNamespace::Initial
@@ -1001,6 +1090,7 @@ mod tests {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .assured("runtime state store opens");
         let domain = DomainName::parse("orders").assured("test domain is valid");
@@ -1165,8 +1255,12 @@ mod tests {
             b"previous"
         );
         let result = store.publish_restored_state(&domain, &authority, expected, || {
-            if active_namespace(&store.db.snapshot(), &store.restore_publications, &domain)?
-                == StateNamespace::Restored(authority.generation)
+            if active_namespace(
+                &store.failures,
+                &store.db.snapshot(),
+                &store.restore_publications,
+                &domain,
+            )? == StateNamespace::Restored(authority.generation)
             {
                 return Err(Report::new(RuntimePersistenceError::Cancelled));
             }
@@ -1201,6 +1295,7 @@ mod tests {
             .assured("prior checkpoint exists");
         assert_eq!(
             read_checkpoint(
+                &store.failures,
                 &previous,
                 &store.checkpoint_chunks,
                 &StateNamespace::Initial
@@ -1663,6 +1758,7 @@ mod tests {
                     .assured("database opens"),
                 Executor::default(),
                 RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
             );
             let Err(error) = result else {
                 panic!("a damaged current format marker must fail to open");

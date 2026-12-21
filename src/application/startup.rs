@@ -15,18 +15,22 @@
 use std::path::{Path, PathBuf};
 
 use error_stack::{Report, ResultExt};
-use fjall::Database;
+use fjall::{Database, PersistMode};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{Consensus, ConsensusSettings};
 use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{HandlerRegistrationError, Transport};
+use nervix_models::{LocalDatabaseFailures, LocalDatabaseOperation, LocalDatabaseStore};
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_recovery::Discarded as _;
 use thiserror::Error;
 
 use super::{Application, Args, NodeIdentity, NodeSettings, error, error::AppError};
 use crate::{
-    ConfiguredFaultInjection, cluster, registry::Registry, resource::ResourceStore,
+    ConfiguredFaultInjection, cluster,
+    local_database::{self, LocalDatabaseResultExt as _},
+    registry::Registry,
+    resource::ResourceStore,
     runtime::Runtime,
 };
 
@@ -76,10 +80,13 @@ impl ApplicationStartup {
         db_path.join(CONSENSUS_DATABASE_DIRECTORY)
     }
 
+    /// Opens and recovers the node database, whose genuine failures, its background work's
+    /// included, `failures` reports.
     pub(in crate::application) async fn open_node_database(
         path: PathBuf,
         executor: &Executor,
         capacity: nervix_models::DatabaseCapabilities,
+        failures: LocalDatabaseFailures,
     ) -> Result<Database, Report<AppError>> {
         let reservation = executor
             .reserve(MemoryClass::Management, STORAGE_JOB_RESERVATION_BYTES)
@@ -99,7 +106,13 @@ impl ApplicationStartup {
                         usize::try_from(capacity.max_open_files.get())
                             .assured("validated open-file limits fit this platform"),
                     ))
+                    .with_poison_listener(local_database::poison_listener(failures.clone()))
                     .open()
+                    .stop_on_failure(
+                        &failures,
+                        LocalDatabaseStore::Engine,
+                        LocalDatabaseOperation::Open,
+                    )
                     .change_context(NodeDatabaseOpenError::Open)?;
                 if db
                     .list_keyspace_names()
@@ -183,6 +196,27 @@ impl ApplicationStartup {
         if let Err(error) = Self::close_stores(&executor, move || drop(self)).await {
             error!(error = ?error, "failed to close the stores of a node that did not start");
         }
+    }
+
+    /// Closes the node database once every other owner of it has let go, on the blocking job
+    /// [`Self::close_stores`] runs. The storage engine syncs its journal as it closes but reports
+    /// nothing when that fails, so the node syncs it first: a failure stops the node rather than
+    /// vanishing into the close.
+    pub(in crate::application) fn close_node_database(
+        db: Database,
+        failures: &LocalDatabaseFailures,
+    ) {
+        db.persist(PersistMode::SyncAll)
+            .stop_on_failure(
+                failures,
+                LocalDatabaseStore::Engine,
+                LocalDatabaseOperation::Close,
+            )
+            .discarded(
+                "a genuine failure of the sync stopped the node as it was reported, and the \
+                 database still closes for a process that outlives the report",
+            );
+        drop(db);
     }
 
     /// Drop `stores`, which own the node's databases, on the blocking runtime. Closing a
@@ -433,16 +467,23 @@ mod tests {
         }
     }
 
+    /// A database that cannot open stops the node, which the open reports with its store and
+    /// operation, and the startup still fails with the storage engine's typed cause.
     #[nervix_primitives::test]
-    async fn opening_the_node_database_retains_the_typed_storage_cause() {
+    async fn opening_the_node_database_reports_its_failure_and_retains_the_typed_cause() {
         use meticulous::{OptionExt as _, ResultExt as _};
+        use nervix_models::{
+            LocalDatabase, LocalDatabaseFault, LocalDatabaseOperation, LocalDatabaseStore,
+        };
         let file = tempfile::NamedTempFile::new().assured("the fixture can create a file");
         let executor = Executor::default();
+        let recorded = crate::local_database::testing::RecordedFailures::new();
         let failure = ApplicationStartup::open_node_database(
             file.path().to_path_buf(),
             &executor,
             nervix_models::DatabaseSettings::<nervix_models::NodeDatabase>::default()
                 .capabilities(None),
+            recorded.handle(LocalDatabase::Node),
         )
         .await
         .err()
@@ -452,6 +493,39 @@ mod tests {
             crate::application::error::AppError::OpenRegistry
         ));
         assert!(failure.contains::<fjall::Error>());
+        let [reported] = recorded.failures()[..] else {
+            panic!("the open reports one failure: {:?}", recorded.failures());
+        };
+        assert_eq!(reported.database, LocalDatabase::Node);
+        assert_eq!(reported.store, LocalDatabaseStore::Engine);
+        assert_eq!(reported.operation, LocalDatabaseOperation::Open);
+        assert!(
+            matches!(reported.fault, LocalDatabaseFault::Io { .. }),
+            "the operating system refused the open: {reported}"
+        );
+    }
+
+    /// A close whose sync fails stops the node: the storage engine's own close would only log it.
+    #[test]
+    fn closing_the_node_database_reports_a_failed_sync() {
+        use meticulous::ResultExt as _;
+        use nervix_models::{LocalDatabase, LocalDatabaseOperation, LocalDatabaseStore};
+        let directory = tempfile::tempdir().assured("the fixture can create a directory");
+        let db = Database::builder(directory.path())
+            .open()
+            .assured("a new directory opens as a database");
+        let recorded = crate::local_database::testing::RecordedFailures::new();
+        recorded.fail_next(
+            LocalDatabase::Node,
+            LocalDatabaseStore::Engine,
+            LocalDatabaseOperation::Close,
+        );
+        ApplicationStartup::close_node_database(db, &recorded.handle(LocalDatabase::Node));
+        let [reported] = recorded.failures()[..] else {
+            panic!("the close reports one failure: {:?}", recorded.failures());
+        };
+        assert_eq!(reported.store, LocalDatabaseStore::Engine);
+        assert_eq!(reported.operation, LocalDatabaseOperation::Close);
     }
 
     /// One node whose listeners all take ephemeral ports, with its storage in a temporary

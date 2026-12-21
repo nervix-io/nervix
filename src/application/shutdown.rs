@@ -423,8 +423,10 @@ impl ShutdownCoordinator {
         }
     }
 
-    pub(in crate::application) fn require_immediate_fatal_exit(&self, cause: FatalCause) {
-        self.inner.fatal.record(cause, FatalAction::Immediate);
+    /// Requires the process to exit at once for `cause`. Returns whether `cause` is the node's
+    /// first fatal failure.
+    pub(in crate::application) fn require_immediate_fatal_exit(&self, cause: FatalCause) -> bool {
+        self.inner.fatal.record(cause, FatalAction::Immediate)
     }
 
     /// Starts shutdown exactly once. Every later request observes that same request, so none can

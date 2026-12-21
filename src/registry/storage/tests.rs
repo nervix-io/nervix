@@ -193,7 +193,11 @@ fn open_fails_when_persisted_state_is_invalid() {
     let db = Database::builder(&path)
         .open()
         .expect("database should open");
-    let storage = ModelStorage::from_database(db).expect("storage should open");
+    let storage = ModelStorage::from_database(
+        db,
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
+    )
+    .expect("storage should open");
     let domain = DomainName::parse("default").expect("valid domain");
     let schema = schema("event_schema");
     let wire_schema = wire_schema("event_wire");
@@ -1406,5 +1410,69 @@ fn a_drop_of_a_parametrizer_a_relay_still_names_is_refused_and_succeeds_once_not
         .active_graph(&domain)
         .expect("the graph keeps its schemas");
     assert_eq!(graph.node_count(), 2);
+    let _ = fs::remove_dir_all(path);
+}
+
+/// The registry's storage reports a read or write its database fails, with the registry as the
+/// store, and a Model that is simply absent is an answer rather than a failure.
+#[test]
+fn a_failed_registry_read_or_write_is_reported_and_an_absent_model_is_not() {
+    use nervix_models::{LocalDatabase, LocalDatabaseOperation, LocalDatabaseStore};
+
+    let path = temp_db_path();
+    let db = Database::builder(&path)
+        .open()
+        .expect("database should open");
+    let recorded = crate::local_database::testing::RecordedFailures::new();
+    let storage = ModelStorage::from_database(db, recorded.handle(LocalDatabase::Node))
+        .expect("storage should open");
+    let domain = DomainName::parse("default").expect("valid domain");
+    let schema = schema("event_schema");
+
+    assert!(
+        storage
+            .get(&domain, schema.kind(), schema.name())
+            .expect("an absent Model is an ordinary read")
+            .is_none()
+    );
+    assert_eq!(recorded.failures(), []);
+
+    recorded.fail_next(
+        LocalDatabase::Node,
+        LocalDatabaseStore::Registry,
+        LocalDatabaseOperation::Write,
+    );
+    let failed_write = storage
+        .put(&domain, schema.kind(), &schema.name(), &schema)
+        .expect_err("the failed write fails the put");
+    assert!(matches!(
+        failed_write.current_context(),
+        RegistryError::WriteValue
+    ));
+    recorded.fail_next(
+        LocalDatabase::Node,
+        LocalDatabaseStore::Registry,
+        LocalDatabaseOperation::Read,
+    );
+    let failed_read = storage
+        .get(&domain, schema.kind(), schema.name())
+        .expect_err("the failed read fails the get");
+    assert!(matches!(
+        failed_read.current_context(),
+        RegistryError::ReadValue
+    ));
+
+    let reported = recorded
+        .failures()
+        .into_iter()
+        .map(|failure| (failure.store, failure.operation))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reported,
+        [
+            (LocalDatabaseStore::Registry, LocalDatabaseOperation::Write),
+            (LocalDatabaseStore::Registry, LocalDatabaseOperation::Read),
+        ]
+    );
     let _ = fs::remove_dir_all(path);
 }

@@ -221,6 +221,12 @@ mod listener_capacity;
 mod listener_input;
 mod listener_io;
 mod listener_settings;
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+mod local_database_testing;
+mod local_databases;
 mod partition_topology;
 pub use listener_settings::{ListenerOverrides, ListenerSettings, ListenerSettingsError};
 mod node_rule_observation;
@@ -600,14 +606,21 @@ impl Application {
             "starting nervix server"
         );
 
+        // The first genuine failure of either local database stops this node at once.
+        let local_databases = local_databases::LocalDatabaseHandles::of(&shutdown_coordinator);
         let db = ApplicationStartup::open_node_database(
             db_path.clone(),
             &executor,
             capabilities.node_database,
+            local_databases.node.clone(),
         )
         .await?;
         let registry = Arc::new(
-            match Registry::from_database(db.clone(), Some(db_path.as_path())) {
+            match Registry::from_database(
+                db.clone(),
+                Some(db_path.as_path()),
+                local_databases.node.clone(),
+            ) {
                 Ok(registry) => registry,
                 Err(err) => {
                     error!(db_path = db_path.display().to_string(), error = %format_args!("{err:#}"), "failed to open registry");
@@ -622,6 +635,7 @@ impl Application {
                     outward_tls: outward_tls.clone(),
                     dns: Some(dns.clone()),
                     db: Some(db.clone()),
+                    database_failures: local_databases.node.clone(),
                     restore_staging_max_bytes,
                     fault_injection: fault_injection.clone(),
                     temp_dir: temp_dir.clone(),
@@ -723,6 +737,7 @@ impl Application {
             raft_retention,
             operations: settings.consensus_operations,
             database: capabilities.consensus_database,
+            database_failures: local_databases.consensus.clone(),
             largest_membership: cluster::largest_membership(&fault_injection),
         };
         let consensus_result = startup.open_consensus(consensus_settings).await;
@@ -1030,6 +1045,23 @@ impl Application {
                     biased;
                     _ = test_shutdown.cancelled() => {},
                     _ = fatal_shutdown_testing::report_immediate_failure() => {},
+                }
+            }));
+        }
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        if std::env::var_os("NERVIX_TEST_LOCAL_DATABASE_BACKGROUND_TRIGGER").is_some() {
+            let test_shutdown = shutdown.clone();
+            let test_db = db.clone();
+            background_tasks.push(nervix_primitives::task::spawn(async move {
+                nervix_primitives::select! {
+                    biased;
+                    _ = test_shutdown.cancelled() => {},
+                    broken = local_database_testing::fail_background_work(test_db) => {
+                        broken.assured("the test process breaks a flush of its node database");
+                    },
                 }
             }));
         }
@@ -2902,6 +2934,7 @@ impl Application {
         let stopping_fault_injection = fault_injection.clone();
         #[cfg(feature = "testing")]
         let stopping_node = consensus.proposer().local_node_id().clone();
+        let node_database_failures = local_databases.node.clone();
         let database_owner_outcome = ApplicationStartup::close_stores(&executor, move || {
             drop(service);
             drop(runtime);
@@ -2910,7 +2943,7 @@ impl Application {
             drop(interconnect);
             #[cfg(feature = "testing")]
             stopping_fault_injection.flush_node_database_if_armed(&stopping_node, &db);
-            drop(db);
+            ApplicationStartup::close_node_database(db, &node_database_failures);
         })
         .await;
         if let Err(error) = &database_owner_outcome {

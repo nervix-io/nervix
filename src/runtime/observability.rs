@@ -1400,6 +1400,7 @@ mod tests {
                 db,
                 Executor::default(),
                 RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
             )
             .expect("state store should open");
             let metrics = RuntimeMetrics::default();
@@ -1471,6 +1472,7 @@ mod tests {
             db.clone(),
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         let persisted_metrics = RuntimeMetrics::default();
@@ -1631,6 +1633,7 @@ mod tests {
             db.clone(),
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         let persisted_metrics = RuntimeMetrics::default();

@@ -88,9 +88,15 @@ pub(in super::super) fn segmented_replacement_reclaims_incomplete_revisions_in_e
             3
         );
         assert_eq!(
-            read_checkpoint(&reader, &store.checkpoint_chunks, &key, &header)
-                .assured("the retained reader has the preceding complete revision")
-                .payload,
+            read_checkpoint(
+                &store.failures,
+                &reader,
+                &store.checkpoint_chunks,
+                &key,
+                &header,
+            )
+            .assured("the retained reader has the preceding complete revision")
+            .payload,
             previous
         );
         assert_eq!(

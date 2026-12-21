@@ -84,7 +84,7 @@ Bolero obligation, and none of those discharges a suite.
 | `label-probe.sh` | The [label probe](#the-label-probe) of the restart, recovery and follower-partition scenarios: its owners, edits, reads through every node and verdict |
 | `node-faults.sh`, `network-faults.sh`, `link-degradation.sh`, `link-ping-helper.sh`, `link-rate-helper.sh` | The fault primitives: process faults through Pumba and Docker, and one netem effect on a container's egress toward chosen addresses; partition plans, rules, effect matrices, preflight and healing; link degradation and its ICMP and transfer probes |
 | `mixed-plan.sh`, `mixed-plan.jq` | Seeded plan generation, plan validation and default coverage |
-| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, outward TLS, node-settings and diagnostic evidence |
+| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, database-failure, outward TLS, node-settings and diagnostic evidence |
 | `cluster-status-units.jq`, `ingestor-units.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, and the units `DESCRIBE INGESTOR` reports, with their nodes, readiness and transient errors, as the [repartition](#repartition) scenario and its verifier read them |
 | `state-inspection.sh`, `state-inspection-observation.jq` | The stateful scenario's [state inspection](#state-inspection-during-failover): the statement families it reads, its batches, its four read phases and the observation each typed answer becomes |
 | `burst-load.sh`, `negative-outcomes.sh`, `message-errors.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh`, `expected-pairs.sh` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome and message-error counters, the error-event observers that run inside containers of the image, the expected failure of a red run, and the expected pairs of a correlation |
@@ -99,7 +99,7 @@ Bolero obligation, and none of those discharges a suite.
 | `sessions.sh` | The sessions in which a controller starts its runs and its verifier self-check, and the end of what such a session leaves |
 | `cleanup.sh` | Removal of one run's labeled resources, with optional evidence capture |
 | `suite.sh`, `suites.json`, `suite-report.jq` | The suites: catalog, shard budgets, runs, verdict records, summaries and suite cleanup |
-| `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash and the [node-settings](#node-setting-changes) overlay |
+| `compose.yaml`, `compose.diagnostic.yaml`, `compose.outward-tls.yaml`, `compose.node-settings.yaml`, `compose.database-failure.yaml`, `compose.consensus-failure.yaml` | The deployment, its diagnostic overlay, the outward TLS overlay of a three-node leader crash, the [node-settings](#node-setting-changes) overlay and the two [database-failure](#database-failure) overlays |
 | `node-launch.sh` | The launcher a node-settings run starts every node through, which applies the settings the controller chose for that node's next process |
 | `compose.fresh-cluster.yaml`, `compose.fresh-cluster.diagnostic.yaml` | The second cluster that a [fresh-cluster restore](#restore-into-a-fresh-cluster) starts, and its diagnostic overlay |
 | `fixtures/` | The Plexus graphs, record generators, the WASM guest, the ONNX model and an explicit mixed plan |
@@ -341,6 +341,7 @@ half of the range. The manifest records the subnet, the dynamic range and the no
 | `tls-probe` | Python | The three-node [leader crash](#crash-scenarios)'s disposable TLS probes of the web console's HTTPS listeners |
 | `postgres` | PostgreSQL | The [lifetimes](#lifetimes) scenario's database, with its data on a tmpfs |
 | `observer` | Alpine | The independent listener observer |
+| `volume-holder` | Alpine | The [database-failure](#database-failure) scenario's holder of the tmpfs volume it isolates one of `nervix-3`'s databases on: it keeps the volume mounted while the node exits and restarts, and the run fills and empties the volume through it |
 | `clock-observer` | Nervix | One domain-clock observer per node |
 | `events-observer` | Nervix | One [error-event observer](#error-events) per node |
 
@@ -378,7 +379,8 @@ Each node also has these container settings:
 - `stop_grace_period: 720s`: the node's ten-minute default shutdown timeout and two more minutes for
   its save and teardown, so Docker does not kill a node partway through a normal shutdown
 - the `local` log driver, with two files of 2 MiB
-- one named volume at `/var/lib/nervix`
+- one named volume at `/var/lib/nervix`; a [database-failure](#database-failure) run also mounts
+  `nervix-3`'s database directory and the databases inside it on volumes of their own
 - `RUST_LOG=nervix=info`
 
 The scenarios change only ordinary settings, and they read the deployed values back from Docker
@@ -389,7 +391,7 @@ inspection where a verdict depends on them:
 | Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `--fault owner-pause` and other `--fault voter-pause` deployments outside `domain-time`; 1 second for the one refused process of `prerequisite-refusal` |
 | Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `--fault owner-pause` and `--fault voter-pause` |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
-| State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful` and `lifetimes`; one replica for `restore-fault` and `restore-volume` |
+| State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful`, `database-failure` and `lifetimes`; one replica for `restore-fault` and `restore-volume` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
 | Interconnect relay receive bound | The executor's encoded relay limit | 8,192 bytes, node by node, for `capability-roll` |
 
@@ -668,7 +670,8 @@ load](#burst-loads) declares no interval, so it has no pacing verdict.
 ### Common Rules
 
 **Faults.** Every fault comes from a digest-pinned Pumba container, or from Docker itself for an
-explicit start.
+explicit start or for a [storage fault](#storage-faults), which a Docker exec in the run's own
+volume-holder container writes.
 
 **Targets.**
 
@@ -724,6 +727,25 @@ every kind of exit, including `--keep` and an interrupted run.
 - **Restart.** Compose disables automatic restarts. The controller starts the same container ID
   explicitly and verifies its original image, named volume and address. It checks the final process
   start time against that explicit start, so a second crash cannot pass for recovery.
+
+### Storage Faults
+
+The [database-failure](#database-failure) scenario isolates one local database of `nervix-3` on a
+size-limited tmpfs volume of its own, which the run-owned `volume-holder` container keeps mounted.
+Docker discards a tmpfs volume once no container uses it, so without the holder the database would
+not survive the node's exit; with it, the database survives the exit and the restart as a disk
+volume does across a process exit. A power loss of the host is outside the claim.
+
+- **Fill.** A Docker exec in the holder writes one file into the volume with `dd` until the kernel
+  refuses another byte. The fill must end with `No space left on device`, and the holder's
+  filesystem statistics must then report no free block. Only that volume fills: every other node,
+  the other databases of `nervix-3` and its resource store keep their own volumes.
+- **Heal.** A Docker exec removes the file, and the volume must report free blocks again before
+  the run starts the node. A run that ends any other way removes the file in its exit trap, before
+  it starts a stopped node or captures diagnostics.
+- **Proof of effect.** The fill holds until the run heals it. A node that keeps running is observed
+  while the fill holds, and an observation in which the node's durable progress advances on the
+  full volume means the fault did not take effect, which the verdict refuses to judge.
 
 ### Network Faults
 
@@ -990,6 +1012,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `parameter-live` | 3 | None; two `ALTER CLUSTER SET` changes applied live | 1 s | 1,000, 1,800 s |
 | `prerequisite-refusal` | 3 | A graceful stop of a follower, a start with a Raft heartbeat outside the compatibility bound, and its return | 1 s | 1,000, 1,800 s |
 | `stateful` | 1 or 3; one node only with no fault or a cluster restart; `--inspect-state` three nodes with an owner crash | None, or a crash, pause or partition of the state owner, or a cluster restart | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
+| `database-failure` | 3 | The stateful graph on `nervix-3` while its node database volume, or with `--fault consensus-volume` its consensus database volume, is filled; a node that keeps running is observed, then killed as planned | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
 | `repartition` | 3 | A change of the stateful parametrizer's partition count, declared or inherited, then none, or a crash of the node holding the moving keys or of the node claiming them before the change retires; or inherited sources grown one after the other, with a crash of that holder, that claimant or the leader while their counts disagree | 1 s, and `state-load` at 1 s | 1,000, 2,700 s |
 | `endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, or a crash or partition of the endpoint owner, or a cluster restart | 1 s, and HTTP endpoint intake at 250 ms | 1,000, 1,800 s |
 | `binding-endpoints` | 1 or 3; one node only with no fault or a cluster restart | None, graceful owner stop/restart, owner crash/restart, or cluster restart | 1 s, and typed package submissions at 250 ms | 1,000 baseline records plus 400 binding records, 1,800 s |
@@ -3706,6 +3729,89 @@ parametrizer's description after acme returned, before the crash, after the rest
 last step.
 `just test-chaos-returning-branch` checks the option rules, the record generator, the expected
 results and the verdict without Docker.
+
+### Database Failure
+
+`just chaos run database-failure --image IMAGE` reproduces a node that keeps running after one of
+its local databases can no longer write. It runs the [stateful](#stateful) graph, milestone,
+recovery and processor verdicts on three nodes, places the stateful work on `nervix-3`, and replaces
+the stateful fault with a [storage fault](#storage-faults) on `nervix-3`'s own volume. That node is
+the one the deployment isolates, so the scenario takes no `--fault-node`.
+
+- `--fault node-volume`, the default, fills the volume of the node database, where the state owner
+  writes its runtime state checkpoints every second.
+- `--fault consensus-volume` fills the volume of the consensus database instead. While it waits for
+  `nervix-3` to end, and through the stall window, the run commits a resource canary through
+  another node every five seconds, each bounded to five seconds, so `nervix-3` keeps having to
+  append to its Raft log. A voter whose consensus stopped can leave a canary unanswered; only the
+  appends matter. A consensus write that fails may still have reached the log, so the run never
+  treats the failed write as absent: recovery reads the log back.
+
+**The deployment.** `compose.database-failure.yaml` mounts `nervix-3`'s database directory on a
+256 MiB tmpfs volume, with the consensus database and the resource store on ordinary volumes inside
+it; `compose.consensus-failure.yaml` mounts the database directory on an ordinary volume and the
+consensus database on the tmpfs volume. The holder gives the ordinary volumes to the image's user
+before the node starts, because Docker creates a nested mount point as root. A node's database
+volume must hold every resource quota, so for the node volume the bootstrapping node seeds
+`RESOURCE_MAX_ARCHIVE_BYTES` and `RESOURCE_MAX_EXTRACTED_BYTES` of 64 MiB; the fixtures' resources
+are far smaller. `manifest.json` records the volume size and the seeds under `deployment`.
+
+**The fault.** The milestone and the volatile interval run as in the stateful scenario. While the
+load holds, the run reads durable progress, then releases the load as the fault begins and fills the
+volume, so the graph keeps advancing on a database that refuses writes. The first write that needs
+a new page fails. A few writes may still fit the partly written last page of a file, so the failure
+can follow the fill by a few seconds, and those writes are durable.
+
+**The node must end at once.** The run waits 30 seconds for `nervix-3` to end by itself. Its
+checkpoints and Raft appends follow the load and the canaries within seconds, so the bound leaves
+room for a loaded worker. A node that ends must end with status 1 and the report
+`fatal failure requires immediate process exit: cause=local node database`, or
+`cause=local consensus database` for the consensus volume. Its die event without a kill, then the
+explicit start, are the only node lifecycle events the run allows.
+
+**A node still running at the bound is the defect.** The run observes its durable progress for
+20 more seconds, in which 20 records arrive, while the fill holds:
+
+- for the node volume, the stateful source's end, the stateful group's committed offset, the owner
+  of `chaos_counter` and the committed revision of every branch checkpoint, which
+  `SHOW WASM PROCESSOR chaos_counter STATE` reports through another node
+- for the consensus volume, `nervix-3`'s own Raft log and applied indexes and the other nodes' log
+
+It then ends the node with a planned Pumba SIGKILL, proven as a [crash](#process-faults) is, so the
+run still reaches its recovery and verdicts; the kill, its exit 137 and the explicit start are then
+the allowed lifecycle events.
+
+Either way the run reads durable progress again once the node has ended, runs the stateful
+failover checks, holds the outage for `--outage-seconds`, heals the volume, starts the same container
+and requires it to serve. The stateful recovery and every processor verdict then judge the rest: the
+node recovers from what reached its volume, and the graph keeps the stateful delivery semantics.
+
+**No acknowledged save after the failure.** The writes that fit the last page make the moment of the
+fill the wrong boundary, so the run judges acknowledgements against the state that recovery
+restores. The counter verdict requires every guest count after recovery to reach at least its
+branch index, so an input the failed node acknowledged without saving would show as a count below
+its index. On an image that keeps the node alive, the stall window also tells whether the stateful
+group committed input that no checkpoint saved.
+
+**The verdict.** `verify-database-failure.sh` names:
+
+| Symptom | When |
+| --- | --- |
+| `node-kept-running` | `nervix-3` was still running when the 30-second bound expired |
+| `durable-progress-stalled` | While it kept running and owned the work, the source advanced and neither the committed offset nor any committed checkpoint revision did; for the consensus volume, the other nodes' log advanced while `nervix-3`'s log and applied indexes did not, or it no longer reported them |
+| `acknowledged-after-failure` | The committed offset advanced while no committed checkpoint revision did, so acknowledgements outran saves |
+| `fatal-exit-unreported` | The node ended by itself, but not with status 1 or without the report naming its database |
+
+The verdict cannot be judged, and the run fails as an observation failure, when the fill did not
+hold through the stall window, when the source or the other nodes' log did not advance during it,
+or when the node kept making durable progress on the full volume. Work that left the node during
+the window is not judged there. `stateful/database-failure/` keeps the fill and heal, the
+observations, the node log and the planned kill; `stateful/verdict-database-failure.json` keeps the
+verdict, and `results/database-failure-progress.json` the stateful progress with it.
+
+A red run on the image of the base revision records
+`--expect-failure node-kept-running,durable-progress-stalled`; the fix then passes without it. The
+scenario is in no suite.
 
 ### Burst Loads
 

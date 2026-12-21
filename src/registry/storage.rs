@@ -29,8 +29,9 @@ use meticulous::OptionExt;
 use nervix_models::{AlterRelay, DropModel};
 use nervix_models::{
     ClusterSchedule, CreateCodec, CreateEmitter, CreateRelay, CreateSchema, CreateWindowProcessor,
-    DomainName, EmitterPayloadPresentation, FieldName, Model, ModelIndex, ModelKind, ModelName,
-    NodeRef, RelayName, RequestedResourceVersion, SchemaField, TransactionModelTransition,
+    DomainName, EmitterPayloadPresentation, FieldName, LocalDatabaseFailures,
+    LocalDatabaseOperation, LocalDatabaseStore, Model, ModelIndex, ModelKind, ModelName, NodeRef,
+    RelayName, RequestedResourceVersion, SchemaField, TransactionModelTransition,
     UniquelyKindedModel,
 };
 use nervix_primitives::sync::{
@@ -45,16 +46,19 @@ use nervix_vm::{
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::registry::{
-    domain_state::{DomainState, RegistryState, in_node_order},
-    error::RegistryError,
-    graph::ActiveGraph,
-    model_run::AppliedModelRun,
-    mutation::{
-        PlannedMutations, RegistryMutation, RegistryPersistMutation, TransactionMutationPreflight,
-        classify_quiesce,
+use crate::{
+    local_database::LocalDatabaseResultExt as _,
+    registry::{
+        domain_state::{DomainState, RegistryState, in_node_order},
+        error::RegistryError,
+        graph::ActiveGraph,
+        model_run::AppliedModelRun,
+        mutation::{
+            PlannedMutations, RegistryMutation, RegistryPersistMutation,
+            TransactionMutationPreflight, classify_quiesce,
+        },
+        placement::PlacementPlan,
     },
-    placement::PlacementPlan,
 };
 
 /// Why applying one alteration of a batch discards its outcome.
@@ -110,14 +114,21 @@ impl Registry {
         let db = Database::builder(path)
             .open()
             .change_context(RegistryError::OpenDatabase)?;
-        Self::from_database(db, Some(path))
+        Self::from_database(
+            db,
+            Some(path),
+            LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
+        )
     }
 
+    /// The registry the node database `db` stores, whose genuine failures `failures` reports.
     pub(crate) fn from_database(
         db: Database,
         path: Option<&Path>,
+        failures: LocalDatabaseFailures,
     ) -> Result<Self, Report<RegistryError>> {
-        let storage = ModelStorage::from_database(db).change_context(RegistryError::OpenStorage)?;
+        let storage =
+            ModelStorage::from_database(db, failures).change_context(RegistryError::OpenStorage)?;
         let stored = storage
             .list_all_models()
             .change_context(RegistryError::LoadStoredModels)?;
@@ -962,9 +973,14 @@ fn log_registry_state(message: &str, state: &RegistryState) {
     }
 }
 
+/// The store a failure of the registry's storage names.
+const REGISTRY: LocalDatabaseStore = LocalDatabaseStore::Registry;
+
 struct ModelStorage {
     db: Database,
     index: Keyspace,
+    /// Reports the database's genuine failures, which stop the node, as each call meets one.
+    failures: LocalDatabaseFailures,
 }
 
 /// The output schema of a window route is read only when an omitted type needs it.
@@ -1032,6 +1048,7 @@ impl ModelStorage {
         let key = encode_key(domain, M::KIND, identifier)?;
         let Some(raw) = snapshot
             .get(&self.index, key)
+            .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Read)
             .change_context(RegistryError::ReadValue)?
         else {
             return Ok(None);
@@ -1049,12 +1066,20 @@ impl ModelStorage {
         Ok(Some(model))
     }
 
-    fn from_database(db: Database) -> Result<Self, Report<RegistryError>> {
+    fn from_database(
+        db: Database,
+        failures: LocalDatabaseFailures,
+    ) -> Result<Self, Report<RegistryError>> {
         let index = db
             .keyspace("models", keyspace_options)
+            .stop_on_failure(&failures, REGISTRY, LocalDatabaseOperation::Open)
             .change_context(RegistryError::OpenKeyspace)?;
 
-        Ok(Self { db, index })
+        Ok(Self {
+            db,
+            index,
+            failures,
+        })
     }
 
     #[cfg(test)]
@@ -1070,6 +1095,7 @@ impl ModelStorage {
         if self
             .index
             .get(key.clone())
+            .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Read)
             .change_context(RegistryError::ReadValue)?
             .is_some()
         {
@@ -1088,6 +1114,7 @@ impl ModelStorage {
 
         self.index
             .insert(key, value)
+            .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Write)
             .change_context(RegistryError::WriteValue)
     }
 
@@ -1123,7 +1150,10 @@ impl ModelStorage {
         for key in encoded_drops {
             batch.remove(&self.index, key);
         }
-        batch.commit().change_context(RegistryError::WriteValue)
+        batch
+            .commit()
+            .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Write)
+            .change_context(RegistryError::WriteValue)
     }
 
     fn get(
@@ -1137,6 +1167,7 @@ impl ModelStorage {
         let Some(raw) = self
             .index
             .get(key)
+            .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Read)
             .change_context(RegistryError::ReadValue)?
         else {
             return Ok(None);
@@ -1154,6 +1185,7 @@ impl ModelStorage {
         let key = encode_key(domain, kind, identifier.into())?;
         self.index
             .contains_key(key)
+            .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Read)
             .change_context(RegistryError::ReadValue)
     }
 
@@ -1210,6 +1242,7 @@ impl ModelStorage {
         for guard in self.index.iter() {
             let (raw_key, raw_value) = guard
                 .into_inner()
+                .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Iterate)
                 .change_context(RegistryError::ReadValue)?;
 
             let StoredModelKey {

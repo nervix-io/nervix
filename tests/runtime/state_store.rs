@@ -55,6 +55,7 @@ fn ownership_handoff_preparation_retains_exact_coordination_identity_across_reop
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         store
@@ -69,6 +70,7 @@ fn ownership_handoff_preparation_retains_exact_coordination_identity_across_reop
         db,
         Executor::default(),
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
     )
     .expect("state store should reopen");
     let preparations = store
@@ -186,6 +188,7 @@ fn forced_recovery_preparation_survives_reopen_and_activation_is_idempotent() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         store
@@ -212,6 +215,7 @@ fn forced_recovery_preparation_survives_reopen_and_activation_is_idempotent() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let activated = store
@@ -252,6 +256,7 @@ fn forced_recovery_preparation_survives_reopen_and_activation_is_idempotent() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let activated = store
@@ -315,6 +320,7 @@ fn forced_recovery_preserves_checkpoint_after_incarnation_change() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         store
@@ -341,6 +347,7 @@ fn forced_recovery_preserves_checkpoint_after_incarnation_change() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let activated = store
@@ -381,6 +388,7 @@ fn forced_recovery_preserves_checkpoint_after_incarnation_change() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let transition = ForcedRuntimeStateRecoveryTransition {
@@ -447,6 +455,7 @@ fn forced_recovery_preserves_checkpoint_after_fingerprint_change() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         store
@@ -473,6 +482,7 @@ fn forced_recovery_preserves_checkpoint_after_fingerprint_change() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let activated = store
@@ -513,6 +523,7 @@ fn forced_recovery_preserves_checkpoint_after_fingerprint_change() {
             db,
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should reopen");
         let transition = ForcedRuntimeStateRecoveryTransition {
@@ -570,6 +581,20 @@ pub(super) fn open_store(dir: &tempfile::TempDir) -> RuntimeStateStore {
 
 /// Opens a store whose storage work runs on `executor`.
 pub(super) fn open_store_on(dir: &tempfile::TempDir, executor: Executor) -> RuntimeStateStore {
+    open_reporting_store(
+        dir,
+        executor,
+        nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
+    )
+    .expect("state store should open")
+}
+
+/// Opens a store whose genuine database failures `failures` reports.
+pub(super) fn open_reporting_store(
+    dir: &tempfile::TempDir,
+    executor: Executor,
+    failures: nervix_models::LocalDatabaseFailures,
+) -> error_stack::Result<RuntimeStateStore, RuntimePersistenceError> {
     let db = Database::builder(dir.path())
         .open()
         .expect("database should open");
@@ -577,8 +602,132 @@ pub(super) fn open_store_on(dir: &tempfile::TempDir, executor: Executor) -> Runt
         db,
         executor,
         RestoreStagingMaxBytes::default_value(&()).as_u64(),
+        failures,
     )
-    .expect("state store should open")
+}
+
+/// The one failure `recorded` heard, as the store, operation and cause it names.
+fn reported_once(
+    recorded: &crate::local_database::testing::RecordedFailures,
+) -> nervix_models::LocalDatabaseFailure {
+    let failures = recorded.failures();
+    let [failure] = failures[..] else {
+        panic!("the store reports exactly one failure: {failures:?}");
+    };
+    assert_eq!(failure.database, nervix_models::LocalDatabase::Node);
+    assert_eq!(
+        failure.store,
+        nervix_models::LocalDatabaseStore::RuntimeState
+    );
+    failure
+}
+
+/// A checkpoint write the database fails is reported with its store and operation where it
+/// happens, and its caller still gets the write's error: whether it reached the disk is unknown.
+#[test]
+fn a_failed_checkpoint_write_is_reported_where_it_happens() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let recorded = crate::local_database::testing::RecordedFailures::new();
+    let store = open_reporting_store(
+        &dir,
+        Executor::default(),
+        recorded.handle(nervix_models::LocalDatabase::Node),
+    )
+    .expect("state store should open");
+    recorded.fail_next(
+        nervix_models::LocalDatabase::Node,
+        nervix_models::LocalDatabaseStore::RuntimeState,
+        nervix_models::LocalDatabaseOperation::Write,
+    );
+
+    let error = store
+        .persist_latest_snapshot(&wasm_guest_placement("acme", 1), 4, b"state")
+        .expect_err("the failed write fails the checkpoint");
+    assert!(matches!(
+        error.current_context(),
+        RuntimePersistenceError::WriteValue
+    ));
+    let failure = reported_once(&recorded);
+    assert_eq!(
+        failure.operation,
+        nervix_models::LocalDatabaseOperation::Write
+    );
+    assert_eq!(
+        failure.fault,
+        nervix_models::LocalDatabaseFault::Io {
+            kind: std::io::ErrorKind::StorageFull,
+            code: Some(libc::ENOSPC),
+        }
+    );
+}
+
+/// A read that finds no checkpoint is an answer; a read the database fails is a failure.
+#[test]
+fn a_failed_read_is_reported_and_a_missing_checkpoint_is_not() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let recorded = crate::local_database::testing::RecordedFailures::new();
+    let store = open_reporting_store(
+        &dir,
+        Executor::default(),
+        recorded.handle(nervix_models::LocalDatabase::Node),
+    )
+    .expect("state store should open");
+    let placement = wasm_guest_placement("acme", 1);
+    store
+        .persist_latest_snapshot(&placement, 4, b"state")
+        .expect("the checkpoint persists");
+
+    assert!(
+        store
+            .latest_snapshot(&wasm_guest_placement("absent", 1))
+            .expect("a missing checkpoint is an ordinary read")
+            .is_none()
+    );
+    assert_eq!(recorded.failures(), []);
+
+    recorded.fail_next(
+        nervix_models::LocalDatabase::Node,
+        nervix_models::LocalDatabaseStore::RuntimeState,
+        nervix_models::LocalDatabaseOperation::Read,
+    );
+    let error = store
+        .latest_snapshot(&placement)
+        .expect_err("the failed read fails the lookup");
+    assert!(matches!(
+        error.current_context(),
+        RuntimePersistenceError::ReadValue
+    ));
+    assert_eq!(
+        reported_once(&recorded).operation,
+        nervix_models::LocalDatabaseOperation::Read
+    );
+}
+
+/// A store whose database fails as it opens reports the failure before the runtime sees it.
+#[test]
+fn a_failed_open_of_runtime_state_is_reported() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let recorded = crate::local_database::testing::RecordedFailures::new();
+    recorded.fail_next(
+        nervix_models::LocalDatabase::Node,
+        nervix_models::LocalDatabaseStore::RuntimeState,
+        nervix_models::LocalDatabaseOperation::Open,
+    );
+    let error = open_reporting_store(
+        &dir,
+        Executor::default(),
+        recorded.handle(nervix_models::LocalDatabase::Node),
+    )
+    .err()
+    .expect("the failed open fails the store");
+    assert!(matches!(
+        error.current_context(),
+        RuntimePersistenceError::OpenKeyspace
+    ));
+    assert_eq!(
+        reported_once(&recorded).operation,
+        nervix_models::LocalDatabaseOperation::Open
+    );
 }
 
 fn current_identity(

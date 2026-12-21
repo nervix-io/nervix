@@ -128,6 +128,7 @@ pub use cluster_parameters::ClusterParameterPlanningInputs;
 pub use continuation_secret::{
     CONTINUATION_KEY_LEN, CONTINUATION_SECRET_LEN, ContinuationSecret, ContinuationSecretBytes,
 };
+use local_database::LocalDatabaseResultExt as _;
 pub use membership_retry::MembershipRetry;
 pub use node_losses::{LedMembers, NodeLossRefusal, RecordedMember};
 pub use node_records::CommittedNodeObservations;
@@ -142,6 +143,7 @@ mod durable_batch;
 mod leader_catch_up;
 mod leadership;
 mod lease_refusal;
+mod local_database;
 mod membership_admission;
 mod membership_interruption;
 #[cfg(feature = "testing")]
@@ -1236,6 +1238,9 @@ pub struct ConsensusSettings {
     pub raft_retention: RaftRetentionSettings,
     pub operations: RaftOperationSettings,
     pub database: nervix_models::DatabaseCapabilities,
+    /// Reports the consensus database's genuine failures: its open and recovery, its reads, writes
+    /// and syncs, its close and its engine's background work. The node stops at the first one.
+    pub database_failures: nervix_models::LocalDatabaseFailures,
     /// The most members the membership may have.
     pub largest_membership: usize,
 }
@@ -3428,6 +3433,7 @@ impl Consensus {
             path.as_ref().to_path_buf(),
             &settings.executor,
             settings.database,
+            settings.database_failures.clone(),
         )
         .await
         .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
@@ -3437,6 +3443,7 @@ impl Consensus {
             settings.operations,
             settings.raft_retention,
             settings.licensing.clone(),
+            settings.database_failures.clone(),
         )
         .await
         .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
@@ -3453,6 +3460,7 @@ impl Consensus {
             path.as_ref().to_path_buf(),
             &settings.executor,
             settings.database,
+            settings.database_failures.clone(),
         )
         .await
         .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
@@ -3464,16 +3472,20 @@ impl Consensus {
             settings.operations,
             settings.raft_retention,
             settings.licensing.clone(),
+            settings.database_failures.clone(),
         )
         .await
         .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
         Self::from_store(store, settings, test_probe).await
     }
 
+    /// Opens and recovers the consensus database, whose genuine failures, its background work's
+    /// included, `failures` reports.
     async fn open_database(
         path: PathBuf,
         executor: &nervix_execution::Executor,
         capacity: nervix_models::DatabaseCapabilities,
+        failures: nervix_models::LocalDatabaseFailures,
     ) -> io::Result<Database> {
         let reservation = executor
             .reserve(nervix_execution::MemoryClass::Management, 4096)
@@ -3493,7 +3505,13 @@ impl Consensus {
                         usize::try_from(capacity.max_open_files.get())
                             .assured("validated open-file limits fit this platform"),
                     ))
+                    .with_poison_listener(local_database::poison_listener(failures.clone()))
                     .open()
+                    .stop_on_failure(
+                        &failures,
+                        nervix_models::LocalDatabaseStore::Engine,
+                        nervix_models::LocalDatabaseOperation::Open,
+                    )
                     .map_err(io::Error::other)
             })
             .await
@@ -4002,6 +4020,10 @@ impl Consensus {
         );
         self.inner.store.wait_for_idle().await.assured(
             "the live consensus executor owns the ordered worker and its no-op barrier cannot fail",
+        );
+        self.inner.store.sync_before_close().await.discarded(
+            "a genuine failure of the sync stopped the node as the store reported it, and the \
+             store still closes for a process that outlives the report",
         );
         let metrics_task = self.inner.metrics_task.lock().take();
         let retention_task = self.inner.retention_task.lock().take();
@@ -8852,11 +8874,19 @@ struct RaftTransition {
     leader: Option<ClusterNodeName>,
 }
 
+/// The record stored at `key` of `keyspace`, part of `store`. A read that fails reports a genuine
+/// failure through `failures`; an absent key is an ordinary `None`.
 fn read_key<T: durable_batch::StorageDecode>(
     keyspace: &Keyspace,
+    failures: &nervix_models::LocalDatabaseFailures,
+    store: nervix_models::LocalDatabaseStore,
     key: &[u8],
 ) -> io::Result<Option<T>> {
-    let Some(bytes) = keyspace.get(key).map_err(io_error)? else {
+    let Some(bytes) = keyspace
+        .get(key)
+        .stop_on_failure(failures, store, nervix_models::LocalDatabaseOperation::Read)
+        .map_err(io_error)?
+    else {
         return Ok(None);
     };
     storage_decode(bytes.as_ref()).map(Some)
@@ -10213,6 +10243,7 @@ mod tests {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await?;
         let config = nervix_primitives::sync::StdArc::new(super::Config::default().validate()?);
@@ -10314,6 +10345,7 @@ mod tests {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await?;
         let voters = BTreeSet::from([node.clone()]);
@@ -14208,6 +14240,7 @@ mod tests {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await
         .expect("store should open");
@@ -14263,6 +14296,7 @@ mod tests {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await
         .expect("store should open");
@@ -14328,6 +14362,7 @@ mod durability_tests {
             crate::RaftOperationSettings::default(),
             crate::RaftRetentionSettings::default(),
             crate::LicensingEnvironment::default(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Consensus),
         )
         .await?;
         let mut notifications = store.inner.resource_tx.subscribe();

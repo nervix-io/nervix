@@ -160,9 +160,13 @@ fn bolero_staged_namespaces_name_their_domain_and_are_each_visited_once_in_key_o
             let view = stored.database.snapshot();
             let mut cursor = Vec::new();
             let mut visits = Vec::new();
-            while let Some((namespace, domain, next)) =
-                next_namespace(&view, &stored.keyspace, &cursor)
-                    .assured("a walk over current keys decodes every namespace")
+            while let Some((namespace, domain, next)) = next_namespace(
+                &nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
+                &view,
+                &stored.keyspace,
+                &cursor,
+            )
+            .assured("a walk over current keys decodes every namespace")
             {
                 assert_eq!(next, namespace_end(namespace, &domain));
                 let prefix = namespace.prefix(&domain);
@@ -250,7 +254,14 @@ fn bolero_malformed_staged_keys_fail_typed_or_name_their_namespace_canonically()
             let view = stored.database.snapshot();
             let mut cursor = Vec::new();
             loop {
-                let walked = next_namespace(&view, &stored.keyspace, &cursor);
+                let walked = next_namespace(
+                    &nervix_models::LocalDatabaseFailures::unowned(
+                        nervix_models::LocalDatabase::Node,
+                    ),
+                    &view,
+                    &stored.keyspace,
+                    &cursor,
+                );
                 let Some(first) = keys.range(cursor.clone()..).next() else {
                     let walked = walked.assured("a walk past every key reads nothing");
                     assert!(walked.is_none());

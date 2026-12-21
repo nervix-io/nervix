@@ -33,7 +33,7 @@ use crate::cluster::{ClusterHandle, GossipServerEnd};
 )]
 const TRIGGER_POLL: Duration = Duration::from_millis(10);
 
-async fn wait_for_trigger(variable: &str) {
+pub(super) async fn wait_for_trigger(variable: &str) {
     let Some(location) = std::env::var_os(variable) else {
         return pending().await;
     };

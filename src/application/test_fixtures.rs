@@ -814,7 +814,12 @@ pub(in crate::application) async fn build_test_service_inner(
         .open()
         .expect("database should open");
     let registry = Arc::new(
-        Registry::from_database(db.clone(), Some(path.as_path())).expect("registry should open"),
+        Registry::from_database(
+            db.clone(),
+            Some(path.as_path()),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
+        )
+        .expect("registry should open"),
     );
     let id = u16::try_from(NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed))
         .verified("this suite reserves far fewer than u16::MAX test identifiers");
@@ -839,6 +844,9 @@ pub(in crate::application) async fn build_test_service_inner(
         raft_timings: RaftTimings::resolve(Some(Duration::from_millis(25)))
             .expect("the fixture's Raft heartbeat is valid"),
         raft_retention: RaftRetentionSettings::default(),
+        database_failures: nervix_models::LocalDatabaseFailures::unowned(
+            nervix_models::LocalDatabase::Consensus,
+        ),
         largest_membership: crate::cluster::LARGEST_MEMBERSHIP,
     };
     #[cfg(feature = "testing")]

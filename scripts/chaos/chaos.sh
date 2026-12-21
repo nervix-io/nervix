@@ -26,6 +26,8 @@ Usage:
   just chaos run capability-roll|parameter-return|parameter-live|prerequisite-refusal --image IMAGE
       [--records N]
   just chaos run stateful --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N] [--inspect-state]
+  just chaos run database-failure --image IMAGE [--fault node-volume|consensus-volume] [--outage-seconds N]
+      [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run endpoints --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run binding-endpoints --image IMAGE --binding-image IMAGE [--nodes 1|3] [--fault FAULT]
   just chaos run lifetimes --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
@@ -60,6 +62,7 @@ Run `just chaos run degraded-links --help` for degradation profiles and threshol
 Run `just chaos run stateful --help` for stateful, endpoints, lifetimes and domain-time faults.
 Run `just chaos run alteration-handover --help` for the symptoms an expected failure can name.
 Run `just chaos run correlator-comparison --help` for the symptoms an expected failure can name.
+Run `just chaos run database-failure --help` for the symptoms an expected failure can name.
 Run `just chaos run mixed-instability --help` for seeded plans, quorum policies and coverage.
 Run `just chaos run graceful-stop --help` for the symptoms an expected failure can name.
 Run `just chaos run key-failures --help` for the symptoms an expected failure can name.
@@ -139,6 +142,12 @@ stateful  Interleaved branches through a deduplicator, a window, materialized re
           topologies: one-node (--nodes 1: none, cluster-restart), three-node (--nodes 3, default)
           --inspect-state with --fault owner-crash also reads every state inspection family,
           beside a reorderer and a correlator, before, during and after the owner crash
+database-failure  While the stateful graph advances on node-3, node-3's node database volume, a held
+                  tmpfs volume of its own, is filled until it refuses another byte; the node must
+                  end its process at once and recover from what reached the volume, judged by
+                  its exit and fatal report, the processor verdicts and its recovery (three-node)
+                  faults: node-volume (default), consensus-volume (the consensus database's
+                  volume instead, under committed control-plane changes)
 repartition  The stateful graph's partition count changes while every moving key still lies in its
              previous partition, then the node holding those keys or the node claiming them is
              killed and restarted before the change retires; judged by the processor verdicts, a
@@ -256,7 +265,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | acknowledgements | inferencer-errors)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | acknowledgements | inferencer-errors)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal)
