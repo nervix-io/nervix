@@ -22,7 +22,7 @@ use meticulous::OptionExt as _;
 use nervix_models::{
     BranchCoverage, ClusterNodeName, DomainSchedule, EntityGateTargets, ImpactGateBoundary,
     ImpactNodeCoverage, Model, ModelKind, NodeRef, NodeUnitRef, PlacedNode, RelayName,
-    ScheduledDomain, ScheduledNode, Unit,
+    ScheduledDomain, ScheduledNode, ScheduledUnit, Unit,
 };
 
 use super::{
@@ -644,8 +644,8 @@ impl EntityGateEngagementOrder {
         owner: &PlacedNode<'_>,
         relay: &RelayName,
     ) {
-        for written_by in writer.placement.units.keys() {
-            let sent_from = Self::sending_nodes(writer, *written_by);
+        for (written_by, scheduled) in &writer.placement.units {
+            let sent_from = Self::sending_nodes(writer, scheduled);
             for unit in owner.placement.units.keys() {
                 if !units_exchange_rows(writer, *written_by, *unit) {
                     continue;
@@ -660,16 +660,14 @@ impl EntityGateEngagementOrder {
         }
     }
 
-    /// The cluster nodes `unit` of `placed` sends batches from: each one it is assigned to, for a
-    /// graph node that runs on every cluster node, and otherwise the one it executes on.
-    fn sending_nodes(placed: &PlacedNode<'_>, unit: Unit) -> Vec<ClusterNodeName> {
-        if placed.node.executes_on_every_cluster_node() {
-            let Some(scheduled) = placed.placement.unit(unit) else {
-                return Vec::new();
-            };
+    /// The cluster nodes a unit of `writer`, placed as `scheduled`, sends batches from: each one it
+    /// is assigned to, for a graph node that runs on every cluster node, and otherwise the one it
+    /// executes on. A unit not placed yet sends nothing.
+    fn sending_nodes(writer: &PlacedNode<'_>, scheduled: &ScheduledUnit) -> Vec<ClusterNodeName> {
+        if writer.node.executes_on_every_cluster_node() {
             return scheduled.assigned_nodes.clone();
         }
-        let Some(node) = placed.unit_execution_node(unit) else {
+        let Some(node) = scheduled.execution_node() else {
             return Vec::new();
         };
         vec![node.clone()]
@@ -1901,6 +1899,11 @@ mod tests {
             "a writer the gate does not engage orders nothing"
         );
         assert_eq!(
+            order.arrange(&cluster_nodes(&["node-2", "node-3"]), plan.relays()),
+            engaged(&["node-2", "node-3"]),
+            "an owner the gate does not engage orders nothing"
+        );
+        assert_eq!(
             plan.engagement_order(None),
             EntityGateEngagementOrder::default(),
             "a domain that runs nothing hands nothing on"
@@ -2032,6 +2035,68 @@ mod tests {
             engaged(&["node-2", "node-1", "node-3"]),
             "node-2 and node-3 hand batches to each other, so one of them goes first: node-2, \
              which also hands batches to node-1, and not node-1, though it comes first by name"
+        );
+    }
+
+    #[test]
+    fn a_loop_of_handoffs_breaks_at_the_first_by_name_that_reaches_every_node_handing_it_batches() {
+        let names = ["node-1", "node-2", "node-3", "node-4"].map(named::<ClusterNodeName>);
+        let [one, two, three, four] = &names;
+        let relays = ["first", "second", "third", "fourth", "fifth"].map(named::<RelayName>);
+        let [first, second, third, fourth, fifth] = &relays;
+        // node-2, node-3 and node-4 hand batches around a loop, and node-2 hands batches to node-1
+        // too, which hands none back.
+        let order = EntityGateEngagementOrder::handing([
+            (first, two, one),
+            (second, two, three),
+            (third, three, two),
+            (fourth, three, four),
+            (fifth, four, two),
+        ]);
+
+        assert_eq!(
+            order.arrange(
+                &cluster_nodes(&["node-1", "node-2", "node-3", "node-4"]),
+                &relays
+            ),
+            engaged(&["node-2", "node-1", "node-3", "node-4"]),
+            "node-2 hands batches on to node-3 and node-4, which hand it batches, and to node-1, \
+             which therefore goes after it though it comes first by name"
+        );
+    }
+
+    #[test]
+    fn a_unit_not_placed_yet_hands_nothing_on() {
+        let unplaced = |model| NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]));
+        let shared = [named::<RelayName>("shared")];
+        let writer_unplaced = ScheduledDomain::new(
+            named::<DomainName>("default"),
+            vec![
+                placed_on(relay("input", "event_schema"), &["node-1"]),
+                placed_on(relay("shared", "event_schema"), &["node-1"]),
+                unplaced(junction("writer", &["input"], "shared")),
+            ],
+            Vec::new(),
+        );
+        let relay_unplaced = ScheduledDomain::new(
+            named::<DomainName>("default"),
+            vec![
+                placed_on(relay("input", "event_schema"), &["node-1"]),
+                unplaced(relay("shared", "event_schema")),
+                placed_on(junction("writer", &["input"], "shared"), &["node-3"]),
+            ],
+            Vec::new(),
+        );
+
+        assert_eq!(
+            EntityGateEngagementOrder::of(&writer_unplaced, &shared),
+            EntityGateEngagementOrder::default(),
+            "`writer` runs on no cluster node yet"
+        );
+        assert_eq!(
+            EntityGateEngagementOrder::of(&relay_unplaced, &shared),
+            EntityGateEngagementOrder::default(),
+            "`shared` runs on no cluster node yet"
         );
     }
 }
