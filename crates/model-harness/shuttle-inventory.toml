@@ -334,6 +334,7 @@ checks = [
   "runtime::entity_gate::shuttle_tests::shuttle_a_held_gate_flushes_every_batch_handed_to_a_route_around_its_flush",
   "runtime::entity_gate::shuttle_tests::shuttle_a_held_gate_flushes_every_record_its_graph_node_takes_in_around_its_flush",
   "runtime::entity_gate::shuttle_tests::shuttle_a_released_entity_drain_leaves_no_capture_freeze",
+  "runtime::entity_gate::shuttle_tests::shuttle_a_wait_for_the_end_of_a_hold_registers_before_its_read",
   "runtime::entity_gate::shuttle_tests::shuttle_a_work_item_parked_for_materialized_state_is_never_missing_from_a_drain",
   "runtime::entity_gate::shuttle_tests::shuttle_an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release",
   "runtime::entity_gate::shuttle_tests::shuttle_an_entity_gate_hold_fences_every_relay_and_admits_no_work_until_it_is_released",

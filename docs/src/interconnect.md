@@ -399,7 +399,10 @@ pass after the gate deadline reclaims work whose move could still commit during 
 The same reconciliation ends the handoff holds that another process than the leader's own
 coordinated, as if their coordinator had released them at the barrier's position. Only the leader
 coordinates planned moves, and nothing its predecessors proposed applies after the barrier, so such a
-hold has no move left to commit.
+hold has no move left to commit. A destination refuses a second preparation of a unit while another
+hold over it lasts, so a preparation the leader asks for waits until any hold of another coordinator
+process over the same unit has ended, which this reconciliation brings about, before it takes the
+operations lock the reconciliation needs.
 
 An ownership handoff sends engagement, drain status and release only to the hold's participants:
 the live nodes that run part of the moved unit's boundary, as
@@ -434,7 +437,9 @@ with the same identities. Engagement retries retain the original identity and co
 use their declared retry interval. A retry observes the existing receiver-owned operation and lease.
 
 A receiver engages an ownership-handoff hold, and answers its drain status, only for the node it sees
-leading. The hold's lease first ends at the engagement's deadline, so a delayed engagement nobody
+leading. An engagement from a node it does not see leading waits: until the receiver sees that node
+lead, until the engagement's deadline, when it is refused, or until its sender resets the stream.
+The hold's lease first ends at the engagement's deadline, so a delayed engagement nobody
 follows up, or one that never drains, ends by itself. The receiver publishes its capture freeze and
 takes the hold up when it observes the drain. From then on it keeps the hold until release. An
 observation racing the deadline either takes the hold up or is refused. A release names the revision
