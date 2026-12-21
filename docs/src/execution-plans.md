@@ -746,12 +746,14 @@ unit, including the physical-node contributions retained through ownership hando
 Remote relay-consumer edges are derived from the same planned nodes and inputs as local tasks.
 
 Planned handoff prepares a unit's state between two fingerprints of that unit's ownership. Its base,
-which the move is planned against, covers the domain's Models and the unit's committed placement and
-guest-state generations. Its target, which the move commits, covers the definition of the unit's
-node, with the external partitions an ingestor's units deal among themselves, and the same of the
-unit. A committed change of another unit therefore leaves the preparation valid, and so does a
-definition of another node that commits behind the move before the destination installs either. An
-ingestor's units hand over one state, so each carries the fingerprints of all of them. Reassignment
+which the move is planned against, covers the domain's Models, the topology the leader observed for
+them, and the unit's committed placement and guest-state generations. Its target, which the move
+commits, covers what the unit's node is declared as and the same of the unit. A committed change of
+another unit therefore leaves the preparation valid, and so does a definition of another node that
+commits behind the move before the destination installs either. So does an observed topology: the
+external partitions an ingestor's units deal among themselves, and the partition count an inherited
+parametrizer takes from them, change no state the move hands over. An ingestor's units hand over one
+state, so each carries the fingerprints of all of them. Reassignment
 then activates prepared state under the desired plan, fences the previous owner, and starts or
 retains only the tasks that should execute here. A crash or disconnected owner follows the
 control plane's failover and state-recovery rules; in-flight batches and ACKs do not survive it.
