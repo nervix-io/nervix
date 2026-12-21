@@ -160,29 +160,6 @@ impl EmptyRelayHandoffFixture {
         );
     }
 
-    /// The request that prepares this fixture's move on its destination under `coordination`.
-    fn preparation(
-        &self,
-        coordination: CoordinationIdentity,
-        source_incarnation: ClusterNodeIncarnation,
-        destination_incarnation: ClusterNodeIncarnation,
-    ) -> PrepareOwnershipHandoffStateRequest {
-        PrepareOwnershipHandoffStateRequest {
-            coordination,
-            operation_id: self.operation_id.clone(),
-            source: self.source.clone(),
-            destination: self.destination.clone(),
-            source_incarnation,
-            destination_incarnation,
-            domain: self.domain.clone(),
-            unit: nervix_models::Unit::SINGLE,
-            entity: self.entity.clone(),
-            base_schedule_fingerprint: self.base_schedule_fingerprint,
-            target_schedule_fingerprint: self.target_schedule_fingerprint,
-            input: nervix_interconnect::OwnershipHandoffInput::Unit(Vec::new()),
-        }
-    }
-
     async fn prepare(
         &self,
         runtime: &Runtime,
@@ -192,11 +169,20 @@ impl EmptyRelayHandoffFixture {
     ) {
         self.engage_gate(runtime, &coordination).await;
         runtime
-            .prepare_ownership_handoff_state(self.preparation(
+            .prepare_ownership_handoff_state(PrepareOwnershipHandoffStateRequest {
                 coordination,
+                operation_id: self.operation_id.clone(),
+                source: self.source.clone(),
+                destination: self.destination.clone(),
                 source_incarnation,
                 destination_incarnation,
-            ))
+                domain: self.domain.clone(),
+                unit: nervix_models::Unit::SINGLE,
+                entity: self.entity.clone(),
+                base_schedule_fingerprint: self.base_schedule_fingerprint,
+                target_schedule_fingerprint: self.target_schedule_fingerprint,
+                input: nervix_interconnect::OwnershipHandoffInput::Unit(Vec::new()),
+            })
             .await
             .expect("ownership handoff preparation should persist");
     }
@@ -277,90 +263,6 @@ async fn restarted_destination_reclaims_an_uncommitted_handoff_preparation() {
         .expect("preparations should remain readable");
     assert_eq!(persisted.len(), 1);
     assert_eq!(persisted[0].operation_id, replacement.operation_id);
-}
-
-/// A new leader can move a unit again before it has ended the hold its predecessor's move of the
-/// same unit left. Its preparation waits on the destination until that hold ends, and then takes
-/// the place of the predecessor's preparation, rather than being refused.
-#[nervix_primitives::test]
-async fn a_preparation_waits_until_the_move_that_holds_a_different_one_ends() {
-    let former = EmptyRelayHandoffFixture::new("former-operation");
-    let runtime = Runtime::new();
-    let source_incarnation = ClusterNodeIncarnation::new(31);
-    let destination_incarnation = attach_loopback_cluster(&runtime, &former.destination).await;
-    former
-        .rebuild_destination(&runtime, former.base_schedule.clone())
-        .await;
-    let former_coordination = CoordinationIdentity::new(named("coordinator-a"), 11, 1);
-    former
-        .prepare(
-            &runtime,
-            former_coordination.clone(),
-            source_incarnation,
-            destination_incarnation,
-        )
-        .await;
-
-    let successor = EmptyRelayHandoffFixture::new("successor-operation");
-    let successor_coordination = CoordinationIdentity::new(named("coordinator-b"), 12, 1);
-    successor
-        .engage_gate(&runtime, &successor_coordination)
-        .await;
-    // As a destination does: it waits for room outside the lock the reconciliation takes, and then
-    // prepares.
-    let preparation = nervix_primitives::task::spawn({
-        let runtime = runtime.clone();
-        let request = successor.preparation(
-            successor_coordination.clone(),
-            source_incarnation,
-            destination_incarnation,
-        );
-        async move {
-            runtime
-                .wait_for_ownership_handoff_preparation_room(
-                    &request.coordination,
-                    &request.domain,
-                    &request.entity,
-                    request.unit,
-                )
-                .await?;
-            runtime.prepare_ownership_handoff_state(request).await
-        }
-    });
-    let unit = DomainNodeUnitRef::single(former.entity.in_domain(&former.domain));
-    for _ in 0..64 {
-        nervix_primitives::task::yield_now().await;
-    }
-    assert!(
-        !preparation.is_finished(),
-        "the successor's preparation waits while the former move holds the unit"
-    );
-    assert_eq!(
-        runtime
-            .inner
-            .prepared_runtime_state_handoffs
-            .get(&unit)
-            .expect("the former preparation stays")
-            .coordination,
-        former_coordination
-    );
-
-    runtime
-        .release_entity_gate_operation(&former_coordination, &former.domain)
-        .await
-        .expect("the former move's hold ends");
-    timeout(Duration::from_secs(5), preparation)
-        .await
-        .expect("the successor's preparation goes on once the former hold ended")
-        .expect("the preparation task does not panic")
-        .expect("the successor's preparation persists");
-    let prepared = runtime
-        .inner
-        .prepared_runtime_state_handoffs
-        .get(&unit)
-        .expect("the successor's preparation is cached");
-    assert_eq!(prepared.coordination, successor_coordination);
-    assert_eq!(prepared.operation_id, successor.operation_id);
 }
 
 #[nervix_primitives::test]

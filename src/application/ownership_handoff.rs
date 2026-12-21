@@ -1514,6 +1514,13 @@ impl SessionServiceImpl {
         }
     }
 
+    /// Resolves once this node no longer leads under `tenure`, as far as it observes: another
+    /// leadership followed it, or this node stopped observing the leadership.
+    pub(in crate::application) async fn leadership_ended(&self, tenure: &LeaderTenure) {
+        let mut topology = self.inner.consensus.subscribe_topology();
+        topology.changed_tenure(Some(tenure)).await;
+    }
+
     async fn begin_planned_ownership_handoff_with_gate(
         &self,
         domain: &DomainName,
@@ -1674,7 +1681,7 @@ impl SessionServiceImpl {
         // The hold waits until the records of every moved ingestor are finished, and a node that takes
         // no other part in the move can hold them.
         let carriers = gate_plan.record_carriers(Some(current));
-        let mut gate = nervix_primitives::declare_timer!(
+        let engagement = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout_at(
@@ -1693,8 +1700,22 @@ impl SessionServiceImpl {
                     impact.clone(),
                 ),
             )
-        )
-        .await
+        );
+        // A participant answers only the node it sees leading, and waits for that. A coordinator
+        // whose leadership ended takes its requests back itself, so no participant waits for it.
+        let mut gate = nervix_primitives::select! {
+            biased;
+            engaged = engagement => engaged,
+            () = self.leadership_ended(&tenure) => {
+                return Err(Report::new(DomainAlterError::EntityGate {
+                    domain: domain.clone(),
+                    operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                    reason: "this node stopped leading the cluster before every participant held \
+                             the planned move"
+                        .to_string(),
+                }));
+            }
+        }
         .map_err(|_| {
             Report::new(DomainAlterError::EntityGate {
                 domain: domain.clone(),
@@ -1955,7 +1976,15 @@ impl SessionServiceImpl {
             &current_incarnations,
         )?;
         if request.recipient().0 == self.inner.consensus.local_node_id() {
-            return self.prepare_local_ownership_handoff_state(request).await;
+            self.wait_for_holds_of_former_coordinators(&request).await?;
+            let _operation = self.inner.ownership_handoff_operations.lock().await;
+            self.verify_ownership_handoff_coordinator(&request.coordination)
+                .await?;
+            return self
+                .inner
+                .runtime
+                .prepare_ownership_handoff_state(request)
+                .await;
         }
         let destination = request.recipient().0.clone();
         let response = self
@@ -1965,6 +1994,31 @@ impl SessionServiceImpl {
             .await
             .map_err(|error| OwnershipHandoffError::transport(error.to_string()))?;
         response.map_err(OwnershipHandoffError::of_remote_rejection)
+    }
+
+    /// Waits, once the coordinator of `request` is the node that leads, until no hold that another
+    /// coordinator process keeps over the unit it prepares is left on this node.
+    ///
+    /// A leader prepares a move again after its predecessor's move left this node holding the same
+    /// unit, and this node refuses a second preparation while that hold lasts. The leader's
+    /// reconciliation ends the hold once this node has applied its barrier, so the preparation
+    /// waits for that, before it takes the lock the reconciliation needs. The coordinator's
+    /// preparation deadline ends the wait with its request.
+    async fn wait_for_holds_of_former_coordinators(
+        &self,
+        request: &RemotePrepareOwnershipHandoffStateRequest,
+    ) -> OwnershipHandoffResult<()> {
+        self.verify_ownership_handoff_coordinator(&request.coordination)
+            .await?;
+        self.inner
+            .runtime
+            .wait_for_other_ownership_holds_to_end(
+                &request.coordination,
+                &request.domain,
+                &NodeUnitRef::new(request.entity.clone(), request.unit),
+            )
+            .await;
+        Ok(())
     }
 
     /// Confirms every prepared move of `handoff`, the moves at the same time. A confirmation only
@@ -2450,34 +2504,6 @@ impl SessionServiceImpl {
         Ok(discarded)
     }
 
-    /// Prepares `request`'s move on this node, its destination, once the checks of the request
-    /// passed.
-    ///
-    /// A different preparation of the unit, whose move still holds it, is ended by its own
-    /// coordinator or by the reconciliation of a new leader. This node waits for that before it
-    /// takes the lock that reconciliation takes, so the wait never holds the reconciliation up.
-    async fn prepare_local_ownership_handoff_state(
-        &self,
-        request: RemotePrepareOwnershipHandoffStateRequest,
-    ) -> OwnershipHandoffResult<()> {
-        self.inner
-            .runtime
-            .wait_for_ownership_handoff_preparation_room(
-                &request.coordination,
-                &request.domain,
-                &request.entity,
-                request.unit,
-            )
-            .await?;
-        let _operation = self.inner.ownership_handoff_operations.lock().await;
-        self.verify_ownership_handoff_coordinator(&request.coordination)
-            .await?;
-        self.inner
-            .runtime
-            .prepare_ownership_handoff_state(request)
-            .await
-    }
-
     pub(in crate::application) fn register_prepare_ownership_handoff_handler(
         &self,
         interconnect: &Transport,
@@ -2540,7 +2566,18 @@ impl SessionServiceImpl {
                             &scheduled.placement,
                             &current_incarnations,
                         )?;
-                        service.prepare_local_ownership_handoff_state(request).await
+                        service
+                            .wait_for_holds_of_former_coordinators(&request)
+                            .await?;
+                        let _operation = service.inner.ownership_handoff_operations.lock().await;
+                        service
+                            .verify_ownership_handoff_coordinator(&request.coordination)
+                            .await?;
+                        service
+                            .inner
+                            .runtime
+                            .prepare_ownership_handoff_state(request)
+                            .await
                     }
                     .await;
                     #[cfg(feature = "testing")]

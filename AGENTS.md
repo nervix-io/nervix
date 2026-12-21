@@ -1290,9 +1290,9 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
   exact instant when a time-dependent state will change. Publish only when state changes so a
   pass that wakes on its own publication converges.
 - Wait for an input that can clear a failed step, and include each child task's completion in
-  the wait. Periodic safety checks alongside these events are reserved for file reloads. Send live
-  events only through committed state or the interconnect, and preserve any announcement the
-  waiter depends on. Declare each channel's capacity and keep the cooperative
+  the wait. A node reads its files again only when SIGHUP asks it to; nothing watches or polls
+  them. Send live events only through committed state or the interconnect, and preserve any
+  announcement the waiter depends on. Declare each channel's capacity and keep the cooperative
   budget call in every loop.
 - Declare each timer's purpose at its source operation. Existing polls carry a narrow expectation
   naming the ClickUp task that removes them. Use the event behind an existing poll when new code

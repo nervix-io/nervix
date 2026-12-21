@@ -399,7 +399,10 @@ pass after the gate deadline reclaims work whose move could still commit during 
 The same reconciliation ends the handoff holds that another process than the leader's own
 coordinated, as if their coordinator had released them at the barrier's position. Only the leader
 coordinates planned moves, and nothing its predecessors proposed applies after the barrier, so such a
-hold has no move left to commit.
+hold has no move left to commit. A destination refuses a second preparation of a unit while another
+hold over it lasts, so a preparation the leader asks for waits until any hold of another coordinator
+process over the same unit has ended, which this reconciliation brings about, before it takes the
+operations lock the reconciliation needs.
 
 An ownership handoff sends engagement, drain status and release only to the hold's participants:
 the live nodes that run part of the moved unit's boundary, as
@@ -437,7 +440,9 @@ with the same identities. Engagement retries retain the original identity and co
 use their declared retry interval. A retry observes the existing receiver-owned operation and lease.
 
 A receiver engages an ownership-handoff hold, and answers its drain status, only for the node it sees
-leading. The hold's lease first ends at the engagement's deadline, so a delayed engagement nobody
+leading. An engagement from a node it does not see leading waits: until the receiver sees that node
+lead, until the engagement's deadline, when it is refused, or until its sender resets the stream.
+The hold's lease first ends at the engagement's deadline, so a delayed engagement nobody
 follows up, or one that never drains, ends by itself. The receiver publishes its capture freeze and
 takes the hold up when it observes the drain. From then on it keeps the hold until release. An
 observation racing the deadline either takes the hold up or is refused. A release names the revision
@@ -532,10 +537,10 @@ the node names, cluster name and database directories. During a CA change, a nod
 using a different trust set from its peers will have its new connections refused. After the
 restart, check voters and connectivity from the cluster status before returning it to service.
 
-For a renewal under the same CA, stage the certificate and key together and let the existing
-[credential watcher](#connection-and-credential-lifecycle) load them. If a candidate fails
-validation, the watcher keeps the active bundle and reports the failure. Plan a trust-anchor
-change across all nodes, including any that are offline when the other nodes change.
+For a renewal under the same CA, install the certificate and key together and then send the node
+SIGHUP, which [reloads its files](node-settings.md#reloading-node-files). If the candidate fails
+validation, the node keeps the active bundle and logs the refusal. Plan a trust-anchor change across
+all nodes, including any that are offline when the other nodes change.
 
 ## The Join Contract
 
@@ -3554,16 +3559,19 @@ connection, or the deadline its caller named passes first, which fails the excha
 [A Quorum Over A Lossy Link](./consensus-storage-and-replication.md#a-quorum-over-a-lossy-link)
 describes what it means for commits.
 
-Interconnect certificate, key, and CA files are watched as one credential bundle. A candidate must
-be complete, valid, and identical in two consecutive reads before it replaces the active bundle, so
-a multi-file update cannot install a mixed generation. Valid means it passes every check startup
-makes, as [Peer Identity And Authentication](#peer-identity-and-authentication) lists them, its own
-chain included, judged once the candidate is read and again at the one point where the transport
-publishes it. An invalid or partially written candidate leaves the current credentials active while
-the watcher continues trying, and the watcher logs each distinct refusal once.
+Interconnect certificate, key, and CA files are one credential bundle, which a node reads again only
+when SIGHUP asks it to [reload its files](node-settings.md#reloading-node-files). The operator
+signals once every file is installed, so a multi-file update cannot install a mixed generation. A
+candidate replaces the active bundle only when it is complete and valid, and only when every other
+file the reload reads passed its check too. Valid means it passes every check startup makes, as
+[Peer Identity And Authentication](#peer-identity-and-authentication) lists them, its own chain
+included, judged once the candidate is read and again at the one point where the transport publishes
+it. An invalid or partially written candidate refuses the whole reload: the current credentials stay
+active, the node logs the refusal, and nothing tries again until the next SIGHUP. A candidate that
+holds the bundle in use changes nothing, and no connection is retired for it.
 
 TLS loading identifies the CA certificate, node certificate, or node private key by kind and keeps
-PEM parsing failures as typed categories. Error reports and watcher logs omit credential file paths
+PEM parsing failures as typed categories. Error reports and reload logs omit credential file paths
 and malformed PEM input bytes.
 
 After a valid replacement, new outbound pools use the new credentials and existing inbound HTTP/2

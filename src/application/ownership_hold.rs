@@ -32,7 +32,7 @@ use nervix_interconnect::{
     RemoteOperationSubject,
 };
 use nervix_models::{ClusterNodeName, CoordinationIdentity, DomainName, NodeUnitRef};
-use nervix_primitives::time::sleep;
+use nervix_primitives::time::{sleep, timeout_at};
 use tracing::{info, warn};
 
 use super::session_service::SessionServiceImpl;
@@ -88,13 +88,46 @@ impl SessionServiceImpl {
     }
 
     /// Engages the hold another node asks this one to keep.
+    ///
+    /// Only the leader coordinates planned moves, so the hold of one waits until this node sees the
+    /// asking node leading: a leader asks as soon as it leads, and this node can learn of its
+    /// election later. A node that is not seen leading before the time it asked the hold for ends
+    /// is refused. The asking node's own end of its request ends the wait too, since the transport
+    /// then drops this answer.
     pub(in crate::application) async fn engage_requested_entity_gate(
         &self,
         request: &RemoteEntityGateRequest,
         lease: EntityGateLease<'_>,
     ) -> Result<(), RemoteOperationFailure> {
         if request.purpose == EntityGatePurpose::OwnershipHandoff {
-            self.require_leading_coordinator(&request.coordination, &request.domain)?;
+            #[cfg(feature = "testing")]
+            self.inner
+                .runtime
+                .fault_injection()
+                .pause_planned_move_hold_request_if_armed(
+                    &request.domain,
+                    self.inner.consensus.local_node_id(),
+                )
+                .await;
+            let seen_leading = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait for a coordinator this node does not see leading by the time it \
+                 asked the hold for",
+                timeout_at(
+                    lease.deadline,
+                    self.wait_for_leading_coordinator(
+                        request.coordination.coordinator(),
+                        &request.domain,
+                    ),
+                )
+            )
+            .await;
+            match seen_leading {
+                Ok(observed) => observed?,
+                Err(_elapsed) => {
+                    self.require_leading_coordinator(&request.coordination, &request.domain)?;
+                }
+            }
         }
         self.inner
             .runtime

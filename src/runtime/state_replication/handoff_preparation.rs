@@ -3,8 +3,7 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The durable preparation a destination keeps of the state a planned move carries to
-//!   it, and the wait of a preparation for a different one of the same unit whose move still holds
-//!   that unit.
+//!   it.
 //! - **Depends on.** The entity gate holds of this node, the committed schedule's base for the
 //!   move and the state store.
 //! - **Must not know.** Plexus parsing, schedule planning or external connector configuration.
@@ -24,62 +23,6 @@
 use super::*;
 
 impl Runtime {
-    /// Waits until a preparation of `unit` of `entity` under `coordination` finds no different one
-    /// in its way whose move still holds the unit.
-    ///
-    /// A new leader can move a unit again before its reconciliation has ended the hold its
-    /// predecessor's move of the unit left. That move's coordinator commits its preparation or ends
-    /// it, so the new one waits for that rather than being refused. The caller waits here before it
-    /// takes the lock the reconciliation takes, and its move's preparation deadline bounds the
-    /// wait. It ends with a refusal once `coordination` no longer holds the unit itself.
-    pub(crate) async fn wait_for_ownership_handoff_preparation_room(
-        &self,
-        coordination: &CoordinationIdentity,
-        domain: &DomainName,
-        entity: &NodeRef,
-        unit: Unit,
-    ) -> OwnershipHandoffResult<()> {
-        let member = NodeUnitRef::new(entity.clone(), unit);
-        let entity_ref = DomainNodeUnitRef::new(entity.in_domain(domain), unit);
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            if !self.entity_gate_operation_owns_unit(
-                coordination,
-                domain,
-                &member,
-                EntityGatePurpose::OwnershipHandoff,
-            ) {
-                return Err(OwnershipHandoffError::participant(format!(
-                    "coordination identity '{coordination}' does not hold the ownership gate for \
-                     {} '{}'",
-                    entity.kind.as_str(),
-                    entity.identifier.as_str()
-                )));
-            }
-            let (other, other_unit) =
-                match self.inner.prepared_runtime_state_handoffs.get(&entity_ref) {
-                    Some(existing) if existing.coordination != *coordination => (
-                        existing.coordination.clone(),
-                        NodeUnitRef::new(entity.clone(), existing.unit),
-                    ),
-                    Some(_) | None => return Ok(()),
-                };
-            if !self.entity_gate_operation_owns_unit(
-                &other,
-                domain,
-                &other_unit,
-                EntityGatePurpose::OwnershipHandoff,
-            ) {
-                return Ok(());
-            }
-            self.wait_until_ownership_hold_ends(
-                domain,
-                [(&other, &other_unit), (coordination, &member)],
-            )
-            .await;
-        }
-    }
-
     pub(crate) async fn prepare_ownership_handoff_state(
         &self,
         request: nervix_interconnect::PrepareOwnershipHandoffStateRequest,

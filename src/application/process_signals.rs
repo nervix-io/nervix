@@ -1,23 +1,27 @@
-//! What the server process does when it is asked to terminate.
+//! What the server process does when it is asked to terminate or to reload its files.
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** SIGINT and SIGTERM for the whole life of the process: registering them, turning the
-//!   first one into a graceful stop request, and turning every later one into an immediate forced
-//!   exit whose status names the signal that forced it.
+//! - **Owns.** SIGINT, SIGTERM and SIGHUP for the whole life of the process: registering them,
+//!   turning the first termination signal into a graceful stop request and every later one into an
+//!   immediate forced exit whose status names the signal that forced it, and turning each SIGHUP
+//!   into a request to reload the node's files, unless the node's stop was requested.
 //! - **Depends on.** `signal-hook` for registration and delivery, the shutdown coordinator's stop
-//!   request and phase, and the bounded record and immediate exit of a forced exit.
-//! - **Must not know.** Which services observe a shutdown phase, how long a phase may take, or what
-//!   work a forced exit abandons.
+//!   request and phase, the node's reload requests, and the bounded record and immediate exit of a
+//!   forced exit.
+//! - **Must not know.** Which services observe a shutdown phase, how long a phase may take, what
+//!   work a forced exit abandons, or what a reload reads.
 //!
 //! Signal delivery runs on a dedicated operating-system thread rather than a Tokio task. A forced
 //! exit is for a process whose graceful shutdown has stopped making progress, and such a process
 //! may have no runtime worker free to poll a task; a thread blocked reading the signal pipe still
-//! wakes.
+//! wakes. A reload request never waits: the node's reload owner serves it, so a reload that reads
+//! slowly never holds up the next termination signal.
 //!
 //! Nothing unregisters the signals. Removing the handler would not restore the default action: the
 //! signal registry keeps its own handler installed, so a later signal would simply be ignored.
 //! Supervision therefore lasts until the process exits, and the first signal does not end it.
+//! Registering SIGHUP takes away its default action, which ends a process at once.
 
 #![cfg_attr(
     nervix_lint,
@@ -30,13 +34,14 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_primitives::thread;
 use signal_hook::{
-    consts::{SIGINT, SIGTERM},
+    consts::{SIGHUP, SIGINT, SIGTERM},
     iterator::Signals,
 };
 use tracing::{info, warn};
 
 use super::{
     error::AppError,
+    node_file_reload::FileReloadRequests,
     process_exit::{ProcessExit, ServerProcess},
     shutdown::{ShutdownCoordinator, ShutdownPhase, ShutdownRequestOutcome},
 };
@@ -68,7 +73,7 @@ const INTERRUPT_EXIT_STATUS: c_int = SIGNALLED_EXIT_STATUS_BASE + SIGINT;
 )]
 const TERMINATE_EXIT_STATUS: c_int = SIGNALLED_EXIT_STATUS_BASE + SIGTERM;
 
-const SIGNAL_SUPERVISOR_THREAD: &str = "nervix-termination-signals";
+const SIGNAL_SUPERVISOR_THREAD: &str = "nervix-process-signals";
 
 /// A signal that asks the process to terminate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, strum::Display, strum::FromRepr)]
@@ -99,42 +104,69 @@ impl TerminationSignal {
     }
 }
 
-/// SIGINT and SIGTERM, registered for the rest of the process and waiting to be supervised.
+/// A signal the process registers, by what it asks of the process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessSignal {
+    Termination(TerminationSignal),
+    /// SIGHUP: reload the node's files.
+    FileReload,
+}
+
+impl ProcessSignal {
+    const NUMBERS: [c_int; 3] = {
+        let [interrupt, terminate] = TerminationSignal::ALL;
+        [interrupt.number(), terminate.number(), SIGHUP]
+    };
+
+    fn of(number: c_int) -> Option<Self> {
+        if number == SIGHUP {
+            return Some(Self::FileReload);
+        }
+        TerminationSignal::from_repr(number).map(Self::Termination)
+    }
+}
+
+/// SIGINT, SIGTERM and SIGHUP, registered for the rest of the process and waiting to be
+/// supervised.
 ///
 /// Registration and supervision are separate steps because the process registers before the
 /// coordinator a signal stops exists. A signal that arrives in between is held rather than lost,
 /// and it is delivered as soon as supervision starts.
-pub struct TerminationSignals {
+pub struct ProcessSignals {
     signals: Signals,
 }
 
-impl TerminationSignals {
-    /// Registers both signals. From here on neither can end the process by its default action.
+impl ProcessSignals {
+    /// Registers the three signals. From here on none can end the process by its default action.
     pub fn register() -> Result<Self, Report<AppError>> {
-        let numbers = TerminationSignal::ALL.map(TerminationSignal::number);
-        let signals = Signals::new(numbers).change_context(AppError::RegisterTerminationSignals)?;
+        let signals = Signals::new(ProcessSignal::NUMBERS)
+            .change_context(AppError::RegisterProcessSignals)?;
         Ok(Self { signals })
     }
 
-    /// Delivers every registered signal to `shutdown` on a dedicated thread until the process
-    /// exits.
+    /// Delivers every registered signal on a dedicated thread until the process exits: a
+    /// termination signal to `shutdown`, and SIGHUP to the node's `reloads`.
     pub(in crate::application) fn supervise(
         self,
         shutdown: ShutdownCoordinator,
+        reloads: FileReloadRequests,
     ) -> Result<(), Report<AppError>> {
-        let signals = SignalSupervision::new(shutdown, ServerProcess);
+        let signals = SignalSupervision::new(shutdown, reloads, ServerProcess);
         // The signal supervisor must outlive every other part of the process, because a stopped
-        // supervisor would leave both signals ignored.
+        // supervisor would leave every signal ignored.
         thread::spawn_detached(SIGNAL_SUPERVISOR_THREAD, move || self.deliver_to(signals))
-            .change_context(AppError::SuperviseTerminationSignals)?;
+            .change_context(AppError::SuperviseProcessSignals)?;
         Ok(())
     }
 
     fn deliver_to<P: ProcessExit>(mut self, mut supervision: SignalSupervision<P>) {
         for number in self.signals.forever() {
-            let signal = TerminationSignal::from_repr(number)
+            let signal = ProcessSignal::of(number)
                 .assured("signal-hook delivers only the signals this registration named");
-            supervision.deliver(signal);
+            match signal {
+                ProcessSignal::Termination(signal) => supervision.deliver(signal),
+                ProcessSignal::FileReload => supervision.request_reload(),
+            }
         }
         None::<()>.assured(
             "the delivery iterator ends only when its handle is closed, and nothing takes that \
@@ -143,20 +175,55 @@ impl TerminationSignals {
     }
 }
 
-/// The termination signals one process has received so far, and the coordinator they stop.
+/// The termination signals one process has received so far, the coordinator they stop, and the
+/// node's reload requests.
 struct SignalSupervision<P> {
     shutdown: ShutdownCoordinator,
+    reloads: FileReloadRequests,
     first_signal: Option<TerminationSignal>,
     process: P,
 }
 
+/// What one SIGHUP did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReloadDisposition {
+    /// The node was asked to reload its files.
+    Requested,
+    /// The node's stop was requested, so it reloads nothing.
+    Stopping,
+}
+
 impl<P: ProcessExit> SignalSupervision<P> {
-    fn new(shutdown: ShutdownCoordinator, process: P) -> Self {
+    fn new(shutdown: ShutdownCoordinator, reloads: FileReloadRequests, process: P) -> Self {
         Self {
             shutdown,
+            reloads,
             first_signal: None,
             process,
         }
+    }
+
+    /// Asks the node to reload its files, unless its stop was requested. Never waits.
+    fn request_reload(&self) {
+        match self.reload() {
+            ReloadDisposition::Requested => {
+                info!(signal = %"SIGHUP", "file reload signal received; reloading the node's files");
+            }
+            ReloadDisposition::Stopping => {
+                info!(
+                    signal = %"SIGHUP",
+                    "file reload signal received while the node is stopping; reloading nothing"
+                );
+            }
+        }
+    }
+
+    fn reload(&self) -> ReloadDisposition {
+        if self.shutdown.request().is_some() {
+            return ReloadDisposition::Stopping;
+        }
+        self.reloads.request();
+        ReloadDisposition::Requested
     }
 
     /// Carries out what one received signal asks for. A signal that forces an exit does not
@@ -265,7 +332,11 @@ mod tests {
     #[test]
     fn the_first_signal_requests_graceful_shutdown() {
         let shutdown = ShutdownCoordinator::default();
-        let mut supervision = SignalSupervision::new(shutdown.clone(), ServerProcess);
+        let mut supervision = SignalSupervision::new(
+            shutdown.clone(),
+            FileReloadRequests::default(),
+            ServerProcess,
+        );
 
         let disposition = supervision.receive(TerminationSignal::Terminate);
 
@@ -285,7 +356,8 @@ mod tests {
     #[test]
     fn every_signal_after_the_first_forces_an_exit_named_by_that_signal() {
         let shutdown = ShutdownCoordinator::default();
-        let mut supervision = SignalSupervision::new(shutdown, ServerProcess);
+        let mut supervision =
+            SignalSupervision::new(shutdown, FileReloadRequests::default(), ServerProcess);
         let first = supervision.receive(TerminationSignal::Interrupt);
         assert!(
             matches!(first, SignalDisposition::GracefulShutdown { .. }),
@@ -318,7 +390,8 @@ mod tests {
         let request = shutdown
             .request()
             .expect("the stop request above must be recorded");
-        let mut supervision = SignalSupervision::new(shutdown, ServerProcess);
+        let mut supervision =
+            SignalSupervision::new(shutdown, FileReloadRequests::default(), ServerProcess);
 
         let disposition = supervision.receive(TerminationSignal::Interrupt);
 
@@ -338,18 +411,52 @@ mod tests {
     }
 
     #[test]
-    fn only_the_registered_signals_are_termination_signals() {
+    fn every_registered_signal_asks_for_termination_or_a_file_reload() {
         for signal in TerminationSignal::ALL {
             assert_eq!(TerminationSignal::from_repr(signal.number()), Some(signal));
+            assert_eq!(
+                ProcessSignal::of(signal.number()),
+                Some(ProcessSignal::Termination(signal))
+            );
         }
         assert_eq!(TerminationSignal::from_repr(SIGHUP), None);
+        assert_eq!(ProcessSignal::of(SIGHUP), Some(ProcessSignal::FileReload));
+        for number in ProcessSignal::NUMBERS {
+            assert!(ProcessSignal::of(number).is_some());
+        }
+    }
+
+    #[nervix_primitives::test]
+    async fn sighup_requests_a_reload_and_a_stopping_node_reloads_nothing() {
+        let shutdown = ShutdownCoordinator::default();
+        let reloads = FileReloadRequests::default();
+        let mut served = reloads.unserved();
+        let mut supervision =
+            SignalSupervision::new(shutdown.clone(), reloads.clone(), ServerProcess);
+
+        assert_eq!(supervision.reload(), ReloadDisposition::Requested);
+        assert_eq!(supervision.reload(), ReloadDisposition::Requested);
+        assert!(
+            served.has_changed().expect("the requests are held open"),
+            "SIGHUP asks for a reload"
+        );
+        served.mark_unchanged();
+
+        supervision.receive(TerminationSignal::Terminate);
+        assert_eq!(supervision.reload(), ReloadDisposition::Stopping);
+        assert!(
+            !served.has_changed().expect("the requests are held open"),
+            "a stopping node is asked for no reload"
+        );
+        assert_eq!(shutdown.phase(), ShutdownPhase::StopRequested);
     }
 
     #[test]
     fn a_repeated_signal_ends_the_process_with_the_status_of_the_repeated_signal() {
         let (process, _endings) = UnwindingProcess::with_endings();
         let shutdown = ShutdownCoordinator::default();
-        let mut supervision = SignalSupervision::new(shutdown.clone(), process);
+        let mut supervision =
+            SignalSupervision::new(shutdown.clone(), FileReloadRequests::default(), process);
 
         let ending = ending_of(move || {
             supervision.deliver(TerminationSignal::Terminate);

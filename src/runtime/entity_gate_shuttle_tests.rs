@@ -1655,119 +1655,6 @@ fn shuttle_a_released_entity_drain_leaves_no_capture_freeze() {
     });
 }
 
-/// Holds `targets` for the planned move `coordination` on `runtime`, frozen as a move's settled
-/// drain leaves them.
-fn frozen_ownership_hold(
-    runtime: &Runtime,
-    domain: &DomainName,
-    targets: &EntityGateTargets,
-    coordination: &CoordinationIdentity,
-    deadline: Instant,
-) {
-    let purpose = EntityGatePurpose::OwnershipHandoff;
-    let operation = Arc::new(EntityGateOperation::new(
-        EntityGateScope::new(domain, &[], targets, purpose),
-        deadline,
-    ));
-    operation.complete(EntityAlterHold {
-        coordination: coordination.clone(),
-        gates: EntityGateHold {
-            gates: Vec::new(),
-            branch_gates: Vec::new(),
-        },
-        targets: targets.clone(),
-        purpose,
-        quiesced_ingestors: Vec::new(),
-    });
-    runtime
-        .inner
-        .entity_gate_holds
-        .insert(coordination.clone(), operation);
-    let EntityGateTargets::Units(units) = targets else {
-        panic!("a planned move holds units");
-    };
-    for unit in units {
-        runtime
-            .inner
-            .frozen_ownership_handoff_entities
-            .entry(DomainNodeUnitRef::new(
-                unit.node.in_domain(domain),
-                unit.unit,
-            ))
-            .or_default()
-            .insert(coordination.clone());
-    }
-}
-
-/// A preparation that finds another planned move's preparation of the same unit waits until that
-/// move's hold ends. The release can land before, while or after the wait registers for it, and
-/// the wait always ends once the move no longer holds the unit.
-#[test]
-fn shuttle_a_wait_for_another_moves_hold_never_misses_its_release() {
-    let deadline = far_future_deadline(Instant::now());
-    explore(move || {
-        shuttle::future::block_on(async move {
-            let runtime = Runtime::default();
-            let domain = DomainName::parse("default").assured("valid domain");
-            let member = NodeUnitRef::new(
-                NodeRef::new(
-                    ModelKind::Deduplicator,
-                    ModelName::parse("dedup").assured("valid deduplicator"),
-                ),
-                Unit::SINGLE,
-            );
-            let targets = EntityGateTargets::Units(vec![member.clone()]);
-            let former = coordination();
-            let successor = CoordinationIdentity::new(
-                ClusterNodeName::parse("coordinator-b").assured("valid cluster node"),
-                8,
-                1,
-            );
-            for holder in [&former, &successor] {
-                frozen_ownership_hold(&runtime, &domain, &targets, holder, deadline);
-            }
-            let wait = nervix_primitives::task::spawn({
-                let runtime = runtime.clone();
-                let domain = domain.clone();
-                let former = former.clone();
-                let successor = successor.clone();
-                let member = member.clone();
-                async move {
-                    runtime
-                        .wait_until_ownership_hold_ends(
-                            &domain,
-                            [(&former, &member), (&successor, &member)],
-                        )
-                        .await;
-                }
-            });
-            runtime
-                .release_entity_gate_operation(&former, &domain)
-                .await
-                .assured("the former move's hold releases");
-            wait.await.assured(CHECK_TASK_JOINS);
-            assert!(
-                !runtime.entity_gate_operation_owns_unit(
-                    &former,
-                    &domain,
-                    &member,
-                    EntityGatePurpose::OwnershipHandoff,
-                ),
-                "the wait ends only once the former move no longer holds the unit"
-            );
-            assert!(
-                runtime.entity_gate_operation_owns_unit(
-                    &successor,
-                    &domain,
-                    &member,
-                    EntityGatePurpose::OwnershipHandoff,
-                ),
-                "the successor still holds the unit it waits to prepare"
-            );
-        })
-    });
-}
-
 fn taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor: Instant) {
     shuttle::future::block_on(async {
         let domain = DomainName::parse("default").assured("the check names a valid domain");
@@ -1802,6 +1689,47 @@ fn taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor
             "a hold that ended is never taken up again"
         );
     });
+}
+
+fn waiting_for_a_holds_end_never_misses_it(anchor: Instant) {
+    shuttle::future::block_on(async {
+        let domain = DomainName::parse("default").assured("the check names a valid domain");
+        let relay = RelayName::parse("events").assured("the check names a valid relay");
+        let operation = Arc::new(EntityGateOperation::new(
+            scope(&domain, &relay),
+            far_future_deadline(anchor),
+        ));
+        assert!(operation.take_up(), "a running hold is taken up");
+        let waiters = [operation.clone(), operation.clone()].map(|operation| {
+            nervix_primitives::task::spawn(async move { operation.wait_until_ended().await })
+        });
+        let release = nervix_primitives::task::spawn({
+            let operation = operation.clone();
+            async move {
+                operation.begin_end();
+                operation.end_lease();
+            }
+        });
+
+        release.await.assured(CHECK_TASK_JOINS);
+        for waiter in waiters {
+            waiter.await.assured(CHECK_TASK_JOINS);
+        }
+        assert!(
+            !operation.lease_runs_at(anchor),
+            "every waiter woke because the hold ended"
+        );
+    });
+}
+
+/// A wait for the end of a hold registers for that end before it reads the hold, so the end wakes
+/// every waiter, whether it comes before a waiter reads, between its read and its wait, or after.
+/// A preparation for the leader's move waits this way for the hold a former coordinator left over
+/// the unit it prepares.
+#[test]
+fn shuttle_a_wait_for_the_end_of_a_hold_registers_before_its_read() {
+    let anchor = Instant::now();
+    explore(move || waiting_for_a_holds_end_never_misses_it(anchor));
 }
 
 /// Taking up a hold as its deadline ends it either keeps the hold past the deadline or finds it
