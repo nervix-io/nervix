@@ -419,6 +419,15 @@ The [drain exchange](#drain-exchange) carries these questions with every other d
 coordinator asks the participant about. The receiver observes only holds already registered under
 the questions' identities.
 
+A hold of an ingestor also waits until the ingestor's records are finished, wherever they are. While
+a participant's newest counts show outstanding acknowledgements, the coordinator asks each node that
+can hold one of those records, participant or not, one more question over the same exchange. It names
+the domain and the graph nodes whose rows the node is to deliver, and it stands: the node keeps
+delivering until the coordinator withdraws it, and sends neither counts nor an answer. A node answers
+it only for the node it sees leading. A question that ends because the node left, restarted or lost
+its connection is asked again once the node can answer, and the hold never waits for it. [Control
+Plane](./control-plane.md#planned-ownership-handoffs-and-failover) defines which nodes are asked.
+
 The gate's `ENTITY_GATE_DEADLINE` bounds engagement and the drain. A participant that is slow while
 it lives costs time. Connection loss can move outstanding questions to the replacement connection
 with the same identities. Engagement retries retain the original identity and complete scope and
@@ -694,7 +703,9 @@ layout, including the structured conversion function and its optional written re
 inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
 codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
 typed `payload` expression scope, the `list_range` call that selects consecutive list items,
-the ordered `ON RESPONSE` arms and required `ANY` action of HTTP poll ingestors and emitters,
+the ordered `ON RESPONSE` arms of HTTP poll ingestors and emitters, with the body condition and code
+program of each, the `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in and the required
+`ANY` action,
 typed materialized relay inspection, ingestor read interactions,
 corridor/domain-wide placement coverage, pace-only domain configuration, exact partition/instance
 relocation selections, ingestor acknowledgement and connector lifecycle observations, and the current
@@ -711,8 +722,9 @@ receives with that limit, and the dataflow node status that says whether an emit
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
 key counts, and the [drain exchange](#drain-exchange)'s questions of every kind, an entity gate's
-drain, a paused domain's with the revision that paused it, each step of a backup cut's and a
-drop's report, with their readings and answers. It also covers the states a forced recovery reports
+drain, a paused domain's with the revision that paused it, each step of a backup cut's, a
+drop's report and the delivery of the records an ingestor's hold waits for, with their readings and
+answers. It also covers the states a forced recovery reports
 it reset, among them those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with
 the `no_replica` cause, in the committed schedule's ownership transitions and in a destination's
 answer to the recovery's preparation. Peers must match it exactly.
@@ -1170,10 +1182,10 @@ peers.
 
 A coordinator that waits for nodes to reach a state asks each node once, and asks them all at
 once, over the drain exchange: an ordered duplex stream it keeps to each peer while it has a
-question outstanding there. The exchange carries seven kinds of question, each with its own
+question outstanding there. The exchange carries eight kinds of question, each with its own
 coordination identity. A question either settles, and the node answers it once it reaches the
-asked state, or stands, and the node announces each new reading until the coordinator withdraws
-it:
+asked state, or stands, and the node acts on it and announces each new reading until the coordinator
+withdraws it:
 
 - **Entity.** Settles once the node's part of an entity gate's hold drained, as
   [The Hold Of A Planned Move](./control-plane.md#the-hold-of-a-planned-move) and the gates of
@@ -1203,14 +1215,20 @@ it:
   that runs a unit of the parametrizer's keyed entities once per transition and retires the
   transition when every node answered, as [Changing The Partition
   Count](./relay.md#changing-the-partition-count) describes.
+- **Record delivery.** Stands, and has no reading. The node keeps delivering the rows the graph
+  nodes the question names hold on it, and those that reach them later, for an entity gate's hold
+  that waits until an ingestor's records are finished. The coordinator reads what is left from the
+  ingestor's own node, as [Planned Ownership Handoffs And
+  Failover](./control-plane.md#planned-ownership-handoffs-and-failover) describes.
 
 The node holds each question registered with the owners of what it reads before it reads them, so
 the state changing between its read and its wait still wakes it, and it streams each new reading as
 progress. While it holds a paused domain's question, a cut's quiet step or a stop's release step, it
 drives the force flushes that release the work it holds, including work another node's flush sends
 it after its own part drained; a standing question is how the coordinator keeps every node doing so
-until the last one drains. It takes a backup cut's, a drop report's, a stop's or a partition
-transition's question only from a coordinator it sees leading, and holds the question until it
+until the last one drains. A record delivery question drives flushes of the graph nodes it names
+alone. The node takes a backup cut's, a drop report's, a stop's, a partition transition's or a record
+delivery's question only from a coordinator it sees leading, and holds the question until it
 does. Answering never installs runtime state.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a
@@ -2615,8 +2633,12 @@ acknowledgements a guest checkpoint covers only once every replica the committed
 has acknowledged that checkpoint's revision; a replica that is unreachable, lagging, or failing to
 install stops those acknowledgements from being released rather than letting them through, until it
 acknowledges or the committed schedule replaces it. The checkpoint has no deadline of its own. The
-owner announces a WASM processor's new branch to
-its replicas as soon as the branch appears. Every catch-up round of a replica synchronizes the
+owner announces a new branch of a WASM or unparametrized processor to its replicas as soon as the
+branch appears, and, at most once every `--runtime-state-publication-interval`, the new branches of
+every other processor whose branches publish state and the branches a parametrizer partition
+creates, storing each lifecycle before it offers it
+([Naming a new branch to its replicas](./data-plane-concurrency.md#naming-a-new-branch-to-its-replicas)).
+Every catch-up round of a replica synchronizes the
 owner's branch lifecycle before it installs any branch checkpoint, and the replica refuses a
 checkpoint of a branch that lifecycle does not name, as for a branch the owner has evicted.
 [WASM State And Recovery](./wasm-state.md#the-checkpoint) defines the checkpoint these
@@ -2696,25 +2718,33 @@ requests however many branches the entity has.
 Checkpoint descriptions and catalog listings wait for their owner, admission, connection capacity,
 the answer and decoding included, for as long as the owner and its connection live: an owner that
 reads, admits and hashes a large state before it answers costs the replica latency, never the
-round. A selected checkpoint's bulk stream waits for its chunks the same way. The one-second
-replication poll interval schedules the next idle round; it never cuts a request in flight. A
-branch-aggregated replica uses the same checkpoint operation. Polls and announcements retry a
-failed exchange, and a guest checkpoint waits for its replicas' confirmations for as long as they
-live, as [WASM State And Recovery](./wasm-state.md) describes. Replica request diagnostics retain
+round. A selected checkpoint's bulk stream waits for its chunks the same way. A replica's request
+that fails on the way is sent again at once when a new connection to the owner exists, with no
+timer while none does, and after the shared back-off while the connection that carried the failure
+stays; the owner leaving, its run ending or a failure no later send avoids ends it. A
+branch-aggregated replica uses the same checkpoint operation, and fetches a checkpoint the owner's
+offer describes whole without describing it first. A guest checkpoint waits for its replicas'
+confirmations for as long as they live, as [WASM State And Recovery](./wasm-state.md) describes. Replica request diagnostics retain
 the typed transport cause beneath the target and placement context, so a departed owner can be
 distinguished from capacity, connection and framing failures without inspecting checkpoint bytes.
 
-The owner of a placement offers its newest checkpoint to the replicas the committed schedule
-assigns. It repeats the offer to each replica still missing the revision after the node's
-`--runtime-checkpoint-announcement-retry` (100 milliseconds by default), until every replica has
-acknowledged it, the node stops being the placement's primary, the
+The owner of a placement offers its newest checkpoint once to each replica the committed schedule
+assigns that takes its offers and lacks the revision. The dispatcher sends the offer until it is
+delivered or the replica leaves; nothing offers it again on a timer. An offer that ends because
+membership dropped the replica is made again, with the newest checkpoint, once membership lists the
+replica as live again. A replica that cannot take an
+offer answers `StateReplicaReadiness` saying it is not ready, and the owner offers it nothing more
+until a newer `StateReplicaReadiness` of that replica says it is ready, which has the owner offer it
+its newest checkpoint. Each switch carries the replica run's incarnation and a number the run raises
+at every switch, so a late one never overrides a newer one. The announcement ends once nobody is
+left to offer the revision to, the node stops being the placement's primary, the
 placement's state goes away, or the node stops. A newer checkpoint taken meanwhile raises the
 revision on offer instead of starting a second offer. Each announcer retains the installed route
 and reads its primary and replica set from the same assignment slot used by checkpoint execution.
 Removal, a replaced identity or loss of primary ownership ends its next step. Terminal runtime
-teardown cancels a pending announcement dispatch or retry wait after domain drain, then joins the
-announcers before withdrawing their routes. These messages are availability hints; the replica's
-periodic synchronization supplies a hint cancelled during shutdown. The owner records
+teardown cancels a pending announcement dispatch after domain drain, then joins the announcers
+before withdrawing their routes; a replica whose offer a stopping owner cancelled synchronizes with
+the placement's next owner when its replica task starts. The owner records
 the highest revision each
 replica acknowledged, so an acknowledgement delivered after a newer one never lowers it, and a
 Kafka offset commit waiting for its replica quorum, like a WASM checkpoint waiting for its replicas,
@@ -2727,8 +2757,12 @@ task that keeps its copy of that placement current, which keeps the announcement
 waits when it is busy; an announcement of a placement the replica holds no state for wakes nothing.
 The announcements of a branch-keyed entity's lifecycle and branch checkpoints wake the entity's one
 replica task, which takes the newest announcement of each at the start of its next round and
-fetches or acknowledges each announced revision then. The task also runs a round every replication
-poll interval, so a checkpoint whose announcement was lost reaches the replica within one interval.
+fetches or acknowledges each announced revision then. The owner also offers `BranchCheckpointsChanged`,
+its newest lifecycle revision and how far its catalog of the entity's branch checkpoints reached, to
+each replica that takes the entity's offers, at most once every `--runtime-state-publication-interval`
+while the entity's branches change; a round it alone starts asks for the lifecycle or reads the
+catalog only when the replica lacks what the offer names. The branch states of an entity share the
+readiness of its lifecycle placement.
 
 The owner publishes an empty final window checkpoint when it evicts a window branch, unless a later
 lifetime of the key published the checkpoint ([The lifetimes of a branch
@@ -2762,8 +2796,7 @@ Kafka offset replica catch-up first asks `describe_kafka_offsets` on the Command
 the owner's revision advanced. Its typed answer distinguishes an unchanged revision, a newer
 revision, and the shared remote-operation refusal classes. An unchanged checkpoint is neither
 encoded nor transferred. A newer checkpoint uses `sync_kafka_offsets` on Bulk with the Snapshot
-subquota, and waits for its chunks for as long as the owner and its connection live,
-independently of the replica polling cadence.
+subquota, and waits for its chunks for as long as the owner and its connection live.
 Its native checkpoint retains the optional applied-start generation beside every offset and topic
 schedule, so promotion does not reapply an explicit start.
 The owner retains the admitted offset topology and reads its conservative revision before the

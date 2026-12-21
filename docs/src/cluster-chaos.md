@@ -2344,7 +2344,7 @@ round reads seven statements:
 - `SHOW REORDERER chaos_reorderer STATE pending`
 - `SHOW CORRELATOR chaos_correlator STATE left` (and `right`)
 - `SHOW WASM PROCESSOR chaos_counter STATE`
-- `SHOW INFERENCER chaos_running STATE tensor_1` (and `header`)
+- `SHOW INFERENCER chaos_running STATE header` (and `state`)
 
 A typed refusal is an observation, as a page is. Only an answer without the typed envelope is
 unreadable. Each read keeps the CLI's stdout as `<family>.txt` and its stderr as `<family>.stderr`,

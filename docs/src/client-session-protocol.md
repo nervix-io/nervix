@@ -3169,12 +3169,13 @@ preserves every section through the generic inspection contract.
 
 Stateful processor reads use `StateTablePage` on the same envelope. Deduplicators offer `keys`;
 reorderers offer `pending`; correlators offer `left` and `right`; windows offer `rows`, `header`
-and `accumulators`; inferencers offer `header` and `tensor_1` onwards in `STATE` declaration order.
-Each statement names one table and optional `WHERE` condition. For inferencers, any sensitive input
-or key makes the complete `values` cell redacted while float bits survive without numeric
-conversion. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
-each table's columns. All clients preserve both `StateTablePage` and `StateInspectionPage` through
-their typed inspection surface.
+and `accumulators`; inferencers offer `header` and `state`. Each statement names one table and
+optional `WHERE` condition. An inferencer's `state` table has one row per branch with one column
+per state schema field, typed as the schema declares it, with bit-exact `F32` values. A field
+declared sensitive is a redacted cell, and any sensitive input or key redacts every field's
+cell. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
+each table's columns. All clients preserve both `StateTablePage` and `StateInspectionPage`
+through their typed inspection surface.
 
 A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
 relay delivers typed `DescribeRecord` responses under the command's request ID before its one
@@ -3182,13 +3183,14 @@ terminal `CommandOutcome`, in the order its parts became ready. `DescribeStarted
 node, the zero-based statement index, how many units will report and the lines of the description
 that need no owner. Each `DescribeUnitRecord` gives a unit's `PlacementUnit`, its owner when it has
 one, the `DescribeUnitResult` union (`StateInspectionCounts`, an inferencer's `InferencerUnitFacts`
-with each scheduled replica's `InferencerReplicaFacts`, or the `StateInspectionRefused` that takes
-their place) and the lines a reader prints for it; units arrive as their owners answer, in no fixed
-order, and a later record for a unit replaces an earlier one. `DescribeMetricsRecord` carries the
-metrics lines the owners reported. The terminal outcome's message is the complete description, units
-in unit order, so a client that ignores the records loses nothing. Such a `DESCRIBE` has no time
-limit and never admits itself, so a `CancelRequest` always stops it, answered as cancelled before
-admission. The records' lines are a presentation; a client reads the typed facts.
+with its state, loaded model sessions and their native memory and each scheduled replica's
+`InferencerReplicaFacts`, or the `StateInspectionRefused` that takes their place) and the lines a
+reader prints for it; units arrive as their owners answer, in no fixed order, and a later record for
+a unit replaces an earlier one. `DescribeMetricsRecord` carries the metrics lines the owners
+reported. The terminal outcome's message is the complete description, units in unit order, so a
+client that ignores the records loses nothing. Such a `DESCRIBE` has no time limit and never admits
+itself, so a `CancelRequest` always stops it, answered as cancelled before admission. The records'
+lines are a presentation; a client reads the typed facts.
 
 `StateInspectionCounts` carries the optional `resident_memory` table in both inspection
 envelopes and typed description records. Its two unsigned byte counts describe private state

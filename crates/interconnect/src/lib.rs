@@ -140,9 +140,10 @@ pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
 pub use runtime_state::{
     BranchCheckpointCursor, BranchCheckpointListing, BranchCheckpointListingRequest,
     BranchCheckpointListingResponse, BranchCheckpointPage, BranchCheckpointRevision,
-    DescribeKafkaOffsets, FetchStateCheckpoint, KafkaOffsetRevision, OwnershipHandoffCheckpoint,
-    RuntimeState, RuntimeStateKind, StateCheckpointAvailable, StateCheckpointRead,
-    StatePlacementEnvelope, StateReplicationAck, StateSchema, StateSnapshotEnvelope,
+    BranchCheckpointsChanged, DescribeKafkaOffsets, FetchStateCheckpoint, KafkaOffsetRevision,
+    OfferedCheckpoint, OwnershipHandoffCheckpoint, ReplicaReadiness, RuntimeState,
+    RuntimeStateKind, StateCheckpointAvailable, StateCheckpointRead, StatePlacementEnvelope,
+    StateReplicaReadiness, StateReplicationAck, StateSchema, StateSnapshotEnvelope,
     StateSyncRequest, StateSyncResponse, SyncKafkaOffsets,
 };
 pub use settings::{
@@ -471,6 +472,8 @@ pub enum ControlEnvelope {
     Terminate,
     StateReplicationAck(StateReplicationAck),
     StateCheckpointAvailable(StateCheckpointAvailable),
+    BranchCheckpointsChanged(BranchCheckpointsChanged),
+    StateReplicaReadiness(StateReplicaReadiness),
     Request(RequestEnvelope),
     Response(ResponseEnvelope),
     RuntimeErrorEvent(RuntimeErrorEvent),
@@ -969,6 +972,18 @@ pub struct PausedDomainDrainRequest {
     pub revision: u64,
 }
 
+/// Asks a node to deliver the rows the named graph nodes hold on it, and those that reach them
+/// later, until the coordinator withdraws the question. The coordinator's hold waits until an
+/// ingestor's records are finished, and these graph nodes can hold them. The node announces
+/// nothing: the coordinator reads what is left from the node that runs the ingestor.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecordDeliveryRequest {
+    pub coordination: CoordinationIdentity,
+    pub domain: DomainName,
+    /// The graph nodes that can hold the records, and the relays they read them from.
+    pub graph_nodes: Vec<NodeRef>,
+}
+
 /// What a coordinator asks a node about a drain. Each question has its own coordination identity,
 /// which its readings and its answer carry back. A question either settles, and the node answers
 /// it once it reaches the asked state, or stands, and the node announces each new reading until
@@ -991,6 +1006,8 @@ pub enum DrainWatch {
     /// Settles once the node's units of a parametrizer's partition transition hold, claim and park
     /// nothing outside their partition, with their holdings.
     PartitionTransition(partition_transition::PartitionTransitionDrainRequest),
+    /// Stands, with no reading: the node keeps delivering the rows of the graph nodes it names.
+    RecordDelivery(RecordDeliveryRequest),
 }
 
 impl DrainWatch {
@@ -1003,6 +1020,7 @@ impl DrainWatch {
             Self::StopDrain(request) => &request.coordination,
             Self::StopReport(request) => &request.coordination,
             Self::PartitionTransition(request) => &request.coordination,
+            Self::RecordDelivery(request) => &request.coordination,
         }
     }
 
@@ -1015,6 +1033,7 @@ impl DrainWatch {
             Self::StopDrain(request) => &request.domain,
             Self::StopReport(request) => &request.domain,
             Self::PartitionTransition(request) => &request.domain,
+            Self::RecordDelivery(request) => &request.domain,
         }
     }
 }
@@ -1625,9 +1644,10 @@ impl ControlEnvelope {
     pub(crate) fn pool_class(&self) -> PoolClass {
         match self {
             Self::RuntimeErrorEvent(_) => PoolClass::Management,
-            Self::StateReplicationAck(_) | Self::StateCheckpointAvailable(_) => {
-                PoolClass::Replication
-            }
+            Self::StateReplicationAck(_)
+            | Self::StateCheckpointAvailable(_)
+            | Self::BranchCheckpointsChanged(_)
+            | Self::StateReplicaReadiness(_) => PoolClass::Replication,
             Self::Request(request) => request.class,
             Self::Response(response) => response.class,
             Self::Terminate => PoolClass::Commands,

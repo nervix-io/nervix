@@ -1,5 +1,5 @@
 //! Layer: vocabulary.
-//! Owns: typed inference state counts and observed revision summaries.
+//! Owns: typed inference state and session counts and observed revision summaries.
 //! Depends on: node identities and serialization.
 //! Must not know: tensor values, state owners, collection or transport.
 
@@ -23,13 +23,19 @@ pub struct InferencerReplicaProgress {
     pub replicated_revision: Option<u64>,
 }
 
-/// Counts from current immutable tensor publications, without inspecting tensor or key values.
+/// Counts from current immutable tensor publications and loaded model sessions, without inspecting
+/// tensor or key values.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct InferencerStateSummary {
     pub branches: u64,
     pub state_bytes: u64,
+    /// Model sessions the unit's branches have loaded. A branch loads its own on its first batch.
+    pub sessions: u64,
+    /// Native memory those sessions hold: their models and the working memory they retain. It
+    /// leaves out the tensors counted in `state_bytes`.
+    pub session_bytes: u64,
     /// Maximum branch-local revision observed at this stage; absent when there was no state.
     pub published_revision: Option<u64>,
     pub persisted_revision: Option<u64>,
