@@ -72,6 +72,16 @@ native-client TLS scenarios verify the server certificate against their explicit
 authority. These fixtures preserve the ordinary startup, observation and teardown budgets and
 the scenario suite's parallelism.
 
+Every console page opens through one loader, which waits until the console's application started.
+Chrome gives up each connection it is still setting up when an address of the machine appears or
+goes away, and every container or container network a scenario starts or removes changes one. A
+page that lost its script this way stays blank, so the loader loads it again within the console's
+ordinary assertion bound and notes that in the scenario log. Pages over HTTPS meet this most,
+because their connections take longest to set up. The loader repeats a load for that one browser
+error, `net::ERR_NETWORK_CHANGED`, which no node can cause. Any other failure to load or start the
+console fails the step that opened it, naming the page's final address, its HTTP status, and the
+first eight requests of the load that failed, each with Chrome's reason.
+
 HTTPS native session fixtures copy an explicit fixture certificate and key into each node's storage
 root during initial provisioning. Restart reuses those files. The rotation scenario replaces one
 node's files, observes the initially loaded leaf on a fresh connection before restart, then the
@@ -1120,7 +1130,7 @@ The suite has one pool of **run slots**. Right before a run starts, it asks the 
 `scripts/build_parallelism.py`, how many CPUs it may use: the idle ones in the default `measured`
 mode, but no more than the memory its scenarios take fits in, every usable one in `full`, and a
 quarter of them in `cautious`, as
-[How Much Runs At Once](./developing-nervix.md#how-much-runs-at-once) describes. The run takes its
+[Build And Test Parallelism](./build-and-test-parallelism.md#modes) describes. The run takes its
 suite's declared scenarios for every granted CPU, three for the scenario suite and two for the
 client conformance suite (`--suite client-conformance`), and never more than 48, the most the one
 runner thread drives well. `--concurrency` sets an absolute slot count instead, and is the only
@@ -2015,8 +2025,18 @@ The harness keeps these boundaries explicit.
   excluding the gate's synthetic redelivery of a frame it already recorded. Extra real connections
   do not imply extra domain-clock generations. Failed browser scenes retain their connection
   frames, terminal, held-frame count and prompt visibility and disabled state before cleanup
-  releases the pauses. Reading this evidence has the existing console assertion bound and reports
-  an unreadable page without preventing pause cleanup.
+  releases the pauses. They also retain the page's age, the status, size and times of each of its
+  files that arrived, and the first sixteen errors it raised: an uncaught exception, a rejection
+  nothing handled, or a file that failed to load. A console that never started made no connection,
+  so only these tell a file still on its way from a script that failed. Files are named by their
+  path, since the page's address carries its credentials. Reading this evidence has the existing
+  console assertion bound and reports an unreadable page without preventing pause cleanup.
+- **Console restore losses.** The scenario that takes a restore's connection away while a cut-off
+  leader serves it first holds the restore on that node, after its reference lookup and before its
+  admission proposal. Such a leader refuses a restore as soon as it cannot confirm its lease, which
+  can happen before the page's connection is closed and would leave no connection to lose. The hold
+  ends once the connection is lost, and the page sends the restore again under the same reference
+  when it learns of the next leader.
 - **Console backup download pauses.** The console reload scenarios hold the archive's first
   download before it streams, so the reload interrupts a download in progress. The archive is
   assembled and served by the leader that completes the backup. A leadership move while the backup
@@ -4485,8 +4505,8 @@ The lane starts after its prerequisites, `just tests-deps`, and first builds eve
 executable and diagnostic paced driver with Cargo under a build budget of its own. Each build is a
 Cargo step of the sizing owner, `scripts/build_parallelism.py`: right before the build starts, the
 owner measures the machine and sets its compiler count, and while the build compiles
-`nervix-server` or `nervix-scenarios` it holds the server's memory share ([How much runs at
-once](developing-nervix.md#how-much-runs-at-once)). Outside a validation run a step never waits, so
+`nervix-server` or `nervix-scenarios` it holds the server's memory share ([Memory
+Shares](build-and-test-parallelism.md#memory-shares)). Outside a validation run a step never waits, so
 the owner adds no wait to the build stage. No workload
 runs during that stage. Only after every executable is available does the unchanged workload
 budget start; neither compilation nor warming a local build directory consumes it. Both stages
