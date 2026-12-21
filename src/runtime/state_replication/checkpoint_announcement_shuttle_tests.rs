@@ -2,8 +2,10 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The ordering invariants of one placement's announcement and replica reports: an
-//!   offered revision always has an announcer, a retired replication ends its announcer, and an
-//!   owner's announcement wakes the replica task that keeps that replica's copy current.
+//!   offered revision always has an announcer, a replica that says it is ready again is offered the
+//!   newest revision whatever the announcer does meanwhile, a retired replication ends its
+//!   announcer, and an owner's announcement wakes the replica task that keeps that replica's copy
+//!   current.
 //! - **Depends on.** The production checkpoint replication and the Shuttle runner of the model
 //!   harness.
 //! - **Must not know.** What a checkpoint holds, the interconnect, or stable storage.
@@ -16,9 +18,11 @@
 use std::collections::BTreeSet;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_checkpoint_replication::{Announcer, AnnouncerStep, CheckpointReplication};
+use nervix_checkpoint_replication::{
+    Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch,
+};
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::ClusterNodeName;
+use nervix_models::{ClusterNodeIncarnation, ClusterNodeName};
 use nervix_primitives::sync::{
     StdArc,
     atomic::{AtomicU64, Ordering},
@@ -82,6 +86,75 @@ fn an_offer_racing_the_end_of_an_announcement() {
 #[test]
 fn shuttle_an_offer_racing_the_end_of_an_announcement_is_always_announced() {
     check_interleavings(an_offer_racing_the_end_of_an_announcement);
+}
+
+fn switch(counter: u64) -> ReadinessSwitch {
+    ReadinessSwitch {
+        incarnation: ClusterNodeIncarnation::new(1),
+        counter,
+    }
+}
+
+/// A replica that declined the owner's offers says it is ready again while the owner offers a newer
+/// revision. Whichever comes first, an announcer offers the replica the newest revision after it
+/// said it is ready, so the replica ends up holding it: an offer that skipped the replica as not
+/// ready, racing a ready switch that found the announcement running, would leave the replica
+/// behind with nothing to offer it the revision again.
+fn a_ready_switch_racing_an_announcement() {
+    shuttle::future::block_on(async {
+        let replication = StdArc::new(CheckpointReplication::new());
+        replication.replica_not_ready(&replica(), switch(1));
+        let first = replication
+            .offer(1)
+            .assured("an idle replication starts an announcer");
+        let announcing =
+            nervix_primitives::task::spawn(announce_to_ready(replication.clone(), first));
+        let offering = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            async move {
+                if let Some(second) = replication.offer(2) {
+                    announce_to_ready(replication, second).await;
+                }
+            }
+        });
+        let resuming = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            async move {
+                if let Some(resumed) = replication.replica_ready(&replica(), switch(2)) {
+                    announce_to_ready(replication, resumed).await;
+                }
+            }
+        });
+        announcing.await.assured(MODEL_TASK_JOINS);
+        offering.await.assured(MODEL_TASK_JOINS);
+        resuming.await.assured(MODEL_TASK_JOINS);
+        let held = replication.with_progress(|progress| progress.held(&replica()));
+        assert_eq!(
+            held,
+            Some(2),
+            "a replica ready again was left without the newest revision"
+        );
+    });
+}
+
+/// Drive `announcer` as the runtime's announcer task does, with the placement's one replica
+/// fetching and acknowledging every revision the announcer offers it. The announcer itself skips
+/// the replica while it does not take offers, under the same lock as its readiness switch.
+async fn announce_to_ready(replication: StdArc<CheckpointReplication>, mut announcer: Announcer) {
+    let replicas = BTreeSet::from([replica()]);
+    loop {
+        let step = announcer.next(&replicas);
+        let AnnouncerStep::Offer { revision, .. } = step else {
+            return;
+        };
+        nervix_primitives::task::yield_now().await;
+        replication.record(&replica(), revision);
+    }
+}
+
+#[test]
+fn shuttle_a_replica_ready_again_is_offered_the_newest_revision() {
+    check_interleavings(a_ready_switch_racing_an_announcement);
 }
 
 /// The replicated state goes away while its announcer offers a revision to a replica that never

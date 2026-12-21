@@ -380,6 +380,42 @@ enum SchemaFieldContext {
     Wire(ModelKind, WireSchemaName),
 }
 
+/// The schema whose fields a `ref:schema_field` position names: the schema an `ALTER` alters, or the
+/// state schema a `CREATE INFERENCER` names before its `INITIALIZE` and `SAVE` entries.
+fn schema_field_context(tokens: &[Token]) -> Option<SchemaFieldContext> {
+    alter_schema_context(tokens).or_else(|| inferencer_state_schema(tokens))
+}
+
+/// The schema `STATE SCHEMA` names in the inferencer statement being written, once it is written.
+fn inferencer_state_schema(tokens: &[Token]) -> Option<SchemaFieldContext> {
+    kw(Keyword::Create)
+        .ignore_then(if_not_exists_clause())
+        .ignore_then(kw(Keyword::Inferencer))
+        .then_ignore(any().repeated())
+        .then_ignore(end())
+        .parse(tokens)
+        .into_output()?;
+    let name = tokens.windows(3).find_map(|window| match window {
+        [
+            Token::Word(Word::KnownWord {
+                iden: Keyword::State,
+                ..
+            }),
+            Token::Word(Word::KnownWord {
+                iden: Keyword::Schema,
+                ..
+            }),
+            name,
+        ] => Some(name),
+        _ => None,
+    })?;
+    schema_name()
+        .then_ignore(end())
+        .parse(std::slice::from_ref(name))
+        .into_output()
+        .map(SchemaFieldContext::Schema)
+}
+
 fn alter_schema_context(tokens: &[Token]) -> Option<SchemaFieldContext> {
     let internal = kw(Keyword::Schema)
         .ignore_then(schema_name())
@@ -526,7 +562,7 @@ impl ClientStatementGrammar {
     /// of its expressions and fields, are built for each completion.
     pub fn suggest_expectations(&self, input: &str, cursor: usize) -> Vec<CompletionExpectation> {
         let (labels, tokens) = self.completion(input, cursor);
-        let schema = alter_schema_context(&tokens);
+        let schema = schema_field_context(&tokens);
         let expression = expression_completion::ExpressionCompletion::new(&tokens);
         let source = expression.ingestor_reference();
         let references = reference_completion::ReferenceCompletion::new(&tokens, &labels);
@@ -1919,8 +1955,8 @@ mod tests {
     fn state_table_completion_offers_tables_and_three_where_scopes() {
         use meticulous::ResultExt as _;
         use nervix_models::{
-            BuiltinFunctionScope, FieldName, InferencerName, RelayName, SemanticReference,
-            StateInspectedProcessor, StateTableTarget, WindowProcessorName,
+            BuiltinFunctionScope, FieldName, RelayName, SemanticReference, StateInspectedProcessor,
+            StateTableTarget, WindowProcessorName,
         };
 
         let table_cases = [
@@ -1955,9 +1991,7 @@ mod tests {
                 "SHOW INFERENCER score STATE ",
                 vec![
                     CompletionExpectation::Literal("header".to_string()),
-                    CompletionExpectation::Semantic(SemanticReference::InferencerStateTable(
-                        InferencerName::parse("score").assured("valid name"),
-                    )),
+                    CompletionExpectation::Literal("state".to_string()),
                 ],
             ),
         ];

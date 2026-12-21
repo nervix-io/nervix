@@ -1,14 +1,15 @@
 Feature: Replica catch-up of branch-keyed state
   A replica keeps the branch lifecycle and the state of every branch of a branch-keyed entity
-  current through catch-up rounds: one when the owner announces a checkpoint, and one every
-  replication poll interval, which learns only what changed in the owner's catalog of the entity's
-  branch checkpoints since the previous round. These scenarios lose every checkpoint announcement
-  on every node, so each checkpoint a replica holds arrived through a round it ran on its own.
+  current through catch-up rounds: one when it starts, and one whenever the owner offers a
+  checkpoint or what changed among the entity's branches, which learns only what changed in the
+  owner's catalog of the entity's branch checkpoints since the previous round. A replica that cannot
+  take an offer tells the owner it is not ready, and the owner offers it nothing until it says it is
+  ready again, which has the owner offer it the entity's changes then.
 
-  Scenario: A WASM checkpoint reaches its replica through catch-up rounds when every announcement is lost
+  Scenario: A WASM checkpoint completes once a replica that declined its offers is ready again
     Given Kafka is running
     And runtime replication is configured with replica count 1 and snapshot interval "100ms"
-    And runtime state checkpoint announcements are lost
+    And runtime state replicas decline every offer
     And a 3 node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"
     And the leader node is configured with these Plexus commands
@@ -63,7 +64,7 @@ Feature: Replica catch-up of branch-keyed state
       """
     And Kafka consumer group "wasm_catch_up_group_{{test_id}}" eventually has 1 consumers
     # Each checkpoint releases its source acknowledgement only once the replica holds it, and the
-    # replica learns of it only from its own catch-up rounds.
+    # replica declines every offer until it takes offers again.
     When Kafka message is published to topic "wasm_catch_up_in_{{test_id}}"
       """
       {"value":1,"tenant":"alpha"}
@@ -80,6 +81,8 @@ Feature: Replica catch-up of branch-keyed state
       """
       {"value":12,"tenant":"beta"}
       """
+    Then within "30s" Kafka consumer group "wasm_catch_up_group_{{test_id}}" next offset for topic "wasm_catch_up_in_{{test_id}}" partition 0 is "below 1"
+    When runtime state replicas take offers again
     Then within "90s" Kafka consumer group "wasm_catch_up_group_{{test_id}}" next offset for topic "wasm_catch_up_in_{{test_id}}" partition 0 is "at least 4"
     And within "10s" the relay subscription receives payloads containing all fragments
       """
@@ -87,9 +90,9 @@ Feature: Replica catch-up of branch-keyed state
       key={"tenant":"beta"} | "tenant":"beta" | "value":12
       """
 
-  Scenario: A promoted replica suppresses the duplicates of every branch it caught up when every announcement was lost
+  Scenario: A promoted replica suppresses the duplicates of every branch it caught up once it took offers again
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
-    And runtime state checkpoint announcements are lost
+    And runtime state replicas decline every offer
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     When these Plexus commands are executed through the client on node "node-1"
@@ -156,9 +159,10 @@ Feature: Replica catch-up of branch-keyed state
       key={"tenant":"acme"} | "transaction_id":"txn-2"
       key={"tenant":"beta"} | "transaction_id":"txn-2"
       """
-    # The owner publishes the keys within 100 milliseconds, and each replica round, at least one a
-    # second, catches up the branches that changed.
-    When physical time passes for "3s"
+    # Once the replica takes offers again, it tells the owner so, and the owner offers it the
+    # entity's changes, which its next round catches up.
+    When runtime state replicas take offers again
+    And physical time passes for "3s"
     And node "{{failed_owner}}" is stopped
     Then node "{{promoted_replica}}" eventually observes a stable leader
     And within "60s" node "{{promoted_replica}}" eventually reports scheduled "deduplicator" "dedup_txns" owner equals placeholder "promoted_replica"
@@ -188,4 +192,311 @@ Feature: Replica catch-up of branch-keyed state
       """
       key={"tenant":"acme"} | "transaction_id":"txn-3"
       key={"tenant":"beta"} | "transaction_id":"txn-3"
+      """
+
+  Scenario: A promoted replica suppresses the duplicates its owner published but never saved
+    Given runtime replication is configured with replica count 1 and snapshot interval "1s"
+    And node-1 starts with runtime-replication-poll = 1h
+    And node-2 starts with runtime-replication-poll = 1h
+    And node-3 starts with runtime-replication-poll = 1h
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA transaction ( tenant STRING, transaction_id STRING, amount I64 );
+      CREATE WIRE JSON SCHEMA transaction_wire MODE STRICT (
+        tenant string,
+        transaction_id string,
+        amount integer
+      );
+      CREATE WIRE JSON CODEC transaction_codec
+        FROM WIRE SCHEMA transaction_wire
+        TO SCHEMA transaction;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge dedup-fresh-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/dedup';
+      CREATE HTTP ENDPOINT INGESTOR ingestor_txns
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
+      CREATE DEDUPLICATOR dedup_txns FROM inbound
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
+        MAX TIME 10m
+        PARAMETRIZED BY by_tenant
+        TO deduped
+        INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      DESCRIBE DEDUPLICATOR dedup_txns;
+      """
+    Then the last command output owner is saved as placeholder "failed_owner"
+    And the first replica in the last command output is saved as placeholder "promoted_replica"
+    When these Plexus commands are executed on node "{{promoted_replica}}"
+      """
+      CREATE SUBSCRIPTION before_failover TO deduped;
+      """
+    And http payload is posted to node "{{promoted_replica}}" with host "dedup-fresh-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
+      """
+    And http payload is posted to node "{{promoted_replica}}" with host "dedup-fresh-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":20}
+      """
+    Then within "20s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"acme"} | "transaction_id":"txn-1"
+      key={"tenant":"beta"} | "transaction_id":"txn-1"
+      """
+    # The one-second snapshot saves both branches and the lifecycle that names them, which reach the
+    # replica as checkpoints. From then on nothing is saved for ten minutes and no replica asks its
+    # owner for an hour, so the replica holds the second keys only once the owner offers what its
+    # branches published.
+    When physical time passes for "3s"
+    And these Plexus statements are executed on the leader node
+      """
+      ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 10m;
+      """
+    Then node "{{failed_owner}}" eventually reports status containing "node={{failed_owner}} runtime-state-snapshot-interval running=10m"
+    When these Plexus commands are executed on node "{{promoted_replica}}"
+      """
+      CREATE SUBSCRIPTION after_slower_saves TO deduped;
+      """
+    And http payload is posted to node "{{promoted_replica}}" with host "dedup-fresh-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"acme","transaction_id":"txn-2","amount":30}
+      """
+    And http payload is posted to node "{{promoted_replica}}" with host "dedup-fresh-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"beta","transaction_id":"txn-2","amount":40}
+      """
+    Then within "20s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"acme"} | "transaction_id":"txn-2"
+      key={"tenant":"beta"} | "transaction_id":"txn-2"
+      """
+    # From here the replica keeps the copy it holds, so the owner's last write as it stops never
+    # reaches it.
+    When physical time passes for "5s"
+    And runtime state replicas stop following their owners
+    And node "{{failed_owner}}" is stopped
+    Then node "{{promoted_replica}}" eventually observes a stable leader
+    And within "60s" node "{{promoted_replica}}" eventually reports scheduled "deduplicator" "dedup_txns" owner equals placeholder "promoted_replica"
+    When these Plexus commands are executed on node "{{promoted_replica}}"
+      """
+      CREATE SUBSCRIPTION after_failover TO deduped;
+      """
+    # Each branch's duplicate is posted before its new record, so a duplicate the promoted replica let
+    # through would reach the subscription before that branch's new record does.
+    Then node "{{promoted_replica}}" eventually accepts http traffic for host "dedup-fresh-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"acme","transaction_id":"txn-2","amount":30}
+      """
+    When http payload is posted to node "{{promoted_replica}}" with host "dedup-fresh-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"beta","transaction_id":"txn-2","amount":40}
+      """
+    And http payload is posted to node "{{promoted_replica}}" with host "dedup-fresh-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"acme","transaction_id":"txn-3","amount":50}
+      """
+    And http payload is posted to node "{{promoted_replica}}" with host "dedup-fresh-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"beta","transaction_id":"txn-3","amount":60}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "transaction_id":"txn-3"
+      key={"tenant":"beta"} | "transaction_id":"txn-3"
+      """
+
+  Scenario: A promoted replica suppresses the duplicates of branches that appeared since the last lifecycle snapshot
+    Given runtime replication is configured with replica count 1 and snapshot interval "10m"
+    And node-1 starts with runtime-replication-poll = 1h
+    And node-2 starts with runtime-replication-poll = 1h
+    And node-3 starts with runtime-replication-poll = 1h
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA transaction ( tenant STRING, transaction_id STRING, amount I64 );
+      CREATE WIRE JSON SCHEMA transaction_wire MODE STRICT (
+        tenant string,
+        transaction_id string,
+        amount integer
+      );
+      CREATE WIRE JSON CODEC transaction_codec
+        FROM WIRE SCHEMA transaction_wire
+        TO SCHEMA transaction;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge dedup-appeared-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/dedup';
+      CREATE HTTP ENDPOINT INGESTOR ingestor_txns
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
+      CREATE DEDUPLICATOR dedup_txns FROM inbound
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
+        MAX TIME 10m
+        PARAMETRIZED BY by_tenant
+        TO deduped
+        INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      DESCRIBE DEDUPLICATOR dedup_txns;
+      """
+    Then the last command output owner is saved as placeholder "failed_owner"
+    And the first replica in the last command output is saved as placeholder "promoted_replica"
+    When these Plexus commands are executed on node "{{promoted_replica}}"
+      """
+      CREATE SUBSCRIPTION before_failover TO deduped;
+      """
+    And http payload is posted to node "{{promoted_replica}}" with host "dedup-appeared-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
+      """
+    And http payload is posted to node "{{promoted_replica}}" with host "dedup-appeared-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":20}
+      """
+    Then within "20s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"acme"} | "transaction_id":"txn-1"
+      key={"tenant":"beta"} | "transaction_id":"txn-1"
+      """
+    # The owner's first lifecycle snapshot is ten minutes away. A replica installs a branch's state
+    # only once a lifecycle names the branch, so the replica holds these keys only if the owner
+    # offered it the lifecycle as the branches appeared.
+    When physical time passes for "5s"
+    # From here the replica keeps the copy it holds, so the owner's last write as it stops never
+    # reaches it.
+    And runtime state replicas stop following their owners
+    And node "{{failed_owner}}" is stopped
+    Then node "{{promoted_replica}}" eventually observes a stable leader
+    And within "60s" node "{{promoted_replica}}" eventually reports scheduled "deduplicator" "dedup_txns" owner equals placeholder "promoted_replica"
+    When these Plexus commands are executed on node "{{promoted_replica}}"
+      """
+      CREATE SUBSCRIPTION after_failover TO deduped;
+      """
+    # Each branch's duplicate is posted before its new record, so a duplicate the promoted replica let
+    # through would reach the subscription before that branch's new record does.
+    Then node "{{promoted_replica}}" eventually accepts http traffic for host "dedup-appeared-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
+      """
+    When http payload is posted to node "{{promoted_replica}}" with host "dedup-appeared-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":20}
+      """
+    And http payload is posted to node "{{promoted_replica}}" with host "dedup-appeared-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"acme","transaction_id":"txn-2","amount":30}
+      """
+    And http payload is posted to node "{{promoted_replica}}" with host "dedup-appeared-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"beta","transaction_id":"txn-2","amount":40}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "transaction_id":"txn-2"
+      key={"tenant":"beta"} | "transaction_id":"txn-2"
+      """
+
+  # A cluster of one node assigns no replica, so nobody takes the lifecycle a new branch asks for.
+  # What the node itself keeps must not depend on that offer.
+  Scenario: A node without replicas keeps the branches that appeared since its last lifecycle snapshot
+    Given runtime replication is configured with replica count 1 and snapshot interval "10m"
+    And a 1 node nervix cluster is started
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA transaction ( tenant STRING, transaction_id STRING, amount I64 );
+      CREATE WIRE JSON SCHEMA transaction_wire MODE STRICT (
+        tenant string,
+        transaction_id string,
+        amount integer
+      );
+      CREATE WIRE JSON CODEC transaction_codec
+        FROM WIRE SCHEMA transaction_wire
+        TO SCHEMA transaction;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge dedup-alone-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/dedup';
+      CREATE HTTP ENDPOINT INGESTOR ingestor_txns
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
+        TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE IF NOT EXISTS SCHEMA dedup_txns_key (transaction_id STRING);
+      CREATE DEDUPLICATOR dedup_txns FROM inbound
+        DEDUPLICATE ON SCHEMA dedup_txns_key INHERIT transaction_id
+        MAX TIME 10m
+        PARAMETRIZED BY by_tenant
+        TO deduped
+        INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION before_restart TO deduped;
+      """
+    And http payload is posted to node "node-1" with host "dedup-alone-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
+      """
+    And http payload is posted to node "node-1" with host "dedup-alone-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":20}
+      """
+    Then within "20s" the relay subscription receives payloads containing all fragments
+      """
+      key={"tenant":"acme"} | "transaction_id":"txn-1"
+      key={"tenant":"beta"} | "transaction_id":"txn-1"
+      """
+    When the cluster is restarted
+    And these Plexus commands are executed on node "node-1"
+      """
+      CREATE SUBSCRIPTION after_restart TO deduped;
+      """
+    # Each branch's duplicate is posted before its new record, so a duplicate the node let through
+    # would reach the subscription before that branch's new record does.
+    Then node "node-1" eventually accepts http traffic for host "dedup-alone-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"acme","transaction_id":"txn-1","amount":10}
+      """
+    When http payload is posted to node "node-1" with host "dedup-alone-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"beta","transaction_id":"txn-1","amount":20}
+      """
+    And http payload is posted to node "node-1" with host "dedup-alone-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"acme","transaction_id":"txn-2","amount":30}
+      """
+    And http payload is posted to node "node-1" with host "dedup-alone-{{test_id}}.example.com" path "/dedup"
+      """
+      {"tenant":"beta","transaction_id":"txn-2","amount":40}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "transaction_id":"txn-2"
+      key={"tenant":"beta"} | "transaction_id":"txn-2"
       """

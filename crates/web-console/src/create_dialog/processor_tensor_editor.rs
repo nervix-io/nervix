@@ -1,12 +1,15 @@
-//! The working memory and model tensors of a visual inferencer.
+//! The working memory, model tensors and carried state of a visual inferencer.
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser editing of an inferencer's `WORKING MEMORY` choice, its ordered `INPUTS`,
-//!   `STATE` and `OUTPUT SCHEMA` tensors, each tensor's dense shape axis by axis, the input-field
-//!   picker of its mappings, and the execution mode its shapes imply.
+//! - **Owns.** Browser editing of an inferencer's `WORKING MEMORY` choice, its ordered `INPUTS`
+//!   mappings with the expression or the state field that fills each, its carried state's schema
+//!   and listed fields with each field's `INITIALIZE` value, `SAVE` output and tensor, its ordered
+//!   `OUTPUT SCHEMA` tensors, every tensor's dense shape axis by axis, the live input, state
+//!   schema and state field pickers, and the execution mode its shapes imply.
 //! - **Depends on.** The inferencer draft, typed choice controls and Leptos signals.
-//! - **Must not know.** ONNX inspection, tensor conversion or model execution.
+//! - **Must not know.** ONNX inspection, the fields or types a schema declares, tensor conversion
+//!   or model execution.
 
 #![cfg_attr(
     nervix_lint,
@@ -23,7 +26,8 @@ use super::{
     processor_draft::ProcessorFamily,
     processor_editor::indices,
     processor_inferencer_draft::{
-        DimensionKind, InferencerDraft, StateInitialDraft, TensorList, TensorListEdit,
+        DimensionKind, EditedShape, InferencerDraft, InputSourceKind, StateDraft,
+        StateFieldContext, StateInitialDraft, TensorList, TensorListEdit,
         working_memory_consequence,
     },
 };
@@ -38,6 +42,16 @@ fn edit_inferencer(signals: CreateSignals, edit: impl FnOnce(&mut InferencerDraf
             }
         });
     signals.edit();
+}
+
+/// Applies `edit` to the open inferencer's carried state, while it carries one, as one edit of
+/// the form.
+fn edit_state(signals: CreateSignals, edit: impl FnOnce(&mut StateDraft)) {
+    edit_inferencer(signals, |inferencer| {
+        if let Some(state) = &mut inferencer.state {
+            edit(state);
+        }
+    });
 }
 
 /// What `read` reads from the open inferencer draft, tracked by the view that reads it.
@@ -65,7 +79,6 @@ struct TensorListText {
     up: &'static str,
     down: &'static str,
     remove: &'static str,
-    shape: &'static str,
 }
 
 fn tensor_list_text(list: TensorList) -> TensorListText {
@@ -74,7 +87,8 @@ fn tensor_list_text(list: TensorList) -> TensorListText {
             section: "create-inferencer-inputs",
             heading: "INPUTS",
             explanation: "Each model input is filled by an expression over the live input record, \
-                          the one place an inferencer reads it.",
+                          the one place an inferencer reads it, or receives one field of the \
+                          state schema whole.",
             list: "create-inferencer-input-list",
             entry: "Input tensor",
             add: "create-inferencer-add-input",
@@ -82,23 +96,6 @@ fn tensor_list_text(list: TensorList) -> TensorListText {
             up: "create-inferencer-input-up",
             down: "create-inferencer-input-down",
             remove: "create-inferencer-remove-input",
-            shape: "create-tensor-shape create-inferencer-input-shape",
-        },
-        TensorList::State => TensorListText {
-            section: "create-inferencer-state",
-            heading: "STATE",
-            explanation: "A stateful model carries each state tensor from its output to its input \
-                          on the next row of the same branch, starting from its INITIAL value. \
-                          State tensors have fixed axes, and a stateful inferencer declares no \
-                          BATCH axis in any tensor.",
-            list: "create-inferencer-state-list",
-            entry: "State tensor",
-            add: "create-inferencer-add-state",
-            add_label: "Add state tensor",
-            up: "create-inferencer-state-up",
-            down: "create-inferencer-state-down",
-            remove: "create-inferencer-remove-state",
-            shape: "create-tensor-shape create-inferencer-state-shape",
         },
         TensorList::Outputs => TensorListText {
             section: "create-inferencer-outputs",
@@ -112,12 +109,21 @@ fn tensor_list_text(list: TensorList) -> TensorListText {
             up: "create-inferencer-output-up",
             down: "create-inferencer-output-down",
             remove: "create-inferencer-remove-output",
-            shape: "create-tensor-shape create-inferencer-output-shape",
         },
     }
 }
 
+/// The classes of the shape editor of `edited`.
+fn shape_class(edited: EditedShape) -> &'static str {
+    match edited {
+        EditedShape::Input => "create-tensor-shape create-inferencer-input-shape",
+        EditedShape::StateField => "create-tensor-shape create-inferencer-state-shape",
+        EditedShape::Output => "create-tensor-shape create-inferencer-output-shape",
+    }
+}
+
 /// The ordered tensors of one list: which one is edited, and adding, moving and removing them.
+/// The language requires at least one tensor in each list, so the last one stays.
 #[component]
 fn TensorListControls(list: TensorList, signals: CreateSignals) -> impl IntoView {
     let pending = move || signals.progress.get().is_pending();
@@ -147,7 +153,7 @@ fn TensorListControls(list: TensorList, signals: CreateSignals) -> impl IntoView
                     disabled=move || { pending() || active() + 1 >= count() }
                     on:click=move |_| edit_inferencer(signals, |inferencer| inferencer.edit_tensors(list, TensorListEdit::MoveActiveDown))>"Move down"</button>
                 <button type="button" class=text.remove
-                    disabled=move || { pending() || (list.required() && count() <= 1) }
+                    disabled=move || { pending() || count() <= 1 }
                     on:click=move |_| edit_inferencer(signals, |inferencer| inferencer.edit_tensors(list, TensorListEdit::RemoveActive))>"Remove tensor"</button>
             </div>
         </Show>
@@ -155,28 +161,29 @@ fn TensorListControls(list: TensorList, signals: CreateSignals) -> impl IntoView
     .into_any()
 }
 
-/// The dense shape of the tensor of `list` being edited, axis by axis.
+/// The dense shape `edited` names, axis by axis.
 #[component]
-fn TensorShapeEditor(list: TensorList, signals: CreateSignals) -> impl IntoView {
+fn TensorShapeEditor(edited: EditedShape, signals: CreateSignals) -> impl IntoView {
     let pending = move || signals.progress.get().is_pending();
-    let text = tensor_list_text(list);
     let kind = move |axis: usize| {
-        read_inferencer(signals, |inferencer| match inferencer.active_shape(list) {
-            Some(shape) => shape.dimension_kind(axis),
-            None => None,
+        read_inferencer(signals, |inferencer| {
+            match inferencer.edited_shape(edited) {
+                Some(shape) => shape.dimension_kind(axis),
+                None => None,
+            }
         })
     };
     let choose = move |axis: usize, chosen: DimensionKind| {
         edit_inferencer(signals, |inferencer| {
-            if let Some(shape) = inferencer.active_shape_mut(list) {
+            if let Some(shape) = inferencer.edited_shape_mut(edited) {
                 shape.set_kind(axis, chosen);
             }
         });
     };
     let section = view! {
-        <fieldset class=text.shape>
+        <fieldset class=shape_class(edited)>
             <legend>"Dense tensor shape"</legend>
-            <p class="create-tensor-type">{move || read_inferencer(signals, |inferencer| match inferencer.active_shape(list) {
+            <p class="create-tensor-type">{move || read_inferencer(signals, |inferencer| match inferencer.edited_shape(edited) {
                 Some(shape) => format!(
                     "{} TENSOR<{}>: an inferencer tensor is dense, of {} elements. Each axis has a fixed size, is DYNAMIC, or is the BATCH axis of a batched model.",
                     shape.representation.as_ref(),
@@ -186,7 +193,7 @@ fn TensorShapeEditor(list: TensorList, signals: CreateSignals) -> impl IntoView 
                 None => String::new(),
             })}</p>
             <div class="create-tensor-dimensions">
-                <For each=move || indices(read_inferencer(signals, |inferencer| inferencer.active_axis_count(list))) key=|axis| *axis
+                <For each=move || indices(read_inferencer(signals, |inferencer| inferencer.edited_axis_count(edited))) key=|axis| *axis
                     children=move |axis| view! {
                         <div class="create-tensor-dimension" data-dimension=axis.to_string()>
                             <span>{format!("Axis {}", axis + 1)}</span>
@@ -205,7 +212,7 @@ fn TensorShapeEditor(list: TensorList, signals: CreateSignals) -> impl IntoView 
                             <Show when=move || kind(axis) == Some(DimensionKind::Size) fallback=|| ()>
                                 <input class="create-tensor-dimension-size" type="text" inputmode="numeric" autocomplete="off"
                                     aria-label=format!("Axis {} size", axis + 1)
-                                    prop:value=move || read_inferencer(signals, |inferencer| match inferencer.active_shape(list) {
+                                    prop:value=move || read_inferencer(signals, |inferencer| match inferencer.edited_shape(edited) {
                                         Some(shape) => shape.size_text(axis),
                                         None => String::new(),
                                     })
@@ -213,27 +220,27 @@ fn TensorShapeEditor(list: TensorList, signals: CreateSignals) -> impl IntoView 
                                     on:input=move |event| {
                                         let value = event_target_value(&event);
                                         edit_inferencer(signals, |inferencer| {
-                                            if let Some(shape) = inferencer.active_shape_mut(list) { shape.set_size(axis, value); }
+                                            if let Some(shape) = inferencer.edited_shape_mut(edited) { shape.set_size(axis, value); }
                                         });
                                     } />
                             </Show>
                             <button type="button" class="create-tensor-remove-dimension" disabled=pending
                                 on:click=move |_| edit_inferencer(signals, |inferencer| {
-                                    if let Some(shape) = inferencer.active_shape_mut(list) { shape.remove_dimension(axis); }
+                                    if let Some(shape) = inferencer.edited_shape_mut(edited) { shape.remove_dimension(axis); }
                                 })>"Remove axis"</button>
                         </div>
                     } />
             </div>
             <button type="button" class="create-tensor-add-dimension" disabled=pending
                 on:click=move |_| edit_inferencer(signals, |inferencer| {
-                    if let Some(shape) = inferencer.active_shape_mut(list) { shape.add_dimension(); }
+                    if let Some(shape) = inferencer.edited_shape_mut(edited) { shape.add_dimension(); }
                 })>"Add axis"</button>
         </fieldset>
     };
     section.into_any()
 }
 
-/// A text field of the tensor of `list` being edited.
+/// A text field of the tensor or state field being edited.
 #[component]
 fn TensorTextField(
     class_name: &'static str,
@@ -270,29 +277,52 @@ fn set_input_tensor(inferencer: &mut InferencerDraft, value: String) {
     }
 }
 
-fn state_input(inferencer: &InferencerDraft) -> String {
-    match inferencer.state.active() {
-        Some(binding) => binding.input.clone(),
+fn input_expression(inferencer: &InferencerDraft) -> String {
+    match inferencer.inputs.active() {
+        Some(mapping) => mapping.expression().unwrap_or_default().to_string(),
         None => String::new(),
     }
 }
 
-fn set_state_input(inferencer: &mut InferencerDraft, value: String) {
-    if let Some(binding) = inferencer.state.active_mut() {
-        binding.input = value;
+/// What the `INPUTS` mapping being edited receives from the state field it reads.
+fn input_state_tensor_text(inferencer: &InferencerDraft) -> String {
+    match inferencer.active_input_state_tensor() {
+        Some(tensor) => format!(
+            "The model receives the field whole as {}, the tensor the carried state declares for \
+             it.",
+            tensor.to_canonical_plexus()
+        ),
+        None => "The model receives the field whole, as the tensor the carried state below \
+                 declares for it."
+            .to_string(),
     }
 }
 
-fn state_output(inferencer: &InferencerDraft) -> String {
-    match inferencer.state.active() {
-        Some(binding) => binding.output.clone(),
+fn state_save(inferencer: &InferencerDraft) -> String {
+    match inferencer.active_state_field() {
+        Some(listed) => listed.save.clone(),
         None => String::new(),
     }
 }
 
-fn set_state_output(inferencer: &mut InferencerDraft, value: String) {
-    if let Some(binding) = inferencer.state.active_mut() {
-        binding.output = value;
+fn set_state_save(inferencer: &mut InferencerDraft, value: String) {
+    if let Some(listed) = inferencer.active_state_field_mut() {
+        listed.save = value;
+    }
+}
+
+/// The type the state field being edited must have in its schema, as its tensor implies it.
+fn state_type_text(inferencer: &InferencerDraft) -> String {
+    let carried = match inferencer.active_state_field() {
+        Some(listed) => listed.carried_type(),
+        None => None,
+    };
+    match carried {
+        Some(carried) => format!(
+            "This tensor carries a field of type {carried}; the state schema must declare the \
+             field exactly so."
+        ),
+        None => "Size every axis to see the field type this tensor carries.".to_string(),
     }
 }
 
@@ -317,95 +347,221 @@ fn InputTensors(
 ) -> impl IntoView {
     let pending = move || signals.progress.get().is_pending();
     let text = tensor_list_text(TensorList::Inputs);
+    let source = move || read_inferencer(signals, InferencerDraft::active_source);
     let section = view! {
         <fieldset class=text.section>
             <legend>{text.heading}</legend>
             <p>{text.explanation}</p>
             <TensorListControls list=TensorList::Inputs signals=signals />
-            <Show when=move || { read_inferencer(signals, |inferencer| inferencer.tensor_count(TensorList::Inputs)) > 0 } fallback=|| ()>
+            <Show when=move || source().is_some() fallback=|| ()>
                 <TensorTextField class_name="create-inferencer-input-name" label="Model input name"
                     read=input_tensor write=set_input_tensor signals=signals />
-                <TensorShapeEditor list=TensorList::Inputs signals=signals />
-                <label class="create-field"><span>"Expression over the live input"</span>
-                    <textarea class="create-inferencer-input-expression"
-                        prop:value=move || read_inferencer(signals, |inferencer| match inferencer.inputs.active() {
-                            Some(mapping) => mapping.expression.clone(),
-                            None => String::new(),
-                        })
+                <fieldset class="create-field create-inferencer-input-source">
+                    <legend>"Filled by"</legend>
+                    <button type="button" data-source="expression"
+                        class:active=move || source() == Some(InputSourceKind::Expression)
                         disabled=pending
-                        on:input=move |event| {
-                            let value = event_target_textarea_value(&event);
-                            edit_inferencer(signals, |inferencer| {
-                                if let Some(mapping) = inferencer.inputs.active_mut() { mapping.expression = value; }
-                            });
-                        } />
-                </label>
-                <ChoiceGroup class_name="create-inferencer-input-fields" label="Insert a live input field"
-                    control=ChoiceControl::InferencerInputField signals=signals request_tx=request_tx
-                    session_generation=session_generation show_detail=true />
+                        on:click=move |_| edit_inferencer(signals, |inferencer| inferencer.read_active_input_from(InputSourceKind::Expression))>"An expression over the live input"</button>
+                    <button type="button" data-source="state"
+                        class:active=move || source() == Some(InputSourceKind::State)
+                        disabled=pending
+                        on:click=move |_| edit_inferencer(signals, |inferencer| inferencer.read_active_input_from(InputSourceKind::State))>"A state field, whole"</button>
+                </fieldset>
+                <Show when=move || source() == Some(InputSourceKind::Expression) fallback=|| ()>
+                    <TensorShapeEditor edited=EditedShape::Input signals=signals />
+                    <label class="create-field"><span>"Expression over the live input"</span>
+                        <textarea class="create-inferencer-input-expression"
+                            prop:value=move || read_inferencer(signals, input_expression)
+                            disabled=pending
+                            on:input=move |event| {
+                                let value = event_target_textarea_value(&event);
+                                edit_inferencer(signals, |inferencer| {
+                                    if let Some(mapping) = inferencer.inputs.active_mut() { mapping.set_expression(value); }
+                                });
+                            } />
+                    </label>
+                    <ChoiceGroup class_name="create-inferencer-input-fields" label="Insert a live input field"
+                        control=ChoiceControl::InferencerInputField signals=signals request_tx=request_tx
+                        session_generation=session_generation show_detail=true />
+                </Show>
+                <Show when=move || source() == Some(InputSourceKind::State) fallback=|| ()>
+                    <ChoiceGroup class_name="create-inferencer-input-state-field" label="State field the model receives whole"
+                        control=ChoiceControl::InferencerInputStateField signals=signals request_tx=request_tx
+                        session_generation=session_generation show_detail=true />
+                    <p class="create-inferencer-input-state-tensor">{move || read_inferencer(signals, input_state_tensor_text)}</p>
+                </Show>
             </Show>
         </fieldset>
     };
     section.into_any()
 }
 
+/// The fields the carried state lists, in the order `INITIALIZE` and `SAVE` write them: which one
+/// is edited, and moving and removing them.
 #[component]
-fn StateTensors(signals: CreateSignals) -> impl IntoView {
+fn StateFieldList(signals: CreateSignals) -> impl IntoView {
     let pending = move || signals.progress.get().is_pending();
-    let text = tensor_list_text(TensorList::State);
-    let initial = move || {
-        read_inferencer(signals, |inferencer| match inferencer.state.active() {
-            Some(binding) => binding.initial.clone(),
-            None => StateInitialDraft::Unselected,
+    let count = move || {
+        read_inferencer(signals, |inferencer| match &inferencer.state {
+            Some(state) => state.fields.len(),
+            None => 0,
         })
     };
+    let active = move || {
+        read_inferencer(signals, |inferencer| match &inferencer.state {
+            Some(state) => state.active,
+            None => 0,
+        })
+    };
+    let name = move |index: usize| {
+        read_inferencer(signals, |inferencer| {
+            let listed = match &inferencer.state {
+                Some(state) => state.fields.get_index(index),
+                None => None,
+            };
+            match listed {
+                Some((field, _)) => field.to_string(),
+                None => String::new(),
+            }
+        })
+    };
+    // A field listed from a schema or domain the draft has since left says it must be chosen
+    // again.
+    let label = move |index: usize| {
+        read_inferencer(signals, |inferencer| {
+            let listed = match &inferencer.state {
+                Some(state) => state.fields.get_index(index),
+                None => None,
+            };
+            match listed {
+                Some((field, listed)) if listed.context == StateFieldContext::Changed => {
+                    format!("{field} (choose it again)")
+                }
+                Some((field, _)) => field.to_string(),
+                None => String::new(),
+            }
+        })
+    };
+    view! {
+        <div class="create-inferencer-state-field-list">
+            <For each=move || indices(count()) key=|index| *index
+                children=move |index| view! {
+                    <button type="button" data-state-field=move || name(index)
+                        class:active=move || active() == index
+                        disabled=pending
+                        on:click=move |_| edit_state(signals, |state| state.select_listed(index))>
+                        {move || label(index)}
+                    </button>
+                } />
+        </div>
+        <Show when=move || { count() > 0 } fallback=|| ()>
+            <div class="create-inferencer-tensor-actions">
+                <button type="button" class="create-inferencer-state-field-up"
+                    disabled=move || { pending() || active() == 0 }
+                    on:click=move |_| edit_state(signals, |state| state.move_active(true))>"Move up"</button>
+                <button type="button" class="create-inferencer-state-field-down"
+                    disabled=move || { pending() || active() + 1 >= count() }
+                    on:click=move |_| edit_state(signals, |state| state.move_active(false))>"Move down"</button>
+                <button type="button" class="create-inferencer-remove-state-field" disabled=pending
+                    on:click=move |_| edit_state(signals, StateDraft::remove_active)>"Remove field"</button>
+            </div>
+        </Show>
+    }
+    .into_any()
+}
+
+/// The `INITIALIZE` value, `SAVE` output and tensor of the state field being edited.
+#[component]
+fn StateFieldEditor(signals: CreateSignals) -> impl IntoView {
+    let pending = move || signals.progress.get().is_pending();
+    let listed = move || {
+        read_inferencer(signals, |inferencer| {
+            inferencer.active_state_field().is_some()
+        })
+    };
+    let initial = move || {
+        read_inferencer(signals, |inferencer| {
+            match inferencer.active_state_field() {
+                Some(listed) => listed.initial.clone(),
+                None => StateInitialDraft::Unselected,
+            }
+        })
+    };
+    let choose = move |chosen: StateInitialDraft| {
+        edit_inferencer(signals, |inferencer| {
+            if let Some(listed) = inferencer.active_state_field_mut() {
+                listed.initial = chosen;
+            }
+        });
+    };
+    view! {
+        <Show when=listed fallback=|| ()>
+            <fieldset class="create-field create-inferencer-state-initialize">
+                <legend>"INITIALIZE"</legend>
+                <button type="button" data-initialize="zeros"
+                    class:active=move || initial() == StateInitialDraft::Zeros
+                    disabled=pending
+                    on:click=move |_| choose(StateInitialDraft::Zeros)>"ZEROS"</button>
+                <button type="button" data-initialize="constant"
+                    class:active=move || matches!(initial(), StateInitialDraft::Constant(_))
+                    disabled=pending
+                    on:click=move |_| edit_inferencer(signals, |inferencer| {
+                        // A constant already being written keeps its text.
+                        if let Some(listed) = inferencer.active_state_field_mut()
+                            && !matches!(listed.initial, StateInitialDraft::Constant(_)) {
+                            listed.initial = StateInitialDraft::Constant(String::new());
+                        }
+                    })>"Constant"</button>
+            </fieldset>
+            <Show when=move || matches!(initial(), StateInitialDraft::Constant(_)) fallback=|| ()>
+                <label class="create-field"><span>"Constant of exactly the field's type, such as [CAST::<F32>(0), CAST::<F32>(1)]"</span>
+                    <textarea class="create-inferencer-state-constant"
+                        prop:value=move || match initial() {
+                            StateInitialDraft::Constant(text) => text,
+                            StateInitialDraft::Unselected | StateInitialDraft::Zeros => String::new(),
+                        }
+                        disabled=pending
+                        on:input=move |event| choose(StateInitialDraft::Constant(event_target_textarea_value(&event))) />
+                </label>
+            </Show>
+            <TensorTextField class_name="create-inferencer-state-save" label="SAVE: the model output port that holds the field's next value"
+                read=state_save write=set_state_save signals=signals />
+            <TensorShapeEditor edited=EditedShape::StateField signals=signals />
+            <p class="create-inferencer-state-type">{move || read_inferencer(signals, state_type_text)}</p>
+        </Show>
+    }
+    .into_any()
+}
+
+/// The state a stateful model carries: the internal schema `STATE SCHEMA` names and the fields of
+/// it the state lists.
+#[component]
+fn CarriedState(
+    signals: CreateSignals,
+    request_tx: RwSignal<Option<RequestSender>>,
+    session_generation: RwSignal<u64>,
+) -> impl IntoView {
+    let pending = move || signals.progress.get().is_pending();
+    let carried = move || read_inferencer(signals, |inferencer| inferencer.state.is_some());
     let section = view! {
-        <fieldset class=text.section>
-            <legend>{text.heading}</legend>
-            <p>{text.explanation}</p>
-            <TensorListControls list=TensorList::State signals=signals />
-            <Show when=move || { read_inferencer(signals, |inferencer| inferencer.tensor_count(TensorList::State)) > 0 } fallback=|| ()>
-                <TensorTextField class_name="create-inferencer-state-input" label="Model state input"
-                    read=state_input write=set_state_input signals=signals />
-                <TensorTextField class_name="create-inferencer-state-output" label="Model state output it comes FROM"
-                    read=state_output write=set_state_output signals=signals />
-                <TensorShapeEditor list=TensorList::State signals=signals />
-                <fieldset class="create-field create-inferencer-state-initial">
-                    <legend>"INITIAL"</legend>
-                    <button type="button" data-initial="zeros"
-                        class:active=move || initial() == StateInitialDraft::Zeros
-                        disabled=pending
-                        on:click=move |_| edit_inferencer(signals, |inferencer| {
-                            if let Some(binding) = inferencer.state.active_mut() { binding.initial = StateInitialDraft::Zeros; }
-                        })>"ZEROS"</button>
-                    <button type="button" data-initial="constant"
-                        class:active=move || matches!(initial(), StateInitialDraft::Constant(_))
-                        disabled=pending
-                        on:click=move |_| edit_inferencer(signals, |inferencer| {
-                            if let Some(binding) = inferencer.state.active_mut()
-                                && !matches!(binding.initial, StateInitialDraft::Constant(_)) {
-                                binding.initial = StateInitialDraft::Constant(String::new());
-                            }
-                        })>"Constant"</button>
-                </fieldset>
-                <Show when=move || matches!(initial(), StateInitialDraft::Constant(_)) fallback=|| ()>
-                    <label class="create-field"><span>"Constant of exactly the declared type and shape, such as [CAST::<F32>(0), CAST::<F32>(1)]"</span>
-                        <textarea class="create-inferencer-state-constant"
-                            prop:value=move || match initial() {
-                                StateInitialDraft::Constant(text) => text,
-                                StateInitialDraft::Unselected | StateInitialDraft::Zeros => String::new(),
-                            }
-                            disabled=pending
-                            on:input=move |event| {
-                                let value = event_target_textarea_value(&event);
-                                edit_inferencer(signals, |inferencer| {
-                                    if let Some(binding) = inferencer.state.active_mut() {
-                                        binding.initial = StateInitialDraft::Constant(value);
-                                    }
-                                });
-                            } />
-                    </label>
-                </Show>
+        <fieldset class="create-inferencer-state">
+            <legend>"STATE SCHEMA"</legend>
+            <p>"A stateful model carries the fields of an internal schema from one row of a branch to the next. INITIALIZE gives a fresh branch each field's first value, an INPUTS tensor reads a field whole as state.<field>, and SAVE names the model output that holds its next value. A field is carried as the dense tensor its type implies, F32 with no axis and ARRAY<F32, 2> with one axis of 2, which its INPUTS binding and its SAVE output both declare. State tensors have fixed axes, and a stateful inferencer declares no BATCH axis in any tensor."</p>
+            <Show when=move || !carried() fallback=|| ()>
+                <button type="button" class="create-inferencer-add-state" disabled=pending
+                    on:click=move |_| edit_inferencer(signals, InferencerDraft::carry_state)>"Carry state"</button>
+            </Show>
+            <Show when=carried fallback=|| ()>
+                <button type="button" class="create-inferencer-remove-state" disabled=pending
+                    on:click=move |_| edit_inferencer(signals, InferencerDraft::remove_state)>"Carry no state"</button>
+                <ChoiceGroup class_name="create-inferencer-state-schema" label="State schema"
+                    control=ChoiceControl::InferencerStateSchema signals=signals request_tx=request_tx
+                    session_generation=session_generation show_detail=true />
+                <ChoiceGroup class_name="create-inferencer-state-fields" label="List a field of the state schema"
+                    control=ChoiceControl::InferencerStateField signals=signals request_tx=request_tx
+                    session_generation=session_generation show_detail=true />
+                <StateFieldList signals=signals />
+                <StateFieldEditor signals=signals />
             </Show>
         </fieldset>
     };
@@ -423,7 +579,7 @@ fn OutputTensors(signals: CreateSignals) -> impl IntoView {
             <Show when=move || { read_inferencer(signals, |inferencer| inferencer.tensor_count(TensorList::Outputs)) > 0 } fallback=|| ()>
                 <TensorTextField class_name="create-inferencer-output-name" label="Model output name"
                     read=output_tensor write=set_output_tensor signals=signals />
-                <TensorShapeEditor list=TensorList::Outputs signals=signals />
+                <TensorShapeEditor edited=EditedShape::Output signals=signals />
             </Show>
         </fieldset>
     };
@@ -481,10 +637,10 @@ pub(super) fn ProcessorTensorEditor(
 ) -> impl IntoView {
     let section = view! {
         <section class="create-inferencer-tensors">
-            <h3>"Model tensors"</h3>
+            <h3>"Model tensors and carried state"</h3>
             <p class="create-inferencer-execution-mode" role="status">{move || read_inferencer(signals, execution_mode_text)}</p>
             <InputTensors signals=signals request_tx=request_tx session_generation=session_generation />
-            <StateTensors signals=signals />
+            <CarriedState signals=signals request_tx=request_tx session_generation=session_generation />
             <OutputTensors signals=signals />
         </section>
     };

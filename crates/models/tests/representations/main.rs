@@ -17,6 +17,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+#[cfg(feature = "arrow")]
 mod arrow_types;
 mod batch_limits;
 mod domain_clock;

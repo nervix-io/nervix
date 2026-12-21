@@ -325,6 +325,8 @@ fn encode_result(
                     &wire::InferencerUnitFactsArgs {
                         branches: summary.branches,
                         state_bytes: summary.state_bytes,
+                        sessions: summary.sessions,
+                        session_bytes: summary.session_bytes,
                         published_revision: summary.published_revision,
                         persisted_revision: summary.persisted_revision,
                         replicas: Some(replicas),
@@ -372,6 +374,8 @@ fn decode_result(
             DescribeUnitResult::Inferencer(InferencerStateSummary {
                 branches: facts.branches(),
                 state_bytes: facts.state_bytes(),
+                sessions: facts.sessions(),
+                session_bytes: facts.session_bytes(),
                 published_revision: facts.published_revision(),
                 persisted_revision: facts.persisted_revision(),
                 replicas,

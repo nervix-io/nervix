@@ -82,11 +82,11 @@ maintenance has no cadence, as [The Leader's Maintenance](#the-leaders-maintenan
 defaults and inspection of these capabilities.
 
 Coordination guarantees use the committed parameter record: forced-recovery budgets, handoff
-reconciliation polling, domain-drain polling and readiness propagation. An operation captures its
+reconciliation polling and readiness propagation. An operation captures its
 applicable values at admission. A polling tick never restarts or extends the operation's deadline.
-An entity gate, a paused domain's drain, a backup cut's drain and a DROP's report ask every node
-at once, and each node replies, or announces its reading, as soon as it reaches the state they wait
-for. An exchange an operation sends
+An entity gate, a paused domain's drain, a backup cut's drain, a DROP's report, a STOP's drain and
+a STOP's report ask every node at once, and each node replies, or announces its reading, as soon as
+it reaches the state they wait for. An exchange an operation sends
 waits for its peer for as long as the peer lives, bounded only by the operation's remaining budget, as
 [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) states. Startup subscribes to
 gossip when it needs settings from a running peer and to committed parameter changes when it needs
@@ -936,16 +936,18 @@ The hold closes its relays upstream first, in the order an alteration's hold use
 entity delivers into a relay the hold fences, because an entity the move leaves alone writes into it
 too, the moved entity drains before that relay closes, so it never waits at the hold that waits for
 it. Each phase closes a fenced relay together with the first moved unit that reads it, and drains
-only moved units, so no phase holds more than the move itself does. Moved ingestors drain first only
-when their rows reach a fenced relay. Every phase stays in force until the whole hold is engaged,
-and the drain of the whole hold freezes the state for capture. A move without such a relay closes
-everything at once.
+only moved units, so no phase holds more than the move itself does. Moved ingestors drain first when
+their rows reach a fenced relay, and when another node runs a moved entity that can still hold one of
+their records: that node would freeze the entity as soon as the entity held nothing, with the record
+still on its way to it. Every phase stays in force until the whole hold is engaged, and the drain of
+the whole hold freezes the state for capture. A move without such a relay or entity closes everything
+at once.
 
 The hold's participants are the live nodes on which the current or the target schedule runs a
 moved entity, a relay the hold fences, or an entity that writes rows into such a relay, in any of
 the ways above. An ingestor that
 runs on every node counts on each node it is assigned to. Only those nodes can admit work into the
-moved unit, hold work it must drain, or run the unit once the handoff activates. The coordinator
+moved unit, hold work of the unit itself, or run the unit once the handoff activates. The coordinator
 asks no other node to hold anything and waits for none of them, so a live node that runs none of
 the unit cannot spend the preparation deadline, however slowly the coordinator reaches it. A
 participant that leaves the cluster while the hold drains, as when every node stops at once, is no
@@ -954,8 +956,33 @@ cluster's membership finds that it left, the coordinator stops asking whether it
 never asks a node that had left before the hold engaged. A participant the coordinator cannot reach
 while it stays a member still fails the unit when that deadline passes.
 
+A moved ingestor's part drains once every record the ingestor admitted is finished, and a node that
+runs nothing of the move can hold one of them: in an emitter that publishes every ten minutes, or in
+a junction that collects for an hour. So while a participant waits for acknowledgements, the
+coordinator asks every node that can hold those records to deliver them, and withdraws the request
+once no participant waits any more. Those are the nodes that run a graph node the records can reach
+while their acknowledgement is open. The acknowledgement ends at a `DETACHED` graph node, at a
+terminal one such as an emitter or a window, and at an error arm, so nothing behind one of those is
+asked ([Pass-through and terminal nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes)).
+Being asked gives a node no part in the move. It fences and freezes nothing for it, every other
+graph node on it keeps its cadence, and the drain ends with the participants' answers alone. A
+record can reach it after it delivered everything it held, sent on by another node, so it goes on
+delivering until the request is withdrawn. Delivering means flushing early, which a flush deadline
+always permits ([Plexus Overview](plexus-overview.md#statement-catalog)): a collecting input, a
+route and an emitter send on what they hold, and a WASM guest is [asked to
+flush](wasm-processor-guests.md#quiesce-flush). What a reorderer keeps until `MAX TIME` and what a
+correlator keeps until a partner arrives are not flushed, and a move waits for them within its
+deadline. An alteration or a change of a partition count that holds an ingestor asks the same nodes.
+This rule holds until a planned move carries pending acknowledgements and buffered batches with it
+instead of waiting for them ([Graceful Lifecycle 04](https://app.clickup.com/t/86bd1jrxw) and
+[23](https://app.clickup.com/t/86bd26317)), and the entity gate deadline bounds the whole hold until
+a move waits without a limit ([Graceful Lifecycle 32](https://app.clickup.com/t/86bd6m1yb)).
+
 Before publishing the ownership freeze, each participant requests a force flush and drains its
-local affected work with the intake and boundary gates already closed. Routes and processors can
+local affected work with the intake and boundary gates already closed. It requests another whenever
+its part of the hold moved since the last one, also when work arrived in a graph node that had already
+flushed, as when an ingestor hands its route a batch it was still dispatching, or a record reaches a
+moved emitter from a relay on another node. Routes and processors can
 therefore finish the obligations that make their state ready to capture. A held handoff denotes
 that completed drain and the installed freeze; frozen owners retain their state until capture and
 activation finish. Preparation retains its original deadline, which bounds neither the hold nor the
@@ -1208,8 +1235,8 @@ no other grace. A voter that never returns is recorded lost when the timeout end
 loss still makes progress.
 
 Forced recovery stages the destination's checkpoint inventory under the destination process
-incarnation and the fingerprint of the unit's target ownership, which covers the definition of the
-unit's node and the record of the unit as the recovery commits it. Applying staged checkpoints accepts
+incarnation and the fingerprint of the unit's target ownership, which covers what the unit's node is
+declared as and the record of the unit as the recovery commits it. Applying staged checkpoints accepts
 only that exact preparation. A relay that only forwards records owns zero durable checkpoints. Its
 committed move can install with an empty inventory if a restart leaves its preparation absent or
 bound to the earlier process. A stateful move with missing or mismatched preparation fails and

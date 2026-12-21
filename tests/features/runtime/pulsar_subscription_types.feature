@@ -358,7 +358,7 @@ Feature: Pulsar subscription types
       """
     Then the last command error contains
       """
-      PULSAR subscription TYPE <type> reads through one consumer, so it refuses INSTANCES 2
+      PULSAR TOPIC ingestors write INSTANCES 2 only with TYPE SHARED or KEY_SHARED; the statement writes TYPE <type>
       """
     When these Plexus commands fail
       """
@@ -366,7 +366,7 @@ Feature: Pulsar subscription types
       """
     Then the last command error contains
       """
-      PULSAR subscription TYPE <type> reads through one consumer, so it refuses INSTANCES 2
+      PULSAR TOPIC ingestors write INSTANCES 2 only with TYPE SHARED or KEY_SHARED; the statement writes TYPE <type>
       """
     When these Plexus commands fail
       """
@@ -376,7 +376,7 @@ Feature: Pulsar subscription types
       """
     Then the last command error contains
       """
-      PULSAR subscription TYPE <type> reads through one consumer, so it refuses INSTANCES 3
+      PULSAR TOPIC ingestors write INSTANCES 3 only with TYPE SHARED or KEY_SHARED; the statement writes TYPE <type>
       """
     When these Plexus commands are executed
       """

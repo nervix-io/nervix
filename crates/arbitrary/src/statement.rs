@@ -344,9 +344,6 @@ impl Arbitrary<'_> {
             nervix_models::ClusterParameterChange::OwnershipHandoffPollInterval(
                 std::time::Duration::from_millis(self.entropy.between(1..=1000)),
             ),
-            nervix_models::ClusterParameterChange::DomainDrainPollInterval(
-                std::time::Duration::from_millis(self.entropy.between(1..=1000)),
-            ),
             nervix_models::ClusterParameterChange::RuntimeReadinessPropagationBound(
                 std::time::Duration::from_millis(self.entropy.between(1..=1000)),
             ),
@@ -1053,10 +1050,10 @@ impl Arbitrary<'_> {
         Option<nervix_models::StateInspectionPageRequest>,
         InspectionFormat,
     ) {
-        let offered = nervix_models::ProcessorStateSection::offered_tables(kind, 2);
+        let offered = nervix_models::fixed_state_tables(kind);
         let table = if !offered.is_empty() && self.entropy.flag() {
             let pick = usize::from(self.entropy.byte()) % offered.len();
-            FieldName::parse(&offered[pick]).assured("offered state table names are valid")
+            FieldName::parse(offered[pick]).assured("offered state table names are valid")
         } else {
             let candidate: FieldName = self.name();
             if ["for", "where", "limit", "after", "format"]
