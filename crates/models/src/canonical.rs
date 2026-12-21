@@ -369,6 +369,7 @@ pub fn expression_to_plexus(
                 FieldScope::PartialOutput => Some("partial_output".to_string()),
                 FieldScope::Error => Some("error".to_string()),
                 FieldScope::Node => Some(crate::NODE_SCOPE.to_string()),
+                FieldScope::State => Some("state".to_string()),
             };
             let field = reference.field.as_str();
             Ok(match prefix {
@@ -488,15 +489,22 @@ pub fn expression_to_plexus(
         Expression::Call {
             function,
             arguments,
-        } => Ok(format!(
-            "{}({})",
-            NamePosition::Called.spell(function.as_str()),
-            arguments
+            result_type,
+        } => {
+            let function = NamePosition::Called.spell(function.as_str());
+            let arguments = arguments
                 .iter()
                 .map(expression_to_plexus)
                 .collect::<Result<Vec<_>, _>>()?
-                .join(", ")
-        )),
+                .join(", ");
+            match result_type {
+                Some(result_type) => Ok(format!(
+                    "{function}::<{}>({arguments})",
+                    parse_as_to_keyword(result_type)
+                )),
+                None => Ok(format!("{function}({arguments})")),
+            }
+        }
         Expression::UdfCall {
             function,
             arguments,
@@ -1103,9 +1111,10 @@ impl Statement {
             Self::ShowIngestors(_) => Ok("SHOW INGESTORS;".to_string()),
             Self::ShowEmitters(_) => Ok("SHOW EMITTERS;".to_string()),
             Self::ShowPlacements(_) => Ok("SHOW PLACEMENTS;".to_string()),
-            Self::ShowRelayMaterializedState(show) => state_inspection_text(
+            Self::ShowRelayMaterializedState(show) => state_table_text(
                 format!("SHOW RELAY {} MATERIALIZED STATE", show.relay.as_str()),
-                show.selection.as_ref(),
+                &show.table,
+                show.where_clause.as_ref(),
                 show.page.as_ref(),
                 show.format.as_ref(),
             ),
@@ -1127,9 +1136,10 @@ impl Statement {
                         format!("SHOW WINDOW PROCESSOR {} STATE", name.as_str())
                     }
                 };
-                state_inspection_text(
+                state_table_text(
                     head,
-                    show.selection.as_ref(),
+                    &show.table,
+                    show.where_clause.as_ref(),
                     show.page.as_ref(),
                     show.format.as_ref(),
                 )
@@ -1172,6 +1182,33 @@ impl Statement {
             Self::DescribeTransaction(describe) => Ok(describe.to_canonical_plexus()),
         }
     }
+}
+
+/// A state-table inspection statement's head followed by its required table name, optional `WHERE`,
+/// optional `LIMIT`/`AFTER`, and always-written `FORMAT`.
+fn state_table_text(
+    mut text: String,
+    table: &crate::FieldName,
+    where_clause: Option<&Expression>,
+    page: Option<&crate::StateInspectionPageRequest>,
+    format: &str,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    text.push(' ');
+    text.push_str(table.as_str());
+    if let Some(condition) = where_clause {
+        text.push_str(" WHERE ");
+        text.push_str(&expression_to_plexus(condition)?);
+    }
+    if let Some(page) = page {
+        text.push_str(&format!(" LIMIT {}", page.limit));
+        if let Some(after) = &page.after {
+            text.push_str(&format!(" AFTER {}", string_literal(after)));
+        }
+    }
+    text.push_str(" FORMAT ");
+    text.push_str(format);
+    text.push(';');
+    Ok(text)
 }
 
 /// A state inspection statement's head followed by the clauses every such statement takes, in
@@ -2432,9 +2469,9 @@ impl CreateJunction {
 
 impl crate::ProcessorKey {
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        let name = NamePosition::Bare.spell(self.schema.as_str());
+        // The key schema is a statement-level reference, which reads any word as it is written.
         let construction = route_construction_to_plexus(&self.construction())?;
-        Ok(format!("SCHEMA {name} {construction}"))
+        Ok(format!("SCHEMA {} {construction}", self.schema.as_str()))
     }
 }
 
@@ -2453,7 +2490,7 @@ impl CreateDeduplicator {
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.push(Clause::line(format!(
             "DEDUPLICATE ON SCHEMA {}",
-            NamePosition::Bare.spell(self.deduplicate_on.schema.as_str())
+            self.deduplicate_on.schema.as_str()
         )));
         clauses.extend(route_construction_clauses(
             &self.deduplicate_on.construction(),
@@ -4144,6 +4181,7 @@ mod tests {
         Expression::Call {
             function: named(name),
             arguments,
+            result_type: None,
         }
     }
 
@@ -5056,6 +5094,7 @@ mod tests {
                             Expression::Literal(Literal::I64(10000)),
                             string_value("2s"),
                         ],
+                        result_type: None,
                     },
                 ),
                 flush_policy: None,
@@ -6330,6 +6369,29 @@ mod tests {
             })
             .expect("must render"),
             r#"JSON_EXISTS(input.doc, $s$$["it's \"quoted\""]$s$)"#
+        );
+    }
+
+    #[test]
+    fn renders_a_total_with_the_result_type_its_call_wrote_or_without_one() {
+        let small = || scoped_field(FieldScope::Input, "small");
+        let written = Expression::Call {
+            function: named("SUM"),
+            arguments: vec![small()],
+            result_type: Some(ParseAsType::U16),
+        };
+        assert_eq!(
+            expression_to_plexus(&written).expect("must render"),
+            "sum::<U16>(input.small)"
+        );
+        let from_field = Expression::Call {
+            function: named("mean"),
+            arguments: vec![small()],
+            result_type: None,
+        };
+        assert_eq!(
+            expression_to_plexus(&from_field).expect("must render"),
+            "mean(input.small)"
         );
     }
 

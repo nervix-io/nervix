@@ -26,8 +26,10 @@ use std::borrow::Cow;
 use error_stack::{Report, ResultExt as _};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use nervix_connector::client_config_value;
-use nervix_models::{ClientConfigEntry, ConnectorKind, HttpRequestHeader, HttpRequestHeaderValue};
+use nervix_models::{ClientConfigEntry, HttpRequestHeader, HttpRequestHeaderValue};
 use thiserror::Error;
+
+use super::HTTP;
 
 /// A declared field that no request can carry once its client's secrets are rendered. The value
 /// itself is never quoted: it can be a client secret.
@@ -52,8 +54,7 @@ pub(super) fn declared_headers(
         let text = match &header.value {
             HttpRequestHeaderValue::Literal(value) => Cow::Borrowed(value.as_str()),
             HttpRequestHeaderValue::ClientSecret(key) => Cow::Owned(
-                client_config_value(config, key, ConnectorKind::Http)
-                    .change_context(InvalidDeclaredHeader)?,
+                client_config_value(config, key, HTTP).change_context(InvalidDeclaredHeader)?,
             ),
         };
         checked

@@ -6,9 +6,9 @@
 //!   redirect handling, back-off hints and ingestor-boundary arrival observation; the emitter's
 //!   physical request and per-request outcome; and the declared headers and client-transport rules
 //!   both entities use.
-//! - **Depends on.** The connector host handles and shared HTTP client settings, typed vocabulary
-//!   plans and request fields, the node DNS resolver's operation budget, Reqwest for ingestor
-//!   polling, and Hyper, Tokio and rustls for outbound emission.
+//! - **Depends on.** The connector host handles and shared HTTP client settings, the vocabulary's
+//!   connector name, typed plans and request fields, the node DNS resolver's operation budget,
+//!   Reqwest for ingestor polling, and Hyper, Tokio and rustls for outbound emission.
 //! - **Must not know.** Domain clocks, runtime collectors, relays, branches, schedules, registry
 //!   state, or placement computation.
 
@@ -72,7 +72,11 @@ use self::{
     transport::{ClientTransport, RedirectAnswer, Redirects},
 };
 
-const HTTP: &str = "http";
+/// The connector both entities of this crate belong to, as the vocabulary declares it.
+///
+/// Every report and client setting of the crate names the connector by this kind, so no spelling
+/// of it is written here a second time.
+const HTTP: ConnectorKind = ConnectorKind::Http;
 
 /// What one HTTP request ingestor polls, from its typed plan.
 ///
@@ -141,21 +145,22 @@ pub struct HttpRequestIngestor {
     redirects: Redirects,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, PartialEq, Eq, Error)]
 pub enum HttpRequestIngestorError {
     /// The endpoint is not a URL. The value itself is never quoted: its path and query can carry
     /// what only the client should know.
     #[error("invalid HTTP endpoint")]
     InvalidEndpoint,
-    #[error("invalid HTTP method")]
-    InvalidMethod,
-    #[error("failed to send HTTP ingestor request")]
+    /// A method HTTP's own type refuses, which the registry's rule already excludes.
+    #[error("HTTP cannot send METHOD '{method}'")]
+    InvalidMethod { method: String },
+    #[error("failed to send {HTTP} ingestor request")]
     Request,
-    #[error("HTTP ingestor returned status {status}")]
+    #[error("{HTTP} ingestor returned status {status}")]
     ResponseStatus { status: StatusCode },
-    #[error("failed to read HTTP ingestor response body")]
+    #[error("failed to read {HTTP} ingestor response body")]
     ResponseBody,
-    #[error("HTTP ingestor response exceeds MAX BODY SIZE {limit}")]
+    #[error("{HTTP} ingestor response exceeds MAX BODY SIZE {limit}")]
     ResponseTooLarge { limit: PayloadSizeLimit },
 }
 
@@ -175,39 +180,33 @@ impl IngestorConnector for HttpRequestIngestor {
         host: &IngestorHost,
         _instance_index: u64,
     ) -> IngestorResult<Self> {
-        let endpoint = Self::endpoint_from_config(&plan.config)
-            .change_context(IngestorError::Open { connector: HTTP })?;
-        let endpoint = Self::endpoint_url(&endpoint)
-            .change_context(IngestorError::Open { connector: HTTP })?;
+        let failed_open = IngestorError::Open {
+            connector: HTTP.keyword(),
+        };
+        let endpoint = Self::endpoint_from_config(&plan.config).change_context(failed_open)?;
+        let endpoint = Self::endpoint_url(&endpoint).change_context(failed_open)?;
         let method = Method::from_bytes(plan.method.as_bytes())
             .map_err(|source| {
-                Report::new(source).change_context(HttpRequestIngestorError::InvalidMethod)
+                Report::new(source).change_context(HttpRequestIngestorError::InvalidMethod {
+                    method: plan.method.clone(),
+                })
             })
-            .change_context(IngestorError::Open { connector: HTTP })?;
+            .change_context(failed_open)?;
         let headers = declared_headers(&plan.headers, &plan.config, plan.header_limits)
-            .change_context(IngestorError::Open { connector: HTTP })?;
-        let transport = ClientTransport::declared(&plan.config)
-            .change_context(IngestorError::Open { connector: HTTP })?;
-        let reading = Self::reading(&plan.config, plan.response)
-            .change_context(IngestorError::Open { connector: HTTP })?;
+            .change_context(failed_open)?;
+        let transport = ClientTransport::declared(&plan.config).change_context(failed_open)?;
+        let reading = Self::reading(&plan.config, plan.response).change_context(failed_open)?;
         let refused_body_limit = plan.response.whole_body_limit();
-        let dns = host
-            .dns()
-            .change_context(IngestorError::Open { connector: HTTP })?;
+        let dns = host.dns().change_context(failed_open)?;
         let tls_policy = host.tls_policy();
-        let client_config = HttpClientConfig::new(
-            &plan.config,
-            ConnectorKind::Http.keyword(),
-            &dns,
-            &tls_policy,
-        );
+        let client_config = HttpClientConfig::new(&plan.config, HTTP.keyword(), &dns, &tls_policy);
         // A body read as it arrives may go on for as long as its peer keeps sending, so its
         // client takes no deadline for the whole exchange: the poll bounds each wait itself.
         let client = match reading {
             ResponseReading::Whole { .. } => client_config.build(),
             ResponseReading::Arriving { .. } => client_config.build_for_arriving_bodies(),
         }
-        .change_context(IngestorError::Open { connector: HTTP })?;
+        .change_context(failed_open)?;
         Ok(Self {
             client,
             buffer_memory: host.held_buffer_line(),
@@ -230,10 +229,10 @@ impl PacedIngestorConnector for HttpRequestIngestor {
         _host: &IngestorHost,
         scheduled_at: Timestamp,
     ) -> IngestorResult<IngestorPoll> {
-        let response = self
-            .send()
-            .await
-            .change_context(IngestorError::Read { connector: HTTP })?;
+        let failed_read = IngestorError::Read {
+            connector: HTTP.keyword(),
+        };
+        let response = self.send().await.change_context(failed_read)?;
         let status = response.status();
         match self.responses.outcome_of(status.as_u16()) {
             // A 204 answer has no content, so it delivers nothing.
@@ -248,7 +247,7 @@ impl PacedIngestorConnector for HttpRequestIngestor {
             HttpResponseOutcome::Ok => {}
             HttpResponseOutcome::Retry => {
                 let failure = Report::new(HttpRequestIngestorError::ResponseStatus { status })
-                    .change_context(IngestorError::Read { connector: HTTP });
+                    .change_context(failed_read);
                 // An endpoint asking for a wait states how long in its Retry-After; the host
                 // decides when the next poll runs.
                 return Err(
@@ -262,7 +261,9 @@ impl PacedIngestorConnector for HttpRequestIngestor {
                 // A wrong setup polls at its slowest cadence, whatever the endpoint asks.
                 return Err(
                     Report::new(HttpRequestIngestorError::ResponseStatus { status })
-                        .change_context(IngestorError::Misconfigured { connector: HTTP }),
+                        .change_context(IngestorError::Misconfigured {
+                            connector: HTTP.keyword(),
+                        }),
                 );
             }
             HttpResponseOutcome::Refused => {
@@ -285,7 +286,7 @@ impl PacedIngestorConnector for HttpRequestIngestor {
                 // The body's count stays on the ingest line until the poll is answered.
                 let read = Self::bounded_body(response, max_body_size, self.buffer_memory.as_ref())
                     .await
-                    .change_context(IngestorError::Read { connector: HTTP })?
+                    .change_context(failed_read)?
                     .into_read();
                 let metadata = RetainedIngestMetadata::from_values(read.bytes.len(), values);
                 IngestorPollAnswer::Messages(vec![IngestorPollMessage {
@@ -351,7 +352,9 @@ impl HttpRequestIngestor {
             answer: IngestorPollAnswer::Refused(RefusedPollAnswer {
                 class,
                 cause: Report::new(HttpRequestIngestorError::ResponseStatus { status })
-                    .change_context(IngestorError::Refused { connector: HTTP }),
+                    .change_context(IngestorError::Refused {
+                        connector: HTTP.keyword(),
+                    }),
                 external_code: ExternalErrorCode::new(status.as_str()),
                 payload,
                 headers,
@@ -403,13 +406,13 @@ impl HttpRequestIngestor {
             HttpPollResponse::ValueByValue { .. } => {
                 let head = ConfiguredDeadline::timeout(config)?.ok_or_else(|| {
                     Report::new(ClientConfigError::MissingRequired {
-                        connector: ConnectorKind::Http,
+                        connector: HTTP,
                         key: nervix_models::DeadlineKey::Timeout.key().to_string(),
                     })
                 })?;
                 let idle = ConfiguredDeadline::idle(config)?.ok_or_else(|| {
                     Report::new(ClientConfigError::MissingRequired {
-                        connector: ConnectorKind::Http,
+                        connector: HTTP,
                         key: nervix_models::DeadlineKey::IdleTimeout.key().to_string(),
                     })
                 })?;
@@ -419,7 +422,7 @@ impl HttpRequestIngestor {
     }
 
     fn endpoint_from_config(config: &[ClientConfigEntry]) -> ClientConfigResult<String> {
-        client_config_value(config, "endpoint", ConnectorKind::Http)
+        client_config_value(config, "endpoint", HTTP)
     }
 
     fn endpoint_url(endpoint: &str) -> Result<Url, Report<HttpRequestIngestorError>> {
@@ -574,12 +577,16 @@ impl IngestorPollBody for ArrivingResponseBody {
         let Ok(read) = read else {
             return Err(Report::new(idle.elapsed(NEXT_BODY_BYTES))
                 .change_context(HttpRequestIngestorError::ResponseBody)
-                .change_context(IngestorError::Read { connector: HTTP }));
+                .change_context(IngestorError::Read {
+                    connector: HTTP.keyword(),
+                }));
         };
         let chunk = read.map_err(|source| {
             Report::new(source.without_url())
                 .change_context(HttpRequestIngestorError::ResponseBody)
-                .change_context(IngestorError::Read { connector: HTTP })
+                .change_context(IngestorError::Read {
+                    connector: HTTP.keyword(),
+                })
         })?;
         silence.heard();
         Ok(chunk)
@@ -631,11 +638,19 @@ impl Drop for SilenceWait<'_> {
 mod tests {
     use meticulous::ResultExt as _;
     use nervix_connector::IngestMessageHeaders as _;
-    use nervix_models::HttpRequestHeaderValue;
+    use nervix_models::{HttpRequestHeaderValue, HttpResponseArm, HttpStatusPattern};
     use reqwest::header::{HeaderName, HeaderValue};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+
+    /// The connector the crate's reports name is the one each of its entities declares.
+    #[test]
+    fn both_entities_belong_to_the_connector_the_crate_names() {
+        assert_eq!(HttpRequestIngestor::KIND.connector(), HTTP);
+        assert_eq!(HttpRequestEmitter::KIND.connector(), HTTP);
+        assert_eq!(HTTP.keyword(), "HTTP");
+    }
 
     /// HTTP REQUEST ingestors declare repeats by name with lowercase names: a polled response's
     /// fields are visited under their lowercase names, every value of a repeated field together
@@ -805,41 +820,51 @@ mod tests {
         );
     }
 
+    /// The lines of the head of the request `stream` carries, the request line first.
+    async fn request_head(stream: &mut nervix_primitives::net::TcpStream) -> Vec<String> {
+        let mut request = tokio::io::BufReader::new(stream);
+        let mut head = Vec::new();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut line = String::new();
+            let read = request
+                .read_line(&mut line)
+                .await
+                .expect("the request head is readable");
+            assert!(read > 0, "the request ends with a complete head");
+            let line = line.trim_end();
+            if line.is_empty() {
+                return head;
+            }
+            head.push(line.to_string());
+        }
+    }
+
     /// Answers one request on each of the first connections `listener` accepts, in order, and
-    /// returns each request's line.
+    /// returns the lines of each request's head.
     async fn answer_requests(
         listener: nervix_primitives::net::TcpListener,
         answers: Vec<&'static [u8]>,
-    ) -> Vec<String> {
-        let mut lines = Vec::new();
+    ) -> Vec<Vec<String>> {
+        let mut heads = Vec::new();
         for answer in answers {
             nervix_primitives::task::consume_budget().await;
             let (mut stream, _) = listener.accept().await.expect("the poll connects");
-            let mut request = tokio::io::BufReader::new(&mut stream);
-            let mut request_line = String::new();
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let read = request
-                    .read_line(&mut line)
-                    .await
-                    .expect("the request head is readable");
-                assert!(read > 0, "the request ends with a complete head");
-                if request_line.is_empty() {
-                    request_line = line.trim_end().to_string();
-                }
-                if line == "\r\n" {
-                    break;
-                }
-            }
-            drop(request);
+            heads.push(request_head(&mut stream).await);
             stream
                 .write_all(answer)
                 .await
                 .expect("the answer is writable");
-            lines.push(request_line);
         }
-        lines
+        heads
+    }
+
+    /// The request line of each of `heads`.
+    fn request_lines(heads: &[Vec<String>]) -> Vec<&str> {
+        heads
+            .iter()
+            .map(|head| head.first().expect("a head begins with its line").as_str())
+            .collect()
     }
 
     /// The plan of a polling ingestor of `endpoint` whose client declares `follow_redirects` as
@@ -931,7 +956,9 @@ mod tests {
 
         assert_eq!(
             *error.current_context(),
-            IngestorError::Open { connector: HTTP }
+            IngestorError::Open {
+                connector: HTTP.keyword()
+            }
         );
         assert_eq!(
             error.downcast_ref::<nervix_connector::HostServiceError>(),
@@ -962,12 +989,13 @@ mod tests {
         let response = refusing.send().await.expect("the redirect is the answer");
         assert_eq!(response.status(), StatusCode::FOUND);
         drop(response);
+        let heads = served.await.expect("the origin answered every request");
         assert_eq!(
-            served.await.expect("the origin answered every request"),
-            vec![
-                "GET /events HTTP/1.1".to_string(),
-                "GET /moved?page=2 HTTP/1.1".to_string(),
-                "GET /events HTTP/1.1".to_string(),
+            request_lines(&heads),
+            [
+                "GET /events HTTP/1.1",
+                "GET /moved?page=2 HTTP/1.1",
+                "GET /events HTTP/1.1",
             ]
         );
     }
@@ -988,9 +1016,326 @@ mod tests {
         let following = ingestor(format!("http://{origin}/events"), "true").await;
         let response = following.send().await.expect("the redirect is the answer");
         assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        let heads = served.await.expect("the origin answered its request");
+        assert_eq!(request_lines(&heads), ["GET /events HTTP/1.1"]);
+    }
+
+    /// The beat every poll below is due at.
+    fn beat() -> Timestamp {
+        Timestamp::from_unix_nanos(1_234_567_890)
+    }
+
+    /// Arms that give each outcome an answer of its own: a `2xx` is data, a `401` a wrong setup, a
+    /// `404` refused, a `413` refused as past the destination's limit, and any other is retried.
+    fn arms_for_every_outcome() -> HttpResponseRules {
+        let arm = |status, outcome| HttpResponseArm {
+            statuses: vec![status],
+            outcome,
+        };
+        HttpResponseRules {
+            arms: vec![
+                arm(HttpStatusPattern::Hundred(2), HttpResponseOutcome::Ok),
+                arm(
+                    HttpStatusPattern::Status(401),
+                    HttpResponseOutcome::Misconfigured,
+                ),
+                arm(HttpStatusPattern::Status(404), HttpResponseOutcome::Refused),
+                arm(
+                    HttpStatusPattern::Status(413),
+                    HttpResponseOutcome::RefusedAsDestinationLimit,
+                ),
+            ],
+            any: HttpResponseOutcome::Retry,
+        }
+    }
+
+    /// One poll of a loopback endpoint: what it gave the host, and the request head it sent.
+    struct Polled {
+        answered: IngestorResult<IngestorPoll>,
+        request: Vec<String>,
+    }
+
+    /// Polls, for one beat, an endpoint whose one answer is `answer` and which then closes the
+    /// connection. Its statement gives every outcome an answer and keeps at most 16 bytes of a
+    /// body, and its endpoint's query holds a secret.
+    async fn poll_answered(answer: &'static [u8]) -> Polled {
+        let listener =
+            nervix_primitives::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("a loopback listener binds");
+        let origin = listener.local_addr().expect("the listener has an address");
+        let served = nervix_primitives::task::spawn(answer_requests(listener, vec![answer]));
+        let mut plan = polling_plan(format!("http://{origin}/events?token=hidden"), "false");
+        plan.response = HttpPollResponse::Whole {
+            max_body_size: "16B".parse().expect("a byte size"),
+        };
+        plan.responses = arms_for_every_outcome();
+        let mut ingestor = opened(plan).await;
+        let host = nervix_connector_fake::FakeIngestorHost::default().host();
+        let answered = ingestor.poll(&host, beat()).await;
+        let mut heads = served.await.expect("the endpoint answered its request");
+        Polled {
+            answered,
+            request: heads.pop().expect("the endpoint read one request"),
+        }
+    }
+
+    /// Every value `headers` hold for `name`, in the order the answer carried them.
+    fn values_of(headers: &RetainedIngestHeaders, name: &str) -> Vec<String> {
+        let mut values = Vec::new();
+        headers.visit(&mut |field, value| {
+            if field == name {
+                values.push(value.to_string());
+            }
+        });
+        values
+    }
+
+    #[nervix_primitives::test]
+    async fn a_poll_sends_its_declared_request_and_delivers_the_answer_as_one_message() {
+        let polled = poll_answered(
+            b"HTTP/1.1 206 Partial Content\r\nX-Trace: a\r\nX-City: \xff\r\nX-Trace: b\r\n\
+              Content-Length: 8\r\nConnection: close\r\n\r\n{\"id\":1}",
+        )
+        .await;
+
         assert_eq!(
-            served.await.expect("the origin answered its request"),
-            vec!["GET /events HTTP/1.1".to_string()]
+            polled.request.first().map(String::as_str),
+            Some("GET /events?token=hidden HTTP/1.1")
+        );
+        assert!(
+            polled.request.iter().any(|line| line == "x-tenant: north"),
+            "the request carries the declared header: {:?}",
+            polled.request
+        );
+        let poll = polled.answered.expect("a 206 the arms call OK is data");
+        assert!(poll.undecodable.is_empty());
+        assert_eq!(
+            poll.dropped_header_values, 1,
+            "one header value is no UTF-8"
+        );
+        let IngestorPollAnswer::Messages(messages) = poll.answer else {
+            panic!("a body read whole arrives as a message");
+        };
+        let [message] = messages.as_slice() else {
+            panic!("one answer is one message");
+        };
+        assert_eq!(message.payload, b"{\"id\":1}");
+        assert_eq!(values_of(&message.headers, "x-trace"), ["a", "b"]);
+        assert_eq!(
+            message.metadata.values(),
+            [
+                RetainedIngestMetadataValue::U16(206),
+                RetainedIngestMetadataValue::Datetime(beat()),
+            ]
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_poll_answered_without_content_delivers_nothing() {
+        let polled = poll_answered(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await;
+
+        let poll = polled.answered.expect("a 204 the arms call OK succeeds");
+        assert!(poll.undecodable.is_empty());
+        let IngestorPollAnswer::Messages(messages) = poll.answer else {
+            panic!("an answer without content is no refusal and nothing to read");
+        };
+        assert!(messages.is_empty());
+    }
+
+    /// An answer its arms fail ends the poll: as a read the next poll tries again, with the wait
+    /// the answer asks for, or as the external setup's failure, which takes no such wait. Either
+    /// names the connector as the vocabulary displays it, above the answer's status.
+    #[nervix_primitives::test]
+    async fn an_answer_its_arms_fail_keeps_its_status_and_only_a_retry_keeps_its_wait() {
+        struct Failed {
+            answer: &'static [u8],
+            context: IngestorError,
+            status: StatusCode,
+            wait: Option<Duration>,
+            rendered: &'static str,
+        }
+        let connector = ConnectorKind::Http.keyword();
+        for expected in [
+            Failed {
+                answer: b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\n\
+                          Content-Length: 0\r\nConnection: close\r\n\r\n",
+                context: IngestorError::Read { connector },
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                wait: Some(Duration::from_secs(30)),
+                rendered: "failed to read from HTTP ingestor: HTTP ingestor returned status 503 \
+                           Service Unavailable",
+            },
+            Failed {
+                answer: b"HTTP/1.1 401 Unauthorized\r\nRetry-After: 30\r\n\
+                          Content-Length: 0\r\nConnection: close\r\n\r\n",
+                context: IngestorError::Misconfigured { connector },
+                status: StatusCode::UNAUTHORIZED,
+                wait: None,
+                rendered: "the external setup for the HTTP ingestor prevents this operation: HTTP \
+                           ingestor returned status 401 Unauthorized",
+            },
+        ] {
+            let status = expected.status;
+            let Err(failure) = poll_answered(expected.answer).await.answered else {
+                panic!("{status} must fail its poll");
+            };
+            assert_eq!(*failure.current_context(), expected.context, "{status}");
+            assert_eq!(
+                failure.downcast_ref::<HttpRequestIngestorError>(),
+                Some(&HttpRequestIngestorError::ResponseStatus { status })
+            );
+            let stated = failure.downcast_ref::<BackoffHint>();
+            assert_eq!(stated.map(|hint| hint.delay()), expected.wait, "{status}");
+            assert_eq!(format!("{failure:#}"), expected.rendered);
+        }
+    }
+
+    /// An answer its arms refuse is an error for the ingestor's own arms, not a failed poll: it
+    /// keeps the class its arm names, the status, the answer's headers and metadata, and the body
+    /// unless that is longer than the ingestor's bound.
+    #[nervix_primitives::test]
+    async fn an_answer_its_arms_refuse_keeps_its_class_status_and_the_body_its_bound_admits() {
+        struct Refusal {
+            answer: &'static [u8],
+            class: RejectedErrorClass,
+            status: StatusCode,
+            payload: Option<&'static [u8]>,
+            rendered: &'static str,
+        }
+        for expected in [
+            Refusal {
+                answer: b"HTTP/1.1 404 Not Found\r\nX-Trace: a\r\nContent-Length: 16\r\n\
+                          Connection: close\r\n\r\n{\"error\":\"gone\"}",
+                class: RejectedErrorClass::Refused,
+                status: StatusCode::NOT_FOUND,
+                payload: Some(b"{\"error\":\"gone\"}"),
+                rendered: "the source of the HTTP ingestor refused its poll: HTTP ingestor \
+                           returned status 404 Not Found",
+            },
+            Refusal {
+                answer: b"HTTP/1.1 413 Payload Too Large\r\nX-Trace: a\r\n\
+                          Content-Length: 17\r\nConnection: close\r\n\r\n{\"error\":\"large\"}",
+                class: RejectedErrorClass::DestinationLimit,
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                payload: None,
+                rendered: "the source of the HTTP ingestor refused its poll: HTTP ingestor \
+                           returned status 413 Payload Too Large",
+            },
+        ] {
+            let status = expected.status;
+            let poll = poll_answered(expected.answer)
+                .await
+                .answered
+                .expect("a refused answer is for the ingestor's own arms");
+            let IngestorPollAnswer::Refused(refused) = poll.answer else {
+                panic!("{status} must be refused");
+            };
+            assert_eq!(refused.class, expected.class, "{status}");
+            assert_eq!(
+                refused.external_code,
+                ExternalErrorCode::new(status.as_str())
+            );
+            assert_eq!(refused.payload.as_deref(), expected.payload, "{status}");
+            assert_eq!(values_of(&refused.headers, "x-trace"), ["a"]);
+            assert_eq!(
+                refused.metadata.values(),
+                [
+                    RetainedIngestMetadataValue::U16(status.as_u16()),
+                    RetainedIngestMetadataValue::Datetime(beat()),
+                ]
+            );
+            let connector = ConnectorKind::Http.keyword();
+            assert_eq!(
+                *refused.cause.current_context(),
+                IngestorError::Refused { connector }
+            );
+            assert_eq!(
+                refused.cause.downcast_ref::<HttpRequestIngestorError>(),
+                Some(&HttpRequestIngestorError::ResponseStatus { status })
+            );
+            assert_eq!(format!("{:#}", refused.cause), expected.rendered);
+        }
+    }
+
+    /// A poll that gets no answer it can read is a read the next poll tries again. What the
+    /// transport met stays typed beneath the step it ended, and nothing names the endpoint's URL,
+    /// whose query can hold a secret.
+    #[nervix_primitives::test]
+    async fn a_poll_the_transport_fails_keeps_its_typed_error_and_never_names_the_url() {
+        let listener =
+            nervix_primitives::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("a loopback listener binds");
+        let origin = listener.local_addr().expect("the listener has an address");
+        drop(listener);
+        let endpoint = format!("http://{origin}/events?token=hidden");
+        let mut unreachable = opened(polling_plan(endpoint, "false")).await;
+        let host = nervix_connector_fake::FakeIngestorHost::default().host();
+        let refused = unreachable.poll(&host, beat()).await;
+        let cut_short = poll_answered(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{\"id\"",
+        )
+        .await
+        .answered;
+
+        for (polled, step) in [
+            (refused, HttpRequestIngestorError::Request),
+            (cut_short, HttpRequestIngestorError::ResponseBody),
+        ] {
+            let Err(failure) = polled else {
+                panic!("a poll must fail: {step}");
+            };
+            let connector = ConnectorKind::Http.keyword();
+            assert_eq!(
+                *failure.current_context(),
+                IngestorError::Read { connector }
+            );
+            assert_eq!(
+                failure.downcast_ref::<HttpRequestIngestorError>(),
+                Some(&step)
+            );
+            assert!(
+                failure.downcast_ref::<reqwest::Error>().is_some(),
+                "the transport's error stays beneath the poll's: {failure:?}"
+            );
+            let rendered = format!("{failure:#}");
+            assert!(
+                rendered.starts_with(&format!("failed to read from HTTP ingestor: {step}: ")),
+                "{rendered}"
+            );
+            assert!(!format!("{failure:?}").contains("hidden"), "{failure:?}");
+        }
+    }
+
+    /// The registry refuses such a method at `CREATE`, so a plan that names one fails to open
+    /// rather than polling with another method.
+    #[nervix_primitives::test]
+    async fn a_method_http_cannot_send_fails_the_open_with_its_value_and_cause() {
+        let mut plan = polling_plan("http://127.0.0.1:9/events".to_string(), "false");
+        plan.method = "GE T".to_string();
+        let host = nervix_connector_fake::FakeIngestorHost::default().host();
+        let Err(error) = HttpRequestIngestor::open(plan, &host, 0).await else {
+            panic!("a method with a space is no HTTP token");
+        };
+
+        let connector = ConnectorKind::Http.keyword();
+        assert_eq!(*error.current_context(), IngestorError::Open { connector });
+        assert_eq!(
+            error.downcast_ref::<HttpRequestIngestorError>(),
+            Some(&HttpRequestIngestorError::InvalidMethod {
+                method: "GE T".to_string()
+            })
+        );
+        assert!(
+            error
+                .downcast_ref::<http::method::InvalidMethod>()
+                .is_some(),
+            "the refusal of HTTP's own method type stays beneath: {error:?}"
+        );
+        assert_eq!(
+            format!("{error:#}"),
+            "failed to open HTTP ingestor: HTTP cannot send METHOD 'GE T': invalid HTTP method"
         );
     }
 
@@ -1152,7 +1497,9 @@ mod tests {
         );
         assert_eq!(
             *failed.current_context(),
-            IngestorError::Read { connector: HTTP }
+            IngestorError::Read {
+                connector: HTTP.keyword()
+            }
         );
         let message = format!("{failed:#}");
         assert!(
@@ -1161,6 +1508,50 @@ mod tests {
         );
         drop(release);
         served.await.expect("the server stopped answering");
+    }
+
+    /// An endpoint that closes its connection before its answer ends fails the read of that answer,
+    /// with the transport's own error typed beneath the step it ended.
+    #[nervix_primitives::test]
+    async fn an_arriving_body_cut_short_keeps_the_transports_typed_error() {
+        let listener =
+            nervix_primitives::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("a loopback listener binds");
+        let origin = listener.local_addr().expect("the listener has an address");
+        let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
+        let served = nervix_primitives::task::spawn(answer_in_parts(
+            listener,
+            b"{\"id\":1}\n",
+            released,
+            b"",
+        ));
+        let mut body = arriving_body(format!("http://{origin}/events"), "5000").await;
+        body.next_bytes()
+            .await
+            .expect("the first part arrives")
+            .expect("the body goes on");
+        drop(release);
+        served.await.expect("the server closed its connection");
+
+        let failure = body
+            .next_bytes()
+            .await
+            .expect_err("the body ends before its last part");
+
+        let connector = ConnectorKind::Http.keyword();
+        assert_eq!(
+            *failure.current_context(),
+            IngestorError::Read { connector }
+        );
+        assert_eq!(
+            failure.downcast_ref::<HttpRequestIngestorError>(),
+            Some(&HttpRequestIngestorError::ResponseBody)
+        );
+        assert!(
+            failure.downcast_ref::<reqwest::Error>().is_some(),
+            "the transport's error stays beneath the read's: {failure:?}"
+        );
     }
 
     #[nervix_primitives::test]

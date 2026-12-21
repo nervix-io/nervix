@@ -27,8 +27,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{CONTINUATION_KEY_LEN, ContinuationSecret};
 use nervix_crypto::{aead, random};
 use nervix_models::{
-    ClusterNodeName, DomainName, NodeRef, SchemaFingerprint, StateInspectionBranchSelection,
-    StateInspectionPosition, Unit, WasmStateEntryKey,
+    ClusterNodeName, DomainName, FieldName, NodeRef, SchemaFingerprint,
+    StateInspectionBranchSelection, StateInspectionPosition, Unit, WasmStateEntryKey,
 };
 use nervix_primitives::sync::Mutex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -88,14 +88,19 @@ pub(crate) enum InspectedState {
     WasmProcessor,
 }
 
-/// The read a continuation belongs to: the statement, the domain, the inspected entity and the
-/// resolved selector. Its encoding is the seal's associated data.
+/// The read a continuation belongs to: the statement, the domain, the inspected entity, the
+/// resolved selector, and for state-table reads the table name and canonical `WHERE` condition.
+/// Its encoding is the seal's associated data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct ContinuationScope {
     state: InspectedState,
     domain: DomainName,
     entity: NodeRef,
     selection: StateInspectionBranchSelection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    table: Option<FieldName>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    where_clause: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -206,6 +211,26 @@ impl ContinuationScope {
             domain,
             entity,
             selection,
+            table: None,
+            where_clause: None,
+        }
+    }
+
+    pub(crate) fn for_table(
+        state: InspectedState,
+        domain: DomainName,
+        entity: NodeRef,
+        selection: StateInspectionBranchSelection,
+        table: FieldName,
+        where_clause: Option<String>,
+    ) -> Self {
+        Self {
+            state,
+            domain,
+            entity,
+            selection,
+            table: Some(table),
+            where_clause,
         }
     }
 
@@ -521,6 +546,82 @@ mod tests {
                     "a cursor opens for no other read"
                 );
             });
+    }
+
+    #[test]
+    fn a_state_table_cursor_binds_its_table_name_and_where_condition() {
+        let seal = ContinuationSeal::new(node("node-1"));
+        let secret = secret(1, 5);
+        let scope = ContinuationScope::for_table(
+            InspectedState::Processor,
+            DomainName::parse("sales").assured("valid domain"),
+            NodeRef::new(
+                ModelKind::WindowProcessor,
+                ModelName::parse("latency_windows").assured("valid processor"),
+            ),
+            StateInspectionBranchSelection::All,
+            FieldName::parse("rows").assured("valid table name"),
+            Some("state.latency > 1000".to_string()),
+        );
+        let original = StateInspectionCursor {
+            control_revision: 12,
+            schema: SchemaFingerprint::from_digest([3; 32]),
+            generations: [7; 32],
+            position: StateInspectionPosition::Rows {
+                unit: Unit::partition(0),
+                branch: None,
+                offset: 4,
+            },
+        };
+        let mut key = None;
+        let token = seal
+            .seal_under(&mut key, &secret, &scope, &original, LIMIT)
+            .assured("state table cursor seals");
+        assert_eq!(
+            scope
+                .open::<StateInspectionCursor>(&secret, &token, LIMIT)
+                .assured("matching table and WHERE opens the cursor"),
+            original
+        );
+        let different_table = ContinuationScope::for_table(
+            InspectedState::Processor,
+            scope.domain.clone(),
+            scope.entity.clone(),
+            scope.selection,
+            FieldName::parse("header").assured("valid table name"),
+            scope.where_clause.clone(),
+        );
+        assert!(
+            different_table
+                .open::<StateInspectionCursor>(&secret, &token, LIMIT)
+                .is_err()
+        );
+        let different_where = ContinuationScope::for_table(
+            InspectedState::Processor,
+            scope.domain.clone(),
+            scope.entity.clone(),
+            scope.selection,
+            FieldName::parse("rows").assured("valid table name"),
+            Some("state.latency > 2000".to_string()),
+        );
+        assert!(
+            different_where
+                .open::<StateInspectionCursor>(&secret, &token, LIMIT)
+                .is_err()
+        );
+        let unfiltered = ContinuationScope::for_table(
+            InspectedState::Processor,
+            scope.domain.clone(),
+            scope.entity.clone(),
+            scope.selection,
+            FieldName::parse("rows").assured("valid table name"),
+            None,
+        );
+        assert!(
+            unfiltered
+                .open::<StateInspectionCursor>(&secret, &token, LIMIT)
+                .is_err()
+        );
     }
 }
 

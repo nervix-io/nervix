@@ -113,10 +113,11 @@ use nervix_primitives::{
 use node_loss::NodeLossJudge;
 use observability_http::serve_observability_http;
 use partition_topology::run_partition_topology_watchers;
-use public_listener::{PublicListener, PublicListenerKind};
+use public_listener::PublicListener;
 use session::grpc::SessionGrpcService;
 pub use session_service::SessionServiceImpl;
 use session_service::{ApplicationBound, SessionEvents, SessionServiceInner};
+use shutdown::PublicListenerKind;
 use startup::ApplicationStartup;
 use subscription::{SubscriptionInterests, SubscriptionSampler};
 use tls::{
@@ -170,6 +171,11 @@ mod entity_gate;
 mod entity_labels;
 mod error;
 mod failure_detection;
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+mod fatal_shutdown_testing;
 mod gossip_supervision;
 mod held_memory;
 mod http_endpoint;
@@ -306,9 +312,9 @@ pub struct Application {
     #[builder(default)]
     #[doc(hidden)]
     pub licensing_test_support: licensing::ConfiguredLicensingTestSupport,
-    /// Bound by the shutdown timeout the settings hold, so the two can never disagree.
+    /// Bound by the shutdown settings so the coordinator and capability record agree.
     #[builder(
-        default = ShutdownCoordinator::new(settings.shutdown.shutdown_timeout(), settings.shutdown.task_grace_period()),
+        default = ShutdownCoordinator::from_settings(settings.shutdown),
         setter(skip)
     )]
     pub shutdown: ShutdownCoordinator,
@@ -469,6 +475,7 @@ impl Application {
             dns: &dns_configuration,
             cpu_detection: self.cpu_detection,
             detection: &self.detection,
+            shutdown: &shutdown_coordinator,
         }
         .run(protected_blocking)
         .instrument(tracing::info_span!("startup_preflight", node_id = %node_id))
@@ -806,6 +813,16 @@ impl Application {
         let cluster = Arc::new(cluster);
         #[cfg(feature = "testing")]
         fault_injection.register_admission_gossip(node_id.clone(), &cluster);
+        let gossip_shutdown = cluster.gossip_shutdown_token();
+        let _gossip_shutdown_on_return = gossip_shutdown.clone().drop_guard();
+        let gossip_end = cluster.gossip_server_end();
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        let gossip_end = fatal_shutdown_testing::gossip_service(gossip_end, cluster.clone());
+        let gossip_watch =
+            gossip_supervision::spawn(gossip_end, gossip_shutdown, shutdown_coordinator.clone());
         let local_health_identity = cluster.local_node_identity().await;
         let application_progress =
             completion::ApplicationProgressState::new(local_health_identity.clone());
@@ -1002,9 +1019,20 @@ impl Application {
             )
             .await;
         }));
-        let (gossip_watch, gossip_failure) =
-            gossip_supervision::spawn(&cluster, shutdown.clone(), shutdown_coordinator.clone());
-        background_tasks.push(gossip_watch);
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        if std::env::var_os("NERVIX_TEST_FATAL_IMMEDIATE_TRIGGER").is_some() {
+            let test_shutdown = shutdown.clone();
+            background_tasks.push(nervix_primitives::task::spawn(async move {
+                nervix_primitives::select! {
+                    biased;
+                    _ = test_shutdown.cancelled() => {},
+                    _ = fatal_shutdown_testing::report_immediate_failure() => {},
+                }
+            }));
+        }
         let (join_refusal_sender, join_refusal) = watch::channel(None);
         if has_bootstrap_candidates {
             let supervision = JoinSupervision {
@@ -1224,11 +1252,21 @@ impl Application {
             // server's graceful shutdown no longer than that.
             let grpc_incoming =
                 AdmittingListener::new(grpc_listener, grpc_connections_cut).into_connections();
-            builder
+            #[cfg(all(
+                feature = "testing",
+                not(any(feature = "shuttle", feature = "turmoil"))
+            ))]
+            let grpc_incoming = fatal_shutdown_testing::public_connections(grpc_incoming);
+            let served = builder
                 .add_service(SessionGrpcService::new(grpc_service.clone()))
                 .serve_with_incoming_shutdown(grpc_incoming, grpc_shutdown.cancelled_owned())
-                .await
-                .map_err(|e| Report::new(e).change_context(AppError::Serve))
+                .await;
+            #[cfg(all(
+                feature = "testing",
+                not(any(feature = "shuttle", feature = "turmoil"))
+            ))]
+            fatal_shutdown_testing::block_log_sink_if_asked();
+            served.map_err(|e| Report::new(e).change_context(AppError::Serve))
         };
         let http_server = serve_http(
             runtime.clone(),
@@ -1279,14 +1317,35 @@ impl Application {
         let public_listeners = nervix_primitives::task::spawn(async move {
             // Only the gRPC server can fail; the other listeners return once admission closes.
             let (api_result, (), (), (), (), ()) = tokio::join!(
-                request_shutdown_on_completion(api_server, public_listeners_shutdown.clone()),
-                request_shutdown_on_return(http_server, public_listeners_shutdown.clone()),
-                request_shutdown_on_return(https_server, public_listeners_shutdown.clone()),
-                request_shutdown_on_return(observability_server, public_listeners_shutdown.clone()),
-                request_shutdown_on_return(web_console_server, public_listeners_shutdown.clone()),
+                request_shutdown_on_completion(
+                    api_server,
+                    public_listeners_shutdown.clone(),
+                    PublicListenerKind::Grpc,
+                ),
+                request_shutdown_on_return(
+                    http_server,
+                    public_listeners_shutdown.clone(),
+                    PublicListenerKind::Http,
+                ),
+                request_shutdown_on_return(
+                    https_server,
+                    public_listeners_shutdown.clone(),
+                    PublicListenerKind::Https,
+                ),
+                request_shutdown_on_return(
+                    observability_server,
+                    public_listeners_shutdown.clone(),
+                    PublicListenerKind::Observability,
+                ),
+                request_shutdown_on_return(
+                    web_console_server,
+                    public_listeners_shutdown.clone(),
+                    PublicListenerKind::Console,
+                ),
                 request_shutdown_on_return(
                     web_console_https_server,
-                    public_listeners_shutdown.clone()
+                    public_listeners_shutdown.clone(),
+                    PublicListenerKind::ConsoleTls,
                 ),
             );
             api_result
@@ -2716,6 +2775,11 @@ impl Application {
         // own. The shutdown timeout bounds only the moves that follow it.
         let saving = graceful_shutdown_drain && runtime_admission.is_admitted();
         let save = if saving {
+            #[cfg(all(
+                feature = "testing",
+                not(any(feature = "shuttle", feature = "turmoil"))
+            ))]
+            fatal_shutdown_testing::hold_phase("save").await;
             Some(service.save_local_node_before_moves().await)
         } else {
             None
@@ -2726,6 +2790,11 @@ impl Application {
             None => ShutdownMoveOutcome::NowhereToMove,
         };
         shutdown_coordinator.begin_terminal_teardown(moves);
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        fatal_shutdown_testing::hold_phase("teardown").await;
         // A teardown still running past the shutdown timeout names the step it stays on. The task
         // ends with the teardown.
         let teardown_report = nervix_primitives::task::spawn(
@@ -2794,6 +2863,9 @@ impl Application {
             .shutdown()
             .await
             .change_context(AppError::ShutdownCluster);
+        let gossip_outcome =
+            await_background_task_shutdown(gossip_watch, "gossip supervision", grace_period).await;
+        terminal_teardown_outcome = terminal_teardown_outcome.combine(gossip_outcome);
         shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Interconnect);
         interconnect
             .shutdown(Some(startup::teardown_ceiling(grace_period)))
@@ -2834,7 +2906,9 @@ impl Application {
         if let Some(refusal) = refused_join {
             return Err(Report::new(refusal).change_context(AppError::JoinRefused));
         }
-        gossip_failure.result()?;
+        if let Some(fatal) = shutdown_coordinator.fatal_report() {
+            return Err(Report::new(fatal.primary).change_context(AppError::FatalShutdown));
+        }
         if let Ok(failure) = membership_failure.try_recv() {
             return Err(failure);
         }

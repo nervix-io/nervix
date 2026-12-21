@@ -3,14 +3,15 @@
 //! Layer: test harness, outside the product layer order.
 //!
 //! - **Owns.** Membership interruption, follower answer delays, append controls, proposal refusals,
-//!   held applications and observations of running nodes' consensus and admission verdicts.
+//!   withheld elections, held applications and observations of running nodes' consensus and
+//!   admission verdicts.
 //! - **Depends on.** The harness's shared probe registry, gossip observations and node identities.
 //! - **Must not know.** Plexus, graph placement, runtime state or Raft retry policy.
 
 use std::time::Duration;
 
 use meticulous::OptionExt as _;
-use nervix_consensus::{CommandWrite, LicensingWrite};
+use nervix_consensus::{CommandWrite, LicensingWrite, Proposer};
 use nervix_models::{AdmissionVerdicts, ClusterNodeName, CommandExecutionReference};
 
 use super::FaultInjection;
@@ -188,6 +189,31 @@ impl FaultInjection {
             .get(node)
             .verified("the harness registered this node before observing delayed heartbeats");
         state.test_probe.delayed_heartbeat_requests()
+    }
+
+    /// Keeps the running `node` from starting an election, its pre-vote included, until
+    /// [`Self::allow_consensus_elections`].
+    pub fn withhold_consensus_elections(&self, node: &ClusterNodeName) {
+        self.running_proposer(node).withhold_elections();
+    }
+
+    /// Lets the running `node` start elections again.
+    pub fn allow_consensus_elections(&self, node: &ClusterNodeName) {
+        self.running_proposer(node).allow_elections();
+    }
+
+    fn running_proposer(&self, node: &ClusterNodeName) -> Proposer {
+        let state = self
+            .inner
+            .consensus_probes
+            .get(node)
+            .verified("the harness registered this node before controlling its elections");
+        state
+            .probe
+            .as_ref()
+            .verified("the harness started this node before controlling its elections")
+            .proposer
+            .clone()
     }
 
     /// Arm one data submission on the future leader, before transferring leadership to it.

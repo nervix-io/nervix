@@ -3,8 +3,9 @@
 //! Layer: language.
 //!
 //! - **Owns.** The body of a `KAFKA TOPIC` ingestor: its client, topic, offset ownership, a
-//!   consumer group's start position, instances, delivery mode and quiesce mode, the delivery modes
-//!   a Kafka consumer offers, and its alteration.
+//!   consumer group's start position, instances read after the offset ownership they depend on,
+//!   delivery mode and quiesce mode, the delivery modes a Kafka consumer offers, and its
+//!   alteration.
 //! - **Depends on.** The shared ingestor clauses and the Kafka vocabulary.
 //! - **Must not know.** The Kafka driver, consumer groups at run time or offset storage.
 
@@ -20,8 +21,9 @@ use nervix_models::{
 };
 
 use super::delivery::{
-    NamedDelivery, ParallelAck, SequentialAck, ack_parallel, ack_sequential, no_ack,
-    optional_instances, rate_limits_after, start_position, suspend_only_quiesce_clause,
+    ChosenBeforeInstances, NamedDelivery, ParallelAck, SequentialAck, ack_parallel, ack_sequential,
+    no_ack, optional_instances_after, rate_limits_after, start_position,
+    suspend_only_quiesce_clause,
 };
 use crate::{
     lexer::{Identifier, Token},
@@ -34,21 +36,32 @@ impl NamedDelivery for KafkaIngestMode {
     }
 }
 
+/// Who owns the offsets decides whether `INSTANCES PER TRANSPORT PARTITION` can follow, as the
+/// `KAFKA TOPIC` declaration requires.
+impl ChosenBeforeInstances for KafkaOffsetMode {
+    fn chosen(&self, option: &str) -> Option<&'static str> {
+        KafkaTopicIngestor::offsets_choice(self, option)
+    }
+}
+
 /// `FROM <client> TOPIC '<topic>'
 /// OFFSET BY DOMAIN|CONSUMER GROUP '<group>' START AT EARLIEST|LATEST
-/// [INSTANCES <n>] MODE … [RATE LIMIT …] ON QUIESCE SUSPEND`.
+/// [INSTANCES <n> | INSTANCES PER TRANSPORT PARTITION] MODE … [RATE LIMIT …] ON QUIESCE SUSPEND`,
+/// with the transport-partition form only after `OFFSET BY DOMAIN`.
 pub(super) fn topic_body<'src>()
 -> impl Parser<'src, &'src [Token], KafkaTopicIngestor, extra::Err<ParseError<'src>>> + Clone {
     client_ref()
         .then_ignore(kw(Identifier::Topic))
         .then(external_name::<KafkaTopicName>())
-        .then(offset_mode())
-        .then(optional_instances::<KafkaTopicIngestor>())
+        .then(offset_mode().then_with_ctx(optional_instances_after::<
+            KafkaTopicIngestor,
+            KafkaOffsetMode,
+        >()))
         .then_ignore(kw(Identifier::Mode))
         .then(mode().then_with_ctx(rate_limits_after::<KafkaTopicIngestor, KafkaIngestMode>()))
         .then(suspend_only_quiesce_clause())
         .map(
-            |(((((client, topic), offset_mode), instances), (mode, rate_limits)), quiesce)| {
+            |((((client, topic), (offset_mode, instances)), (mode, rate_limits)), quiesce)| {
                 KafkaTopicIngestor {
                     client,
                     topic,
@@ -127,7 +140,7 @@ pub(super) fn change<'src>()
 
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
         AlterIngestor, AlterIngestorError, CreateIngestor, IngestStartPosition, IngestorEntity,
         IngestorInput, KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model,
@@ -135,7 +148,12 @@ mod tests {
     };
     use rstest::rstest;
 
-    use crate::conformance_support::{assert_offers_exactly, created_model, refused};
+    use crate::{
+        conformance_support::{assert_offers_exactly, created_model, refused},
+        ingestor::suggest_create_ingestor,
+        parser_support::ParseFromSourceError,
+        statement::parse_statement,
+    };
 
     /// Every statement below up to its topic literal.
     const HEAD: &str = "CREATE KAFKA TOPIC INGESTOR intake FROM kafka_main TOPIC";
@@ -441,6 +459,114 @@ mod tests {
             "ALTER KAFKA TOPIC INGESTOR intake SET FROM kafka_main TOPIC 'orders' OFFSET BY \
              DOMAIN INSTANCES ",
             &["PER TRANSPORT PARTITION", "instance_count"],
+        );
+    }
+
+    /// The `OFFSET BY` clauses of a consumer group, from each start position.
+    const GROUP_OFFSETS: [&str; 2] = [
+        "OFFSET BY CONSUMER GROUP 'readers' START AT EARLIEST",
+        "OFFSET BY CONSUMER GROUP 'readers' START AT LATEST",
+    ];
+
+    /// The diagnostics the grammar refuses `source` with, each with the text it underlines.
+    fn refusals(source: &str) -> Vec<(String, String)> {
+        let error = parse_statement(source).expect_err("the grammar refuses the statement");
+        let ParseFromSourceError::Parse { diagnostics, .. } = error.current_context() else {
+            panic!("expected a parse refusal, got {error:?}");
+        };
+        let mut refusals = Vec::new();
+        for diagnostic in diagnostics {
+            refusals.push((
+                diagnostic.message.clone(),
+                source[diagnostic.span.clone()].to_owned(),
+            ));
+        }
+        refusals
+    }
+
+    /// Each instance of `INSTANCES PER TRANSPORT PARTITION` owns the offsets of the partitions
+    /// dealt to it, so completion offers the form only after `OFFSET BY DOMAIN`. After a consumer
+    /// group it offers a count alone, on a new statement and on a replaced source alike.
+    #[rstest]
+    #[case::domain(DOMAIN_OFFSETS, &["PER TRANSPORT PARTITION", "instance_count"])]
+    #[case::group_from_earliest(GROUP_OFFSETS[0], &["instance_count"])]
+    #[case::group_from_latest(GROUP_OFFSETS[1], &["instance_count"])]
+    fn completion_offers_transport_partitions_only_after_domain_offsets(
+        #[case] offsets: &str,
+        #[case] forms: &[&str],
+    ) {
+        assert_offers_exactly(&format!("{HEAD} 'orders' {offsets} INSTANCES "), forms);
+        assert_offers_exactly(
+            &format!(
+                "ALTER KAFKA TOPIC INGESTOR intake SET FROM kafka_main TOPIC 'orders' {offsets} \
+                 INSTANCES "
+            ),
+            forms,
+        );
+    }
+
+    /// A partial word after a consumer group reopens no transport-partition form, on the statement
+    /// grammar and on the ingestor grammar that reads the partial word again.
+    #[rstest]
+    #[case::domain(DOMAIN_OFFSETS, &["PER TRANSPORT PARTITION"])]
+    #[case::group_from_earliest(GROUP_OFFSETS[0], &[])]
+    #[case::group_from_latest(GROUP_OFFSETS[1], &[])]
+    fn a_partial_word_reopens_transport_partitions_only_after_domain_offsets(
+        #[case] offsets: &str,
+        #[case] forms: &[&str],
+    ) {
+        let partial = format!("{HEAD} 'orders' {offsets} INSTANCES P");
+        assert_offers_exactly(&partial, forms);
+        let offered = suggest_create_ingestor(&partial, partial.len());
+        assert_eq!(
+            offered
+                .iter()
+                .any(|suggestion| suggestion == "PER TRANSPORT PARTITION"),
+            !forms.is_empty(),
+            "{offered:?}"
+        );
+    }
+
+    /// Written after a consumer group, the transport-partition form is refused by the grammar,
+    /// which names the entity, the form, the offsets it needs and the offsets the statement writes,
+    /// and underlines the clause. A count stays accepted there.
+    #[rstest]
+    #[case::group_from_earliest(GROUP_OFFSETS[0], "OFFSET BY CONSUMER GROUP START AT EARLIEST")]
+    #[case::group_from_latest(GROUP_OFFSETS[1], "OFFSET BY CONSUMER GROUP START AT LATEST")]
+    fn transport_partitions_after_a_consumer_group_are_refused_naming_both_clauses(
+        #[case] offsets: &str,
+        #[case] written: &str,
+    ) {
+        let text = statement("orders", offsets, SEQUENTIAL);
+        assert_eq!(
+            created_source(&text).instances,
+            nervix_models::IngestorInstances::Count(
+                std::num::NonZeroU64::new(2).assured("two is positive")
+            )
+        );
+        let expected = format!(
+            "KAFKA TOPIC ingestors write INSTANCES PER TRANSPORT PARTITION only with OFFSET BY \
+             DOMAIN; the statement writes {written}"
+        );
+        for clause in [
+            "INSTANCES PER TRANSPORT PARTITION",
+            "instances per transport partition",
+        ] {
+            let source = text.replace("INSTANCES 2", clause);
+            let refusals = refusals(&source);
+            assert!(
+                refusals.contains(&(expected.clone(), clause.to_owned())),
+                "{refusals:?}"
+            );
+        }
+        let replaced = format!(
+            "ALTER KAFKA TOPIC INGESTOR intake SET FROM kafka_main TOPIC 'orders' {offsets} \
+             INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND;"
+        );
+        let refusals = refusals(&replaced);
+        assert!(
+            refusals.contains(&(expected, "INSTANCES PER TRANSPORT PARTITION".to_owned())),
+            "{refusals:?}"
         );
     }
 

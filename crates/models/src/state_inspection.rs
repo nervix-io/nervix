@@ -14,7 +14,128 @@
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-use crate::{BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, Unit};
+use crate::{
+    BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, FieldName, ModelKind, SchemaField,
+    Unit,
+};
+
+/// The single state table name offered by every materialized relay.
+pub const MATERIALIZED_RELAY_STATE_TABLE: &str = "record";
+
+/// The static state table names offered by `kind`. An inferencer also offers one `tensor_<n>`
+/// table per declared `STATE` entry.
+pub const fn fixed_state_tables(kind: ModelKind) -> &'static [&'static str] {
+    match kind {
+        ModelKind::Relay => &[MATERIALIZED_RELAY_STATE_TABLE],
+        ModelKind::Deduplicator => &["keys"],
+        ModelKind::Reorderer => &["pending"],
+        ModelKind::Correlator => &["left", "right"],
+        ModelKind::WindowProcessor => &["rows", "header", "accumulators"],
+        ModelKind::Inferencer => &["header"],
+        _ => &[],
+    }
+}
+
+/// Which scope one column of a flat state table belongs to.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+    strum::AsRefStr,
+)]
+#[strum(serialize_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum StateTableColumnScope {
+    Partition,
+    Branch,
+    State,
+}
+
+/// One typed column of a flat state table reply, pairing its scope with its unmodified field
+/// declaration.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct StateTableColumn {
+    pub scope: StateTableColumnScope,
+    pub field: SchemaField,
+}
+
+impl StateTableColumn {
+    /// The column's user-facing name: `partition`, `branch.<field>`, or `state.<column>`.
+    pub fn display_name(&self) -> String {
+        match self.scope {
+            StateTableColumnScope::Partition => "partition".to_string(),
+            StateTableColumnScope::Branch => format!("branch.{}", self.field.name),
+            StateTableColumnScope::State => format!("state.{}", self.field.name),
+        }
+    }
+
+    /// The `partition` column carried by every parametrized state table.
+    pub fn partition() -> Self {
+        use meticulous::ResultExt as _;
+        Self {
+            scope: StateTableColumnScope::Partition,
+            field: SchemaField {
+                name: FieldName::try_from("partition")
+                    .assured("partition satisfies the field name contract"),
+                ty: crate::ParseAsType::U32,
+                optional: false,
+                sensitive: false,
+            },
+        }
+    }
+}
+
+/// A typed refusal of a state inspection, optionally naming non-sensitive schema facts such as
+/// offered table or column names or a condition compile error.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "the inspection protocol returns a fixed typed read refusal with an optional \
+                  detail; internal causes are reported where the response is constructed"
+    )
+)]
+pub struct StateInspectionRefusal {
+    pub reason: StateInspectionRejection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl StateInspectionRefusal {
+    pub const fn new(reason: StateInspectionRejection) -> Self {
+        Self {
+            reason,
+            detail: None,
+        }
+    }
+
+    pub fn with_detail(reason: StateInspectionRejection, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        Self {
+            reason,
+            detail: (!detail.is_empty()).then_some(detail),
+        }
+    }
+}
+
+impl From<StateInspectionRejection> for StateInspectionRefusal {
+    fn from(reason: StateInspectionRejection) -> Self {
+        Self::new(reason)
+    }
+}
 
 /// `ROTATE CONTINUATION SECRET`: replaces the secret the cluster seals every state inspection
 /// continuation with, so a continuation issued before it no longer opens.
@@ -197,6 +318,9 @@ pub enum StateInspectionStage {
 pub enum StateInspectionRejection {
     UnknownEntity,
     NotMaterialized,
+    UnknownTable,
+    UnknownColumn,
+    InvalidCondition,
     InvalidSelection,
     InvalidLimit,
     StaleContinuation,
@@ -259,10 +383,65 @@ impl ProcessorStateSection {
         }
     }
 
+    /// Resolves `table` to the section of `kind` (with `inferencer_tensors` declared `STATE`
+    /// entries for an inferencer), or `None` when `kind` offers no such table.
+    pub fn from_table_name(
+        kind: ModelKind,
+        table: &str,
+        inferencer_tensors: usize,
+    ) -> Option<Self> {
+        match (kind, table) {
+            (ModelKind::Deduplicator, "keys") => Some(Self::Keys),
+            (ModelKind::Reorderer, "pending") => Some(Self::Pending),
+            (ModelKind::Correlator, "left") => Some(Self::Left),
+            (ModelKind::Correlator, "right") => Some(Self::Right),
+            (ModelKind::WindowProcessor, "rows") => Some(Self::Rows),
+            (ModelKind::WindowProcessor, "header") => Some(Self::Header),
+            (ModelKind::WindowProcessor, "accumulators") => Some(Self::Accumulators),
+            (ModelKind::Inferencer, "header") => Some(Self::Header),
+            (ModelKind::Inferencer, name) => {
+                let suffix = name.strip_prefix("tensor_")?;
+                if suffix.is_empty()
+                    || suffix.starts_with('0')
+                    || !suffix.bytes().all(|byte| byte.is_ascii_digit())
+                {
+                    return None;
+                }
+                let ordinal = suffix.parse::<usize>().ok()?;
+                let index = ordinal.checked_sub(1)?;
+                if index < inferencer_tensors {
+                    u32::try_from(index).ok().map(Self::Tensor)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// All table names `kind` offers, in declaration order.
+    pub fn offered_tables(kind: ModelKind, inferencer_tensors: usize) -> Vec<String> {
+        let mut tables: Vec<String> = fixed_state_tables(kind)
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        if kind == ModelKind::Inferencer {
+            for index in 0..inferencer_tensors {
+                if let Ok(index) = u32::try_from(index) {
+                    tables.push(Self::Tensor(index).name());
+                }
+            }
+        }
+        tables
+    }
+
     /// Fixed processor layouts have at most three sections. Tensor layouts have their header
     /// first and one section per declared entry, so their index is addressed directly even for
     /// a large model. The identity check also rejects malformed peer section identifiers.
     pub fn index_in<T>(self, sections: &[T], identity: impl Fn(&T) -> Self) -> Option<usize> {
+        if sections.len() == 1 {
+            return (identity(&sections[0]) == self).then_some(0);
+        }
         let index = match self {
             Self::Tensor(index) => usize::try_from(index).ok()?.checked_add(1)?,
             Self::Header
@@ -411,4 +590,44 @@ pub enum StateInspectionPosition {
         branch: Option<BranchKeyFingerprint>,
         offset: u64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_table_tensor_section_resolves_to_slot_zero() {
+        let single_tensor_0 = [ProcessorStateSection::Tensor(0)];
+        assert_eq!(
+            ProcessorStateSection::Tensor(0).index_in(&single_tensor_0, |s| *s),
+            Some(0)
+        );
+        assert_eq!(
+            ProcessorStateSection::Tensor(1).index_in(&single_tensor_0, |s| *s),
+            None
+        );
+        let single_tensor_3 = [ProcessorStateSection::Tensor(3)];
+        assert_eq!(
+            ProcessorStateSection::Tensor(3).index_in(&single_tensor_3, |s| *s),
+            Some(0)
+        );
+        let multi = [
+            ProcessorStateSection::Header,
+            ProcessorStateSection::Tensor(0),
+            ProcessorStateSection::Tensor(1),
+        ];
+        assert_eq!(
+            ProcessorStateSection::Header.index_in(&multi, |s| *s),
+            Some(0)
+        );
+        assert_eq!(
+            ProcessorStateSection::Tensor(0).index_in(&multi, |s| *s),
+            Some(1)
+        );
+        assert_eq!(
+            ProcessorStateSection::Tensor(1).index_in(&multi, |s| *s),
+            Some(2)
+        );
+    }
 }

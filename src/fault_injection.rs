@@ -52,6 +52,7 @@ mod application_progress;
 mod backup_cut;
 #[cfg(test)]
 mod backup_cut_tests;
+mod branch_lists;
 mod client_inspection;
 mod clock_attachment;
 mod cluster_identity;
@@ -349,9 +350,10 @@ struct FaultInjectionState {
     /// relay's records, once its domain's stop told it to write.
     delayed_stopped_state_writes: DashMap<DomainNodeRef, Duration, RandomState>,
     /// Relay processors, keyed by processor, whose reads of their materialized dependencies a
-    /// scenario slowed, with the messages each has parked on `REQUIRED WAIT` since.
+    /// scenario slowed, with the reads that wait now and the messages each has parked on `REQUIRED
+    /// WAIT` since.
     delayed_materialized_dependency_reads:
-        DashMap<DomainNodeRef, DelayedMaterializedReads, RandomState>,
+        DashMap<DomainNodeRef, Arc<DelayedMaterializedReads>, RandomState>,
     /// WASM processors, keyed by processor, whose owner page replies a scenario made too large for
     /// their request class, with which of their replies overflow.
     wasm_state_page_faults: DashMap<DomainNodeRef, WasmStatePageFault, RandomState>,
@@ -536,6 +538,8 @@ struct FaultInjectionState {
     wasm_state_reset_fresh_initialization_failing: AtomicBool,
     /// While set, every node refuses to install a runtime-state checkpoint it replicates.
     state_replica_installation_failing: AtomicBool,
+    /// While set, every node keeps the lists of branches it replicates of parametrizer partitions.
+    replicated_branch_lists_kept: AtomicBool,
     /// While set, every node that starts skips draining its admitted work when it shuts down.
     shutdown_drain_skipped: AtomicBool,
     listener_bind_ips: DashMap<ClusterNodeName, IpAddr, RandomState>,
@@ -798,6 +802,7 @@ impl Default for FaultInjection {
                 wasm_checkpoint_storage_failing: AtomicBool::new(false),
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
                 state_replica_installation_failing: AtomicBool::new(false),
+                replicated_branch_lists_kept: AtomicBool::new(false),
                 shutdown_drain_skipped: AtomicBool::new(false),
                 listener_bind_ips: DashMap::default(),
                 syslog_listener_faults,

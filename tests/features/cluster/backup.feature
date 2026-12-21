@@ -814,15 +814,15 @@ Feature: Configuration backup into a public archive
     When these Plexus commands are executed on the leader node
       """
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
-      SHOW RELAY raw_metrics MATERIALIZED STATE;
+      SHOW RELAY raw_metrics MATERIALIZED STATE record;
       """
     Then the last command output contains
       """
-      "value":2
+      "state.value":2
       """
     And the last command output contains
       """
-      "value":12
+      "state.value":12
       """
     When Kafka message is published to topic "backup_wasm_in_{{test_id}}"
       """

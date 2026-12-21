@@ -677,6 +677,7 @@ pub enum CompileErrorCode {
     NonConstantSetElement,
     NullForRequiredField,
     NullableHeaderArgument,
+    NumericLiteralOutOfRange,
     SensitiveLeak,
     TypeMismatch,
     UnknownFunction,
@@ -753,6 +754,13 @@ pub enum RuntimeError {
     CollectionUnorderedElement {
         operation: &'static str,
         actual: DataType,
+    },
+    /// A total whose compiled result type its elements cannot return, which compilation refuses.
+    #[error("{operation} of {element:?} elements cannot return {result:?}")]
+    CollectionResultType {
+        operation: &'static str,
+        element: DataType,
+        result: DataType,
     },
     #[error("{operation} exceeds {limit}")]
     CollectionTooLarge {

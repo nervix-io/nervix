@@ -101,5 +101,6 @@ pub use suggestions::{CompletionKind, CompletionStatus, Suggestions};
 mod tests;
 
 pub use inspection::{
-    Inspection, InspectionFrame, InspectionRejection, InspectionStage, InspectionUnitKind,
+    Inspection, InspectionColumnScope, InspectionFrame, InspectionRejection, InspectionStage,
+    InspectionUnitKind,
 };

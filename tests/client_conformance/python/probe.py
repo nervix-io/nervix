@@ -1170,54 +1170,67 @@ def run_inspection(session, report):
     for section in license.units[0].sections:
         for field in described(section.schema.fields):
             report(field_line(f"INSPECTION license {section.name}", field))
-    outcome = execute(session, "SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED LIMIT 1 FORMAT JSON;")
+    outcome = execute(session, "SHOW RELAY events MATERIALIZED STATE record LIMIT 1 FORMAT JSON;")
     inspection = outcome.state_inspection
     assert inspection is not None
     assert inspection.domain == os.environ["NERVIX_PROBE_DOMAIN"]
     assert inspection.entity_name == "events"
-    assert inspection.counts.rows == 0
-    assert inspection.rejection is None
+    assert inspection.table is not None and inspection.table.name == "record"
+    assert inspection.table.rows == 0 and inspection.table.frames == []
+    assert inspection.counts is None and inspection.rejection is None
     report("INSPECTION page rows=0")
-    refused_outcome = execute(session, "SHOW RELAY plain MATERIALIZED STATE FORMAT JSON;")
+    refused_outcome = execute(session, "SHOW RELAY plain MATERIALIZED STATE record FORMAT JSON;")
     refused = refused_outcome.state_inspection
     assert refused is not None
     assert refused.rejection == nx.InspectionRejection.NOT_MATERIALIZED
-    assert refused.counts is None
+    assert refused.table is None and refused.counts is None
     report("INSPECTION refused not_materialized")
-    query = "SHOW RELAY populated MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1"
+    query = "SHOW RELAY populated MATERIALIZED STATE record LIMIT 1"
     first = execute(session, query + " FORMAT JSON;").state_inspection
-    assert first is not None and first.counts.rows == 2 and first.counts.branches == 2
-    assert first.continuation and len(first.units) == 1
-    unit = first.units[0]
-    assert unit.kind == nx.InspectionUnitKind.SINGLE and unit.index is None
-    assert unit.owner == unit.origin_node and unit.origin_incarnation > 0
-    assert len(unit.origin_fingerprint) == 32 and unit.origin_stage == nx.InspectionStage.LIVE
-    section = unit.sections[0]
-    schema = section.schema
-    assert schema.parametrizer == "by_tenant" and schema.key_fields[0].sensitive
-    assert [field.name for field in schema.fields[:3]] == ["tenant", "secret", "sequence"]
-    assert schema.fields[0].sensitive and schema.fields[1].sensitive
-    assert schema.fields[2].type == nx.FieldType.I64
-    assert section.omitted_rows == 1 and section.watermark_low != section.watermark_high
-    frame = section.frames[0]
-    assert frame.row_count == 1 and frame.schema.parametrizer == schema.parametrizer
+    assert first is not None and first.table is not None and first.table.name == "record"
+    assert first.table.rows == 1 and first.continuation and first.table.continuation == first.continuation
+    columns = first.table.columns
+    assert [(c.scope, c.name, c.display_name) for c in columns[:5]] == [
+        (nx.InspectionColumnScope.PARTITION, "partition", "partition"),
+        (nx.InspectionColumnScope.BRANCH, "tenant", "branch.tenant"),
+        (nx.InspectionColumnScope.STATE, "tenant", "state.tenant"),
+        (nx.InspectionColumnScope.STATE, "secret", "state.secret"),
+        (nx.InspectionColumnScope.STATE, "sequence", "state.sequence"),
+    ]
+    schema = first.table.schema
+    assert schema.parametrizer is None
+    assert schema.fields[1].sensitive and schema.fields[2].sensitive and schema.fields[3].sensitive
+    assert schema.fields[4].type == nx.FieldType.I64
+    frame = first.table.frames[0]
+    assert frame.row_count == 1 and frame.schema.parametrizer is None
     view = frame.frame
     expected = bytes(view)
     assert view.readonly and expected
     token = first.continuation.replace("'", "''")
     second = execute(session, query + f" AFTER '{token}' FORMAT JSON;").state_inspection
-    assert second is not None and second.continuation is None and second.counts.rows == 2
-    assert second.units[0].sections[0].frames[0].row_count == 1
+    assert second is not None and second.continuation is None and second.table is not None
+    assert second.table.rows == 1 and second.table.frames[0].row_count == 1
     assert first.json != second.json
     assert "alpha-private" not in first.json and "first-private" not in first.json
     report("INSPECTION parametrized rows=2 pages=2")
+    filtered = execute(
+        session,
+        "SHOW RELAY populated MATERIALIZED STATE record WHERE branch.tenant = 'alpha-private' AND state.sequence = 1 FORMAT JSON;",
+    ).state_inspection
+    assert filtered is not None and filtered.table is not None and filtered.table.rows == 1
+    assert "alpha-private" not in filtered.json and "first-private" not in filtered.json
+    report("INSPECTION filtered rows=1")
+    unknown_table = execute(session, "SHOW RELAY populated MATERIALIZED STATE missing FORMAT JSON;").state_inspection
+    assert unknown_table is not None and unknown_table.rejection == nx.InspectionRejection.UNKNOWN_TABLE
+    assert unknown_table.rejection_detail is not None and "record" in unknown_table.rejection_detail
+    report("INSPECTION refused unknown_table")
     session.__exit__(None, None, None)
-    del outcome, refused_outcome, first, second, unit, section, frame
+    del outcome, refused_outcome, first, second, filtered, unknown_table, columns, frame
     gc.collect()
-    assert inspection.counts.rows == 0
+    assert inspection.table is not None and inspection.table.rows == 0
     assert inspection.json
     assert refused.rejection == nx.InspectionRejection.NOT_MATERIALIZED
-    assert bytes(view) == expected and schema.fields[2].name == "sequence"
+    assert bytes(view) == expected and schema.fields[4].name == "sequence"
     view.release()
     report("INSPECTION retained")
 
