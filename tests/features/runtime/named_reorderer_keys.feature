@@ -477,3 +477,46 @@ Feature: Named reorderer keys
       | cluster_size |
       | 1            |
       | 3            |
+
+  @named_reorderer_key_completion
+  Scenario Outline: Completion offers a keyed processor's input fields and a reorderer's ordering key fields on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (tenant STRING, priority I64, sequence I64, note STRING);
+      CREATE SCHEMA event_order (priority I64, sequence I64);
+      CREATE SCHEMA seen_key (tenant STRING, sequence I64);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY ordered SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE REORDERER held_events
+        FROM incoming
+        BY SCHEMA event_order INHERIT priority, sequence
+        MAX TIME 1m
+        PARAMETRIZED BY by_tenant
+        TO ordered INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+      CREATE DEDUPLICATOR seen_events
+        FROM incoming
+        DEDUPLICATE ON SCHEMA seen_key INHERIT tenant, sequence
+        MAX TIME 1m
+        PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+      """
+    Then the current leader node is saved as placeholder "leader"
+    And the CLI completion of the word ending each input on node "{{leader}}" offers exactly
+      | input                                                                                   | offers                           |
+      | ALTER REORDERER held_events SET BY SCHEMA event_order SET sequence = input.             | note, priority, sequence, tenant |
+      | ALTER DEDUPLICATOR seen_events SET DEDUPLICATE ON SCHEMA seen_key SET sequence = input. | note, priority, sequence, tenant |
+      | SHOW REORDERER held_events STATE pending WHERE ordering_key.                            | priority, sequence               |
+      | SHOW REORDERER held_events STATE pending WHERE ordering_key.p                           | priority                         |
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

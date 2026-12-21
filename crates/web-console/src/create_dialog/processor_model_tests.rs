@@ -698,6 +698,40 @@ fn a_carried_state_survives_the_round_trip_in_written_order() {
     round_trip(model, create.if_not_exists);
 }
 
+/// A deduplicator's and a reorderer's key that inherits fields and then sets fields, one of them
+/// overwriting an inherited field through `output.`, comes back with its inheritance and every
+/// assignment in written order. The generated property above reaches a key's inheritance only when
+/// its input outlasts the processors drawn before the key, so this round trip covers it on every
+/// run.
+#[test]
+fn a_key_that_inherits_and_sets_fields_survives_the_round_trip_in_written_order() {
+    for source in [
+        "CREATE DEDUPLICATOR unique_events FROM incoming DEDUPLICATE ON SCHEMA seen_key INHERIT \
+         tenant, priority SET sequence = input.sequence, priority = -output.priority MAX TIME 1m \
+         UNPARAMETRIZED TO unique INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+        "CREATE REORDERER held_events FROM incoming BY SCHEMA event_order INHERIT tenant, \
+         priority SET sequence = input.sequence, priority = -output.priority MAX TIME 10s \
+         UNPARAMETRIZED TO ordered INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+    ] {
+        let ClientStatement::Server(Statement::Create(create)) =
+            parse_client_statement(source).assured("the keyed processor is valid Plexus")
+        else {
+            panic!("CREATE of a keyed processor is a server statement that creates a Model");
+        };
+        let model = *create.body;
+        let key = match &model {
+            Model::Deduplicator(deduplicator) => &deduplicator.deduplicate_on,
+            Model::Reorderer(reorderer) => &reorderer.order_by,
+            other => panic!("{:?} is not a keyed processor", other.kind()),
+        };
+        assert!(
+            key.inherit.is_some() && key.assignments.len() == 2,
+            "the key inherits fields and sets two: {key:?}"
+        );
+        round_trip(model, create.if_not_exists);
+    }
+}
+
 /// A declaration that repeats a state field, which no schema can declare, is renamed at the place
 /// of the repeat in `INITIALIZE`, `SAVE` and the `INPUTS` binding alike, as the generated property
 /// renames it, and then survives the round trip.
