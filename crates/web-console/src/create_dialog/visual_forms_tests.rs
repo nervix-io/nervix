@@ -24,7 +24,6 @@ use nervix_models::{
 
 use super::{
     ChoiceControl, CreateDialog, CreateDialogProps, CreateDispatch, CreateKind, CreateSignals,
-    ProcessorFamily,
     client_draft::{ClientConfigDraft, ClientTransport},
     codec_draft::{CodecFormatDraft, CodecFormatKind},
     open_form_controls,
