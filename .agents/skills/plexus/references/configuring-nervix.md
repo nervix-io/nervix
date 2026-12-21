@@ -265,7 +265,8 @@ connection, retry and deadline limits.
 - Every referenced name is declared in the active domain before use.
 - A corridor rule has non-empty `FROM` and `TO` sets of existing schedulable runtime nodes; a
   domain-wide rule covers every eligible hop without endpoint pins. Every relay participates,
-  materialized or not. Read `Placement Policies` for path-gated coverage, hop classes and exact-unit
+  materialized or not. A route from error arms to an error relay is no hop, so no rule covers it
+  and no corridor runs through it. Read `Placement Policies` for path-gated coverage, hop classes and exact-unit
   relocation. Validate the winning policy on every hop, allow a valid empty corridor, and use
   lower `RANK` numbers for stronger claims. Colocation joins corresponding units, never all
   partitions merely because they belong to the same runtime node.
