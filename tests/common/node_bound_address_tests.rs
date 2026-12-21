@@ -1,6 +1,7 @@
 //! Regressions for the addresses a scenario's own nodes bind: the hold that keeps a drawn port off
-//! every ephemeral pick and out of a node's way, the check at first use that moves an address off a
-//! port another socket took, and the listing a move reports.
+//! every ephemeral pick, closed to every socket on the wildcard address and out of a node's way, the
+//! check at first use that moves an address off a port another socket took, and the listing a move
+//! reports.
 //!
 //! Layer: test harness.
 //! - **Owns.** The sockets that stand in for a node's listeners and for whatever takes a drawn port,
@@ -27,7 +28,7 @@ use crate::{
 
 /// How many addresses the ephemeral-pick regression holds at once.
 const HELD_ADDRESSES: usize = 32;
-/// How many ports the ephemeral-pick regression asks the operating system for. Without the hold,
+/// How many ports the ephemeral-pick regressions ask the operating system for. Without the hold,
 /// several dozen of them would land on a held port.
 const EPHEMERAL_PICKS: usize = 20_000;
 
@@ -48,8 +49,8 @@ fn named(
     }
 }
 
-/// A listener bound as Tokio binds one, with `SO_REUSEADDR`: a node's, or one Docker's proxy or
-/// another server binds explicitly.
+/// A listener bound as Tokio binds one, with `SO_REUSEADDR`: a node's, or one another server binds
+/// explicitly.
 async fn listen(host: Ipv4Addr, port: u16) -> TcpListener {
     match TcpListener::bind(SocketAddr::from((host, port))).await {
         Ok(listener) => listener,
@@ -69,8 +70,8 @@ fn is_reserved(port: u16) -> bool {
     }
 }
 
-#[test]
-fn a_held_port_is_no_ephemeral_pick() {
+#[nervix_primitives::test]
+async fn a_held_port_is_no_ephemeral_pick() {
     let addresses: Vec<NodeBoundAddress> = (0..HELD_ADDRESSES)
         .map(|_| draw(NodeBoundListener::ZeroMqPull))
         .collect();
@@ -104,6 +105,59 @@ fn a_held_port_is_no_ephemeral_pick() {
 }
 
 #[nervix_primitives::test]
+async fn a_held_syslog_port_is_no_ephemeral_pick_of_a_udp_socket_on_every_address() {
+    let addresses: Vec<NodeBoundAddress> = (0..HELD_ADDRESSES)
+        .map(|_| draw(NodeBoundListener::Syslog))
+        .collect();
+    let held: BTreeSet<u16> = addresses.iter().map(NodeBoundAddress::port).collect();
+
+    // A resolver asks every question from such a socket.
+    for _ in 0..EPHEMERAL_PICKS {
+        let socket = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+            .await
+            .assured("the host has free ephemeral UDP ports");
+        let port = socket
+            .local_addr()
+            .assured("a bound socket knows its address")
+            .port();
+        assert!(
+            !held.contains(&port),
+            "the operating system picked held port {port}"
+        );
+    }
+
+    for address in addresses {
+        address.release();
+    }
+}
+
+/// Docker publishes a container's port on a listener on every address that sets `SO_REUSEADDR`, and
+/// picks its ports from the range the pool draws from. A port it took from a scenario's address
+/// after a statement named it would fail every bind of the scenario's node, and the records sent
+/// there would reach the container.
+#[nervix_primitives::test]
+async fn a_held_port_refuses_a_socket_on_every_address() {
+    let zeromq = draw(NodeBoundListener::ZeroMqPull);
+    let syslog = draw(NodeBoundListener::Syslog);
+
+    for port in [zeromq.port(), syslog.port()] {
+        let published = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).await;
+        let Err(refusal) = published else {
+            panic!("a listener on every address took held port {port}");
+        };
+        assert_eq!(refusal.kind(), io::ErrorKind::AddrInUse);
+    }
+    let datagram = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, syslog.port()))).await;
+    let Err(refusal) = datagram else {
+        panic!("a UDP socket on every address took the held syslog port");
+    };
+    assert_eq!(refusal.kind(), io::ErrorKind::AddrInUse);
+
+    zeromq.release();
+    syslog.release();
+}
+
+#[nervix_primitives::test]
 async fn a_node_listener_binds_beside_the_hold_on_any_loopback_address_and_after_a_restart() {
     let address = draw(NodeBoundListener::Syslog);
     let port = address.port();
@@ -113,6 +167,8 @@ async fn a_node_listener_binds_beside_the_hold_on_any_loopback_address_and_after
     for host in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(127, 0, 0, 2)] {
         for _ in 0..2 {
             drop(listen(host, port).await);
+            let datagram = UdpSocket::bind(SocketAddr::from((host, port))).await;
+            assert!(datagram.is_ok(), "{datagram:?}");
         }
     }
 
@@ -150,9 +206,8 @@ async fn naming_a_free_address_binds_its_port_once_and_keeps_it() {
 async fn naming_moves_an_address_off_a_port_another_listener_took() {
     let mut address = draw(NodeBoundListener::ZeroMqPull);
     let taken = address.port();
-    // A listener that binds the port explicitly with SO_REUSEADDR, as Docker's proxy does for a
-    // port it publishes, binds beside the hold.
-    let holder = listen(Ipv4Addr::UNSPECIFIED, taken).await;
+    // A listener that binds the port explicitly on a node's own address binds beside the hold.
+    let holder = listen(Ipv4Addr::LOCALHOST, taken).await;
 
     let named = named(&mut address, bind_as_its_node);
 
@@ -211,8 +266,8 @@ async fn a_zeromq_address_keeps_a_port_only_a_udp_socket_holds() {
     address.release();
 }
 
-#[test]
-fn a_refusal_other_than_a_taken_port_fails_and_leaves_the_address_unnamed() {
+#[nervix_primitives::test]
+async fn a_refusal_other_than_a_taken_port_fails_and_leaves_the_address_unnamed() {
     let mut address = draw(NodeBoundListener::ZeroMqPull);
     let port = address.port();
 
@@ -236,8 +291,8 @@ fn a_refusal_other_than_a_taken_port_fails_and_leaves_the_address_unnamed() {
     address.release();
 }
 
-#[test]
-fn an_address_whose_every_port_is_taken_ends_at_the_draw_limit() {
+#[nervix_primitives::test]
+async fn an_address_whose_every_port_is_taken_ends_at_the_draw_limit() {
     let mut address = draw(NodeBoundListener::ZeroMqPull);
 
     let outcome = address.name(|_, _| Err(io::Error::from(io::ErrorKind::AddrInUse)));
@@ -255,7 +310,7 @@ fn an_address_whose_every_port_is_taken_ends_at_the_draw_limit() {
 #[nervix_primitives::test]
 async fn release_gives_back_every_port_the_address_drew() {
     let mut address = draw(NodeBoundListener::ZeroMqPull);
-    let holder = listen(Ipv4Addr::UNSPECIFIED, address.port()).await;
+    let holder = listen(Ipv4Addr::LOCALHOST, address.port()).await;
     let named = named(&mut address, bind_as_its_node);
     let [moved] = named.moves.as_slice() else {
         panic!("one move off the taken port, not {}", named.moves.len());

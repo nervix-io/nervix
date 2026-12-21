@@ -34507,15 +34507,15 @@ async fn when_observed_nats_request_is_answered(
 }
 
 /// Another socket listens on the port the scenario drew for its ZeroMQ ingest address before any
-/// statement names it, as a port Docker publishes for a container, or a server bound to that port
-/// explicitly, would: a listener with `SO_REUSEADDR` on every address, which the port's hold does
-/// not keep out.
+/// statement names it, as a server bound to that address and port explicitly would. The port's hold
+/// keeps out a listener on every address, such as the one Docker publishes a container's port on,
+/// but not this one.
 #[given("another socket listens on the port the scenario drew for its ZeroMQ ingest address")]
 async fn given_another_socket_listens_on_the_zeromq_ingest_port(world: &mut ScenarioWorld) {
     let port = world
         .zeromq_ingest
         .drawn_port(NodeBoundListener::ZeroMqPull);
-    let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let socket = match nervix_primitives::net::TcpListener::bind(address).await {
         Ok(socket) => socket,
         Err(error) => panic!("another listener could not take {address}: {error}"),
@@ -34525,12 +34525,13 @@ async fn given_another_socket_listens_on_the_zeromq_ingest_port(world: &mut Scen
         .push(PortTaker::Listener { _socket: socket });
 }
 
-/// Another UDP socket binds the port the scenario drew for its syslog ingest address on every
-/// address before any statement names it. No hold keeps a UDP socket out.
+/// Another UDP socket binds the port the scenario drew for its syslog ingest address before any
+/// statement names it, on the address the scenario's first node binds. The port's hold keeps out a
+/// UDP socket on every address, but not this one.
 #[given("another socket binds UDP on the port the scenario drew for its syslog ingest address")]
 async fn given_another_socket_binds_udp_on_the_syslog_ingest_port(world: &mut ScenarioWorld) {
     let port = world.syslog_ingest.drawn_port(NodeBoundListener::Syslog);
-    let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let socket = match nervix_primitives::net::UdpSocket::bind(address).await {
         Ok(socket) => socket,
         Err(error) => panic!("another UDP socket could not take {address}: {error}"),

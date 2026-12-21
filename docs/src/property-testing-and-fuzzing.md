@@ -1169,6 +1169,11 @@ skip otherwise.
 Put the Bolero test beside its production owner, name it `bolero_...`, bound iterations
 and input length, and assert the complete current-value contract. Register the package, full
 test name, source, domain version, features, corpus, budgets and invariant in the inventory.
+A property that calls an API behind a feature of its package is gated on that feature with
+`#[cfg(feature = ...)]` on its module or test, and registers it: a build of the package without
+the feature still compiles its other tests, and the Bolero runs build the property with its
+registered features. `models-arrow-types` and `models-otel-mappings` need the `arrow` feature of
+`nervix-models`.
 Check in current-domain seeds, run `just validate-bolero`,
 `just test-bolero <id>` and `just fuzz <id> 30`, then run
 `just validate`. Both CI jobs include the target in the same change; the shard plan places it with
