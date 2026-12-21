@@ -1403,6 +1403,119 @@ fn shuttle_a_released_entity_drain_leaves_no_capture_freeze() {
     });
 }
 
+/// Holds `targets` for the planned move `coordination` on `runtime`, frozen as a move's settled
+/// drain leaves them.
+fn frozen_ownership_hold(
+    runtime: &Runtime,
+    domain: &DomainName,
+    targets: &EntityGateTargets,
+    coordination: &CoordinationIdentity,
+    deadline: Instant,
+) {
+    let purpose = EntityGatePurpose::OwnershipHandoff;
+    let operation = Arc::new(EntityGateOperation::new(
+        EntityGateScope::new(domain, &[], targets, purpose),
+        deadline,
+    ));
+    operation.complete(EntityAlterHold {
+        coordination: coordination.clone(),
+        gates: EntityGateHold {
+            gates: Vec::new(),
+            branch_gates: Vec::new(),
+        },
+        targets: targets.clone(),
+        purpose,
+        quiesced_ingestors: Vec::new(),
+    });
+    runtime
+        .inner
+        .entity_gate_holds
+        .insert(coordination.clone(), operation);
+    let EntityGateTargets::Units(units) = targets else {
+        panic!("a planned move holds units");
+    };
+    for unit in units {
+        runtime
+            .inner
+            .frozen_ownership_handoff_entities
+            .entry(DomainNodeUnitRef::new(
+                unit.node.in_domain(domain),
+                unit.unit,
+            ))
+            .or_default()
+            .insert(coordination.clone());
+    }
+}
+
+/// A preparation that finds another planned move's preparation of the same unit waits until that
+/// move's hold ends. The release can land before, while or after the wait registers for it, and
+/// the wait always ends once the move no longer holds the unit.
+#[test]
+fn shuttle_a_wait_for_another_moves_hold_never_misses_its_release() {
+    let deadline = far_future_deadline(Instant::now());
+    explore(move || {
+        shuttle::future::block_on(async move {
+            let runtime = Runtime::default();
+            let domain = DomainName::parse("default").assured("valid domain");
+            let member = NodeUnitRef::new(
+                NodeRef::new(
+                    ModelKind::Deduplicator,
+                    ModelName::parse("dedup").assured("valid deduplicator"),
+                ),
+                Unit::SINGLE,
+            );
+            let targets = EntityGateTargets::Units(vec![member.clone()]);
+            let former = coordination();
+            let successor = CoordinationIdentity::new(
+                ClusterNodeName::parse("coordinator-b").assured("valid cluster node"),
+                8,
+                1,
+            );
+            for holder in [&former, &successor] {
+                frozen_ownership_hold(&runtime, &domain, &targets, holder, deadline);
+            }
+            let wait = nervix_primitives::task::spawn({
+                let runtime = runtime.clone();
+                let domain = domain.clone();
+                let former = former.clone();
+                let successor = successor.clone();
+                let member = member.clone();
+                async move {
+                    runtime
+                        .wait_until_ownership_hold_ends(
+                            &domain,
+                            [(&former, &member), (&successor, &member)],
+                        )
+                        .await;
+                }
+            });
+            runtime
+                .release_entity_gate_operation(&former, &domain)
+                .await
+                .assured("the former move's hold releases");
+            wait.await.assured(CHECK_TASK_JOINS);
+            assert!(
+                !runtime.entity_gate_operation_owns_unit(
+                    &former,
+                    &domain,
+                    &member,
+                    EntityGatePurpose::OwnershipHandoff,
+                ),
+                "the wait ends only once the former move no longer holds the unit"
+            );
+            assert!(
+                runtime.entity_gate_operation_owns_unit(
+                    &successor,
+                    &domain,
+                    &member,
+                    EntityGatePurpose::OwnershipHandoff,
+                ),
+                "the successor still holds the unit it waits to prepare"
+            );
+        })
+    });
+}
+
 fn taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor: Instant) {
     shuttle::future::block_on(async {
         let domain = DomainName::parse("default").assured("the check names a valid domain");

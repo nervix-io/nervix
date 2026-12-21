@@ -332,6 +332,7 @@ checks = [
   "runtime::entity_gate::shuttle_tests::shuttle_a_timer_racing_the_freeze_leaves_no_batch_at_a_frozen_junction",
   "runtime::entity_gate::shuttle_tests::shuttle_a_hold_dropped_before_its_fence_completes_reopens_every_relay_it_engaged",
   "runtime::entity_gate::shuttle_tests::shuttle_a_released_entity_drain_leaves_no_capture_freeze",
+  "runtime::entity_gate::shuttle_tests::shuttle_a_wait_for_another_moves_hold_never_misses_its_release",
   "runtime::entity_gate::shuttle_tests::shuttle_a_work_item_parked_for_materialized_state_is_never_missing_from_a_drain",
   "runtime::entity_gate::shuttle_tests::shuttle_an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release",
   "runtime::entity_gate::shuttle_tests::shuttle_an_entity_gate_hold_fences_every_relay_and_admits_no_work_until_it_is_released",
