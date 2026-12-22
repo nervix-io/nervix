@@ -16,6 +16,7 @@ This chapter owns that suite:
 - the deployment, what a run observes and how it reads Kafka
 - how each fault is injected and proven, every scenario and the verdicts it reaches
 - seeded experiments and their replay
+- how a task proves a correctness fix, and the harness its reproductions share
 - failure categories and exit statuses, budgets, artifacts, cleanup and signal handling
 - diagnostic images, the smoke and soak suites and their CI
 - the limits of every claim
@@ -3763,15 +3764,113 @@ option checks, its fixture generator, its expected pairs and its verdict without
 
 ## Correctness Reproductions
 
-A correctness fix removes a way for Nervix to lose, repeat, reorder or change data it accepted. Its
-chaos reproduction fails on the image of the base revision with the defect's own symptom and passes
-on the image of the fix. The scenarios above cannot show such a defect on their own: their loads
-send one record per interval, so no buffer holds work when something is taken away; their fault
-ledgers accept identical replay duplicates, which is exactly what a record answered "not processed"
-and sent again looks like; and every source they judge is Kafka, which sends a dropped record again,
-so it never shows as missing. The pieces below give a reproduction what it needs instead. They
-belong to the one harness under `scripts/chaos`: the first reproduction to need a piece adds it,
-and every later one reuses and extends it. [Graceful Stop](#graceful-stop) is the first.
+A correctness fix removes a way for Nervix to lose, repeat, reorder or change data it accepted, or
+to tell a source something untrue about that data. [Correctness
+fixes](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#correctness-fixes) in `AGENTS.md` is
+the rule for such a fix. Its chaos reproduction fails on the image of the base revision with the
+defect's own symptom and passes on the image of the fix. [Proving A Fix](#proving-a-fix) says how a
+task shows both.
+
+The other scenarios can pass although such a defect exists. A paced load leaves almost nothing
+waiting in a buffer when something is taken away, a fault ledger accepts identical replay
+duplicates, and a source that acknowledges sends a dropped record again. [Guarantees And
+Limits](#guarantees-and-limits) states each of these limits. The pieces below give a reproduction
+what it needs instead. They belong to the one harness under `scripts/chaos`: the first reproduction
+to need a piece adds it, every later one reuses and extends it, and none copies it into a harness of
+its own. [Graceful Stop](#graceful-stop) is the first.
+
+### Proving A Fix
+
+In the commands below, `SCENARIO` is the reproduction, and `TASK` is a prefix that keeps the images
+and runs of one task apart from those of another.
+
+**The scenario comes first.** Take the reproduction that already reaches the defect, or add one. Its
+verdict names the defect's own symptom, and nothing in the scenario may hide it. That takes a
+[burst](#burst-loads) where work has to be waiting, a [source without
+acknowledgements](#sources-without-acknowledgements) where a record could be dropped, and the
+[strict verdict](#the-strict-verdict) where nothing may arrive twice. Commit the scenario without
+any of the fix: an image built from that commit holds the product of the base revision.
+
+**Red.** Build that image and run the scenario on it, naming the symptoms the defect predicts:
+
+```bash
+just docker-build-al2023 23 nervix:TASK-base
+just chaos run SCENARIO --image nervix:TASK-base --run-id TASK-red \
+    --expect-failure SYMPTOM[,SYMPTOM...]
+```
+
+The defect's own symptom is what the defect does to the records of this load, named before the run.
+A stop that cuts buffered records, for example, shows `missing-records` at the source without
+acknowledgements and `duplicate-records` at the one that acknowledges. When a symptom does not
+appear in every run, expect only those that do, as [Paused Endpoint](#paused-endpoint) does; the
+verdict still names the others when they appear.
+
+The run is red evidence only when it exits 0 with the outcome `reproduced`. A run that passed, or
+that failed for another reason, shows nothing about the defect; see [Expected
+Failures](#expected-failures). The red image may also be the overlay that
+`just build-chaos-local-image` builds from the same commit, which compiles only a debug server and
+CLI. The red run is recorded on the task before the fix is written.
+
+**Green.** Build the release image and the diagnostic image of the fix. Run the same scenario
+without `--expect-failure`, five times in a row on the first and once on the second:
+
+```bash
+just docker-build-al2023 23 nervix:TASK-fix
+just docker-build-diagnostic deloxide-order 23 nervix:TASK-fix-diagnostic
+for run in 1 2 3 4 5; do
+    just chaos run SCENARIO --image nervix:TASK-fix --run-id "TASK-green-${run}" || break
+done
+just chaos run SCENARIO --image nervix:TASK-fix-diagnostic --run-id TASK-green-diagnostic
+```
+
+Images that CI built from the pull request serve as well. A run that does not pass ends the series,
+whatever its [category](#verdicts-findings-and-failure-categories). Its evidence is kept and its
+cause found, and a new series of five starts, under new run IDs because a run refuses one whose
+directory exists.
+
+**Unchanged.** Red and green judge the same scenario: its options, graph, load, expected results and
+verdict. When one of them changes after the red run, the red run is repeated with the changed
+scenario, and the green series starts over.
+
+**Recorded.** A run directory stays on the machine that ran it, so the task carries the proof in its
+ClickUp comments:
+
+| Recorded | Where a run keeps it |
+| --- | --- |
+| The base and the fixed revision | `image_revision` in `manifest.json`, which names the commit an image was built from. For the red image, also the base revision that commit builds on |
+| The image digests | `resolved_image_id` and `resolved_repo_digests` in `manifest.json` |
+| The commands | The `just chaos run` lines as they ran, with their options and run IDs |
+| The red result | `expected_failure` in `manifest.json`, and each symptom with its detail in `results/symptoms.json` |
+| The green results | `status`, `started_at` and `finished_at` in the `manifest.json` of every run, in the order they ran, and the verdicts in `results/`. The diagnostic run adds `results/diagnostic-evidence.json` |
+| The artifacts | An attached archive with each run's `manifest.json`, `phases.ndjson`, `results/`, `traffic/` and the scenario's own directory |
+
+**In a suite.** An entry in `suites.json` keeps the defect from returning unnoticed. The `chaos`
+label runs the `smoke` suite, and the `chaos-soak` label the `soak` suite. An entry names its shard,
+its budget and its run, and may carry a note:
+
+```json
+{"id": "graceful-stop", "shard": 17, "budget_minutes": 12,
+ "note": "the chaos reproduction of Graceful Lifecycle 01", "run": ["graceful-stop"]}
+```
+
+It joins the shard with the smallest execution budget, which `just chaos suite shards SUITE` prints.
+Its own budget follows [Budgets And Timing](#budgets-and-timing). Until the CI worker has measured
+the entry, that budget is an estimate, and the [catalog](#catalog) says what it rests on. An entry
+never carries an expected failure. `just test-chaos-suites` checks the definitions, and the
+catalog's tables change with them.
+
+A new scenario is registered with the runner first: its options, bounds and symptoms in
+`run-baseline.sh`, its usage and description in `chaos.sh`, and a self-test of its verdict that
+`tests/self-test.sh` runs and a `just test-chaos-*` recipe starts alone. This chapter gets its row
+in the [Scenario Catalog](#scenario-catalog), its recipe under [Commands](#commands) and its own
+section.
+
+**A change that is no fix.** A change that rewrites a path a reproduction covers runs that
+reproduction without `--expect-failure` on the image before the change and on the image after it,
+and both runs must pass.
+
+**No reproduction.** A defect that chaos cannot reproduce needs the exception `AGENTS.md` describes,
+approved on the task before the fix is accepted.
 
 ### Inferencer Input Failures
 
@@ -4629,7 +4728,8 @@ A few soak entries need explanation:
   of the lightest, with 10 and 12 minutes. On a developer worker, runs against an image with the
   defect took under three minutes each without the verifier self-check, which a suite runs once for
   every entry. About twenty seconds of that is the route's own computing, which a CI worker does
-  more slowly, so the budgets hold a worker several times slower.
+  more slowly, so the budgets hold a worker several times slower. The first runs on the CI worker
+  against the image of the fix measure them again.
 - **`correlator-comparison`.** The chaos reproduction of [Error Handling
   06](https://app.clickup.com/t/86bd54e26), so a correlator that loses its waiting records or
   refuses its pairs cannot return unnoticed. It joins shard 17 with 12 minutes. On a developer
@@ -4972,6 +5072,21 @@ Its limits:
   of several hosts or zones.
 - **Timing.** Fault timing comes from real scheduling, not from a model, so a passing run proves the
   timings it met, not every timing. A replay reproduces the plan and inputs, not the schedule.
+- **Paced loads.** A paced load sends one record per interval, by default 250 ms to 2 s apart
+  depending on the load, and a run whose records come closer together than a quarter of the interval
+  fails as a controller failure; see [Load Pacing](#load-pacing). The graphs these loads feed flush
+  every record at once, so almost nothing waits in a buffer when a fault takes something away, and a
+  passing run establishes little about buffered work. A [burst load](#burst-loads) puts work there.
+- **Replay duplicates.** The ledger of a fault scenario accepts identical replay duplicates and only
+  counts them; see [Traffic And Ledgers](#traffic-and-ledgers). A record that was delivered but
+  answered "not processed" is sent again and looks exactly like one, so a passing run does not
+  establish that Nervix confirmed what it delivered. The [strict verdict](#the-strict-verdict)
+  accepts none.
+- **Sources that send again.** Every paced load reaches Nervix through a Kafka ingestor in
+  `MODE ACK`, and the HTTP client of [Endpoints](#endpoints) attempts a record again until it is
+  answered 200. A record that Nervix drops without confirming it is therefore sent again and
+  arrives, and the loss never shows as a missing record. A [source without
+  acknowledgements](#sources-without-acknowledgements) shows it.
 - **Network faults.** Partitions and link degradations touch only node-to-node links. The broker,
   the CLI path and the tools keep their routes, and the single Kafka broker is never crashed, paused
   or partitioned. [Backup Faults](#backup-faults) adds two rules off those links: an

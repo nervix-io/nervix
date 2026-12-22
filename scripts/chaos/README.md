@@ -10,6 +10,8 @@ toolchain.
 - the deployment, and how each fault is injected and proven
 - every scenario and its verdicts, including backups and restores under node and network faults
   and the measured staging volume of concurrent restores, and seeded experiments with their replay
+- how a task [proves a correctness fix](../../docs/src/cluster-chaos.md#proving-a-fix): red on the
+  image of the base revision, then green on the image of the fix
 - failure categories, budgets, artifacts and cleanup
 - diagnostic images, the smoke and soak suites, and their CI
 
