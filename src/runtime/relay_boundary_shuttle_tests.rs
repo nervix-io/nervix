@@ -1035,7 +1035,8 @@ fn shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_
                 let (mut owner_receiver, _owner_buffer) =
                     services.activate_owner_buffer(Unit::SINGLE, metrics);
 
-                // The owner takes the batch from its buffer and hands it on, as its task does.
+                // The owner takes the batch from its buffer and hands it on, as its task does: the
+                // relay counts the batch until the owner has fanned it out.
                 let handing_on = services.clone();
                 let (_owner_runs, owner_stop) = watch::channel(false);
                 let owner = nervix_primitives::task::spawn(async move {
@@ -1043,6 +1044,7 @@ fn shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_
                         .recv()
                         .await
                         .assured("the owner buffer outlives the owner's loop");
+                    let _completion = handing_on.begin_owner_batch_completion(Unit::SINGLE);
                     handing_on
                         .fanout_owner_batch(
                             &domain("default"),
