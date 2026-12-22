@@ -702,8 +702,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - For every expression, read `Expression Functions`: `Where Expressions Run` for the functions each
   context allows, `Function Properties` and `Errors` for optional results, sensitivity, and where a
   failure goes, then the section of each operator and function the expression uses. Check that:
-  - literals are `I64` and `F64`, so a narrower operand's literal is cast (`input.count > CAST::<U32>(5)`),
-    a float is one word (`2.5`, never `2 .5`), and there is no exponent, `DATETIME`, or `BYTES`
+  - a number literal takes the type of the field it fills or of the value beside it
+    (`input.count > 5`), so cast one only where [nothing supplies a
+    type](../../../docs/src/filter-map-functions.md#types-of-number-literals), such as on its own in
+    an emitter's `VALUES`. An integer literal is never a float (`input.ratio > 1.0`, not `1`), a
+    float is one word (`2.5`, never `2 .5`), and there is no exponent, `DATETIME`, or `BYTES`
     literal;
   - a `DURATION` literal is one or more parts, each a number with its unit `ns`, `us`, `ms`, `s`,
     `m`, `h` or `d` written right after it (`30s`, `1h 30m`); months, years, weeks and spellings
@@ -713,30 +716,28 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     a whole number only through `duration_floor`, `duration_ceil` or `duration_round` and a number
     a duration only through `to_duration`, each with a full unit name (`'second'`), and a result
     outside its type fails the message;
-  - write `NOT (a > b)` to negate a comparison and `CAST::<I8>(-128)` to convert a negative value;
-  - `CAST` changes a type, `PARSE` reads text, and `JSON_VALUE` reads one value of a JSON document.
-    Their `TRY_` forms yield null on failure. Omit `::<TYPE>` on any of them only for the full value
-    or conditional result of a declared assignment. `CAST` and `PARSE` are strict: a value converts
-    only when nothing is lost, so round a fraction with `floor`, `ceil`, `trunc` or `round` before
-    casting it to an integer, cast only `0` or `1` to `BOOL`, and expect a float out of range,
-    untrimmed text and `t`/`yes` booleans to fail. The error shows the value unless the operand reads
-    a sensitive field. See [Conversions](../../../docs/src/filter-map-functions.md#conversions) and
-    [JSON Documents](../../../docs/src/filter-map-functions.md#json-documents);
-  - `SUM`, `AVG`, `sum`, and `mean` return the type of the field they fill, or the type written
-    after the name in a filter, an operand, or an argument (`SUM::<I64>(input.small) > 1000`). A
-    sum of integers returns any integer type, a sum of floats and an average `F32` or `F64`; any
-    other type is reached with `CAST`. See [Result Types Of
-    Totals](../../../docs/src/filter-map-functions.md#result-types-of-totals);
+  - write `NOT (a > b)` to negate a comparison;
+  - `CAST` changes the type of a value, `PARSE` reads text, and `JSON_VALUE` reads one value of a
+    JSON document. Their `TRY_` forms yield null on failure. Leave out `::<TYPE>` on them, and on
+    `SUM`, `AVG`, `sum`, and `mean`, only where the call is the full value or a conditional result
+    of a declared assignment, and write it everywhere else (`SUM::<I64>(input.small) > 1000`);
+  - a conversion succeeds only when nothing is lost, so choose the whole number with `floor`,
+    `ceil`, `trunc` or `round` before casting a fraction to an integer, and trim text before
+    `PARSE`. Read [Conversions](../../../docs/src/filter-map-functions.md#conversions) for every
+    pair, what fails and what an error shows, [JSON
+    Documents](../../../docs/src/filter-map-functions.md#json-documents) for the reads and [Result
+    Types Of Totals](../../../docs/src/filter-map-functions.md#result-types-of-totals) for the types
+    a total can return;
   - a field, call, or `SET`/`INHERIT` target named like a reserved word (`end`, `from`, `in`, `all`,
     `null`, ...) is written between backticks where it stands bare (`` `end` = input.end ``), while
     `input.end` and `udf::case(...)` need none; a statement keyword such as `to`, `on`, or `by` is an
     ordinary name;
   - `AND`, `OR`, and `coalesce` evaluate every operand, so only an `IF` or `CASE` arm shields an
     operand that can fail, such as a division by a field that can be zero;
-  - an optional result (`TRY_CAST`, `TRY_PARSE`, JSON extraction, `nullif`, `LOOKUP_HASH_MAP`, `regexp_substr`,
-    `regexp_extract`, URL components, list `first`/`last`/`nth`/`sum`/`min`/`max`/`mean`, the
-    `list_` statistics, sample window statistics, `CASE` without `ELSE`) reaches a required field
-    only through `coalesce`;
+  - an optional result (`TRY_CAST`, `TRY_PARSE`, JSON extraction, `nullif`, `LOOKUP_HASH_MAP`,
+    `regexp_substr`, `regexp_extract`, URL components, list
+    `first`/`last`/`nth`/`sum`/`min`/`max`/`mean`, the `list_` statistics, sample window statistics,
+    `CASE` without `ELSE`) reaches a required field only through `coalesce`;
   - every route whose functions can fail has an `ON EVALUATION ERROR` arm, or one that covers it,
     which also receives a failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail
     stay out of deduplication and reorderer keys, `CORRELATE WHERE`, inferencer `INPUTS`, and a
@@ -745,8 +746,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
     operand's exact type. See [Comparison And Equality](../../../docs/src/filter-map-functions.md#comparison-and-equality);
   - string positions count from 1 while `nth`, `list_range`, and JSON path indexes count from 0;
-  - check the full target list type and its nesting depth against the operand. Use [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions
-    and failure handling;
+  - check the full target list type and its nesting depth against the operand. Use
+    [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions and failure
+    handling;
   - before shaping an inferencer input or reading a nested list, read `Expression Functions` →
     `Array And Vector Functions` and `Processors` → `Inferencer`; check the fixed shape and literal
     dimensions rather than treating a change of axes as an element-type conversion;

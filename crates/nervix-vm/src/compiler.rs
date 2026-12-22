@@ -9,14 +9,13 @@ use arrow_array::{BooleanArray, DurationNanosecondArray, StringArray};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_approx_into::ApproxInto as _;
 use nervix_models::{HeaderValues, ParseAsType};
 use nervix_primitives::sync::StdArc;
 
 use crate::{
     batch::TypedArray,
     cast::{CastTarget, ConversionKind},
-    conversion::Disclosure,
+    conversion::{self, Disclosure},
     datetime::UnitLength,
     error::{CompileError, CompileErrorCode, SideErrorReason},
     ip_address::{self, IpNetwork, NetworkSource},
@@ -3566,10 +3565,9 @@ impl NumericLiteralKind {
                 resolve_integer_literal(value, ScalarValue::UInt64, &target, span)
             }
             (Self::Float(value), DataType::Float32) => {
-                let narrowed: f32 = value.approx_into();
-                if value.is_finite() && !narrowed.is_finite() {
+                let Some(narrowed) = conversion::closest_f32(value) else {
                     return Err(float_literal_out_of_range(value, &target, span));
-                }
+                };
                 Ok(ScalarValue::Float32(narrowed))
             }
             (Self::Float(value), DataType::Float64) => Ok(ScalarValue::Float64(value)),
@@ -7189,6 +7187,10 @@ mod tests {
             "WHERE input.u32_col = coalesce(input.u32_col, 7)",
             "WHERE input.u32_col = greatest(input.u32_col, 5)",
             "WHERE input.u32_col = clamp(input.u32_col, 0, 10)",
+            "WHERE input.u32_col = nullif(input.u32_col, 7)",
+            "WHERE bitwise_and(input.u16_col, 255) = 0",
+            "WHERE contains([input.u8_col, 0], 1)",
+            "WHERE input.f32_col * 0.5 > 1.0",
             "WHERE input.u64_col = 9223372036854775807",
             "WHERE input.f32_col = 1.5 AND input.f32_col > -0.25",
             "WHERE input.f64_col = 1.5",
@@ -7224,6 +7226,9 @@ mod tests {
             "WHERE input.u32_col IN (0, -1)",
             "WHERE input.u32_col BETWEEN -1 AND 3",
             "WHERE input.f32_col = 350000000000000000000000000000000000000.0",
+            // A nonzero literal never becomes zero, exactly as a conversion into F32 refuses it.
+            "WHERE input.f32_col = 0.00000000000000000000000000000000000000000000000001",
+            "WHERE input.f32_col = -0.00000000000000000000000000000000000000000000000001",
         ] {
             let parsed = parse_program(filter).unwrap_or_else(|e| panic!("{filter}: {e:?}"));
             let predicate = parsed
@@ -7266,9 +7271,10 @@ mod tests {
             assert_eq!(error.current_context().code(), "type_mismatch", "{filter}");
         }
 
-        // SET assignments infer target numeric types directly.
+        // SET assignments infer target numeric types directly, a list's elements included.
         let assign =
-            parse_program("SET out_u32 = 7, out_i8 = -128, out_f32 = 2.5").expect("must parse");
+            parse_program("SET out_u32 = 7, out_i8 = -128, out_f32 = 2.5, out_pair = [0.0, -1.5]")
+                .expect("must parse");
         compile_program_with_output_fields(
             &assign,
             input.clone(),
@@ -7276,6 +7282,14 @@ mod tests {
                 Field::new("out_u32", DataType::UInt32, false),
                 Field::new("out_i8", DataType::Int8, false),
                 Field::new("out_f32", DataType::Float32, false),
+                Field::new(
+                    "out_pair",
+                    DataType::FixedSizeList(
+                        StdArc::new(Field::new("item", DataType::Float32, false)),
+                        2,
+                    ),
+                    false,
+                ),
             ],
         )
         .expect("SET numeric literal assignments must infer target types");

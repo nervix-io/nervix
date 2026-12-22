@@ -33,7 +33,9 @@ use ort::value::{DynValue, Tensor};
 use super::{InferencerError, RuntimeTensorSchema, session::PreparedState};
 use crate::{
     registry::InferencerStatePlan,
-    runtime::{ReplicatedInferencerState, inferencer_state::InferencerGeneration},
+    runtime::{
+        ReplicatedInferencerState, RuntimeVmCompileError, inferencer_state::InferencerGeneration,
+    },
 };
 
 /// The initial tensors prepared with the processor definition. Only branches and readers using
@@ -83,21 +85,20 @@ impl PreparedInitial {
             initial.push(match &binding.initial {
                 InferencerStateInitial::Zeros => None,
                 InferencerStateInitial::Constant(expression) => {
-                    let data_type = binding.schema.message_type().arrow_data_type();
-                    let expression = crate::runtime::lower_constant_expression_vm(
-                        expression,
-                        nervix_vm::DeclaredResult::Type(&data_type),
-                    )
-                    .change_context(InferencerError::Initial)?;
                     let value = crate::runtime::evaluate_constant_expression_vm(
                         executor,
                         expression,
+                        &binding.schema.message_type().arrow_data_type(),
                         udfs,
                         Timestamp::from_unix_nanos(0),
                         vm_settings,
                     )
                     .await
                     .change_context(InferencerError::Initial)?;
+                    let Some(value) = value else {
+                        return Err(Report::new(RuntimeVmCompileError::NullConstantExpression)
+                            .change_context(InferencerError::Initial));
+                    };
                     Some(value)
                 }
             });

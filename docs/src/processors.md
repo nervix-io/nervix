@@ -203,7 +203,9 @@ every output route of that batch reads the same resolved values, including the c
 `DEFAULT`. Routes never observe a partially resolved or per-route view of state.
 
 Defaults must initialize every required field. Omitted optional fields become typed nulls. Default
-expressions cannot contain field reads, side effects, or nondeterministic calls.
+expressions cannot contain field reads, side effects, or nondeterministic calls. A value takes the
+type of the field it fills, so `level = 5` fills a `U8` field. A value that is null, such as
+`TRY_PARSE('n/a')`, needs an optional field and leaves it null.
 
 ## Junction
 

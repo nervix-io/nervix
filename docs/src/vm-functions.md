@@ -60,7 +60,7 @@ reports with their semantic `CompileError` or `RuntimeError` context. A compile 
 typed code, its existing stable code spelling through `code()`, the operation span, and a safe
 message. Registry validation adds the owning model and route while retaining the VM report.
 Runtime plan binding likewise adds its operation above the original VM report: a
-`RuntimeVmCompileError` names the program and its node, such as a filter, a FILTER-MAP route, an
+`RuntimeVmCompileError` names the program and its node, such as a filter, a FILTER-MAP route, a
 route parametrization or a generator output, and its caller names the domain above that. A
 lowering, `LOOKUP_HASH_MAP` or materialized-state binding failure stays beneath the same program
 context instead of being rendered into its text. Roto UDF setup
@@ -135,14 +135,9 @@ Window routes have their own lowering in `window.rs`, described under
 
 `SemanticScopePolicy` decides what a bare read or write means. A scope the route kind does not
 expose is a typed `FrontendError`, never a fabricated name that later fails name resolution.
-Lowering settles the type of each conversion and of each `JSON_VALUE` or `TRY_JSON_VALUE` read,
-and the result type of each `SUM`, `AVG`, `sum` and `mean`, from its written argument or the
-declared assignment field. A read takes the field's type through the schema type its Arrow type
-represents, the vocabulary's one inverse of `ParseAsType::arrow_data_type`, so a field the read
-cannot fill, such as a `DATETIME` one, is refused exactly as the same written type is. The whole
-result of each conditional arm shares the assignment's type context. Conditions, operands and
-arguments receive no assignment type. Window routes and inspection use the same rule with the
-output schema captured for that graph. Lowering also translates these surface forms.
+Lowering settles the result type of every call whose author chooses it, by [one
+rule](#where-a-result-type-comes-from) for conversions, JSON reads and totals. It also translates
+these surface forms.
 
 | Surface form | Lowered to |
 | --- | --- |
@@ -245,14 +240,8 @@ Sensitivity is a compile-time property:
   never leaves Nervix. A predicate always compiles with it off.
 - **Unbound sensitivity.** A binding compiled without its sensitive fields enforces nothing. A
   caller whose output can leave Nervix must bind the sensitivity of every input it reads.
-- **Conversion errors.** Each compiled conversion records its operand's `Disclosure`, which
-  `expr_disclosure` decides from every field the operand reads. The value is `Shown` only when
-  each of those fields comes from a binding whose sensitivity was declared with
-  `CompileBinding::with_sensitivity` and is not sensitive, or when the operand is wrapped in
-  `leak_sensitive(...)`. A field the program assigns takes the disclosure of the expression
-  assigned to it, so a sensitive value written where leak checks are off is never shown. A
-  binding whose sensitivity was never declared discloses nothing, so a forgotten binding hides
-  a value rather than leaking it.
+- **Conversion errors.** Each compiled conversion records whether its reason may show the value,
+  as [What An Error May Show](#what-an-error-may-show) describes.
 
 For direct emitter `VALUES`, the registry lowers each mapping through the same route frontend and
 infers its type and sensitivity against the declared input schema. The inference result retains
@@ -481,6 +470,7 @@ All paths are relative to the repository root.
 | --- | --- |
 | `crates/nervix-vm/src/lib.rs` | The public surface and the `with_typed_registers!` expansion over the scalar register types |
 | `crates/nervix-vm/src/frontend.rs` | Lowering Models into programs, scope policies, and frontend errors |
+| `crates/nervix-vm/src/frontend/conversion.rs` | The one rule that settles the result type of a conversion, a JSON read or a total |
 | `crates/nervix-vm/src/program.rs` | `Program`, `Expr`, `FunctionName`, and resolved datetime calls |
 | `crates/nervix-vm/src/semantics.rs` | The semantic catalog: lowerings, semantics, signatures, arm execution, and shared value contracts |
 | `crates/nervix-vm/src/semantics/catalog.rs` | Exhaustive builtin registration, preserving the root descriptor API |
@@ -743,10 +733,8 @@ operation, the target type, or a position or length, never the value.
 
 There are three exceptions:
 
-- A `CAST` or `PARSE` reason shows the value that did not convert when its operand discloses
-  it, as [Types, Nullability, And Sensitivity](#types-nullability-and-sensitivity) describes. The
-  [Conversion Errors](./filter-map-functions.md#conversion-errors) section of the reference
-  says what a reason shows.
+- A `CAST` or `PARSE` reason shows the value that did not convert when its operand [discloses
+  it](#what-an-error-may-show).
 - A regular-expression syntax error carries the regex crate's message, which quotes the pattern.
   A pattern read from a field can therefore appear in `error.message`, as
   [Regular Expressions](./filter-map-functions.md#regular-expressions) states.
@@ -905,13 +893,9 @@ cases:
   overflow, and a finiteness check, rather than Arrow's wrapping sum. An integer `sum` adds each
   row's elements exactly in 128 bits and checks the total against the type its call chose; a float
   `sum` across `F32` and `F64` adds in `F64` and rounds once.
-- **Conversions.** No conversion calls Arrow's cast. `conversion.rs` owns the accepted text, the
-  ranges, the kernels and the reasons of every `CAST` and `PARSE`, for scalars, list elements and
-  constants, by the rules the reference's [Conversions](./filter-map-functions.md#conversions)
-  tables give. Numeric kernels reuse the checked lanes; text is written through the bounded
-  column builder. Turning checked digits into the closest float stays with `lexical-core`, the
-  reader Arrow's parsing used, integer text is written by `itoa`, and RFC 3339 instants are read
-  and written by chrono; the module checks each result's range.
+- **Conversions.** No conversion calls Arrow's cast. [One module](#one-owner-for-every-rule) owns
+  the rules and the kernels. Its numeric kernels reuse the checked lanes, and it writes text
+  through the bounded column builder.
 - **UTC `date_part`.** It reads the column as a zoneless timestamp, so Arrow does not convert every
   lane through an offset.
 
@@ -1042,11 +1026,8 @@ records the generated instructions and interleaved Criterion rounds of the expli
   produce a required Boolean for each lane. A prepared membership set records whether it includes
   null. The kernel selects the lookup strategy once per batch and adjusts the result bitmap in
   place for missing values.
-- **Conversion failures.** A conversion checks each value before its column is built. A row whose
-  value does not convert is null above the default value of its type, and the kernel returns the
-  failed rows as a bitmap, so a batch whose values all convert allocates none. `CAST` and `PARSE`
-  build a reason for each failed row by reading that row's value again; `TRY_CAST` and
-  `TRY_PARSE` keep the nulls silently.
+- **Conversion failures.** A row whose value does not convert is null, as [How A Failed Row Is
+  Held](#how-a-failed-row-is-held) describes.
 - **NaN.** Comparisons are IEEE 754 everywhere except list `min` and `max`. An `IN` set stores
   floats by bit pattern after canonicalizing `-0.0`, and never matches NaN.
 - **Overflow.** Integer overflow, division by zero, and `MIN / -1` fail their lane. Datetime results
@@ -1076,6 +1057,106 @@ and leaves the irregular remainder per row, still inside one batch call:
 | Encodings and hashes | Base64, hex, and SHA-256 use library SIMD dispatch per value. Output lengths are checked before encoding. `md5` writes its digest's hexadecimal text through the same hex encoder. | Each value is encoded or hashed separately. `md5` hashes in scalar code. |
 | IP addresses and URLs | Constant networks parse once. A containment test is one mask and compare on fixed-width integers. A scalar URL parses once per batch. | Address text and URLs parse per row under the URL Standard. |
 | Roto UDFs | One vectorized call per batch or selection, with column methods over Arrow arrays. | Whatever the UDF body does. Its `get` and builder methods are an explicit per-row path. |
+
+## Conversions And Result Types
+
+`CAST` converts a typed value and `PARSE` reads text. Their `TRY_` forms give a typed null where
+that conversion itself fails. Every other operation takes its operands' types as they are. The
+reference says [what converts to what](./filter-map-functions.md#conversions). This section says
+who decides it, and what a new type, function or connector has to follow.
+
+### One Owner For Every Rule
+
+`conversion.rs` owns every rule: the values each type converts to every other type, the text each
+type reads and writes, the range each type holds, and the reason a value does not convert. A
+column, a list element, a constant element of an `IN` set, and a float literal that takes `F32`
+from its place all follow it, so one value gets one answer anywhere in an expression.
+
+A value converts only when nothing is lost. Only a conversion into a float accepts a close value.
+It gives the closest value the type holds, and fails for a finite number too large for the type
+and for a nonzero number that would become zero.
+
+- **Which types convert.** `CastTarget::between` in `cast.rs` answers it for one pair of types and
+  one operation. Validation, compilation and constant set elements all ask it, so a pair that
+  never converts is one `CastRefusal` with one message.
+- **Arrow holds columns and decides nothing.** No conversion calls Arrow's cast, and no kernel or
+  builtin converts a value by a rule of its own. A conversion the module does not have yet is added
+  to the module.
+- **Libraries read and write the digits.** The standard library reads integers and writes floats,
+  `lexical-core` turns digits into the closest float, `itoa` writes integers, and chrono reads and
+  writes RFC 3339 instants. The module decides which text each of them is given, and checks the
+  range of what comes back.
+
+Two neighbours are not conversions and keep contracts of their own. A JSON read takes a value out
+of a document by the rules of [Declared Types](./filter-map-functions.md#declared-types), in
+`json.rs`. A function that reads or writes a named format, such as `parse_datetime`, `hex_decode`
+or `from_unix`, follows its own description.
+
+### How A Failed Row Is Held
+
+A kernel checks each value before it builds the column. A row whose value does not convert is null
+above the default value of its type, and the kernel returns the failed rows as a bitmap, so a batch
+whose values all convert allocates none. No reason is built while a column converts. `CAST` and
+`PARSE` build one for each failed row by reading that row's value again. `TRY_CAST` and `TRY_PARSE`
+keep the nulls and report nothing. A list is null as a whole, for the reason of its first element
+that failed.
+
+### What An Error May Show
+
+A conversion's reason may show the value that failed, and only when the operand allows it. Each
+compiled conversion records its operand's `Disclosure`, which `expr_disclosure` decides from every
+field the operand reads:
+
+- **`Shown`**, when each of those fields comes from a binding that declared its sensitivity with
+  `CompileBinding::with_sensitivity` and is not sensitive there, or when the operand is wrapped in
+  `leak_sensitive(...)`.
+- **`Withheld`**, in every other case. The reason then names the failure without the value.
+
+A field the program assigns takes the disclosure of the expression assigned to it, so a sensitive
+value written where leak checks are off is never shown. A binding that never declared its
+sensitivity discloses nothing, so a forgotten declaration hides a value rather than leaking it. The
+result of `LOOKUP_HASH_MAP` arrives through such a binding. A caller that knows which fields are
+sensitive declares them, or its authors lose the value that explains their error.
+
+[Conversion Errors](./filter-map-functions.md#conversion-errors) in the reference describes how a
+value is written. [Row Errors And Batch Errors](#row-errors-and-batch-errors) names the only other
+reasons that can hold text of a message.
+
+### Where A Result Type Comes From
+
+Most functions have one result type for their arguments. The author chooses it for the four
+conversions, for `JSON_VALUE` and `TRY_JSON_VALUE`, and for the totals `SUM`, `AVG`, `sum` and
+`mean`. One rule in `frontend/conversion.rs` settles it for all of them while the call is lowered:
+
+1. A type written after the name, as in `CAST::<I64>(...)`, is the result type.
+2. Without one, the call takes the type of the declared field it fills. It has to be the whole
+   assigned value, or the whole result of an `IF` or `CASE` arm in that position.
+3. Anywhere else, a call without a type is refused when the statement is applied, and the refusal
+   shows the form to write.
+
+No argument ever names a type, and a type written on any other builtin is refused. The declared
+field travels down the expression as a `DeclaredResult`, whose type is read only when a call asks
+for it. Conditions, operands and arguments receive none. Window routes and state inspection apply
+the same rule to the output schema captured for their graph. A JSON read takes the field's type
+through the vocabulary's one inverse of `ParseAsType::arrow_data_type`, so a field it cannot fill,
+such as a `DATETIME` one, is refused exactly as the same written type is.
+
+The Model keeps what the author wrote. `SHOW CREATE` prints a type only where one was written, and
+a field whose type changes gives its new type to every assignment that relied on it.
+
+An integer or float literal takes a type from its place too, but it is checked rather than
+converted. The compiler hands down the type of the assigned field, of the other operand, of the
+other elements of a set, range, list or conditional, or of a UDF's parameter. An integer literal
+takes any integer type that holds it, and a float literal either float type, as the closest value.
+A literal its type cannot hold refuses the statement. Without a type from its place, a literal is
+`I64` or `F64`. That is also so where a caller infers a program's types before it has an output
+schema: emitter `VALUES`, window aggregate arguments, and an inferencer's `INPUTS` and `INITIALIZE`.
+[Types Of Number Literals](./filter-map-functions.md#types-of-number-literals) lists every place.
+Two typed values are never converted to match each other.
+
+A value that is compiled when its statement is applied and again when it runs, such as a
+materialized-state default, is compiled against its declared field both times. Inferring its type
+the second time would give a literal another type than the one the statement was accepted with.
 
 ## Function Families
 
@@ -1174,19 +1255,17 @@ The reference owns each family's contract. These notes describe its implementati
   integer.
   - A network is a network and mask pair, so containment is one mask and compare.
   - URLs parse with the `url` crate, and the functions never resolve a host or fetch anything.
-- **Conversions.** All four functions share the compiled conversion kernels of `conversion.rs`.
-  `CAST` selects value conversion and `PARSE` selects text reading during validation, and the
-  operand's type names the operation at run time, since only `PARSE` reads `STRING`.
-  - `CastTarget::between` alone decides which pairs of types convert. Validation, compilation and
-    constant set elements use its operation-specific pair check, so a refused pair has one `CastRefusal` with one message.
+- **Conversions.** All four functions share the kernels of the module that [owns their
+  rules](#conversions-and-result-types). `CAST` selects value conversion and `PARSE` selects text
+  reading during validation, and the operand's type names the operation at run time, since only
+  `PARSE` reads `STRING`.
   - A list cast compiles to a `ListCast` plan prepared once from the validated pair. The plan holds
     each level's container change and the item field it converts to, and the element conversion.
-  - The kernel converts the innermost child values with the scalar conversion, and a row with a
-    failed element reports the first such element's reason, marked as a list element. It then
-    rebuilds
-    each level from the input's offsets and validity, reusing the element values when their type
-    is unchanged. It gathers by index only when a row fails or a null row's layout is one the
-    target cannot keep, such as a `VEC` hiding elements that do not convert.
+  - The kernel converts the innermost child values with the scalar conversion, and marks a reason
+    as a list element's. It then rebuilds each level from the input's offsets and validity, reusing
+    the element values when their type is unchanged. It gathers by index only when a row fails or a
+    null row's layout is one the target cannot keep, such as a `VEC` hiding elements that do not
+    convert.
   - A list cast whose elements read or write text runs over an arm's selected rows only, as a
     scalar text cast does. Every other list cast converts the whole batch.
 
@@ -1614,9 +1693,23 @@ refuse the type and carry it in a later change, as the codecs, WASM guests and U
    archive of an earlier variant is read as the new one.
 4. **The VM.** Add its register type and `TypedArray` variant through `with_typed_registers!`, its
    comparisons, its place in the ordered types if it orders, its set elements, list item
-   selection and extremes, window ordering, and the conversions it performs or refuses, with
-   their rules in `conversion.rs`. Decide every catch-all arm the type would otherwise fall into
-   in silence: a generic array, a conversion kernel, a JSON target.
+   selection and extremes, and window ordering. Decide every catch-all arm the type would otherwise
+   fall into in silence: a generic array, a conversion kernel, a JSON target, a total's result.
+
+   Decide `CAST` and `PARSE` for the type in the same change, by the [rules every conversion
+   follows](#conversions-and-result-types). Converting to nothing but itself is an answer, as it is
+   for `BYTES` and `DURATION`. Leaving the question open is not.
+   - Which types it converts to and from, and what each refused pair says. `CastTarget::between`
+     answers for scalars and list elements alike, and the `CastRefusal` names what to write instead.
+   - Which values convert exactly, and what fails. Only a conversion into a float may give a close
+     value.
+   - Which text `CAST::<STRING>` writes and `PARSE` reads. `PARSE` must read every written text
+     back as the same value.
+   - What each failure's reason says, how it writes a value the operand discloses, and what it says
+     when the value is withheld.
+   - Its evidence: unit tests of every rule, a registered property against an independent
+     reference, a Kani proof where one full-width boundary decides whether a value changes, a
+     benchmark case, and a public scenario.
 5. **Runtime values.** Add the `RuntimeValue` variant with its remote, serializable, backup and
    key-text forms, its retained size, the reverse Arrow mapping, the IPC field layouts a peer's
    stream is held to, the client Row encoder, deduplication and reorder key parts, and window
@@ -1664,7 +1757,9 @@ Treat this as the checklist for a new builtin, or for a new family.
 
 1. **Decide the contract first.** Write down these, and check that the function respects the
    reference's [Function Properties](./filter-map-functions.md#function-properties):
-   - exact argument and result types, and which results are optional
+   - exact argument and result types, and which results are optional. A result type the author has
+     to choose comes from the assigned field or from `::<TYPE>`, by the [one
+     rule](#where-a-result-type-comes-from), and never from an argument
    - null handling, and every error kind and message
    - volatility and dependency scope
    - sensitivity and eligible contexts
@@ -1701,8 +1796,8 @@ Treat this as the checklist for a new builtin, or for a new family.
    row, and for any text sized by an argument. Use `WholeBatch` for vectorized kernels.
 7. **Keep errors typed.** Add a `SideErrorReason` variant with typed fields and its `ErrorCode`.
    Format nothing per row, and never include an argument's value in a reason; only a conversion's
-   reason shows a value, and only one its operand discloses. A failure of the
-   batch as a whole extends `RuntimeError` and propagates through `error-stack`.
+   reason shows a value, and only one its operand [discloses](#what-an-error-may-show). A failure of
+   the batch as a whole extends `RuntimeError` and propagates through `error-stack`.
 8. **Preserve the invariants.**
    - no implicit conversion
    - sensitivity from every operand
