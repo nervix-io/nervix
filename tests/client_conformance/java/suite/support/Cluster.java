@@ -96,10 +96,14 @@ public final class Cluster {
     }
 
     public static Nervix.Batch build(Nervix.Schema schema, int id) {
+        return build(schema, id, Long.MIN_VALUE);
+    }
+
+    public static Nervix.Batch build(Nervix.Schema schema, int id, long amount) {
         try (var builder = new Nervix.BatchBuilder(schema, 1)) {
             builder.fixed(0, 0, number(id, 4));
             variable(builder, 1, 0, "acme".getBytes(StandardCharsets.UTF_8));
-            builder.fixed(2, 0, number(Long.MIN_VALUE, 8));
+            builder.fixed(2, 0, number(amount, 8));
             builder.fixed(3, 0, number(Double.doubleToRawLongBits(-0.0), 8));
             builder.fixed(4, 0, new byte[] {1});
             builder.states(5, new byte[] {(byte) Nervix.CellState.NULL.code()});

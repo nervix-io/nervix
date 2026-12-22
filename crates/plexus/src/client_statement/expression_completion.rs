@@ -14,7 +14,8 @@
 )]
 
 use nervix_models::{
-    FieldName, IngestorMetadataType, NODE_SCOPE, NodeSelectorField, StateTableTarget,
+    FieldName, FieldScope, IngestorMetadataType, NODE_SCOPE, NodeSelectorField, ORDERING_KEY_SCOPE,
+    ProcessorStateSection, ReordererName, StateInspectedProcessor, StateTableTarget,
     fixed_state_tables,
 };
 use strum::IntoEnumIterator as _;
@@ -29,7 +30,8 @@ use super::{
 pub(super) struct ExpressionCompletion<'a> {
     tokens: &'a [Token],
     ingestor: Option<IngestorEntityKind>,
-    processor_key: Option<(nervix_models::SchemaName, SemanticReference)>,
+    /// The key construction the cursor is inside, of a deduplicator or a reorderer.
+    processor_key: Option<crate::parser_support::ProcessorKeyCompletion>,
     state_table: Option<(StateTableTarget, Option<FieldName>)>,
 }
 
@@ -40,7 +42,8 @@ impl<'a> ExpressionCompletion<'a> {
         Self {
             tokens,
             ingestor: ingestor_source_kind(tokens),
-            processor_key: crate::deduplicator::key_completion(tokens),
+            processor_key: crate::deduplicator::key_completion(tokens)
+                .or_else(|| crate::reorderer::key_completion(tokens)),
             state_table,
         }
     }
@@ -68,7 +71,7 @@ impl<'a> ExpressionCompletion<'a> {
                 .processor_key
                 .as_ref()
                 .into_iter()
-                .map(|(_, input)| CompletionExpectation::Semantic(input.clone()))
+                .map(|key| CompletionExpectation::Semantic(key.input.clone()))
                 .collect(),
             "ref:expression_udf" => {
                 if self.selects_nodes() {
@@ -86,6 +89,22 @@ impl<'a> ExpressionCompletion<'a> {
             _ => return None,
         };
         Some(expectations)
+    }
+
+    /// The reorderer whose `pending` table the statement filters: the one table whose rows carry
+    /// the `ordering_key` scope.
+    fn ordered_rows(&self) -> Option<&ReordererName> {
+        let Some((
+            StateTableTarget::Processor(StateInspectedProcessor::Reorderer(reorderer)),
+            Some(table),
+        )) = &self.state_table
+        else {
+            return None;
+        };
+        match ProcessorStateSection::from_table_name(ModelKind::Reorderer, table.as_str()) {
+            Some(ProcessorStateSection::Pending) => Some(reorderer),
+            _ => None,
+        }
     }
 
     fn state_tables(&self) -> Vec<CompletionExpectation> {
@@ -108,14 +127,20 @@ impl<'a> ExpressionCompletion<'a> {
             ];
         }
         if self.state_table.is_some() {
-            return vec![
+            let mut scopes = vec![
                 CompletionExpectation::Literal("partition".to_string()),
                 CompletionExpectation::Literal("branch.".to_string()),
                 CompletionExpectation::Literal("state.".to_string()),
-                CompletionExpectation::Semantic(SemanticReference::BuiltinFunction(
-                    BuiltinFunctionScope::Ordinary,
-                )),
             ];
+            if self.ordered_rows().is_some() {
+                scopes.push(CompletionExpectation::Literal(format!(
+                    "{ORDERING_KEY_SCOPE}."
+                )));
+            }
+            scopes.push(CompletionExpectation::Semantic(
+                SemanticReference::BuiltinFunction(BuiltinFunctionScope::Ordinary),
+            ));
+            return scopes;
         }
         vec![CompletionExpectation::Semantic(
             SemanticReference::BuiltinFunction(self.function_scope()),
@@ -179,10 +204,23 @@ impl<'a> ExpressionCompletion<'a> {
                     )],
                     None => Vec::new(),
                 },
+                Some(
+                    [
+                        Token::Word(Word::KnownWord { raw, .. } | Word::UnknownWord(raw)),
+                        Token::Dot,
+                    ],
+                ) if crate::semantic_program::named_scope(raw) == Some(FieldScope::OrderingKey) => {
+                    match self.ordered_rows() {
+                        Some(reorderer) => vec![CompletionExpectation::Semantic(
+                            SemanticReference::StateTableOrderingKeyField(reorderer.clone()),
+                        )],
+                        None => Vec::new(),
+                    }
+                }
                 _ => Vec::new(),
             };
         }
-        if let Some((schema, input)) = &self.processor_key {
+        if let Some(key) = &self.processor_key {
             return match scope {
                 Some(
                     [
@@ -193,7 +231,7 @@ impl<'a> ExpressionCompletion<'a> {
                         Token::Dot,
                     ],
                 ) => {
-                    vec![CompletionExpectation::Semantic(input.clone())]
+                    vec![CompletionExpectation::Semantic(key.input.clone())]
                 }
                 Some(
                     [
@@ -205,7 +243,7 @@ impl<'a> ExpressionCompletion<'a> {
                     ],
                 ) => {
                     vec![CompletionExpectation::Semantic(
-                        SemanticReference::SchemaField(schema.clone()),
+                        SemanticReference::SchemaField(key.schema.clone()),
                     )]
                 }
                 _ => Vec::new(),
@@ -281,9 +319,9 @@ impl<'a> ExpressionCompletion<'a> {
     }
 
     fn targets(&self) -> Vec<CompletionExpectation> {
-        if let Some((schema, _)) = &self.processor_key {
+        if let Some(key) = &self.processor_key {
             return vec![CompletionExpectation::Semantic(
-                SemanticReference::SchemaField(schema.clone()),
+                SemanticReference::SchemaField(key.schema.clone()),
             )];
         }
         if junction_input_relay(self.tokens).is_none() {

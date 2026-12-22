@@ -40,11 +40,13 @@ mod partition_moves;
 #[path = "published.rs"]
 mod published;
 
-/// One displayed row: its optional partition, branch key and state fields.
+/// One displayed row: its optional partition, branch key and state fields, and the key a
+/// reorderer orders it by when its table carries one.
 struct DisplayedRow {
     partition: Option<u32>,
     branch: Value,
     fields: serde_json::Map<String, Value>,
+    ordering_key: Option<serde_json::Map<String, Value>>,
 }
 
 fn statement_kind(kind: &str) -> &'static str {
@@ -157,6 +159,13 @@ fn displayed_table_rows(table: &StateTablePage) -> Vec<DisplayedRow> {
         .filter(|(_, column)| column.scope == StateTableColumnScope::State)
         .map(|(index, column)| (index, column.field.name.as_str()))
         .collect();
+    let key_indices: Vec<(usize, &str)> = table
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.scope == StateTableColumnScope::OrderingKey)
+        .map(|(index, column)| (index, column.field.name.as_str()))
+        .collect();
     let mut rows = Vec::new();
     for frame in &table.frames {
         assert!(
@@ -189,10 +198,24 @@ fn displayed_table_rows(table: &StateTablePage) -> Vec<DisplayedRow> {
                     fields.insert(name.to_owned(), table_cell_json(cell));
                 }
             }
+            let ordering_key = if key_indices.is_empty() {
+                None
+            } else {
+                let mut key = serde_json::Map::new();
+                for &(index, name) in &key_indices {
+                    if let Some(cell) = row.get(index)
+                        && !matches!(cell, CellView::Null)
+                    {
+                        key.insert(name.to_owned(), table_cell_json(cell));
+                    }
+                }
+                Some(key)
+            };
             rows.push(DisplayedRow {
                 partition,
                 branch,
                 fields,
+                ordering_key,
             });
         }
     }
@@ -264,7 +287,13 @@ fn section_rows(state: &StateInspection, name: &str) -> Vec<Value> {
                 row.fields.remove(column);
             }
         }
-        rows.push(serde_json::json!({"branch": row.branch, "fields": row.fields}));
+        let displayed = match row.ordering_key {
+            Some(key) => {
+                serde_json::json!({"branch": row.branch, "fields": row.fields, "ordering_key": key})
+            }
+            None => serde_json::json!({"branch": row.branch, "fields": row.fields}),
+        };
+        rows.push(displayed);
     }
     rows
 }
@@ -282,6 +311,7 @@ fn complete_rows(state: &StateInspection) -> Vec<String> {
                 "partition": row.partition,
                 "branch": row.branch,
                 "fields": row.fields,
+                "ordering_key": row.ordering_key,
             }))
             .assured("a displayed row serializes"),
         );
@@ -503,6 +533,106 @@ async fn rows_match(world: &mut ScenarioWorld, name: String, #[step] step: &Step
     assert_eq!(rendered_rows(&observed), rendered_rows(&expected));
 }
 
+/// Each branch lists its rows in the order the table holds them, which for a reorderer is the order
+/// they arrived in on each route, so the rows of one branch compare in order while branches compare
+/// as a set.
+#[then(
+    expr = "the last processor state section {string} rows match in arrival order within each \
+            branch"
+)]
+async fn rows_match_in_arrival_order(world: &mut ScenarioWorld, name: String, #[step] step: &Step) {
+    let state = read_last_entity_table(world, &name).await;
+    let observed = rows_by_branch(&section_rows(&state, &name));
+    let expected = rows_by_branch(&expected_rows(&expand_placeholders(world, docstring(step))));
+    assert_eq!(observed, expected);
+}
+
+/// The rows of each branch in their order, each rendered with its members ordered by name.
+fn rows_by_branch(rows: &[Value]) -> BTreeMap<String, Vec<String>> {
+    let mut branches = BTreeMap::<String, Vec<String>>::new();
+    for row in rows {
+        let branch = serde_json::to_string(&ordered_members(&row["branch"]))
+            .assured("a branch key serializes");
+        let rendered =
+            serde_json::to_string(&ordered_members(row)).assured("a displayed row serializes");
+        branches.entry(branch).or_default().push(rendered);
+    }
+    branches
+}
+
+/// The table's `ordering_key` columns are the named fields of the key, in the key schema's order,
+/// each under its declared name, after every `state` column.
+#[then(
+    expr = "the last processor state section {string} ends with the ordering key fields {string}"
+)]
+async fn ends_with_ordering_key_fields(world: &mut ScenarioWorld, name: String, expected: String) {
+    let state = read_last_entity_table(world, &name).await;
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("expected a flat state table: {state:?}");
+    };
+    assert!(table.valid_structure(), "{table:?}");
+    let expected = expected.split(',').map(str::trim).collect::<Vec<_>>();
+    let first_key = table.columns.len() - expected.len();
+    let mut names = Vec::with_capacity(expected.len());
+    for column in &table.columns[first_key..] {
+        assert_eq!(
+            column.scope,
+            StateTableColumnScope::OrderingKey,
+            "{column:?}"
+        );
+        names.push(column.field.name.as_str());
+    }
+    assert_eq!(
+        names, expected,
+        "the key columns keep their declared names in key order"
+    );
+    assert!(
+        table.columns[..first_key]
+            .iter()
+            .all(|column| column.scope != StateTableColumnScope::OrderingKey),
+        "the key's fields are the table's only ordering key columns: {:?}",
+        table.columns
+    );
+}
+
+/// How many rows hold a typed null in one optional field of their ordering key.
+#[then(
+    expr = "the last processor state section {string} has {int} null cells in ordering key field \
+            {string}"
+)]
+async fn null_ordering_key_cells(
+    world: &mut ScenarioWorld,
+    name: String,
+    expected: usize,
+    field: String,
+) {
+    let state = read_last_entity_table(world, &name).await;
+    let StateInspectionResult::Table(table) = &state.result else {
+        panic!("expected a flat state table: {state:?}");
+    };
+    let index = table
+        .columns
+        .iter()
+        .position(|column| {
+            column.scope == StateTableColumnScope::OrderingKey
+                && column.field.name.as_str() == field
+        })
+        .unwrap_or_else(|| panic!("table {name:?} has no ordering_key.{field} column"));
+    assert!(
+        table.columns[index].field.optional,
+        "only an optional key field holds a null"
+    );
+    let mut actual = 0;
+    for frame in &table.frames {
+        actual += frame
+            .batch()
+            .rows()
+            .filter(|row| matches!(row.get(index), Some(CellView::Null)))
+            .count();
+    }
+    assert_eq!(actual, expected);
+}
+
 #[then(
     expr = "within {string} client {string} sees {word} {string} section {string} rows matching"
 )]
@@ -605,6 +735,16 @@ async fn releases(world: &mut ScenarioWorld, name: String, duration: String) {
             {string}"
 )]
 fn redacted(world: &mut ScenarioWorld, first: String, second: String, third: String, last: String) {
+    never_carries(world, &[&first, &second, &third, &last]);
+}
+
+#[then(expr = "the last processor state never carries the bytes of {string}")]
+fn redacted_one(world: &mut ScenarioWorld, secret: String) {
+    never_carries(world, &[&secret]);
+}
+
+/// Every sensitive cell of the last table is redacted, and no frame holds the bytes of a secret.
+fn never_carries(world: &ScenarioWorld, secrets: &[&String]) {
     let StateInspectionResult::Table(table) = &last_state(world).result else {
         panic!("expected a flat state table");
     };
@@ -618,7 +758,7 @@ fn redacted(world: &mut ScenarioWorld, first: String, second: String, third: Str
                 }
             }
         }
-        for secret in [&first, &second, &third, &last] {
+        for secret in secrets {
             assert!(
                 !frame
                     .bytes()

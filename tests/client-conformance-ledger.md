@@ -387,9 +387,29 @@ serving node logical reading through the Rust, Go, and TypeScript readers. Produ
 the open, submit, and close requests with a batch carried as opaque bytes, an opened producer with
 its description under a parallel window, a refused open, a closed producer, a submission of
 each of the four outcome classes with a typed cause, and the admission-change and end frames of a
-producer. Server notices are covered by one frame of each kind (membership, leadership, cluster
-parameters, runtime and control plane) across the three levels, whose reports print the level and
-the kind beside the text.
+producer. Server notices are covered by a frame of each kind (membership, leadership, cluster
+parameters, runtime, control plane and licensing) across the three levels, whose reports print the
+level and the kind beside the text. The two runtime frames also carry the error of a graph node, an
+ingestor's decode rejection and a record too large for an emitter's destination, and their reports
+print its class and the node's kind and name. The node inspection a `SHOW NODES` returns is covered
+by a node that reports its held memory, a node that gave no figures and a node that is lost; the
+report prints a line for every kind of holder, state included, by the holder's name.
+
+Streamed `DESCRIBE` replies are covered by four exchanges, each under its own request identity and
+ending with its one terminal outcome, whose message is the complete description. A deduplicator's
+exchange carries a unit's counts with and without resident memory, a unit with no lines, an
+unassigned unit's `OwnerUnavailable` refusal and the metrics. An inferencer's carries its loaded
+sessions and their native memory, the working memory of its runs in progress, a present published
+and an absent persisted revision, and one
+replica with a revision and one without. A parametrizer during a repartition sends its header in a
+start and a details record, one node's units in two consecutive records with counts and a
+`NotReady` refusal, unassigned units and its totals; another parametrizer's totals are refused.
+Each reader prints every part with its request identity, so a reader that drops a part, files it
+under another request or takes a part for the answer fails the shared report. The Rust decoder in
+`nervix-client-wire` is held to the same frames, and through it the Rust client, the CLI and the web
+console stream the parts. The Python, Ruby, JVM, C ABI, C and C++ hosts expose no part of a streamed
+`DESCRIBE`: they read its terminal outcome, whose message carries the complete description, like
+any command outcome, so no host probe reads the parts.
 
 `A <runtime> client reads every frame of the conformance corpus the Rust encoder wrote` holds the Go
 reader and the TypeScript reader on Node.js and Bun to the same report. Together with the live
@@ -453,8 +473,9 @@ for the outstanding-outcome deadline or a producer close that cannot drain that 
 - The Go and TypeScript clients decode server notices, with their level and kind, only from the
   corpus: a live probe skips the notices its session receives, which arrive whenever its node sees
   a cluster event rather than at a point the report could fix. Binding hosts read notices through
-  the shared host runtime, and each host suite's cluster tier reads the runtime notice of a junction
-  error with its class and node; no probe reports notices.
+  the shared host runtime, and each host suite's cluster tier reads the runtime notices of a junction
+  error and of a record too large for an emitter's destination, each with its class and node; no
+  probe reports notices.
 
 
 Historical run results and audit findings are retained on [Client Wire 14](https://app.clickup.com/t/86bc1ahyr).

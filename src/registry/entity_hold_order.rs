@@ -13,6 +13,14 @@
 //! for the hold while the hold waits for the node. So the hold closes relays upstream first: each one
 //! after every affected node whose rows reach it has drained. A domain's graph has no loops, so that
 //! order always exists.
+//!
+//! The same goes for a node the hold leaves in place. It can read one held relay and carry the rows on
+//! into another. Once the second one is closed it takes nothing more in, so the first one never
+//! empties. The second one therefore closes only after the first one has emptied.
+//!
+//! A planned move follows the same order for a second reason. It copies the state of each node it
+//! moves, so a moved node may stop for that copy only once nothing can still reach it: every moved
+//! node that feeds it has stopped, and every relay it reads is closed and empty.
 
 #![cfg_attr(
     nervix_lint,
@@ -28,11 +36,13 @@ use nervix_models::{
 
 use super::swap_stop_order::RecordFlow;
 
-/// The phases a hold goes through before it closes everything it holds, first to last. It has
-/// none when no affected node can still deliver into a relay the hold closes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The phases a hold goes through before it closes everything it holds, first to last, and when the
+/// whole hold has drained after them. It has no phase when no affected node can still deliver into a
+/// relay the hold closes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EntityHoldOrder {
     phases: Vec<EntityHoldPhase>,
+    whole: EntityHoldDrain,
 }
 
 /// When a planned move drains the ingestors it moves whose rows reach no relay it holds.
@@ -40,8 +50,8 @@ pub(crate) struct EntityHoldOrder {
 pub(super) enum MovedIngestorTurn {
     /// Under the whole hold, beside every other moved node.
     WithTheHold,
-    /// In a phase of their own before the whole hold, which is the first to freeze a moved node
-    /// that takes their records in.
+    /// In a phase of their own before any other, which lasts until everything they read is
+    /// acknowledged, so no moved node that takes their records in freezes before them.
     BeforeAnyNodeFreezes,
 }
 
@@ -50,6 +60,45 @@ pub(super) enum MovedIngestorTurn {
 pub(crate) struct EntityHoldPhase {
     relays: Vec<RelayName>,
     targets: EntityGateTargets,
+    drain: EntityHoldDrain,
+}
+
+/// When the targets of a phase, or of the whole hold, have drained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntityHoldDrain {
+    /// The targets hold nothing, and neither do the relays closed for them. Each cluster node finds
+    /// that out about its own part.
+    Emptied,
+    /// Every cluster node has handed on what it held, and after that the targets and the relays closed
+    /// for them hold nothing. What follows relies on that: a later phase closes what the targets
+    /// deliver into, and a planned move freezes them. So no cluster node may decide it while another
+    /// one can still hand a row on to it.
+    EmptiedOnceHandedOn,
+    /// The targets are ingestors, and everything they read has been acknowledged.
+    Acknowledged,
+    /// The targets are ingestors that handed on everything they read. Some of it may still wait in
+    /// a moved node, which a later phase drains, so its acknowledgements settle under the whole
+    /// hold.
+    HandedOn,
+    /// The relays the phase closed have handed on everything they accepted. The targets only say for
+    /// which units a planned move closed them.
+    RelaysEmptied,
+    /// The relays the phase closed have handed on everything they accepted, on every cluster node, also
+    /// what one cluster node handed on to another meanwhile.
+    RelaysEmptiedEverywhere,
+}
+
+#[cfg(test)]
+impl EntityHoldDrain {
+    /// Whether the phase waits only for the relays it closed to empty.
+    pub(crate) fn empties_relays(self) -> bool {
+        match self {
+            Self::RelaysEmptied | Self::RelaysEmptiedEverywhere => true,
+            Self::Emptied | Self::EmptiedOnceHandedOn | Self::Acknowledged | Self::HandedOn => {
+                false
+            }
+        }
+    }
 }
 
 impl EntityHoldPhase {
@@ -59,19 +108,82 @@ impl EntityHoldPhase {
     }
 
     /// The ingestors this phase suspends, or the nodes whose intake is closed by now, which have to
-    /// drain before the next phase. A planned move's phase names the units it moves of them.
+    /// drain before the next phase. A planned move's phase names the units it moves of them. A phase
+    /// that only empties relays drains no node; a planned move's then names the moved units those
+    /// relays are closed for.
     pub(crate) fn targets(&self) -> &EntityGateTargets {
         &self.targets
     }
+
+    /// When the targets have drained.
+    pub(crate) fn drain(&self) -> EntityHoldDrain {
+        self.drain
+    }
+}
+
+/// Where the rows a hold waits for are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldRows {
+    /// One cluster node runs every graph node or unit the hold covers, every relay it holds and every
+    /// node that writes into one of them.
+    OnOneClusterNode,
+    /// A row can still pass from one cluster node to another on its way to what the hold covers.
+    AcrossClusterNodes,
+}
+
+impl HeldRows {
+    /// When the graph nodes or units of a phase that a later phase relies on have drained.
+    fn emptied(self) -> EntityHoldDrain {
+        match self {
+            Self::OnOneClusterNode => EntityHoldDrain::Emptied,
+            Self::AcrossClusterNodes => EntityHoldDrain::EmptiedOnceHandedOn,
+        }
+    }
+
+    /// When the relays a phase closes for a later one have emptied.
+    fn relays_emptied(self) -> EntityHoldDrain {
+        match self {
+            Self::OnOneClusterNode => EntityHoldDrain::RelaysEmptied,
+            Self::AcrossClusterNodes => EntityHoldDrain::RelaysEmptiedEverywhere,
+        }
+    }
+}
+
+impl Default for EntityHoldOrder {
+    fn default() -> Self {
+        Self {
+            phases: Vec::new(),
+            whole: EntityHoldDrain::Emptied,
+        }
+    }
+}
+
+/// One step in which a hold closes relays, upstream first. The next step closes more once this one's
+/// nodes have drained and its emptied relays hold nothing.
+#[derive(Default)]
+struct ClosingStep {
+    relays: Vec<RelayName>,
+    /// Those of the relays whose rows a node the hold leaves in place carries on into a relay that
+    /// closes later.
+    emptied: BTreeSet<RelayName>,
+    drained: Vec<NodeRef>,
+}
+
+/// What one phase of a planned move waits for: that moved nodes drain, or that relays empty.
+struct MovePhase {
+    nodes: BTreeSet<NodeRef>,
+    emptied: BTreeSet<RelayName>,
+    drain: EntityHoldDrain,
 }
 
 impl EntityHoldOrder {
     /// Decides the order for a hold of the nodes `affected` names that closes `held`, in a domain
-    /// that runs `existing`.
+    /// that runs `existing` and has the rows the hold waits for where `rows` says.
     pub(crate) fn plan(
         existing: &DomainSchedule,
         affected: &[NodeRef],
         held: &[RelayName],
+        rows: HeldRows,
     ) -> Self {
         if held.is_empty() {
             return Self::default();
@@ -93,18 +205,27 @@ impl EntityHoldOrder {
             phases.push(EntityHoldPhase {
                 relays: Vec::new(),
                 targets: EntityGateTargets::Entities(ingestors),
+                drain: EntityHoldDrain::Acknowledged,
             });
         }
-        phases.extend(Self::upstream_first(
-            &RecordFlow::of(existing),
-            &nodes,
-            held,
-        ));
-        Self { phases }
+        // A later phase closes what the nodes of a phase deliver into, or what the relays it closes
+        // feed. An alteration counts everything such a relay holds for any of its readers, so both
+        // kinds of phase wait alike.
+        for step in Self::upstream_first(&RecordFlow::of(existing), &nodes, held) {
+            phases.push(EntityHoldPhase {
+                relays: step.relays,
+                targets: EntityGateTargets::Entities(step.drained),
+                drain: rows.emptied(),
+            });
+        }
+        Self {
+            phases,
+            whole: EntityHoldDrain::Emptied,
+        }
     }
 
     /// Decides the order for a planned move's hold of the units `moved` names that closes `held`,
-    /// in a domain that runs `existing`.
+    /// in a domain that runs `existing` and has the rows the hold waits for where `rows` says.
     ///
     /// It drains the nodes `plan` drains for the moved nodes, in the same phases, each narrowed to
     /// the units the move moves. Two rules keep each phase as narrow as the move's own hold, which
@@ -114,9 +235,15 @@ impl EntityHoldOrder {
     ///   so a phase closes only relays its own units read, and a relay no phase's node reads closes
     ///   with the whole hold. Every moved node whose rows reach the relay drains in an earlier phase,
     ///   since a node drains no sooner than the relays it reads close in `plan`'s order, and no reader
-    ///   of it drains before it closes.
-    /// - The moved ingestors drain first only when their rows reach a relay the move holds, or when
+    ///   of it drains before it closes. Only a relay that has to empty before the hold closes one
+    ///   further down closes sooner, in a phase of its own.
+    /// - The moved ingestors go first only when their rows reach a relay the move holds, or when
     ///   `ingestors` asks for it. Every other one drains under the whole hold.
+    ///
+    /// A moved ingestor that goes first has to hand on what it read. Where its rows can wait in a node
+    /// the move leaves in place, for a relay the move closes, nothing lets that node deliver them
+    /// later, so there the ingestor's phase lasts until everything it read is acknowledged. When
+    /// `ingestors` asks for every moved ingestor to go first, their phase lasts that long too.
     ///
     /// The order names only nodes `existing` runs: a node it lacks has delivered nothing, so no
     /// phase waits for it.
@@ -124,11 +251,13 @@ impl EntityHoldOrder {
         existing: &DomainSchedule,
         moved: &[NodeUnitRef],
         held: &[RelayName],
+        rows: HeldRows,
         ingestors: MovedIngestorTurn,
     ) -> Self {
         if held.is_empty() && ingestors == MovedIngestorTurn::WithTheHold {
             return Self::default();
         }
+        let emptied = rows.emptied();
         let flow = RecordFlow::of(existing);
         let leading = flow.relays_leading_into(held);
         let mut moved_ingestors = BTreeSet::new();
@@ -140,86 +269,137 @@ impl EntityHoldOrder {
                 nodes.insert(&unit.node);
             }
         }
-        let mut drained_first = BTreeSet::new();
+        let moved = moved.iter().collect::<BTreeSet<_>>();
+        // The moved ingestors that go first: those that only have to hand on what they read, and
+        // those whose phase lasts until everything they read is acknowledged.
+        let mut handing_on = BTreeSet::new();
+        let mut acknowledged = BTreeSet::new();
         match ingestors {
             MovedIngestorTurn::BeforeAnyNodeFreezes => {
                 for ingestor in moved_ingestors {
                     if existing.nodes.contains_key(ingestor) {
-                        drained_first.insert(ingestor.clone());
+                        acknowledged.insert(ingestor.clone());
                     }
                 }
             }
             MovedIngestorTurn::WithTheHold => {
+                let stays = |node: &NodeRef| {
+                    let Some(scheduled) = existing.nodes.get(node) else {
+                        return false;
+                    };
+                    scheduled
+                        .declared_units()
+                        .into_iter()
+                        .any(|unit| !moved.contains(&NodeUnitRef::new(node.clone(), unit)))
+                };
+                let waiting = flow.relays_leading_through(held, stays);
                 for writer in flow.writers_into(&leading) {
-                    if moved_ingestors.contains(writer) {
-                        drained_first.insert(writer.clone());
+                    if !moved_ingestors.contains(writer) {
+                        continue;
+                    }
+                    let writes = &flow.access(writer).writes;
+                    if writes.iter().any(|write| waiting.contains(write.relay)) {
+                        acknowledged.insert(writer.clone());
+                    } else {
+                        handing_on.insert(writer.clone());
                     }
                 }
             }
         }
-        let mut drained = Vec::new();
-        if !drained_first.is_empty() {
-            drained.push(drained_first);
-        }
-        for phase in Self::upstream_first(&flow, &nodes, held) {
-            drained.push(phase.targets.entities().into_iter().collect());
-        }
-        // Each relay the move holds closes in the first phase that drains a node reading it.
-        let held = held.iter().collect::<BTreeSet<_>>();
-        let mut closes_in = BTreeMap::<&RelayName, usize>::new();
-        for (phase, drains) in drained.iter().enumerate() {
-            for node in drains {
-                for relay in flow.access(node).intake() {
-                    if held.contains(relay) {
-                        closes_in.entry(relay).or_insert(phase);
-                    }
-                }
+        let mut waits = Vec::new();
+        for (first, drain) in [
+            (handing_on, EntityHoldDrain::HandedOn),
+            (acknowledged, EntityHoldDrain::Acknowledged),
+        ] {
+            if !first.is_empty() {
+                waits.push(MovePhase {
+                    nodes: first,
+                    emptied: BTreeSet::new(),
+                    drain,
+                });
             }
         }
-        let mut phases = Vec::with_capacity(drained.len());
-        for (phase, drains) in drained.iter().enumerate() {
+        for step in Self::upstream_first(&flow, &nodes, held) {
+            if !step.emptied.is_empty() {
+                waits.push(MovePhase {
+                    nodes: BTreeSet::new(),
+                    emptied: step.emptied,
+                    drain: rows.relays_emptied(),
+                });
+            }
+            if !step.drained.is_empty() {
+                waits.push(MovePhase {
+                    nodes: step.drained.into_iter().collect(),
+                    emptied: BTreeSet::new(),
+                    drain: emptied,
+                });
+            }
+        }
+        let mut open = held.iter().collect::<BTreeSet<_>>();
+        let mut phases = Vec::with_capacity(waits.len());
+        for wait in waits {
             let mut relays = Vec::new();
-            for relay in &held {
-                if closes_in.get(*relay) == Some(&phase) {
-                    relays.push((*relay).clone());
+            for relay in std::mem::take(&mut open) {
+                let read = wait.nodes.iter().any(|node| flow.reads(node, relay));
+                if read || wait.emptied.contains(relay) {
+                    relays.push(relay.clone());
+                } else {
+                    open.insert(relay);
                 }
             }
             let mut units = Vec::new();
-            for unit in moved {
-                if drains.contains(&unit.node) {
-                    units.push(unit.clone());
+            for unit in &moved {
+                // A relay that only empties is closed for the moved units that read it, or for its
+                // own moved units.
+                let closed_for = wait.emptied.iter().any(|relay| {
+                    unit.node == NodeRef::new(ModelKind::Relay, relay)
+                        || flow.reads(&unit.node, relay)
+                });
+                if closed_for || wait.nodes.contains(&unit.node) {
+                    units.push((*unit).clone());
                 }
             }
             phases.push(EntityHoldPhase {
                 relays,
                 targets: EntityGateTargets::Units(units),
+                drain: wait.drain,
             });
         }
-        Self { phases }
+        Self {
+            phases,
+            whole: emptied,
+        }
     }
 
     pub(crate) fn phases(&self) -> &[EntityHoldPhase] {
         &self.phases
     }
 
-    /// The phases that drain every node of `affected` whose rows reach a relay of `held`, each
-    /// before that relay closes. What no phase closes, the whole hold does.
+    /// When the whole hold has drained, once its phases have.
+    pub(crate) fn whole(&self) -> EntityHoldDrain {
+        self.whole
+    }
+
+    /// The steps that drain every node of `affected` whose rows reach a relay of `held`, and empty
+    /// every relay of `held` whose rows another node carries into a further one, each before that
+    /// relay closes. What no step closes, the whole hold does.
     fn upstream_first(
         flow: &RecordFlow<'_>,
         affected: &BTreeSet<&NodeRef>,
         held: &[RelayName],
-    ) -> Vec<EntityHoldPhase> {
+    ) -> Vec<ClosingStep> {
         let leading = flow.relays_leading_into(held);
-        // The phase each relay closes in: the first one after every affected node whose rows reach
-        // the relay has drained. A relay no such node reaches closes in the first phase.
+        let held_relays = held.iter().collect::<BTreeSet<_>>();
+        // The step each relay closes in: the first one after everything whose rows reach the relay
+        // has drained or emptied. A relay no such rows reach closes in the first step.
         let mut closes_in = BTreeMap::<&RelayName, usize>::new();
-        let mut drained_in = Vec::<Vec<NodeRef>>::new();
+        let mut steps = Vec::<ClosingStep>::new();
         for node in flow.upstream_first() {
             let access = flow.access(&node);
-            let mut phase = 0;
+            let mut step = 0;
             for relay in access.intake() {
                 if let Some(closes) = closes_in.get(relay) {
-                    phase = phase.max(*closes);
+                    step = step.max(*closes);
                 }
             }
             let delivers = access
@@ -227,61 +407,83 @@ impl EntityHoldOrder {
                 .iter()
                 .any(|write| leading.contains(write.relay));
             if delivers && affected.contains(&node) {
-                if drained_in.len() == phase {
-                    drained_in.push(Vec::new());
+                Self::step(&mut steps, step).drained.push(node.clone());
+                step = Self::after(step);
+            } else if delivers {
+                // The node stays. It passes the step on, since the rows of the affected nodes
+                // upstream of it travel through it. A held relay it reads can only empty through it,
+                // while what it writes into is open.
+                for relay in &access.record_inputs {
+                    if !held_relays.contains(*relay) {
+                        continue;
+                    }
+                    let closes = match closes_in.get(*relay) {
+                        Some(closes) => *closes,
+                        None => 0,
+                    };
+                    let emptied = &mut Self::step(&mut steps, closes).emptied;
+                    emptied.insert((*relay).clone());
+                    step = step.max(Self::after(closes));
                 }
-                drained_in
-                    .get_mut(phase)
-                    .verified(
-                        "a relay closes one phase after a node upstream of it drained, so every \
-                         phase before this node's already has a node",
-                    )
-                    .push(node.clone());
-                phase = phase
-                    .checked_add(1)
-                    .assured("a hold has fewer phases than its schedule has nodes");
             }
-            // A node the change leaves alone passes the phase on: the rows of the affected nodes
-            // upstream of it travel through it, and it takes in none while it waits to deliver.
             for write in &access.writes {
                 let closes = closes_in.entry(write.relay).or_default();
-                *closes = (*closes).max(phase);
+                *closes = (*closes).max(step);
             }
         }
-        let mut phases = Vec::with_capacity(drained_in.len());
-        for nodes in drained_in {
-            let mut relays = Vec::new();
-            for relay in held {
-                let closes = match closes_in.get(relay) {
-                    Some(closes) => *closes,
-                    None => 0,
-                };
-                if closes == phases.len() {
-                    relays.push(relay.clone());
-                }
+        for relay in held {
+            let closes = match closes_in.get(relay) {
+                Some(closes) => *closes,
+                None => 0,
+            };
+            if let Some(step) = steps.get_mut(closes) {
+                step.relays.push(relay.clone());
             }
-            phases.push(EntityHoldPhase {
-                relays,
-                targets: EntityGateTargets::Entities(nodes),
-            });
         }
-        phases
+        steps
+    }
+
+    /// The step `index` of `steps`, which is at most the one after the last.
+    fn step(steps: &mut Vec<ClosingStep>, index: usize) -> &mut ClosingStep {
+        if steps.len() == index {
+            steps.push(ClosingStep::default());
+        }
+        steps.get_mut(index).verified(
+            "a relay closes one step after a node upstream of it drained or a relay emptied, so \
+             every step before this one already has either",
+        )
+    }
+
+    /// The step after `step`.
+    fn after(step: usize) -> usize {
+        step.checked_add(1)
+            .assured("a hold has fewer steps than its schedule has nodes")
     }
 }
 
 #[cfg(test)]
 impl EntityHoldOrder {
-    /// An order of exactly `phases`, for a test of what carries an order out.
-    pub(crate) fn of_phases(phases: Vec<EntityHoldPhase>) -> Self {
-        Self { phases }
+    /// An order of exactly `phases` before a whole hold that drains until `whole`, for a test of
+    /// what decides an order or carries one out.
+    pub(crate) fn of_phases(phases: Vec<EntityHoldPhase>, whole: EntityHoldDrain) -> Self {
+        Self { phases, whole }
     }
 }
 
 #[cfg(test)]
 impl EntityHoldPhase {
-    /// A phase that closes `relays` and drains `targets`, for a test of what carries an order out.
-    pub(crate) fn new(relays: Vec<RelayName>, targets: EntityGateTargets) -> Self {
-        Self { relays, targets }
+    /// A phase that closes `relays` and drains `targets` until `drain`, for a test of what carries
+    /// an order out.
+    pub(crate) fn new(
+        relays: Vec<RelayName>,
+        targets: EntityGateTargets,
+        drain: EntityHoldDrain,
+    ) -> Self {
+        Self {
+            relays,
+            targets,
+            drain,
+        }
     }
 }
 
