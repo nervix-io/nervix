@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** Focused tests of which stored revision ends a claim's wait, of when a failed save is
 //!   tried again, and of what one save stores, waits for and leaves behind as its unit ends.
-//! - **Depends on.** The production accounting and save, the runtime's executor and state store in a
-//!   temporary directory.
+//! - **Depends on.** The production accounting and save, the runtime's executor and state store in
+//!   a temporary directory.
 //! - **Must not know.** How a key's state moves between units, or when a unit's own lifecycle
 //!   snapshots and offers fall due.
 
@@ -17,17 +17,16 @@
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
-use nervix_execution::{ExecutionConfig, MemoryBudgets, OperationLimits};
 use nervix_models::{ModelKind, ModelName, Timestamp, Unit};
 use nervix_primitives::time::{sleep, timeout};
-use ubyte::ByteUnit;
 
 use super::*;
 use crate::runtime::{
     RuntimeEnvironment, RuntimeSettings, RuntimeStateKind,
     branch_lru_state::decode_branch_lru_snapshot,
     test_fixtures::{
-        domain, install_unpaced_test_domain, named, publish_state_identity, string_branch_key,
+        domain, install_unpaced_test_domain, named, publish_state_identity, small_bulk_executor,
+        string_branch_key,
     },
 };
 
@@ -80,19 +79,51 @@ impl SavingUnit {
         Self { runtime, placement }
     }
 
-    /// The lifecycle the unit's store holds, as its revision and each branch's key and incarnation.
-    fn stored(&self) -> Option<(u64, Vec<(Option<BranchKey>, u64)>)> {
+    /// The lifecycle the unit's store holds.
+    fn stored(&self) -> Option<SavedLifecycle> {
         let stored = self
             .runtime
             .stored_runtime_state_snapshot(&self.placement)
             .expect("the state store reads the lifecycle")?;
+        Some(SavedLifecycle::of(&stored))
+    }
+
+    /// The lifecycle the unit's node holds in memory, which the unit's next start in the same
+    /// process goes on from.
+    fn held(&self) -> Option<SavedLifecycle> {
+        let held = self.runtime.branch_lifecycle(&self.placement)?.latest()?;
+        Some(SavedLifecycle::of(held.snapshot()))
+    }
+}
+
+/// One saved lifecycle: its revision and each branch's key and incarnation.
+#[derive(Debug, PartialEq, Eq)]
+struct SavedLifecycle {
+    revision: u64,
+    branches: Vec<(Option<BranchKey>, u64)>,
+}
+
+impl SavedLifecycle {
+    fn of(snapshot: &PersistedRuntimeStateEntry) -> Self {
         let mut branches = Vec::new();
         for branch in
-            decode_branch_lru_snapshot(&stored.payload).expect("the stored lifecycle decodes")
+            decode_branch_lru_snapshot(&snapshot.payload).expect("the saved lifecycle decodes")
         {
             branches.push((branch.key, branch.incarnation));
         }
-        Some((stored.lsm, branches))
+        Self {
+            revision: snapshot.lsm,
+            branches,
+        }
+    }
+
+    /// What a save of `lifecycle_of(count)` at `revision` leaves behind.
+    fn expected(revision: u64, count: u64) -> Option<Self> {
+        let mut branches = Vec::new();
+        for branch in lifecycle_of(count) {
+            branches.push((branch.key, branch.incarnation));
+        }
+        Some(Self { revision, branches })
     }
 }
 
@@ -187,10 +218,11 @@ fn a_claim_whose_unit_ended_its_moves_learns_that_no_lifecycle_names_its_key() {
     assert_eq!(claim.reached().now_or_never(), Some(false));
 }
 
-/// A save stores the lifecycle it was given, whole and under its revision. It neither publishes nor
-/// offers it, which the unit's own snapshots and paced offers do.
+/// A save stores the lifecycle it was given, whole and under its revision, and leaves the same one
+/// in the node's memory. A unit that is started again in the same process goes on from that one, so
+/// it never falls behind what the store holds.
 #[nervix_primitives::test]
-async fn a_save_stores_the_lifecycle_and_leaves_its_publication_to_the_unit() {
+async fn a_save_leaves_the_same_lifecycle_in_the_store_and_in_the_nodes_memory() {
     let directory = tempfile::tempdir().expect("the state directory opens");
     let unit = SavingUnit::new(Executor::default(), Some(&directory));
     let mut save = ClaimedLifecycleSave::default();
@@ -210,28 +242,12 @@ async fn a_save_stores_the_lifecycle_and_leaves_its_publication_to_the_unit() {
         "the save stored its lifecycle, found {end:?}"
     );
     assert!(!save.runs(), "the next save may start");
-    assert_eq!(
-        unit.stored(),
-        Some((
-            7,
-            vec![
-                (string_branch_key("tenant", "tenant-1"), 1),
-                (string_branch_key("tenant", "tenant-2"), 2),
-            ]
-        ))
-    );
-    let published = unit
-        .runtime
-        .branch_lifecycle(&unit.placement)
-        .and_then(|lifecycle| lifecycle.latest());
-    assert!(
-        published.is_none(),
-        "the unit publishes its lifecycle at its own cadence"
-    );
+    assert_eq!(unit.stored(), SavedLifecycle::expected(7, 2));
+    assert_eq!(unit.held(), SavedLifecycle::expected(7, 2));
 }
 
-/// A lifecycle the unit stored itself while the save waited stays: the save keeps the newer one, and
-/// its claims are settled all the same, because the newer one names their keys too.
+/// A lifecycle the unit stored itself while the save waited stays: the save keeps the newer one,
+/// and its claims are settled all the same, because the newer one names their keys too.
 #[nervix_primitives::test]
 async fn a_save_never_replaces_a_newer_lifecycle_and_settles_its_claims_all_the_same() {
     let directory = tempfile::tempdir().expect("the state directory opens");
@@ -252,8 +268,8 @@ async fn a_save_never_replaces_a_newer_lifecycle_and_settles_its_claims_all_the_
             "the store holds the lifecycle or a newer one, found {end:?}"
         );
     }
-    let (revision, branches) = unit.stored().expect("the store holds a lifecycle");
-    assert_eq!((revision, branches.len()), (9, 3));
+    assert_eq!(unit.stored(), SavedLifecycle::expected(9, 3));
+    assert_eq!(unit.held(), SavedLifecycle::expected(9, 3));
 }
 
 /// A save waits for its memory without holding back its unit, and gives its place up as the unit
@@ -291,33 +307,20 @@ async fn a_save_that_still_waits_for_memory_is_withdrawn_as_its_unit_ends() {
     );
     assert!(!save.runs());
     assert_eq!(unit.stored(), None, "a withdrawn save stores nothing");
+    assert_eq!(unit.held(), None, "a withdrawn save leaves nothing behind");
     drop(held);
     assert_eq!(executor.memory(MemoryClass::Bulk).available_bytes(), free);
 }
 
-/// A lifecycle whose save needs more than the whole bulk class can never be admitted, so the save
-/// fails at once and stores nothing. The unit's own snapshot, which takes no charge, stores it.
+/// The bulk class can never admit a lifecycle whose save needs more than the whole class has. Such
+/// a save ends at once and says so, instead of a failure that a later attempt could repair, and it
+/// stores nothing.
 #[nervix_primitives::test]
-async fn a_save_that_exceeds_the_whole_bulk_class_fails_at_once() {
+async fn a_save_that_exceeds_the_whole_bulk_class_says_that_its_lifecycle_is_too_large() {
     const BRANCHES: u64 = 8_000;
 
     let directory = tempfile::tempdir().expect("the state directory opens");
-    let executor = Executor::new(ExecutionConfig {
-        budgets: MemoryBudgets {
-            bulk: ByteUnit::Kibibyte(512),
-            ..MemoryBudgets::default()
-        },
-        limits: OperationLimits {
-            snapshot_section_bytes: ByteUnit::Kibibyte(64),
-            snapshot_record_bytes: ByteUnit::Kibibyte(16),
-            snapshot_header_bytes: ByteUnit::Kibibyte(16),
-            bulk_chunk_bytes: ByteUnit::Kibibyte(16),
-            ..OperationLimits::default()
-        },
-        ..ExecutionConfig::default()
-    })
-    .expect("a small bulk budget above two sections is valid");
-    let unit = SavingUnit::new(executor, Some(&directory));
+    let unit = SavingUnit::new(small_bulk_executor(), Some(&directory));
     let mut save = ClaimedLifecycleSave::default();
     save.start(
         &unit.runtime,
@@ -328,8 +331,8 @@ async fn a_save_that_exceeds_the_whole_bulk_class_fails_at_once() {
     let end = timeout(WAIT, save.until_ended())
         .await
         .expect("the save ends");
-    let Some(LifecycleSaveEnd::Failed(error)) = end else {
-        panic!("a save beyond the whole bulk class fails, found {end:?}");
+    let Some(LifecycleSaveEnd::Oversized(error)) = end else {
+        panic!("a save beyond the whole bulk class names its size, found {end:?}");
     };
     assert!(
         matches!(
@@ -339,6 +342,7 @@ async fn a_save_that_exceeds_the_whole_bulk_class_fails_at_once() {
         "the save names what was not admitted, found {error:?}"
     );
     assert_eq!(unit.stored(), None);
+    assert_eq!(unit.held(), None);
 }
 
 /// A node without a state store keeps no branch past its process, so its claims have no stored

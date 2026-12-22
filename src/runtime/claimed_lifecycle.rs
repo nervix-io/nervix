@@ -7,7 +7,7 @@
 //!   its installed claims wait for, when a failed save is tried again, and the one save of the
 //!   lifecycle that runs beside the unit's loop for them.
 //! - **Depends on.** A unit's branch keys and lifetimes, the lifecycle's measured encoding, the
-//!   bounded executor and the state store.
+//!   lifecycle this node holds in memory, the bounded executor and the state store.
 //! - **Must not know.** How a key's state moves between units, what an installed claim does once
 //!   its lifecycle is stored, when the unit's own lifecycle snapshots and offers fall due, or
 //!   Plexus text.
@@ -28,10 +28,10 @@
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{
-    CooperativeUnits, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
+    AdmissionError, CooperativeUnits, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
 use nervix_primitives::{
-    sync::{CancellationToken, watch},
+    sync::{CancellationToken, StdArc, watch},
     task::AbortOnDropHandle,
     time::Instant,
 };
@@ -39,6 +39,7 @@ use nervix_primitives::{
 use super::{
     BranchKey, BranchSnapshotEntry, PersistedRuntimeStateEntry, Runtime, RuntimeReconnectBackoff,
     RuntimeStatePlacement, RuntimeStateStore,
+    branch_lifecycle_state::BranchLifecycleCheckpoint,
     branch_lru_state::{BranchLruSnapshotError, LifecycleFootprint},
 };
 
@@ -162,8 +163,11 @@ impl StoredRevision {
 /// The save of a claimant unit's lifecycle that runs beside its loop, at most one at a time, so
 /// that a large lifecycle never holds back the unit's input, reads and commands.
 ///
-/// It only stores the lifecycle, which is what the claims wait for. The unit's periodic snapshot
-/// and its paced offers still publish it to the unit's replicas, on their own cadence.
+/// It stores the lifecycle, which is what the claims wait for, and first makes it the lifecycle
+/// this node holds in memory: a unit restarted in the same process continues from that one, and one
+/// older than the store's would keep the store from taking the unit's next lifecycles. It announces
+/// nothing to the unit's replicas: the unit's periodic snapshot and its paced offers do, on their
+/// own cadence.
 #[derive(Default)]
 pub(super) struct ClaimedLifecycleSave {
     running: Option<RunningSave>,
@@ -184,7 +188,20 @@ pub(super) enum LifecycleSaveEnd {
     },
     /// The unit ended while the save still waited for its place.
     Withdrawn,
+    /// The lifecycle is too large for a save, which holds no more at once than the whole bulk class
+    /// has. No later attempt can store it either, but the unit's own snapshot can.
+    Oversized(Report<BranchLruSnapshotError>),
     Failed(Report<BranchLruSnapshotError>),
+}
+
+impl LifecycleSaveEnd {
+    /// The end of a save that could not encode its lifecycle.
+    fn unencoded(error: Report<BranchLruSnapshotError>) -> Self {
+        match error.downcast_ref::<AdmissionError>() {
+            Some(AdmissionError::ExceedsBudget { .. }) => Self::Oversized(error),
+            _ => Self::Failed(error),
+        }
+    }
 }
 
 impl ClaimedLifecycleSave {
@@ -247,6 +264,10 @@ impl ClaimedLifecycleSave {
 /// Stores `branches` as the lifecycle of `placement` at `revision`, until `waits` ends it before it
 /// has begun to write.
 ///
+/// The node holds the lifecycle in memory before the store does. A task ended while it waits for
+/// the store never learns that the write completed, and a unit restored in this process reads the
+/// lifecycle the node holds.
+///
 /// The write takes no part in a backup's publication fence. The cut of a quiesced domain waits for
 /// the input this save holds back, and every cut reads all lifecycles and checkpoints from one view
 /// of the store, where a claimed key's checkpoint is stored before a lifecycle names the key.
@@ -263,19 +284,22 @@ async fn store_lifecycle(
         return LifecycleSaveEnd::Stored { revision };
     };
     let encoded = waits
-        .run_until_cancelled_owned(encode_lifecycle(runtime.executor(), branches))
+        .run_until_cancelled_owned(encode_lifecycle(runtime.executor(), revision, branches))
         .await;
-    let encoded = match encoded {
+    let EncodedLifecycle {
+        snapshot,
+        held,
+        charge,
+    } = match encoded {
         Some(Ok(encoded)) => encoded,
-        Some(Err(error)) => return LifecycleSaveEnd::Failed(error),
+        Some(Err(error)) => return LifecycleSaveEnd::unencoded(error),
         None => return LifecycleSaveEnd::Withdrawn,
     };
-    let snapshot = PersistedRuntimeStateEntry {
-        lsm: revision,
-        payload: encoded.payload,
-    };
+    runtime
+        .replicated_branch_lifecycle(&placement)
+        .install(held);
     match store
-        .persist_owned_snapshot(&placement, snapshot, encoded.charge)
+        .persist_owned_snapshot(&placement, snapshot, charge)
         .await
     {
         // The store keeps a newer revision when it holds one, which the unit stored since.
@@ -286,15 +310,19 @@ async fn store_lifecycle(
     }
 }
 
-/// A lifecycle encoded for its save, and the charge that covers the save until it is stored.
+/// A lifecycle encoded for its save, once for the store and once for the node to hold, and the
+/// charge that covers the save until it is stored.
 struct EncodedLifecycle {
-    payload: Vec<u8>,
+    snapshot: PersistedRuntimeStateEntry,
+    held: StdArc<BranchLifecycleCheckpoint>,
     charge: Reservation,
 }
 
-/// Encodes the lifecycle of `branches` once the bulk class has room for all the save holds.
+/// Encodes the lifecycle of `branches` at `revision` once the bulk class has room for all the save
+/// holds.
 async fn encode_lifecycle(
     executor: &Executor,
+    revision: u64,
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
 ) -> error_stack::Result<EncodedLifecycle, BranchLruSnapshotError> {
     let entries = branches.len();
@@ -316,16 +344,25 @@ async fn encode_lifecycle(
             CpuForm::BySize(CpuSemaphore::DataPath),
             charge,
             move |charge, cancellation| {
-                let payload = footprint.encode(&branches, cancellation)?;
-                Ok(EncodedLifecycle { payload, charge })
+                let snapshot = PersistedRuntimeStateEntry {
+                    lsm: revision,
+                    payload: footprint.encode(&branches, cancellation)?,
+                };
+                let held = StdArc::new(BranchLifecycleCheckpoint::new(snapshot.clone()));
+                Ok(EncodedLifecycle {
+                    snapshot,
+                    held,
+                    charge,
+                })
             },
         )
         .await
         .change_context(BranchLruSnapshotError::Admission { entries })?
 }
 
-/// The most a save of `branches`, which `footprint` counted, holds at once: the branches and what
-/// encoding them takes, or, once they are encoded, the copies the store makes of the encoding.
+/// The most a save of `branches`, which `footprint` counted, holds at once: the copy the node
+/// keeps, beside the branches and what encoding them takes, or, once they are encoded, beside the
+/// copies the store makes of the encoding.
 fn saving_bytes(
     footprint: &LifecycleFootprint,
     branches: &[BranchSnapshotEntry<Option<BranchKey>>],
@@ -337,8 +374,11 @@ fn saving_bytes(
         .encoding_bytes()
         .and_then(|encoding| encoding.checked_add(read))
         .ok_or_else(too_large)?;
-    let payload = footprint.payload_bytes().ok_or_else(too_large)?;
-    let storing = RuntimeStateStore::bounded_snapshot_working_bytes(payload.arch_into())
+    let payload: u64 = footprint.payload_bytes().ok_or_else(too_large)?.arch_into();
+    let storing = RuntimeStateStore::bounded_snapshot_working_bytes(payload)
         .change_context(BranchLruSnapshotError::Encode { entries })?;
-    Ok(encoding.max(storing))
+    encoding
+        .max(storing)
+        .checked_add(payload)
+        .ok_or_else(too_large)
 }

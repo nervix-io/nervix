@@ -630,3 +630,124 @@ Feature: Real process crash recovery
       | cluster_size |
       | 1            |
       | 3            |
+
+  # Four partitions become eight, so beta moves from partition 1 to 5, while gamma stays in 1. The
+  # change is over once beta has moved. Partition 1 let go of beta in memory, and saves the list of its
+  # branches one RUNTIME_STATE_SNAPSHOT_INTERVAL after its last save, as that interval stood then. When
+  # every node is killed, its saved list therefore still names beta, and its store still has beta's
+  # window as it was before the move. Partition 1 must not return with that window. Four partitions
+  # place beta in it again later, and beta has to go on there from the window partition 5 kept, which
+  # has beta's row 2.
+  @claimed_key_restore
+  Scenario Outline: A key that moves away and back keeps its newest window row when every node is killed in between on <cluster_size> nodes
+    Given Postgres is running
+    And a <cluster_size> node nervix-server process cluster is started with state snapshot interval "100ms"
+    And Postgres table "moved_back_window_{{test_id}}" exists
+    And the server process cluster is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading (tenant STRING, value I64);
+      CREATE SCHEMA reading_total (tenant STRING, total I64);
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (tenant string, value integer);
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE SCHEMA reading_tenant (tenant STRING);
+      CREATE PARAMETRIZER by_reading_tenant SCHEMA reading_tenant TTL 1h PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_reading_tenant;
+      CREATE RELAY reading_totals SCHEMA reading_total PARAMETRIZED BY by_reading_tenant;
+      CREATE VHOST reading_edge moved-back-window-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT reading_ingress ON reading_edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR reading_ingestor
+        FROM reading_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO readings INHERIT ALL PARAMETRIZED BY by_reading_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR total_readings FROM readings
+        WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_reading_tenant
+        TO reading_totals
+          SET tenant = FIRST(input.tenant), total = SUM(input.value);
+      CREATE POSTGRES CLIENT totals_postgres
+        POOL SIZE MIN 1 MAX 4
+        CONFIG {
+          'addr' = '{{postgres_addr}}'
+        };
+      CREATE POSTGRES TABLE EMITTER total_output FROM reading_totals
+        TO totals_postgres TABLE 'moved_back_window_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
+          "postgres_user_id" = input.total,
+          "postgres_now" = CAST::< STRING >(NOW()),
+          "postgres_action" = input.tenant
+        } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When http payload is posted to server process node "node-1" with host "moved-back-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":1}
+      """
+    And http payload is posted to server process node "node-1" with host "moved-back-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"gamma","value":10}
+      """
+    # Both windows are saved, and so is the list of partition 1's branches.
+    And physical time passes for "3s"
+    And these Plexus commands are executed on the server process cluster
+      """
+      ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 1h;
+      """
+    # The saves planned on the old interval are done.
+    And physical time passes for "2s"
+    And these Plexus commands are executed on the server process cluster
+      """
+      ALTER PARAMETRIZER by_reading_tenant SET PARTITIONS 8;
+      """
+    And http payload is posted to server process node "node-1" with host "moved-back-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":2}
+      """
+    Then within "90s" DESCRIBE PARAMETRIZER "by_reading_tenant" on the server process cluster reports no partition transition
+    # The windows save at once on the shorter interval. The lists keep their next save an hour away.
+    When these Plexus commands are executed on the server process cluster
+      """
+      ALTER CLUSTER SET RUNTIME_STATE_SNAPSHOT_INTERVAL = 100ms;
+      """
+    And physical time passes for "3s"
+    And all server processes receive SIGKILL
+    And all server processes restart from their existing databases
+    And server process node "node-1" eventually accepts http payload with host "moved-back-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"gamma","value":20}
+      """
+    And http payload is posted to server process node "node-1" with host "moved-back-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"gamma","value":30}
+      """
+    # Partition 1 has restored its branches once gamma's window completes with its row from before.
+    Then the Postgres table eventually contains a row
+      """
+      {"postgres_user_id":60,"postgres_action":"gamma"}
+      """
+    When these Plexus commands are executed on the server process cluster
+      """
+      ALTER PARAMETRIZER by_reading_tenant SET PARTITIONS 4;
+      """
+    And http payload is posted to server process node "node-1" with host "moved-back-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":3}
+      """
+    And http payload is posted to server process node "node-1" with host "moved-back-window-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","value":4}
+      """
+    # Beta's window holds 1, 2 and 3. The window from before the first move would sum 1, 3 and 4 instead.
+    Then the Postgres table eventually contains a row
+      """
+      {"postgres_user_id":6,"postgres_action":"beta"}
+      """
+    And the Postgres table eventually contains exactly 2 rows
+    And within "90s" DESCRIBE PARAMETRIZER "by_reading_tenant" on the server process cluster reports no partition transition
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

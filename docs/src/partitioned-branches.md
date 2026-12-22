@@ -500,8 +500,9 @@ Keys then move one at a time, when they are needed:
   so do the key's later records, while the holder drains the key's pending work, checkpoints its
   state and releases it. The claimant installs the state and saves its own list of branches with the
   key in it. Then it runs the waiting records in arrival order and tells the holder to forget the
-  key. Until that save the holder's copy is the one a restart goes back to, so a restart of either
-  side loses nothing. Release and forget can be repeated.
+  key. Until that save the holder's copy is the one a crash goes back to, and after it the
+  claimant's is, so a server of either side that crashes and starts again loses nothing. Release and
+  forget can be repeated.
 - A materialized relay's unit claims every row its catalog names as soon as it starts, since a row
   is read far more often than it is written.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its

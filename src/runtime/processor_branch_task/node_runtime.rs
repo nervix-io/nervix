@@ -314,13 +314,14 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     if let (Some(transition), Some(reports)) =
                         (template.partition_transition.clone(), claim_reports.clone())
                     {
-                        // Each claim parks one batch of its key's input; a unit parks no more than
-                        // its input relay's owner buffers.
+                        // A unit parks no more input of keys it still locates or claims than its
+                        // input relay's owner buffers, and no more than that again of keys whose
+                        // installed claims wait for a stored lifecycle.
                         let capacity = match template.relays.get(&template.root_relay) {
                             Some(relay) => relay.services.owner_capacity(),
                             None => 1,
                         };
-                        moves = Some(nervix_primitives::expect_lint!(
+                        let begun = nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
                             "a unit in a partition transition begins its moves once, after its \
                              restore installed its branches",
@@ -333,7 +334,14 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 reports,
                                 capacity,
                             )
-                        ));
+                        );
+                        // A key the unit brought back may live on in the unit that took it over
+                        // since. The unit ends such a copy, which its partition's table does not
+                        // name, before it takes the key's next input.
+                        if begun.may_owe_forgets() {
+                            owner_removal_due = true;
+                        }
+                        moves = Some(begun);
                     }
                 }
                 Err(error) => {
@@ -362,11 +370,19 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 let stale = entries.into_iter().filter_map(|entry| {
                     let key = entry.key;
                     let branch_key = key.as_ref()?;
-                    let Ok(current) = runtime_handle.entrypoint_branch_incarnation(
-                        &domain,
-                        parametrizer,
-                        branch_key,
-                    ) else {
+                    // While an activation starts this unit, the node still routes by the previous
+                    // revision. A key of the unit's own partition is compared with the table of
+                    // the epoch the unit runs in all the same.
+                    let current = match template.partition_transition.as_ref() {
+                        Some(transition) if !transition.misplaces(&key) => runtime_handle
+                            .transition_branch_incarnation(&domain, transition, branch_key),
+                        Some(_) | None => runtime_handle.entrypoint_branch_incarnation(
+                            &domain,
+                            parametrizer,
+                            branch_key,
+                        ),
+                    };
+                    let Ok(current) = current else {
                         every_branch_compared = false;
                         return None;
                     };
@@ -417,6 +433,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 }
                 if let Some(moves) = moves.as_mut() {
                     moves.retain_held(&instances);
+                    moves.settle_owed_forgets(&runtime_handle, &domain, &mut instances);
                 }
             }
             owner_removal_due = false;
@@ -774,8 +791,10 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             }
             UnitEvent::LifecycleSaved(saved) => {
                 // A save that outlived the unit's moves has no claim left to settle.
-                if let Some(moves) = moves.as_mut() {
-                    moves.lifecycle_saved(&domain, saved);
+                if let Some(moves) = moves.as_mut()
+                    && moves.lifecycle_saved(&domain, saved)
+                {
+                    next_lru_snapshot = Instant::now();
                 }
                 continue;
             }
