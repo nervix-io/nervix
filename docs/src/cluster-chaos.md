@@ -4241,9 +4241,9 @@ judges it.
 reach a relay. While every node decodes one, it finds nothing in motion and ends the domain. Each of
 these requests is then answered `processing_failed` with the cause `rejected`, and the `STOP` still
 answers that every message in motion finished. On a developer worker, the twelve `STOP`s of a run
-against the image of the base revision met 35 such requests on one node and 36 on three, and every
-one was answered so. Every other request the endpoint let in was completed, and its record was
-delivered exactly once.
+against the image of the base revision met 35 such requests, on one node and on three, and every one
+was answered so. Every other request the endpoint let in was completed, and its record was delivered
+exactly once.
 
 **Evidence.** `stopped-requests/` keeps the ledger of requests, each statement's answer and
 `statements.ndjson`, and the answers in `answers.json`, which lists the requests each `STOP` met in

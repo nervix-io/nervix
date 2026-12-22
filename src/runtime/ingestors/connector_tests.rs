@@ -1670,16 +1670,23 @@ async fn run_policy_stopped_at_the_second_intake(
     observations
 }
 
+/// The host reports the batch as left unconfirmed, for its transport to present again, except on a
+/// transport that keeps no position and so presents nothing again.
 #[nervix_primitives::test]
 async fn a_stop_during_an_intake_hold_leaves_the_batch_unconfirmed_and_ends_the_loop() {
-    for policy in [
-        IngestorAckPolicy::None,
-        IngestorAckPolicy::Sequential {
-            timeout: Duration::from_secs(1),
-            retry: retry_policy(),
-        },
+    let sequential = IngestorAckPolicy::Sequential {
+        timeout: Duration::from_secs(1),
+        retry: retry_policy(),
+    };
+    let settings = nervix_models::DataPlaneSettings::default();
+    let without_positions =
+        BrokerIngestorPolicy::new(IngestorAckPolicy::None, PositionClass::None, settings);
+    for (policy, unconfirmed) in [
+        (replayable(IngestorAckPolicy::None), vec![1]),
+        (replayable(sequential), vec![1]),
+        (without_positions, Vec::new()),
     ] {
-        let observations = run_policy_stopped_at_the_second_intake(replayable(policy)).await;
+        let observations = run_policy_stopped_at_the_second_intake(policy).await;
         let observations = observations.lock();
         assert_eq!(
             observations.intake.len(),
@@ -1691,41 +1698,13 @@ async fn a_stop_during_an_intake_hold_leaves_the_batch_unconfirmed_and_ends_the_
             observations.rejected.is_empty(),
             "a stop rejects nothing on the transport"
         );
-        assert_eq!(observations.unconfirmed_stops, vec![1]);
+        assert_eq!(observations.unconfirmed_stops, unconfirmed);
         assert!(
             observations.reported_errors.is_empty(),
             "a stop is no failure to report: {:?}",
             observations.reported_errors
         );
     }
-}
-
-/// A transport that keeps no position presents nothing again, so a stop that ends an intake of its
-/// source reports nothing there as left unconfirmed.
-#[nervix_primitives::test]
-async fn a_stop_reports_nothing_unconfirmed_on_a_transport_without_positions() {
-    let policy = BrokerIngestorPolicy::new(
-        IngestorAckPolicy::None,
-        PositionClass::None,
-        nervix_models::DataPlaneSettings::default(),
-    );
-    let observations = run_policy_stopped_at_the_second_intake(policy).await;
-    let observations = observations.lock();
-    assert_eq!(
-        observations.intake.len(),
-        2,
-        "the loop read nothing after the stop"
-    );
-    assert!(
-        observations.unconfirmed_stops.is_empty(),
-        "nothing presents the ended batch again: {:?}",
-        observations.unconfirmed_stops
-    );
-    assert!(
-        observations.reported_errors.is_empty(),
-        "a stop is no failure to report: {:?}",
-        observations.reported_errors
-    );
 }
 
 #[nervix_primitives::test]
