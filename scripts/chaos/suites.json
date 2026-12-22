@@ -287,6 +287,13 @@
           "run": ["paused-endpoint", "--nodes", "3"]
         },
         {
+          "id": "crowded-relays",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 15",
+          "run": ["crowded-relays"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,
