@@ -1002,6 +1002,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/window-terminal-self-test.sh"
 "${script_dir}/returning-branch-self-test.sh"
 "${script_dir}/relocated-chain-self-test.sh"
+"${script_dir}/relay-holds-self-test.sh"
 "${script_dir}/observed-handoff-self-test.sh"
 "${script_dir}/paused-endpoint-self-test.sh"
 "${script_dir}/backup-fault-self-test.sh"
