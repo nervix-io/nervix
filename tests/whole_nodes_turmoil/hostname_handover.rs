@@ -1,5 +1,5 @@
 //! The whole-node check of a node that returns after a hostname passed from one domain to another:
-//! a client that asks it for every path without a pause finds the routes of the domain that gave the
+//! a client that asks it for every path over and over finds the routes of the domain that gave the
 //! hostname up, then those of the domain that took it over, and nothing else.
 //!
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
@@ -36,8 +36,10 @@ use super::{
 /// The port on which every simulated node takes endpoint requests.
 const ENDPOINT_PORT: u16 = 7443;
 const HOSTNAME: &str = "shop.example.com";
-/// How long the returning node waits behind the reports held from its peer. It asks for far more
-/// answers in that time than one switch could hide between.
+/// How long the client waits before it asks for every path again: one tick of the simulated
+/// network, so no answer that neither domain gives stays unseen for longer than one round.
+const ROUND: Duration = Duration::from_millis(10);
+/// How long the returning node waits behind the reports held from its peer, and the client asks it.
 const HELD: Duration = Duration::from_secs(3);
 /// How long the client goes on asking once the next owner answered.
 const SETTLED: Duration = Duration::from_secs(5);
@@ -122,8 +124,8 @@ struct Progress {
     answers: u64,
 }
 
-/// A client that asks one node for every path of the hostname in turn, over one connection and
-/// without a pause, and fails on the first answer that no single switch explains.
+/// A client that asks one node for every path of the hostname in turn, round after round over one
+/// connection, and fails on the first answer that no single switch explains.
 struct Asking {
     progress: watch::Receiver<Progress>,
     task: AbortOnDropHandle<io::Result<()>>,
@@ -166,7 +168,7 @@ impl Asking {
                     }
                     published.send_replace(found);
                 }
-                sleep(POLL).await;
+                sleep(ROUND).await;
             }
         }));
         Ok(Self { progress, task })
