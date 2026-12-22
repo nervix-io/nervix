@@ -152,6 +152,16 @@ identity = "test_drop_report_says_what_the_dropped_entity_discarded"
 tier = "cluster"
 
 [[test]]
+host = "c"
+identity = "test_decimal_columns_carry_their_digits_through_a_producer"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_decimal_columns_carry_their_digits_through_a_producer"
+tier = "cluster"
+
+[[test]]
 host = "python"
 identity = "cluster/test_command_reports.py::test_a_stop_report_says_how_the_stop_ended_and_what_it_cut"
 tier = "cluster"
@@ -224,6 +234,21 @@ tier = "boundary"
 [[test]]
 host = "python"
 identity = "boundary/test_descriptions.py::test_fields_describe_a_nested_type_one_level_at_a_time"
+tier = "boundary"
+
+[[test]]
+host = "python"
+identity = "boundary/test_descriptions.py::test_a_decimal_level_reads_its_digits_and_every_other_level_has_none"
+tier = "boundary"
+
+[[test]]
+host = "python"
+identity = "boundary/test_descriptions.py::test_fields_describe_a_decimal_by_its_digits_alone_or_as_an_element"
+tier = "boundary"
+
+[[test]]
+host = "python"
+identity = "boundary/test_descriptions.py::test_decimal_digits_no_decimal_declares_are_refused_as_an_invalid_argument"
 tier = "boundary"
 
 [[test]]
@@ -593,6 +618,11 @@ tier = "boundary"
 
 [[test]]
 host = "java"
+identity = "io.nervix.client.BoundaryTests#decimalsAreWrittenAsUnscaledWordsAndReadAsExactBigDecimals"
+tier = "boundary"
+
+[[test]]
+host = "java"
 identity = "io.nervix.client.BoundaryTests#concurrentLeaseCleanup"
 tier = "boundary"
 
@@ -708,6 +738,11 @@ tier = "cluster"
 
 [[test]]
 host = "java"
+identity = "io.nervix.client.suite.ClusterTests#subscriptionsReadDecimalsOfBothWidthsAsExactBigDecimals"
+tier = "cluster"
+
+[[test]]
+host = "java"
 identity = "io.nervix.client.suite.NoticeTests#aLoggedJunctionErrorReachesTheSessionAsARuntimeNoticeWithItsClassAndNode"
 tier = "cluster"
 
@@ -804,6 +839,16 @@ tier = "boundary"
 [[test]]
 host = "ruby"
 identity = "RubySuite::ColumnsTest#test_fields_describe_every_level_and_keep_flags_and_order"
+tier = "boundary"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::ColumnsTest#test_fields_describe_a_decimal_by_its_digits_and_a_schema_reads_them_back"
+tier = "boundary"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::ColumnsTest#test_decimal_digits_no_decimal_declares_are_refused_as_an_invalid_argument"
 tier = "boundary"
 
 [[test]]
@@ -980,6 +1025,11 @@ tier = "boundary"
 
 [[test]]
 host = "c"
+identity = "test_boundary_decimal_fields_text_and_words"
+tier = "boundary"
+
+[[test]]
+host = "c"
 identity = "test_boundary_public_enumeration_domains"
 tier = "boundary"
 
@@ -1118,6 +1168,11 @@ tier = "cluster"
 [[test]]
 host = "cpp"
 identity = "test_boundary_fields_and_arguments"
+tier = "boundary"
+
+[[test]]
+host = "cpp"
+identity = "test_boundary_decimal_fields_text_and_words"
 tier = "boundary"
 
 [[test]]

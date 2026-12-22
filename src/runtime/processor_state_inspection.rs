@@ -166,7 +166,8 @@ impl KeyCost {
         for (field, part) in fields.iter().zip(parts) {
             if remote {
                 let values = memory::add(memory::slots::<u64>(1)?, part.value_bytes())?;
-                cost.body = memory::add(cost.body, values)?;
+                // A decimal's column is wider than the one slot any other scalar takes.
+                cost.body = memory::add(cost.body, values.max(part.projected_bytes()))?;
             }
             cost.columns = memory::add(
                 cost.columns,

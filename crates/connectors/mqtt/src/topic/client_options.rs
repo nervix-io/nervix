@@ -6,9 +6,10 @@
 //! - **Owns.** Turning one rendered client configuration into the driver's connection options: the
 //!   identity a connection presents, its broker and TLS, the username and password it authenticates
 //!   with, and the keep-alive it asks for, with the dialer that reaches the broker through the node
-//!   resolver installed once a side has completed the options.
+//!   resolver installed once a side has completed the options. Refusing a damaged TLS file before
+//!   the driver, whose own error repeats what the file holds, has it.
 //! - **Depends on.** The vocabulary's typed MQTT client configuration, the connector contract's TLS
-//!   file reading, the crate's dialer, `error-stack` and `rumqttc`.
+//!   files, the crate's dialer, `error-stack` and `rumqttc`.
 //! - **Must not know.** Sessions, subscriptions, acknowledgements, publishing modes, the host or
 //!   Models.
 
@@ -27,7 +28,7 @@
 use std::path::Path;
 
 use error_stack::ResultExt as _;
-use nervix_connector::read_tls_file;
+use nervix_connector::TlsFile;
 use nervix_dns::DnsResolver;
 use nervix_models::{
     ClientConfigEntry, DomainName, EmitterName, IngestorName, MqttClientConfig, MqttTransport,
@@ -66,8 +67,9 @@ pub enum MqttClientOptionsError {
     /// The vocabulary's refusal of the rendered configuration is beneath.
     #[error("invalid MQTT client configuration")]
     Configuration,
-    /// The connector contract's report of the file it could not read is beneath.
-    #[error("failed to read the MQTT client's {file}")]
+    /// The connector contract's report of the file it could not read, or read and found damaged, is
+    /// beneath.
+    #[error("the MQTT client cannot use its {file}")]
     TlsFile { file: &'static str },
 }
 
@@ -107,11 +109,11 @@ impl MqttClientOptions {
             (None, None) => {}
         }
         if let MqttTransport::Tls(files) = config.transport() {
-            let ca = Self::tls_file(files.certificate_authority(), "TLS CA certificate")?;
+            let ca = Self::certificates(files.certificate_authority(), "TLS CA certificate")?;
             let client_auth = match files.identity() {
                 Some(identity) => Some((
-                    Self::tls_file(identity.certificate(), "TLS certificate")?,
-                    Self::tls_file(identity.private_key(), "TLS private key")?,
+                    Self::certificates(identity.certificate(), "TLS certificate")?,
+                    Self::private_key(identity.private_key(), "TLS private key")?,
                 )),
                 None => None,
             };
@@ -124,13 +126,32 @@ impl MqttClientOptions {
         Ok(Self { config, options })
     }
 
-    /// The bytes of the TLS file at `path`, which the configuration names as its `file`.
-    fn tls_file(
+    /// The PEM text at `path`, which the configuration names as its `file` and which must hold a
+    /// certificate.
+    ///
+    /// The driver parses the text again for every connection and refuses it by the same rules.
+    fn certificates(
         path: &Path,
         file: &'static str,
     ) -> error_stack::Result<Vec<u8>, MqttClientOptionsError> {
-        read_tls_file(&path.to_path_buf(), file)
-            .change_context(MqttClientOptionsError::TlsFile { file })
+        let text = TlsFile::read(path.to_path_buf(), file)
+            .change_context(MqttClientOptionsError::TlsFile { file })?;
+        text.required_certificates()
+            .change_context(MqttClientOptionsError::TlsFile { file })?;
+        Ok(text.into_pem())
+    }
+
+    /// The PEM text at `path`, which the configuration names as its `file` and which must hold a
+    /// private key, as the driver demands it for every connection.
+    fn private_key(
+        path: &Path,
+        file: &'static str,
+    ) -> error_stack::Result<Vec<u8>, MqttClientOptionsError> {
+        let text = TlsFile::read(path.to_path_buf(), file)
+            .change_context(MqttClientOptionsError::TlsFile { file })?;
+        text.required_private_key()
+            .change_context(MqttClientOptionsError::TlsFile { file })?;
+        Ok(text.into_pem())
     }
 
     /// The configuration the options were built from.

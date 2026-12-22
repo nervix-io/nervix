@@ -1033,7 +1033,7 @@ mod tests {
         ));
         assert!(matches!(
             failure.downcast_ref::<nervix_connector::TlsClientConfigError>(),
-            Some(nervix_connector::TlsClientConfigError::ParseCaCertificate { .. })
+            Some(nervix_connector::TlsClientConfigError::ParseCaCertificate)
         ));
     }
 

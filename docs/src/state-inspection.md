@@ -120,7 +120,10 @@ compile-time range checking (defaulting to `I64` and `F64` when unconstrained), 
 operations remain strictly typed. An unknown table is refused before reading as `unknown_table`
 with the kind's offered tables; an unknown column is refused as `unknown_column` with the table's
 offered columns; referencing `partition` or `branch.` on an unparametrized node, or any
-non-boolean or ill-typed condition, is refused as `invalid_condition`.
+non-boolean or ill-typed condition, is refused as `invalid_condition`. A `DECIMAL` column compares
+only with another `DECIMAL`, of any digits: no literal writes one yet, so a condition that compares
+one with a number or a string is ill-typed, and no equality fixes a decimal key field for a direct
+lookup.
 
 Before reading, the planner inspects the condition for direct-lookup pruning:
 - `partition = <literal>` restricts the read to that single partition's owner.
