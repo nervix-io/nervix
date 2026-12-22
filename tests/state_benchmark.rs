@@ -9,21 +9,29 @@
 use std::{io, time::Duration};
 
 use cucumber::when;
-use futures_util::{StreamExt as _, TryStreamExt as _, stream};
+use futures_util::{StreamExt as _, TryStreamExt as _, future, stream};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::time::Instant;
 
 use crate::{ScenarioWorld, common::cluster::AcknowledgedHttpPublisher, expand_placeholders};
 
 const INFERENCE_INPUT: &str = r#"{"vector":[1.0,0.0]}"#;
-const GUEST_INPUT: &str = r#"{"tenant":"alpha","sequence":1}"#;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
 
 /// How many requests a case sends, and how many of them wait for their acknowledgement at a time.
 struct RequestLoad {
-    concurrency: usize,
+    concurrency: u32,
     warmup: u32,
     count: u32,
+}
+
+/// Which branches the requests of a case reach.
+enum RequestBranches {
+    /// Every request carries this one input.
+    Shared(&'static str),
+    /// Each request that waits at the same time as others reaches a branch of its own, so every
+    /// branch gets one message at a time.
+    OnePerSender,
 }
 
 #[when(
@@ -33,7 +41,7 @@ struct RequestLoad {
 async fn measure_inference_requests(
     world: &mut ScenarioWorld,
     case: String,
-    concurrency: usize,
+    concurrency: u32,
     warmup: u32,
     count: u32,
     host: String,
@@ -45,7 +53,9 @@ async fn measure_inference_requests(
         count,
     };
     let publisher = benchmark_publisher(world, &host, &path);
-    let report = load.measure(&publisher, INFERENCE_INPUT, case).await;
+    let report = load
+        .measure(&publisher, RequestBranches::Shared(INFERENCE_INPUT), case)
+        .await;
 
     // Publish once after all concurrent work finishes. Its later timestamp lets the materialized
     // relay expose the final score even if the measured requests arrived in a different order.
@@ -57,25 +67,27 @@ async fn measure_inference_requests(
 }
 
 #[when(
-    expr = "guest case {string} is timed at {int} concurrent requests after {int} warmup requests \
+    expr = "guest case {string} is timed on {int} branches at a time after {int} warmup requests \
             for {int} measured requests to host {string} path {string}"
 )]
 async fn measure_guest_requests(
     world: &mut ScenarioWorld,
     case: String,
-    concurrency: usize,
+    branches: u32,
     warmup: u32,
     count: u32,
     host: String,
     path: String,
 ) {
     let load = RequestLoad {
-        concurrency,
+        concurrency: branches,
         warmup,
         count,
     };
     let publisher = benchmark_publisher(world, &host, &path);
-    let report = load.measure(&publisher, GUEST_INPUT, case).await;
+    let report = load
+        .measure(&publisher, RequestBranches::OnePerSender, case)
+        .await;
     println!("GUEST_BENCHMARK {report}");
 }
 
@@ -92,18 +104,18 @@ impl RequestLoad {
     async fn measure(
         &self,
         publisher: &AcknowledgedHttpPublisher,
-        input: &str,
+        branches: RequestBranches,
         case: String,
     ) -> serde_json::Value {
         assert!((1..=64).contains(&self.concurrency));
         assert!((1..=100_000).contains(&self.warmup));
         assert!((1..=100_000).contains(&self.count));
-        self.sample(publisher, input, self.warmup)
+        self.sample(publisher, &branches, self.warmup)
             .await
             .verified("each warmup request received a completed graph acknowledgement");
         let start = Instant::now();
         let mut latencies = self
-            .sample(publisher, input, self.count)
+            .sample(publisher, &branches, self.count)
             .await
             .verified("each measured request received a completed graph acknowledgement");
         let elapsed = start.elapsed();
@@ -124,14 +136,46 @@ impl RequestLoad {
     async fn sample(
         &self,
         publisher: &AcknowledgedHttpPublisher,
-        input: &str,
+        branches: &RequestBranches,
         count: u32,
     ) -> io::Result<Vec<Duration>> {
-        let requests = stream::iter(0..count).map(|_| time_acknowledgement(publisher, input));
-        requests
-            .buffer_unordered(self.concurrency)
-            .try_collect()
-            .await
+        match branches {
+            RequestBranches::Shared(input) => {
+                let concurrency = usize::try_from(self.concurrency)
+                    .assured("the benchmark caps how many requests wait at a time");
+                stream::iter(0..count)
+                    .map(|_| time_acknowledgement(publisher, input))
+                    .buffer_unordered(concurrency)
+                    .try_collect()
+                    .await
+            }
+            RequestBranches::OnePerSender => self.sample_each_branch(publisher, count).await,
+        }
+    }
+
+    /// Splits `count` requests evenly between as many senders as requests wait at a time. Each
+    /// sender keeps to one branch and sends its next request once the previous one was answered.
+    async fn sample_each_branch(
+        &self,
+        publisher: &AcknowledgedHttpPublisher,
+        count: u32,
+    ) -> io::Result<Vec<Duration>> {
+        assert!(
+            count.is_multiple_of(self.concurrency),
+            "{count} requests split evenly between {} branches",
+            self.concurrency
+        );
+        let share = count / self.concurrency;
+        let senders = (0..self.concurrency).map(|sender| async move {
+            let input = format!(r#"{{"tenant":"tenant-{sender}","sequence":1}}"#);
+            let mut latencies = Vec::new();
+            for _ in 0..share {
+                nervix_primitives::task::consume_budget().await;
+                latencies.push(time_acknowledgement(publisher, &input).await?);
+            }
+            Ok::<_, io::Error>(latencies)
+        });
+        Ok(future::try_join_all(senders).await?.concat())
     }
 }
 

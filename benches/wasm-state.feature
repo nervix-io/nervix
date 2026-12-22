@@ -35,15 +35,15 @@ Feature: Cluster benchmark for the callbacks of a WASM guest that keeps state
       START;
       RELOCATE RELAY counted_input_events ONTO NODE node-1 IGNORE PREFERENCES;
       """
-    And guest case "<saves> saves, <replica_count> replicas, <cluster_size> nodes" is timed at 1 concurrent requests after 50 warmup requests for <alone> measured requests to host "wasm-state-{{test_id}}.example.com" path "/events"
-    And guest case "<saves> saves, <replica_count> replicas, <cluster_size> nodes" is timed at 8 concurrent requests after 50 warmup requests for <together> measured requests to host "wasm-state-{{test_id}}.example.com" path "/events"
+    And guest case "<saves> saves, <replica_count> replicas, <cluster_size> nodes" is timed on 1 branches at a time after 80 warmup requests for <alone> measured requests to host "wasm-state-{{test_id}}.example.com" path "/events"
+    And guest case "<saves> saves, <replica_count> replicas, <cluster_size> nodes" is timed on 8 branches at a time after 80 warmup requests for <together> measured requests to host "wasm-state-{{test_id}}.example.com" path "/events"
     Then within "15s" DESCRIBE DOMAIN section "processed" metric "messages_total" "sent" relay "counted_events" across physical nodes totals <rows>
 
     Examples: The guest emits one row for every second message
       | saves  | replica_count | cluster_size | fixture                                               | alone | together | rows |
-      | 4-byte | 0             | 1            | state-counting WASM processor fixture                 | 500   | 2000     | 1300 |
-      | 4-byte | 0             | 3            | state-counting WASM processor fixture                 | 500   | 2000     | 1300 |
-      | 4-byte | 1             | 3            | state-counting WASM processor fixture                 | 500   | 2000     | 1300 |
-      | 4 MiB  | 0             | 1            | state-counting WASM reset fixture with 4 MiB saves in | 100   | 200      | 200  |
-      | 4 MiB  | 0             | 3            | state-counting WASM reset fixture with 4 MiB saves in | 100   | 200      | 200  |
-      | 4 MiB  | 1             | 3            | state-counting WASM reset fixture with 4 MiB saves in | 100   | 200      | 200  |
+      | 4-byte | 0             | 1            | state-counting WASM processor fixture                 | 500   | 2000     | 1330 |
+      | 4-byte | 0             | 3            | state-counting WASM processor fixture                 | 500   | 2000     | 1330 |
+      | 4-byte | 1             | 3            | state-counting WASM processor fixture                 | 500   | 2000     | 1330 |
+      | 4 MiB  | 0             | 1            | state-counting WASM reset fixture with 4 MiB saves in | 100   | 240      | 250  |
+      | 4 MiB  | 0             | 3            | state-counting WASM reset fixture with 4 MiB saves in | 100   | 240      | 250  |
+      | 4 MiB  | 1             | 3            | state-counting WASM reset fixture with 4 MiB saves in | 100   | 240      | 250  |

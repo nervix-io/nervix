@@ -372,12 +372,13 @@ compare the two modes at the same cluster size and on the same host.
 Run `just bench-wasm-state-cluster` on an otherwise idle host. It uses the scenario runner's
 development build and a fresh loopback cluster for each of six cases: a guest that saves 4 bytes
 and one that saves 4 MiB, each without a replica on one and on three nodes and with one replica on
-three. The guest counts the messages of its one branch, the host saves its state after every
-callback, and the HTTP intake answers a request once the callback that read it has completed. The
-two relays and the processor share the intake's node in every case.
+three. The guest counts the messages of each branch, the host saves its state after every callback,
+and the HTTP intake answers a request once the callback that read it has completed. The two relays
+and the processor share the intake's node in every case.
 
-Each case is timed twice after 50 warmup requests: with one request at a time, which measures one
-callback, and with up to eight in flight, which measures how fast one branch works through a queue.
+Each case is timed twice after 80 warmup requests: with one branch, which measures one callback, and
+with eight branches side by side, which measures how fast one node works through the callbacks of
+several branches. Every branch gets its next request once the previous one was answered.
 `GUEST_BENCHMARK` reports acknowledged rows per second and nearest-rank p50, p95 and p99 request
 latency in milliseconds. Any refusal fails the run, and the output relay's row count checks that
 the guest counted every message once. To compare two revisions, build both scenario binaries before
