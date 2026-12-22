@@ -271,12 +271,16 @@ node. Its listener takes the existing advertised endpoint and forwards opaque by
 interconnect listener on the restarted node. The advertised endpoint stays fixed so retained peer
 routes also reach the pacer. Its port remains reserved for the test run, as for other retired test
 endpoints. The host, TLS identity, resolver policy and product deadlines stay fixed. Each accepted
-connection uses a 1024-byte inbound buffer. The first chunk waits for its byte-rate interval;
-later chunks follow one monotonic byte schedule, so a late timer wake is not charged again on the
-next chunk. After a source has been idle, one available chunk can go promptly and the schedule
-resumes at its configured rate. Responses go promptly. A scenario-owned task set retains and reaps
-connections. Cancellation or fixture drop closes the listener and aborts all its connections; the
-fixture cannot survive its node specification.
+connection uses a 1024-byte inbound buffer. The first chunk waits for its byte-rate interval, and
+each later chunk is due one interval after the one before it. A busy runtime wakes the pacer late,
+often by more than one chunk's interval. That delay is the pacer's own, so the chunks that were
+already there keep their due times and go at once until the schedule is caught up, and the
+connection holds its configured rate. Time the sender left idle is not caught up: the pacer waited
+for that chunk, which goes promptly, and the schedule resumes from there at its configured rate.
+Responses go promptly. A scenario-owned task set retains and reaps connections. Cancellation or
+fixture drop closes the listener and aborts all its connections; the fixture cannot survive its node
+specification. Focused tests run the paced direction over real sockets beside a task that keeps the
+runtime busy, and after an idle sender.
 
 A scenario can release the byte cadence once. That wakes every delayed chunk and leaves existing
 sockets, buffered bytes and the reserved listener intact; future connections also run without

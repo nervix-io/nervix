@@ -74,6 +74,10 @@ mod byte_pace_tests;
 mod paced_connection;
 #[path = "common/cluster/paced_connection_tests.rs"]
 mod paced_connection_tests;
+#[path = "common/cluster/paced_upstream.rs"]
+mod paced_upstream;
+#[path = "common/cluster/paced_upstream_tests.rs"]
+mod paced_upstream_tests;
 
 #[path = "common/backup_phase.rs"]
 mod backup_phase;
