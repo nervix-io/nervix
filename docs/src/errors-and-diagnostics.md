@@ -880,13 +880,12 @@ than ending the session's ordered task while materializing an impossible unit ma
 
 The vocabulary's `ArchivedCountError` reports a fixed-width archived count that the receiving
 target's `usize` cannot represent. Archive decoding retains it beneath the owning storage or
-transport failure. Registry Model records validate their current frame signature and report
-`RegistryError::InvalidModelArchive` with a recreation instruction for an unrecognized shape. A
-record's key holds its domain, Model kind and name exactly as a commit encodes them; a key spelling
-a name another way or holding bytes after its encoding is `RegistryError::DecodeKey`, so no stored
-record is read as another Model. Consensus validates its complete current keyspace namespace and
-state encoding before decoding Model-bearing records, and reports `StorageFailure::InvalidState`
-with a recreation instruction. Window snapshot decoding reports
+transport failure. The registry stores no Model record of its own. Consensus validates its
+complete current keyspace namespace and state encoding before decoding Model-bearing records, and
+reports `StorageFailure::InvalidState` with a recreation instruction. A node whose admitted revision
+holds Models that do not build into a graph reports `RegistryError::CommittedDomain`, naming the
+domain and the runtime revision beneath the failed installation, which is a revision the node
+cannot use rather than a local copy that is merely incomplete. Window snapshot decoding reports
 `WindowSnapshotIssue::Header` with a recreation instruction for an invalid current frame signature.
 These boundaries reject unrecognized data before its counts can be reinterpreted; none clamps,
 truncates, or supplies a replacement value. See [Archived Counts](./typed-states.md#archived-counts).
@@ -922,7 +921,7 @@ Every storage call of the node and consensus databases' owners classifies the st
 error where the engine returns it. A genuine failure, which is every engine error except a
 keyspace another owner of the same database deleted meanwhile and a database another process holds
 open, is a `LocalDatabaseFailure` the owner reports to the node before it returns the error: the
-database (`node` or `consensus`), the store (`LocalDatabaseStore`: the registry, runtime state, the
+database (`node` or `consensus`), the store (`LocalDatabaseStore`: runtime state, the
 consensus log, the consensus state machine, consensus snapshots, or the engine for an open, a close
 and background work), the operation (`LocalDatabaseOperation`: open, read, iterate, write, sync,
 close or background) and a `LocalDatabaseFault` that keeps only the innermost operating-system
@@ -2539,18 +2538,17 @@ supervisor's constructor validates the same configuration beneath
 `AppError::InitMemoryPressureMonitor`; a refused sample while the node runs is logged with its whole
 chain and the supervisor keeps its current pause state until the next sample.
 
-Startup applies each domain's stored schedule before the node serves. A registry that cannot list
-those changes fails as `AppError::ReadStartupRuntimeChanges`, a stored graph that does not plan into
-an execution revision as `AppError::PlanStartupRuntime`, and a revision the runtime does not install
-as `AppError::ApplyStartupRuntime`; the last two name the domain. Each keeps the registry's or the
-runtime's report beneath it, so the node's exit renders the whole chain rather than the top context
-of the failure.
+A starting node applies no domain's schedule until it has caught up with a majority. Its first
+installation publishes the registry view of one admitted revision; a revision whose Models do not
+build into a graph fails that installation as `RuntimeError::InstallRegistryView`, naming the
+runtime revision, with `RegistryError::CommittedDomain`, naming the domain, and the validation
+failure beneath it. The node keeps no view of a revision it could not build and tries again when
+the next change commits, so the failure never leaves a partly built view behind.
 
-Emitter inspection reads its Model and referenced codec from one short-lived storage snapshot.
-It retains `RegistryError::ReadValue`, archive decoding and `StoredModelKindMismatch` causes beneath
-`LoadStoredModels`; a missing codec is `MissingReference`. Inspection never substitutes a default
-format for unreadable configuration. A node without the stored emitter resolves both Models from
-one validated schedule publication instead.
+Emitter inspection reads its Model and referenced codec from one registry view, the view of one
+admitted revision; a missing codec is `MissingReference`. Inspection never substitutes a default
+format for unreadable configuration. A node whose view does not hold the emitter yet resolves both
+Models from one validated schedule publication instead.
 
 ## Cluster Parameter Refusals
 
@@ -3648,23 +3646,22 @@ These refusals contain no branch field values.
 
 A domain clock attachment answers with its own typed disposition rather than a command disposition.
 An attach is `Attached` with the observed clock, `AlreadyAttached` when the session already follows
-that domain's clock, `DomainNotFound` when the committed domains the serving node installed hold no
-such domain, or `Failed`; a detach is `Detached`, `NotAttached` when the session does not follow
-that clock, or `Failed`. Every disposition but `Failed` names its domain. `Failed` carries only its
-message, and the server answers it only while the session holds a transaction. A node that is still
-starting answers an attach only once it has installed the committed domains, so `DomainNotFound`
-never reflects a restart. While the session holds a transaction, both fail with the session-local
-refusal that other session-scoped statements receive. The server ends an attachment with a frame
-whose typed reason is `DomainRemoved`, and the Rust client reports a lost session as an interruption
-of each clock it follows before it attaches again. An attach the new session refuses is not an error
-of any call: the Rust client reports it as a typed restoration failure carrying the refusal's
-message and the wait before it tries again, and reports a refused subscription reopening the same
-way. An attach the new session leaves unanswered past the request timeout ends that session instead,
-and the next session attaches the clock again; one it answers `DomainNotFound` ends the attachment
-as the server would. In the shared C binding both clock and subscription restoration failures
-expose their message as borrowed UTF-8 bytes and the next retry wait as unsigned nanoseconds;
-the wrong event kind returns `NX_ERROR_TYPE`. Each disposition's message is display text for a
-client that prints it; a client decides from the variant. The Rust client's `execute` turns any
+that domain's clock, or `DomainNotFound` when the serving node's installed committed domains
+lack it. An attach attempted inside a transaction answers `Refused(InTransaction)`. A detach
+answers `Detached`, `NotAttached`, or `Failed` with the transaction diagnostic. A starting
+node waits for committed domains before it answers an attach.
+
+The server ends an attachment with the typed reason `DomainRemoved`. A reconnect that receives
+`DomainNotFound` ends it the same way. A temporary refusal during restoration produces an event
+with a typed cause, display message and the condition for the next attempt. An unanswered attach
+that reaches the request timeout ends the exchange. A new session can then restore desired
+attachments. See [Restoration And Bounded Consumers](./client-session-protocol.md#restoration-and-bounded-consumers).
+The C and C++ binding exposes restoration causes and wait kinds for both clocks and subscriptions,
+with the message as borrowed UTF-8 bytes. The retry duration is available as unsigned nanoseconds
+for a timed wait. Reading a restoration field on a different event kind, or a duration on an
+event-driven wait, returns `NX_ERROR_TYPE`.
+
+The Rust client's `execute` turns any
 disposition but `Attached` or `Detached` into a `Failed` command outcome carrying that message,
 and its clock helper reports a stopped or uninstalled clock, or a projection outside the timestamp
 range, as a typed
@@ -3708,6 +3705,13 @@ unanswered subscription reopening therefore ends that session, with its normal i
 recovery behavior; it does not report `RestorationFailed` on that ended session. A waiting event
 reader that knows no server for recovery returns `ClientError::SessionClosed`. Clock readers follow
 the same exchange ending even when another restoration's retry delay is still pending.
+
+A graceful node stop ends a session with `SessionEnding(ServerShuttingDown)` before transport
+close. A successful close confirms the end of the exchange. A client learns the outcome of an
+unanswered command by recovering its original execution reference. Separately, a stopping node
+whose drain is interrupted records the leader observation and its original report. An
+unconfirmed lease means the same leader may still lead. See [Shutdown And
+Recovery](./shutdown.md#observability) for the drain log and the conditions for retrying.
 
 Every call of the Rust client returns an `error_stack::Report<ClientError>`. Its current context is
 the failure a caller acts on, and the frames beneath keep the cause: a call's transport status, the

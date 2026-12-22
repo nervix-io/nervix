@@ -241,10 +241,10 @@ protocols.
 Every connector component reaches its node only through its host handle: `IngestorHost` on the
 ingestor side, `EmitterHost` on the emitter side, `PooledClientHost` for the pooled client the host
 opens before any emitter of its client exists, and `PartitionInspectorHost` for a partition
-inspector. A plan carries configuration and nothing else. No resolver, executor, TLS policy, pooled
-client, recorder, offset store or compiled protocol travels in a plan or a connector
-configuration, or as an argument of a function the host calls, and no connector crate defines an
-interface for the host to implement.
+inspector. A WebSocket signaling session takes a `WebsocketSignalingHost`. A plan carries
+configuration and nothing else. No resolver, executor, TLS policy, pooled client, recorder, offset
+store or compiled protocol travels in a plan or a connector configuration, or as an argument of a
+function the host calls, and no connector crate defines an interface for the host to implement.
 
 The host builds an ingestor's handle for the exact unit before anything of its connector runs. It
 hands that one handle to `open`, to every `resume`, and to every read: a broker ingestor's
@@ -267,6 +267,12 @@ resolves broker names itself, as [Residual Resolution](./name-resolution.md#resi
 lists, and neither publishes a status, an event or a measurement: the leader always reports a failed
 observation, as `ingestor '<name>' partition observation failure in domain '<domain>': <cause>`.
 
+A WebSocket signaling session borrows its host handle for the handshake. Once `ACCEPT DATA` opens
+delivery, it hands off each accepted frame and waits for delivery before reading the next one. A
+server endpoint delivers it through the route it selected at upgrade and sends any graph
+acknowledgement on the same socket. An outbound connection puts accepted frames in its bounded
+handoff for the ingestor to read once the handshake completes.
+
 Every public method of a handle hands over one service:
 
 | Service | Handle methods | Side | What it is |
@@ -285,6 +291,7 @@ Every public method of a handle hands over one service:
 | `session_retirement` | `session_retirement` | Ingestor | The retirement an instance owes the broker session it resumes, which the cluster committed with the alteration that left the session holding a subscription the replacement does not declare. An MQTT topic ingestor takes it once when it opens, retires the session unless the handle says the host already did, records the retirement through `SessionRetirement` and only then subscribes, as [MQTT session retirement](#mqtt-session-retirement) describes. |
 | `listener` | `listener_bind_addr` | Ingestor | The address a listener of this node binds for the one its client configures. Only the test harness gives a node another address than the configured one; `SYSLOG LISTENER` takes it when it opens and binds it on every resume. |
 | `signaling` | `signaling_protocol::<P>` | Ingestor | The signaling protocol the host compiled for an ingestor that names one, as the shared value its connector reads. |
+| `signaling` | `deliver_data` | WebSocket signaling session | Delivery of one accepted text or binary frame, including any reply the host owes on that socket. |
 
 `PooledClientHost` hands over `dns`, `executor` and `tls_policy`, and `PartitionInspectorHost`
 `executor` and `tls_policy`, through methods of the same names and with the same meaning.
@@ -5665,9 +5672,6 @@ scheduled, so a capped hint reads shorter there.
   what an earlier declaration of that name compiled to. An ingestor's start therefore takes the
   shared protocol only when it was compiled from exactly the plan the start carries, and compiles
   that plan otherwise.
-  The accepted-data callback is currently the crate's own `SignalingDataEmitter` interface. Its
-  host service belongs in the shared connector contract; the signaling module's header names
-  this host-interface ownership violation.
   A registered property plans generated declarations in every wire format and requires their
   conversion to the connector's plan to preserve the complete handshake.
   Registered conversion properties exercise complete messages with explicit scalar presence:
@@ -5938,8 +5942,8 @@ intact. The owner reports the attempt and its duration under `destination:`.
 
 Each entity's vocabulary declaration names its native payload format; codec formats and their
 batch container selection remain with the codec Model. Inspection projects the emitter and codec
-from one registry storage snapshot or schedule publication, so an ALTER cannot combine unrelated
-versions of the policy and container.
+from one registry view of an admitted revision or one schedule publication, so an ALTER cannot
+combine unrelated versions of the policy and container.
 
 Payload preparation uses those same retained children. The host observes codec, HTTP, client IPC
 and prepared row-request content; a native row connector reports its already measured request or

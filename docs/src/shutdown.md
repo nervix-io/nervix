@@ -204,8 +204,8 @@ recovery and may interrupt work in flight.
 
 ### Local Database Failures
 
-A node keeps its Models and the runtime state of its graph nodes in its node database, under its
-data directory, and its consensus replica in the consensus database inside it. The first genuine
+A node keeps the runtime state of its graph nodes in its node database, under its data directory,
+and its consensus replica in the consensus database inside it. The first genuine
 failure of either one takes the immediate exit path, at startup, while serving, while saving and
 while closing: an open or recovery that fails, a read, an iteration over stored values, a write, a
 sync, the sync a database makes as it closes, and the storage engine's own background work, such
@@ -218,8 +218,8 @@ operation and the operating system's cause, without a path or a stored value:
 fatal failure requires immediate process exit: cause=local node database failed to write runtime state: no storage space (os error 28)
 ```
 
-The part is the registry, runtime state, the consensus log, the consensus state machine, consensus
-snapshots, or the database as a whole for an open, a close or background work, which reads
+The part is runtime state, the consensus log, the consensus state machine, consensus snapshots,
+or the database as a whole for an open, a close or background work, which reads
 `local node database failed in background work: ...`. The owner of the failed operation reports
 the failure where the storage engine returns it, before any caller sees the error, and the thread
 that met it waits there until the process exits. So no caller can turn the failure into a warning,
@@ -412,8 +412,9 @@ observability, and console listeners and closes the client connections those lis
 Closing admission ends every session the listeners carry, native gRPC and console alike. Each
 session is told that the server is shutting down: it writes `SessionEnding` with reason
 `ServerShuttingDown` after the replies already queued for its client, and that ending is its last
-frame. The session reads nothing more from its client, so a native session's call ends with status
-`OK` right after the ending, and a console session's WebSocket closes normally right after it.
+frame. The native exchange then ends with gRPC status `OK`, and the console WebSocket closes
+normally. Outstanding commands still need their own outcome. A client reconnects and recovers
+them under their original execution references.
 Ending a session never waits for its client to read anything: the session stops at once, its
 subscriptions stop and release the relays they held, and every request it had not yet admitted is
 cancelled before admission and never begins an effect, so the client can send it again, with the
@@ -1108,7 +1109,10 @@ Nervix retains OpenRaft's leader restoration on restart. Restoring the persisted
 itself establish quorum confirmation: runtime admission still requires the linearizable read to
 confirm its leadership. Under contention, a node can therefore report leadership while its
 execution revision and HTTP intake remain uninstalled until that confirmation succeeds. A final
-leader snapshot alone establishes neither election progress nor runtime readiness.
+leader snapshot alone establishes neither election progress nor runtime readiness. Until that
+confirmation, the restarted node holds no registry view either: it builds one from the admitted
+revision as its first installation, so no graph decision and no read of a graph definition uses
+what the node held before it stopped ([The Registry View](./control-plane.md#the-registry-view)).
 
 A follower requests the moves of its units, and then the release of the cordon those moves set,
 with the `stopping_node_drain` request over the
@@ -1502,7 +1506,7 @@ publication; the replica's assignment token still fences installation if ownersh
 
 Consensus stops Raft and then waits for its storage to reach an idle barrier, which proves every
 earlier durable write has returned and released the store, before its dedicated database handle is
-dropped. The registry and runtime database is released separately after the services that hold its
+dropped. The runtime database is released separately after the services that hold its
 handles. Terminal teardown does not finish until both database locks have been released, whatever
 asked the node to stop: a termination signal, the caller embedding it, a failed listener, a refused
 initialization, or the cluster refusing its join. A node whose start fails after it opened its
@@ -1902,9 +1906,12 @@ committed schedule of a running domain removes it. Until the node has applied a 
 an entity,
 it has no fingerprint for that entity's schema-bound state and does not place that state at all.
 
-Recovery also validates the current representation before decoding its counts. Registry Model
-frames and the dedicated consensus database identify their fixed-width 64-bit count shape;
-unrecognized stored state fails with an instruction to recreate it. Window checkpoints use the
+Recovery also validates the current representation before decoding its counts. The dedicated
+consensus database identifies its fixed-width 64-bit count shape; unrecognized stored state fails
+with an instruction to recreate it. The registry recovers nothing of its own: it holds no graph
+definition until the node has caught up with a majority, and then builds its whole view from the
+admitted revision, domains removed while the node was away included, so an interrupted catch-up
+leaves nothing for the next start to read. Window checkpoints use the
 current runtime-state kind and `NVXWIN64` frame signature. Native decoding of an archived count is
 checked and cannot truncate it to fit the target. Consensus recovery accepts only the records its
 state writer stores, each under its own canonical key and in a state its transitions reach, and
@@ -2004,11 +2011,11 @@ The phase records are the primary signal:
 | `warn` | `repeated termination signal received; abandoning graceful shutdown` |
 
 An interrupted stopping-node drain logs at `info` with the stopping node's `node_id` and the
-original `report`: `stopping-node drain interrupted: <observation>; remaining work can be retried
-at the observed leader`. The typed observation names an unconfirmed lease and its term, a move to
-a known leader, or a move with no leader known yet. A lease refusal says the same leader may still
-lead. The stopping node waits 25 ms and observes the leader again, which may be that same node;
-the diagnostic does not promise a retry after the stopping node's shutdown timeout.
+original `report`. The message is `stopping-node drain interrupted: <observation>; remaining
+work can be retried at the observed leader`. If the observation says the leader could not confirm
+its lease in a given term, the same node may still lead. When the observation reports a move, it
+names the new leader if known. While time remains in the shutdown budget, the stopping node waits
+25 ms and reads the current leader again before retrying the remaining drain.
 
 Other drain decisions and failures are logged beside them: `preserving operator cordon across graceful
 shutdown`, `moving this node's units to other nodes within the shutdown timeout`, `timed out reaching

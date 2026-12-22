@@ -103,7 +103,6 @@ impl Target {
         let store = match parts.next()? {
             "any" => None,
             "engine" => Some(LocalDatabaseStore::Engine),
-            "registry" => Some(LocalDatabaseStore::Registry),
             "runtime_state" => Some(LocalDatabaseStore::RuntimeState),
             "consensus_log" => Some(LocalDatabaseStore::ConsensusLog),
             "consensus_state_machine" => Some(LocalDatabaseStore::ConsensusStateMachine),
@@ -177,36 +176,36 @@ mod tests {
                 operation: LocalDatabaseOperation::Sync,
             })
         );
-        assert_eq!(Target::parse("node:registry"), None);
-        assert_eq!(Target::parse("node:registry:read:again"), None);
-        assert_eq!(Target::parse("disk:registry:read"), None);
+        assert_eq!(Target::parse("node:runtime_state"), None);
+        assert_eq!(Target::parse("node:runtime_state:read:again"), None);
+        assert_eq!(Target::parse("disk:runtime_state:read"), None);
     }
 
     #[test]
     fn an_untriggered_failure_fires_once_for_its_target() {
         let injected = InjectedFailure {
-            target: Target::parse("node:registry:read"),
+            target: Target::parse("node:runtime_state:read"),
             trigger: None,
             fired: AtomicBool::new(false),
         };
         assert!(!injected.take(
             LocalDatabase::Node,
-            LocalDatabaseStore::Registry,
+            LocalDatabaseStore::RuntimeState,
             LocalDatabaseOperation::Write
         ));
         assert!(!injected.take(
             LocalDatabase::Consensus,
-            LocalDatabaseStore::Registry,
+            LocalDatabaseStore::RuntimeState,
             LocalDatabaseOperation::Read
         ));
         assert!(injected.take(
             LocalDatabase::Node,
-            LocalDatabaseStore::Registry,
+            LocalDatabaseStore::RuntimeState,
             LocalDatabaseOperation::Read
         ));
         assert!(!injected.take(
             LocalDatabase::Node,
-            LocalDatabaseStore::Registry,
+            LocalDatabaseStore::RuntimeState,
             LocalDatabaseOperation::Read
         ));
     }

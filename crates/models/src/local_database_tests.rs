@@ -155,7 +155,7 @@ fn an_owner_hears_each_failure_and_holds_only_a_failed_operation() {
 fn an_unowned_database_keeps_its_failures_with_the_caller() {
     let failures = LocalDatabaseFailures::unowned(LocalDatabase::Node);
     failures.stop(
-        LocalDatabaseStore::Registry,
+        LocalDatabaseStore::RuntimeState,
         LocalDatabaseOperation::Read,
         LocalDatabaseFault::Engine,
     );

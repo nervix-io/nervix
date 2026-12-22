@@ -25,7 +25,7 @@ use nervix_primitives::sync::StdArc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display)]
 #[strum(serialize_all = "snake_case")]
 pub enum LocalDatabase {
-    /// The node database: the registry's Models and the runtime state of graph nodes.
+    /// The node database: the runtime state of graph nodes.
     Node,
     /// The consensus database: this node's Raft log, vote, state machine and snapshots.
     Consensus,
@@ -37,8 +37,6 @@ pub enum LocalDatabaseStore {
     /// The database as a whole: opening and recovering it, closing it, and the storage engine's
     /// own background work.
     Engine,
-    /// The registry's stored Models.
-    Registry,
     /// The runtime state graph nodes checkpoint, replicate, back up and restore.
     RuntimeState,
     /// The consensus log, with the vote and the log positions kept beside it.
@@ -53,7 +51,6 @@ impl LocalDatabaseStore {
     fn phrase(self) -> &'static str {
         match self {
             Self::Engine => "the database",
-            Self::Registry => "the registry",
             Self::RuntimeState => "runtime state",
             Self::ConsensusLog => "the consensus log",
             Self::ConsensusStateMachine => "the consensus state machine",

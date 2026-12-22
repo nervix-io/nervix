@@ -1,8 +1,8 @@
 @shutdown_qualification
 Feature: A node stops at once when one of its local databases cannot read, write or sync
 
-  A node keeps its Models, the runtime state of its graph nodes and its consensus replica in two
-  local databases. When one of them fails to read, write or sync, what the disk holds is uncertain,
+  A node keeps the runtime state of its graph nodes and its consensus replica in two local
+  databases. When one of them fails to read, write or sync, what the disk holds is uncertain,
   so the node saves, drains and hands off nothing more: the process exits with status 1 at once,
   names the failed database, store and operation, and its next start recovers from what really
   reached the disk. Its peers carry on through their ordinary liveness.
@@ -14,34 +14,9 @@ Feature: A node stops at once when one of its local databases cannot read, write
 
     Examples:
       | operation               | cause                                                |
-      | node:registry:open      | local node database failed to open the registry      |
       | node:runtime_state:open | local node database failed to open runtime state     |
       | node:runtime_state:read | local node database failed to read runtime state     |
       | consensus:engine:open   | local consensus database failed to open the database |
-
-  Scenario: A follower whose node database fails a write leaves the cluster serving
-    Given a 3 node process cluster can fail local database operation "node:registry:write"
-    And a follower of the server process cluster is saved as placeholder "failed"
-    And the server process cluster is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      """
-    When the next armed local database operation of process node "{{failed}}" fails
-    And these Plexus commands are executed on the server process cluster
-      """
-      CREATE SCHEMA written ( seq I64 );
-      """
-    Then process node "{{failed}}" exits with failure within "20s" after the database trigger
-    And the process log of node "{{failed}}" contains "fatal failure requires immediate process exit: cause=local node database failed to write the registry"
-    And the process log of node "{{failed}}" does not contain "shutdown save phase"
-    When these Plexus commands are executed on the server process cluster
-      """
-      CREATE SCHEMA served ( seq I64 );
-      """
-    Then the server process cluster has schema "served"
-    When server process node "{{failed}}" restarts from its existing database
-    Then the server process cluster has schema "written"
-    And the server process cluster has schema "served"
 
   Scenario Outline: A failed checkpoint sync stops the node and leaves the saved row uncertain
     Given a <nodes> node process cluster snapshots runtime state every "1s" and can fail local database operation "node:runtime_state:sync"
@@ -144,10 +119,22 @@ Feature: A node stops at once when one of its local databases cannot read, write
     Then the server process cluster has schema "committed"
 
   Scenario: A read that finds nothing is an answer, not a failure
+    # A fresh node reads keys its databases do not hold yet: its consensus vote and log, the
+    # runtime state's storage format, and the last checkpoint of the relay that starts.
     Given a 1 node process cluster uses the fatal shutdown default
     And the server process cluster is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY saved_events SCHEMA event UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge database-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT event_input ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR receive_event FROM event_input MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO saved_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      START;
       """
     Then the server process cluster has no schema "absent"
     When these Plexus commands are executed on the server process cluster

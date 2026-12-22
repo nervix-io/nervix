@@ -21,7 +21,7 @@ fn a_genuine_failure_is_reported_with_its_store_and_operation() {
     let recorded = RecordedFailures::new();
     let failures = recorded.handle(LocalDatabase::Node);
     let runtime_state = StoreFailures::new(failures.clone(), LocalDatabaseStore::RuntimeState);
-    let registry = StoreFailures::new(failures, LocalDatabaseStore::Registry);
+    let engine = StoreFailures::new(failures, LocalDatabaseStore::Engine);
 
     let failed: fjall::Result<()> =
         Err(fjall::Error::Io(io::Error::from_raw_os_error(libc::ENOSPC)));
@@ -33,7 +33,7 @@ fn a_genuine_failure_is_reported_with_its_store_and_operation() {
     let refused: fjall::Result<()> = Err(fjall::Error::Poisoned);
     assert!(
         refused
-            .stop_on_failure(&registry, LocalDatabaseOperation::Sync)
+            .stop_on_failure(&engine, LocalDatabaseOperation::Close)
             .is_err()
     );
 
@@ -51,8 +51,8 @@ fn a_genuine_failure_is_reported_with_its_store_and_operation() {
             },
             LocalDatabaseFailure {
                 database: LocalDatabase::Node,
-                store: LocalDatabaseStore::Registry,
-                operation: LocalDatabaseOperation::Sync,
+                store: LocalDatabaseStore::Engine,
+                operation: LocalDatabaseOperation::Close,
                 fault: LocalDatabaseFault::Engine,
             },
         ]
@@ -62,9 +62,10 @@ fn a_genuine_failure_is_reported_with_its_store_and_operation() {
 #[test]
 fn a_deleted_keyspace_or_a_held_lock_stays_the_callers_outcome() {
     let recorded = RecordedFailures::new();
-    let failures = recorded.handle(LocalDatabase::Node);
-    let runtime_state = StoreFailures::new(failures.clone(), LocalDatabaseStore::RuntimeState);
-    let registry = StoreFailures::new(failures, LocalDatabaseStore::Registry);
+    let runtime_state = StoreFailures::new(
+        recorded.handle(LocalDatabase::Node),
+        LocalDatabaseStore::RuntimeState,
+    );
 
     for outcome in [fjall::Error::KeyspaceDeleted, fjall::Error::Locked] {
         let result: fjall::Result<()> = Err(outcome);
@@ -76,7 +77,7 @@ fn a_deleted_keyspace_or_a_held_lock_stays_the_callers_outcome() {
     }
     let read: fjall::Result<Option<u8>> = Ok(None);
     assert_eq!(
-        read.stop_on_failure(&registry, LocalDatabaseOperation::Read)
+        read.stop_on_failure(&runtime_state, LocalDatabaseOperation::Read)
             .assured("an absent value is an ordinary read"),
         None
     );

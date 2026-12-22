@@ -158,6 +158,13 @@ impl ConfiguredFaultInjection {
     /// A node built without the test harness never holds a health round.
     pub(crate) async fn hold_health_round_if_armed(&self, _node: &nervix_models::ClusterNodeName) {}
 
+    /// A node built without the test harness never holds a registry view build.
+    pub(crate) async fn pause_registry_view_build_if_armed(
+        &self,
+        _node: &nervix_models::ClusterNodeName,
+    ) {
+    }
+
     /// A node built without the test harness composes every health round from the whole of what its
     /// gossip knows.
     pub(crate) fn withhold_gossip_peers<Node>(
