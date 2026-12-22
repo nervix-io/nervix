@@ -4729,6 +4729,14 @@ A few soak entries need explanation:
   They join soak shards 4 and 7, the lightest, with 12 minutes each. On a developer worker, runs
   against the image of the base revision took under six minutes, the verifier self-check included.
   The first runs on the CI worker against the image of the fix measure them again.
+- **`state-defaults`.** The chaos reproduction of [Conversions
+  04](https://app.clickup.com/t/1k5v1m78hhd), so a materialized-state default that `CREATE` accepts
+  and the run time then refuses cannot return unnoticed. It joins shard 1 with 8 minutes. On a
+  developer worker shared with other builds, five runs against the image of the fix took between two
+  and a half and just over four minutes without the verifier self-check, which a suite runs once for
+  every entry. The run against the image of the base revision took just over five, about three and a
+  half of them the wait for sources that never settle there, so the budget holds either image. The
+  first runs on the CI worker against the image of the fix measure it again.
 - **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20
