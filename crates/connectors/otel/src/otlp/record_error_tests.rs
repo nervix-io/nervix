@@ -9,7 +9,7 @@ use arrow_array::{
 };
 use nervix_models::{FieldPath, MessageErrorOperation, RejectedErrorClass};
 
-use super::{tests::description, *};
+use super::{failure_report_tests::description, *};
 
 const POSITION: EmitterRecordPosition = EmitterRecordPosition {
     batch_index: 3,

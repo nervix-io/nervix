@@ -20,9 +20,9 @@ use tonic::{
 use tonic_types::StatusExt as _;
 
 use super::{
+    failure_report_tests::description,
     grpc_response::CollectorStatus,
     refusal::{OtlpAnswerError, OtlpStatus},
-    tests::description,
     transport::{HttpAnswerError, OtelExportError},
     *,
 };
@@ -802,7 +802,8 @@ async fn publish_sends_each_prepared_request_unchanged_over_http_and_answers_for
     assert!(
         matches!(
             failure.downcast_ref::<OtlpAnswerError>(),
-            Some(OtlpAnswerError::HttpRetry { status }) if *status == StatusCode::SERVICE_UNAVAILABLE
+            Some(OtlpAnswerError::HttpRetry { status })
+                if *status == StatusCode::SERVICE_UNAVAILABLE
         ),
         "{failure:?}"
     );
