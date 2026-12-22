@@ -628,9 +628,9 @@ operator `PAUSE` or `RESUME` statement.
   drain before commit.
   Other domain traffic continues. A processor topology change then swaps only the affected node
   tasks and hands pending materialized-state work to their replacements. Deduplicator key changes
-  also purge the old keyspace before the replacement starts; reorderer ordering changes flush the
-  old ordering buffers before swapping. Relay materialized-state changes update membership in
-  place. Emitter source-predicate, emitter, publishing-mode (including any confirmation window,
+  also purge the old keyspace before the replacement starts; a reorderer key change releases the
+  rows each branch holds, in the order of the key that admitted them, as the old task hands over.
+  Relay materialized-state changes update membership in place. Emitter source-predicate, emitter, publishing-mode (including any confirmation window,
   timeout, or retry-policy variable), client, codec, envelope, construction, input-collection,
   attachment and error arm changes drain and replace only the affected emitter
   task, whether `SET TO` restates the destination or an operation changes one part of it in place.
@@ -1331,6 +1331,16 @@ reaches a participant after its coordinator gave the move up, or that never drai
 The drain reading that finds the participant drained freezes its state for capture and takes the hold
 up, and from then on no deadline ends it. A participant lets only the node it sees leading engage or
 take up such a hold, because only the leader coordinates planned moves.
+
+A leader asks for a hold as soon as it leads, and a participant can learn of that election later. The
+participant therefore keeps the engagement waiting until it sees the asking node leading, and refuses
+it only once the preparation deadline it carries has passed. A coordinator whose leadership ends
+while it still engages participants gives the move up at once, which ends the requests that wait for
+it. The destination of that move may still keep the hold its predecessor's move took up over the
+same unit, until the new leader's reconciliation ends it. The destination waits for that end too, and
+does not refuse the new preparation for it. An operator's `RELOCATE` that a new leader runs again
+after an election therefore does not fail because one node heard of the election last, or caught up
+with it last.
 
 A hold ends in one of two ways:
 

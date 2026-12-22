@@ -296,9 +296,26 @@ pub struct ModelChangeAspects {
     dynamic_updates: Vec<DynamicModelUpdate>,
 }
 
+impl ModelChangeAspect {
+    /// True for a change of a processor's named key, a deduplicator's keyspace or a reorderer's
+    /// ordering, which may name another key schema.
+    pub const fn replaces_processor_key(self) -> bool {
+        matches!(self, Self::DeduplicatorKeyspace | Self::ReordererOrdering)
+    }
+}
+
 impl ModelChangeAspects {
     pub fn aspects(&self) -> &[ModelChangeAspect] {
         &self.aspects
+    }
+
+    /// True when the change set replaces a processor's named key. The fields of the key schema it
+    /// names join the processor's schema fingerprint, so the entity swap that replaces the key
+    /// replaces the fingerprint with it.
+    pub fn replaces_processor_key(&self) -> bool {
+        self.aspects
+            .iter()
+            .any(|aspect| aspect.replaces_processor_key())
     }
 
     pub fn dynamic_updates(&self) -> &[DynamicModelUpdate] {
@@ -1570,7 +1587,11 @@ mod tests {
                 },
             )]),
             parametrized_by: NodeParametrization::unparametrized(),
-            order_by: vec![crate::Expression::Literal(Literal::I64(1))],
+            order_by: crate::ProcessorKey {
+                schema: named("order_key"),
+                inherit: Some(crate::Inheritance::All),
+                assignments: Vec::new(),
+            },
             max_time: "10m".to_string(),
             mode: AckMode::Attached,
             filter_where: None,
@@ -1974,13 +1995,23 @@ mod tests {
         );
 
         let mut ordering = base;
-        ordering.order_by = vec![crate::Expression::Literal(Literal::I64(2))];
+        ordering.order_by.schema = named("another_order_key");
         assert_single_aspect(
             Model::Reorderer(reorderer()),
-            Model::Reorderer(ordering),
+            Model::Reorderer(ordering.clone()),
             ModelChangeAspect::ReordererOrdering,
             QuiesceLevel::EntityPause,
         );
+        // A key on another schema replaces the processor's fingerprint with its key, while a
+        // holding time change keeps both.
+        assert!(
+            Model::Reorderer(reorderer())
+                .change_aspects_against(&Model::Reorderer(ordering))
+                .replaces_processor_key()
+        );
+        assert!(ModelChangeAspect::DeduplicatorKeyspace.replaces_processor_key());
+        assert!(!ModelChangeAspect::ReordererMaxTime.replaces_processor_key());
+        assert!(!ModelChangeAspect::DeduplicatorMaxTime.replaces_processor_key());
     }
 
     #[test]

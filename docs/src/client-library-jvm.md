@@ -198,6 +198,16 @@ use `Long.toUnsignedString` when displaying them.
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:inspection}}
 ```
 
+A reorderer's `pending` table ends with the key each held row is ordered by, in columns of scope
+`InspectionColumnScope.ORDERING_KEY`. Their `displayName()` is `ordering_key.<field>`, and each
+keeps its key schema's field name even when the held row has a field of the same name, which stays
+`state.<field>`. A `WHERE` condition reads them the same way. See
+[Inspect Held Rows](processors.md#inspect-held-rows).
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:ordering_key}}
+```
+
 
 ## Complete A Statement
 

@@ -87,8 +87,17 @@ filesystem never stalls a reactor thread, and then builds Hickory's resolver on 
 runtime. The read is one of the declared owners of the blocking pool outside the bounded executor,
 because the Rust client and the CLI load the same resolver without an executor; see
 [Blocking work outside the executor](./execution-primitives.md#blocking-work-outside-the-executor).
-Neither file is read again: a changed resolver configuration or hosts file takes effect when the
-node next starts.
+A node reads both files again only when SIGHUP asks it to [reload its
+files](./node-settings.md#reloading-node-files). The reload reads them with the same grammar and
+settings, the explicit `--dns-name-server` list included, and builds the resolver they configure
+without changing the one in use; once every file of the reload passed its check, the new
+configuration is published. Every clone of the resolver, the ones the node handed to its ingestors,
+emitters, interconnect and trace export included, resolves through it from its next lookup on, and a
+lookup already under way finishes with the configuration it began with. The concurrency bound and
+the hook budget are the node's settings, not the files', so a reload keeps them. Files that hold
+what the resolver uses already change nothing and keep its answer cache; a changed configuration
+starts with an empty cache. A reload that cannot read or build the configuration refuses the whole
+reload, with one of the causes below, and the node keeps resolving as before.
 
 Clones of the resolver share its configuration, hosts snapshot, answer cache and concurrency bound.
 The node hands one clone to the runtime, which hands it to every ingestor and emitter that

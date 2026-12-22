@@ -113,6 +113,12 @@ pub(super) enum CommandPausePoint {
     MaterializedRowRelease(DomainNodeRef),
     MaterializedRowTake(DomainNodeRef),
     MaterializedCheckpointSeal(DomainNodeRef),
+    /// A participant holding a coordinator's request for the hold of a planned move, before it
+    /// judges whether that coordinator leads.
+    PlannedMoveHoldRequest {
+        domain: DomainName,
+        participant: ClusterNodeName,
+    },
     OwnershipHandoffCommit(DomainName),
     OwnershipHandoffActivation(DomainName),
     OwnershipHandoffRelease(DomainName),

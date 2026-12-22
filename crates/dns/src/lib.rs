@@ -3,9 +3,10 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** One node's resolver: reading the resolver configuration and hosts file it is given,
-//!   the answer cache and its TTL bounds, the bound on concurrent lookups, the typed outcome of
-//!   every lookup, and the hooks that hand the resolver to the client libraries a node connects
-//!   with.
+//!   reading them again for a node file reload and publishing what they configure to every holder
+//!   of the resolver, the answer cache and its TTL bounds, the bound on concurrent lookups, the
+//!   typed outcome of every lookup, and the hooks that hand the resolver to the client libraries a
+//!   node connects with.
 //! - **Depends on.** Hickory's Tokio resolver, the `resolv.conf` grammar, and the DNS hooks of the
 //!   client libraries the node's connections are made with: both Reqwest versions, `hyper-util`'s
 //!   connector, and Smithy's HTTP client.
@@ -29,6 +30,17 @@
 //! exist or has no address, in a cache of 4,096 entries. An expired answer is looked up again on the
 //! next resolution. The host configuration's `timeout` and `attempts` bound each query to one name
 //! server; the caller's budget bounds the lookup as a whole.
+//!
+//! # Reloads
+//!
+//! A node file reload reads both files again with the same grammar and settings, and builds the
+//! resolver they configure without changing the one in use. Once every file of the reload passed
+//! its check, the new configuration is published: every clone of the resolver, the client-library
+//! hooks included, resolves through it from its next lookup on, while a lookup already under way
+//! finishes with the configuration it started with. The bound on concurrent lookups and the hook
+//! budget are the node's settings, not the files', so a reload keeps them. Files that hold what
+//! the resolver uses already change nothing, and keep its answer cache; a changed configuration
+//! starts with an empty cache.
 //!
 //! # Client library hooks
 //!
@@ -66,7 +78,11 @@ use indexmap::IndexSet;
 use meticulous::ResultExt as _;
 use nervix_primitives::sync::Arc;
 #[cfg(not(feature = "turmoil"))]
-use nervix_primitives::{sync::Semaphore, time::timeout};
+use nervix_primitives::{
+    publication::ArcSwap,
+    sync::{Semaphore, StdArc},
+    time::timeout,
+};
 
 mod configuration;
 mod dial;
@@ -86,23 +102,81 @@ pub use lookup::{DnsLookupError, DnsLookupFailure, DnsLookupReport};
 pub use settings::*;
 
 #[cfg(not(feature = "turmoil"))]
-use crate::{configuration::LoadedConfiguration, hosts::HostsTable};
+use crate::{
+    configuration::{ConfigurationFiles, LoadedConfiguration},
+    hosts::HostsTable,
+};
 
 /// One node's resolver. Clones share the configuration, the hosts file, the answer cache, and the
-/// concurrency bound; the resolver's background tasks end when the last clone is dropped.
+/// concurrency bound, and every clone resolves through the configuration a reload published last;
+/// the resolver's background tasks end when the last clone is dropped.
 #[derive(Clone)]
 pub struct DnsResolver {
     inner: Arc<ResolverState>,
 }
 
 struct ResolverState {
+    /// What the files configure now. A lookup loads it once and finishes with what it loaded.
     #[cfg(not(feature = "turmoil"))]
-    dns: TokioResolver,
+    configured: ArcSwap<Configured>,
+    /// Where the files are, and the settings they are read under, for a reload.
     #[cfg(not(feature = "turmoil"))]
-    hosts: HostsTable,
+    configuration: DnsConfiguration,
+    #[cfg(not(feature = "turmoil"))]
+    settings: DnsSettings,
     #[cfg(not(feature = "turmoil"))]
     lookups: Semaphore,
     hook_budget: Duration,
+}
+
+/// The resolver and hosts table one read of the files configures.
+#[cfg(not(feature = "turmoil"))]
+struct Configured {
+    dns: TokioResolver,
+    hosts: HostsTable,
+    files: ConfigurationFiles,
+}
+
+#[cfg(not(feature = "turmoil"))]
+impl Configured {
+    /// Builds the resolver `loaded` configures.
+    fn build(loaded: LoadedConfiguration) -> Result<Self, Report<DnsConfigurationError>> {
+        let LoadedConfiguration {
+            resolver,
+            options,
+            hosts,
+            files,
+        } = loaded;
+        let mut builder =
+            TokioResolver::builder_with_config(resolver, TokioRuntimeProvider::default());
+        *builder.options_mut() = options;
+        let dns = builder
+            .build()
+            .map_err(|error| Report::new(DnsConfigurationError::Build).attach_printable(error))?;
+        Ok(Self { dns, hosts, files })
+    }
+}
+
+/// What a reload's check found in the resolver's files: the configuration they build, or nothing
+/// when they hold what the resolver uses already.
+pub struct PreparedResolution {
+    #[cfg(not(feature = "turmoil"))]
+    replacement: Option<Configured>,
+}
+
+/// Reads `configuration` under `settings` on the blocking pool, so a slow filesystem never stalls
+/// the caller's reactor.
+#[cfg(not(feature = "turmoil"))]
+async fn read_configuration(
+    configuration: DnsConfiguration,
+    settings: DnsSettings,
+) -> Result<LoadedConfiguration, Report<DnsConfigurationError>> {
+    let reading =
+        nervix_primitives::task::spawn_blocking(move || configuration.read(settings)).await;
+    match reading {
+        Ok(loaded) => loaded,
+        Err(error) => Err(Report::new(DnsConfigurationError::Interrupted).attach_printable(error)),
+    }
 }
 
 impl DnsResolver {
@@ -113,42 +187,66 @@ impl DnsResolver {
 
     /// Read `configuration` and construct the resolver under the caller's resolved `settings`.
     ///
-    /// The configuration and hosts files are read once, on the blocking pool, so a slow filesystem
-    /// never stalls the caller's reactor. Neither file is read again: a changed file takes effect
-    /// when the node next starts.
+    /// The configuration and hosts files are read on the blocking pool, so a slow filesystem never
+    /// stalls the caller's reactor. They are read again only by a node file reload.
     #[cfg(not(feature = "turmoil"))]
     pub async fn load(
         configuration: DnsConfiguration,
         settings: DnsSettings,
     ) -> Result<Self, Report<DnsConfigurationError>> {
-        let reading =
-            nervix_primitives::task::spawn_blocking(move || configuration.read(settings)).await;
-        let loaded = match reading {
-            Ok(loaded) => loaded?,
-            Err(error) => {
-                return Err(Report::new(DnsConfigurationError::Interrupted).attach_printable(error));
-            }
-        };
-        let LoadedConfiguration {
-            resolver,
-            options,
-            hosts,
-            settings,
-        } = loaded;
-        let mut builder =
-            TokioResolver::builder_with_config(resolver, TokioRuntimeProvider::default());
-        *builder.options_mut() = options;
-        let dns = builder
-            .build()
-            .map_err(|error| Report::new(DnsConfigurationError::Build).attach_printable(error))?;
+        let loaded = read_configuration(configuration.clone(), settings).await?;
+        let configured = Configured::build(loaded)?;
         Ok(Self {
             inner: Arc::new(ResolverState {
-                dns,
-                hosts,
+                configured: ArcSwap::from_pointee(configured),
+                configuration,
+                settings,
                 lookups: Semaphore::new(*settings.concurrent_lookups.value()),
                 hook_budget: *settings.hook_lookup_budget.value(),
             }),
         })
+    }
+
+    /// Reads both files again and builds the resolver they configure, or finds that they hold what
+    /// the resolver uses already. Changes nothing a lookup sees.
+    #[cfg(not(feature = "turmoil"))]
+    pub async fn prepare_reload(
+        &self,
+    ) -> Result<PreparedResolution, Report<DnsConfigurationError>> {
+        let loaded =
+            read_configuration(self.inner.configuration.clone(), self.inner.settings).await?;
+        if loaded.files == self.inner.configured.load().files {
+            return Ok(PreparedResolution { replacement: None });
+        }
+        let configured = Configured::build(loaded)?;
+        Ok(PreparedResolution {
+            replacement: Some(configured),
+        })
+    }
+
+    /// Publishes a checked configuration for every later lookup of every clone, and returns whether
+    /// it changed the configuration. Cannot fail.
+    #[cfg(not(feature = "turmoil"))]
+    pub fn apply_reload(&self, prepared: PreparedResolution) -> bool {
+        let Some(configured) = prepared.replacement else {
+            return false;
+        };
+        self.inner.configured.store(StdArc::new(configured));
+        true
+    }
+
+    /// The simulation provides every host's resolver configuration, so there is nothing to read.
+    #[cfg(feature = "turmoil")]
+    pub async fn prepare_reload(
+        &self,
+    ) -> Result<PreparedResolution, Report<DnsConfigurationError>> {
+        Ok(PreparedResolution {})
+    }
+
+    /// The simulation provides every host's resolver configuration, so nothing changes.
+    #[cfg(feature = "turmoil")]
+    pub fn apply_reload(&self, _prepared: PreparedResolution) -> bool {
+        false
     }
 
     /// The simulation provides the resolver configuration for every simulated host.
@@ -218,13 +316,14 @@ impl DnsResolver {
                 return Err(Report::new(failure).attach_printable(error));
             }
         };
-        if let Some(addresses) = self.inner.hosts.addresses(&name) {
+        let configured = self.inner.configured.load_full();
+        if let Some(addresses) = configured.hosts.addresses(&name) {
             return Ok(addresses);
         }
         let Ok(queried) = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
-            timeout(budget, self.query(name))
+            timeout(budget, self.query(&configured, name))
         )
         .await
         else {
@@ -268,16 +367,20 @@ impl DnsResolver {
         Ok(addresses)
     }
 
-    /// Ask the name servers for `name` once a lookup slot is free.
+    /// Ask the name servers `configured` names for `name` once a lookup slot is free.
     #[cfg(not(feature = "turmoil"))]
-    async fn query(&self, name: Name) -> Result<IndexSet<IpAddr>, NetError> {
+    async fn query(
+        &self,
+        configured: &Configured,
+        name: Name,
+    ) -> Result<IndexSet<IpAddr>, NetError> {
         let _slot = self
             .inner
             .lookups
             .acquire()
             .await
             .assured("the resolver never closes its lookup semaphore");
-        let lookup = self.inner.dns.lookup_ip(name).await?;
+        let lookup = configured.dns.lookup_ip(name).await?;
         let mut addresses = IndexSet::new();
         for ip in lookup.iter() {
             addresses.insert(ip);
