@@ -574,6 +574,9 @@ impl Application {
                 }
             },
         );
+        // Every file the node owns runs its storage operations through this one handle, so a fault
+        // of the node's own storage reaches the node's fatal decision from any owner.
+        let node_files = shutdown_coordinator.node_files();
         let runtime = {
             let mapping_input = Runtime::with_environment(
                 RuntimeEnvironment {
@@ -584,6 +587,7 @@ impl Application {
                     restore_staging_max_bytes,
                     fault_injection: fault_injection.clone(),
                     temp_dir: temp_dir.clone(),
+                    node_files: node_files.clone(),
                     listener_accept_retry_delay: settings.listeners.accept_retry_delay,
                 },
                 runtime_settings,
@@ -600,10 +604,11 @@ impl Application {
             }
         }?;
         let resource_store = StdArc::new({
-            let mapping_input = ResourceStore::open_with_limits(
+            let mapping_input = ResourceStore::open_for_node(
                 db_path.join("resources"),
                 runtime.executor().clone(),
                 resource_store_limits,
+                node_files.clone(),
             );
             match mapping_input {
                 Ok(mapped_value) => Ok(mapped_value),
@@ -979,6 +984,21 @@ impl Application {
             shutdown_coordinator.clone(),
         );
         background_tasks.push(nervix_primitives::task::spawn(file_reload.serve()));
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        if std::env::var_os("NERVIX_TEST_NODE_FILE_FAULT_TRIGGER").is_some() {
+            let test_shutdown = shutdown.clone();
+            let node_files = node_files.clone();
+            background_tasks.push(nervix_primitives::task::spawn(async move {
+                nervix_primitives::select! {
+                    biased;
+                    _ = test_shutdown.cancelled() => {},
+                    () = fatal_shutdown_testing::fail_node_files_when_asked(node_files) => {},
+                }
+            }));
+        }
         #[cfg(all(
             feature = "testing",
             not(any(feature = "shuttle", feature = "turmoil"))

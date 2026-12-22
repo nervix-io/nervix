@@ -459,8 +459,8 @@ impl SessionServiceImpl {
         let reader_artifact = artifact.clone();
         let read = executor
             .run_blocking(description, move |charge, cancellation| {
-                let file = std::fs::File::open(reader_artifact.path())
-                    .map_err(Report::new)
+                let file = reader_artifact
+                    .open_at(0)
                     .change_context(ArchiveReadError::Read)?;
                 let contents = read_archive_contents(CancellableRead {
                     inner: BufReader::new(file),

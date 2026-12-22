@@ -227,6 +227,38 @@ impl ServerProcessCluster {
         self.member(node)?.trigger_fatal_service_exit(service)
     }
 
+    pub(crate) fn fail_next_node_file(
+        &self,
+        node: &str,
+        file: &str,
+        operation: &str,
+    ) -> io::Result<()> {
+        self.member(node)?.fail_next_node_file(file, operation)
+    }
+
+    pub(crate) fn resource_store_root(&self, node: &str) -> io::Result<std::path::PathBuf> {
+        Ok(self.member(node)?.resource_store_root())
+    }
+
+    pub(crate) fn is_running(&mut self, node: &str) -> io::Result<bool> {
+        self.member_mut(node)?.is_running()
+    }
+
+    /// Runs Plexus through a session on `node` itself, whose answer may describe that node only.
+    pub(crate) async fn run_commands_on(
+        &self,
+        node: &str,
+        domain: &str,
+        commands: &str,
+    ) -> io::Result<String> {
+        self.member(node)?.run_commands(domain, commands).await
+    }
+
+    /// The gRPC endpoint of the node that leads now.
+    pub(crate) async fn leader_grpc_uri(&self) -> io::Result<String> {
+        Ok(self.leader().await?.grpc_uri())
+    }
+
     pub(crate) async fn wait_for_log(&mut self, node: &str, fragment: &str) -> io::Result<()> {
         self.member_mut(node)?.wait_for_log(fragment).await
     }
