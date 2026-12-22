@@ -101,7 +101,19 @@ replica_loss_fixture() {
         >"$(replica_loss_fixture_file "${source}" "${burst}")"
 }
 
-# Produces BURST to both sources.
+# Produces BURST, the INDEX-th one, to SOURCE.
+replica_loss_produce_to() {
+    local source="$1"
+    local burst="$2"
+    local index="$3"
+    replica_loss_fixture "${source}" "${burst}" "${index}" || return 1
+    burst_load_produce "$(replica_loss_load_name "${source}")" \
+        "$(replica_loss_input_topic "${source}")" "$(replica_loss_fixture_file "${source}" "${burst}")"
+}
+
+# Produces BURST to both sources at the same time, so each has records under way when the processor
+# first misses the lost copy. The first burst goes to one source after the other, because it declares
+# the source's load in the manifest, which takes one writer at a time.
 replica_loss_produce() {
     local burst="$1"
     local index
@@ -109,12 +121,25 @@ replica_loss_produce() {
         [[ "${replica_loss_bursts[index]}" != "${burst}" ]] || break
     done
     local source
-    for source in "${replica_loss_sources[@]}"; do
-        replica_loss_fixture "${source}" "${burst}" "${index}"
-        burst_load_produce "$(replica_loss_load_name "${source}")" \
-            "$(replica_loss_input_topic "${source}")" "$(replica_loss_fixture_file "${source}" "${burst}")" \
-            || replica_loss_fail controller "the ${burst} burst of the ${source} source was not produced"
-    done
+    local failed=()
+    if ((index == 0)); then
+        for source in "${replica_loss_sources[@]}"; do
+            replica_loss_produce_to "${source}" "${burst}" "${index}" || failed+=("${source}")
+        done
+    else
+        local -A producers=()
+        for source in "${replica_loss_sources[@]}"; do
+            replica_loss_produce_to "${source}" "${burst}" "${index}" &
+            producers["${source}"]=$!
+        done
+        for source in "${replica_loss_sources[@]}"; do
+            wait "${producers["${source}"]}" || failed+=("${source}")
+        done
+    fi
+    if ((${#failed[@]} > 0)); then
+        replica_loss_fail controller "the ${burst} burst was not produced to: ${failed[*]}"
+        return 1
+    fi
     replica_loss_produced=$((replica_loss_produced + replica_loss_burst_records * ${#replica_loss_branches[@]}))
 }
 

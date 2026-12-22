@@ -503,7 +503,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
 | `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
-| `just test-chaos-wasm-replica-loss` | The option rules of [wasm-replica-loss](#wasm-replica-loss), its record generator, what it reads from a placement answer and from its bursts, and its verdict on an exact ledger, records whose count was taken back, records read again, a record counted twice, records and a whole branch that never arrived, and records that waited for the lost replica |
+| `just test-chaos-wasm-replica-loss` | The option rules of [wasm-replica-loss](#wasm-replica-loss), its record generator, how it sends a burst to both sources, what it reads from a placement answer and from its bursts, and its verdict on an exact ledger, records whose count was taken back, records read again, a record counted twice, records and a whole branch that never arrived, and records that waited for the lost replica |
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
@@ -3937,8 +3937,8 @@ replica puts the copy on the last. `DESCRIBE` must show both before the first re
 1. A first burst gives every branch a count, and five seconds let the replica take it.
 2. The node that holds only the copy is [killed](#process-faults), and stays down for at least 45
    seconds.
-3. Two bursts follow while it is down. The first meets the lost copy, and the second arrives while a
-   step that waits for that copy still waits.
+3. Two bursts follow while it is down, each sent to both sources at the same time. The first meets
+   the lost copy, and the second arrives while a step that waits for that copy still waits.
 4. The cluster takes the lost node out of the processor's placement and has nothing to put there.
 5. The node starts again, a last burst arrives, and the run waits ten seconds for a late repetition.
 
@@ -3960,7 +3960,8 @@ them from the output in the order the output holds it:
 accepted records, the output with each record's count and publication time, the counter evidence and
 the verdict. It also keeps what `SHOW WASM PROCESSOR ... STATE` answered before, during and after the
 loss, as evidence that no verdict judges. `just test-chaos-wasm-replica-loss` checks the option
-rules, the record generator, the scenario's own readers and the verdict without Docker.
+rules, the record generator, how a burst is sent, the scenario's own readers and the verdict without
+Docker.
 
 ### Relocated Chain
 

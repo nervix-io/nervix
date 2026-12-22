@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Self-test of the wasm-replica-loss scenario: its option checks, its record generator, what it reads
-# from a placement answer and from its bursts, and its strict verdict over synthetic ledgers. Every
-# check runs without Docker or a product image.
+# Self-test of the wasm-replica-loss scenario: its option checks, its record generator, how it sends a
+# burst, what it reads from a placement answer and from its bursts, and its strict verdict over
+# synthetic ledgers. Every check runs without Docker or a product image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -75,6 +75,43 @@ jq -e -s --argjson records "$((replica_loss_burst_records * ${#replica_loss_burs
 ' "${case_dir}/accepted.ndjson" >/dev/null || fail 'the bursts do not continue the sequence of each branch'
 jq -e -s 'length == (map(.event_id) | unique | length)' "${case_dir}/accepted.ndjson" >/dev/null \
     || fail 'two records share an event id'
+
+# --- Sending a burst -------------------------------------------------------------------------------
+
+scenario=wasm-replica-loss
+# Stands in for a producer. The first burst of a source has the manifest to itself, so no other
+# producer may be under way. Every later burst ends only once both sources' producers are.
+burst_load_produce() {
+    local burst="${3##*-}"
+    local under_way="${tmp_dir}/under-way-${burst%.ndjson}"
+    mkdir -p "${under_way}/$1"
+    local producers attempt
+    for attempt in {1..100}; do
+        producers=("${under_way}"/*)
+        if [[ "${burst}" == before.ndjson ]]; then
+            rmdir "${under_way}/$1"
+            ((${#producers[@]} == 1))
+            return
+        fi
+        ((${#producers[@]} < 2)) || return 0
+        sleep 0.1
+    done
+    printf 'no other producer joined %s after %s looks\n' "$1" "${attempt}" >&2
+    return 1
+}
+for burst in "${replica_loss_bursts[@]}"; do
+    replica_loss_produce "${burst}" || fail "the ${burst} burst did not go to both sources the way its place asks"
+done
+((replica_loss_produced == ${#replica_loss_bursts[@]} * ${#replica_loss_branches[@]} * replica_loss_burst_records)) \
+    || fail "the bursts count ${replica_loss_produced} records for each source"
+burst_load_produce() { [[ "$1" != *-ack ]]; }
+for burst in before lost; do
+    status=0
+    replica_loss_produce "${burst}" 2>"${tmp_dir}/produce.err" || status=$?
+    ((status != 0)) || fail "a ${burst} burst that one source did not take was accepted"
+    grep -Fq "the ${burst} burst was not produced to: ack" "${tmp_dir}/produce.err" \
+        || fail "the source that did not take the ${burst} burst is not named: $(<"${tmp_dir}/produce.err")"
+done
 
 # --- The bursts of the outage --------------------------------------------------------------------
 
