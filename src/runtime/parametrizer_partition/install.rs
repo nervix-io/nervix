@@ -29,11 +29,20 @@ fn retain_scheduled_peers(owner: &mut ParametrizerPartition, peers: &[ClusterNod
 impl Runtime {
     /// Apply a changed share before a scheduled owner resumes. A new owner has no local view yet;
     /// an existing owner publishes its removals after the registry has been persisted.
+    ///
+    /// A resting owner evicts nothing: the partition's next owner starts from a copy that names
+    /// every branch here. If the move is given up, the next maintenance pass trims to the new
+    /// share.
     fn enforce_installed_partition_limit(
         &self,
         owner: &mut ParametrizerPartition,
         service: Option<&Arc<ParametrizerPartitionService>>,
     ) -> error_stack::Result<(), BranchOwnershipError> {
+        if let Some(service) = service
+            && service.freeze.is_copied()
+        {
+            return Ok(());
+        }
         let Some(publication) = owner.trim_to_limit(None) else {
             return Ok(());
         };
@@ -77,13 +86,32 @@ impl Runtime {
             .map(|service| (service.key().clone(), service.value().clone()))
             .collect::<Vec<_>>();
         for (key, service) in stale {
-            // The service is reachable by its epoch before it leaves its place, so its maintenance
-            // never finds it gone.
+            // The service is reachable by its epoch before it leaves its place, so it is found all
+            // along.
             self.inner
                 .previous_parametrizer_partitions
                 .insert((key.clone(), service.subject.epoch), service);
             self.withdraw_partition_service(&key);
         }
+    }
+
+    /// This node's installed service of exactly the partition and epoch that `subject` names.
+    pub(super) fn installed_partition_service(
+        &self,
+        subject: &BranchPartitionSubject,
+    ) -> Option<Arc<ParametrizerPartitionService>> {
+        let service = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short lookup reads the installed service for this exact partition and releases \
+             its guard before any owner request",
+            self.inner
+                .parametrizer_partitions
+                .get(&partition_key(subject)),
+        )?;
+        if service.subject != *subject {
+            return None;
+        }
+        Some(service.value().clone())
     }
 
     /// Makes `service` this node's service of its partition in place of any other, and wakes the
@@ -297,12 +325,7 @@ impl Runtime {
                         // place request. Keep its publication subscription across a revision
                         // that leaves this owner in place.
                         retain_scheduled_peers(current, &peers);
-                        // A resting owner evicts nothing: the partition's next owner starts from a
-                        // copy that names every branch here. If the move is given up, the next
-                        // maintenance pass trims to the new share.
-                        if !existing.freeze.is_copied() {
-                            self.enforce_installed_partition_limit(current, Some(existing))?;
-                        }
+                        self.enforce_installed_partition_limit(current, Some(existing))?;
                         continue;
                     }
                     if current.is_none()
@@ -376,3 +399,7 @@ impl Runtime {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "install_shuttle_tests.rs"]
+mod shuttle_tests;

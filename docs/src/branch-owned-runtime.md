@@ -23,6 +23,14 @@ transition as soon as the nodes that run the parametrizer's keyed units answer t
 transitions and key claims](data-plane-concurrency.md#partition-transitions-and-key-claims)
 describes how a key moves.
 
+A planned move gives a partition to another cluster node, as when a node is drained. The next owner
+starts from a copy of the partition's registry. From that copy to the end of the move the owner
+decides about no branch, so the next owner misses no decision. A key that first appears meanwhile
+waits with its record where the record came in. Its branch begins at the next owner, or at the same
+owner when the move is given up. Records of the partition's known keys wait as well. [Moving a
+parametrizer partition](data-plane-concurrency.md#moving-a-parametrizer-partition) describes who
+waits and what ends the wait.
+
 A replica promoted in place of a partition's owner keeps only the branches its copy of the
 partition's registry names, and the parts of every other branch end with their state. So the owner
 stores its registry and offers it to its replicas as it creates branches, at most once every

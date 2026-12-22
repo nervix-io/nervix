@@ -203,6 +203,16 @@ mod properties {
             }
         }
 
+        fn unit(&self) -> NodeUnitRef {
+            NodeUnitRef::new(
+                NodeRef::new(
+                    ModelKind::Parametrizer,
+                    ModelName::parse("tenants").assured("valid branch"),
+                ),
+                Unit::partition(self.partition),
+            )
+        }
+
         fn key(&self) -> RemoteBranchKey {
             RemoteBranchKey::parametrized(
                 vec![RemoteRuntimeField {
@@ -336,11 +346,17 @@ mod properties {
                     result: Err(RemoteOperationFailure::not_ready(
                         RemoteOperationSubject::Entity {
                             domain: self.subject().domain,
-                            entity: NodeRef::new(
-                                ModelKind::Parametrizer,
-                                ModelName::parse("tenants").assured("valid branch"),
-                            ),
+                            entity: self.unit().node,
                         },
+                    )),
+                },
+                BranchOwnershipResponse {
+                    result: Err(RemoteOperationFailure::not_ready(
+                        RemoteOperationSubject::moving_unit(
+                            &self.subject().domain,
+                            self.unit(),
+                            &ClusterNodeName::parse("node-1").assured("valid node"),
+                        ),
                     )),
                 },
             ]

@@ -531,11 +531,12 @@ impl Drop for OpenQuestion {
     }
 }
 
-/// Answers over `transport` which holds of planned moves `runtime` released, as the application of
-/// that node does, and returns what it was asked.
+/// Answers over `transport` how many holds of planned moves `runtime` released in the node's run
+/// `run`, as the application of that node does, and returns what it was asked.
 pub(super) fn serve_handoff_releases(
     runtime: &super::Runtime,
     transport: &Transport,
+    run: ClusterNodeIncarnation,
 ) -> watch::Receiver<ReleaseQuestions> {
     let (questions, asked) = watch::channel(ReleaseQuestions::default());
     let runtime = runtime.clone();
@@ -545,9 +546,11 @@ pub(super) fn serve_handoff_releases(
                 let runtime = runtime.clone();
                 let question = OpenQuestion::begin(&questions);
                 async move {
-                    let released = runtime.handoff_releases_differing_from(request.held).await;
+                    let count = runtime
+                        .handoff_releases_differing_from(run, request.held)
+                        .await;
                     drop(question);
-                    nervix_interconnect::HandoffReleasesResponse { released }
+                    count
                 }
             },
         )

@@ -1125,6 +1125,13 @@ A WASM reset's rebuilds, its abort's restore of the branches it stopped and its 
 the fresh branches build branches whose guest their branch task instantiates later, so they wait for
 nothing in the loop and run there.
 
+A batch can also wait for a planned move. Before a branch takes a batch, the unit reports the
+batch's activity to the owner of its parametrizer partition, and an owner that [rests for a
+move](#moving-a-parametrizer-partition) answers only once the move ended. The loop parks that batch
+the way it parks one whose branch a step is changing. Until the move ends it answers the unit's
+reads, applies the steps that end, follows the partition's branch table and does its maintenance,
+and it takes nothing further from its relays or its commands.
+
 Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
 for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
 answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
@@ -2032,6 +2039,59 @@ before it reads the current one, so it never misses the one that brings a replic
 
 A WASM processor and an unparametrized processor offer their lifecycle as each branch is installed
 instead, as described above, and their units make no offers of their own.
+
+### Moving a parametrizer partition
+
+A planned move, such as a node's drain, copies the registry of a parametrizer partition, and the
+partition's next owner starts from that copy alone. The hold of a move keeps work from a moved unit
+by closing the relays the unit reads. A parametrizer reads none, and entry points, processors and
+other partitions on any node go on asking its owner. So the owner itself rests: from the copy to the
+end of the move it places, claims, releases, forgets, expires and evicts no branch, and it records
+no activity. The copy then names everything the owner decided, and a move that is given up leaves
+the owner exactly as it was.
+
+The rest begins with the copy. The copy is taken under the owner's lock, so it names every decision
+made before it, one in progress included, and in the same step it marks the unit as copied in the
+freeze the hold put on it. The release of the hold lifts the freeze and that mark with it, so the
+rest needs no end of its own, and a copy that is asked for twice changes nothing. Every decision
+locks the owner first and learns there whether the owner decides, rests, or was replaced while the
+question waited. An owner that was replaced decides nothing either: nobody would ask for its answer
+again.
+
+A resting owner answers a question with `NotReady`, naming the unit that moves and the node that
+runs it. Whoever asked keeps what it holds and asks again once the move ended:
+
+- **An entry point** keeps the record that asks for a new branch, or whose activity it reports, with
+  its acknowledgement, and the records behind it wait with it. That is the backpressure of a planned
+  move. No record is refused, dropped or sent again. Records of keys the partition knows wait as
+  well: the next owner counts a branch's idle time from the activity in the copy, and would end a
+  branch in use if the old owner had gone on taking its activity.
+- **A processor unit** parks the batch whose activity it reports, as [Control Commands Beside Data
+  Work](#control-commands-beside-data-work) describes. The unit holds keys of the moving partition
+  alone, so no other partition waits with it.
+- **A partition that claims a key** from a resting one lets go of its own owner before it answers,
+  so it never holds that lock while another partition moves. Two partitions that claim from each
+  other can therefore both be copied. The claim is retried like any claim step that was not ready.
+- **The owner's maintenance pass** looks again after one expiration scan interval, which also gives
+  the reports that waited for the move time to arrive before the next scan.
+
+A committed move and one that is given up end the wait in different ways, so an asker waits for
+whichever comes first. A committed move gives the partition its next owner through a schedule, and
+each node installs its partition services as the first step of that change, before the change waits
+for anything the node still has in hand. A move that is given up changes no schedule, and only the
+nodes that take part in it hear that its hold ended. The asker therefore also follows the node whose
+owner rests, which counts the holds it releases ([Following Released
+Holds](./interconnect.md#following-released-holds)). It asks once more after it began to watch both,
+because the move can have ended before that, and from then on only after one of them changed. An
+asker that cannot follow the node takes the refusal like any other: it reports it and asks again at
+its retry cadence.
+
+The Shuttle checks
+`shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner` and
+`shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` race a place
+against the copy and the end of the move. The owner tests beside them hold the registry to the copy
+for each decision named above, and `tests/features/cluster/parametrizer_partition_move.feature`
+drains a node while new and known keys arrive.
 
 ### Replica catch-up
 
@@ -4747,6 +4807,9 @@ A family of names means each member runs independently through the recipe.
 | Rust client domain clock restoration (`crates/client-core/src/domain_clock.rs`) | `shuttle_a_detach_racing_a_restoration_leaves_no_attachment_of_its_clock` races a detach of an interrupted clock against the production restoration decision, with a modeled session that serves both in the order it receives them and applies each reply through the production owner: once the detach is answered the session holds no attachment of the clock and the client does not follow it, whether the restoration attached first, waited for the detach, or found the clock released. `shuttle_a_reader_racing_the_end_of_its_session_reads_the_interruption_before_restoring` races the end of the session holding an attachment against the production decision of a reader waiting for clock events, which registers for the next change and then decides under one lock between an unread event, a restoration and a wait: the reader reads the interruption, found unread or after the end woke it, and never decides to restore the clock while the interruption is unread. It fails under a decision that reads the unread events and the clocks awaiting restoration under two acquisitions, which lets the end land between them. |
 | Rust client subscription restoration (`crates/client-core/src/subscriptions.rs`) | `shuttle_a_restoration_ended_for_good_racing_a_deletion_releases_the_name` races the application's deletion of a subscription against the production owner ending its restoration for good, as the restoration follower does when the server refuses it because its relay is gone or was redefined: whichever lands first, the deletion never asks the server about a subscription nothing opened, the deleted subscription leaves no event for the application, and its name opens again once the deletion completes. |
 | Relay branch following (`src/runtime/relay_branch_following_shuttle_tests.rs`, `src/runtime/relay_state_task_tests.rs`) | `shuttle_an_observer_reads_every_table_publication_whole_and_never_an_older_one` races a parametrizer partition's publications, which create a branch, remove one and create it again, against an observer that reads the node's table throughout: every read is a table the owner published whole and never older than one the observer read before. `shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_removed` races the publication of a branch's removal against the relay owner's fan-out of a batch of that branch: once the owner has followed the removal it holds no part of the branch, and the branch's channels on the node have ended, whether the batch made a part the removal ended or came after the removal and ended its own channels. `shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed` races the same removal against a materialized relay unit's write of the branch's row: once the unit has followed the removal it holds no row of the branch. |
+| Moving parametrizer partition (`src/runtime/parametrizer_partition/planned_move.rs`, `planned_move_shuttle_tests.rs`) | `shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner` races an entry point's place for a new key against the production freeze, copy and installation of a planned move, on a source and a destination node: whichever owner answers, the partition's next owner knows the branch, and a place that met the resting owner is woken by the installed schedule alone, before the hold ends. `shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` races the same place against the copy and the release of the hold: the owner that stays knows the branch, and a waiter no release wakes is a deadlock. Neither sends anything between nodes; the owner tests connect a second node. |
+| Released holds of planned moves (`src/runtime/handoff_releases.rs`, `handoff_releases_shuttle_tests.rs`) | `shuttle_a_release_reaches_a_waiter_that_joined_while_another_left` lets one waiter leave the node it follows, before the node's first answer or after it, while another joins, and then releases a hold: the later waiter learns of exactly that release, whether it joined the follower that was about to leave or started one of its own. The follower asks the other node's count directly; the owner tests carry its question between two nodes and restart the asked one. |
+| Partition services of a failed schedule (`src/runtime/parametrizer_partition/install.rs`, `install_shuttle_tests.rs`) | `shuttle_a_service_put_back_by_a_failed_schedule_is_found_all_along` races a look for the service of a partition epoch against the rollback of a schedule that had begun the next epoch and set that service aside. The service is back in its place before it leaves the one it was set aside in, and a look that finds it in neither looks at the first place once more, so neither a question nor the partition's maintenance ever takes the partition for gone. |
 | Kafka canonical starts (`src/runtime/kafka_start.rs`, `src/runtime/kafka_offset_state.rs`) | `shuttle_a_start_racing_ownership_capture_finishes_before_the_cut_or_is_refused` exercises startup admission and capture under the same cold mutex and published ownership freeze. `shuttle_pending_start_seeds_survive_commits_acknowledgements_and_late_candidates` retains another unit's exact seed while the coordinator commits, an adopter releases its slice and a delayed initializer offers a different cut. These checks cover owner interleavings; the mutex and offer publication are outside ordinary record commits. |
 | Checkpoint replication (`src/runtime/kafka_offset_state.rs`, `src/runtime/state_replication/checkpoint_announcement_shuttle_tests.rs`) | `shuttle_a_replica_acknowledgement_racing_the_quorum_wait_is_never_missed` races a Kafka offset commit's replica quorum wait against its replica's acknowledgement: the wait registers before it reads, so the acknowledgement always wakes it, and the wait has no deadline that could end it instead. `shuttle_an_offer_racing_the_end_of_an_announcement_is_always_announced` races a second offer against the announcer of the first finding its replica caught up: the second revision is always announced and acknowledged. `shuttle_a_replica_ready_again_is_offered_the_newest_revision` races a replica that declined the owner's offers saying it is ready again against the announcer of one revision and the offer of a newer one: whichever comes first, an announcer offers the replica the newest revision after its switch, and the replica ends up holding it. `shuttle_a_retired_replication_ends_its_announcer` ends an announcer whose replicated state goes away while its replica never acknowledges. `shuttle_an_announcement_racing_the_replica_wait_is_never_missed` races an owner's announcement against the replica task's synchronization and wait: an announcement that lands before the wait is kept as its permit. `shuttle_checkpoint_announcement_close_cancels_pending_dispatch` exercises the production task owner with close racing the first poll and close after dispatch starts: both cancel a dispatch that never becomes ready and release its retained announcer. |
 | Snapshot task and checkpoint writer ownership (`src/runtime/state_replication/tasks_shuttle_tests.rs`) | `shuttle_a_closed_snapshot_task_owner_is_waited_for_until_every_task_has_written` races a runtime closing the production task owner against three branches: one that stops in time, one ended at its stop grace that drops what it held, and one that never tells its snapshot task anything. The wait returns only once every task has made its last write, and a task that waited for its branch alone would hang it, which Shuttle reports as a deadlock. `shuttle_a_stopping_domain_waits_for_its_own_snapshot_tasks_and_keeps_late_ones` races a domain's stop against one branch of it that stops in time, one ended at its grace, a branch of another domain that keeps running until the stop returns, and a branch of the stopping domain that appears and stops while the stop waits and removes the domain's tracker. The stop returns only once both ended branches have written and never waits for the other domain's task, which would hang it; the late task is waited for by that stop or by the next one, which fails if a stop removes a tracker a starting task joined. `shuttle_a_stopping_domain_waits_for_the_checkpoint_writers_it_tells_and_the_ones_dropped` races a domain's stop, which tells one of its placements' checkpoint writers to write, against a placement dropped without its stop, a placement a reassignment aborts, and another domain's writer that keeps running until the runtime closes. The stop returns only once the told and the dropped writers have made their last write, never waits for the other domain's writer, which would hang it, and the aborted writer never writes although its guard goes away after the abort; the closing runtime then has the other domain's writer write. The task body stands in for the write; the trackers, the token and the map's shard locks are all Shuttle's, so registration, removal and cancellation interleave under the exploration. |

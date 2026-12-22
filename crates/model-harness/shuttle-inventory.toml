@@ -269,6 +269,7 @@ checks = [
   "runtime::inferencer::stateful::tests::shuttle_initial_tensor_bytes_follow_competing_branches",
   "runtime::parametrizer_partition::lifecycle_offers::shuttle_tests::shuttle_a_creation_racing_the_partition_offers_is_never_left_unoffered",
   "runtime::handoff_releases::shuttle_tests::shuttle_a_release_reaches_a_waiter_that_joined_while_another_left",
+  "runtime::parametrizer_partition::install::shuttle_tests::shuttle_a_service_put_back_by_a_failed_schedule_is_found_all_along",
   "runtime::parametrizer_partition::planned_move::shuttle_tests::shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner",
   "runtime::parametrizer_partition::planned_move::shuttle_tests::shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays",
   "runtime::parametrizer_partition::shuttle_tests::shuttle_a_follower_sees_whole_eviction_and_a_late_report_cannot_revive_it",

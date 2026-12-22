@@ -232,7 +232,8 @@ mod properties {
     use meticulous::ResultExt as _;
     use nervix_execution::Executor;
     use nervix_models::{
-        ModelKind, ModelName, RemoteRuntimeField, RemoteRuntimeValue, SchemaFingerprint,
+        ClusterNodeName, ModelKind, ModelName, RemoteRuntimeField, RemoteRuntimeValue,
+        SchemaFingerprint,
     };
 
     use super::*;
@@ -400,6 +401,13 @@ mod properties {
                         domain: self.subject().domain,
                         entity: self.subject().entity,
                     },
+                )),
+                Err(RemoteOperationFailure::not_ready(
+                    RemoteOperationSubject::moving_unit(
+                        &self.subject().domain,
+                        NodeUnitRef::new(self.subject().entity, Unit::partition(self.holder)),
+                        &ClusterNodeName::parse("node-1").assured("a fixed node name is valid"),
+                    ),
                 )),
             ]
         }

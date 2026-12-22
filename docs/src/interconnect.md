@@ -677,6 +677,10 @@ It also covers the held memory observation: the `describe_held_memory` request a
 that answers it, a node's total and its line for each kind of holder, and the
 `client_endpoints_awaited` request with the client endpoints it names and the answer that names
 those executing ([Awaited Client Endpoints](#awaited-client-endpoints)).
+It also covers the `handoff_releases` request with the count its asker holds and the count that
+answers it, each with the run of the node that counted ([Following Released
+Holds](#following-released-holds)), and the refusal whose subject is a unit that is moving away from
+the node that runs it.
 
 The fingerprint also fences typed PBKDF2-HMAC-SHA-512 credentials in consensus commands and the persisted uniform verification-work count in snapshot metadata. Cost validation occurs during decoding before any authentication work is admitted.
 
@@ -776,7 +780,9 @@ request.
 Control-operation responses preserve a typed failure class and subject across the wire. A receiver
 can distinguish a node that rejects ownership, an unavailable subject, a subject that is not ready,
 and an operation that ran and failed without parsing display text. Only the final class carries an
-operator-facing reason; callers decide retry and relocation from the class and subject.
+operator-facing reason; callers decide retry and relocation from the class and subject. A unit that
+answers nothing while a planned move takes it to another node is a subject of its own, which names
+the unit and the node that runs it, so a requester can wait for the end of that move.
 
 A refused byte-stream opening carries the same four operation classes in the fixed
 `x-nervix-operation-failure` response header. The header's vocabulary is derived from
@@ -2140,6 +2146,16 @@ drained place, and withdrawal of a request whose entry point stopped. These shap
 draining and waiting rules to use the same request path when those rules are enabled. The
 ownership-handoff poll interval supplies the retry cadence after an owner becomes unavailable.
 
+An owner whose partition a planned move is taking to another node decides nothing from the copy of
+its registry to the end of the move ([Moving a parametrizer
+partition](data-plane-concurrency.md#moving-a-parametrizer-partition)). It refuses places, activity
+reports and claim steps as not ready, with the moving unit as the subject. The refusal ends the
+request at once, so a move keeps none of the Commands slots that other partitions' requests need.
+The requester holds its record or batch and asks again when its own node installs other partition
+services, or when the refusing node releases the hold of a move ([Following Released
+Holds](#following-released-holds)). Withdrawals, table pages and a follower's progress on a draining
+branch are taken as before, since none of them changes the registry.
+
 ## Membership, Consensus, And Bulk Transfer
 
 Gossip carries membership-scoped state: node identities and endpoints, prerequisites, admission
@@ -3162,6 +3178,40 @@ rather than waiting for nothing, and the request is not sent again until the set
 Turmoil scenario `transport::client_endpoints::an_awaited_client_endpoint_is_answered_once_it_executes_across_a_broken_link`
 holds the request across a partition that liveness closes the connection under, sends it again once
 the link returns, and requires the answer to name exactly the awaited endpoint that started.
+
+## Following Released Holds
+
+Only the nodes that take part in a planned move hear that its hold ended ([The Hold Of A Planned
+Move](./control-plane.md#the-hold-of-a-planned-move)). A move that is given up changes no schedule
+either, so a node outside the move that waits for a unit the hold keeps from answering has to ask
+the node that runs it.
+
+Each run of a node counts the holds of planned moves it has released, from zero on. The count
+advances once the released units are free again. A waiting node asks for it with one typed
+`handoff_releases` request, in the management class and its shared subquota, which carries the count
+the waiting node holds, or none. The asked node answers with its count as soon as that differs, so
+the first question is answered at once and the next one is held until the node releases a hold.
+Whatever a run held ended with that run, so a count names its run by the node's incarnation. The
+counts of two runs always differ, and a node that runs again answers at once, whether or not either
+run released anything.
+
+The count names no unit. A waiter has an answer before it asks the unit's owner again, and it takes
+every later answer as a reason to ask once more. A release of another move costs it one such
+question.
+
+The request has no deadline of its own and ends as every typed request does ([Liveness And
+Deadlines](#liveness-and-deadlines)). The waiting node sends it with `Transport::retry`, so a link
+that breaks under it, or a peer that does not serve it yet, has it sent again ([Sending A Request
+Again](#sending-a-request-again)). A node keeps at most one such request outstanding to each node it
+follows, whatever the number of its waiters, and withdraws it with the last of them. When the
+followed node leaves the membership, every wait for it ends, and each waiter finds out from its next
+question who runs the unit now. A node reads its own count without a request.
+
+Two Turmoil scenarios carry the question over the member link.
+`transport::handoff_releases::a_release_behind_a_broken_link_is_answered_once_the_link_returns`
+releases a hold while a partition cuts the asker off, and requires the question sent again to find
+it. `transport::handoff_releases::a_restarted_node_answers_at_once_though_it_released_as_many_holds`
+crashes the asked node under a held question, and requires its next run to answer at once.
 
 ## Domain Clock Progress
 

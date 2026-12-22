@@ -4032,9 +4032,9 @@ just chaos run moved-partition --image <image of the base revision> \
 ```
 
 This is the chaos reproduction of [Branch Ownership 16: Keep a branch that begins while its
-parametrizer partition moves to another node](https://app.clickup.com/t/1k5v1m794te). One node owns a
-partition of a parametrizer: it alone keeps the list of the partition's branches and decides which of
-them live. A planned move copies that list to another node first and lets the other node decide a
+parametrizer partition moves to another node](https://app.clickup.com/t/1k5v1m794te). One node owns
+a partition of a parametrizer: it alone keeps the list of the partition's branches and decides which
+of them live. A planned move copies that list to another node first and lets the other node decide a
 moment later. When the former owner went on deciding in between, the new owner never learned of the
 branches that began there. What such a branch had seen was forgotten, and a record still on its way
 to it was refused.
@@ -4051,14 +4051,14 @@ No statement relocates a partition, so the run creates the graph while only one 
 units and then relocates everything else onto the leader. `SHOW CLUSTER STATUS` does not list a
 parametrizer's partitions either: the answer of each drain names the node the partition moved to.
 
-**The moves.** Every node's egress toward the two other nodes is delayed by 25 ms, as between servers
-of different regions. The run then makes the same move three times, from one follower to the other and
-back:
+**The moves.** Every node's egress toward the two other nodes is delayed by 25 ms, as between
+servers of different regions. The run then makes the same move three times, from one follower to the
+other and back:
 
 1. Each source takes the first payment of 400 customers no node has seen.
-2. `DRAIN NODE` moves the partition while most of those customers still wait for their branches. A new
-   branch takes a round trip or two over the delayed links, so branches begin at every moment of the
-   move: before the list is copied, between the copy and the switch, and after it.
+2. `DRAIN NODE` moves the partition while most of those customers still wait for their branches. A
+   new branch takes a round trip or two over the delayed links, so branches begin at every moment of
+   the move: before the list is copied, between the copy and the switch, and after it.
 3. `UNCORDON NODE` lets the next round move the partition back.
 
 The delays then heal. Once both sources have committed everything and the output stands still, every
@@ -4081,11 +4081,17 @@ acknowledgements, which never sends it again, and a negative acknowledgement at 
 Whether a run shows either depends on how far those payments had come, so the red run expects only
 `branches-forgotten`.
 
-`moved-partition/` holds the nodes each part ran on, each drain's answer, the record of the rounds in
-`rounds.ndjson`, the settlement observations, the accepted and delivered ledgers, the counter evidence
-and the delays' evidence. `just test-chaos-moved-partition` checks the option rules, the record
-generator, how a drain's answer is read, the drains that count as exercised and the verdict without
-Docker.
+**On the base revision.** On a developer worker, the run against the image of the base revision
+found 7 of its 2,400 customers forgotten, all of them at the source without acknowledgements: their
+first payments never came out, and their second ones did. The source with acknowledgements lost
+nothing, but one of its payments was refused and read again. The three moves took between 2.8 and
+4.0 seconds.
+
+`moved-partition/` holds the nodes each part ran on, each drain's answer, the record of the rounds
+in `rounds.ndjson`, the settlement observations, the accepted and delivered ledgers, the counter
+evidence and the delays' evidence. `just test-chaos-moved-partition` checks the option rules, the
+record generator, how a drain's answer is read, the drains that count as exercised and the verdict
+without Docker.
 
 ### Paused Endpoint
 

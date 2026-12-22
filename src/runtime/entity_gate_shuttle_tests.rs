@@ -44,6 +44,7 @@ use super::{
 };
 use crate::runtime::{
     DomainRoutingSnapshot,
+    handoff_releases::HandoffReleases,
     test_fixtures::{
         install_test_domain_execution, quiesce_test_batch, test_event_relays, test_junction,
     },

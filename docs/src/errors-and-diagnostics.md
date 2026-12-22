@@ -3221,7 +3221,7 @@ values. `RequestError` is a typed request that could not be admitted, encoded, d
 answered, with the peer's own `RemoteRequestFailure` when the peer's transport refused it.
 `RemoteOperationFailure` is the answering node's classified result of an operation it received,
 `Rejected`, `Unavailable`, `NotReady` or `Failed`, with a subject that is a domain, an entity, a
-state or a subscription interest.
+state, a subscription interest or a unit that is moving away from the node that runs it.
 [Failure Ownership And Persistence](./interconnect.md#failure-ownership-and-persistence) owns what
 each means for a requester.
 

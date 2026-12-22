@@ -4,8 +4,8 @@
 //! - **Owns.** The invariants that the owner that keeps a partition knows every branch an asker was
 //!   given, that the owner a move leaves changes nothing while the move holds a copy of its
 //!   registry, and that every asker the resting owner refused is answered in the end.
-//! - **Depends on.** The production freeze, copy, turn, installation and asking of a partition, and
-//!   the Shuttle runner of the model harness.
+//! - **Depends on.** The production freeze, copy, installation and asking of a partition, and the
+//!   Shuttle runner of the model harness.
 //! - **Must not know.** How the leader of a move drives its steps, how a question reaches another
 //!   node, or how a decision reaches the nodes that follow the partition.
 
@@ -16,7 +16,7 @@
 
 use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::EntityGateTargets;
+use nervix_models::{CoordinationIdentity, EntityGateTargets, NodeUnitRef};
 
 use super::super::{
     tests::{at, subject, tenant},
@@ -62,6 +62,11 @@ impl MovingPartition {
             ModelKind::Parametrizer,
             ModelName::from(&subject().parametrizer),
         )
+    }
+
+    /// What the move holds: the partition's unit alone.
+    fn targets() -> EntityGateTargets {
+        EntityGateTargets::Units(vec![NodeUnitRef::new(Self::entity(), subject().unit)])
     }
 
     fn owner(registry: BranchRegistry<BranchKey, ()>) -> ParametrizerPartition {
@@ -117,8 +122,8 @@ impl MovingPartition {
                 .await;
             match placed {
                 Ok(incarnation) => return incarnation,
-                // The schedule changed between the entry point's look at it and its turn at the
-                // owner. The entry point asks again after its retry interval.
+                // The schedule changed between the entry point's look at it and the owner's lock.
+                // The entry point asks again after its retry interval.
                 Err(_) => nervix_primitives::task::yield_now().await,
             }
         }
@@ -132,7 +137,7 @@ impl MovingPartition {
             &coordination(),
             &subject.domain,
             &[],
-            &EntityGateTargets::Units(vec![NodeUnitRef::new(Self::entity(), subject.unit)]),
+            &Self::targets(),
         );
         assert!(
             drained.is_drained(),
@@ -167,8 +172,14 @@ impl MovingPartition {
 
     /// Ends the move's hold on `node-1`.
     fn release(&self) {
-        OwnershipHandoffFreezeState::of_unit(&self.source, partition_key(&subject()))
-            .remove(&coordination());
+        let node = &self.source.inner;
+        Runtime::lift_ownership_freeze(
+            &node.frozen_ownership_handoff_entities,
+            &node.handoff_releases,
+            &subject().domain,
+            &Self::targets(),
+            &coordination(),
+        );
     }
 }
 

@@ -31,9 +31,9 @@ use nervix_primitives::sync::MutexGuard;
 use super::*;
 
 /// What a question about a partition meets at this node.
-pub(super) enum OwnerTurn<'service> {
-    /// The owner decides. Until the turn is dropped nothing else is decided about the partition,
-    /// and no move copies its registry.
+pub(super) enum OwnerReadiness<'service> {
+    /// The owner decides. Until it is dropped nothing else is decided about the partition, and no
+    /// move copies its registry.
     Decides(DecidingOwner<'service>),
     /// A move copied the registry and has not ended, so the owner rests.
     Rests,
@@ -52,7 +52,7 @@ impl Deref for DecidingOwner<'_> {
     fn deref(&self) -> &ParametrizerPartition {
         self.owner
             .as_ref()
-            .verified("a turn to decide begins only with an owner present")
+            .verified("only an owner that is present decides")
     }
 }
 
@@ -60,7 +60,7 @@ impl DerefMut for DecidingOwner<'_> {
     fn deref_mut(&mut self) -> &mut ParametrizerPartition {
         self.owner
             .as_mut()
-            .verified("a turn to decide begins only with an owner present")
+            .verified("only an owner that is present decides")
     }
 }
 
@@ -79,9 +79,10 @@ impl BranchOwnershipError {
 
 /// How an asker stands to the move that kept the owner of a partition from deciding.
 pub(in crate::runtime) enum PartitionMove {
-    /// The asker watches the move only from now on. The move may have ended before that, so the
-    /// asker asks once more.
-    Found(PartitionMoveWait),
+    /// The asker did not watch the move when it asked. The move may have ended since, so the asker
+    /// asks once more. It watches the move from now on, unless this node installed other partition
+    /// services in the meantime: another owner may decide by then.
+    Found(Option<PartitionMoveWait>),
     /// The asker watched the move already when it asked, so it waits before it asks again.
     Underway(PartitionMoveWait),
 }
@@ -94,9 +95,9 @@ pub(in crate::runtime) struct PartitionMoveWait {
     /// the partition here before anything else of its revision, whatever keeps the rest of that
     /// revision waiting on this node or on the one the partition leaves.
     installs: watch::Receiver<u64>,
-    /// Every hold of a planned move that `node` releases. A move that is given up changes nothing
-    /// else.
-    releases: watch::Receiver<Option<u64>>,
+    /// Every hold of a planned move that `node` releases, and every new run of it. A move that is
+    /// given up changes nothing else.
+    releases: watch::Receiver<u64>,
 }
 
 impl PartitionMoveWait {
@@ -143,6 +144,25 @@ impl ParametrizerPartitionService {
             &self.scheduled_owner,
         ))
     }
+
+    /// Why this partition could not take a key over from its previous partition. A holder that
+    /// rests while a move takes it away answers for itself, so whoever asked waits for that move.
+    pub(super) fn claim_failure(
+        &self,
+        error: &Report<PartitionClaimError>,
+    ) -> RemoteOperationFailure {
+        if let PartitionClaimError::Refused {
+            failure:
+                failure @ RemoteOperationFailure::NotReady {
+                    subject: RemoteOperationSubject::MovingUnit { .. },
+                },
+            ..
+        } = error.current_context()
+        {
+            return failure.clone();
+        }
+        RemoteOperationFailure::failed(subject_failure(&self.subject), format!("{error:#}"))
+    }
 }
 
 impl Runtime {
@@ -152,14 +172,14 @@ impl Runtime {
         nervix_lint,
         nervix::context(
             recurring,
-            reason = "every place, activity report, claim and maintenance pass takes its turn at \
-                      the one owner of its partition"
+            reason = "every place, activity report, claim and maintenance pass locks the one \
+                      owner of its partition"
         )
     )]
-    pub(super) async fn partition_owner_turn<'service>(
+    pub(super) async fn partition_owner_readiness<'service>(
         &self,
-        service: &'service Arc<ParametrizerPartitionService>,
-    ) -> OwnerTurn<'service> {
+        service: &'service ParametrizerPartitionService,
+    ) -> OwnerReadiness<'service> {
         let owner = nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
             "one partition owner lock puts every decision about its branches and the copy for a \
@@ -170,26 +190,26 @@ impl Runtime {
         // the one it came for decided now, nobody would ask for again.
         let installed = self
             .branch_partition_service(&service.subject)
-            .is_ok_and(|installed| Arc::ptr_eq(&installed, service));
+            .is_ok_and(|installed| std::ptr::eq(&*installed, service));
         if owner.is_none() || !installed {
-            return OwnerTurn::NotOwner;
+            return OwnerReadiness::NotOwner;
         }
         if service.freeze.is_copied() {
-            return OwnerTurn::Rests;
+            return OwnerReadiness::Rests;
         }
-        OwnerTurn::Decides(DecidingOwner { owner })
+        OwnerReadiness::Decides(DecidingOwner { owner })
     }
 
-    /// The owner's turn to answer a place or a report that came through `service`, or why this node
+    /// The owner that answers a place or a report that came through `service`, or why this node
     /// refuses it.
     pub(super) async fn partition_owner_for_request<'service>(
         &self,
-        service: &'service Arc<ParametrizerPartitionService>,
+        service: &'service ParametrizerPartitionService,
     ) -> Result<DecidingOwner<'service>, RemoteOperationFailure> {
-        match self.partition_owner_turn(service).await {
-            OwnerTurn::Decides(owner) => Ok(owner),
-            OwnerTurn::Rests => Err(service.resting_refusal()),
-            OwnerTurn::NotOwner => Err(RemoteOperationFailure::rejected(subject_failure(
+        match self.partition_owner_readiness(service).await {
+            OwnerReadiness::Decides(owner) => Ok(owner),
+            OwnerReadiness::Rests => Err(service.resting_refusal()),
+            OwnerReadiness::NotOwner => Err(RemoteOperationFailure::rejected(subject_failure(
                 &service.subject,
             ))),
         }
@@ -255,25 +275,63 @@ impl Runtime {
             "a question about a branch waits for a planned move"
         );
         let mut installs = self.inner.parametrizer_partition_installs.subscribe();
-        let mut releases = self.follow_handoff_releases(&node);
-        // The next question has to follow a look at the count, so that a move that keeps the owner
-        // from answering that one as well changes the count when it ends. Services installed here
-        // meanwhile may give the partition an owner that does not rest.
-        nervix_primitives::select! {
+        // The next question has to come after the resting node's answer, so that a move that keeps
+        // the owner from deciding that one as well changes the answer when it ends.
+        let followed = nervix_primitives::select! {
             changed = installs.changed() => {
                 changed.assured("the node that waits keeps the sender of its own installs");
+                return Ok(PartitionMove::Found(None));
             }
-            counted = releases.wait_for(Option::is_some) => {
-                if counted.is_err() {
-                    return Err(refusal);
-                }
-            }
-        }
-        Ok(PartitionMove::Found(PartitionMoveWait {
+            followed = self.follow_handoff_releases(&node) => followed,
+        };
+        let Some(releases) = followed else {
+            return Err(refusal);
+        };
+        Ok(PartitionMove::Found(Some(PartitionMoveWait {
             node,
             installs,
             releases,
-        }))
+        })))
+    }
+
+    /// Asks for the branch of `key` at the entry point that holds the key's first record and its
+    /// acknowledgement. The record waits here while a planned move keeps the key's partition from
+    /// deciding.
+    pub(in crate::runtime) async fn place_entrypoint_branch(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+        accepted_at: Timestamp,
+        request: u64,
+    ) -> error_stack::Result<u64, BranchOwnershipError> {
+        self.ask_partition_owner(|| {
+            self.request_branch_place(domain, parametrizer, key, accepted_at, request)
+        })
+        .await
+    }
+
+    /// Reports input of a branch that the entry point knows, while it holds the records. They wait
+    /// here while a planned move keeps the key's partition from recording them.
+    pub(in crate::runtime) async fn report_entrypoint_branch_activity(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+        incarnation: u64,
+        accepted_at: Timestamp,
+    ) -> error_stack::Result<(), BranchOwnershipError> {
+        self.ask_partition_owner(|| {
+            self.report_branch_activity(
+                domain,
+                parametrizer,
+                key,
+                incarnation,
+                BranchActivitySource::EntrypointInput,
+                accepted_at,
+            )
+        })
+        .await
     }
 
     /// Puts one question to the owner of a partition through `ask`, and again after each move that
@@ -300,7 +358,7 @@ impl Runtime {
             )
             .await?;
             match partition_move {
-                PartitionMove::Found(found) => watched = Some(found),
+                PartitionMove::Found(found) => watched = found,
                 PartitionMove::Underway(mut underway) => {
                     nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,

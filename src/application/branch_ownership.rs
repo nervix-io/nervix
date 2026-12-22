@@ -16,8 +16,7 @@
 
 use error_stack::ResultExt as _;
 use nervix_interconnect::{
-    BranchOwnershipRequest, BranchOwnershipResponse, BranchTablePageRequest,
-    HandoffReleasesRequest, HandoffReleasesResponse,
+    BranchOwnershipRequest, BranchOwnershipResponse, BranchTablePageRequest, HandoffReleasesRequest,
 };
 
 use super::{AppError, session_service::SessionServiceImpl};
@@ -57,12 +56,12 @@ impl SessionServiceImpl {
             .register_handler::<HandoffReleasesRequest, _, _>(move |_context, request| {
                 let service = service.clone();
                 async move {
-                    let released = service
+                    let run = service.inner.cluster.local_incarnation();
+                    service
                         .inner
                         .runtime
-                        .handoff_releases_differing_from(request.held)
-                        .await;
-                    HandoffReleasesResponse { released }
+                        .handoff_releases_differing_from(run, request.held)
+                        .await
                 }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)

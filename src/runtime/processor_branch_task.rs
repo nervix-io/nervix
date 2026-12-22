@@ -802,7 +802,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                 .await;
                 let error = match moving {
                     Ok(PartitionMove::Found(partition_move)) => {
-                        watched = Some(partition_move);
+                        watched = partition_move;
                         continue;
                     }
                     Ok(PartitionMove::Underway(partition_move)) => {

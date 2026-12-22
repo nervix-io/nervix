@@ -3,9 +3,11 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The places, reports, claims and maintenance that reach an owner between that copy
-//!   and the end of the move, whether the move is committed or given up.
+//!   and the end of the move, whether the move is committed or given up, and what a processor unit
+//!   does while one of its batches waits for that end.
 //! - **Depends on.** The production hold, copy, installation and release of one node's runtime, a
-//!   state store, a loopback cluster of one node, and a second node that asks the first one.
+//!   state store, a loopback cluster of one node, a second node that asks the first one, and the
+//!   production loop of a processor unit on it.
 //! - **Must not know.** How the leader of a move drives its steps on the other nodes.
 
 #![cfg_attr(
@@ -24,12 +26,17 @@ use futures_util::{future::join, poll};
 use nervix_execution::Executor;
 use nervix_interconnect::{EntityGatePurpose, OwnershipHandoffSelection, Transport};
 use nervix_models::{
-    ClusterSchedule, CoordinationIdentity, CreateParametrizer, CreateSchema, DataPlaneSettings,
-    EntityGateTargets, Model, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipTransition,
-    ParametrizerPartitionEpoch, ParametrizerPartitions, ParseAsType, PartitionTransition,
-    ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain, SchemaField,
+    ClusterNodeIncarnation, ClusterSchedule, CoordinationIdentity, CreateParametrizer,
+    CreateSchema, DataPlaneSettings, EntityGateTargets, Model, NodeUnitRef,
+    OwnershipStateRecoveryOutcome, OwnershipTransition, ParametrizerPartitionEpoch,
+    ParametrizerPartitions, ParseAsType, PartitionTransition, ResolvedParametrization,
+    ResolvedParametrizerPartitions, ScheduledDomain, SchemaField, StateInspectionBranchSelection,
 };
-use nervix_primitives::time::{sleep, timeout};
+use nervix_primitives::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 use nonzero_ext::nonzero;
 
 use super::super::{
@@ -40,12 +47,18 @@ use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_interconnect},
     registry::OwnershipFingerprints,
     runtime::{
-        EntityGateLease, RuntimeEnvironment, RuntimeSettings, decode_branch_lru_snapshot,
+        BranchTemplate, EntityGateLease, ProcessorNodeCommand, ProcessorRuntimeContext,
+        ProcessorUnitRead, RelayBroadcast, RelayRecordBatch, RelayRuntimeFanIn, RuntimeEnvironment,
+        RuntimeSettings, decode_branch_lru_snapshot,
+        processor_branch_task::{ProcessorNodeChannels, run_processor_node_runtime},
         test_fixtures::{
-            ReleaseQuestions, attach_loopback_cluster_over, connect_transports, domain, named,
-            scheduled_model, serve_handoff_releases, unpaced_domain_state,
+            ReleaseQuestions, attach_loopback_cluster_over, connect_transports, domain,
+            junction_branch_template, named, nonzero_capacity, publish_state_identity,
+            scheduled_model, serve_handoff_releases, test_schema, unpaced_domain_state,
         },
     },
+    runtime_ack::{AckCompletion, AckOutcome, AckProgress, AckSet},
+    runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -513,7 +526,8 @@ impl AskingNode {
                 async move { deciding.answer_branch_table_page(request) }
             })
             .expect("node-1 serves its partitions' tables once");
-        let questions = serve_handoff_releases(&planned.runtime, owner);
+        let run = ClusterNodeIncarnation::new(1);
+        let questions = serve_handoff_releases(&planned.runtime, owner, run);
 
         let transport = authority.interconnect("test", &named("node-3")).await;
         let runtime = Runtime::with_environment(
@@ -563,6 +577,107 @@ impl AskingNode {
             .wait_for(|seen| seen.asked == 2 && seen.open == 1)
             .await
             .expect("node-1 answers questions for as long as the test runs");
+    }
+}
+
+/// The running unit of a junction that `by_tenant` parametrizes. It reports every batch it takes to
+/// the partition of the batch's key.
+struct ReportingUnit {
+    input: RelayBroadcast<RelayRecordBatch>,
+    reads: mpsc::Sender<ProcessorUnitRead>,
+    shutdown: watch::Sender<bool>,
+    /// The unit takes commands for as long as somebody can send them.
+    _commands: mpsc::Sender<ProcessorNodeCommand>,
+    task: JoinHandle<()>,
+}
+
+impl ReportingUnit {
+    fn start(runtime: &Runtime) -> Self {
+        let junction = named::<ModelName>("route_orders");
+        publish_state_identity(
+            runtime,
+            &domain("default"),
+            ModelKind::Junction,
+            junction.clone(),
+        );
+        let template = BranchTemplate {
+            parametrizer: Some(named("by_tenant")),
+            ..junction_branch_template(junction.as_str(), "orders")
+        };
+        let input = RelayBroadcast::with_capacity(nonzero_capacity(1));
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let (commands, command_rx) = mpsc::channel(1);
+        let (reads, read_rx) = mpsc::channel(1);
+        let task = nervix_primitives::task::spawn(run_processor_node_runtime(
+            ProcessorRuntimeContext::new(runtime.clone(), domain("default")),
+            template,
+            vec![(
+                named("orders"),
+                RelayRuntimeFanIn::new(input.new_receiver()),
+            )],
+            shutdown_rx,
+            ProcessorNodeChannels {
+                commands: command_rx,
+                reads: read_rx,
+                claim_reports: None,
+            },
+            Vec::new(),
+            Duration::from_secs(3_600),
+        ));
+        Self {
+            input,
+            reads,
+            shutdown,
+            _commands: commands,
+            task,
+        }
+    }
+
+    /// Hands the unit a batch of one record of `key`. Returns what the record's source is told.
+    async fn hand(&self, key: &BranchKey) -> AckCompletion {
+        let (acks, told) = AckSet::root();
+        let batch = RelayRecordBatch::single(
+            test_schema(&[("value", ParseAsType::I64)]),
+            Some(key.clone()),
+            test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]),
+            acks,
+        )
+        .expect("one record forms a batch");
+        self.input
+            .broadcast(batch)
+            .await
+            .expect("the unit reads its relay");
+        told
+    }
+
+    /// The keys of the unit's branches, as an inspection reads them.
+    async fn branches(&self) -> Vec<Option<BranchKey>> {
+        let (response, answer) = oneshot::channel();
+        self.reads
+            .send(ProcessorUnitRead::SelectStateBranches {
+                selection: StateInspectionBranchSelection::All,
+                response,
+            })
+            .await
+            .expect("the unit takes reads");
+        let selected = timeout(WAIT, answer)
+            .await
+            .expect("the unit answers a read")
+            .expect("the unit keeps the read until it answers it")
+            .expect("a unit without stored state has nothing to restore first");
+        let mut keys = Vec::with_capacity(selected.branches.len());
+        for branch in selected.branches {
+            keys.push(branch.key);
+        }
+        keys
+    }
+
+    async fn stop(self) {
+        self.shutdown.send_replace(true);
+        timeout(WAIT, self.task)
+            .await
+            .expect("the unit stops")
+            .expect("the unit's task joins");
     }
 }
 
@@ -789,6 +904,71 @@ async fn a_record_of_a_known_key_waits_with_its_report_while_its_partition_moves
     );
 }
 
+/// A processor unit reports each batch to the partition of the batch's key before a branch takes it.
+/// The batch waits for as long as the partition's owner rests, and the unit goes on answering reads
+/// beside it. Nothing refuses the batch, and its branch takes it once the move is given up.
+#[nervix_primitives::test]
+async fn a_processor_unit_answers_reads_while_its_batch_waits_for_a_moving_partition() {
+    let authority = TestCertificateAuthority::generate();
+    let transport = authority.interconnect("test", &named("node-1")).await;
+    let planned = PlannedMove::over(
+        transport.clone(),
+        Declaration::of(Partitions::One),
+        Unit::SINGLE,
+        settings(),
+    )
+    .await;
+    let partition = planned.partition(planned.moving);
+    let asking = AskingNode::beside(&planned, &transport, &authority).await;
+    let acme = tenant("acme");
+    asking
+        .place(&acme, at(1))
+        .await
+        .expect("the owner places a key before the move");
+    let unit = ReportingUnit::start(&asking.runtime);
+    let copied = planned.copy().await;
+
+    let mut told = unit.hand(&acme).await;
+    timeout(WAIT, asking.until_waiting_for_a_release())
+        .await
+        .expect("the unit's node follows the releases of the node whose owner rests");
+    let named_meanwhile = unit.branches().await;
+    assert!(
+        named_meanwhile.is_empty(),
+        "the unit answers while its first batch waits, and has no branch yet: {named_meanwhile:?}"
+    );
+    let settled = poll!(pin!(told.wait_for_progress()));
+    assert!(
+        settled.is_pending(),
+        "the batch's source is told nothing while the batch waits, not {settled:?}"
+    );
+    assert_eq!(
+        Registry::of(&partition).await,
+        copied,
+        "the owner records no activity once its registry was copied for a move"
+    );
+
+    planned.give_up().await;
+    let outcome = timeout(WAIT, async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let AckProgress::Complete(outcome) = told.wait_for_progress().await {
+                return outcome;
+            }
+        }
+    })
+    .await
+    .expect("the end of the move wakes the waiting batch");
+    assert_eq!(outcome, AckOutcome::Ack, "the batch passes the unit");
+    assert_eq!(unit.branches().await, [Some(acme.clone())]);
+    let recorded = Registry::of(&partition).await;
+    assert!(
+        recorded.names(&acme) && recorded.branches != copied.branches,
+        "the owner that stays records the batch's activity: {recorded:?}"
+    );
+    unit.stop().await;
+}
+
 /// While a count change moves keys between partitions, a partition that is itself on its way to
 /// another node takes no key over: its next owner would not know the key, and the partition that
 /// held it would already have forgotten it.
@@ -843,7 +1023,7 @@ async fn a_key_that_is_being_taken_over_when_the_copy_is_asked_for_is_in_it() {
     let holder = planned.partition(moved.holder);
     let incarnation = holder.place(&moved.key, at(1)).await;
 
-    let turn = holder.service.owner.lock().await;
+    let deciding = holder.service.owner.lock().await;
     let mut placing = pin!(planned.place(&moved.key, at(2)));
     assert!(
         poll!(placing.as_mut()).is_pending(),
@@ -854,7 +1034,7 @@ async fn a_key_that_is_being_taken_over_when_the_copy_is_asked_for_is_in_it() {
         poll!(copying.as_mut()).is_pending(),
         "the copy waits for the partition's decision"
     );
-    drop(turn);
+    drop(deciding);
 
     let (placed, copied) = timeout(WAIT, join(placing, copying))
         .await
@@ -935,7 +1115,7 @@ async fn a_partition_forgets_no_key_once_its_registry_was_copied_for_a_move() {
     assert!(!Registry::of(&holder).await.names(&moved.key));
 }
 
-/// A claim can wait for its owner's turn while the node installs a schedule that gives the partition
+/// A claim can wait for the owner's lock while the node installs a schedule that gives the partition
 /// away. The owner it then reaches no longer speaks for the partition.
 #[nervix_primitives::test]
 async fn a_claim_changes_nothing_at_an_owner_that_was_replaced_while_it_waited() {
@@ -947,10 +1127,10 @@ async fn a_claim_changes_nothing_at_an_owner_that_was_replaced_while_it_waited()
     let decided = Registry::of(&replaced).await;
 
     let mut claiming = pin!(planned.claim(&moved, PartitionClaimStep::Release));
-    let turn = replaced.service.owner.lock().await;
+    let deciding = replaced.service.owner.lock().await;
     assert!(
         poll!(claiming.as_mut()).is_pending(),
-        "the claim waits for its turn"
+        "the claim waits for the owner"
     );
     let next = ParametrizerPartitionService::new(
         planned.subject(moved.holder),
@@ -961,11 +1141,11 @@ async fn a_claim_changes_nothing_at_an_owner_that_was_replaced_while_it_waited()
         replaced.service.freeze.clone(),
     );
     planned.runtime.install_partition_service(&next);
-    drop(turn);
+    drop(deciding);
 
     let answered = timeout(WAIT, claiming)
         .await
-        .expect("the claim is answered once it has its turn");
+        .expect("the claim is answered once it has the owner");
     assert_eq!(
         Registry::of(&replaced).await,
         decided,
@@ -990,8 +1170,15 @@ async fn a_partition_expires_no_branch_once_its_registry_was_copied_for_a_move()
     .await;
     let partition = planned.partition(planned.moving);
     let warm = tenant("warm");
+    let now = planned
+        .runtime
+        .bind_domain_clock(&domain("default"))
+        .expect("the domain runs")
+        .snapshot()
+        .expect("the domain's clock runs")
+        .now();
     planned
-        .place(&warm, Timestamp::now())
+        .place(&warm, now)
         .await
         .expect("the owner places a key before the move");
     let copied = planned.copy().await;
