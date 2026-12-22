@@ -965,6 +965,16 @@ Unexpected owner loss is not a handoff. The failed tasks and their volatile buff
 immediately, attached work is negatively acknowledged, and the scheduler promotes a live replica or
 chooses a fresh owner without waiting for a gate.
 
+Every retained checkpoint keeps the committed owner history in which it was written, as well as its
+local revision. The history comes from the later of the unit's committed owner choice and the
+owner's committed node-run record. A write that changes only replicas keeps the same owner history. A
+restarted owner may publish revision 12 again after reopening an older
+save, while a replica still holds a different revision 12 from its previous run. The newer owner
+history wins even when its local number is equal or lower. Likewise, a former owner's high-numbered
+save cannot outrank a checkpoint from the owner that replaced it. The history orders recovery
+inputs; it does not give a returning node permission to run. That permission comes from the
+committed schedule and its admission checks.
+
 The scheduler acts on what application health and gossip report, so a forced recovery can also move
 work off a node that is still running. That node stops the moved runtime when it applies the
 published schedule. A batch a relay owner routed to it for a moved consumer, and that reaches its
@@ -997,6 +1007,12 @@ the coordinator does not publish the schedule, every replica keeps its checkpoin
 scheduling pass prepares the recovery again with a fresh budget. A replica that liveness ended, or
 that answers that it holds nothing, is skipped, and the other failed-preparation policies below
 apply.
+
+On the destination, recovery captures a live checkpoint before checking stored copies. It keeps
+the owner history of the route that published that checkpoint, even when the requested placement
+now has a newer history. This lets a replica promote state published since its last periodic disk
+snapshot without treating a returning former owner's state as new. A durable copy remains eligible
+when a restarted replica has published an empty lifecycle handle but has not loaded the copy yet.
 
 A forced recovery of a WASM processor starts a new guest-state generation for every branch in the
 same schedule publication, and activation publishes the staged checkpoints in that generation. The
@@ -1871,6 +1887,13 @@ as the new layout, served, replicated, handed over, or selected by a forced reco
 committed schedule of a running domain removes it. Until the node has applied a schedule that names
 an entity,
 it has no fingerprint for that entity's schema-bound state and does not place that state at all.
+
+Within one placement, each checkpoint also records an owner history from the committed Raft log
+and a local revision within that history. The former changes when the owner changes, the unit is
+removed and recreated, or its owner starts a newly committed run. The latter may restart from a
+crash. Replication, acknowledgements, handoff and forced recovery compare the history first, then
+the local revision. Physical state keys remain the placement keys above, so older copies can be
+found and rejected without treating their local numbers as current.
 
 Recovery also validates the current representation before decoding its counts. The dedicated
 consensus database identifies its fixed-width 64-bit count shape; unrecognized stored state fails

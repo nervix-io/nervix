@@ -62,6 +62,7 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
     let schema = test_schema(&[("value", ParseAsType::I64)]);
     let mut assignment = runtime.replicated_materialized_stream_state(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),
@@ -235,6 +236,7 @@ async fn prepare_holder(runtime: &Runtime, sibling_value: Option<i64>) -> Prepar
     let schema = test_schema(&[("value", ParseAsType::I64)]);
     let mut assignment = runtime.replicated_materialized_stream_state(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),
@@ -464,6 +466,7 @@ async fn a_materialized_unit_deletes_the_row_of_the_branch_its_partition_removes
     let schema = test_schema(&[("value", ParseAsType::I64)]);
     let mut assignment = runtime.replicated_materialized_stream_state(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),
@@ -563,6 +566,7 @@ fn shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed()
                 let schema = test_schema(&[("value", ParseAsType::I64)]);
                 let mut assignment = runtime.replicated_materialized_stream_state(
                     RuntimeStatePlacement {
+                        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                         domain: domain.clone(),
                         state: RuntimeState::MaterializedRelay {
                             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -644,6 +648,7 @@ async fn a_materialized_relay_keeps_its_rows_while_its_partition_table_cannot_be
     let schema = test_schema(&[("value", ParseAsType::I64)]);
     let mut assignment = runtime.replicated_materialized_stream_state(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),

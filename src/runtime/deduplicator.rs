@@ -643,6 +643,7 @@ impl ReplicatedDeduplicatorState {
         published: &Generation<PublishedKeys>,
     ) -> Result<PersistedRuntimeStateEntry, Report<RuntimePersistenceError>> {
         Ok(PersistedRuntimeStateEntry {
+            lineage: self.placement.checkpoint_lineage.current(),
             lsm: published.revision,
             payload: encode_deduplicator_snapshot(&published.value)?,
         })
@@ -666,7 +667,7 @@ impl BranchSnapshotCodec for DeduplicatorSnapshotCodec {
             return Ok(None);
         };
         store
-            .persist_latest_snapshot(&state.placement, snapshot.lsm, &snapshot.payload)
+            .persist_captured_snapshot(&state.placement, &snapshot)
             .change_context(RuntimeStateOperationError::Persistence)?;
         Ok(Some(snapshot.lsm))
     }
@@ -1062,6 +1063,7 @@ mod tests {
     /// published in it.
     fn state_of(branch_key: Option<BranchKey>) -> Arc<ReplicatedDeduplicatorState> {
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("test").assured("the domain name is well formed"),
             state: RuntimeState::Deduplicator {
                 schema: SchemaFingerprint::from_digest([7; 32]),

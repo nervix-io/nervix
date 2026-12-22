@@ -477,6 +477,8 @@ checks = [
   "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_a_retired_replication_ends_its_announcer",
   "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_an_announcement_racing_the_replica_wait_is_never_missed",
   "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_an_offer_racing_the_end_of_an_announcement_is_always_announced",
+  "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_a_former_owner_report_cannot_confirm_the_new_history",
+  "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_a_replica_round_racing_an_owner_restart_keeps_the_new_offer",
   "runtime::state_replication::checkpoint_announcement::shuttle_tests::shuttle_checkpoint_announcement_close_cancels_pending_dispatch",
   "runtime::state_replication::routing::shuttle_tests::shuttle_state_replacement_and_retirement_fence_frames_in_flight",
   "runtime::state_replication::routing::shuttle_tests::shuttle_inferencer_eviction_racing_replacement_keeps_the_successor_route",
