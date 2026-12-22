@@ -538,7 +538,7 @@ using a different trust set from its peers will have its new connections refused
 restart, check voters and connectivity from the cluster status before returning it to service.
 
 For a renewal under the same CA, install the certificate and key together and then send the node
-SIGHUP, which [reloads its files](node-settings.md#reloading-node-files). If the candidate fails
+SIGHUP, which [reloads its files](node-file-reload.md). If the candidate fails
 validation, the node keeps the active bundle and logs the refusal. Plan a trust-anchor change across
 all nodes, including any that are offline when the other nodes change.
 
@@ -709,7 +709,7 @@ Emitter statements exchanged through the control plane use explicit `KEY` expres
 `WIRE_CONTRACT` fingerprint identifies the replicated changes of a domain's schedule, each with
 [what it depends on and the Models and unit records it
 writes](./consensus-storage-and-replication.md#domain-schedule-records), and that archived Model
-layout, including the structured conversion function and its optional written result type, the `parametrizer` Model with a required positive branch maximum, rate-limit clauses on NATS subject, Redis pub/sub and WebSocket connection ingestors, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
+layout, including the structured conversion function and its optional written result type and the optional written result type of each JSON value read, the `parametrizer` Model with a required positive branch maximum, rate-limit clauses on NATS subject, Redis pub/sub and WebSocket connection ingestors, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
 inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
 codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
 typed `payload` expression scope, the `list_range` call that selects consecutive list items,
@@ -3564,7 +3564,7 @@ connection, or the deadline its caller named passes first, which fails the excha
 describes what it means for commits.
 
 Interconnect certificate, key, and CA files are one credential bundle, which a node reads again only
-when SIGHUP asks it to [reload its files](node-settings.md#reloading-node-files). The operator
+when SIGHUP asks it to [reload its files](node-file-reload.md). The operator
 signals once every file is installed, so a multi-file update cannot install a mixed generation. A
 candidate replaces the active bundle only when it is complete and valid, and only when every other
 file the reload reads passed its check too. Valid means it passes every check startup makes, as

@@ -6,6 +6,7 @@ import io.nervix.client.Nervix;
 import io.nervix.client.suite.support.Cluster;
 import java.util.HashMap;
 import java.util.List;
+import java.util.regex.Pattern;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
@@ -32,6 +33,45 @@ public final class InspectionTests {
                 assertNull(outcome.nodeInspection());
             }
         }
+    }
+
+    @Test
+    void stateMemoryIsTheStateLineOfTheNodeThatHoldsIt() throws Exception {
+        var cluster = new Cluster();
+        String relay = cluster.unique("remembered"), ingestor = cluster.unique("remember_in");
+        try (var session = cluster.connect()) {
+            completed(session, "CREATE RELAY " + relay + " SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
+            completed(session, "CREATE CLIENT PRODUCER INGESTOR " + ingestor + " FROM SCHEMA suite_row "
+                + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+                + "TIMESTAMP NOW TO " + relay + " INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+            try (var writing = cluster.producer(session, ingestor); var schema = writing.schema();
+                    var batch = build(schema, 72); var cancel = deadline()) {
+                long submission = writing.submit(batch, cancel);
+                try (var result = writing.rejoin(submission, cancel)) {
+                    assertEquals(Nervix.SubmissionResult.COMPLETED, result.info().result());
+                }
+            }
+            // The relay keeps its last row as state, on whichever node owns it.
+            waitUntil(() -> stateMemory(session).stream().anyMatch(bytes -> bytes > 0), "no node held state memory");
+        }
+    }
+
+    /**
+     * The bytes in the {@code State} line of every node that reports its held memory, in node order. The same
+     * reply shows the figures in the server's own text, and both must agree.
+     */
+    private static List<Long> stateMemory(Nervix.Session session) {
+        try (var cancel = deadline(); var outcome = session.command("SHOW NODES;", cancel);
+                var nodes = outcome.nodeInspection()) {
+            assertNotNull(nodes);
+            var typed = numbers("\\{\"holder\":\"State\",\"bytes\":(\\d+)}", nodes.json());
+            assertEquals(numbers(" state=(\\d+)", outcome.message()), typed);
+            return typed;
+        }
+    }
+
+    private static List<Long> numbers(String pattern, String text) {
+        return Pattern.compile(pattern).matcher(text).results().map(found -> Long.parseLong(found.group(1))).toList();
     }
 
     @Test

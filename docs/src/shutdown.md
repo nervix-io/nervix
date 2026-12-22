@@ -61,7 +61,7 @@ action; a diagnostic node whose deadlock diagnostics cannot start refuses to sta
 that arrives while the node is still starting is held rather than lost: it takes effect once startup
 completes.
 
-SIGHUP never stops a node. It asks the node to [reload its files](node-settings.md#reloading-node-files)
+SIGHUP never stops a node. It asks the node to [reload its files](node-file-reload.md)
 and logs `file reload signal received; reloading the node's files`. The signal thread only hands the
 request to the node's reload owner, so a reload whose file read never returns holds up neither a
 termination signal nor the forced exit a repeated one asks for. Once the node's stop was requested,
@@ -453,7 +453,10 @@ discards the body if it is still in the pause buffer.
 
 Endpoint ingestor close and terminal table clearing end each exact intake lifetime before withdrawing
 its binding. HTTP requests and WebSocket sessions that retained a route then see absent intake on
-later admission; a replacement ingestor does not reopen that retained lifetime. A request already
+later admission; a replacement ingestor does not reopen that retained lifetime. Only an ingestor
+whose quiesce is engaged when it closes leaves a stand-in that admits into that quiesce, and a
+node's termination engages the quiesce of every ingestor with its shutdown cause, which refuses
+whatever the mode, so the stand-in refuses too. A request already
 holding an intake lease may finish within the listeners' grace period. Endpoint definitions and
 intake leases are volatile publications and are reconstructed from the installed revision on startup.
 
