@@ -62,6 +62,7 @@ impl WasmCheckpointBenchmark {
                 )])
                 .assured("a benchmark branch key names one field");
                 let placement = RuntimeStatePlacement {
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                     domain: domain.clone(),
                     state: RuntimeState::WasmProcessor {
                         schema: SchemaFingerprint::from_digest([0; 32]),

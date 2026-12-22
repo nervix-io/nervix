@@ -42,6 +42,7 @@ const INSPECTIONS: usize = 3;
 
 fn placement() -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: DomainName::parse("shuttle").assured("a literal domain name is valid"),
         state: RuntimeState::WasmProcessor {
             schema: SchemaFingerprint::from_digest([7; 32]),

@@ -203,6 +203,11 @@ does. See [Checkpoint Identity](./shutdown.md#checkpoint-identity).
 
 Within one placement, the revision orders generations. The owner stamps each publication with the
 next revision of its placement, and a restored branch continues from the revision it restored.
+For replication and recovery, that local revision is paired with the committed owner history. A
+restarted owner can resume from an older local save without letting a replica's higher number from
+the previous run hide its new tensors. A former owner that rejoins with a high-numbered old tensor
+snapshot loses to the current owner's history. The history orders copies; the committed schedule
+still decides which node may run the inferencer.
 
 ## Snapshots
 
