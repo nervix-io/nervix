@@ -435,7 +435,9 @@ remote delivery acknowledgment exists. Because every frame is flushed before its
 the sender holds nothing between publishes, so stopping the emitter leaves it nothing of its own to
 send. A record is delivered once every frame of its write was written. Connection establishment
 and write failures are infrastructure errors: the connection is rebuilt, and the records the write
-never sent are retried on the declared backoff. Over UDP every datagram is its own transfer, so a
+never sent are retried on the declared backoff. `DESCRIBE EMITTER` shows the address a connection
+failed at, or the step a write failed in, with the reason. Over UDP every datagram is its own
+transfer, so a
 failed datagram leaves every record of the write for retry, records whose datagrams were already
 sent included, and those may arrive more than once.
 
