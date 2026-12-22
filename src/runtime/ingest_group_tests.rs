@@ -2452,7 +2452,7 @@ async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
         .assured("the three rows share their schema and branch");
     // Empty sidecars surround the live root, so its retained renewal presence must include the
     // whole input, rather than only its first or last row.
-    input.acks[1] = acks;
+    input.acks = vec![AckSet::empty(), acks, AckSet::empty()].into();
     let ack_timing = SharedRemoteAckTiming::default();
     let mut prepared = Box::pin(prepare_parametrized_entrypoint_input(
         &executor,

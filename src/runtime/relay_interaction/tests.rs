@@ -553,7 +553,7 @@ async fn a_batch_leaves_its_branch_once_a_detached_reader_outside_it_has_it() {
         };
         let (input, broadcast) = source("events", 1, Some(policy));
         let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
-        let mut interaction: RelayInteraction =
+        let mut interaction =
             RelayInteraction::new(vec![input.outside_branches(mode)], shutdown_rx, None, None)
                 .expect("interaction must build");
         let acme = counted_branch("acme");
