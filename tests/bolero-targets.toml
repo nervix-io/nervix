@@ -1812,10 +1812,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/registry/__fuzz__/registry__entity_hold_order__tests__bolero_every_affected_node_drains_before_its_rows_would_meet_a_closed_relay/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "registry-entity-hold-order"
-invariant = "The phases of an alteration's hold drain every affected node before its rows would meet a relay the hold has closed, its ingestors before any relay closes, close exactly the relays the alteration has to hold, and are as few as any such order needs; a planned move holds every running member of the placement group it moves and no node the change creates; its phases drain the same nodes as safely, hold exactly the relays the move has to hold, close each only with a moved node that reads it, and drain only the moved units, its ingestors first exactly when their rows reach a held relay or a moved node of another cluster node can hold them; either asks exactly the cluster nodes on which a record of an affected ingestor can wait for its acknowledgement, each for the graph nodes that can hold one there and the relays those read it from."
+invariant = "The phases of an alteration's hold drain every affected node before its rows would meet a relay the hold has closed, its ingestors before any relay closes, close exactly the relays the alteration has to hold, and are as few as any such order needs; a held relay whose rows a node outside the hold carries on into another held one empties before that one closes; a planned move holds every running member of the placement group it moves and no node the change creates; it holds a relay between two moved nodes exactly when its rows pass between cluster nodes, a moved generator samples it or a staying node carries its rows into a held one; its phases drain the same nodes as safely, close each relay only with a moved node that reads it, drain only the moved units, and drain a moved node before the moved node a held relay feeds from it, its ingestors first exactly when their rows reach a held relay or a moved node of another cluster node can hold their records; every cluster node hands on what it holds before any freezes exactly when the rows of the move can pass between them; a moved ingestor waits for its acknowledgements before a relay closes only when a moved node of another cluster node can hold its records or a node the move leaves in place could hold its rows on the way there; either hold asks exactly the cluster nodes on which a record of an affected ingestor can wait for its acknowledgement, each for the graph nodes that can hold one there and the relays those read it from."
 manifest = "Cargo.toml"
 max_input_bytes = 96
 package = "nervix-server"
@@ -6462,10 +6462,10 @@ test_target = "test:connectors"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/runtime_state__replication_properties__bolero_intake_unit_requests_preserve_their_selection/corpus"
-domain_version = 38
+domain_version = 39
 features = []
 id = "interconnect-intake-units"
-invariant = "The bounded unary and duplex codecs preserve the gate's whole-entity or exact-unit selection, the drain exchange's opening, the question of every kind (entity, paused domain with its revision and the reorderers whose ordering ends, in order, every backup cut step, drop report with and without its end, partition transition with its epoch and asked units, record delivery with its graph nodes) and the cancellation identity, every pending and answered reading of every kind and every failed answer, release's settled revision, and the unit of an ingestor describe request. All admission charges are released."
+invariant = "The bounded unary and duplex codecs preserve the gate's whole-entity or exact-unit selection, the drain exchange's opening, the question of every kind (entity with its own identity, its hold and every step, paused domain with its revision and the reorderers whose ordering ends, in order, every backup cut step, drop report with and without its end, partition transition with its epoch and asked units, record delivery with its graph nodes) and the cancellation identity, every pending and answered reading of every kind and every failed answer, release's settled revision, and the unit of an ingestor describe request. All admission charges are released."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-interconnect"

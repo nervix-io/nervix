@@ -241,6 +241,13 @@
           "run": ["mixed-instability", "--seed", "45", "--duration", "30m", "--policy", "temporary-quorum-loss"]
         },
         {
+          "id": "relocated-chain",
+          "shard": 2,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of rows lost by a RELOCATE while they were on their way",
+          "run": ["relocated-chain", "--nodes", "3"]
+        },
+        {
           "id": "leader-crash-1",
           "shard": 2,
           "budget_minutes": 6,

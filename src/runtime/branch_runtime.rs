@@ -789,6 +789,17 @@ impl BranchRuntime {
         }
     }
 
+    /// Whether `processor_id` takes the domain's next force flush: always while its unit is not
+    /// frozen by a planned move, and, while it is, only once it holds no output it has not
+    /// published, since it then has nothing to release and answers the flush at once.
+    pub(super) fn processor_takes_force_flush(
+        &self,
+        processor_id: &ModelName,
+        ownership_frozen: bool,
+    ) -> bool {
+        !ownership_frozen || !self.processor_holds_unpublished_output(processor_id)
+    }
+
     /// Whether `processor_id` still holds output it accepted and has not published: input its
     /// collectors hold, or batches its routes buffer. What it holds back until its time, its
     /// partner or further input, and messages waiting on materialized state, are none of it.

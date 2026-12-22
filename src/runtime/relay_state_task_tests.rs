@@ -20,7 +20,9 @@ use nervix_interconnect::{
     PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, ReleasedKey,
     RemoteOperationFailure, RuntimeState,
 };
-use nervix_models::{ModelKind, ModelName, NodeRef, ParseAsType, SchemaFingerprint, Timestamp};
+use nervix_models::{
+    ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType, SchemaFingerprint, Timestamp,
+};
 use nervix_primitives::{
     task::spawn,
     time::{sleep, timeout},
@@ -120,8 +122,11 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
         .await
         .expect("materialized batch should queue");
     // No unit of the previous count answers in this runtime, so the batch waits for the catalog
-    // of the rows they hold, holding its work.
-    let counters = runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Relay, &relay));
+    // of the rows they hold, holding its work. It is the work of this unit, whose move waits for it.
+    let counters = runtime.unit_quiesce_counters(
+        &domain,
+        NodeUnitRef::new(NodeRef::new(ModelKind::Relay, &relay), unit),
+    );
     timeout(Duration::from_secs(30), async {
         while counters.outstanding_work() == 0 {
             sleep(Duration::from_millis(10)).await;

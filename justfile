@@ -6104,6 +6104,11 @@ test-chaos-window-terminal:
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
+# Run the relocated-chain option checks, its burst generator, its expected results, the readings it
+# names as lost and its strict verdict without the other external harness checks.
+test-chaos-relocated-chain:
+    exec bash scripts/chaos/tests/relocated-chain-self-test.sh
+
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
 # symptomatic and unjudgeable evidence, without the other external harness checks or Docker.

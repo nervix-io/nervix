@@ -783,7 +783,10 @@ impl IncomingExchange {
                 }
                 item = self.items.next() => match item {
                     Ok(Some(ChargedItem { item: DrainQuestion::Watch(watch), charge }))
-                        if self.context.authenticates(watch.coordination()) =>
+                        if self.context.authenticates(watch.coordination())
+                            && watch
+                                .gate()
+                                .is_none_or(|gate| self.context.authenticates(gate)) =>
                     {
                         drop(charge);
                         if self.cancellation.contains_key(watch.coordination()) {
