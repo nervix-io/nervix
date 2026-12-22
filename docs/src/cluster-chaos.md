@@ -4804,11 +4804,12 @@ A few soak entries need explanation:
 - **`stopped-intake-1` and `stopped-intake-3`.** The chaos reproduction of [records lost by a
   `STOP` while their ingestor held them](https://app.clickup.com/t/1k5v1m793x2), on one node and on
   three, so a stop that leaves them behind cannot return unnoticed. They join shards 1 and 8, two
-  of the lightest, with 10 and 12 minutes. On a developer worker, runs against an image with the
-  defect took under three minutes each without the verifier self-check, which a suite runs once for
-  every entry. About twenty seconds of that is the route's own computing, which a CI worker does
-  more slowly, so the budgets hold a worker several times slower. The first runs on the CI worker
-  against the image of the fix measure them again.
+  of the lightest, with 10 and 12 minutes. On a loaded developer worker, runs against an image with
+  the defect took under three minutes each and runs against the image of the fix under four, both
+  without the verifier self-check, which a suite runs once for every entry. About twenty seconds of
+  that is the route's own computing, which a CI worker does more slowly, so the budgets hold a
+  worker about three times slower. The first runs on the CI worker against the image of the fix
+  measure them again.
 - **`stopped-poll-1` and `stopped-poll-3`.** The chaos reproduction of [records lost by a `STOP`
   while their ingestor still read them](https://app.clickup.com/t/1k5v1m794e5), on one node and on
   three, so a stop that leaves them behind cannot return unnoticed. They join shards 10 and 18, the
