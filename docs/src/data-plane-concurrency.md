@@ -2986,7 +2986,9 @@ with the saves they wait for over the production moves. Two scenarios kill every
 units' next periodic snapshots. In `A key that moved to a new partition keeps the window row it
 saved there when every node is killed`, the claimant has just settled its claim. In `A key that
 moves away and back keeps its newest window row when every node is killed in between`, the holder
-has just forgotten the key, which a later count change gives back to it.
+has just forgotten the key, which a later count change gives back to it. The external chaos scenario
+[moved-branch](./cluster-chaos.md#moved-branch) repeats the first crash on the packaged image, while
+another key still has to move.
 `shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins` races the save's step into the
 node's memory with the beginning of a later owner history.
 

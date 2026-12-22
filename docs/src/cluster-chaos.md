@@ -4742,9 +4742,9 @@ A few soak entries need explanation:
   key only after the claimant has persisted a lifecycle that names
   it](https://app.clickup.com/t/1k5v1m793x6), so a partition change that loses readings when a node
   crashes right after a move cannot return unnoticed. It joins the lightest shard, 1, with 15
-  minutes. On a developer worker, runs against the image of the base revision took under seven
-  minutes, the verifier self-check included. The first runs on the CI worker against the image of
-  the fix measure it again.
+  minutes. On a developer worker, runs against the image of the base revision took up to 7 minutes 8
+  seconds, about four of them for the verifier self-check that a suite runs once for every entry.
+  The first runs on the CI worker against the image of the fix measure it again.
 - **`paused-endpoint-1` and `paused-endpoint-3`.** The chaos reproduction of [Keep every HTTP
   record while a statement pauses its domain](https://app.clickup.com/t/1k5v1m78y5u), on one node
   and on three, so an endpoint that drops or refuses posts during a pause cannot return unnoticed.
