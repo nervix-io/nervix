@@ -297,8 +297,12 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=180
                 overall_timeout=1800
             elif [[ "${scenario}" == returning-branch || "${scenario}" == observed-handoff \
-                || "${scenario}" == paused-endpoint || "${scenario}" == iceberg-commit-drop ]]; then
+                || "${scenario}" == paused-endpoint ]]; then
                 record_count=180
+                overall_timeout=1200
+            elif [[ "${scenario}" == iceberg-commit-drop ]]; then
+                # The paced load must outlast the destination's start and the commit's wait.
+                record_count=300
                 overall_timeout=1200
             elif [[ "${scenario}" == capability-roll || "${scenario}" == parameter-return \
                 || "${scenario}" == parameter-live || "${scenario}" == prerequisite-refusal \

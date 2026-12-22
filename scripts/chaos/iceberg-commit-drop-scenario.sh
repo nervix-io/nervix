@@ -89,12 +89,12 @@ iceberg_drop_bucket_created() {
     load_exited_cleanly "${container_id}"
 }
 
-# True once DESCRIBE EMITTER names OWNER as the emitter's owner and the emitter is ready.
+# True once DESCRIBE EMITTER names OWNER as the emitter's owner and reports its status OK.
 iceberg_drop_emitter_placed() {
     local owner="$1"
     local output="$2"
     iceberg_drop_cli "DESCRIBE EMITTER ${iceberg_drop_emitter};" >"${output}" 2>&1 || return 1
-    grep -Fq "owner: ${owner}" "${output}" && grep -Fq 'ready: true' "${output}"
+    grep -Fxq "owner: ${owner}" "${output}" && grep -Fxq 'status: OK' "${output}"
 }
 
 # The client's ledger of posts, as the runner last read it from the client's log.
