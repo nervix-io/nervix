@@ -258,6 +258,7 @@ impl Runtime {
                 entity_gate_tasks: EntityGateTasks::default(),
                 active_domain_alters: Default::default(),
                 state_identities: DashMap::default(),
+                checkpoint_lineages: DashMap::default(),
                 state_replication_routing: Default::default(),
                 client_ingestors: DashMap::default(),
                 client_emitters: DashMap::default(),

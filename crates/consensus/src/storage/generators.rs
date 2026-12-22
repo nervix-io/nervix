@@ -963,7 +963,11 @@ fn write_schedule_again(
             }
             state.schedule = state
                 .schedule
-                .after(domain, &DomainWrites { models, units })
+                .after(
+                    domain,
+                    &DomainWrites { models, units },
+                    arbitrary.entropy().any_u64(),
+                )
                 .assured("the same Models schedule the node of every unit they scheduled before");
         }
         _ => state.schedule_domain(domain, None),

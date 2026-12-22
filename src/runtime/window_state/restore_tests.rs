@@ -171,6 +171,7 @@ impl StoredWindow {
     /// The state a branch restores this window from after a restart.
     fn state(&self) -> ReplicatedWindowProcessorState {
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: crate::runtime::domain("default"),
             state: RuntimeState::WindowProcessor {
                 schema: nervix_models::SchemaFingerprint::from_digest([5; 32]),
@@ -183,6 +184,7 @@ impl StoredWindow {
         ReplicatedWindowProcessorState::new(
             placement,
             Some(PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 3,
                 payload: self.payload.clone(),
             }),

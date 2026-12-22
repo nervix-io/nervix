@@ -147,7 +147,7 @@ fn each_settings_refusal_stays_typed_and_keeps_its_wording() {
 }
 
 /// A trust root the node cannot read keeps the contract's read failure beneath the emitter's,
-/// described by the file it names.
+/// described by the file it names and the reason the node could not read it.
 #[nervix_primitives::test]
 async fn a_trust_root_that_cannot_be_read_keeps_the_contract_read_failure() {
     let missing = "/nervix/missing/ca.pem";
@@ -181,7 +181,8 @@ async fn a_trust_root_that_cannot_be_read_keeps_the_contract_read_failure() {
     assert_eq!(
         description(&error),
         Some(format!(
-            "failed to read OTEL TLS CA certificate '{missing}'"
+            "failed to read OTEL TLS CA certificate '{missing}': No such file or directory (os \
+             error 2)"
         ))
     );
 }

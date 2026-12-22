@@ -5326,34 +5326,6 @@ workloads = [
 ]
 
 [[owner]]
-path = "src/registry/storage.rs"
-workloads = [
-  "scenario.inherited-kafka-readers",
-  "stress.inherited-kafka-readers",
-  "scenario.inherited-pulsar-readers",
-  "stress.inherited-pulsar-readers",
-  "scenario.inherited-growth",
-  "stress.inherited-growth",
-  "scenario.inherited-regroup",
-  "stress.inherited-regroup",
-  "scenario.inherited-shared-readers",
-  "stress.inherited-shared-readers",
-  "scenario.inherited-count-agreement",
-  "stress.inherited-count-agreement",
-  "scenario.inherited-topology-restore",
-  "stress.inherited-topology-restore",
-
-  "parameters.request-header-cap",
-  "parameters.live",
-  "parameters.restart",
-  "parameters.return",
-  "scenario.diagnostic-nodes",
-  "scenario.diagnostic-server-processes",
-  "stress.diagnostic-nodes",
-  "stress.diagnostic-server-processes",
-]
-
-[[owner]]
 path = "src/runtime/branch_aggregated_state.rs"
 workloads = [
   "scenario.ingestor-instance-01",
@@ -7766,6 +7738,11 @@ workloads = []
 [[owner]]
 gap = "No diagnostic workload leases a scripted pool. The wait log its leases publish through is covered by the fake connector's host tests and the pooled-client tests of the shared client registry; no Deloxide claim covers its lock."
 path = "crates/connector-fake/src/pooled_client.rs"
+workloads = []
+
+[[owner]]
+gap = "The WebSocket signaling unit tests instantiate this fake host. It takes its frame log lock once per append or snapshot. The diagnostic scenarios drive the server endpoint or the outbound WebSocket client through their production signaling services."
+path = "crates/connector-fake/src/websocket_signaling.rs"
 workloads = []
 
 [[workload]]
