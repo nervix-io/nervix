@@ -909,6 +909,12 @@ upgrade through all later frames, including signaling data frames. Readers share
 allocation and borrow its prepared intakes; they do not clone route vectors, programs, codecs, or
 sender maps and do not return to a concurrent registry for each frame.
 
+The signaling engine hands accepted data to the endpoint's per-connection intake through
+`WebsocketSignalingHost`. The intake keeps the frame charged while it waits for the answer and
+can service the same socket while a pause holds the frame. The route-table, acknowledgement and
+pause Shuttle checks exercise the downstream owners. The endpoint scenarios exercise the socket
+handoff and responses.
+
 Each ingestor lifetime publishes its optional intake through `ArcSwapOption`. It also owns a
 `TaskTracker` for request handoffs. A request borrows the published intake, registers a token, and
 then checks that admission to that tracker is open. The count and closed bit share one atomic
