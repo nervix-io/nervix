@@ -77,11 +77,7 @@ impl Runtime {
             .map(|service| service.key().clone())
             .collect::<Vec<_>>();
         for key in stale {
-            if let Some((_, service)) = self.inner.parametrizer_partitions.remove(&key) {
-                self.inner
-                    .previous_parametrizer_partitions
-                    .insert((key, service.subject.epoch), service);
-            }
+            self.set_partition_service_aside(&key);
         }
     }
 
@@ -147,14 +143,8 @@ impl Runtime {
             self.release_restored_branch_lru_snapshot(restored);
         }
         owner.needs_resync = true;
-        owner.transition = UnitPartitionTransition::of(node, subject.unit);
-        if let Some(transition) = owner.transition.as_ref() {
-            owner.holdings = Some(HoldingsTracker::begin(
-                self,
-                partition_key(subject),
-                transition,
-                owner.registry.branches().map(|(key, _)| Some(key.clone())),
-            ));
+        if let Some(unit) = UnitPartitionTransition::of(node, subject.unit) {
+            owner.transition = Some(OwnerTransition::begin(self, subject, unit, &owner.registry));
         }
         self.enforce_installed_partition_limit(&mut owner, None)?;
         self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));
@@ -236,7 +226,11 @@ impl Runtime {
                     .get(&service_key)
                     .map(|service| service.value().clone());
                 let mut retained = None;
+                // Held until the next service is installed, so that no claim ends in an owner
+                // that no longer decides.
+                let mut _claiming = None;
                 if let Some(existing) = &existing {
+                    _claiming = Some(existing.claims.lock().await);
                     let mut current = existing.owner.lock().await;
                     if let Some(current) = current.as_mut()
                         && current.subject == subject

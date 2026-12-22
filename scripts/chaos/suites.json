@@ -235,6 +235,13 @@
           "run": ["cluster-restart", "--nodes", "3"]
         },
         {
+          "id": "traded-keys",
+          "shard": 1,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Branch Ownership 14; budget estimated before the first CI measurement",
+          "run": ["traded-keys", "--nodes", "3"]
+        },
+        {
           "id": "mixed-seed-45",
           "shard": 2,
           "budget_minutes": 60,
