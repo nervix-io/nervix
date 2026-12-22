@@ -195,9 +195,10 @@ and acknowledgement boundaries.
 
 PyCapsules share Arrow array buffers across the language boundary; this does not remove IPC encoding
 or transport copies. Ruby and Java bulk arrays copy, while their retained native buffer views
-borrow. Widths, float bits, signed DATETIME and DURATION nanoseconds, embedded NULs and non-UTF-8
-bytes survive their declared mappings; Java uses a `long`'s bits for unsigned 64-bit values. No
-binding introduces row-map payloads, implicit numeric conversions or per-cell callbacks from Rust.
+borrow. Widths, float bits, signed DATETIME and DURATION nanoseconds, every digit of a DECIMAL,
+embedded NULs and non-UTF-8 bytes survive their declared mappings; Java uses a `long`'s bits for
+unsigned 64-bit values. No binding introduces row-map payloads, implicit numeric conversions or
+per-cell callbacks from Rust.
 
 ## Typed Inspection
 

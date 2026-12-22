@@ -139,6 +139,12 @@ pub const MONGODB_STORE_ENCODINGS: StoreEncodings = {
                 reason: "no BSON type holds a DURATION losslessly",
             },
         ),
+        ScalarEncoding::new(
+            S::Decimal,
+            E::Rejected {
+                reason: "a MongoDB emitter writes no DECIMAL",
+            },
+        ),
     ];
     StoreEncodings::new(VALUES, "Array", VALUES)
 };

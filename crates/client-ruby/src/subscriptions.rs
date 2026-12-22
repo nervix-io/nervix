@@ -125,10 +125,16 @@ impl Event {
     fn column(&self, args: &[Value]) -> Result<RArray, Error> {
         let (column, part) = Self::column_args(args)?;
         let cells = self.event.cells(part, column).map_err(errors::raise)?;
+        let schema = self.event.schema().map_err(errors::raise)?;
+        let decimal = schema
+            .field(part, column)
+            .map_err(errors::raise)?
+            .ty
+            .innermost_decimal();
         let ruby = Ruby::get().assured("a native Ruby method holds the GVL");
         let values = ruby.ary_new_capa(cells.len());
         for cell in cells {
-            values.push(values::cell(&ruby, cell)?)?;
+            values.push(values::cell(&ruby, cell, decimal)?)?;
         }
         Ok(values)
     }

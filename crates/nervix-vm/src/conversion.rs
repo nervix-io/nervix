@@ -407,6 +407,8 @@ pub(crate) fn convert(
         TypedArray::Utf8(values) => text::read(values, target),
         TypedArray::Binary(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => Err(unsupported(input.data_type(), target)),
     }
@@ -437,6 +439,8 @@ pub(crate) fn failure(
         TypedArray::Boolean(_)
         | TypedArray::Binary(_)
         | TypedArray::Duration(_)
+        | TypedArray::Decimal128(_)
+        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };
