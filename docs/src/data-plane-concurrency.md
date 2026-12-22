@@ -2749,19 +2749,19 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
 
 1. The claimant parks the first input of a key it does not hold while the key may lie elsewhere,
    reading its catalog first when it has not: one page at a time from every other unit of the
-   previous count. Parked input counts against the unit's bound, the capacity of its input relay's
-   owner buffers; a full claimant takes no further input, so the relays hold the rest back. Once
-   its claim has started a key's branch (step 3), the key's input gives its place back and counts
-   against a bound of its own: the claimant is also full when more of that input waits than the same
-   capacity. So a unit never parks more than twice the capacity. Parked input keeps its quiesce
-   work, so a drain waits for the claim. A unit that stops refuses the input of every key whose
-   state still lies in its holder, so that its sources send it again, and runs the input of a key
-   whose branch its claim has started. A materialized relay's unit of the current count does not
-   wait for a batch: its state task reads its catalog when it starts and claims every row the
-   catalog names, since a row is read far more often than it is written and a row moved only by its
-   next write could hold the transition open until its TTL.
-   At most as many of those claims as the unit parks batches are in flight at once, and a batch for
-   a key whose claim is in flight waits for that claim.
+   previous count. Parked input counts against the unit's bound: one batch for a processor's unit,
+   and the capacity of the relay's owner buffers for a materialized relay's unit. A full claimant
+   takes no further input, so the relays hold the rest back. Once its claim has started a key's
+   branch (step 3), the key's input gives its place back and counts against a second bound of the
+   same size: the claimant is also full when more of that input waits than the bound allows. So a
+   unit never parks more than twice its bound. Parked input keeps its quiesce work, so a drain waits
+   for the claim. A unit that stops refuses the input of every key whose state still lies in its
+   holder, so that its sources send it again, and runs the input of a key whose branch its claim has
+   started. A materialized relay's unit of the current count does not wait for a batch: its state
+   task reads its catalog when it starts and claims every row the catalog names, since a row is read
+   far more often than it is written and a row moved only by its next write could hold the transition
+   open until its TTL. At most as many of those claims as the unit parks batches are in flight at
+   once, and a batch for a key whose claim is in flight waits for that claim.
 2. The claimant asks the holder to release the key. A processor holder stops the key's branch with
    a handoff, which drains its pending work and persists its final state, keeps the key in its
    lifecycle as a released slot, and answers with the key's lifetime and the descriptor of each

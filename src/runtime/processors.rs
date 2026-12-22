@@ -32,10 +32,10 @@ use ordered_float::OrderedFloat;
 use sorted_vec::SortedSet;
 
 use super::{
-    BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchRuntime, BranchScope,
-    CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest, CorrelatorBranchState,
-    DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererBatch,
-    HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
+    BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchKey, BranchRuntime,
+    BranchScope, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
+    CorrelatorBranchState, DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot,
+    HeldReordererBatch, HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
     RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
     ReplicatedWindowProcessorState, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
     RuntimeInputCollector, SharedRemoteAckTiming, WasmGuestStateResetFence, WasmLiveInstance,

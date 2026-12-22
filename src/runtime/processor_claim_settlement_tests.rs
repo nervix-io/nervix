@@ -1195,9 +1195,9 @@ async fn a_unit_runs_a_claimed_keys_input_once_the_lifecycle_that_names_it_is_st
     processor.stop().await;
 }
 
-/// The default relay capacity lets a unit park one input. The input of a claim whose branch runs
-/// here already, and which waits only for its stored lifecycle, leaves that place free, so the unit
-/// goes on taking its other keys' input while the lifecycle is saved.
+/// A unit parks one input of keys it still locates or claims. The input of a claim whose branch
+/// runs here already, and which waits only for its stored lifecycle, leaves that place free, so the
+/// unit goes on taking its other keys' input while the lifecycle is saved.
 #[nervix_primitives::test]
 async fn a_unit_takes_its_other_keys_input_while_an_installed_claim_waits_for_its_lifecycle() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);

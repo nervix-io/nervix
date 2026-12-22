@@ -314,9 +314,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     if let (Some(transition), Some(reports)) =
                         (template.partition_transition.clone(), claim_reports.clone())
                     {
-                        // A unit parks no more input of keys it still locates or claims than its
-                        // input relay's owner buffers, and no more than that again of keys whose
-                        // installed claims wait for a stored lifecycle.
+                        // The template resolves only the relays the unit writes to, never the one
+                        // it reads, so a unit parks one batch of keys it still locates or claims,
+                        // and one more of keys whose installed claims wait for a stored lifecycle.
                         let capacity = match template.relays.get(&template.root_relay) {
                             Some(relay) => relay.services.owner_capacity(),
                             None => 1,
