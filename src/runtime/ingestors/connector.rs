@@ -56,7 +56,10 @@ use super::{
 };
 use crate::{
     metrics::{IngestorInteractionMetrics, TaskFailureBinding},
-    runtime::ingestor_quiesce::{IngestorQuiesceObservation, LiveDeliveryEnd},
+    runtime::{
+        endpoint::EndpointGraphIntake,
+        ingestor_quiesce::{IngestorQuiesceObservation, LiveDeliveryEnd},
+    },
 };
 
 #[path = "connector_acknowledgement.rs"]
@@ -723,28 +726,31 @@ impl RuntimeIngestorHost {
     pub(super) fn request_intake(&self, plan: &EndpointRequestPlan) -> EndpointIngestBinding {
         EndpointIngestBinding {
             request: self.quiesce.endpoint_request_policy(plan),
-            intake: RequestIntake {
-                context: IngestGroupContext {
-                    handles: self.handles.clone(),
-                    domain: self.domain.clone(),
-                    ingestor: self.ingestor.clone(),
-                    timestamp_source: self.timestamp_source.clone(),
-                    output_routes: self.output_routes.clone(),
-                    filter_where: self.filter_where.clone(),
-                },
-                quiesce: self.quiesce.clone(),
-                metrics: self.metrics.clone(),
-                parametrized_senders: self.parametrized_senders.clone(),
-            },
-            codec: self.codec.clone(),
-            decode_rejections: self.decode_rejections.clone(),
+            quiesce: self.quiesce.clone(),
             header_values_dropped: self.interactions.header_values_dropped.clone(),
-            unfolding_refused: self.interactions.unfolding_refused.clone(),
             requests: self.interactions.reads.endpoint_requests().assured(
                 "only an endpoint ingestor binds request intake, and its unit's entity reads an \
                  endpoint, which registers the unit's request children",
             ),
-            work: self.work.clone(),
+            graph: Some(EndpointGraphIntake {
+                intake: RequestIntake {
+                    context: IngestGroupContext {
+                        handles: self.handles.clone(),
+                        domain: self.domain.clone(),
+                        ingestor: self.ingestor.clone(),
+                        timestamp_source: self.timestamp_source.clone(),
+                        output_routes: self.output_routes.clone(),
+                        filter_where: self.filter_where.clone(),
+                    },
+                    quiesce: self.quiesce.clone(),
+                    metrics: self.metrics.clone(),
+                    parametrized_senders: self.parametrized_senders.clone(),
+                },
+                codec: self.codec.clone(),
+                decode_rejections: self.decode_rejections.clone(),
+                unfolding_refused: self.interactions.unfolding_refused.clone(),
+                work: self.work.clone(),
+            }),
         }
     }
 
@@ -1769,7 +1775,7 @@ impl IngestorLoopServices for RuntimeIngestorHost {
 
     async fn wait_for_quiesce_change(&mut self) {
         self.quiesce
-            .wait_for_change_since(&mut self.quiesce_observation)
+            .wait_for_change_or_delivery(&mut self.quiesce_observation)
             .await;
     }
 
