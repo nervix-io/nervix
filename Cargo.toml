@@ -439,6 +439,7 @@ members = [
   "crates/tls",
   "crates/dataflow-graph",
   "crates/deadlock",
+  "crates/decimal",
   "crates/dns",
   "crates/duration-interchange",
   "crates/execution",
@@ -576,6 +577,9 @@ aws-smithy-runtime-api = { version = "1.18", features = ["client"] }
 base64 = "0.22"
 base64-simd = "0.8"
 bb8 = "0.9.1"
+bigdecimal = { version = "0.4.11", default-features = false, features = [
+  "std",
+] }
 blake3 = "1"
 bolero = "=0.13.4"
 byte-unit = "5.2"
@@ -740,6 +744,7 @@ nervix-crypto = { package = "nervix-crypto", path = "crates/crypto" }
 nervix-crypto-policy = { path = "crates/crypto/policy" }
 nervix-dataflow-graph = { package = "nervix-dataflow-graph", path = "crates/dataflow-graph" }
 nervix-deadlock = { package = "nervix-deadlock", path = "crates/deadlock" }
+nervix-decimal = { package = "nervix-decimal", path = "crates/decimal" }
 nervix-dns = { package = "nervix-dns", path = "crates/dns" }
 nervix-duration-interchange = { package = "nervix-duration-interchange", path = "crates/duration-interchange" }
 nervix-execution = { package = "nervix-execution", path = "crates/execution" }

@@ -109,7 +109,13 @@ runtime and held to one expected report:
   nanoseconds, and a sensitive field that is always redacted. The ingestor passes integer, text,
   bytes, datetime, optional and sensitive fields through `coalesce`, `concat`, hex encode/decode,
   and `nullif` calls before the client reads them, so the report covers function output through
-  the final transport as well as the transport's scalar encoding.
+  the final transport as well as the transport's scalar encoding. A `DECIMAL<10, 2>` and a
+  `DECIMAL<40, 4>` field, which no codec carries, are absent from those rows; four more rows that
+  the scenario's own client producer sends into the same relay carry them at both extremes of both
+  widths, at the smallest negative value, at zero and absent. Every runtime reports a decimal as
+  the hex of its unscaled integer, two's complement from the least significant byte, read from the
+  field type's digits and the cell's 16 or 32 bytes; a binding host reads it through its host's
+  exact decimal or, in C and C++, through `nx_decimal_text` and back through `nx_decimal_words`.
 - A closure: deleting the subscription completes.
 
 The C ABI in process, C and C++ also run `A <runtime> C binding connects to an HTTPS seed and
@@ -190,7 +196,9 @@ Every probe prints the same report:
   both sides of the JavaScript safe-integer boundary, `-0.0`, the smallest subnormal and the largest
   finite floats by their bits, multi-byte text, text with an embedded NUL, bytes that are not UTF-8,
   empty and null text and bytes, the extreme DATETIME nanoseconds, the extreme signed DURATION
-  nanoseconds written and read back, an absent and a present-zero
+  nanoseconds written and read back, the extreme `DECIMAL<10, 2>` and `DECIMAL<40, 4>` values and an
+  absent one, written as unscaled words the host derives from its own exact decimal (in C and C++
+  from canonical text through `nx_decimal_words`) and read back exactly, an absent and a present-zero
   optional value, a `VEC<STRING>` holding an empty list and an empty string, an `ARRAY<I16, 2, 2>`
   at the `I16` extremes, and a nullable `VEC<ARRAY<DATETIME, 2>>` that is null, empty, and at the
   extremes. Its submission stays unresolved while its output waits, and the output rows are read
@@ -212,9 +220,9 @@ Beyond the shared report, each kind of probe checks what only it can reach:
 
 | Probe | Checks |
 | --- | --- |
-| Binding hosts | Rows survive on a retained reference after the first is released, and read identically after collections, allocation churn, and release on another thread. Every column is copied in one call, and every string and bytes value borrowed from the frame equals its copy. A wait cancelled from another thread reports `NX_ERROR_CANCELLED`, an expired deadline `NX_ERROR_DEADLINE`, and a cancelled command keeps its execution reference. A clock wait of a session that follows no clock ends the same two ways, and the clock the attach reported and the first tick event read identically on a retained reference after the first is released on another thread. |
+| Binding hosts | Rows survive on a retained reference after the first is released, and read identically after collections, allocation churn, and release on another thread. Every column is copied in one call, every string and bytes value borrowed from the frame equals its copy, and every decimal a host reads as its exact decimal holds exactly its field's scale and equals the unscaled words copied in bulk. A wait cancelled from another thread reports `NX_ERROR_CANCELLED`, an expired deadline `NX_ERROR_DEADLINE`, and a cancelled command keeps its execution reference. A clock wait of a session that follows no clock ends the same two ways, and the clock the attach reported and the first tick event read identically on a retained reference after the first is released on another thread. |
 | Binding hosts, producers and consumers | Every buffer a host passes a batch builder is overwritten as soon as the call returns, and the rows the consumer reads are still the ones the host built. The stream a host passes `nx_producer_submit_ipc` is overwritten or released as soon as the call returns, and the server still refuses it for its schema rather than as malformed. A delivery's batch borrows the stream the delivery carried. A delivery and its batch retained before the first reference is released on another thread read the same stream and rows, and the retained delivery settles the attempt. A submission's pending list names the one waiting submission, and a wait for its outcome ends by its deadline while its output is unacknowledged. |
-| Python | The frame is a `memoryview` whose buffer keeps the event alive; it stays readable after every other reference is dropped and collected. |
+| Python | The frame is a `memoryview` whose buffer keeps the event alive; it stays readable after every other reference is dropped and collected. A batch pyarrow builds with `decimal128` and `decimal256` columns is published, and pyarrow reads the output's decimals back exactly; a batch whose `DECIMAL<10, 2>` holds eleven digits is refused as the host's argument before it is sent. |
 | Java | Cleaner releases unreachable handles. A read-only direct frame buffer retains its native event, including through slice/duplicate chains after explicit event close. Shared handle leases permit cross-thread cancellation and release. |
 | Ruby | Native objects the collector no longer reaches are released; frozen, locked frame and IPC buffers and their slices retain their owners across session closure and collection. |
 | Go, TypeScript | A request that omits the required subscription type is rejected rather than defaulted, and cancelling an identity that is not in flight reports `NotInFlight`. The TypeScript client reads every 64-bit value as a `BigInt`. |
@@ -371,7 +379,8 @@ What the binding copies on the way from a host's buffers to the session and back
 of them. `just test-client-wire` checks that the checked-in bytes are exactly what the encoder writes
 and that decoding them prints exactly the report; `just update-client-wire-corpus` regenerates both
 for review. The corpus covers what the live relay does not: fixed and variable lists, nested lists,
-a NaN with a payload, infinity, a nullable and a sensitive branch key field, command outcomes with
+a list of 76-digit decimals, a NaN with a payload, infinity, a nullable and a sensitive branch key
+field, command outcomes with
 diagnostics, a drop report and stop reports of every ending, a leader redirect with and without a
 known leader, an unknown outcome, a rejection, a
 subscription refused with its typed refusal and diagnostic, a subscription ending, and client

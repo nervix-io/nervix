@@ -66,6 +66,11 @@ fn check(bytes: &[u8]) {
         1,
         i64::MAX,
     ]));
+    // A decimal of any digits, both storage widths, and an element of a list of a second one.
+    let decimal_type = values.arbitrary.decimal_type();
+    let decimal = values.arbitrary.decimal_value(decimal_type);
+    let listed_type = values.arbitrary.decimal_type();
+    let listed = values.arbitrary.decimal_value(listed_type);
     let flag = values.arbitrary.entropy().flag();
     let low8 = integer.to_le_bytes()[0];
     let low16 = u16::from_le_bytes([integer.to_le_bytes()[0], integer.to_le_bytes()[1]]);
@@ -133,6 +138,13 @@ fn check(bytes: &[u8]) {
         },
     ));
     fields.push(field(18, ParseAsType::Duration));
+    fields.push(field(19, ParseAsType::Decimal(decimal_type)));
+    fields.push(field(
+        20,
+        ParseAsType::Vec {
+            element: Box::new(ParseAsType::Decimal(listed_type)),
+        },
+    ));
     let parametrized = values.arbitrary.entropy().flag();
     let schema = RowSchema {
         fields,
@@ -182,7 +194,9 @@ fn check(bytes: &[u8]) {
                     items.push_list(|inner| inner.push_u64(integer))?;
                     items.push_list(|_| Ok(()))
                 })?;
-                writer.push_duration(duration)
+                writer.push_duration(duration)?;
+                writer.push_decimal(decimal)?;
+                writer.push_list(|items| items.push_decimal(listed))
             })
             .assured("bounded typed row fits");
     }
@@ -219,7 +233,7 @@ fn check(bytes: &[u8]) {
         assert!(batch.branch_key().is_none());
     }
     for row in batch.rows() {
-        assert_eq!(row.len(), 19);
+        assert_eq!(row.len(), 21);
         for (index, original) in expected.iter().enumerate() {
             assert_eq!(
                 row.get(index).assured("the complete row has this cell"),
@@ -248,6 +262,27 @@ fn check(bytes: &[u8]) {
         assert_eq!(
             row.get(18).assured("the duration cell exists"),
             CellView::Duration(duration)
+        );
+        // A decimal cell reads back, under its field's type, as the value it was written from:
+        // the same unscaled integer in the same width and the same digits.
+        let CellView::Decimal(cell) = row.get(19).assured("the decimal cell exists") else {
+            panic!("a decimal remains a decimal view");
+        };
+        assert_eq!(cell.width(), decimal_type.width());
+        assert_eq!(cell.unscaled(), decimal.unscaled());
+        assert_eq!(
+            cell.value(decimal_type).assured("the cell conforms"),
+            decimal
+        );
+        let CellView::List(items) = row.get(20).assured("the decimal list exists") else {
+            panic!("a list of decimals remains a list view");
+        };
+        let [CellView::Decimal(element)] = items.iter().collect::<Vec<_>>()[..] else {
+            panic!("the list holds its one decimal");
+        };
+        assert_eq!(
+            element.value(listed_type).assured("the element conforms"),
+            listed
         );
     }
     assert!(batch.row(rows).is_none());

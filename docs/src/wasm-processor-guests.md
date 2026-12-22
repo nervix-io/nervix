@@ -355,7 +355,10 @@ ProcessorType { kind: Vec, element: ProcessorType }
 Treat nanosecond integers as a boundary format and convert them to your guest's
 typed timestamp or duration representation immediately after decoding. A guest returns a
 `DURATION` the same way, as a `Duration(Nanosecond)` column, and may declare one in a section of its
-[state description](#state-description).
+[state description](#state-description). The protocol has no `DECIMAL` type yet, so a WASM processor
+whose input or output schema holds one, alone or as a list element, is refused when it is created,
+naming the field: `WASM processor 'scorer' in domain 'trading' cannot pass DECIMAL field 'price'
+to its guest: a WASM guest does not read or write a DECIMAL`.
 
 Treat this as configuration for the branch. Store what you need in guest state; reject it only when the processor cannot run correctly.
 

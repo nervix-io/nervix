@@ -34,6 +34,50 @@ def test_fields_describe_a_nested_type_one_level_at_a_time() -> None:
     # ANCHOR_END: describe_fields
 
 
+def test_a_decimal_level_reads_its_digits_and_every_other_level_has_none() -> None:
+    level = nx.Level(nx.FieldType.DECIMAL, precision=10, scale=2)
+    assert level.type == nx.FieldType.DECIMAL
+    assert level.precision == 10
+    assert level.scale == 2
+    assert level.length == 0
+    assert level == nx.Level(nx.FieldType.DECIMAL, precision=10, scale=2)
+    assert level != nx.Level(nx.FieldType.DECIMAL, precision=12, scale=2)
+    assert repr(level) == "Level(FieldType.DECIMAL, precision=10, scale=2)"
+    assert nx.Level(nx.FieldType.I16).precision is None
+    assert nx.Level(nx.FieldType.I16).scale is None
+
+
+def test_fields_describe_a_decimal_by_its_digits_alone_or_as_an_element() -> None:
+    # ANCHOR: describe_decimal_fields
+    fields = nx.Fields()
+    # DECIMAL<10, 2> holds ten digits, two of them after the point.
+    fields.add_decimal("price", 10, 2)
+    fields.add_decimal("notional", 40, 4, nullable=True)
+    # VEC<DECIMAL<10, 2>> is a list, then its decimal element.
+    fields.add("fees", nx.FieldType.LIST)
+    fields.element_decimal(10, 2)
+    # ANCHOR_END: describe_decimal_fields
+
+
+def test_decimal_digits_no_decimal_declares_are_refused_as_an_invalid_argument() -> None:
+    fields = nx.Fields()
+    with pytest.raises(nx.InvalidArgumentError) as too_many:
+        fields.add_decimal("price", 77, 2)
+    assert "precision 77 is outside 1 to 76" in too_many.value.message
+    with pytest.raises(nx.InvalidArgumentError) as no_digits:
+        fields.add_decimal("price", 0, 0)
+    assert "precision 0" in no_digits.value.message
+    with pytest.raises(nx.InvalidArgumentError) as scale_above:
+        fields.add_decimal("price", 10, 11)
+    assert "scale 11 is above precision 10" in scale_above.value.message
+    fields.add("fees", nx.FieldType.LIST)
+    with pytest.raises(nx.InvalidArgumentError):
+        fields.element_decimal(5, 6)
+    # A decimal level names its digits through add_decimal; a bare DECIMAL has none to name.
+    with pytest.raises(nx.InvalidArgumentError):
+        fields.add("amount", nx.FieldType.DECIMAL)
+
+
 def test_a_level_that_cannot_be_placed_is_refused_as_an_invalid_argument() -> None:
     fields = nx.Fields()
     with pytest.raises(nx.InvalidArgumentError) as fixed_without_length:

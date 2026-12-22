@@ -14,9 +14,11 @@
 
 use arrow_array::{
     Array, ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchReader as _, StructArray,
+    cast::AsArray as _,
     ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi, to_ffi},
     ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream},
     make_array,
+    types::{Decimal128Type, Decimal256Type},
 };
 use arrow_data::ArrayData;
 use arrow_schema::{ArrowError, DataType};
@@ -145,6 +147,21 @@ impl Batch {
     }
 }
 
+/// Whether every value of a decimal level holds no more digits than its type's precision, which
+/// Arrow does not check when a decimal array is built. A level of any other type holds no decimal
+/// value and fits.
+pub(crate) fn decimal_values_fit(data: &ArrayData) -> Result<(), ArrowError> {
+    match data.data_type() {
+        DataType::Decimal128(precision, _) => make_array(data.clone())
+            .as_primitive::<Decimal128Type>()
+            .validate_decimal_precision(*precision),
+        DataType::Decimal256(precision, _) => make_array(data.clone())
+            .as_primitive::<Decimal256Type>()
+            .validate_decimal_precision(*precision),
+        _ => Ok(()),
+    }
+}
+
 /// `data` rebuilt as `expected`, the canonical type of level `level` of column `name`: a list's
 /// elements are conformed in turn and may not be null.
 fn conform_level(
@@ -160,7 +177,20 @@ fn conform_level(
         {
             element
         }
-        (brought, expected) if brought == expected => return Ok(data),
+        (brought, expected) if brought == expected => {
+            // A host's Arrow library may build a decimal column without checking its values'
+            // digits, so they are held to the field's precision before the batch is sent.
+            if let Err(problem) = decimal_values_fit(&data) {
+                return Err(Failure::invalid_argument(
+                    "data",
+                    &format!(
+                        "holds a value at level {level} of column '{name}' with more digits than \
+                         {expected}: {problem}"
+                    ),
+                ));
+            }
+            return Ok(data);
+        }
         (brought, expected) => {
             return Err(Failure::invalid_argument(
                 "data",

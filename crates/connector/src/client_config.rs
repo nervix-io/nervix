@@ -4,10 +4,11 @@
 //!
 //! - **Owns.** The resolved configuration entries of a client and the resource mounts they read
 //!   files from, template rendering of configuration values, lookup of required, optional and
-//!   boolean keys, the TLS file paths and PEM material a client names, what an operator is shown for
-//!   a TLS file the node cannot read, and the parsed retry policy with its doubling delay.
-//! - **Depends on.** The vocabulary's configuration entries, the template engine and the
-//!   filesystem.
+//!   boolean keys, the TLS files a client names with the certificates and private keys they hold,
+//!   what an operator is shown for a TLS file the node cannot use, and the parsed retry policy with
+//!   its doubling delay.
+//! - **Depends on.** The vocabulary's configuration entries, the template engine, the filesystem and
+//!   the shared reader of PEM texts.
 //! - **Must not know.** How a resource mount is resolved, how retry backoff is scheduled, or any
 //!   connector's driver.
 
@@ -23,6 +24,8 @@ use std::{collections::BTreeMap, fs, io, path::PathBuf, time::Duration};
 
 use error_stack::{Report, ResultExt as _};
 use nervix_primitives::sync::Arc;
+use nervix_tls::{PemDamage, PemText};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tempfile::TempDir;
 use thiserror::Error;
 use upon::Engine as TemplateEngine;
@@ -66,6 +69,26 @@ pub enum ClientConfigError {
     /// The node could not read a TLS file the client names. The filesystem's error is beneath.
     #[error("failed to read {label} '{path}'")]
     ReadTlsFile { label: String, path: PathBuf },
+    /// The node read a TLS file the client names and cannot use what it holds. The file and the kind
+    /// of its damage are all there is to say: the PEM parser's own error repeats what it read, and a
+    /// damaged private key is still a secret.
+    #[error("{label} '{path}' {damage}")]
+    DamagedTlsFile {
+        label: String,
+        path: PathBuf,
+        damage: PemDamage,
+    },
+    /// Parts of the trust store of the client's host could not be read, and the client's driver
+    /// takes only a store it can read whole.
+    #[error("failed to read the host's TLS trust store: {}", UnreadHostTrust::list(.parts))]
+    ReadHostTrust { parts: Vec<UnreadHostTrust> },
+    /// The client's driver refused the TLS files it reads itself, and the node finds nothing wrong
+    /// with them: one was replaced meanwhile, or the driver reads them by rules of its own.
+    #[error(
+        "the driver refused the client's TLS files for a reason that may repeat what they hold, \
+         so it is withheld"
+    )]
+    RefusedTlsFiles,
     /// The client of `connector` names no value for the required `key`; the connector is named by
     /// its kind's display.
     #[error("missing {connector} client config key '{key}'")]
@@ -80,18 +103,61 @@ pub enum ClientConfigError {
     InvalidDeadline { key: &'static str },
 }
 
+/// Why a part of the host's trust store could not be read.
+#[derive(Debug, Error)]
+pub enum UnreadHostTrust {
+    /// The filesystem or the platform did not hand the part over. The reason names it.
+    #[error("{0}")]
+    Unavailable(rustls_native_certs::Error),
+    /// A file of the store is damaged. The store's reader does not say which one, and the PEM
+    /// parser's error repeats what the file holds, so the kind of the damage is all there is to
+    /// say.
+    #[error("a file of it {0}")]
+    Damaged(PemDamage),
+}
+
+impl From<rustls_native_certs::Error> for UnreadHostTrust {
+    fn from(unread: rustls_native_certs::Error) -> Self {
+        let rustls_native_certs::Error { context, kind } = unread;
+        match kind {
+            rustls_native_certs::ErrorKind::Pem(refusal) => Self::Damaged(refusal.into()),
+            kind => Self::Unavailable(rustls_native_certs::Error { context, kind }),
+        }
+    }
+}
+
+impl UnreadHostTrust {
+    fn list(parts: &[Self]) -> String {
+        let parts: Vec<String> = parts.iter().map(Self::to_string).collect();
+        parts.join("; ")
+    }
+}
+
 impl ClientConfigError {
-    /// What an operator is shown for a TLS file the node could not read: the file, then the
-    /// filesystem's reason. Nothing for a report of any other failure.
+    /// What an operator is shown for TLS files the node cannot use: a file with the filesystem's
+    /// reason when it could not be read, and with the kind of its damage when it could; the parts
+    /// of the host's trust store that could not be read; or that the client's driver refused files
+    /// the node finds nothing wrong with. Nothing for a report of any other failure.
     ///
-    /// That reason is the most specific cause of the failure and names no file, so whoever shows
-    /// an operator one cause of a report shows this description for such a file instead.
-    pub fn unreadable_tls_file<C>(report: &Report<C>) -> Option<String> {
-        let Some(unreadable @ Self::ReadTlsFile { .. }) = report.downcast_ref::<Self>() else {
-            return None;
-        };
-        let reason = report.downcast_ref::<io::Error>()?;
-        Some(format!("{unreadable}: {reason}"))
+    /// The filesystem's reason is the most specific cause of such a failure and names no file, so
+    /// whoever shows an operator one cause of a report shows this description instead.
+    pub fn unusable_tls_file<C>(report: &Report<C>) -> Option<String> {
+        let unusable = report.downcast_ref::<Self>()?;
+        match unusable {
+            Self::ReadTlsFile { .. } => {
+                let reason = report.downcast_ref::<io::Error>()?;
+                Some(format!("{unusable}: {reason}"))
+            }
+            Self::DamagedTlsFile { .. } | Self::ReadHostTrust { .. } | Self::RefusedTlsFiles => {
+                Some(unusable.to_string())
+            }
+            Self::CompileTemplate { .. }
+            | Self::RenderTemplate { .. }
+            | Self::IncompleteTlsIdentity
+            | Self::MissingRequired { .. }
+            | Self::InvalidBoolean { .. }
+            | Self::InvalidDeadline { .. } => None,
+        }
     }
 }
 
@@ -137,20 +203,6 @@ pub fn client_tls_paths(config: &[nervix_models::ClientConfigEntry]) -> ClientTl
     }
 }
 
-pub(crate) fn client_identity_pem(tls: &ClientTlsPaths) -> ClientConfigResult<Option<Vec<u8>>> {
-    match (&tls.cert_file, &tls.key_file) {
-        (Some(cert_file), Some(key_file)) => {
-            let mut pem = read_tls_file(cert_file, "TLS certificate")?;
-            // A certificate file need not end its last line, and the key's section starts one.
-            pem.push(b'\n');
-            pem.extend(read_tls_file(key_file, "TLS private key")?);
-            Ok(Some(pem))
-        }
-        (None, None) => Ok(None),
-        _ => Err(Report::new(ClientConfigError::IncompleteTlsIdentity)),
-    }
-}
-
 /// The bytes of the TLS file at `path`, which the client uses as its `label`. A file the node
 /// cannot read keeps the filesystem's error beneath the file it names.
 pub fn read_tls_file(path: &PathBuf, label: &str) -> ClientConfigResult<Vec<u8>> {
@@ -158,6 +210,103 @@ pub fn read_tls_file(path: &PathBuf, label: &str) -> ClientConfigResult<Vec<u8>>
         label: label.to_string(),
         path: path.clone(),
     })
+}
+
+/// A TLS file a client names, read, with the certificates and the private key it holds.
+///
+/// A file that cannot be used is described by its label, its path and the kind of its damage
+/// ([`ClientConfigError::DamagedTlsFile`]). What the file holds may be a private key, so the value
+/// has no printable form.
+pub struct TlsFile {
+    /// What the client uses the file as, such as `TLS private key`.
+    label: &'static str,
+    path: PathBuf,
+    pem: Vec<u8>,
+}
+
+impl TlsFile {
+    /// Reads the file at `path`, which the client uses as its `label`.
+    pub fn read(path: PathBuf, label: &'static str) -> ClientConfigResult<Self> {
+        let pem = read_tls_file(&path, label)?;
+        Ok(Self { label, path, pem })
+    }
+
+    /// Every certificate of the file, in its order: none when it holds no certificate.
+    pub fn certificates(&self) -> ClientConfigResult<Vec<CertificateDer<'static>>> {
+        PemText::new(&self.pem)
+            .certificates()
+            .map_err(|damage| self.damaged(damage))
+    }
+
+    /// Every certificate of a file that must hold at least one, in its order.
+    pub fn required_certificates(&self) -> ClientConfigResult<Vec<CertificateDer<'static>>> {
+        PemText::new(&self.pem)
+            .required_certificates()
+            .map_err(|damage| self.damaged(damage))
+    }
+
+    /// The first private key of the file, or none when it holds no private key.
+    pub fn private_key(&self) -> ClientConfigResult<Option<PrivateKeyDer<'static>>> {
+        PemText::new(&self.pem)
+            .private_key()
+            .map_err(|damage| self.damaged(damage))
+    }
+
+    /// The first private key of a file that must hold one.
+    pub fn required_private_key(&self) -> ClientConfigResult<PrivateKeyDer<'static>> {
+        PemText::new(&self.pem)
+            .required_private_key()
+            .map_err(|damage| self.damaged(damage))
+    }
+
+    /// The text of the file, for a driver that parses text itself.
+    pub fn text(&self) -> ClientConfigResult<&str> {
+        match std::str::from_utf8(&self.pem) {
+            Ok(text) => Ok(text),
+            // The refusal beneath says where the text ends, never what stands there.
+            Err(refusal) => {
+                Err(Report::new(refusal).change_context(self.damage(PemDamage::Unclassified)))
+            }
+        }
+    }
+
+    /// The bytes of the file, for a driver that parses them itself.
+    pub fn into_pem(self) -> Vec<u8> {
+        self.pem
+    }
+
+    /// The refusal of the file for its `damage`.
+    pub(crate) fn damaged(&self, damage: PemDamage) -> Report<ClientConfigError> {
+        Report::new(self.damage(damage))
+    }
+
+    fn damage(&self, damage: PemDamage) -> ClientConfigError {
+        ClientConfigError::DamagedTlsFile {
+            label: self.label.to_string(),
+            path: self.path.clone(),
+            damage,
+        }
+    }
+}
+
+/// The two files a client presents itself with, both read.
+pub(crate) struct ClientIdentityFiles {
+    pub(crate) certificate: TlsFile,
+    pub(crate) private_key: TlsFile,
+}
+
+impl ClientIdentityFiles {
+    /// Reads the files `tls` names, or none when it names neither.
+    pub(crate) fn read(tls: &ClientTlsPaths) -> ClientConfigResult<Option<Self>> {
+        match (&tls.cert_file, &tls.key_file) {
+            (Some(certificate), Some(private_key)) => Ok(Some(Self {
+                certificate: TlsFile::read(certificate.clone(), "TLS certificate")?,
+                private_key: TlsFile::read(private_key.clone(), "TLS private key")?,
+            })),
+            (None, None) => Ok(None),
+            _ => Err(Report::new(ClientConfigError::IncompleteTlsIdentity)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,11 +403,81 @@ pub fn next_retry_delay(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
-mod tests {
+pub(crate) mod tests {
+    use std::{backtrace::Backtrace, panic::Location};
+
     use error_stack::{AttachmentKind, FrameKind};
     use meticulous::{OptionExt as _, ResultExt as _};
+    use rustls_pki_types::pem::PemObject as _;
 
     use super::*;
+
+    /// A private key file a copy mistake damaged, in each way that makes the PEM parser's own
+    /// error repeat what it read. The key is made up, so no fixture holds a real one.
+    pub(crate) struct DamagedKeyFile {
+        pub(crate) content: &'static str,
+        /// What an operator is told about the file, after its name.
+        pub(crate) damage: &'static str,
+    }
+
+    impl DamagedKeyFile {
+        pub(crate) const ALL: [Self; 2] = [
+            // The line breaks are gone, so the parser takes everything between the outer dashes
+            // for the label of a section that never ends.
+            Self {
+                content: "-----BEGIN PRIVATE KEY-----MadeUpKeyNobodyMayRead-----END PRIVATE \
+                          KEY-----",
+                damage: "has a PEM section without an end",
+            },
+            // The last dash is gone too, so the parser takes the whole line for the start of a
+            // section it cannot read.
+            Self {
+                content: "-----BEGIN PRIVATE KEY-----MadeUpKeyNobodyMayRead-----END PRIVATE \
+                          KEY----",
+                damage: "has a PEM section with a malformed start",
+            },
+        ];
+
+        /// Fails the test when any rendering of `report`, or anything it holds, shows the key, as
+        /// text or as the numbers of its bytes.
+        pub(crate) fn assert_withheld_by<C>(&self, report: &Report<C>) {
+            let mut shown = vec![
+                format!("{report}"),
+                format!("{report:#}"),
+                format!("{report:?}"),
+                format!("{report:#?}"),
+            ];
+            for frame in report.frames() {
+                match frame.kind() {
+                    FrameKind::Context(context) => {
+                        shown.push(format!("{context}"));
+                        shown.push(format!("{context:?}"));
+                    }
+                    FrameKind::Attachment(AttachmentKind::Printable(attachment)) => {
+                        shown.push(format!("{attachment}"));
+                        shown.push(format!("{attachment:?}"));
+                    }
+                    // Where a report was created is its own, and holds nothing a file held.
+                    FrameKind::Attachment(_) => assert!(
+                        frame.is::<Location<'static>>() || frame.is::<Backtrace>(),
+                        "what cannot be printed may hold the key: {report:?}"
+                    ),
+                }
+            }
+            let key = "MadeUpKeyNobodyMayRead";
+            let numbers = key.bytes().map(|byte| byte.to_string());
+            let numbers = numbers.collect::<Vec<_>>().join(",");
+            for text in shown {
+                // A pretty rendering puts each number on a line of its own, so no space counts.
+                let compact: String = text.split_whitespace().collect();
+                assert!(!compact.contains(key), "the key is shown: {text}");
+                assert!(
+                    !compact.contains(&numbers),
+                    "the key is shown as numbers: {text}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn next_retry_delay_doubles_and_caps() {
@@ -314,8 +533,9 @@ mod tests {
             cert_file: Some(PathBuf::from("client.pem")),
             key_file: None,
         };
-        let identity = client_identity_pem(&tls)
-            .expect_err("a TLS identity requires both certificate and key files");
+        let Err(identity) = ClientIdentityFiles::read(&tls) else {
+            panic!("a TLS identity requires both certificate and key files");
+        };
         assert!(matches!(
             identity.current_context(),
             ClientConfigError::IncompleteTlsIdentity
@@ -366,21 +586,158 @@ mod tests {
                 .change_context(OfflineClientConfigError::key("tls_ca_file"))
                 .attach_printable("a connector's own description");
             assert_eq!(
-                ClientConfigError::unreadable_tls_file(&refused),
+                ClientConfigError::unusable_tls_file(&refused),
                 Some(described)
             );
         }
     }
 
-    /// Only a TLS file the node cannot read has this description: another client configuration
+    /// A TLS file whose PEM text is damaged is named with the kind of its damage, whatever the
+    /// client reads it for, and the failure holds nothing the file holds.
+    #[test]
+    fn a_damaged_tls_file_is_described_by_its_name_and_its_damage_alone() {
+        let directory = tempfile::tempdir().assured("a temporary directory can be created");
+        let path = directory.path().join("damaged.pem");
+        for damaged in DamagedKeyFile::ALL {
+            fs::write(&path, damaged.content).assured("the damaged fixture is writable");
+            let file = TlsFile::read(path.clone(), "TLS private key")
+                .assured("the damaged file is readable");
+            let described = format!("TLS private key '{}' {}", path.display(), damaged.damage);
+            for refused in [
+                file.certificates().err(),
+                file.required_certificates().err(),
+                file.private_key().err(),
+                file.required_private_key().err(),
+            ] {
+                let refused = refused.assured("no part of a damaged file is used");
+                damaged.assert_withheld_by(&refused);
+                assert_eq!(format!("{refused:#}"), described);
+
+                // Whatever a connector and its host put above the failure, an operator reads the
+                // same.
+                let refused = refused
+                    .change_context(crate::TlsClientConfigError::ParseClientKey)
+                    .change_context(OfflineClientConfigError::key("tls_key_file"))
+                    .attach_printable("a connector's own description");
+                assert_eq!(
+                    ClientConfigError::unusable_tls_file(&refused),
+                    Some(described.clone())
+                );
+            }
+        }
+    }
+
+    /// A file without a certificate or a private key is refused only where the client needs one, and
+    /// is named with what it lacks.
+    #[test]
+    fn a_tls_file_without_what_the_client_needs_is_named_with_what_it_lacks() {
+        let directory = tempfile::tempdir().assured("a temporary directory can be created");
+        let path = directory.path().join("empty.pem");
+        fs::write(&path, "no section is written here\n").assured("the fixture is writable");
+        let file =
+            TlsFile::read(path.clone(), "TLS certificate").assured("the fixture is readable");
+        let certificates = file
+            .certificates()
+            .assured("a client that needs none accepts a file without one");
+        assert!(certificates.is_empty());
+        let key = file
+            .private_key()
+            .assured("a client that needs none accepts a file without one");
+        assert!(key.is_none());
+        for (refused, damage) in [
+            (file.required_certificates().err(), PemDamage::NoCertificate),
+            (file.required_private_key().err(), PemDamage::NoPrivateKey),
+        ] {
+            let refused = refused.assured("a client that needs one refuses a file without it");
+            assert!(matches!(
+                refused.current_context(),
+                ClientConfigError::DamagedTlsFile { label, path: named, damage: lacking }
+                    if label == "TLS certificate" && *named == path && *lacking == damage
+            ));
+            assert_eq!(
+                ClientConfigError::unusable_tls_file(&refused),
+                Some(format!("TLS certificate '{}' {damage}", path.display()))
+            );
+        }
+    }
+
+    /// A file that is not text is refused where a driver takes text, by its name alone: the refusal
+    /// beneath says where the text ends and not what the file holds.
+    #[test]
+    fn a_tls_file_that_is_not_text_is_named_and_never_shown() {
+        let directory = tempfile::tempdir().assured("a temporary directory can be created");
+        let path = directory.path().join("binary.pem");
+        for damaged in DamagedKeyFile::ALL {
+            let mut content = damaged.content.as_bytes().to_vec();
+            fs::write(&path, &content).assured("the text fixture is writable");
+            let file = TlsFile::read(path.clone(), "TLS CA certificate")
+                .assured("the text fixture is readable");
+            assert_eq!(
+                file.text().assured("a damaged PEM text is still a text"),
+                damaged.content
+            );
+
+            content.push(0xff);
+            fs::write(&path, &content).assured("the binary fixture is writable");
+            let file = TlsFile::read(path.clone(), "TLS CA certificate")
+                .assured("the binary fixture is readable");
+            let refused = file
+                .text()
+                .expect_err("a driver that takes text takes no other bytes");
+            damaged.assert_withheld_by(&refused);
+            assert_eq!(
+                ClientConfigError::unusable_tls_file(&refused),
+                Some(format!(
+                    "TLS CA certificate '{}' is not valid PEM",
+                    path.display()
+                ))
+            );
+        }
+    }
+
+    /// The reader of the host's trust store puts the PEM parser's error into its own, so only the
+    /// kind of the damage is kept. Every other reason names the part of the store it is about.
+    #[test]
+    fn an_unread_part_of_the_hosts_trust_store_never_shows_what_a_file_holds() {
+        for damaged in DamagedKeyFile::ALL {
+            let mut sections = CertificateDer::pem_slice_iter(damaged.content.as_bytes());
+            let Some(Err(refusal)) = sections.next() else {
+                panic!("the parser refuses the damaged file");
+            };
+            let unread = UnreadHostTrust::from(rustls_native_certs::Error {
+                context: "failed to read PEM from file",
+                kind: rustls_native_certs::ErrorKind::Pem(refusal),
+            });
+            assert_eq!(
+                unread.to_string(),
+                format!("a file of it {}", damaged.damage)
+            );
+            damaged.assert_withheld_by(&Report::new(unread));
+        }
+        let unread = UnreadHostTrust::from(rustls_native_certs::Error {
+            context: "failed to open file",
+            kind: rustls_native_certs::ErrorKind::Io {
+                inner: io::Error::from(io::ErrorKind::NotFound),
+                path: PathBuf::from("/etc/ssl/missing.pem"),
+            },
+        });
+        let shown = unread.to_string();
+        assert!(matches!(unread, UnreadHostTrust::Unavailable(_)));
+        assert!(
+            shown.contains("/etc/ssl/missing.pem"),
+            "{shown} names the part"
+        );
+    }
+
+    /// Only a TLS file the node cannot use has this description: another client configuration
     /// failure has none, whatever is beneath it, and neither has an I/O error of something else.
     #[test]
-    fn another_failure_is_no_unreadable_tls_file() {
+    fn another_failure_is_no_unusable_tls_file() {
         let interrupted = || Report::new(io::Error::from(io::ErrorKind::ConnectionReset));
         let another_key =
             interrupted().change_context(ClientConfigError::InvalidDeadline { key: "timeout_ms" });
-        assert_eq!(ClientConfigError::unreadable_tls_file(&another_key), None);
-        assert_eq!(ClientConfigError::unreadable_tls_file(&interrupted()), None);
+        assert_eq!(ClientConfigError::unusable_tls_file(&another_key), None);
+        assert_eq!(ClientConfigError::unusable_tls_file(&interrupted()), None);
     }
 
     /// A required key a client leaves out names the client's connector by the kind's display, the
