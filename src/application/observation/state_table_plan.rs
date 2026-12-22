@@ -19,10 +19,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_models::{
     BinaryOperator, BranchKeyFingerprint, ConversionFunction, Expression, FieldName,
-    FieldReference, FieldScope, Literal, ModelKind, ParseAsType, ProcessorStateSection,
-    ResolvedParametrization, ResolvedParametrizerPartitions, SchemaField,
-    StateInspectionBranchSelection, StateTableColumn, StateTableColumnScope, UnaryOperator, Unit,
-    UnitKind, fixed_state_tables,
+    FieldReference, FieldScope, Literal, ModelKind, ParseAsType, ResolvedParametrization,
+    ResolvedParametrizerPartitions, SchemaField, StateInspectionBranchSelection, StateTableColumn,
+    StateTableColumnScope, UnaryOperator, Unit, UnitKind, fixed_state_tables,
 };
 use serde_json::{Number as JsonNumber, Value as JsonValue};
 
@@ -363,12 +362,17 @@ fn extract_float_literal(expr: &Expression) -> Option<f64> {
 /// Builds the ordered flat columns of a `StateTablePage`:
 /// - when parametrized: `partition` (`U32`), every `branch.<field>`, then every `state.<column>`.
 /// - when unparametrized: every `state.<column>`.
+///
+/// A reorderer's `pending` table ends with every `ordering_key.<field>` of `ordering_key`, the
+/// fields of the key its rows are ordered by, which every other table leaves empty.
 pub(crate) fn state_table_columns(
     parametrized: bool,
     branch_fields: &[SchemaField],
     state_fields: &[SchemaField],
+    ordering_key: &[SchemaField],
 ) -> Vec<StateTableColumn> {
-    let capacity = usize::from(parametrized) + branch_fields.len() + state_fields.len();
+    let capacity =
+        usize::from(parametrized) + branch_fields.len() + state_fields.len() + ordering_key.len();
     let mut columns = Vec::with_capacity(capacity);
     if parametrized {
         columns.push(StateTableColumn {
@@ -393,28 +397,20 @@ pub(crate) fn state_table_columns(
             field: field.clone(),
         });
     }
+    for field in ordering_key {
+        columns.push(StateTableColumn {
+            scope: StateTableColumnScope::OrderingKey,
+            field: field.clone(),
+        });
+    }
     columns
 }
 
 /// Human-readable refusal detail listing the tables offered by an entity kind.
-pub(crate) fn unknown_table_detail(
-    kind: ModelKind,
-    requested: &FieldName,
-    inferencer_tensors: usize,
-) -> String {
-    let offered: Vec<String> = if kind == ModelKind::Inferencer {
-        ProcessorStateSection::offered_tables(kind, inferencer_tensors)
-    } else {
-        let fixed = fixed_state_tables(kind);
-        if fixed.is_empty() {
-            ProcessorStateSection::offered_tables(kind, inferencer_tensors)
-        } else {
-            fixed.iter().map(|table| (*table).to_string()).collect()
-        }
-    };
+pub(crate) fn unknown_table_detail(kind: ModelKind, requested: &FieldName) -> String {
     format!(
         "unknown state table '{requested}'; offered tables: {}",
-        offered.join(", ")
+        fixed_state_tables(kind).join(", ")
     )
 }
 
@@ -628,7 +624,7 @@ mod tests {
         let branch = vec![field("tenant", ParseAsType::String)];
         let state = vec![field("txn_id", ParseAsType::I64)];
 
-        let param_cols = state_table_columns(true, &branch, &state);
+        let param_cols = state_table_columns(true, &branch, &state, &[]);
         assert_eq!(
             param_cols
                 .iter()
@@ -637,7 +633,7 @@ mod tests {
             vec!["partition", "branch.tenant", "state.txn_id"]
         );
 
-        let unparam_cols = state_table_columns(false, &[], &state);
+        let unparam_cols = state_table_columns(false, &[], &state, &[]);
         assert_eq!(
             unparam_cols
                 .iter()
@@ -651,13 +647,10 @@ mod tests {
     fn refusal_details_list_offered_tables_and_columns() {
         let missing = FieldName::parse("missing").assured("valid name");
         assert!(
-            unknown_table_detail(ModelKind::WindowProcessor, &missing, 0)
+            unknown_table_detail(ModelKind::WindowProcessor, &missing)
                 .contains("rows, header, accumulators")
         );
-        assert!(
-            unknown_table_detail(ModelKind::Inferencer, &missing, 2)
-                .contains("header, tensor_1, tensor_2")
-        );
+        assert!(unknown_table_detail(ModelKind::Inferencer, &missing).contains("header, state"));
         let detail = unknown_column_detail(
             "state",
             "nope",

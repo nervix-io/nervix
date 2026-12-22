@@ -28,8 +28,9 @@ use crate::{
     AlterJunctionError, AlterProcessorError, AlterProcessorOperation, AlterReingestor,
     AlterReingestorError, AlterReorderer, AlterReordererError, AlterReordererOperation,
     CreateDeduplicator, CreateInferencer, CreateJunction, CreateReingestor, CreateReorderer,
-    Expression, FlushPolicy, InferencerExecutionMode, InferencerStateBinding,
-    InferencerStateInitial, InferencerTensorDeclaration, InferencerTensorDimension,
+    Expression, FlushPolicy, InferencerExecutionMode, InferencerInputSource,
+    InferencerStateDeclaration, InferencerStateInitial, InferencerStateInitialization,
+    InferencerStateSave, InferencerTensorDeclaration, InferencerTensorDimension,
     InferencerTensorElementType, InferencerTensorMapping, InferencerTensorRepresentation,
     InferencerTensorSchema, InferencerTensorSchemaError, InferencerWorkingMemory, Literal,
     MaterializedStateDependency, MaterializedStatePolicy, NodeParametrization, ParseAsType,
@@ -443,7 +444,7 @@ fn reorderer() -> CreateReorderer {
         from: ProcessorInputs::single(named("incoming")),
         output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("outgoing"))]),
         parametrized_by: NodeParametrization::unparametrized(),
-        order_by: vec![Expression::Literal(Literal::I64(1))],
+        order_by: key_with_id(1),
         max_time: "10m".to_string(),
         mode: AckMode::Attached,
         filter_where: None,
@@ -499,10 +500,10 @@ fn reorderer_alter_applies_common_and_specific_operations_in_written_order() {
             reorderer: named("order_events"),
             operations: vec![
                 AlterReordererOperation::SetOrderBy {
-                    expressions: vec![Expression::Literal(Literal::I64(2))],
+                    key: key_with_id(2),
                 },
                 AlterReordererOperation::SetOrderBy {
-                    expressions: vec![Expression::Literal(Literal::I64(3))],
+                    key: key_with_id(3),
                 },
                 AlterReordererOperation::SetMaxTime {
                     max_time: "1m".to_string(),
@@ -519,10 +520,7 @@ fn reorderer_alter_applies_common_and_specific_operations_in_written_order() {
         })
         .expect("reorderer ALTER should apply");
 
-    assert_eq!(
-        candidate.order_by,
-        vec![Expression::Literal(Literal::I64(3))]
-    );
+    assert_eq!(candidate.order_by, key_with_id(3));
     assert_eq!(candidate.max_time, "2m");
     assert_eq!(
         candidate.filter_where,
@@ -680,9 +678,9 @@ fn inferencer(
         inputs: vec![InferencerTensorMapping {
             tensor: "input".to_string(),
             schema: tensor(input),
-            expression: Expression::Literal(Literal::Bool(true)),
+            source: InferencerInputSource::Expression(Expression::Literal(Literal::Bool(true))),
         }],
-        state: Vec::new(),
+        state: None,
         output_schema: vec![InferencerTensorDeclaration {
             tensor: "output".to_string(),
             schema: tensor(output),
@@ -741,29 +739,52 @@ fn inferencer_execution_mode_follows_the_batch_axes_of_every_tensor() {
     }
 }
 
+/// `processor` carrying one state field `total`, read whole by the model input `state_in` and
+/// saved from the model output `state_out`, both of `dimensions`, starting from `initial`.
+fn with_state(
+    mut processor: CreateInferencer,
+    dimensions: Vec<InferencerTensorDimension>,
+    initial: InferencerStateInitial,
+) -> CreateInferencer {
+    processor.inputs.push(InferencerTensorMapping {
+        tensor: "state_in".to_string(),
+        schema: tensor(dimensions.clone()),
+        source: InferencerInputSource::State(named("total")),
+    });
+    processor.state = Some(InferencerStateDeclaration {
+        schema: named("running_state"),
+        initialize: vec![InferencerStateInitialization {
+            field: named("total"),
+            value: initial,
+        }],
+        save: vec![InferencerStateSave {
+            field: named("total"),
+            output: InferencerTensorDeclaration {
+                tensor: "state_out".to_string(),
+                schema: tensor(dimensions),
+            },
+        }],
+    });
+    processor
+}
+
 #[test]
 fn stateful_inferencer_refuses_batch_axes_in_each_tensor_family() {
     let one = InferencerTensorDimension::Fixed(nonzero!(1u32));
     let batch = InferencerTensorDimension::Batch;
-    let state = InferencerStateBinding {
-        input: "state_in".to_string(),
-        output: "state_out".to_string(),
-        schema: tensor(vec![one]),
-        initial: InferencerStateInitial::Zeros,
-    };
     for (input, output, state_dimensions, port) in [
         (vec![batch, one], vec![one], vec![one], "input"),
         (vec![one], vec![batch, one], vec![one], "output"),
         (vec![one], vec![one], vec![batch, one], "state_in"),
     ] {
-        let mut processor = inferencer(input, output);
-        processor.state = vec![InferencerStateBinding {
-            schema: tensor(state_dimensions),
-            ..state.clone()
-        }];
+        let processor = with_state(
+            inferencer(input, output),
+            state_dimensions,
+            InferencerStateInitial::Zeros,
+        );
         let error = processor
             .execution_mode()
-            .expect_err("STATE requires one invocation per row");
+            .expect_err("carried state requires one invocation per row");
         assert_eq!(
             error.current_context(),
             &InferencerTensorSchemaError::BatchWithState {
@@ -771,8 +792,29 @@ fn stateful_inferencer_refuses_batch_axes_in_each_tensor_family() {
             },
         );
     }
-    let mut processor = inferencer(vec![one], vec![one]);
-    processor.state = vec![state];
+    // A saved output alone with a BATCH axis is refused as well.
+    let mut processor = with_state(
+        inferencer(vec![one], vec![one]),
+        vec![one],
+        InferencerStateInitial::Zeros,
+    );
+    processor.state.as_mut().expect("state is declared").save[0]
+        .output
+        .schema = tensor(vec![batch, one]);
+    let error = processor
+        .execution_mode()
+        .expect_err("a saved output cannot declare BATCH");
+    assert_eq!(
+        error.current_context(),
+        &InferencerTensorSchemaError::BatchWithState {
+            tensor: "state_out".to_string()
+        },
+    );
+    let processor = with_state(
+        inferencer(vec![one], vec![one]),
+        vec![one],
+        InferencerStateInitial::Zeros,
+    );
     assert_eq!(
         processor
             .execution_mode()
@@ -782,7 +824,7 @@ fn stateful_inferencer_refuses_batch_axes_in_each_tensor_family() {
 }
 
 #[test]
-fn stateful_inferencer_serialization_preserves_both_initial_forms() {
+fn stateful_inferencer_serialization_preserves_both_initial_forms_and_every_binding() {
     let one = InferencerTensorDimension::Fixed(nonzero!(1u32));
     for initial in [
         InferencerStateInitial::Zeros,
@@ -792,18 +834,61 @@ fn stateful_inferencer_serialization_preserves_both_initial_forms() {
             target: Some(ParseAsType::F32),
         }])),
     ] {
-        let mut processor = inferencer(vec![one], vec![one]);
-        processor.state = vec![InferencerStateBinding {
-            input: "state_in".to_string(),
-            output: "state_out".to_string(),
-            schema: tensor(vec![one]),
-            initial,
-        }];
+        let processor = with_state(inferencer(vec![one], vec![one]), vec![one], initial);
         let encoded =
             serde_json::to_vec(&processor).expect("the complete current Model serializes");
         let decoded: CreateInferencer =
             serde_json::from_slice(&encoded).expect("the complete current Model decodes");
         assert_eq!(decoded, processor);
+        assert_eq!(
+            decoded.inputs[1].state_field(),
+            Some(&named::<crate::FieldName>("total"))
+        );
+        assert_eq!(decoded.inputs[1].expression(), None);
+    }
+}
+
+#[test]
+fn a_state_field_type_fixes_the_tensor_it_is_carried_as() {
+    let fixed = |size| {
+        InferencerTensorDimension::Fixed(std::num::NonZeroU32::new(size).expect("a positive axis"))
+    };
+    let array = |element: ParseAsType, len: u32| ParseAsType::Array {
+        element: Box::new(element),
+        len: std::num::NonZeroU32::new(len).expect("a positive length"),
+    };
+    for (field, dimensions) in [
+        (ParseAsType::F32, Vec::new()),
+        (array(ParseAsType::F32, 2), vec![fixed(2)]),
+        (
+            array(array(ParseAsType::F32, 3), 2),
+            vec![fixed(2), fixed(3)],
+        ),
+    ] {
+        let carried = InferencerTensorSchema::of_state_field(&field)
+            .expect("an F32 or fixed ARRAY of F32 is carried");
+        assert_eq!(carried, tensor(dimensions));
+        assert_eq!(carried.message_type(), field);
+    }
+    for field in [
+        ParseAsType::F64,
+        ParseAsType::I64,
+        array(ParseAsType::F64, 2),
+        ParseAsType::Vec {
+            element: Box::new(ParseAsType::F32),
+        },
+        array(
+            ParseAsType::Vec {
+                element: Box::new(ParseAsType::F32),
+            },
+            2,
+        ),
+    ] {
+        assert_eq!(
+            InferencerTensorSchema::of_state_field(&field),
+            None,
+            "{field}"
+        );
     }
 }
 
@@ -815,13 +900,7 @@ fn an_inferencer_keeps_state_per_key_exactly_when_it_declares_state() {
         !crate::Model::Inferencer(stateless.clone()).keeps_state_per_key(),
         "an inferencer without STATE keeps nothing a partition count change moves"
     );
-    let mut stateful = stateless;
-    stateful.state = vec![InferencerStateBinding {
-        input: "state_in".to_string(),
-        output: "state_out".to_string(),
-        schema: tensor(vec![one]),
-        initial: InferencerStateInitial::Zeros,
-    }];
+    let stateful = with_state(stateless, vec![one], InferencerStateInitial::Zeros);
     assert!(
         crate::Model::Inferencer(stateful).keeps_state_per_key(),
         "an inferencer's declared state is kept per branch key and moves with its key"

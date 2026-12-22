@@ -128,10 +128,26 @@ pub(super) struct ScheduledNodeTask {
     pub(super) commands: mpsc::Sender<ProcessorNodeCommand>,
     /// The unit's reads, answered beside its lifecycle commands and its data work.
     pub(super) reads: mpsc::Sender<ProcessorUnitRead>,
+    /// Whether the key the unit's held rows were admitted under ends with the unit, which its
+    /// branches read as they stop.
+    pub(super) held_rows: watch::Sender<HeldRowOrdering>,
     pub(super) task: JoinHandle<()>,
 }
 
 impl ScheduledNodeTask {
+    /// Tells the unit that the key its branches' held rows were admitted under ends with it, so
+    /// each branch releases those rows in that key's order as it stops, before the change that
+    /// replaces the key takes effect.
+    pub(super) fn end_held_row_ordering(&self) {
+        HeldRowOrdering::end(&self.held_rows);
+    }
+
+    /// Takes back an end of the key the unit's branches hold rows under, when the domain runs on
+    /// without the change that announced it: they hold their rows again.
+    pub(super) fn continue_held_row_ordering(&self) {
+        HeldRowOrdering::resume(&self.held_rows);
+    }
+
     pub(super) async fn abort_and_join(&mut self) {
         self.task.abort();
         (&mut self.task).join_after_shutdown("scheduled node").await;

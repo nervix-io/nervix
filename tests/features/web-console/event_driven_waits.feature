@@ -64,6 +64,10 @@ Feature: The web console continues when the event it waits for happens
   # starts, and the others elect another leader. Once it learns that, it answers that it does not lead
   # and sends the session on: that is the event the command, the upload and the restore wait for. An
   # upload the operator cancelled meanwhile is not sent again.
+  #
+  # The restore's connection is lost while the cut-off leader still holds the restore. Without the
+  # hold the leader can refuse it first, for a lease it cannot confirm, and leave no connection to
+  # lose.
   Scenario: A command, an upload and a restore left without a leader continue at the next one
     Given node-1 starts with web-console-retry-max-backoff = 60s
     And node-1 starts with web-console-retry-backoff = 60s
@@ -117,8 +121,11 @@ Feature: The web console continues when the event it waits for happens
     Then selector ".restore-status" contains "dry run planned"
     When consensus connectivity for node "{{old_leader}}" is blocked
     Then node "{{peer}}" eventually reports a leader other than "{{old_leader}}"
+    Given command reference lookup on node "{{old_leader}}" pauses before proposal
     When selector ".restore-submit" is clicked
-    And the web console loses its restore connection
+    Then the web console restore's reference lookup is held on node "{{old_leader}}" before admission
+    When the web console loses its restore connection
+    And the command reference lookup pause on node "{{old_leader}}" is released
     And selector ".nav-item.resources:has-text('waiting_bundle')" is clicked by script
     And selector ".resource-dialog .file-upload-input" uploads resource directory "kept_upload"
     And selector ".prompt-row input" is filled with "CREATE SCHEMA created_after_election ( id I64 );"

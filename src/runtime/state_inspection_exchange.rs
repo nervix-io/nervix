@@ -644,10 +644,7 @@ fn processor_page_rows(
     let framing = || Report::new(StatePageExchangeError::Framing);
     validate_partition_catalog(descriptor, request)?;
     let count = expected_processor_page_count(descriptor, request)?;
-    let section_bound = match request.processor.kind {
-        nervix_models::ModelKind::Inferencer => payload.len().max(1),
-        _ => ProcessorStateSection::FIXED_SECTION_COUNT,
-    };
+    let section_bound = ProcessorStateSection::FIXED_SECTION_COUNT;
     if count > request.max_rows
         || (request.max_rows == 0 && !descriptor.runs.is_empty())
         || descriptor.more != (descriptor.offset < descriptor.counts.rows)

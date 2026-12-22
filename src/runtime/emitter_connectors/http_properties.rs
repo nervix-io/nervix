@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** The property that the request head a connector opens with, read back, is the head
 //!   its statement fixes: the method, the path normalized on its client's origin and the declared
-//!   headers in written order, beside its client's settings and the cluster's header bounds.
+//!   headers in written order, beside the arms that judge its answers, its client's settings and
+//!   the cluster's header bounds.
 //! - **Depends on.** Generated statements and client settings, the emitter decision and the plan's
 //!   conversion at the composition root.
 //! - **Must not know.** Connectors at work, HTTP endpoints, tasks, or how a client's mounts are
@@ -186,6 +187,7 @@ fn bolero_the_head_an_http_connector_opens_with_reads_back_as_its_declaration() 
             declared.method = head.method.to_owned();
             declared.path = head.path.clone();
             declared.headers = head.headers.clone();
+            let responses = declared.responses.clone();
             // A retry policy is not part of what the property compares, and a generated one may be
             // one a statement is refused for.
             declared.mode = HttpRequestPublishingMode::Ack {
@@ -246,6 +248,7 @@ fn bolero_the_head_an_http_connector_opens_with_reads_back_as_its_declaration() 
                 format!("{}{}", head.origin, head.target)
             );
             assert_eq!(opened.head.headers, head.headers);
+            assert_eq!(opened.responses, responses);
             assert_eq!(
                 opened.header_limits,
                 context.runtime.cluster_parameters().http_header_limits()

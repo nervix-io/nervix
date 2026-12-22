@@ -88,6 +88,12 @@ impl IngestorUnits {
         if !capability.permits(instances) {
             return Err(refusal(IngestorInstancingError::Unsupported { entity }));
         }
+        // The grammar refuses a form beside choices that leave its requirement unmet on a statement
+        // it reads whole; an alteration of one part, such as `SET OFFSET BY` or `SET TYPE`, reaches
+        // the complete Model here.
+        if let Some(unmet) = ingestor.input.unmet_instancing() {
+            return Err(refusal(IngestorInstancingError::Requirement(unmet)));
+        }
         match instances {
             IngestorInstances::Count(count) => {
                 let capacity = usize::try_from(count.get())
@@ -99,11 +105,6 @@ impl IngestorUnits {
                 return Ok(Self::Instances(count));
             }
             IngestorInstances::PerTransportPartition => {}
-        }
-        // The grammar refuses the form beside such choices on a statement it reads whole; an
-        // alteration of one part, such as `SET OFFSET BY`, reaches the complete Model here.
-        if let Some(unmet) = ingestor.input.unmet_instancing() {
-            return Err(refusal(IngestorInstancingError::Requirement(unmet)));
         }
         let identifier = ModelName::from(&ingestor.name);
         let mut structure = None;

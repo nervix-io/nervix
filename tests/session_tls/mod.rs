@@ -10,7 +10,6 @@ use std::{io, net::SocketAddr, time::Duration};
 use cucumber::{given, then, when};
 use nervix_primitives::{net::TcpStream, sync::StdArc, time::timeout};
 use nervix_server::application::InternalTransportMode;
-use playwright_rs::Playwright;
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, ServerName},
@@ -19,7 +18,8 @@ use rustls_pki_types::pem::PemObject;
 use tokio_rustls::TlsConnector;
 
 use super::{
-    ScenarioWorld, chromium_launch_options, close_browser, expand_placeholders, workspace_root,
+    ScenarioWorld, chromium_launch_options, close_browser, expand_placeholders,
+    open_web_console_in_browser, web_console_connections::InitialSession, workspace_root,
 };
 
 /// Observe the actual presented leaf, with CA and endpoint-name verification still enabled.
@@ -154,7 +154,6 @@ async fn when_https_console_opens(world: &mut ScenarioWorld, node: String) -> io
         url.starts_with("https://"),
         "the fixture must exercise HTTPS"
     );
-    let playwright = Playwright::launch().await.map_err(io::Error::other)?;
     // This fresh browser observes redirect schemes with a per-cluster test CA. Keep certificate
     // verification in the native and CLI scenarios; disable it only for this browser process.
     let mut launch = chromium_launch_options();
@@ -162,26 +161,9 @@ async fn when_https_console_opens(world: &mut ScenarioWorld, node: String) -> io
         .args
         .get_or_insert_with(Vec::new)
         .push("--ignore-certificate-errors".to_string());
-    let browser = playwright
-        .chromium()
-        .launch_with_options(launch)
+    open_web_console_in_browser(world, &url, InitialSession::Deliver, launch)
         .await
-        .map_err(io::Error::other)?;
-    let context = browser.new_context().await.map_err(io::Error::other)?;
-    let page = context.new_page().await.map_err(io::Error::other)?;
-    page.set_default_timeout(10_000.0).await;
-    super::web_console_connections::record_console_connections(
-        &page,
-        super::web_console_connections::InitialSession::Deliver,
-    )
-    .await
-    .map_err(io::Error::other)?;
-    world.browser_page = Some(page.clone());
-    world.browser_context = Some(context);
-    world.browser = Some(browser);
-    world.playwright = Some(playwright);
-    page.goto(&url, None).await.map_err(io::Error::other)?;
-    Ok(())
+        .map_err(io::Error::other)
 }
 
 #[then(expr = "the console session reaches node {string} over WSS")]

@@ -3,7 +3,8 @@
 //! Layer: language.
 //!
 //! - **Owns.** The bodies of an `HTTP REQUEST` ingestor — its client, method, headers, response
-//!   bound, cadence, delivery mode and quiesce mode — and of an `HTTP ENDPOINT` ingestor.
+//!   bound, response arms, cadence, delivery mode and quiesce mode — and of an `HTTP ENDPOINT`
+//!   ingestor.
 //! - **Depends on.** The shared ingestor clauses, the endpoint intake body and the HTTP
 //!   vocabulary.
 //! - **Must not know.** The HTTP client library, how a request is sent, or how an endpoint is
@@ -17,7 +18,7 @@
 use chumsky::prelude::*;
 use nervix_models::{
     HttpEndpointIngestor, HttpEndpointIngestorChange, HttpRequestIngestMode, HttpRequestIngestor,
-    HttpRequestIngestorChange, IngestDeliveryKind,
+    HttpRequestIngestorChange, HttpResponseReader, IngestDeliveryKind,
 };
 
 use super::{
@@ -32,8 +33,9 @@ use crate::{
     },
 };
 
-/// `FROM <client> METHOD '<method>' [HEADERS {…}] [MAX BODY SIZE <bytes>] ON RESPONSE … ON
-/// RESPONSE ANY … EVERY <period> MODE NO ACK ON QUIESCE SUSPEND|BUFFER …`.
+/// `FROM <client> METHOD '<method>' [HEADERS {…}] [MAX BODY SIZE <bytes>] [RESPONSE FORMAT
+/// <format>] ON RESPONSE … ON RESPONSE ANY … EVERY <period> MODE NO ACK ON QUIESCE
+/// SUSPEND|BUFFER …`.
 pub(super) fn request_body<'src>()
 -> impl Parser<'src, &'src [Token], HttpRequestIngestor, extra::Err<ParseError<'src>>> + Clone {
     client_ref()
@@ -41,7 +43,7 @@ pub(super) fn request_body<'src>()
         .then(string_lit())
         .then(request_headers().or_not())
         .then(max_body_size_clause().or_not())
-        .then(response_arms())
+        .then(response_arms(HttpResponseReader::PollingIngestor))
         .then_ignore(kw(Identifier::Every))
         .then(domain_clock_period_lit())
         .then_ignore(kw(Identifier::Mode))
@@ -87,7 +89,8 @@ pub(super) fn endpoint_body<'src>()
 }
 
 /// `SET METHOD`, `SET HEADERS`, `DROP HEADERS`, `SET MAX BODY SIZE`, `DROP MAX BODY SIZE`,
-/// `SET ON RESPONSE …`, `SET EVERY` or `SET MODE`: one part of an `HTTP REQUEST` body.
+/// `SET [RESPONSE FORMAT …] ON RESPONSE …`, `SET EVERY` or `SET MODE`: one part of an
+/// `HTTP REQUEST` body.
 pub(super) fn request_change<'src>()
 -> impl Parser<'src, &'src [Token], HttpRequestIngestorChange, extra::Err<ParseError<'src>>> + Clone
 {
@@ -102,7 +105,8 @@ pub(super) fn request_change<'src>()
     let mode = kw(Identifier::Mode)
         .ignore_then(no_ack().to(HttpRequestIngestMode::NoAck))
         .map(HttpRequestIngestorChange::Mode);
-    let responses = response_arms().map(HttpRequestIngestorChange::Responses);
+    let responses = response_arms(HttpResponseReader::PollingIngestor)
+        .map(HttpRequestIngestorChange::Responses);
     let set =
         kw(Identifier::Set).ignore_then(choice((method, headers, limit, responses, every, mode)));
     let drop_headers = kw(Identifier::Headers).to(HttpRequestIngestorChange::DropHeaders);
@@ -233,6 +237,7 @@ mod tests {
             &[
                 "HEADERS { 'accept' = 'application/json' }",
                 "MAX BODY SIZE 1MiB",
+                "RESPONSE FORMAT JSON",
                 "ON RESPONSE 2xx OK ON RESPONSE ANY RETRY",
             ],
         );

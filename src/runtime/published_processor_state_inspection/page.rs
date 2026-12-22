@@ -1197,8 +1197,11 @@ async fn evaluate_keys_chunk(
         .evaluate_chunk(
             executor,
             where_filter.partition,
-            branch_columns,
-            state_columns,
+            ChunkColumns {
+                branch: branch_columns,
+                state: state_columns,
+                ordering_key: Vec::new(),
+            },
             chunk.len(),
             where_filter.now,
         )
@@ -1253,8 +1256,11 @@ async fn evaluate_window_rows_chunk(
         .evaluate_chunk(
             executor,
             where_filter.partition,
-            branch_columns,
-            state_columns,
+            ChunkColumns {
+                branch: branch_columns,
+                state: state_columns,
+                ordering_key: Vec::new(),
+            },
             chunk.len(),
             where_filter.now,
         )
@@ -1307,8 +1313,11 @@ async fn evaluate_window_header_chunk(
         .evaluate_chunk(
             executor,
             where_filter.partition,
-            branch_columns,
-            state_columns,
+            ChunkColumns {
+                branch: branch_columns,
+                state: state_columns,
+                ordering_key: Vec::new(),
+            },
             chunk.len(),
             where_filter.now,
         )
@@ -1351,8 +1360,11 @@ async fn evaluate_window_accumulators_chunk(
         .evaluate_chunk(
             executor,
             where_filter.partition,
-            branch_columns,
-            state_columns,
+            ChunkColumns {
+                branch: branch_columns,
+                state: state_columns,
+                ordering_key: Vec::new(),
+            },
             chunk.len(),
             where_filter.now,
         )

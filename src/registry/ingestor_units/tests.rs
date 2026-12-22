@@ -9,8 +9,10 @@ use std::collections::BTreeSet;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    IngestorEntity, IngestorInput, KafkaIngestor, KafkaOffsetMode, Model, ModelKind, NodeRef,
-    NodeUnitRef, ParametrizerPartitions,
+    ClientName, IngestQuiesceMode, IngestorEntity, IngestorInput, KafkaIngestor, KafkaOffsetMode,
+    Model, ModelKind, NodeRef, NodeUnitRef, ParametrizerPartitions, PulsarIngestMode,
+    PulsarIngestor, PulsarSubscription, PulsarSubscriptionOwnership, PulsarSubscriptionType,
+    PulsarTopicIngestor, RateLimits,
 };
 use nonzero_ext::nonzero;
 
@@ -85,6 +87,67 @@ fn a_transport_partition_form_beside_choices_its_entity_does_not_accept_is_refus
         "KAFKA TOPIC ingestors write INSTANCES PER TRANSPORT PARTITION only with OFFSET BY \
          DOMAIN; the statement writes OFFSET BY CONSUMER GROUP START AT EARLIEST"
     );
+}
+
+/// A Model reaches the registry whole, after an alteration of one part such as `SET TYPE`, so the
+/// registry refuses a count above one beside a Pulsar subscription type that reads through one
+/// consumer, as the `PULSAR TOPIC` declaration requires and naming it, and keeps one instance beside
+/// every type and every count beside a type more than one consumer reads.
+#[test]
+fn a_count_above_one_beside_a_type_its_entity_does_not_accept_is_refused() {
+    for (kind, count, refused) in [
+        (PulsarSubscriptionType::Shared, nonzero!(3u64), false),
+        (PulsarSubscriptionType::KeyShared, nonzero!(3u64), false),
+        (PulsarSubscriptionType::Failover, nonzero!(1u64), false),
+        (PulsarSubscriptionType::Exclusive, nonzero!(1u64), false),
+        (PulsarSubscriptionType::Failover, nonzero!(2u64), true),
+        (PulsarSubscriptionType::Exclusive, nonzero!(3u64), true),
+    ] {
+        let mut source = ingestor_statement("source", "events", "json", "broker", &[]);
+        let IngestorInput::Transport(input) = &mut source.input else {
+            unreachable!("the fixture builds a transport ingestor")
+        };
+        input.source = IngestorEntity::Pulsar(PulsarIngestor::Topic(PulsarTopicIngestor {
+            client: ClientName::parse("pulsar_main").assured("the fixture name is valid"),
+            topic: named("orders"),
+            subscription: PulsarSubscription {
+                name: named("readers"),
+                ownership: PulsarSubscriptionOwnership::Provisioned,
+                kind,
+            },
+            instances: IngestorInstances::Count(count),
+            mode: PulsarIngestMode::NoAck,
+            rate_limits: RateLimits::NONE,
+            quiesce: IngestQuiesceMode::Suspend,
+        }));
+
+        let decided = IngestorUnits::decide(&named("instances"), &source, &ModelIndex::default());
+        if !refused {
+            let units = decided.verified("this type reads this many instances");
+            assert!(
+                matches!(units, IngestorUnits::Instances(declared) if declared == count),
+                "{kind} INSTANCES {count}: {units:?}"
+            );
+            continue;
+        }
+        let error = decided.expect_err("this type reads through one consumer");
+        assert!(matches!(
+            error.current_context(),
+            RegistryError::IngestorInstancing { .. }
+        ));
+        let Some(IngestorInstancingError::Requirement(unmet)) =
+            error.downcast_ref::<IngestorInstancingError>()
+        else {
+            panic!("the refusal names the declared requirement: {error:?}");
+        };
+        assert_eq!(
+            unmet.to_string(),
+            format!(
+                "PULSAR TOPIC ingestors write INSTANCES {count} only with TYPE SHARED or \
+                 KEY_SHARED; the statement writes TYPE {kind}"
+            )
+        );
+    }
 }
 
 fn graph(instances: IngestorInstances, parametrized: bool) -> super::super::graph::ActiveGraph {

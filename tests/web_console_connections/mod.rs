@@ -337,21 +337,19 @@ async fn clock_attachments_are_reported_by_session(
     }
 }
 
+/// What a page says about itself when its scenario failed. Its connections tell how its session went.
+/// A console that never started made none, so the page also tells how old it is, which of its files
+/// arrived and when, and the errors it raised. A file still on its way has no entry. Files are named
+/// by their path, since the page's own query carries its credentials.
+const READ_FAILED_PAGE: &str = include_str!("failed_page.js");
+
 pub(super) async fn record_browser_state(world: &ScenarioWorld) {
     let Some(page) = world.browser_page.as_ref() else {
         return;
     };
     let state = nervix_primitives::time::timeout(
         super::WEB_CONSOLE_ASSERTION_TIMEOUT,
-        page.evaluate::<(), serde_json::Value>(
-            "() => { const prompt = document.querySelector('.prompt-row'); return {connections: \
-             window.__nervixConsoleConnections.record(), held_frames: \
-             window.__nervixInitialSession.pending(), prompt: {text: prompt?.textContent, \
-             visible: !!prompt?.getClientRects().length, disabled: \
-             prompt?.querySelector('input')?.disabled}, terminal: \
-             document.querySelector('.terminal')?.textContent}; }",
-            None::<&()>,
-        ),
+        page.evaluate::<(), serde_json::Value>(READ_FAILED_PAGE, None::<&()>),
     )
     .await;
     match state {

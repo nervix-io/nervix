@@ -24,10 +24,11 @@ public final class VocabularyTests {
         assertEquals(10, Nervix.InspectionRejection.UNKNOWN_TABLE.code());
         assertEquals(11, Nervix.InspectionRejection.UNKNOWN_COLUMN.code());
         assertEquals(12, Nervix.InspectionRejection.INVALID_CONDITION.code());
-        assertArrayEquals(new Nervix.InspectionColumnScope[] { Nervix.InspectionColumnScope.PARTITION, Nervix.InspectionColumnScope.BRANCH, Nervix.InspectionColumnScope.STATE }, Nervix.InspectionColumnScope.values());
+        assertArrayEquals(new Nervix.InspectionColumnScope[] { Nervix.InspectionColumnScope.PARTITION, Nervix.InspectionColumnScope.BRANCH, Nervix.InspectionColumnScope.STATE, Nervix.InspectionColumnScope.ORDERING_KEY }, Nervix.InspectionColumnScope.values());
         assertEquals(1, Nervix.InspectionColumnScope.PARTITION.code());
         assertEquals(2, Nervix.InspectionColumnScope.BRANCH.code());
         assertEquals(3, Nervix.InspectionColumnScope.STATE.code());
+        assertEquals(4, Nervix.InspectionColumnScope.ORDERING_KEY.code());
         assertArrayEquals(new Nervix.InspectionStage[] { Nervix.InspectionStage.LIVE, Nervix.InspectionStage.STORED }, Nervix.InspectionStage.values());
         assertEquals(1, Nervix.InspectionStage.LIVE.code());
         assertEquals(2, Nervix.InspectionStage.STORED.code());

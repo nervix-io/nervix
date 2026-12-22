@@ -35,10 +35,11 @@ Feature: Stateful inferencer acknowledgements
           ON QUIESCE SUSPEND DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE;
@@ -66,9 +67,9 @@ Feature: Stateful inferencer acknowledgements
     And within "30s" Kafka consumer group "infer_ack_group_{{test_id}}" next offset for topic "infer_ack_in_{{test_id}}" partition 0 is "at least 4"
 
     Examples:
-      | cluster_size | input_type    | output_type   | tensor_type       |
-      | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
   @inferencer_promoted_acknowledgement @deloxide_stress_restore
   Scenario: Records a promoted inference replica emits are acknowledged to their source
@@ -107,10 +108,11 @@ Feature: Stateful inferencer acknowledgements
           ON QUIESCE SUSPEND DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE;
@@ -208,10 +210,11 @@ Feature: Stateful inferencer acknowledgements
           ON QUIESCE SUSPEND DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET tenant = branch.tenant, score = score FLUSH IMMEDIATE;
@@ -241,7 +244,7 @@ Feature: Stateful inferencer acknowledgements
     And within "30s" Kafka consumer group "infer_hold_group_{{test_id}}" next offset for topic "infer_hold_in_{{test_id}}" partition 0 is "at least 4"
 
     Examples:
-      | cluster_size | ingestor_mode                                | input_type    | output_type   | tensor_type       |
-      | 1            | MODE ACK SEQUENTIAL                          | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 1            | MODE ACK PARALLEL MAX 32 BATCH TIMEOUT 100ms | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | MODE ACK PARALLEL MAX 32 BATCH TIMEOUT 100ms | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | ingestor_mode                                | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | MODE ACK SEQUENTIAL                          | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 1            | MODE ACK PARALLEL MAX 32 BATCH TIMEOUT 100ms | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | MODE ACK PARALLEL MAX 32 BATCH TIMEOUT 100ms | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |

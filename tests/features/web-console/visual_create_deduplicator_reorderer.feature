@@ -94,7 +94,7 @@ Feature: Web console visual deduplicator and reorderer creation
       | 3            |
 
   @visual_reorderer_branches
-  Scenario Outline: A visually created reorderer releases each interleaved branch in its BY order
+  Scenario Outline: A visually created reorderer releases each interleaved branch in its key's order
     Given a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
@@ -104,6 +104,7 @@ Feature: Web console visual deduplicator and reorderer creation
       CREATE JAQ JSON CODEC visual_reorder_codec TO SCHEMA visual_reorder_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA visual_reorder_key (tenant STRING);
+      CREATE SCHEMA visual_reorder_order (sequence I64);
       CREATE PARAMETRIZER visual_reorder_tenant SCHEMA visual_reorder_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY visual_reorder_input SCHEMA visual_reorder_event PARAMETRIZED BY visual_reorder_tenant;
       CREATE RELAY visual_reorder_output SCHEMA visual_reorder_event PARAMETRIZED BY visual_reorder_tenant;
@@ -126,7 +127,10 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-processor-input .create-choice-search" is filled with "visual_reorder_input"
     Then selector ".create-processor-input [data-value='visual_reorder_input']" exists
     When selector ".create-processor-input [data-value='visual_reorder_input']" is clicked
-    And selector ".create-processor-key-expression" is filled with "input.sequence"
+    And selector ".create-processor-key-schema .create-choice-search" is filled with "visual_reorder_order"
+    Then selector ".create-processor-key-schema [data-value='visual_reorder_order']" exists
+    When selector ".create-processor-key-schema [data-value='visual_reorder_order']" is clicked
+    And selector ".create-processor-key-expression" is filled with "sequence = input.sequence"
     And selector ".create-processor-max-time" is filled with "10s"
     And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_reorder_output"
     Then selector ".create-processor-route-relay [data-value='visual_reorder_output']" exists
@@ -134,7 +138,7 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
     Then selector ".create-preview" contains "CREATE REORDERER visual_reorder_stage"
-    And selector ".create-preview" contains "BY input.sequence MAX TIME 10s PARAMETRIZED BY visual_reorder_tenant"
+    And selector ".create-preview" contains "BY SCHEMA visual_reorder_order SET sequence = input.sequence MAX TIME 10s PARAMETRIZED BY visual_reorder_tenant"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -262,13 +266,14 @@ Feature: Web console visual deduplicator and reorderer creation
       """
 
   @visual_reorderer_validation
-  Scenario: A reorderer draft refuses a missing BY expression and reports an invalid MAX TIME inline
+  Scenario: A reorderer draft refuses a key without a schema or an assignment and reports an invalid MAX TIME inline
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_bound_event (sequence I64, message STRING);
+      CREATE SCHEMA visual_bound_order (sequence I64);
       CREATE RELAY visual_bound_input SCHEMA visual_bound_event UNPARAMETRIZED;
       CREATE RELAY visual_bound_output SCHEMA visual_bound_event UNPARAMETRIZED;
       """
@@ -287,8 +292,13 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
     And selector ".create-submit" is clicked
-    Then selector ".create-validation" contains "BY expression 1"
-    When selector ".create-processor-key-expression" is filled with "input.sequence"
+    Then selector ".create-validation" contains "Choose a key schema"
+    When selector ".create-processor-key-schema .create-choice-search" is filled with "visual_bound_order"
+    Then selector ".create-processor-key-schema [data-value='visual_bound_order']" exists
+    When selector ".create-processor-key-schema [data-value='visual_bound_order']" is clicked
+    And selector ".create-submit" is clicked
+    Then selector ".create-validation" contains "BY assignment 1"
+    When selector ".create-processor-key-expression" is filled with "sequence = input.sequence"
     And selector ".create-processor-max-time" is filled with "soon"
     And selector ".create-submit" is clicked
     Then selector ".create-status" contains "Failed"
@@ -298,13 +308,14 @@ Feature: Web console visual deduplicator and reorderer creation
     Then selector ".create-status" contains "Completed"
 
   @visual_reorderer_transaction
-  Scenario: A reorderer keeps its BY order and selects relays staged in its transaction
+  Scenario: A reorderer keeps its key's field order and selects relays staged in its transaction
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_staged_event (priority I32, sequence I64, message STRING);
+      CREATE SCHEMA visual_staged_order (priority I32, sequence I64);
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -328,9 +339,12 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-processor-input .create-choice-search" is filled with "visual_staged_events"
     Then selector ".create-processor-input [data-value='visual_staged_events']" exists
     When selector ".create-processor-input [data-value='visual_staged_events']" is clicked
-    And selector ".create-processor-key-expression" is filled with "input.sequence"
+    And selector ".create-processor-key-schema .create-choice-search" is filled with "visual_staged_order"
+    Then selector ".create-processor-key-schema [data-value='visual_staged_order']" exists
+    When selector ".create-processor-key-schema [data-value='visual_staged_order']" is clicked
+    And selector ".create-processor-key-expression" is filled with "sequence = input.sequence"
     And selector ".create-processor-add-key" is clicked
-    And selector ".create-processor-key-expression" is filled with "input.priority"
+    And selector ".create-processor-key-expression" is filled with "priority = input.priority"
     And selector ".create-processor-key-up" is clicked
     And selector ".create-processor-max-time" is filled with "30s"
     And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_staged_ordered"
@@ -338,7 +352,7 @@ Feature: Web console visual deduplicator and reorderer creation
     When selector ".create-processor-route-relay [data-value='visual_staged_ordered']" is clicked
     And selector ".create-processor-inherit [data-inherit='all']" is clicked
     And selector ".create-processor-flush [data-flush='immediate']" is clicked
-    Then selector ".create-preview" contains "BY input.priority, input.sequence MAX TIME 30s UNPARAMETRIZED"
+    Then selector ".create-preview" contains "BY SCHEMA visual_staged_order SET priority = input.priority, sequence = input.sequence MAX TIME 30s UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Queued in transaction"
     When selector ".create-close" is clicked
@@ -353,7 +367,9 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains
       """
-      BY input.priority, input.sequence
+      BY SCHEMA visual_staged_order
+        SET priority = input.priority,
+            sequence = input.sequence
         MAX TIME 30s
       """
 
@@ -412,6 +428,7 @@ Feature: Web console visual deduplicator and reorderer creation
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA visual_reconnect_event (sequence I64, message STRING);
+      CREATE SCHEMA visual_reconnect_order (sequence I64);
       CREATE RELAY visual_reconnect_input SCHEMA visual_reconnect_event UNPARAMETRIZED;
       CREATE RELAY visual_reconnect_output SCHEMA visual_reconnect_event UNPARAMETRIZED;
       """
@@ -428,7 +445,10 @@ Feature: Web console visual deduplicator and reorderer creation
     And selector ".create-processor-input .create-choice-search" is filled with "visual_reconnect_input"
     Then selector ".create-processor-input [data-value='visual_reconnect_input']" exists
     When selector ".create-processor-input [data-value='visual_reconnect_input']" is clicked
-    And selector ".create-processor-key-expression" is filled with "input.sequence"
+    And selector ".create-processor-key-schema .create-choice-search" is filled with "visual_reconnect_order"
+    Then selector ".create-processor-key-schema [data-value='visual_reconnect_order']" exists
+    When selector ".create-processor-key-schema [data-value='visual_reconnect_order']" is clicked
+    And selector ".create-processor-key-expression" is filled with "sequence = input.sequence"
     And selector ".create-processor-max-time" is filled with "5s"
     And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_reconnect_output"
     Then selector ".create-processor-route-relay [data-value='visual_reconnect_output']" exists

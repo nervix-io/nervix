@@ -269,7 +269,7 @@ reason = "Test certificates are generated once per test process and shared by ev
 items = ["sync::OnceLock"]
 limit = "Fixture bookkeeping that no invariant reads."
 owner = "The relay interaction tests' schema fixture."
-path = "src/runtime/relay_interaction.rs"
+path = "src/runtime/relay_interaction/tests.rs"
 reason = "The compiled schema is built once per test process and shared by every test in it."
 
 [[permission]]

@@ -54,6 +54,7 @@ async fn report_of_dispatched_input(
             domain,
             template: &template,
             domain_clock,
+            held_rows: &continuing_held_rows(),
         },
         instances,
         input_relay,

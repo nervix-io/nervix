@@ -1,9 +1,12 @@
-//! A domain stop's drain and report messages through the bounded production wire codec.
+//! A domain stop's drain and report questions, views and answers, as the drain exchange carries
+//! them, through the bounded production wire codec.
 //!
 //! Layer: test harness.
-//! - **Owns.** Bounded current drain requests of every action, node views with entries of every
-//!   kind, report requests and every report answer, and their full-value oracles.
-//! - **Depends on.** The stop wire contracts, typed identities and the bounded executor.
+//! - **Owns.** Bounded current drain questions of every step, node views with entries of every
+//!   kind announced and answered, report questions and every report answer, every refusal, and
+//!   their full-value oracles.
+//! - **Depends on.** The stop wire contracts, the drain exchange's frames, typed identities and
+//!   the bounded executor.
 //! - **Must not know.** How a node classifies its work or how the stop's owner decides.
 
 #![cfg_attr(
@@ -17,7 +20,8 @@ use nervix_models::{ClusterNodeName, ModelKind, ModelName, NodeRef, StopCutKind}
 
 use super::*;
 use crate::{
-    RemoteOperationSubject,
+    DrainExchange, DrainProgress, DrainQuestion, DrainStatus, DrainUpdate, DrainWatch,
+    InterconnectDuplexRequest, RemoteOperationFailure, RemoteOperationSubject,
     backup::capture_properties::{assert_round_trip, property_runtime},
 };
 
@@ -128,7 +132,7 @@ impl StopWireCase {
             RemoteOperationFailure::not_ready(subject.clone()),
             RemoteOperationFailure::failed(
                 subject,
-                "the stop's owner is not the leader".to_string(),
+                "this node stopped observing the cluster leadership".to_string(),
             ),
         ]
     }
@@ -144,40 +148,42 @@ fn bolero_domain_stop_messages_round_trip() {
         .for_each(|case| {
             runtime.block_on(async {
                 let executor = Executor::default();
-                let drain_class = StopDrainRequest::CLASS;
-                for action in [
-                    StopDrainAction::FlushMovingWork,
-                    StopDrainAction::Confirm,
-                    StopDrainAction::Observe,
+                let class = <DrainExchange as InterconnectDuplexRequest>::CLASS;
+                for step in [
+                    StopDrainStep::Release,
+                    StopDrainStep::Confirm,
+                    StopDrainStep::Settle,
                 ] {
                     nervix_primitives::task::consume_budget().await;
                     let request = StopDrainRequest {
                         coordination: case.coordination(),
                         domain: case.domain(),
-                        action,
+                        step,
                     };
-                    assert_round_trip(&executor, drain_class, request).await;
+                    let question = DrainQuestion::Watch(DrainWatch::StopDrain(request));
+                    assert_round_trip(&executor, class, question).await;
                 }
-                assert_round_trip(
-                    &executor,
-                    drain_class,
-                    Ok::<_, RemoteOperationFailure>(StopDrainStatus::default()),
-                )
-                .await;
+                let mut views = vec![StopDrainStatus::default()];
                 for (items, counters) in [
                     ([0; 12], [0; 3]),
                     ([u64::MAX; 12], [u64::MAX; 3]),
                     (case.items, case.counters),
                 ] {
-                    nervix_primitives::task::consume_budget().await;
-                    assert_round_trip(
-                        &executor,
-                        drain_class,
-                        Ok::<_, RemoteOperationFailure>(case.view(items, counters)),
-                    )
-                    .await;
+                    views.push(case.view(items, counters));
                 }
-                let report_class = StopReportRequest::CLASS;
+                for view in views {
+                    nervix_primitives::task::consume_budget().await;
+                    for update in [
+                        DrainUpdate::Pending(DrainStatus::StopDrain(view.clone())),
+                        DrainUpdate::Answered(Ok(DrainStatus::StopDrain(view))),
+                    ] {
+                        let progress = DrainProgress {
+                            coordination: case.coordination(),
+                            update,
+                        };
+                        assert_round_trip(&executor, class, progress).await;
+                    }
+                }
                 for start_version in [0, u64::MAX, case.start_version] {
                     nervix_primitives::task::consume_budget().await;
                     let request = StopReportRequest {
@@ -185,32 +191,28 @@ fn bolero_domain_stop_messages_round_trip() {
                         domain: case.domain(),
                         start_version,
                     };
-                    assert_round_trip(&executor, report_class, request).await;
+                    let question = DrainQuestion::Watch(DrainWatch::StopReport(request));
+                    assert_round_trip(&executor, class, question).await;
                 }
                 for answer in [
-                    StopReportAnswer::Pending,
                     StopReportAnswer::Unknown,
                     StopReportAnswer::Reported(StopCuts::default()),
                     StopReportAnswer::Reported(case.cuts()),
                 ] {
                     nervix_primitives::task::consume_budget().await;
-                    assert_round_trip(
-                        &executor,
-                        report_class,
-                        Ok::<_, RemoteOperationFailure>(answer),
-                    )
-                    .await;
+                    let progress = DrainProgress {
+                        coordination: case.coordination(),
+                        update: DrainUpdate::Answered(Ok(DrainStatus::StopReport(answer))),
+                    };
+                    assert_round_trip(&executor, class, progress).await;
                 }
                 for failure in case.failures() {
                     nervix_primitives::task::consume_budget().await;
-                    assert_round_trip(
-                        &executor,
-                        drain_class,
-                        Err::<StopDrainStatus, _>(failure.clone()),
-                    )
-                    .await;
-                    assert_round_trip(&executor, report_class, Err::<StopReportAnswer, _>(failure))
-                        .await;
+                    let progress = DrainProgress {
+                        coordination: case.coordination(),
+                        update: DrainUpdate::Answered(Err(failure)),
+                    };
+                    assert_round_trip(&executor, class, progress).await;
                 }
             });
         });

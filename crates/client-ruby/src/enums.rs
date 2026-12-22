@@ -85,6 +85,7 @@ host_enum! { InspectionColumnScope from InspectionColumnScope {
     Partition = 1 as "PARTITION",
     Branch = 2 as "BRANCH",
     State = 3 as "STATE",
+    OrderingKey = 4 as "ORDERING_KEY",
 } }
 host_enum! { InspectionStage from InspectionStage {
     Live = 1 as "LIVE",

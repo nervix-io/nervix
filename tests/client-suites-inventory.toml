@@ -52,6 +52,21 @@ identity = "cluster/test_inspection.py::test_node_preview_retains_committed_fact
 tier = "cluster"
 
 [[test]]
+host = "python"
+identity = "cluster/test_inspection.py::test_held_rows_name_the_columns_of_their_ordering_key"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
+identity = "RubySuite::InspectionTest#test_held_rows_name_the_columns_of_their_ordering_key"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.InspectionTests#heldRowsNameTheColumnsOfTheirOrderingKey"
+tier = "cluster"
+
+[[test]]
 host = "ruby"
 identity = "RubySuite::InspectionTest#test_node_preview_retains_committed_facts"
 tier = "cluster"

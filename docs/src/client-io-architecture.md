@@ -22,7 +22,7 @@ Python owns their lifetimes. The following chapters remain the owners of their r
 | Rust handles and host bindings | [Rust Client Library](./client-library.md#producers), [Client Host Bindings](./client-host-bindings.md), the host guides and the [Client Implementation Manual](./client-implementation-manual.md#using-the-c-abi) |
 | FlatBuffers, transport, correlation, cancellation and restoration | [Client Session Protocol](./client-session-protocol.md#producers) and the [Client Implementation Manual](./client-implementation-manual.md#producers) |
 | Model validation, typed revision construction and installation | [Execution Plans](./execution-plans.md) |
-| Native ingestor/emitter composition and the common emitter host | [Connector Contract](./connector-contract.md#ingestor-boundary) |
+| Native ingestor/emitter composition, the shared request intake and the common emitter host | [Connector Contract](./connector-contract.md#the-shared-request-intake) |
 | Authenticated forwarding and cross-node failures | [Cluster Interconnect](./interconnect.md#client-producer-links) |
 | Failure classification and safe diagnostic content | [Errors And Diagnostics](./errors-and-diagnostics.md) |
 | Generation, execution snapshots, timestamp admission and deadlines | [Domain Clock](./domain-clock.md) |
@@ -84,11 +84,19 @@ administrative commands retain their leader routing. A healthy native attachment
 a leader change that leaves its execution owner and session intact. A console leader change ends
 the WebSocket session and is a session gap.
 
-The client producer opens through the same connector composer as an HTTP or WebSocket endpoint.
-The producer endpoint keeps the attached applications and gives each batch its turn. The connector
-decodes the batch as Arrow, and the host request intake runs its rows through the ingestor's filter
-and routes. The batch gets its own acknowledgement root and outcome, which the serving session
-returns to the producer. The client consumer opens through the emitter composer.
+Client producers and consumers are connectors on the shared connector contract, owned by the server
+rather than by a connector crate. The client producer implements the ingestor contract and opens
+through the same composition path as an HTTP or WebSocket endpoint, as a request connector that its
+entity's declared session drive pairs with the host's request loop. The producer endpoint keeps the
+attached applications and gives each batch its turn. The connector validates and decodes the batch
+as Arrow, and the [shared request intake](./connector-contract.md#the-shared-request-intake) runs its
+rows through the ingestor's filter and routes. The batch gets its own acknowledgement root and
+outcome, which the serving session returns to the producer. The client consumer opens through the
+emitter composition path and follows the emitter lifecycle: the host resumes, suspends, finishes and
+closes it like any emitter, and its finish has nothing to send, because the batches that wait for a
+consumer's acknowledgement are payloads the host retains.
+[One lifecycle on both sides](./connector-contract.md#one-lifecycle-on-both-sides) states the
+contract both follow.
 
 ### Branches And Forwarding
 

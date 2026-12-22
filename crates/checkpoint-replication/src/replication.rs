@@ -1,8 +1,11 @@
 //! One placement's replication, as this node takes part in it.
 
-use std::{collections::BTreeSet, pin::pin};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    pin::pin,
+};
 
-use nervix_models::ClusterNodeName;
+use nervix_models::{ClusterNodeIncarnation, ClusterNodeName};
 use nervix_primitives::sync::{
     Arc, Notify,
     blocking::{Mutex, MutexGuard},
@@ -12,10 +15,12 @@ use crate::ReplicaProgress;
 
 /// The replication of one runtime-state placement's checkpoints, as this node takes part in it.
 ///
-/// As the placement's owner, this node records what each replica reported holding, and offers its
-/// newest checkpoint to the replicas that do not hold it yet through one [`Announcer`] at a time.
-/// As a replica, it wakes the task that keeps this node's copy current when the owner announces a
-/// newer checkpoint.
+/// As the placement's owner, this node records what each replica reported holding and whether
+/// each replica said it can take an offer, and offers its newest checkpoint once to each replica
+/// that can take it and does not hold it yet, through one [`Announcer`] at a time. Nothing offers
+/// a revision again on a timer: a replica that could not take an offer says so, and says when it
+/// can again, which offers it the newest checkpoint then. As a replica, this node wakes the task
+/// that keeps its copy current when the owner announces a newer checkpoint.
 ///
 /// The state this replicates holds it for as long as that state lives. Dropping it retires the
 /// replication: nothing is offered any more, and a running announcer finishes at its next step.
@@ -37,8 +42,9 @@ pub struct CheckpointReplication {
     )
 )]
 struct Shared {
-    /// The announcement and the replicas' progress change together, under a lock that belongs to
-    /// this one placement and is never held across an await.
+    /// The announcement, the replicas' progress and what each replica said and was offered change
+    /// together, under a lock that belongs to this one placement and is never held across an
+    /// await.
     state: Mutex<ReplicationState>,
     /// Signals every report that raised a replica's progress.
     progressed: Notify,
@@ -51,6 +57,61 @@ struct Shared {
 struct ReplicationState {
     progress: ReplicaProgress,
     announcement: Announcement,
+    /// The newest revision the owner offered, which a replica that says it can take offers again
+    /// is offered.
+    newest: Option<u64>,
+    /// What each replica said about taking offers and was offered, one entry for every replica
+    /// that said anything or was offered anything. A replica without an entry can take offers and
+    /// was offered nothing.
+    replicas: BTreeMap<ClusterNodeName, ReplicaOffers>,
+}
+
+/// What one replica said about taking offers, and the newest revision it was offered since.
+#[derive(Debug, Clone, Copy, Default)]
+struct ReplicaOffers {
+    /// The replica's newest switch between taking offers and not, or nothing before it said either.
+    said: Option<SaidReadiness>,
+    /// The newest revision offered to the replica since it last said it can take offers.
+    offered: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SaidReadiness {
+    switch: ReadinessSwitch,
+    ready: bool,
+}
+
+/// One switch a replica made between taking offers and not: the run of the replica's node that
+/// made it and the number that run gave it. A run numbers its switches in the order it makes them,
+/// so the newer of two switches of one run is the one with the higher number. Two switches of
+/// different runs come from different processes, and the one that arrives later is the newer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadinessSwitch {
+    pub incarnation: ClusterNodeIncarnation,
+    pub counter: u64,
+}
+
+impl ReadinessSwitch {
+    /// Whether this switch replaces `said`, the switch the owner recorded last.
+    fn supersedes(self, said: Option<SaidReadiness>) -> bool {
+        let Some(said) = said else {
+            return true;
+        };
+        self.incarnation != said.switch.incarnation || self.counter > said.switch.counter
+    }
+}
+
+impl ReplicaOffers {
+    fn is_ready(&self) -> bool {
+        match self.said {
+            Some(said) => said.ready,
+            None => true,
+        }
+    }
+
+    fn was_offered(&self, revision: u64) -> bool {
+        self.offered.is_some_and(|offered| offered >= revision)
+    }
 }
 
 /// Whether an announcer offers a revision, and which.
@@ -59,7 +120,7 @@ enum Announcement {
     /// No announcer runs.
     #[default]
     Idle,
-    /// One announcer offers `revision` to the replicas that do not hold it yet.
+    /// One announcer offers `revision` to the replicas that can take it and do not hold it yet.
     Offering { revision: u64 },
     /// The replicated state is gone, so nothing is offered any more.
     Retired,
@@ -70,6 +131,32 @@ impl Shared {
     /// crosses an await.
     fn state(&self) -> MutexGuard<'_, ReplicationState> {
         self.state.lock()
+    }
+}
+
+impl ReplicationState {
+    /// Have an announcer offer `revision`, or the newer revision one already offers, and return a
+    /// new announcer when none was offering.
+    fn announce(&mut self, revision: u64, shared: &Arc<Shared>) -> Option<Announcer> {
+        self.newest = Some(match self.newest {
+            Some(newest) => newest.max(revision),
+            None => revision,
+        });
+        match self.announcement {
+            Announcement::Idle => {}
+            Announcement::Offering { revision: offered } => {
+                self.announcement = Announcement::Offering {
+                    revision: offered.max(revision),
+                };
+                return None;
+            }
+            Announcement::Retired => return None,
+        }
+        self.announcement = Announcement::Offering { revision };
+        Some(Announcer {
+            shared: shared.clone(),
+            finished: false,
+        })
     }
 }
 
@@ -101,23 +188,119 @@ impl CheckpointReplication {
         )
     )]
     pub fn offer(&self, revision: u64) -> Option<Announcer> {
+        self.shared.state().announce(revision, &self.shared)
+    }
+
+    /// Record that `replica` said, with `switch`, that it can take offers again, and return the
+    /// announcer that offers it the newest revision when none runs. A switch older than the one
+    /// recorded changes nothing.
+    ///
+    /// The replica is offered the newest revision again even when it was offered that revision
+    /// before: it says it can take offers again because it could not take that one.
+    #[must_use = "an announcer that nothing drives offers nothing"]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and replica",
+            bound = "one synchronous readiness transition; no state guard crosses a wait"
+        )
+    )]
+    pub fn replica_ready(
+        &self,
+        replica: &ClusterNodeName,
+        switch: ReadinessSwitch,
+    ) -> Option<Announcer> {
         let mut state = self.shared.state();
-        match state.announcement {
-            Announcement::Idle => {}
-            Announcement::Offering { revision: offered } => {
-                state.announcement = Announcement::Offering {
-                    revision: offered.max(revision),
-                };
-                return None;
-            }
-            Announcement::Retired => return None,
+        let offers = state.replicas.entry(replica.clone()).or_default();
+        if !switch.supersedes(offers.said) {
+            return None;
         }
-        state.announcement = Announcement::Offering { revision };
-        drop(state);
-        Some(Announcer {
-            shared: self.shared.clone(),
-            finished: false,
-        })
+        offers.said = Some(SaidReadiness {
+            switch,
+            ready: true,
+        });
+        offers.offered = None;
+        let newest = state.newest?;
+        state.announce(newest, &self.shared)
+    }
+
+    /// Offer `replica` the newest revision again, as an offer to it ended undelivered and its link
+    /// returned, and return the announcer that offers it when none runs. A replica that said it
+    /// cannot take offers is still offered nothing.
+    #[must_use = "an announcer that nothing drives offers nothing"]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and replica",
+            bound = "one synchronous offer transition; no state guard crosses a wait"
+        )
+    )]
+    pub fn offer_again(&self, replica: &ClusterNodeName) -> Option<Announcer> {
+        let mut state = self.shared.state();
+        if let Some(offers) = state.replicas.get_mut(replica) {
+            offers.offered = None;
+        }
+        let newest = state.newest?;
+        state.announce(newest, &self.shared)
+    }
+
+    /// Record that `replica` said, with `switch`, that it cannot take offers, so none is made to it
+    /// until it says it can again. A switch older than the one recorded changes nothing.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and replica",
+            bound = "one synchronous readiness transition; no state guard crosses a wait"
+        )
+    )]
+    pub fn replica_not_ready(&self, replica: &ClusterNodeName, switch: ReadinessSwitch) {
+        let mut state = self.shared.state();
+        let offers = state.replicas.entry(replica.clone()).or_default();
+        if !switch.supersedes(offers.said) {
+            return;
+        }
+        offers.said = Some(SaidReadiness {
+            switch,
+            ready: false,
+        });
+    }
+
+    /// The replicas among `replicas` that can take offers, as each said last.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and replica",
+            bound = "one synchronous readiness read; no state guard crosses a wait"
+        )
+    )]
+    pub fn ready_replicas(
+        &self,
+        replicas: &BTreeSet<ClusterNodeName>,
+    ) -> BTreeSet<ClusterNodeName> {
+        let state = self.shared.state();
+        let mut ready = BTreeSet::new();
+        for replica in replicas {
+            let is_ready = match state.replicas.get(replica) {
+                Some(offers) => offers.is_ready(),
+                None => true,
+            };
+            if is_ready {
+                ready.insert(replica.clone());
+            }
+        }
+        ready
     }
 
     /// Record that `replica` reported holding `revision` on its stable storage, and wake every task
@@ -244,8 +427,8 @@ impl Drop for CheckpointReplication {
     }
 }
 
-/// The one announcer of a placement, offering its newest revision to the replicas that do not hold
-/// it yet.
+/// The one announcer of a placement, offering its newest revision once to each replica that can
+/// take it and does not hold it yet.
 ///
 /// Dropping an announcer before it finished, as cancelling the task that drives it does, hands its
 /// announcement back, so the next offer starts another announcer.
@@ -258,23 +441,25 @@ pub struct Announcer {
 /// What an announcer does next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AnnouncerStep {
-    /// Offer `revision` to `lagging`, the replicas that do not hold it yet, then step again.
+    /// Offer `revision` to `lagging`, the replicas that can take it, do not hold it yet and were
+    /// not offered it yet, then step again.
     Offer {
         revision: u64,
         lagging: BTreeSet<ClusterNodeName>,
     },
-    /// Every replica holds the revision offered, the placement has no replicas, or the replicated
-    /// state is gone: the announcement ended.
+    /// Every replica that can take an offer holds the revision offered or was offered it, the
+    /// placement has no replicas, or the replicated state is gone: the announcement ended.
     Finished,
 }
 
 impl Announcer {
     /// The next step while `replicas` are the placement's replicas.
     ///
-    /// The announcement ends in the same step that finds every replica holding the revision it
-    /// offers. A newer revision offered concurrently is either offered by this step or finds the
-    /// announcement ended and starts another announcer, so no offered revision is left without
-    /// one.
+    /// Each step offers the revision only to the replicas it was not offered to yet, and records
+    /// it as offered to them, so a revision is offered to a replica once. The announcement ends in
+    /// the same step that finds nobody left to offer it to. A newer revision offered concurrently,
+    /// or a replica that says it can take offers again, is either offered by this step or finds the
+    /// announcement ended and starts another announcer, so no offer is left without one.
     pub fn next(&mut self, replicas: &BTreeSet<ClusterNodeName>) -> AnnouncerStep {
         let mut state = self.shared.state();
         let Announcement::Offering { revision } = state.announcement else {
@@ -283,7 +468,15 @@ impl Announcer {
             self.finished = true;
             return AnnouncerStep::Finished;
         };
-        let lagging = state.progress.awaiting(replicas, revision);
+        let mut lagging = BTreeSet::new();
+        for replica in state.progress.awaiting(replicas, revision) {
+            let offers = state.replicas.entry(replica.clone()).or_default();
+            if !offers.is_ready() || offers.was_offered(revision) {
+                continue;
+            }
+            offers.offered = Some(revision);
+            lagging.insert(replica);
+        }
         if !lagging.is_empty() {
             return AnnouncerStep::Offer { revision, lagging };
         }

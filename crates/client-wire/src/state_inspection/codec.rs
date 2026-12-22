@@ -24,7 +24,7 @@ wire_enum!(ALL_STATE_INSPECTION_REJECTIONS: StateInspectionRejection => wire::St
     InvalidCondition,
 });
 wire_enum!(ALL_STATE_TABLE_COLUMN_SCOPES: StateTableColumnScope => wire::StateTableColumnScope {
-    Partition, Branch, State,
+    Partition, Branch, State, OrderingKey,
 });
 
 impl StateInspection {

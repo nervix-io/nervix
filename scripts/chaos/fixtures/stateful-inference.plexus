@@ -16,6 +16,10 @@ CREATE WIRE JSON CODEC chaos_inferred_json
 
 CREATE RELAY chaos_inferred SCHEMA chaos_inferred_total PARAMETRIZED BY chaos_state_branch CAPACITY 1;
 
+CREATE SCHEMA chaos_running_state (
+  total ARRAY<F32, 2>
+);
+
 CREATE INFERENCER chaos_running
   FROM chaos_state_records
   ATTACHED
@@ -23,11 +27,16 @@ CREATE INFERENCER chaos_running
   FILE 'models/running_sum.onnx'
   WORKING MEMORY RELEASED
   INPUTS {
-    'features' DENSE TENSOR<F32>[2] = [CAST::<F32>(1), CAST::<F32>(0)]
+    'features' DENSE TENSOR<F32>[2] = [CAST::<F32>(1), CAST::<F32>(0)],
+    'state_in' DENSE TENSOR<F32>[2] = state.total
   }
-  STATE {
-    'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS
-  }
+  STATE SCHEMA chaos_running_state
+    INITIALIZE {
+      total = ZEROS
+    }
+    SAVE {
+      total = 'state_out' DENSE TENSOR<F32>[2]
+    }
   OUTPUT SCHEMA {
     'score' DENSE TENSOR<F32>[1]
   }

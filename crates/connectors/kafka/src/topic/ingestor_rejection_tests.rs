@@ -40,7 +40,10 @@ use rdkafka::{
 use super::{
     DomainStart, KafkaGroupCommit, KafkaTopicIngestor, KafkaTopicIngestorError,
     KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan, ScheduledPartitions,
-    commit_tests::{READ_DEADLINE, cluster, host_on, plan as group_plan, publish, read_positions},
+    commit_tests::{
+        READ_DEADLINE, cluster, host_on, plan as group_plan, publish, read_positions, retire,
+        short_session_plan,
+    },
     rejection::RejectionFloors,
 };
 
@@ -61,7 +64,7 @@ async fn a_group_keeps_uncommitted_partitions_unread_until_its_replacement_opens
         broker
             .create_topic(TOPIC, 3, 1)
             .assured("the topic has three native partitions");
-        let mut plan = group_plan(&broker, commit);
+        let mut plan = short_session_plan(&broker, commit);
         let KafkaTopicIngestorOffsetMode::ConsumerGroup {
             committed_partitions,
             ..
@@ -189,6 +192,7 @@ async fn a_group_keeps_uncommitted_partitions_unread_until_its_replacement_opens
             .await
             .assured("the replacement acknowledges the held record");
         replacement.close().await.assured("the replacement closes");
+        retire(replacement, &executor).await;
     }
 }
 

@@ -176,8 +176,11 @@ payload through packing and retries.
 An inferencer's specification carries its execution mode, one message at a time or batched, which
 registry validation derived from the tensor declarations, and its optional state specification.
 Every inferencer lowers to one processor template and one branch operation, with or without state.
-The state specification records its validated port pairs, fixed element counts, initial
-expressions and static tensor bytes per branch. Node-local binding prepares each inferencer's
+The state specification records, in the state schema's field order, each field's name and
+sensitivity, the model input that reads it, the model output `SAVE` takes its next value from, its
+fixed shape and element count and its `INITIALIZE` value, and the static bytes per branch. The
+inputs it lists for the VM are the expression bindings only: a `state.<field>` binding is a port of
+the state specification and has no program. Node-local binding prepares each inferencer's
 shared definition before publishing the processor template, materializing the initial tensors of
 one that carries state. Each branch starts with that immutable initial generation and
 exclusively owns its successors. Admission runs the model once per admitted batch before
@@ -189,7 +192,8 @@ each admitted batch through the shared periodic branch-state owner. Its placemen
 schema fingerprint and the typed fingerprint of its resource, pinned version, file and state
 declarations. Restore selects the newest snapshot for that exact identity and branch incarnation;
 eviction publishes an empty final generation. Node-local binding retains the validated snapshot
-footprint and rejects a declaration exceeding the section bound before allocating INITIAL.
+footprint and rejects a declaration exceeding the section bound before preparing the `INITIALIZE`
+record.
 
 Emitter planning reads the destination's own publishing enum. Broker, MQTT and SQS
 alternatives lower into typed vocabulary and parsed policy values. Request-only and unconfirmed-only
@@ -240,6 +244,15 @@ private encoder shares transport and encoding without exposing an entity selecto
 configuration. HTTP and WebSockets endpoint plans remain distinct entities while sharing the
 host's intake lifetime mechanism. Labels are derived from declarations and retained at plan/start
 time, without an allocation per published batch.
+
+A connector plan is made of vocabulary types and checked values only. The ingestor planner and the
+emitter start planner depend on the vocabulary and the shared connector contract, never on a
+connector crate, and the compiler refuses a decision that names a crate declaring
+`nervix::connector(implementation)`. The capabilities they check are the entity declarations the
+host reads too, so planning and execution read one family. The server converts each leaf into its
+connector's own plan as it opens the unit, and registered Bolero properties hold each conversion to
+read back as its declaration. [Plans and the composition
+root](./connector-contract.md#plans-and-the-composition-root) owns that boundary.
 
 An HTTP polling leaf carries the validated method, header declarations with literal values or
 client-secret keys, and effective response size limit together with its cadence and client reference.
@@ -474,9 +487,17 @@ A planned move holds the input relays of the units it moves, except a relay that
 write into, whichever way they write it, and holds no relay between two moved nodes. Its hold
 follows the same order, narrowed to the units it moves: a held relay closes in the phase that drains
 the first moved node that reads it, so a phase fences a relay only for moved units, and the moved
-ingestors drain first only when their rows reach a held relay. The order names only nodes the domain
+ingestors drain first only when their rows reach a held relay, or when a moved node that runs on
+another cluster node can still hold their records. The order names only nodes the domain
 runs, since a node the change creates has delivered nothing ([Planned Ownership Handoffs And
 Failover](control-plane.md#planned-ownership-handoffs-and-failover)).
+
+The same answer also says what a node does with the acknowledgement of a row it reads. The relay
+answers for a row as it hands it to a `DETACHED` node, a terminal node answers for each row itself,
+and the rows a pass-through node writes carry the acknowledgement on, apart from a record an error
+arm sends. From it the registry decides which cluster nodes can hold a record of the ingestors an
+alteration or a planned move suspends, and those nodes are asked to deliver them while the hold waits
+for their acknowledgements.
 
 An entity swap stops the parts it replaces upstream first. Every part delivers what it holds as it
 stops, with no limit of its own, and the swap holds the input relays of every part it replaces
@@ -739,12 +760,14 @@ unit, including the physical-node contributions retained through ownership hando
 Remote relay-consumer edges are derived from the same planned nodes and inputs as local tasks.
 
 Planned handoff prepares a unit's state between two fingerprints of that unit's ownership. Its base,
-which the move is planned against, covers the domain's Models and the unit's committed placement and
-guest-state generations. Its target, which the move commits, covers the definition of the unit's
-node, with the external partitions an ingestor's units deal among themselves, and the same of the
-unit. A committed change of another unit therefore leaves the preparation valid, and so does a
-definition of another node that commits behind the move before the destination installs either. An
-ingestor's units hand over one state, so each carries the fingerprints of all of them. Reassignment
+which the move is planned against, covers the domain's Models, the topology the leader observed for
+them, and the unit's committed placement and guest-state generations. Its target, which the move
+commits, covers what the unit's node is declared as and the same of the unit. A committed change of
+another unit therefore leaves the preparation valid, and so does a definition of another node that
+commits behind the move before the destination installs either. So does an observed topology: the
+external partitions an ingestor's units deal among themselves, and the partition count an inherited
+parametrizer takes from them, change no state the move hands over. An ingestor's units hand over one
+state, so each carries the fingerprints of all of them. Reassignment
 then activates prepared state under the desired plan, fences the previous owner, and starts or
 retains only the tasks that should execute here. A crash or disconnected owner follows the
 control plane's failover and state-recovery rules; in-flight batches and ACKs do not survive it.
@@ -874,8 +897,9 @@ resume operation and never changes the plan or the ownership of retained records
 ## Outward TLS Construction
 
 A committed TLS policy is a validated pair of resolved algorithm selections. Runtime installation
-projects the pair once into the node-owned TLS engine; connector composition passes that engine's
-handle as a construction input, alongside its existing DNS and execution handles. A connector reads
-no Model and reparses no algorithm text. Its retained rustls template resolves an immutable crypto
+projects the pair once into the node-owned TLS engine, and a connector takes that engine's handle
+from the `tls_policy` service of its [host handle](./connector-contract.md#host-handles-and-declared-services),
+as it takes the node's resolver and executor. A connector reads no Model and reparses no algorithm
+text. Its retained rustls template resolves an immutable crypto
 snapshot when a new connection is constructed. Certificate/trust/ALPN owners and driver lifetimes
 stay independent of that publication. See [Algorithm Policy](cryptography.md#algorithm-policy).

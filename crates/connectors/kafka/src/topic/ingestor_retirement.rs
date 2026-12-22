@@ -25,9 +25,10 @@ use crate::topic::retirement::{NativeClient, RetirementCharge, Retiring};
 pub(super) type KafkaConsumerHandle = Retiring<KafkaConsumer>;
 
 /// Destroying a consumer is native work that waits. rust-rdkafka closes a consumer that has a
-/// group, polling it in steps of 100 milliseconds until it is closed, and a consumer that joined
-/// its group waits there for its coordinator to answer the LeaveGroup request, which librdkafka
-/// gives five seconds. librdkafka then joins its threads.
+/// group, polling it in steps of 100 milliseconds until it is closed. There a consumer under the
+/// driver's cadence commits what it delivered once more, and one that joined its group then waits
+/// for its coordinator to answer the LeaveGroup request, which librdkafka gives five seconds.
+/// librdkafka then joins its threads.
 impl NativeClient for KafkaConsumer {
     const ROLE: &'static str = "consumer";
 }

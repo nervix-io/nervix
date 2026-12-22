@@ -54,6 +54,14 @@ pub enum Token {
     Percent,
 }
 
+impl Token {
+    /// Whether this token is the keyword `expected`. A name written between backticks is never a
+    /// keyword, whatever it spells.
+    pub(crate) fn is_keyword(&self, expected: Identifier) -> bool {
+        matches!(self, Self::Word(Word::KnownWord { iden, .. }) if *iden == expected)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Word {
     KnownWord {
@@ -83,7 +91,6 @@ pub enum Identifier {
     EntityGateDeadline,
     OwnershipForcedRecoveryBudget,
     OwnershipHandoffPollInterval,
-    DomainDrainPollInterval,
     RuntimeReadinessPropagationBound,
     TransactionIdleTimeout,
     TransactionTombstoneRetention,
@@ -308,7 +315,8 @@ pub enum Identifier {
     Released,
     Retained,
     Inputs,
-    Initial,
+    Initialize,
+    Save,
     Zeros,
     InnerInput,
     InnerOutput,

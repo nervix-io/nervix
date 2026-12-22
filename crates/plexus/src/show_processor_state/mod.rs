@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn processor_kinds_name_their_state_tables_with_every_clause() {
         for (head, table, kind) in [
-            ("SHOW INFERENCER held STATE", "tensor_1", "inferencer"),
+            ("SHOW INFERENCER held STATE", "state", "inferencer"),
             ("SHOW INFERENCER held STATE", "header", "inferencer"),
             ("SHOW REORDERER held STATE", "pending", "reorderer"),
             ("SHOW CORRELATOR held STATE", "left", "correlator"),

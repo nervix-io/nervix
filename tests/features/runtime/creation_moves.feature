@@ -158,3 +158,72 @@ Feature: Creating a graph node that brings running ones together moves them and 
       | ingestor | KAFKA TOPIC INGESTOR joined FROM broker TOPIC 'events' OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND DECODE USING event_codec TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE TO audits INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE |
       | emitter  | KAFKA TOPIC EMITTER joined FROM orders, audits INSTANCES PER PARTITION TO broker TOPIC 'events' MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE                                                                                                                                                                                          |
       | junction | JUNCTION joined FROM orders PARAMETRIZED BY by_tenant TO audits INHERIT ALL FLUSH IMMEDIATE                                                                                                                                                                                                                                                                                                                         |
+
+  # The default scheduler of a three-node test cluster deals the pairs of partition and instance over
+  # every cluster node, wherever the partitions run already. Every partition of orders runs on one
+  # cluster node at first, so creating the Kafka reader, which writes orders alone, moves at least two
+  # of them. The Pulsar reader then brings both relays together, and they run apart. Its creation
+  # can run as the leader observes the first reader's topic. The admitted creation keeps the plan
+  # it is already committing.
+  @creation_moves_default_scheduler
+  Scenario Outline: The default scheduler answers the creation of Kafka and Pulsar ingestors with an instance for each partition in a <domain> domain on <nodes> nodes with <replicas> replicas
+    Given Kafka is running
+    And Pulsar is running
+    And runtime replication is configured with replica count <replicas> and snapshot interval "100ms"
+    And a <nodes> node nervix cluster is started
+    And Kafka topic "creation_moves_{{test_id}}" exists with 4 partitions
+    And Pulsar topic "creation_moves_{{test_id}}" exists with 4 partitions
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY orders SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY audits SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE PULSAR CLIENT pulsar_broker CONFIG { 'addr' = '{{pulsar_addr}}', 'max_message_size' = 1048576 };
+      <start>
+      RELOCATE RELAY orders ONTO NODE <orders_node> IGNORE PREFERENCES;
+      RELOCATE RELAY audits ONTO NODE <audits_node> IGNORE PREFERENCES;
+      """
+    Then within "60s" these Plexus commands complete on the leader node
+      """
+      CREATE KAFKA TOPIC INGESTOR kafka_reader
+        FROM kafka_broker TOPIC 'creation_moves_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      """
+    And within "60s" these Plexus commands complete on the leader node
+      """
+      CREATE PULSAR TOPIC INGESTOR pulsar_reader
+        FROM pulsar_broker TOPIC 'creation_moves_{{test_id}}'
+        SUBSCRIPTION 'creation_moves_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST
+        TYPE EXCLUSIVE INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE
+        TO audits INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status colocates every instance of ingestor "kafka_reader" with the corresponding partition of relay "orders"
+    And the last cluster status colocates every instance of ingestor "pulsar_reader" with the corresponding partition of relay "orders"
+    And the last cluster status colocates every instance of ingestor "pulsar_reader" with the corresponding partition of relay "audits"
+
+    Examples:
+      | nodes | replicas | domain  | start  | orders_node | audits_node |
+      | 1     | 0        | stopped |        | node-1      | node-1      |
+      | 3     | 0        | stopped |        | node-2      | node-3      |
+      | 3     | 1        | stopped |        | node-2      | node-3      |
+      | 3     | 2        | stopped |        | node-2      | node-3      |
+      | 3     | 1        | running | START; | node-2      | node-3      |

@@ -420,9 +420,10 @@ Feature: Parametrized branch expiration
         SET user_id = message.user_id
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
+      CREATE SCHEMA order_users_key ( user_id I64 );
       CREATE REORDERER order_users
         FROM notifications
-        BY input.user_id
+        BY SCHEMA order_users_key INHERIT user_id
         MAX TIME 2s
         PARAMETRIZED BY by_limited_users
         TO ordered_notifications

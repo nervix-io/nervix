@@ -809,7 +809,7 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_submission_uncertainty, NX_UNCERTAINTY_INTERRUPTED, NX_UNCERTAINTY_OWNER_LOST,
         NX_UNCERTAINTY_SESSION_LOST);
     DOMAIN(nx_inspection_column_scope, NX_INSPECTION_COLUMN_PARTITION, NX_INSPECTION_COLUMN_BRANCH,
-        NX_INSPECTION_COLUMN_STATE);
+        NX_INSPECTION_COLUMN_STATE, NX_INSPECTION_COLUMN_ORDERING_KEY);
     DOMAIN(nx_settlement, NX_SETTLEMENT_CONFIRMED, NX_SETTLEMENT_STALE_REFERENCE,
         NX_SETTLEMENT_WRONG_CONSUMER, NX_SETTLEMENT_INVALID_REASON, NX_SETTLEMENT_CONSUMER_ENDED);
     DOMAIN(nx_discarded_work_kind, NX_DISCARDED_UNDELIVERED_RECORDS, NX_DISCARDED_HELD_ROWS,
@@ -1374,7 +1374,8 @@ static nx_producer *suite_rows_held_by_a_reorderer(nx_session *session, const ch
         "TIMESTAMP NOW TO c_readings INHERIT ALL UNPARAMETRIZED "
         "FLUSH IMMEDIATE;");
     suite_completed(session,
-        "CREATE REORDERER c_held FROM c_readings BY input.id MAX TIME 1h UNPARAMETRIZED "
+        "CREATE REORDERER c_held FROM c_readings BY SCHEMA c_reading INHERIT id MAX TIME 1h "
+        "UNPARAMETRIZED "
         "TO c_ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;");
     nx_fields *fields = nx_fields_new();
     HOLD(nx_fields, fields);

@@ -34,6 +34,7 @@ fn check_enum_projection(input: &[u8]) {
         host::InspectionColumnScope::Partition,
         host::InspectionColumnScope::Branch,
         host::InspectionColumnScope::State,
+        host::InspectionColumnScope::OrderingKey,
     ];
     let scope = scopes[choice % scopes.len()];
     assert_eq!(

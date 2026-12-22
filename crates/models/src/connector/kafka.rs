@@ -393,6 +393,14 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Fixed(KAFKA_COMMIT_ANSWER_DEADLINE),
         },
         DeclaredWait {
+            wait: "the driver giving up a commit whose deadline passed, or the last commit of a \
+                   consumer it closes in MODE NO ACK",
+            bound: WaitBound::Driver(
+                "session.timeout.ms, 45 s, while it finds no coordinator, and socket.timeout.ms, \
+                 60 s, for each of at most 3 attempts to send the commit and have it answered",
+            ),
+        },
+        DeclaredWait {
             wait: "metadata, partition inspection, offset lookups, watermarks and seeks including \
                    executor admission",
             bound: WaitBound::Driver("socket.timeout.ms, 60 s per control job"),
@@ -424,9 +432,9 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
          retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader \
          after a topology commit admits the partition.",
         "Connector control execution uses the node's connector semaphore. librdkafka sends a \
-         commit again by itself while the group has no reachable coordinator, and a commit still \
+         commit again by itself once the group has a reachable coordinator, and a commit still \
          unanswered after its caller's 30 s deadline retains its worker and the ingestor's one \
-         in-flight commit until the native call ends. Native subscribe, assign, pause, resume and \
+         in-flight commit until librdkafka ends it. Native subscribe, assign, pause, resume and \
          unsubscribe from explicit control calls have no cancellable deadline; their caller waits \
          socket.timeout.ms at most. A group rebalance yields its poll until the connector worker \
          finishes the native assignment or revocation, with no separate timer and no new fetch in \
@@ -702,6 +710,9 @@ impl IngestorDeclaration for KafkaTopicIngestor {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::IngestorInstancingCapability::PerTransportPartition {
             requires: DOMAIN_OWNED_OFFSETS,
+            // Under either offset ownership the topic's partitions are dealt among the instances of
+            // a fixed count, so every count fits beside every choice.
+            competing_requires: &[],
         },
         // A Kafka record carries its headers as a list, in the order written, repeats included.
         headers: Some(

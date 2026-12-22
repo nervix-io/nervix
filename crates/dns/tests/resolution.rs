@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** Resolver behaviour observed through real DNS messages on loopback: literal and
 //!   hosts-file answers, search and fully qualified names, dual-stack answers, positive and negative
-//!   TTLs, failures, budgets, the concurrency bound, cancellation, and runtime teardown.
+//!   TTLs, failures, budgets, the concurrency bound, cancellation, runtime teardown, and a reload of
+//!   the files.
 //! - **Depends on.** `nervix-dns` and the in-process DNS authority from the test environment.
 //! - **Must not know.** Any caller of the resolver.
 
@@ -87,6 +88,10 @@ impl Fixture {
         (files, configuration)
     }
 
+    fn hosts_file(&self) -> PathBuf {
+        self._files.path().join("hosts")
+    }
+
     async fn resolve(&self, host: &str) -> Result<Vec<SocketAddr>, DnsLookupFailure> {
         self.resolve_within(host, GENEROUS_BUDGET).await
     }
@@ -159,6 +164,56 @@ async fn hosts_file_names_answer_without_dns() {
     let dual = fixture.resolve("dual.nervix.test").await;
     assert_eq!(listed, Ok(sockets(&[v4(9)])));
     assert_eq!(dual, Ok(sockets(&[v4(10), v6(9)])));
+    assert_eq!(fixture.authority.total_questions(), 0);
+}
+
+#[nervix_primitives::test]
+async fn a_reload_reaches_every_clone_only_once_applied_and_unchanged_files_change_nothing() {
+    let fixture = Fixture::start(QUICK_OPTIONS, "192.0.2.9 listed.nervix.test\n").await;
+    fixture
+        .authority
+        .set("listed.nervix.test", DnsAnswer::Silent);
+    // A holder of the resolver from before the reload, as a client library's hook is.
+    let held = fixture.resolver.clone();
+    let resolve_held = || async {
+        held.resolve("listed.nervix.test", PORT, GENEROUS_BUDGET)
+            .await
+            .map_err(|report| report.current_context().failure())
+    };
+
+    let unchanged = fixture
+        .resolver
+        .prepare_reload()
+        .await
+        .assured("the unchanged files are readable");
+    assert!(!fixture.resolver.apply_reload(unchanged));
+
+    std::fs::write(fixture.hosts_file(), "192.0.2.11 listed.nervix.test\n")
+        .assured("the hosts file can be replaced");
+    assert_eq!(resolve_held().await, Ok(sockets(&[v4(9)])));
+    let prepared = fixture
+        .resolver
+        .prepare_reload()
+        .await
+        .assured("the replaced files are readable");
+    assert_eq!(
+        resolve_held().await,
+        Ok(sockets(&[v4(9)])),
+        "a checked configuration changes nothing until it is applied"
+    );
+    assert!(fixture.resolver.apply_reload(prepared));
+    assert_eq!(resolve_held().await, Ok(sockets(&[v4(11)])));
+
+    std::fs::remove_file(fixture.hosts_file()).assured("the hosts file can be removed");
+    let refused = fixture.resolver.prepare_reload().await.map(|_| ());
+    let Err(report) = refused else {
+        panic!("a reload without its hosts file is refused");
+    };
+    assert!(matches!(
+        report.current_context(),
+        nervix_dns::DnsConfigurationError::ReadHostsFile { .. }
+    ));
+    assert_eq!(resolve_held().await, Ok(sockets(&[v4(11)])));
     assert_eq!(fixture.authority.total_questions(), 0);
 }
 

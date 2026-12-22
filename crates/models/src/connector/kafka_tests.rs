@@ -269,6 +269,7 @@ fn transport_partition_instances_require_the_domains_offsets(
                 option: "OFFSET BY",
                 choices: &["DOMAIN"],
             }],
+            competing_requires: &[],
         }
     );
     let Some(offsets) = declared.option("OFFSET BY") else {

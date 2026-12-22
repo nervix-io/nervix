@@ -24,7 +24,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{BranchCheckpointCursor, RuntimeState};
 use nervix_primitives::{
     publication::ArcSwap,
-    sync::{Arc, StdArc},
+    sync::{Arc, Notify, StdArc},
 };
 
 use super::{BranchKey, branch_key::BranchKeyPageBudget};
@@ -47,9 +47,18 @@ type ChangeOrder = GenericOrdMap<u64, Option<BranchKey>, DefaultSharedPtr>;
 /// the previous read returned, and a read that finds nothing changed costs no work per branch.
 #[derive(Debug, Clone)]
 pub(super) struct BranchCheckpointCatalog {
+    shared: Arc<CatalogShared>,
+}
+
+/// What every handle of one catalog shares.
+#[derive(Debug)]
+struct CatalogShared {
     /// Replaced whole, so a reader keeps the catalog it loaded without holding anything, and a
     /// change never waits for a reader.
-    published: Arc<ArcSwap<CatalogState>>,
+    published: ArcSwap<CatalogState>,
+    /// Signals every change of the catalog to the task that offers the entity's changed branches
+    /// to its replicas. One that arrives while that task is busy is kept as its permit.
+    changed: Notify,
 }
 
 /// One branch state's entry in the catalog of the entity it belongs to.
@@ -173,16 +182,19 @@ impl BranchCheckpointCatalog {
     }
     fn with_limits(epoch: u64, retained_removals: usize) -> Self {
         Self {
-            published: Arc::new(ArcSwap::from_pointee(CatalogState {
-                retained_removals,
-                epoch,
-                sequence: 0,
-                discarded_through: 0,
-                registrations: 0,
-                entries: Entries::default(),
-                revisions: ChangeOrder::default(),
-                removals: ChangeOrder::default(),
-            })),
+            shared: Arc::new(CatalogShared {
+                published: ArcSwap::from_pointee(CatalogState {
+                    retained_removals,
+                    epoch,
+                    sequence: 0,
+                    discarded_through: 0,
+                    registrations: 0,
+                    entries: Entries::default(),
+                    revisions: ChangeOrder::default(),
+                    removals: ChangeOrder::default(),
+                }),
+                changed: Notify::new(),
+            }),
         }
     }
 
@@ -198,7 +210,7 @@ impl BranchCheckpointCatalog {
         state: RuntimeState,
         lsm: u64,
     ) -> CatalogRegistration {
-        let previous = self.published.rcu(|current| {
+        let previous = self.shared.published.rcu(|current| {
             let mut next = CatalogState::clone(current);
             let registration = next.next_registration();
             let changed_at = next.next_sequence();
@@ -214,6 +226,7 @@ impl BranchCheckpointCatalog {
             next.revisions.insert(changed_at, branch.clone());
             next
         });
+        self.shared.changed.notify_one();
         let registrations = previous
             .registrations
             .checked_add(1)
@@ -235,7 +248,7 @@ impl BranchCheckpointCatalog {
         cursor: Option<BranchCheckpointCursor>,
         page: NonZeroUsize,
     ) -> CheckpointListing {
-        let current = self.published.load_full();
+        let current = self.shared.published.load_full();
         match current.incremental_from(cursor) {
             Some(after) => CheckpointListing::Continued(current.page_after(after, page.into())),
             None => CheckpointListing::Restarted(current.first_page(page.into())),
@@ -250,7 +263,7 @@ impl BranchCheckpointCatalog {
         cursor: Option<BranchCheckpointCursor>,
         bytes: u64,
     ) -> CheckpointListing {
-        let current = self.published.load_full();
+        let current = self.shared.published.load_full();
         let page = BranchKeyPageBudget::new(
             bytes,
             std::mem::size_of::<nervix_interconnect::BranchCheckpointRevision>(),
@@ -274,7 +287,9 @@ impl BranchCheckpointCatalog {
         registration: &CatalogRegistration,
         mut change: impl FnMut(&mut CatalogState, CatalogEntry) -> bool,
     ) {
-        self.published.rcu(|current| {
+        let mut changed = false;
+        self.shared.published.rcu(|current| {
+            changed = false;
             let Some(entry) = current.entries.get(&registration.branch) else {
                 return StdArc::clone(current);
             };
@@ -286,8 +301,27 @@ impl BranchCheckpointCatalog {
             if !change(&mut next, entry) {
                 return StdArc::clone(current);
             }
+            changed = true;
             StdArc::new(next)
         });
+        if changed {
+            self.shared.changed.notify_one();
+        }
+    }
+
+    /// How far the catalog reached: a replica whose cursor equals it has read every change.
+    pub(super) fn cursor(&self) -> BranchCheckpointCursor {
+        let current = self.shared.published.load();
+        BranchCheckpointCursor {
+            epoch: current.epoch,
+            sequence: current.sequence,
+        }
+    }
+
+    /// Signals every change of the catalog. A waiter registers for the next signal before it
+    /// reads the catalog, so a change in between is not missed.
+    pub(super) fn changed(&self) -> &Notify {
+        &self.shared.changed
     }
 }
 
@@ -304,7 +338,7 @@ impl CatalogRegistration {
     /// The immutable identity of this registered state, for a read cursor's replacement fence.
     pub(super) fn inspection_identity(&self) -> [u8; 16] {
         let mut identity = [0; 16];
-        identity[..8].copy_from_slice(&self.catalog.published.load().epoch.to_be_bytes());
+        identity[..8].copy_from_slice(&self.catalog.shared.published.load().epoch.to_be_bytes());
         identity[8..].copy_from_slice(&self.registration.get().to_be_bytes());
         identity
     }

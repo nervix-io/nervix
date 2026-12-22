@@ -175,10 +175,16 @@ CREATE REINGESTOR asset_signal_repartition
     PARAMETRIZED BY by_asset_signal SET site = message.site, line = message.line, asset_id = message.asset_id, sensor = message.sensor
     FLUSH EACH 250ms MAX BATCH SIZE 32kb;
 
+CREATE SCHEMA signal_order (
+  ts DATETIME,
+  seq U64
+);
+
 CREATE REORDERER asset_signal_reorderer
   FROM signals_by_asset
   ATTACHED
-  BY input.ts, input.seq
+  BY SCHEMA signal_order
+  INHERIT ts, seq
   MAX TIME 5s
   PARAMETRIZED BY by_asset_signal
   TO signals_ordered

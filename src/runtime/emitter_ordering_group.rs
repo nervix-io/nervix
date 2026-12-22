@@ -120,6 +120,7 @@ impl CompiledOrderingGroup {
     ///
     /// Fails only when the group cannot be evaluated over the batch at all. A row whose own group
     /// cannot be evaluated keeps its reason, and the emitter rejects that row when it publishes.
+    /// The batch keeps every acknowledgement it holds, whatever the evaluation ends with.
     pub(super) async fn evaluate(
         &self,
         executor: &Executor,
@@ -128,7 +129,7 @@ impl CompiledOrderingGroup {
         batch: &RelayRecordBatch,
         execution_now: Timestamp,
         side_inputs: &HashMap<String, RuntimeValue>,
-    ) -> Result<OrderingGroups, PlannedGeneralFailure> {
+    ) -> PlannedGeneralResult<OrderingGroups> {
         let program = match self {
             Self::Sources(programs) => programs
                 .by_relay
@@ -150,12 +151,11 @@ impl CompiledOrderingGroup {
                 side_inputs,
                 ingest_metadata: None,
             },
-            batch.acks.clone(),
+            &batch.acks,
             None,
         )
         .await?;
-        let groups = EvaluatedOrderingGroups::from_executed(batch, executed)
-            .map_err(|error| PlannedGeneralFailure::new(error, batch.acks.clone()))?;
+        let groups = EvaluatedOrderingGroups::from_executed(batch, executed)?;
         Ok(OrderingGroups::Evaluated(groups))
     }
 }
@@ -692,7 +692,6 @@ mod tests {
                 .expect("the program output batch must build"),
             selected_rows,
             invocations: Vec::new(),
-            acks: Vec::new(),
         }
     }
 

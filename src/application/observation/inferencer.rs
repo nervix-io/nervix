@@ -14,9 +14,10 @@ use nervix_interconnect::{
     DescribeInferencerRequest, RemoteOperationFailure, RemoteOperationSubject, RuntimeState,
 };
 use nervix_models::{
-    ClusterNodeName, CreateInferencer, DescribeInferencer, DomainName, DomainNodeRef,
-    DomainNodeUnitRef, InferencerExecutionMode, InferencerStateSummary, InferencerWorkingMemory,
-    Model, ModelKind, NodeRef, ScheduledNode, StateInspectionRejection, Unit,
+    ClusterNodeName, CreateInferencer, CreateSchema, DescribeInferencer, DomainName, DomainNodeRef,
+    DomainNodeUnitRef, InferencerExecutionMode, InferencerStateDeclaration, InferencerStateInitial,
+    InferencerStateSummary, InferencerWorkingMemory, Model, ModelKind, NodeRef, ScheduledNode,
+    SchemaField, StateInspectionRejection, Unit,
 };
 
 use super::{
@@ -38,6 +39,8 @@ use crate::{
 /// One typed envelope owns every rendered fact; tensor declarations remain semantic Models.
 struct InferencerDescription {
     definition: CreateInferencer,
+    /// The schema the inferencer's state names, which gives each field its type and order.
+    state_schema: Option<CreateSchema>,
     execution: InferencerExecutionMode,
     bytes_per_branch: u64,
 }
@@ -103,9 +106,23 @@ impl SessionServiceImpl {
                 ));
             }
         }
-        let bytes_per_branch = InferencerStatePlan::bytes_from_validated(&described.config.state);
+        let state_schema = match &described.config.state {
+            Some(state) => match self
+                .described_model::<CreateSchema>(domain, state.schema.clone())
+                .await
+            {
+                Ok(schema) => schema.map(|schema| schema.config),
+                Err(error) => {
+                    return command_error(format!("failed to describe inference state: {error:#}"));
+                }
+            },
+            None => None,
+        };
+        let bytes_per_branch =
+            InferencerStatePlan::bytes_from_validated(described.config.state.as_ref());
         let description = InferencerDescription {
             definition: described.config,
+            state_schema,
             execution,
             bytes_per_branch,
         };
@@ -242,7 +259,7 @@ impl SessionServiceImpl {
         let Some(unit) = node.placement.unit(request.unit) else {
             return Err(RemoteOperationFailure::Rejected { subject });
         };
-        let bytes = InferencerStatePlan::bytes_from_validated(&model.state);
+        let bytes = InferencerStatePlan::bytes_from_validated(model.state.as_ref());
         let replicas = unit.replica_nodes().into_iter().cloned().collect();
         self.inner
             .runtime
@@ -261,6 +278,47 @@ impl SessionServiceImpl {
 }
 
 impl InferencerDescription {
+    /// One state field: its type, its `INITIALIZE` value, the model input that reads it and the
+    /// model output `SAVE` takes its next value from.
+    fn state_field_line(
+        &self,
+        state: &InferencerStateDeclaration,
+        field: &SchemaField,
+    ) -> Result<String, Report<nervix_models::CanonicalPlexusError>> {
+        let initialized = match state
+            .initialize
+            .iter()
+            .find(|entry| entry.field == field.name)
+            .map(|entry| &entry.value)
+        {
+            Some(InferencerStateInitial::Zeros) => "ZEROS".to_owned(),
+            Some(InferencerStateInitial::Constant(expression)) => {
+                nervix_models::expression_to_plexus(expression)?
+            }
+            None => "-".to_owned(),
+        };
+        let reader = self
+            .definition
+            .inputs
+            .iter()
+            .find(|input| input.state_field() == Some(&field.name));
+        let read_by = match reader {
+            Some(input) => nervix_models::string_literal(&input.tensor),
+            None => "-".to_owned(),
+        };
+        let save = state.save.iter().find(|save| save.field == field.name);
+        let saved_from = match save {
+            Some(save) => nervix_models::string_literal(&save.output.tensor),
+            None => "-".to_owned(),
+        };
+        Ok(format!(
+            "state field {}: {}, initialized to {initialized}, read by {read_by}, saved from \
+             {saved_from}",
+            field.name.as_str(),
+            field.ty.to_canonical_plexus(),
+        ))
+    }
+
     fn render(&self) -> Result<String, Report<nervix_models::CanonicalPlexusError>> {
         let execution = match self.execution {
             InferencerExecutionMode::PerMessage => "per message",
@@ -281,8 +339,14 @@ impl InferencerDescription {
             format!("working memory: {working_memory}"),
             format!("execution: {execution}"),
             format!("state bytes per branch: {}", self.bytes_per_branch),
-            "definition:".to_owned(),
         ];
+        if let Some(state) = &self.definition.state {
+            lines.push(format!("state schema: {}", state.schema.as_str()));
+            for field in self.state_schema.iter().flat_map(|schema| &schema.fields) {
+                lines.push(self.state_field_line(state, field)?);
+            }
+        }
+        lines.push("definition:".to_owned());
         lines.extend(
             self.definition
                 .to_canonical_plexus()?
@@ -324,6 +388,8 @@ impl InferencerUnitDescription {
                     "{prefix}private state bytes: {}",
                     state.state_bytes
                 ));
+                lines.push(format!("{prefix}sessions: {}", state.sessions));
+                lines.push(format!("{prefix}session bytes: {}", state.session_bytes));
                 lines.push(format!(
                     "{prefix}published revision: {}",
                     revision(state.published_revision)
@@ -346,6 +412,8 @@ impl InferencerUnitDescription {
                     "branches",
                     "state bytes",
                     "private state bytes",
+                    "sessions",
+                    "session bytes",
                     "published revision",
                     "persisted revision",
                 ] {

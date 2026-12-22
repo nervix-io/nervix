@@ -1,0 +1,337 @@
+//! A stopping domain's questions and the report a node owes its stop, held on one node, explored
+//! under Shuttle.
+//!
+//! Layer: test harness.
+//! - **Owns.** The registration, wake and cancellation invariants a stop's held drain steps, the
+//!   report a node owes its stop's owner and a teardown's wait for the publishes on the wire are held
+//!   to while the domain's work leaves its owners.
+//! - **Depends on.** The runtime's stop steps and teardown ledger, the emitter counts and statuses
+//!   and the force-flush participant they read, and the model harness's Shuttle runner.
+//! - **Must not know.** How the stop's owner carries the questions, or what the work is.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "owns the test harness boundary declared above")
+)]
+
+use std::time::Duration;
+
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_interconnect::domain_stop::{StopDrainStatus, StopReportAnswer, StopWaitKind};
+use nervix_model_harness::shuttle::{check_pct, check_random};
+use nervix_models::{
+    DomainName, DomainNodeRef, DomainNodeUnitRef, EmitterName, ModelKind, ModelName, NodeRef,
+    StopCuts, Unit,
+};
+use nervix_primitives::sync::{Arc, watch};
+
+use super::{
+    super::{Runtime, emitter_buffer::EmitterHeldMessages, emitter_supervision::EmitterRetryKind},
+    StopTeardown,
+};
+use crate::runtime_drain_count::DrainCount;
+
+const RANDOM_ITERATIONS: usize = 1_000;
+const PCT_ITERATIONS: usize = 1_000;
+const PCT_DEPTH: usize = 3;
+
+const CHECK_TASK_JOINS: &str =
+    "a check task that panics fails the execution before its join returns";
+
+/// Publishes on the wire while the stop drains, each ending on its own.
+const ON_THE_WIRE: usize = 3;
+/// Messages the emitter holds for its next flush while the stop drains.
+const BUFFERED: usize = 2;
+
+/// The stop the checks' teardowns serve.
+const TEARDOWN: StopTeardown = StopTeardown {
+    start_version: 4,
+    enforced: false,
+};
+
+/// Explores `invariant` under Shuttle's random scheduler and then under its PCT scheduler.
+fn explore<F>(invariant: F)
+where
+    F: Fn() + Clone + Send + Sync + 'static,
+{
+    check_random(invariant.clone(), RANDOM_ITERATIONS);
+    check_pct(invariant, PCT_ITERATIONS, PCT_DEPTH);
+}
+
+fn domain() -> DomainName {
+    DomainName::parse("stopping").assured("valid domain")
+}
+
+fn emitter_name(raw: &str) -> ModelName {
+    ModelName::parse(raw).assured("valid emitter")
+}
+
+fn emitter_key(domain: &DomainName, emitter: &str) -> DomainNodeUnitRef {
+    DomainNodeUnitRef::new(
+        DomainNodeRef::node_in(domain.clone(), ModelKind::Emitter, emitter_name(emitter)),
+        Unit::SINGLE,
+    )
+}
+
+/// The count of publishes the emitter `emitter` of `domain` has on the wire on `runtime`.
+fn publishes_on_the_wire(runtime: &Runtime, domain: &DomainName, emitter: &str) -> Arc<DrainCount> {
+    runtime
+        .inner
+        .emitter_confirmation_waits
+        .entry(emitter_key(domain, emitter))
+        .or_default()
+        .clone()
+}
+
+/// Waits until the question announced a view in which its node holds no work in motion.
+async fn wait_for_quiet_view(views: &mut watch::Receiver<Option<StopDrainStatus>>) {
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if views
+            .borrow_and_update()
+            .as_ref()
+            .is_some_and(|view| !view.moving())
+        {
+            return;
+        }
+        views
+            .changed()
+            .await
+            .assured("the question keeps its announcing sender until it is withdrawn");
+    }
+}
+
+/// A release question registers with the counts of the publishes on the wire before it reads them,
+/// so it announces its node quiet once the last publish ends, wherever the ends fall between its
+/// registration, its read and its wait.
+#[test]
+fn shuttle_a_stop_release_question_announces_its_node_quiet_once_its_last_publish_ends() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain();
+            let wire = publishes_on_the_wire(&runtime, &domain, "out");
+            wire.add(ON_THE_WIRE);
+            let (announced, mut views) = watch::channel(None);
+
+            let asking = runtime.clone();
+            let asked = domain.clone();
+            let question = nervix_primitives::task::spawn(async move {
+                match asking
+                    .release_stopping_domain(&asked, |view| {
+                        announced.send_replace(Some(view));
+                    })
+                    .await {}
+            });
+            let ending = nervix_primitives::task::spawn(async move {
+                for _ in 0..ON_THE_WIRE {
+                    wire.subtract(1);
+                    nervix_primitives::task::yield_now().await;
+                }
+                wire
+            });
+            let wire = ending.await.assured(CHECK_TASK_JOINS);
+            wait_for_quiet_view(&mut views).await;
+            question.abort();
+            drop(wire);
+        });
+    });
+}
+
+/// An emitter whose publish begins a retry turns the records it holds from work in motion into
+/// held work without any count falling. The retry's beginning wakes a release question that
+/// registered with the emitter's status before it read it, so the question announces its node
+/// quiet, wherever the retry begins against its registration, its read and its wait.
+#[test]
+fn shuttle_a_stop_release_question_reads_again_when_an_emitter_begins_a_retry() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain();
+            // The emitter holds records for its next flush, none of them delivered yet.
+            runtime.inner.emitter_buffers.insert(
+                emitter_key(&domain, "out"),
+                Arc::new(EmitterHeldMessages::counting(BUFFERED, BUFFERED)),
+            );
+            // The emitter task registers its status before it publishes.
+            runtime.emitter_status(&emitter_key(&domain, "out"));
+            let (announced, mut views) = watch::channel(None);
+
+            let asking = runtime.clone();
+            let asked = domain.clone();
+            let question = nervix_primitives::task::spawn(async move {
+                match asking
+                    .release_stopping_domain(&asked, |view| {
+                        announced.send_replace(Some(view));
+                    })
+                    .await {}
+            });
+            let failing = runtime.clone();
+            let failed = domain.clone();
+            let retrying = nervix_primitives::task::spawn(async move {
+                nervix_primitives::task::yield_now().await;
+                let emitter = EmitterName::parse("out").assured("valid emitter");
+                failing.record_emitter_retry_with_backoff(
+                    &failed,
+                    &emitter,
+                    "the destination refused the publish",
+                    Duration::from_secs(1),
+                    EmitterRetryKind::Infrastructure,
+                );
+            });
+            retrying.await.assured(CHECK_TASK_JOINS);
+            wait_for_quiet_view(&mut views).await;
+            let held = views
+                .borrow()
+                .clone()
+                .assured("the question announced the view it was waited for");
+            assert!(
+                held.entries
+                    .iter()
+                    .any(|entry| entry.kind == StopWaitKind::EmitterRetry),
+                "the quiet view shows what the retry holds as held work"
+            );
+            question.abort();
+        });
+    });
+}
+
+/// A settling question answers once its node's participants complete the confirming generation,
+/// wherever the completion falls between its registration, its read and its wait, and answers with
+/// no obligation left.
+#[test]
+fn shuttle_a_stop_settle_question_answers_once_the_confirming_generation_completes() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain();
+            let emitter = NodeRef::new(ModelKind::Emitter, emitter_name("out"));
+            let counters = runtime.node_quiesce_counters(&domain, emitter);
+            let mut participant = runtime.force_flush_participant(&domain, counters);
+            runtime.force_flush_domain(&domain);
+
+            let asking = runtime.clone();
+            let asked = domain.clone();
+            let question = nervix_primitives::task::spawn(async move {
+                asking.settle_stopping_domain(&asked, |_| {}).await
+            });
+            let completing = nervix_primitives::task::spawn(async move {
+                nervix_primitives::task::yield_now().await;
+                let completion = participant
+                    .pending_completion()
+                    .assured("the domain's flush coordinator stays open while the domain stops")
+                    .assured("the confirming generation reached the participant");
+                assert!(completion.complete());
+                participant
+            });
+            let participant = completing.await.assured(CHECK_TASK_JOINS);
+            let settled = question.await.assured(CHECK_TASK_JOINS);
+            assert_eq!(
+                settled.flush_obligations, 0,
+                "the settling question answered before the confirming generation completed"
+            );
+            drop(participant);
+        });
+    });
+}
+
+/// The report a node owes its stop's owner waits for the node's teardown and answers once the
+/// teardown ended, wherever the ledger's changes fall between its registration, its read and its
+/// wait, and never with a teardown that has not ended.
+#[test]
+fn shuttle_a_held_stop_report_answers_once_the_teardown_ends() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain();
+            runtime.begin_stop_ledger(&domain, TEARDOWN);
+
+            let asking = runtime.clone();
+            let asked = domain.clone();
+            let question = nervix_primitives::task::spawn(async move {
+                asking
+                    .stop_report_once_torn_down(&asked, TEARDOWN.start_version)
+                    .await
+            });
+            let tearing = runtime.clone();
+            let torn = domain.clone();
+            let teardown = nervix_primitives::task::spawn(async move {
+                tearing.record_stop_cuts(&torn, TEARDOWN);
+                nervix_primitives::task::yield_now().await;
+                tearing.complete_stop_ledger(&torn, TEARDOWN);
+            });
+            teardown.await.assured(CHECK_TASK_JOINS);
+            let answer = question.await.assured(CHECK_TASK_JOINS);
+            assert_eq!(answer, StopReportAnswer::Reported(StopCuts::default()));
+        });
+    });
+}
+
+/// A completed stop's teardown waits until no emitter of the domain has a publish on the wire: the
+/// wait registers with every emitter's count before it reads them, so the last publish ending
+/// between its read and its wait still ends it, and it never ends while one is on the wire.
+#[test]
+fn shuttle_a_teardown_waits_for_every_publish_on_the_wire_to_end() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain();
+            let first = publishes_on_the_wire(&runtime, &domain, "first");
+            let second = publishes_on_the_wire(&runtime, &domain, "second");
+            first.add(1);
+            second.add(ON_THE_WIRE - 1);
+
+            let waiting = runtime.clone();
+            let waited = domain.clone();
+            let observed = [first.clone(), second.clone()];
+            let teardown = nervix_primitives::task::spawn(async move {
+                waiting.finish_publishes_on_the_wire(&waited).await;
+                let left: usize = observed.iter().map(|count| count.read()).sum();
+                assert_eq!(
+                    left, 0,
+                    "the teardown went on while a publish was on the wire"
+                );
+            });
+            let ending = nervix_primitives::task::spawn(async move {
+                second.subtract(ON_THE_WIRE - 1);
+                nervix_primitives::task::yield_now().await;
+                first.subtract(1);
+                (first, second)
+            });
+            let counts = ending.await.assured(CHECK_TASK_JOINS);
+            teardown.await.assured(CHECK_TASK_JOINS);
+            drop(counts);
+        });
+    });
+}
+
+/// Dropping a held stop question, at any point of its wait, leaves no registration armed on the
+/// counts it observed, so their publishers notify nobody afterwards.
+#[test]
+fn shuttle_a_cancelled_stop_question_leaves_no_registration() {
+    explore(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain();
+            let wire = publishes_on_the_wire(&runtime, &domain, "out");
+            wire.add(1);
+
+            let asking = runtime.clone();
+            let asked = domain.clone();
+            let question = nervix_primitives::task::spawn(async move {
+                match asking.release_stopping_domain(&asked, |_| {}).await {}
+            });
+            nervix_primitives::task::yield_now().await;
+            question.abort();
+            let withdrawn = question.await;
+            assert!(
+                withdrawn.is_err(),
+                "a release question ends only when it is withdrawn"
+            );
+            assert!(
+                !wire.is_observed(),
+                "a cancelled question left the count of publishes on the wire armed"
+            );
+        });
+    });
+}

@@ -663,8 +663,8 @@ mod tests {
                  MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;",
             )),
             with_error_arms(parsed_model(
-                "CREATE REORDERER order_events FROM events BY input.value MAX TIME 10s \
-                 UNPARAMETRIZED TO out INHERIT ALL FLUSH IMMEDIATE;",
+                "CREATE REORDERER order_events FROM events BY SCHEMA payload INHERIT value MAX \
+                 TIME 10s UNPARAMETRIZED TO out INHERIT ALL FLUSH IMMEDIATE;",
             )),
             with_error_arms(parsed_model(
                 "CREATE GENERATOR generate USING MATERIALIZED STATE events EACH 100ms \

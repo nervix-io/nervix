@@ -144,11 +144,14 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_parametrizer_partition_keys_claimed_total`: total concrete keys the physical node's units claimed
   from the unit a previous partition count placed them in
 - `nervix_inferencer_state_bytes`: declared native tensor bytes held by active stateful branches
+- `nervix_inferencer_sessions`: model sessions loaded by active inferencer branches
+- `nervix_inferencer_session_bytes`: native memory those sessions hold, their models and the working
+  memory they retain
 - `nervix_inferencer_snapshot_failures_total`: failed inferencer snapshot publication or persistence
   attempts
 - `nervix_inferencer_restored_branches_total`: branches initialized from a matching published
   tensor generation
-- `nervix_inferencer_reset_branches_total`: branches initialized from their declared `INITIAL`,
+- `nervix_inferencer_reset_branches_total`: branches initialized from their declared `INITIALIZE`,
   including their first start
 - `nervix_window_state_recoveries_total{domain,window,physical_node_id}`: restores of a window
   processor's branches in which some continued from a running copy and lost the rows the window
@@ -181,7 +184,8 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_client_authentications_total`: calls the node's client listeners authenticated or
   refused, by `outcome`
 - `nervix_jemalloc_active_bytes`: bytes in active allocator pages
-- `nervix_jemalloc_allocated_bytes`: bytes allocated by the process
+- `nervix_jemalloc_allocated_bytes`: bytes allocated by the process, the C libraries it runs
+  included, such as ONNX Runtime with the models it loads
 - `nervix_jemalloc_mapped_bytes`: bytes mapped by active allocator extents
 - `nervix_jemalloc_metadata_bytes`: bytes dedicated to allocator metadata
 - `nervix_jemalloc_resident_bytes`: resident data-page bytes mapped by the allocator
@@ -1077,18 +1081,27 @@ A `-` value means the derived value is not available. This is common for domain-
 
 ## Inferencer State
 
-Every inferencer execution unit registers its four state families at zero when it starts, including
-a stateless unit. They use the processor label set with `target_kind="INFERENCER"`,
-`direction="state"`, and `relay`, `peer_kind` and `peer` set to `-`. The unit supplies `partition`
-and `instance`; branch keys are never labels. State replicas do not register another
-execution owner's series. The series are withdrawn when their unit and retained reporting handles
-end.
+Every inferencer execution unit registers its four state families and its two session families at
+zero when it starts, including a stateless unit. They use the processor label set with
+`target_kind="INFERENCER"`, `direction="state"`, and `relay`, `peer_kind` and `peer` set to `-`. The
+unit supplies `partition` and `instance`; branch keys are never labels. State replicas do not
+register another execution owner's series. The series are withdrawn when their unit and retained
+reporting handles end.
 
 `nervix_inferencer_state_bytes` counts declared native `F32` bytes once for each active branch's
-state session. Ending that session releases its count. It excludes ONNX session allocations,
-snapshot framing, temporary encoding buffers and stored replica snapshots. The initialization
-counters distinguish a branch restored from a matching generation from one started from `INITIAL`;
-the latter includes a fresh branch and a branch whose previous incarnation cannot be reused.
+state session. Ending that session releases its count. It excludes ONNX session allocations, which
+`nervix_inferencer_session_bytes` counts, snapshot framing, temporary encoding buffers and stored
+replica snapshots. The initialization counters distinguish a branch restored from a matching
+generation from one started from `INITIALIZE`; the latter includes a fresh branch and a branch whose
+previous incarnation cannot be reused.
+
+`nervix_inferencer_sessions` counts the ONNX Runtime sessions the unit's branches have loaded, and
+`nervix_inferencer_session_bytes` the native memory they hold together: each loaded model and, under
+`WORKING MEMORY RETAINED`, what the session's pool keeps for a later run. A branch loads its session
+on its first batch, so a unit without input reports zero. Each session leaves both figures when it
+ends. `DESCRIBE INFERENCER` reports the same two figures. [What A Model Session
+Holds](capacity-planning.md#what-a-model-session-holds) says how the bytes are measured and what
+they leave out.
 
 `nervix_inferencer_snapshot_failures_total` counts failed snapshot publication and persistence
 attempts, including a failed final write. Failures log at `warn` at most once per unit per

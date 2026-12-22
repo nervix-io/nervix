@@ -3,10 +3,11 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** A scenario's hold of the partition topology the leader observed before the leader
-//!   publishes it, a cluster-wide count read throughout a window in which nothing may grow it, and
-//!   a change of a Pulsar topic's partition count through the broker's admin API.
-//! - **Depends on.** The scenario's cluster and its fault controls, the dependency broker's admin
-//!   API and the nodes' observability endpoints.
+//!   publishes it, its wait until the cluster committed what the leader observed of a topic, a
+//!   cluster-wide count read throughout a window in which nothing may grow it, and a change of a
+//!   Pulsar topic's partition count through the broker's admin API.
+//! - **Depends on.** The scenario's cluster and its fault controls, the committed schedule, the
+//!   dependency broker's admin API and the nodes' observability endpoints.
 //! - **Must not know.** How the leader observes partitions, how a unit waits, or any connector's
 //!   private state.
 
@@ -20,11 +21,13 @@ use std::{collections::BTreeMap, time::Duration};
 use cucumber::{gherkin::Step, given, then, when};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
-use nervix_models::DomainName;
+use nervix_models::{DomainName, IngestorName};
 use nervix_primitives::time::Instant;
 
-use super::{ScenarioWorld, docstring, expand_placeholders, parse_duration_text};
-use crate::common::dependencies::PULSAR_ADMIN_ADDR;
+use super::{
+    ScenarioWorld, docstring, expand_placeholders, parse_duration_text, running_leader_node,
+};
+use crate::common::{cluster::node_name, dependencies::PULSAR_ADMIN_ADDR};
 
 /// How long a scenario waits for the leader to reach the hold of the topology it observed: one
 /// watch of the domain's sources, which starts within a watcher supervision pass.
@@ -66,6 +69,89 @@ async fn then_leader_holds_observed_partitions(world: &mut ScenarioWorld, domain
 async fn when_leader_publishes_observed_partitions(world: &mut ScenarioWorld, domain: String) {
     let domain = scenario_domain(world, &domain);
     world.fault_injection.release_partition_observation(&domain);
+}
+
+/// Waits until the cluster committed what the leader observed of the topic `ingestor` reads as
+/// `epoch`: zero for the first observation, and one more for each that differs from the one before
+/// it. An ingestor a statement holds reports no observation of its own, so the committed schedule
+/// is what tells that the leader published one meanwhile.
+#[then(
+    expr = "within {string} the partitions the leader observed for ingestor {string} are \
+            committed as epoch {int}"
+)]
+async fn then_observed_partitions_are_committed(
+    world: &mut ScenarioWorld,
+    duration: String,
+    ingestor: String,
+    epoch: u64,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let domain = scenario_domain(world, &world.domain);
+    let ingestor = IngestorName::try_from(expand_placeholders(world, &ingestor).as_str())
+        .expect("the scenario names a valid ingestor");
+    let leader = running_leader_node(world).await;
+    let observer = world
+        .fault_injection
+        .consensus_observer(&node_name(&leader));
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let schedule = observer.current_schedule().await;
+        let observed = match schedule.domain(&domain) {
+            Some(scheduled) => scheduled.schedule.partition_topology.sources.get(&ingestor),
+            None => None,
+        };
+        if observed.is_some_and(|observed| observed.epoch == epoch) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the cluster did not commit observation epoch {epoch} of ingestor '{ingestor}' within \
+             {duration:?}; it holds {observed:?}"
+        );
+        nervix_primitives::time::sleep(SAMPLE_INTERVAL).await;
+    }
+}
+
+#[then(
+    expr = "the committed partition topology for ingestor {string} stays at epoch {int} \
+            throughout {string}"
+)]
+async fn then_committed_partition_epoch_stays_fixed(
+    world: &mut ScenarioWorld,
+    ingestor: String,
+    epoch: u64,
+    duration: String,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let domain = scenario_domain(world, &world.domain);
+    let ingestor = IngestorName::try_from(expand_placeholders(world, &ingestor).as_str())
+        .expect("the scenario names a valid ingestor");
+    let leader = running_leader_node(world).await;
+    let observer = world
+        .fault_injection
+        .consensus_observer(&node_name(&leader));
+    let mut schedule_changes = observer.subscribe_schedule();
+    let window = async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            schedule_changes.mark_unchanged();
+            let schedule = observer.current_schedule().await;
+            let committed = schedule
+                .domain(&domain)
+                .and_then(|scheduled| scheduled.schedule.partition_topology.sources.get(&ingestor));
+            assert_eq!(
+                committed.map(|observation| observation.epoch),
+                Some(epoch),
+                "the committed topology for '{ingestor}' changed while a transaction was paused"
+            );
+            schedule_changes
+                .changed()
+                .await
+                .expect("the scenario leader keeps publishing schedule revisions");
+        }
+    };
+    let _elapsed = nervix_primitives::time::timeout(duration, window).await;
 }
 
 /// Reads, on every node, the samples the step's labels select throughout `duration`, from now: each

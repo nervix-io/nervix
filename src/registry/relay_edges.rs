@@ -59,6 +59,7 @@ impl RelayEdgeSite<'_> {
     ) -> Result<(), Report<RegistryError>> {
         let RelayAccess {
             record_inputs,
+            acknowledgement: _,
             state_reads,
             writes,
         } = model.relay_access();

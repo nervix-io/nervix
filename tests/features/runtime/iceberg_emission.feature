@@ -1857,6 +1857,77 @@ Feature: Iceberg emission
       | 1            | BATCH MAX MESSAGES 2 MAX SIZE 1MiB |
       | 3            | BATCH MAX MESSAGES 2 MAX SIZE 1MiB |
 
+  @iceberg_drop_staged
+  Scenario Outline: DROP EMITTER counts and acknowledges Iceberg rows after their catalog refuses the commit
+    Given Iceberg dependencies are running
+    And temporary files use a custom temp directory
+    And a <cluster_size> node nervix cluster is started
+    And Iceberg table "drop_staged_{{test_id}}" exists at "s3://nervix-iceberg/tables/drop_staged_{{test_id}}" with columns
+      """
+      user_id I64
+      """
+    And the Iceberg REST catalog is reached through a gate that holds every commit to table "drop_staged_{{test_id}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA notification (user_id I64);
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR notifications_in
+        FROM SCHEMA notification
+          MODE ACK PARALLEL MAX 4 ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND
+        TIMESTAMP NOW
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE S3 CLIENT s3_main CONFIG {
+        'endpoint' = '{{rustfs_addr}}',
+        'region' = 'us-east-1',
+        'access_key_id' = 'rustfsadmin',
+        'secret_access_key' = 'rustfsadmin',
+        'path_style_access' = true
+      };
+      CREATE ICEBERG_REST CLIENT iceberg_catalog CONFIG {
+        'uri' = '{{iceberg_catalog_gate}}',
+        'warehouse' = 's3://nervix-iceberg/warehouse'
+      };
+      CREATE ICEBERG TABLE EMITTER iceberg_drop FROM notifications
+        COLLECT FOR 1h MAX BATCH SIZE 1B
+        TO s3_main TABLE 'drop_staged_{{test_id}}' NAMESPACE '{{domain}}'
+        LOCATION 's3://nervix-iceberg/tables/drop_staged_{{test_id}}' CATALOG iceberg_catalog
+        COMMIT EACH 1h MAX SIZE 1B MODE ACK RETRY POLICY BACKOFF 10s MAX 10s GIVE UP AFTER 10m
+        VALUES { 'user_id' = input.user_id } FLUSH EACH 1h MAX BATCH SIZE 1B;
+      START;
+      """
+    And client "app" is connected to node "node-1"
+    And client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    And client "app" opens producer "input" on ingestor "notifications_in" expecting fields "user_id I64"
+    And producer "input" submits batch "rows" with rows
+      | user_id |
+      | 71      |
+      | 72      |
+    Then within "60s" the Iceberg catalog gate holds a commit
+    And the temp directory holds 1 Iceberg staging files
+    When the Iceberg catalog gate refuses the commit it holds
+    Then within "30s" DESCRIBE EMITTER "iceberg_drop" on the leader node contains
+      """
+      transient error: failed to commit Iceberg staged batches
+      """
+    When within "15s" client "operator" executes these Plexus commands
+      """
+      DROP EMITTER iceberg_drop;
+      """
+    Then the last command output contains
+      """
+      undelivered records (2)
+      """
+    And batch "rows" completes
+    And the Iceberg table "drop_staged_{{test_id}}" holds 0 rows
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @iceberg_commit_whole_class @slots_2
   Scenario Outline: An Iceberg staged batch larger than the bulk memory class commits only once the whole class is free
     Given Iceberg dependencies are running

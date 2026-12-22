@@ -1,7 +1,8 @@
 //! Admission of one inferencer batch, from `INPUTS` through the model to its route's dispatch.
 //!
 //! Layer: harness.
-//! - **Owns.** Criterion cases for one-by-one, batched and stateful inference at three batch sizes.
+//! - **Owns.** Criterion cases for one-by-one, batched and stateful inference, and for one-by-one
+//!   inference in a session that retains its working memory, at three batch sizes.
 //! - **Depends on.** The production inferencer branch fixture, Criterion and the primitive runtime.
 //! - **Must not know.** Model lowering, placement, transport or acknowledgement lifecycles.
 
@@ -21,6 +22,10 @@ fn inferencer_admission(criterion: &mut Criterion) {
         ("one_by_one", InferencerBenchmarkCase::OneByOne),
         ("batched", InferencerBenchmarkCase::Batched),
         ("stateful", InferencerBenchmarkCase::Stateful),
+        (
+            "one_by_one_retained",
+            InferencerBenchmarkCase::OneByOneRetained,
+        ),
     ] {
         for rows in [1, 64, 1_024] {
             let batch = NonZeroUsize::new(rows).verified("every case admits rows");

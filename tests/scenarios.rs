@@ -289,6 +289,7 @@ mod nats_authentication;
 mod nats_delivery;
 mod nats_stream_consumers;
 mod node_capabilities;
+mod node_file_reload;
 mod node_loss;
 mod node_memory;
 mod node_record;
@@ -297,6 +298,7 @@ mod paced_replication;
 mod paced_simulation;
 mod parametrizer_repartition;
 mod password_credentials;
+mod planned_move_hold_request;
 mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;
@@ -337,6 +339,7 @@ mod wasm_state_inspection;
 mod web_console_command_retry;
 mod web_console_connections;
 mod web_console_event_waits;
+mod web_console_page;
 mod web_console_request_window;
 mod web_console_restore_faults;
 mod web_console_unreadable;
@@ -805,6 +808,8 @@ struct ScenarioWorld {
     emitter_clock_installed_at: Option<Instant>,
     /// When a client's background Plexus execution finished, which its task records itself.
     background_plexus_finished_at: Option<StdArc<OnceLock<Instant>>>,
+    /// The questions a stopping domain's owner had asked its nodes when a step counted them.
+    counted_stop_questions: Option<u64>,
     /// The process incarnation each node answered its application progress under when the
     /// scenario saved it.
     saved_application_progress_incarnations:
@@ -911,6 +916,8 @@ struct ScenarioWorld {
     silent_interconnect_peers: Vec<nervix_primitives::net::TcpStream>,
     last_interconnect_attempt_error: Option<String>,
     server_process: Option<ServerProcess>,
+    /// What the node file reload scenarios keep between steps.
+    node_file_reload: node_file_reload::ReloadScenario,
     /// The native libraries of the scenario's server process: the ONNX Runtime library it was
     /// configured with and its dynamic loader's record.
     native_libraries: native_libraries::NativeLibraryWorld,
@@ -5193,9 +5200,10 @@ async fn start_ready_server_process_with_launch(
     world.server_process = Some(process);
 }
 
-/// Replaces the server process's interconnect private key with a FIFO that nothing writes to, and
-/// waits until the node's next reread of its interconnect TLS files waits to open it. That read
-/// never returns while the process lives, as a read from storage that stopped answering would.
+/// Replaces the server process's interconnect private key with a FIFO that nothing writes to, asks
+/// the node to reload its files, and waits until that reload's read of its interconnect TLS files
+/// waits to open the FIFO. That read never returns while the process lives, as a read from storage
+/// that stopped answering would.
 #[when("a read of the server process's interconnect TLS files never returns")]
 async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
     let process = world
@@ -5205,6 +5213,9 @@ async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
     process
         .replace_interconnect_private_key_with_fifo()
         .unwrap_or_else(|error| panic!("the private key could not become a FIFO: {error}"));
+    process
+        .send_signal(nix::sys::signal::Signal::SIGHUP)
+        .unwrap_or_else(|error| panic!("{error}"));
     process
         .wait_for_a_thread_opening_a_fifo()
         .await
@@ -10263,36 +10274,51 @@ fn given_raft_heartbeat_interval_is_configured(world: &mut ScenarioWorld, heartb
         .assured("the Cucumber scenario supplies a valid raft heartbeat interval");
 }
 
-#[given("runtime state replica polling is paused")]
-async fn given_runtime_state_replica_polling_is_paused(world: &mut ScenarioWorld) {
+/// Every replica task that starts waits for its owner's first offer instead of synchronizing at
+/// once, so a replica holds only what its owner offers it.
+#[given("runtime state replicas skip their first synchronization")]
+async fn given_runtime_state_replicas_skip_their_first_synchronization(world: &mut ScenarioWorld) {
     assert!(
         world.cluster.is_none(),
-        "replica polling must be paused before cluster startup"
+        "replicas skip their first synchronization from cluster startup"
     );
-    world.fault_injection.pause_state_replica_polling();
+    world
+        .fault_injection
+        .skip_state_replica_first_synchronization();
 }
 
-/// From now on, no replica learns of, fetches or installs an owner's newer runtime-state
-/// checkpoints, so each keeps the copy it holds, as replicas do when the owner fails before they
-/// catch up. A fetch already in flight is refused at installation.
+/// From now on, no replica takes, fetches or installs an owner's newer runtime-state checkpoints,
+/// so each keeps the copy it holds, as replicas do when the owner fails before they catch up. Each
+/// declines every offer, and a fetch already in flight is refused at installation.
 #[when("runtime state replicas stop following their owners")]
 async fn when_runtime_state_replicas_stop_following_their_owners(world: &mut ScenarioWorld) {
     assert!(
         world.cluster.is_some(),
         "replicas stop following a running cluster's owners"
     );
-    world.fault_injection.lose_state_checkpoint_announcements();
-    world.fault_injection.pause_state_replica_polling();
+    world.fault_injection.decline_state_replica_offers();
+    world
+        .fault_injection
+        .skip_state_replica_first_synchronization();
     world.fault_injection.fail_state_replica_installation();
 }
 
-#[given("runtime state checkpoint announcements are lost")]
-async fn given_runtime_state_checkpoint_announcements_are_lost(world: &mut ScenarioWorld) {
+/// Every replica answers every runtime-state checkpoint offer that it is not ready for it, so the
+/// owner offers it nothing more until it says it is ready again.
+#[given("runtime state replicas decline every offer")]
+async fn given_runtime_state_replicas_decline_every_offer(world: &mut ScenarioWorld) {
     assert!(
         world.cluster.is_none(),
-        "checkpoint announcements must be lost from cluster startup"
+        "replicas decline offers from cluster startup"
     );
-    world.fault_injection.lose_state_checkpoint_announcements();
+    world.fault_injection.decline_state_replica_offers();
+}
+
+/// Every replica takes offers again and tells each owner it declined that it is ready, which has
+/// the owner offer it its newest checkpoint.
+#[when("runtime state replicas take offers again")]
+async fn when_runtime_state_replicas_take_offers_again(world: &mut ScenarioWorld) {
+    world.fault_injection.accept_state_replica_offers();
 }
 
 #[when("WASM guest-state checkpoints fail to reach stable storage on every node")]
@@ -12246,6 +12272,50 @@ async fn then_pending_entity_drain_is_observed(world: &mut ScenarioWorld, domain
     }
 }
 
+/// Saves how many questions the owner of `domain`'s stop asked its nodes so far, its own node
+/// among them, for a later step to compare against.
+#[when(expr = "the questions the stop of domain {string} asked are counted")]
+fn when_stop_questions_are_counted(world: &mut ScenarioWorld, domain: String) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    let asked = world.fault_injection.stop_questions(&domain);
+    append_cucumber_log_line(&format!(
+        "the stop of domain {domain} has asked {asked} questions"
+    ));
+    world.counted_stop_questions = Some(asked);
+}
+
+/// Waits `window`, then checks that the owner of `domain`'s stop asked its nodes nothing since
+/// the questions were counted: a stop asks each node once per round, so whatever else the cluster
+/// commits meanwhile asks no node again.
+#[then(expr = "the stop of domain {string} asks no further question within {string}")]
+async fn then_stop_asks_no_further_question(
+    world: &mut ScenarioWorld,
+    domain: String,
+    window: String,
+) {
+    let domain = expand_placeholders(world, &domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    let window = parse_duration_text(&window).expect("step duration must be a valid duration");
+    let counted = world
+        .counted_stop_questions
+        .verified("a preceding step counted the questions the stop asked");
+    nervix_primitives::time::sleep(window).await;
+    let asked = world.fault_injection.stop_questions(&domain);
+    append_cucumber_log_line(&format!(
+        "the stop of domain {domain} has asked {asked} questions, {counted} when counted"
+    ));
+    assert_eq!(
+        asked,
+        counted,
+        "the stop of domain '{domain}' asked {} further questions: commands that do not concern a \
+         stopping domain ask none of its nodes anything",
+        asked.saturating_sub(counted)
+    );
+}
+
 #[given(expr = "the next domain drain waiting for work in domain {string} is observed")]
 fn given_next_pending_domain_drain_is_observed(world: &mut ScenarioWorld, domain: String) {
     let domain = expand_placeholders(world, &domain);
@@ -12747,7 +12817,7 @@ async fn given_node_has_large_resource_file(
 }
 
 /// The generated ONNX models a fixture resource directory carries under `models/`.
-const ONNX_FIXTURE_MODELS: [&str; 10] = [
+const ONNX_FIXTURE_MODELS: [&str; 11] = [
     "simple_score.onnx",
     "alternate_score.onnx",
     "batch_score.onnx",
@@ -12757,6 +12827,7 @@ const ONNX_FIXTURE_MODELS: [&str; 10] = [
     "f64_score.onnx",
     "running_sum.onnx",
     "checked_running_sum.onnx",
+    "paired_running_sum.onnx",
     "wide_running_sum.onnx",
 ];
 
@@ -16375,6 +16446,7 @@ fn accepted_input_processor(
         "inferencer" => nervix_models::ModelKind::Inferencer,
         "wasm" => nervix_models::ModelKind::WasmProcessor,
         "reingestor" => nervix_models::ModelKind::Reingestor,
+        "emitter" => nervix_models::ModelKind::Emitter,
         _ => panic!("unsupported accepted-input processor kind {kind}"),
     };
     nervix_models::DomainNodeRef::node_in(domain, kind, junction)
@@ -23315,12 +23387,23 @@ async fn open_recorded_web_console_page(
     url: &str,
     initial_session: web_console_connections::InitialSession,
 ) -> Result<(), String> {
+    open_web_console_in_browser(world, url, initial_session, chromium_launch_options()).await
+}
+
+/// Opens the console at `url` in a browser of its own, started with `launch`, and waits until the
+/// console runs.
+async fn open_web_console_in_browser(
+    world: &mut ScenarioWorld,
+    url: &str,
+    initial_session: web_console_connections::InitialSession,
+    launch: LaunchOptions,
+) -> Result<(), String> {
     let playwright = Playwright::launch()
         .await
         .map_err(|error| error.to_string())?;
     let browser = playwright
         .chromium()
-        .launch_with_options(chromium_launch_options())
+        .launch_with_options(launch)
         .await
         .map_err(|error| error.to_string())?;
     let context = browser
@@ -23335,14 +23418,13 @@ async fn open_recorded_web_console_page(
     web_console_connections::record_console_connections(&page, initial_session)
         .await
         .map_err(|error| error.to_string())?;
-    page.goto(url, None)
-        .await
-        .map_err(|error| error.to_string())?;
-    world.browser_page = Some(page);
+    // The world holds the page before it loads, so a page that fails to is read as evidence and its
+    // browser is closed.
+    world.browser_page = Some(page.clone());
     world.browser_context = Some(context);
     world.browser = Some(browser);
     world.playwright = Some(playwright);
-    Ok(())
+    web_console_page::load_console(world, &page, url).await
 }
 
 async fn close_browser(world: &mut ScenarioWorld) {
@@ -34766,15 +34848,15 @@ async fn when_observed_nats_request_is_answered(
 }
 
 /// Another socket listens on the port the scenario drew for its ZeroMQ ingest address before any
-/// statement names it, as a port Docker publishes for a container, or a server bound to that port
-/// explicitly, would: a listener with `SO_REUSEADDR` on every address, which the port's hold does
-/// not keep out.
+/// statement names it, as a server bound to that address and port explicitly would. The port's hold
+/// keeps out a listener on every address, such as the one Docker publishes a container's port on,
+/// but not this one.
 #[given("another socket listens on the port the scenario drew for its ZeroMQ ingest address")]
 async fn given_another_socket_listens_on_the_zeromq_ingest_port(world: &mut ScenarioWorld) {
     let port = world
         .zeromq_ingest
         .drawn_port(NodeBoundListener::ZeroMqPull);
-    let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let socket = match nervix_primitives::net::TcpListener::bind(address).await {
         Ok(socket) => socket,
         Err(error) => panic!("another listener could not take {address}: {error}"),
@@ -34784,12 +34866,13 @@ async fn given_another_socket_listens_on_the_zeromq_ingest_port(world: &mut Scen
         .push(PortTaker::Listener { _socket: socket });
 }
 
-/// Another UDP socket binds the port the scenario drew for its syslog ingest address on every
-/// address before any statement names it. No hold keeps a UDP socket out.
+/// Another UDP socket binds the port the scenario drew for its syslog ingest address before any
+/// statement names it, on the address the scenario's first node binds. The port's hold keeps out a
+/// UDP socket on every address, but not this one.
 #[given("another socket binds UDP on the port the scenario drew for its syslog ingest address")]
 async fn given_another_socket_binds_udp_on_the_syslog_ingest_port(world: &mut ScenarioWorld) {
     let port = world.syslog_ingest.drawn_port(NodeBoundListener::Syslog);
-    let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let socket = match nervix_primitives::net::UdpSocket::bind(address).await {
         Ok(socket) => socket,
         Err(error) => panic!("another UDP socket could not take {address}: {error}"),

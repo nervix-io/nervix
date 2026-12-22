@@ -108,6 +108,9 @@ impl IngestorRouteTask {
         let Some(pending) = self.pending.remove(key) else {
             return;
         };
+        // The hand-over counts the batch before the route stops counting it, so the node holds it
+        // as work until its branch has dispatched it into the root relay.
+        let work = NodeQuiesceWorkGuard::begin(self.quiesce.counters());
         self.quiesce.remove_batches(pending.batches.len());
         let acks = pending
             .batches
@@ -126,14 +129,20 @@ impl IngestorRouteTask {
                 return;
             }
         };
-        if let Err(error) = self.branch_sender.send(batch).await {
-            let batch = error.0;
+        if let Err(error) = self
+            .branch_sender
+            .send(BranchHandOver { batch, work })
+            .await
+        {
+            let BranchHandOver { batch, work } = error.0;
             self.handle_batch_failure(
                 &batch.acks,
                 &Report::new(RouteOutputError::Forward {
                     relay: self.template.branch.root_relay.clone(),
                 }),
             );
+            // The refused batch leaves the node's count only once its refusal is reported.
+            drop(work);
         }
     }
 

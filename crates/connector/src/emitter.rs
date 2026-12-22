@@ -442,6 +442,40 @@ impl EmitterHttpRequest {
             external_code,
         )
     }
+
+    /// The rejection of this request because its outside system's answer is larger than the
+    /// statement lets the emitter read, so nothing says whether the request succeeded, with the
+    /// code that system answered with.
+    pub fn answered_over_limit(
+        &self,
+        message: String,
+        external_code: Option<ExternalErrorCode>,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        RejectedEmitterMember::unjudged_answer(
+            self.id,
+            RejectedErrorClass::Limit,
+            self.occurred_at,
+            message,
+            external_code,
+        )
+    }
+
+    /// The rejection of this request because its outside system's answer cannot be read in the
+    /// format the statement declares, so nothing says whether the request succeeded, with the code
+    /// that system answered with.
+    pub fn answered_unreadably(
+        &self,
+        message: String,
+        external_code: Option<ExternalErrorCode>,
+    ) -> RejectedEmitterMember<EmitterRecordId> {
+        RejectedEmitterMember::unjudged_answer(
+            self.id,
+            RejectedErrorClass::Codec,
+            self.occurred_at,
+            message,
+            external_code,
+        )
+    }
 }
 
 /// One request a row request emitter prepared from mapped rows, handed back to it on every attempt
@@ -675,6 +709,28 @@ impl<Id> RejectedEmitterMember<Id> {
         Self::rejected(
             id,
             RejectedErrorClass::DestinationLimit,
+            occurred_at,
+            message,
+            MessageErrorOperation::Publish,
+            std::iter::empty(),
+            external_code,
+        )
+    }
+
+    /// A record whose request its outside system answered, in an answer that says nothing Nervix
+    /// can read: `class` is `Limit` for an answer larger than the statement lets the emitter read,
+    /// and `Codec` for one the statement's format cannot read. Sending the record again could
+    /// deliver it twice, so it fails with what the answer does state, its code.
+    fn unjudged_answer(
+        id: Id,
+        class: RejectedErrorClass,
+        occurred_at: Timestamp,
+        message: String,
+        external_code: Option<ExternalErrorCode>,
+    ) -> Self {
+        Self::rejected(
+            id,
+            class,
             occurred_at,
             message,
             MessageErrorOperation::Publish,
@@ -1291,6 +1347,11 @@ pub trait EmitterLifecycle: Send {
     /// keeps nothing of the dropped rows and never commits them later. A commit that already
     /// published part of what was staged keeps that part published. An emitter that writes each
     /// batch as it arrives stages nothing and hands nothing back.
+    ///
+    /// Until it returns the acknowledgements, the emitter keeps them and their row count available
+    /// to [`EmitterLifecycle::release_staged_as_done`]. If a stop deadline interrupts abandonment
+    /// and the emitter keeps running, the host resumes abandonment before the emitter stages or
+    /// commits more rows. The emitter's cleanup can be retried even if it already removed files.
     async fn abandon_staged(&mut self) -> Option<EmitterRecordAcknowledgements> {
         None
     }

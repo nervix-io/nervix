@@ -2135,6 +2135,24 @@ async fn then_background_restore_reference_lookup_is_held(world: &mut ScenarioWo
     .assured("restore reaches its reference lookup before admission");
 }
 
+/// Holds a restore the web console sent before its node can answer it, so a later step takes its
+/// connection away while the restore is certainly still under way. Only the page shows its answer,
+/// so the step waits for the pause alone.
+#[then(
+    expr = "the web console restore's reference lookup is held on node {string} before admission"
+)]
+async fn then_console_restore_reference_lookup_is_held(world: &mut ScenarioWorld, node: String) {
+    let node = node_name(&expand_placeholders(world, &node));
+    nervix_primitives::time::timeout(
+        RESTORE_PAUSE_TIMEOUT,
+        world
+            .fault_injection
+            .wait_for_command_reference_lookup_pause(&node),
+    )
+    .await
+    .assured("the restore the page sent reaches its reference lookup before admission");
+}
+
 /// Reaches finalization under the same execution identity while preserving the raw stream's reply.
 #[then(expr = "the background restore's outcome is held on node {string} before it is recorded")]
 async fn then_background_restore_outcome_is_held(world: &mut ScenarioWorld, node: String) {

@@ -15,7 +15,7 @@ use nervix_backup::{
 };
 use nervix_execution::Executor;
 use nervix_interconnect::{RemoteOperationFailure, RuntimeState};
-use nervix_models::ScheduledNode;
+use nervix_models::{ScheduledDomain, ScheduledNode};
 
 use super::{
     CaptureSectionKey, CapturedSection,
@@ -33,11 +33,14 @@ impl SessionServiceImpl {
         executor: &Executor,
         captured: CapturedBranchState,
         node: &ScheduledNode,
+        scheduled: Option<&ScheduledDomain>,
         request: &CaptureDomainStateRequest,
     ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
         let domain = &request.domain;
         let placement = captured.placement;
-        let Some(plan) = InferencerArchivePlan::of_scheduled(node) else {
+        let Some(plan) = scheduled
+            .and_then(|scheduled| InferencerArchivePlan::of_scheduled(node, &scheduled.schedule))
+        else {
             return Err(failed(
                 domain,
                 "the inferencer has no validated archive plan",

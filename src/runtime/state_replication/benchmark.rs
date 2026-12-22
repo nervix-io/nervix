@@ -9,7 +9,10 @@ use nervix_interconnect::BranchCheckpointCursor;
 use nervix_models::{ClusterNodeName, DomainName, DomainNodeRef, ModelKind, ModelName, Timestamp};
 use nervix_primitives::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use super::{replica_catch_up::StateOwner, *};
+use super::{
+    replica_catch_up::{CatchUpRound, StateOwner},
+    *,
+};
 use crate::runtime_schema::RuntimeValue;
 
 const TOPIC: &str = "orders";
@@ -410,6 +413,7 @@ impl ReplicaCatchUpBenchmark {
                 &self.lifecycle,
                 &mut self.checkpoints,
                 Some(RuntimeStateKind::Deduplicator),
+                CatchUpRound::First,
             )
             .await;
         self.owner

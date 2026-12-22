@@ -155,7 +155,7 @@ async fn a_stopping_domain_runs_its_tasks_until_its_stop_ends() {
     }
     assert_eq!(
         runtime.stop_report(&domain, 1),
-        StopReportAnswer::Pending,
+        None,
         "a node whose execution still runs has nothing to report yet"
     );
 
@@ -193,7 +193,9 @@ async fn a_stopping_domain_runs_its_tasks_until_its_stop_ends() {
     );
     assert_eq!(
         runtime.stop_report(&domain, 1),
-        StopReportAnswer::Reported(nervix_models::StopCuts::default()),
+        Some(StopReportAnswer::Reported(
+            nervix_models::StopCuts::default()
+        )),
         "the teardown recorded what it cut, here nothing"
     );
 }
@@ -208,26 +210,39 @@ async fn a_node_reports_what_its_stop_cut_only_once_its_teardown_ended() {
         enforced: false,
     };
 
+    // The node's answer waits for its teardown to end, woken by each change of its ledger.
+    let mut answer = std::pin::pin!(runtime.stop_report_once_torn_down(&domain, 1));
+    assert!(futures_util::poll!(answer.as_mut()).is_pending());
+
     runtime.begin_stop_ledger(&domain, teardown);
-    assert_eq!(runtime.stop_report(&domain, 1), StopReportAnswer::Pending);
+    assert_eq!(runtime.stop_report(&domain, 1), None);
+    assert!(futures_util::poll!(answer.as_mut()).is_pending());
     runtime.record_stop_cuts(&domain, teardown);
     assert_eq!(
         runtime.stop_report(&domain, 1),
-        StopReportAnswer::Pending,
+        None,
         "the cuts are recorded, but the teardown still ends the tasks and writes the final \
          snapshot"
     );
+    assert!(futures_util::poll!(answer.as_mut()).is_pending());
     runtime.complete_stop_ledger(&domain, teardown);
     assert_eq!(
         runtime.stop_report(&domain, 1),
-        StopReportAnswer::Reported(nervix_models::StopCuts::default())
+        Some(StopReportAnswer::Reported(
+            nervix_models::StopCuts::default()
+        ))
+    );
+    assert_eq!(
+        futures_util::poll!(answer.as_mut()),
+        std::task::Poll::Ready(StopReportAnswer::Reported(
+            nervix_models::StopCuts::default()
+        )),
+        "the teardown's end answers the held report at once"
     );
 }
 
 #[nervix_primitives::test]
 async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
-    use nervix_interconnect::domain_stop::StopDrainAction;
-
     let runtime = Runtime::default();
     let domain = domain(DOMAIN);
     apply(&runtime, 1, state(DomainStatus::Running, None)).await;
@@ -241,7 +256,7 @@ async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
     // The stop's owner can ask before this node applied the stop. The node answers with its view
     // and releases nothing: an emitter that still sees the domain running would take the flush for
     // an ordinary drain's and wait out an unavailable destination.
-    let early = runtime.stop_drain_status(&domain, StopDrainAction::Confirm);
+    let early = runtime.confirm_stopping_domain(&domain);
     let early_generation = flush
         .pending_completion()
         .assured("the domain's flush coordinator stays open while the domain runs");
@@ -281,7 +296,7 @@ async fn a_node_takes_no_drain_step_before_it_applied_the_stop() {
         completion.complete();
     }
 
-    let applied = runtime.stop_drain_status(&domain, StopDrainAction::Confirm);
+    let applied = runtime.confirm_stopping_domain(&domain);
     let confirming = flush
         .pending_completion()
         .assured("the domain's flush coordinator stays open while the domain stops");

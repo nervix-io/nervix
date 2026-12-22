@@ -717,6 +717,17 @@ impl ReplicatedTransaction {
             .any(|statement| statement.statement.requires_domain_mutation_ownership())
     }
 
+    /// Whether a frozen step still needs to write its effect against the schedule it read.
+    pub(crate) fn has_uncommitted_step(&self) -> bool {
+        let TransactionState::Committing(progress) = &self.state else {
+            return false;
+        };
+        match &progress.applying {
+            Some(applying) => applying.completion.is_none(),
+            None => progress.next_statement < self.statements.len(),
+        }
+    }
+
     pub fn pending_statement_count(&self) -> usize {
         match &self.state {
             TransactionState::Open(_) => self.statements.len(),

@@ -506,7 +506,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       """
 
   @visual_inferencer_state_validation
-  Scenario: An inferencer draft checks tensor typing, keeps itself through an unreadable model file, and creates a stateful model
+  Scenario: An inferencer draft checks tensor typing, keeps itself through an unreadable model file, and creates a model that carries a named state field
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"
     And node "node-1" has ONNX fixture resource directory "visual_onnx_state"
@@ -517,6 +517,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       UPLOAD RESOURCE visual_state_model VERSION '{{visual_onnx_state}}';
       CREATE SCHEMA visual_state_feature (vector ARRAY<F32, 2>);
       CREATE SCHEMA visual_state_score (score ARRAY<F32, 1>);
+      CREATE SCHEMA visual_running_state (total ARRAY<F32, 2>);
       CREATE RELAY visual_state_features SCHEMA visual_state_feature UNPARAMETRIZED;
       CREATE RELAY visual_state_scores SCHEMA visual_state_score UNPARAMETRIZED;
       """
@@ -559,13 +560,35 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-inferencer-execution-mode" contains "mixes batched and per-message"
     When selector ".create-inferencer-input-shape .create-tensor-dimension:last-of-type .create-tensor-remove-dimension" is clicked
     Then selector ".create-inferencer-execution-mode" contains "per message"
-    # State carries a fixed dense tensor from one row to the next of its branch.
+    # The carried state is named by an internal schema. Its field takes an INITIALIZE value, the
+    # model output SAVE takes its next value from, and the tensor its type implies, at which a
+    # second model input reads it whole.
     When selector ".create-inferencer-add-state" is clicked
-    And selector ".create-inferencer-state-input" is filled with "state_in"
-    And selector ".create-inferencer-state-output" is filled with "state_out"
+    And selector ".create-inferencer-state-schema .create-choice-search" is filled with "visual_running_state"
+    Then selector ".create-inferencer-state-schema [data-value='visual_running_state']" exists
+    When selector ".create-inferencer-state-schema [data-value='visual_running_state']" is clicked
+    And selector ".create-inferencer-state-fields .create-choice-search" is filled with "total"
+    Then selector ".create-inferencer-state-fields [data-value='total']" exists
+    When selector ".create-inferencer-state-fields [data-value='total']" is clicked
+    And selector ".create-inferencer-state-initialize [data-initialize='zeros']" is clicked
+    And selector ".create-inferencer-state-save" is filled with "state_out"
     And selector ".create-inferencer-state-shape .create-tensor-dimension-size" is filled with "2"
-    And selector ".create-inferencer-state-initial [data-initial='zeros']" is clicked
-    And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_state_scores"
+    Then selector ".create-inferencer-state-type" contains "ARRAY<F32, 2>"
+    When selector ".create-inferencer-add-input" is clicked
+    And selector ".create-inferencer-input-name" is filled with "state_in"
+    And selector ".create-inferencer-input-source [data-source='state']" is clicked
+    And selector ".create-inferencer-input-state-field .create-choice-search" is filled with "total"
+    Then selector ".create-inferencer-input-state-field [data-value='total']" exists
+    When selector ".create-inferencer-input-state-field [data-value='total']" is clicked
+    Then selector ".create-inferencer-input-state-tensor" contains "DENSE TENSOR<F32>[2]"
+    And selector ".create-inferencer-execution-mode" contains "per message"
+    # A model that carries state declares no BATCH axis in any tensor.
+    When selector ".create-inferencer-output-shape .create-tensor-add-dimension" is clicked
+    And selector ".create-inferencer-output-shape .create-tensor-dimension:last-of-type [data-dimension-kind='batch']" is clicked
+    Then selector ".create-inferencer-execution-mode" contains "cannot use BATCH with STATE"
+    When selector ".create-inferencer-output-shape .create-tensor-dimension:last-of-type .create-tensor-remove-dimension" is clicked
+    Then selector ".create-inferencer-execution-mode" contains "per message"
+    When selector ".create-processor-route-relay .create-choice-search" is filled with "visual_state_scores"
     Then selector ".create-processor-route-relay [data-value='visual_state_scores']" exists
     When selector ".create-processor-route-relay [data-value='visual_state_scores']" is clicked
     And selector ".create-processor-output-fields .create-choice-search" is filled with "score"
@@ -578,7 +601,8 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     Then selector ".create-status" contains "Failed"
     And selector ".create-error" contains "models/missing.onnx"
     And selector ".create-processor-file" has value "models/missing.onnx"
-    And selector ".create-inferencer-state-input" has value "state_in"
+    And selector ".create-inferencer-input-name" has value "state_in"
+    And selector ".create-inferencer-state-save" has value "state_out"
     When selector ".create-processor-file" is filled with "models/running_sum.onnx"
     # Route construction cannot read the live input; validation refuses it and the draft stays.
     And selector ".create-processor-assignment-expression" is filled with "input.vector"
@@ -588,7 +612,7 @@ Feature: Web console visual generator, inferencer and WASM processor creation
     And selector ".create-processor-file" has value "models/running_sum.onnx"
     When selector ".create-processor-assignment-expression" is filled with ""
     And selector ".create-inferencer-generated [data-tensor='score']" is clicked
-    Then selector ".create-preview" contains "INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector } STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } UNPARAMETRIZED"
+    Then selector ".create-preview" contains "INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total } STATE SCHEMA visual_running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } UNPARAMETRIZED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -600,9 +624,23 @@ Feature: Web console visual generator, inferencer and WASM processor creation
       """
       FILE 'models/running_sum.onnx'
       """
+    # SHOW CREATE prints each entry on its own line.
     And the last command output contains
       """
-      'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS
+      INPUTS {
+          'features' DENSE TENSOR<F32>[2] = input.vector,
+          'state_in' DENSE TENSOR<F32>[2] = state.total
+        }
+        STATE SCHEMA visual_running_state
+          INITIALIZE {
+            total = ZEROS
+          }
+          SAVE {
+            total = 'state_out' DENSE TENSOR<F32>[2]
+          }
+        OUTPUT SCHEMA {
+          'score' DENSE TENSOR<F32>[1]
+        }
       """
 
   @visual_wasm_validation

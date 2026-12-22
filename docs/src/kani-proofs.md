@@ -317,6 +317,12 @@ holds them to the inventory in both directions, so a harness nobody registered a
 harness the package does not compile both fail. It then verifies the selected proofs one at a time,
 checks that each proof's own build compiled exactly that harness, and stops at the first failure.
 
+`just install-kani`, `just test-kani` and `just test-kani-inventory` run in a run of the sizing
+owner. Right before each build starts, the owner measures the machine and sets how many compilers
+the build may use. That includes the builds the verifier starts for each proof. The proof packages'
+unit tests take their thread count from the owner too. [Build And Test
+Parallelism](./build-and-test-parallelism.md#where-each-run-takes-its-count) describes the owner.
+
 ### Results And Records
 
 Each run writes its evidence under `target/kani/results/<revision>/<attempt>/`:

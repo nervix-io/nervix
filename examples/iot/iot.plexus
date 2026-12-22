@@ -143,10 +143,16 @@ CREATE REINGESTOR device_repartition
     PARAMETRIZED BY by_device SET site = message.site, line = message.line, device_id = message.device_id
     FLUSH EACH 250ms MAX BATCH SIZE 10kb;
 
+CREATE SCHEMA telemetry_order (
+  ts DATETIME,
+  seq U64
+);
+
 CREATE REORDERER device_event_reorderer
   FROM telemetry_by_device
   ATTACHED
-  BY input.ts, input.seq
+  BY SCHEMA telemetry_order
+  INHERIT ts, seq
   MAX TIME 5s
   PARAMETRIZED BY by_device
   TO telemetry_ordered

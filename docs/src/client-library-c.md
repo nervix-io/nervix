@@ -167,8 +167,9 @@ C++ can own both handles with a typed deleter.
 `SHOW ... STATE <table> [WHERE <condition>]` statements return a flat `StateTablePage` inside the
 command outcome's `nx_inspection` handle. `nx_inspection_table` reports the table name, returned
 row count, column count, frame count, and optional continuation; `nx_inspection_table_column`
-reports each column's scope (`NX_INSPECTION_COLUMN_SCOPE_PARTITION`, `BRANCH`, or `STATE`), field
-name, and display name (`partition`, `branch.<field>`, `state.<column>`);
+reports each column's scope (`NX_INSPECTION_COLUMN_PARTITION`, `BRANCH`, `STATE`, or
+`ORDERING_KEY`), field name, and display name (`partition`, `branch.<field>`, `state.<column>`,
+`ordering_key.<field>`, the fields of the key a reorderer's held row is ordered by);
 `nx_inspection_table_schema` returns an owned flat schema; and `nx_inspection_table_row_frame`
 borrows each verified `NXRB` Row batch frame. `nx_inspection_rejection_detail` reads any refusal
 detail string (such as offered table names for `UNKNOWN_TABLE` or column names for
@@ -189,9 +190,10 @@ State](client-implementation-manual.md#reading-typed-materialized-state) states 
 preserve.
 
 `SHOW INFERENCER <name> STATE <table>` reads `header` (branch publication and persistence/replica
-progress) or `tensor_1`, `tensor_2`, ... (input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values) as flat tables through the same `nx_inspection_table*` accessors. The whole
-values cell is redacted when any input or branch-key field is sensitive. See
+progress) or `state` (one row per branch with one column per field of the inferencer's state
+schema, typed as the schema declares it, with bit-exact `F32` values) as flat tables through the
+same `nx_inspection_table*` accessors. A field declared sensitive is a redacted cell, and every
+field's cell is redacted when any input or branch-key field is sensitive. See
 [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
 `SHOW WASM PROCESSOR <processor> STATE` returns the same inspection handle. Its units have no

@@ -24,7 +24,9 @@ To serve HTTPS, configure `--web-console-https-listen-addr`, `--web-console-tls-
 `--web-console-tls-key`. Set `--web-console-advertise-addr` to the client-reachable HTTPS host and
 port on each node; leader redirects then advertise HTTPS and the console reconnects over `wss`.
 Without an explicit advertise address, the HTTPS listen address is used. The certificate must be
-trusted by the browser and cover that host. It is loaded at startup, so restart after rotation.
+trusted by the browser and cover that host. After replacing its files, send the node SIGHUP: it
+[reloads its files](node-settings.md#reloading-node-files) and serves the new certificate to every
+later connection, without a restart.
 These options configure the console independently of the native session listener's TLS options.
 
 Opening the console on a follower works when the leader advertises a browser-reachable console
@@ -450,14 +452,15 @@ A deduplicator or reorderer form follows the junction form's contracts: it choos
 parametrizer, or none, before its input relays, offers additional inputs and its output, error
 and state relays under the same schema and parametrization rules, and keeps input predicates, collection
 bounds, materialized dependencies, and routes in visible order. It also edits its ordered
-key construction and its `MAX TIME` duration. For a deduplicator, choose a key schema, list any
-fields to inherit, and enter the ordered field assignments. For a reorderer, enter the `BY`
-expressions. Assignments and expressions can be added, removed,
-and moved, and their written order is the key or ordering order the preview and the stored Model
-keep. The form requires at least one expression, reads each as a typed expression before the
-preview appears, and requires a duration, which it keeps exactly as typed. The registry reports a
-key or ordering expression that does not compile against the input schema, or a duration it cannot
-read, inline while the draft stays editable. [Deduplicator](processors.md#deduplicator) and
+key construction and its `MAX TIME` duration. Both forms build the key the same way: choose a key
+schema, list any fields to inherit, and enter the ordered field assignments, under `DEDUPLICATE ON`
+for a deduplicator and under `BY` for a reorderer. Assignments can be added, removed, and moved,
+and their written order is the order the preview and the stored Model keep; a reorderer still
+compares keys in the order the schema declares its fields. The form requires a key schema and
+fields to inherit or at least one assignment, reads each assignment as a field name and a typed
+expression before the preview appears, and requires a duration, which it keeps exactly as typed. The registry reports a key that does not compile
+against the input schema or its key schema, or a duration it cannot read, inline while the draft
+stays editable. [Deduplicator](processors.md#deduplicator) and
 [Reorderer](processors.md#reorderer) describe the keyspace, ordering, and holding-time semantics.
 
 A window processor form follows the same parametrization, input, state, and relay rules. It edits
@@ -500,18 +503,26 @@ have; the registry reports such a scope inline while the draft stays editable.
 An inferencer form follows the junction form's parametrization, input, filter, acknowledgement,
 state and relay rules. It selects a resource and one of its completed versions or `LATEST`, which
 stays the requested version until the statement is applied, and the model `FILE` inside that
-version. Its tensor section edits the ordered `INPUTS`, the optional `STATE` and the ordered `OUTPUT
-SCHEMA`. Each tensor names its model port and declares its dense `F32` shape axis by axis: a
-positive fixed size, `DYNAMIC`, or `BATCH`. An `INPUTS` mapping holds an expression over the live
-input, into which a picker inserts `input.<field>`; a `STATE` binding names its input and the output
-it comes `FROM` and requires `INITIAL ZEROS` or an `INITIAL` constant. The form shows the execution
-mode the shapes imply, per message or batched, and the refusal of shapes that mix the two or
-give state a `BATCH` axis, by the inferencer Model's own rule; the registry applies it when the
-statement is created. Routes are set-only with an explicit flush policy: they insert each output
-tensor whose name is a field name as that generated field and, when parametrized, the branch key's
-fields, and never offer the live input. The model file is read when the inferencer is created, so
-a missing or unreadable file, like a mapping the model rejects, is reported inline while the
-draft, its tensors included, stays editable.
+version. Its tensor section edits the ordered `INPUTS`, the optional carried state and the ordered
+`OUTPUT SCHEMA`. Each tensor names its model port and declares its dense `F32` shape axis by axis: a
+positive fixed size, `DYNAMIC`, or `BATCH`. An `INPUTS` mapping holds either an expression over the
+live input, into which a picker inserts `input.<field>`, or one field of the state schema, which
+the model receives whole as `state.<field>`. The state section selects the internal schema
+`STATE SCHEMA` names and offers its fields in schema order. Each field it lists, once, takes
+`INITIALIZE` as `ZEROS` or a constant, the model output port `SAVE` takes its next value from, and
+the dense tensor the field is carried as, which the field's type implies: `F32` has no axis and
+`ARRAY<F32, 2>` one axis of 2. The form shows the field type that tensor carries and writes the
+tensor for the field's `INPUTS` binding and its `SAVE` output alike, so a mapping that reads a state
+field declares no shape of its own. `INITIALIZE` and `SAVE` list the fields in the order the section
+lists them, and the registry requires every field of the schema to be initialized and saved exactly
+once, at the tensor its type implies. The form shows the execution mode the shapes imply, per
+message or batched, and the refusal of shapes that mix the two or give state a `BATCH` axis, by the
+inferencer Model's own rule; the registry applies it when the statement is created. Routes are
+set-only with an explicit flush policy: they insert each output tensor whose name is a field name
+as that generated field and, when parametrized, the branch key's fields, and never offer the live
+input. The model file is read when the inferencer is created, so a missing or unreadable file, like
+a mapping the model rejects, is reported inline while the draft, its tensors and state included,
+stays editable.
 
 A WASM processor form follows the same parametrization, input, filter, acknowledgement, state and
 relay rules, and the same resource, version and `FILE` choices for its guest module. `MAX FUEL` is a

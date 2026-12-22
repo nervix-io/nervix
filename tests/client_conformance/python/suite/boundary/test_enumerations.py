@@ -24,6 +24,7 @@ STABLE_VALUES: tuple[tuple[SupportsInt, int], ...] = (
     (nx.InspectionColumnScope.PARTITION, 1),
     (nx.InspectionColumnScope.BRANCH, 2),
     (nx.InspectionColumnScope.STATE, 3),
+    (nx.InspectionColumnScope.ORDERING_KEY, 4),
     (nx.InspectionStage.LIVE, 1),
     (nx.InspectionStage.STORED, 2),
     (nx.InspectionUnitKind.SINGLE, 1),

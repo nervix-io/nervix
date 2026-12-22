@@ -32,6 +32,7 @@ CREATE PARAMETRIZER chaos_keys_branch SCHEMA chaos_keys_branch_key TTL 1h MAX BR
 
 CREATE RELAY chaos_keys_incoming SCHEMA chaos_keys_record PARAMETRIZED BY chaos_keys_branch CAPACITY 64;
 CREATE RELAY chaos_keys_unique SCHEMA chaos_keys_record PARAMETRIZED BY chaos_keys_branch CAPACITY 64;
+CREATE RELAY chaos_keys_ordered SCHEMA chaos_keys_record PARAMETRIZED BY chaos_keys_branch CAPACITY 64;
 
 CREATE KAFKA CLIENT chaos_keys_source
   CONFIG {
@@ -79,6 +80,26 @@ CREATE KAFKA TOPIC EMITTER chaos_keys_output
   FROM chaos_keys_unique
   ATTACHED
   TO chaos_keys_destination TOPIC 'chaos_keys_output'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_keys_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE REORDERER chaos_keys_order
+  FROM chaos_keys_incoming
+  ATTACHED
+  BY SCHEMA chaos_evaluated_key
+  SET quotient = input.sequence / input.divisor
+  MAX TIME 1s
+  PARAMETRIZED BY chaos_keys_branch
+  TO chaos_keys_ordered
+    INHERIT ALL
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_keys_ordered_output
+  FROM chaos_keys_ordered
+  ATTACHED
+  TO chaos_keys_destination TOPIC 'chaos_keys_ordered_output'
     MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
     ENCODE USING chaos_keys_json
   INHERIT ALL

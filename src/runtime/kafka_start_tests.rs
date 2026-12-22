@@ -169,6 +169,29 @@ impl Fixture {
 
 #[nervix_primitives::test]
 async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
+    regroup_reinstalls_prepared_offsets(None).await;
+}
+
+/// The leader can commit what it observed of the topic behind the regroup, before this node
+/// installs either. The node then installs both at once, and the offsets it prepared are as good as
+/// they were: the observation moves none of them to another unit.
+#[nervix_primitives::test]
+async fn regroup_reinstalls_prepared_offsets_together_with_a_later_observation() {
+    regroup_reinstalls_prepared_offsets(Some(nervix_models::SourcePartitionObservation {
+        configuration: nervix_models::PartitionSourceFingerprint::from_digest([1; 32]),
+        partitions: Some(nervix_models::ExternalPartitionSet::Partitioned(
+            nonzero_ext::nonzero!(5u32),
+        )),
+        epoch: 1,
+    }))
+    .await;
+}
+
+/// Prepares the offsets of a unit that keeps its owner for a smaller layout, then installs that
+/// layout, together with what the leader `observed` behind it when it did.
+async fn regroup_reinstalls_prepared_offsets(
+    observed: Option<nervix_models::SourcePartitionObservation>,
+) {
     let fixture = Fixture::new(3).await;
     let runtime = &fixture.runtime;
     let source = &fixture.states[0];
@@ -226,8 +249,14 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
         .schedule
         .nodes
         .insert(scheduled_source.node.identity(), scheduled_source.node);
-    let revision = ExecutionRevision::from_scheduled(&desired)
-        .assured("the smaller layout has a complete execution plan");
+    if let Some(observed) = observed {
+        desired.schedule.partition_topology.sources.insert(
+            nervix_models::IngestorName::from(&unit_ref.entity.node.identifier),
+            observed,
+        );
+    }
+    let installed_revision = ExecutionRevision::from_scheduled(&desired)
+        .assured("the installed layout has a complete execution plan");
     // The fixture starts with a passive graph, so give the removed unit its live checkpoint task.
     let retired_writer = runtime
         .spawn_kafka_offset_snapshot_task(retired.persistence())
@@ -300,7 +329,7 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
     runtime
         .rebind_reassigned_nodes(
             &fixture.domain,
-            &revision,
+            &installed_revision,
             std::slice::from_ref(&unit_ref.entity.node),
             Some(node),
             &BTreeSet::new(),
@@ -308,6 +337,20 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
         )
         .await
         .assured("the remaining units can install the regrouped layout");
+    assert!(
+        runtime
+            .inner
+            .activated_runtime_state_handoffs
+            .contains_key(&unit_ref),
+        "the installed layout activates the offsets prepared for it"
+    );
+    assert!(
+        !runtime
+            .inner
+            .prepared_runtime_state_handoffs
+            .contains_key(&unit_ref),
+        "the activated offsets leave no preparation behind"
+    );
     let installed = runtime
         .inner
         .replicated_kafka_offset_states

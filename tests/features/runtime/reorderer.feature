@@ -33,9 +33,10 @@ Feature: Reorderer
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+        CREATE SCHEMA notification_order ( sequence I64 );
         CREATE REORDERER order_notifications
         FROM incoming_notifications
-        BY input.sequence
+        BY SCHEMA notification_order INHERIT sequence
         MAX TIME 10s
         PARAMETRIZED BY by_http_notifications
         TO ordered_notifications
@@ -115,9 +116,11 @@ Feature: Reorderer
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+        CREATE SCHEMA notification_order ( category STRING, priority I32 );
         CREATE REORDERER order_notifications
         FROM incoming_notifications
-        BY lower(trim(input.category)), abs(input.priority)
+        BY SCHEMA notification_order
+        SET category = lower(trim(input.category)), priority = abs(input.priority)
         MAX TIME 10s
         PARAMETRIZED BY by_http_notifications
         TO ordered_notifications
@@ -210,9 +213,10 @@ Feature: Reorderer
         PARAMETRIZED BY by_reorder_default
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+        CREATE SCHEMA notification_order ( sequence I64 );
         CREATE REORDERER order_notifications
         FROM incoming_notifications
-        BY input.sequence
+        BY SCHEMA notification_order INHERIT sequence
         MAX TIME 10s
         PARAMETRIZED BY by_reorder_default
         USING MATERIALIZED STATE default_preferences DEFAULT { tenant = "unknown", theme = "system", hint = "unset" }
@@ -274,9 +278,10 @@ Feature: Reorderer
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA event_order ( position I64 );
       CREATE REORDERER order_events
         FROM incoming_events
-        BY input.sequence / input.step
+        BY SCHEMA event_order SET position = input.sequence / input.step
         MAX TIME 10s
         PARAMETRIZED BY by_tenant
         TO ordered_events

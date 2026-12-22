@@ -320,14 +320,20 @@ pub enum IngestorError {
     /// report retains the typed cause.
     #[error("the source of the {connector} ingestor refused its poll")]
     Refused { connector: &'static str },
+    /// The outside system answered a poll, but the statement's arms read the answer's body to judge
+    /// it, and that body is larger than the ingestor reads or not in the format the statement
+    /// declares. The report retains the typed cause.
+    #[error("the {connector} ingestor cannot read the answer its arms judge")]
+    Unjudged { connector: &'static str },
 }
 
 impl IngestorError {
     pub fn outcome(&self) -> ConnectorOutcome {
         match self {
-            Self::Decode { .. } | Self::Oversized { .. } | Self::Refused { .. } => {
-                ConnectorOutcome::RecordRejection
-            }
+            Self::Decode { .. }
+            | Self::Oversized { .. }
+            | Self::Refused { .. }
+            | Self::Unjudged { .. } => ConnectorOutcome::RecordRejection,
             Self::Misconfigured { .. } => ConnectorOutcome::Misconfiguration,
             Self::Open { .. }
             | Self::Read { .. }
@@ -535,18 +541,21 @@ pub enum IngestorPollAnswer {
     Messages(Vec<IngestorPollMessage>),
     /// One message whose payload is still arriving, for a codec that reads it as it arrives.
     Arriving(ArrivingPollMessage),
-    /// An answer the outside system gave that refuses the poll for good, as the ingestor's
-    /// statement says of it. Polling again on schedule may be answered otherwise.
+    /// An answer that refuses the poll for good, as the ingestor's statement says of it, or that
+    /// the statement's arms cannot read. Polling again on schedule may be answered otherwise.
     Refused(RefusedPollAnswer),
 }
 
-/// A poll's answer the outside system refused for good: the host offers it to the ingestor's own
-/// error arms as an error of `class` carrying the answer's own `external_code`, with the answer's
-/// body as `error.payload` where the connector could keep it, and takes in nothing of it.
+/// A poll's answer that refuses the poll for good: the host offers it to the ingestor's own error
+/// arms as an error of `class` carrying the answer's own `external_code`, with the answer's body as
+/// `error.payload` where the connector could keep it, and takes in nothing of it.
 pub struct RefusedPollAnswer {
-    /// The class the statement gives the answer: `refused`, or `destination_limit`.
+    /// The class the statement gives the answer, `refused` or `destination_limit`; or, for an
+    /// answer whose body the statement's arms cannot read, `limit` for one larger than the ingestor
+    /// reads and `codec` for one not in the format the statement declares.
     pub class: nervix_models::RejectedErrorClass,
-    /// What the outside system answered, under an [`IngestorError::Refused`] context.
+    /// What the outside system answered, under an [`IngestorError::Refused`] context, or why its
+    /// answer cannot be read, under an [`IngestorError::Unjudged`] one.
     pub cause: Report<IngestorError>,
     /// The code the outside system answered with, such as an HTTP status.
     pub external_code: Option<nervix_models::ExternalErrorCode>,

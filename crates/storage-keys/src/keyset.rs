@@ -56,6 +56,16 @@ pub(crate) enum Material {
 }
 
 impl Material {
+    /// Whether two materials are the same allocation of available bytes, or the same class.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Available(bytes), Self::Available(other)) => Arc::ptr_eq(bytes, other),
+            (Self::Unavailable(class), Self::Unavailable(other)) => class == other,
+            (Self::Available(_), Self::Unavailable(_))
+            | (Self::Unavailable(_), Self::Available(_)) => false,
+        }
+    }
+
     /// Read one secret reference; a failure keeps only its class, which is what the set reports.
     async fn read(source: SecretSource) -> Self {
         match resolve(source).await {
@@ -64,6 +74,7 @@ impl Material {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn available(&self) -> Option<&Arc<SecretBytes<32>>> {
         match self {
             Self::Available(secret) => Some(secret),
@@ -86,6 +97,20 @@ enum Authority {
     Unavailable(Unavailability),
 }
 
+impl Authority {
+    /// Whether two sets' authorities hold the same secret allocation, or the same class.
+    fn same(authority: Option<&Self>, other: Option<&Self>) -> bool {
+        match (authority, other) {
+            (None, None) => true,
+            (Some(Self::Available(authority)), Some(Self::Available(other))) => {
+                Arc::ptr_eq(authority.secret(), other.secret())
+            }
+            (Some(Self::Unavailable(class)), Some(Self::Unavailable(other))) => class == other,
+            _ => false,
+        }
+    }
+}
+
 /// A document whose secrets have been read.
 pub struct Resolved {
     pub(crate) scope: Name,
@@ -103,11 +128,6 @@ impl Resolved {
     /// Read every secret the document references.
     pub async fn resolve(document: Document) -> Self {
         let files = document.secret_files().await;
-        Self::resolve_with_files(document, files).await
-    }
-
-    /// Resolve a document after its secret files have been collected by the loader.
-    pub(crate) async fn resolve_with_files(document: Document, files: BTreeSet<PathBuf>) -> Self {
         let metadata = match document.metadata {
             None => None,
             Some(source) => Some(Material::read(source).await),
@@ -135,6 +155,28 @@ impl Resolved {
         }
     }
 
+    /// The first secret, the metadata secret before every generation in key order, that could not
+    /// be read as a valid secret, and why.
+    #[must_use]
+    pub fn first_unavailable(&self) -> Option<(Subject, Unavailability)> {
+        if let Some(Material::Unavailable(class)) = &self.metadata {
+            return Some((Subject::Metadata, *class));
+        }
+        for (address, key) in &self.keys {
+            for (generation, material) in &key.generations {
+                if let Material::Unavailable(class) = material {
+                    let subject = Subject::Generation {
+                        kind: address.kind,
+                        name: address.name.clone(),
+                        generation: generation.clone(),
+                    };
+                    return Some((subject, *class));
+                }
+            }
+        }
+        None
+    }
+
     /// The secret files this document references.
     #[must_use]
     pub fn files(&self) -> &BTreeSet<PathBuf> {
@@ -154,18 +196,6 @@ pub enum Refusal {
         kind: KeyKind,
         name: Name,
         generation: Name,
-    },
-}
-
-/// What a replacement would make unavailable because its source is missing or denied.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Loss {
-    Source(Unavailability),
-    Metadata(Unavailability),
-    Generation {
-        address: KeyAddress,
-        generation: Name,
-        class: Unavailability,
     },
 }
 
@@ -198,6 +228,22 @@ struct AdoptedGeneration {
 struct AdoptedKey {
     active: Name,
     generations: BTreeMap<Name, AdoptedGeneration>,
+}
+
+impl AdoptedKey {
+    fn holds_the_same_as(&self, held: &Self) -> bool {
+        if self.active != held.active || self.generations.len() != held.generations.len() {
+            return false;
+        }
+        for ((generation, adopted), (held_generation, held_adopted)) in
+            self.generations.iter().zip(&held.generations)
+        {
+            if generation != held_generation || !adopted.material.same(&held_adopted.material) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 struct IdentityOwner {
@@ -343,38 +389,26 @@ impl KeySet {
         }
     }
 
-    /// What adopting `resolved` would make unavailable because a source is missing or denied.
+    /// Whether this set holds exactly what `current` holds, secret for secret, as a set adopted
+    /// in place of `current` from the same document and secrets does: adoption keeps the held
+    /// bytes of a secret that did not change, so an unchanged secret is the same allocation.
     #[must_use]
-    pub fn losses(&self, resolved: &Resolved) -> BTreeSet<Loss> {
-        let mut losses = BTreeSet::new();
-        if let (Some(Authority::Available(_)), Some(Material::Unavailable(class))) =
-            (&self.metadata, &resolved.metadata)
-            && class.is_absence()
-        {
-            losses.insert(Loss::Metadata(*class));
+    pub fn holds_the_same_as(&self, current: &Self) -> bool {
+        if self.scope != current.scope || self.files != current.files {
+            return false;
         }
-        for (address, key) in &resolved.keys {
-            let Some(held) = self.keys.get(address) else {
-                continue;
-            };
-            for (generation, material) in &key.generations {
-                let Material::Unavailable(class) = material else {
-                    continue;
-                };
-                let was_available = match held.generations.get(generation) {
-                    Some(held) => held.material.available().is_some(),
-                    None => false,
-                };
-                if was_available && class.is_absence() {
-                    losses.insert(Loss::Generation {
-                        address: address.clone(),
-                        generation: generation.clone(),
-                        class: *class,
-                    });
-                }
+        if !Authority::same(self.metadata.as_ref(), current.metadata.as_ref()) {
+            return false;
+        }
+        if self.keys.len() != current.keys.len() {
+            return false;
+        }
+        for ((address, key), (held_address, held)) in self.keys.iter().zip(&current.keys) {
+            if address != held_address || !key.holds_the_same_as(held) {
+                return false;
             }
         }
-        losses
+        true
     }
 
     /// The secret files the adopted document references.
@@ -573,14 +607,6 @@ impl KeySet {
 
 fn unavailable(subject: Subject, class: Unavailability) -> Report<KeyError> {
     Report::new(KeyError::Unavailable { subject, class })
-}
-
-impl Unavailability {
-    /// Whether the class means the source is gone rather than holding something invalid.
-    #[must_use]
-    pub fn is_absence(self) -> bool {
-        matches!(self, Self::SourceUnreachable | Self::AccessDenied)
-    }
 }
 
 /// What a node's key source currently provides.

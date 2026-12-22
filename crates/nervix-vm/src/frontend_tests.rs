@@ -914,3 +914,39 @@ fn state_table_scope_policy_lowers_three_scopes_and_rejects_disallowed_ones() {
         FrontendErrorKind::StateScopeOutsideStateTable,
     );
 }
+
+/// A reorderer's `pending` table reads its rows' ordering key in a scope of its own, beside a
+/// `state` column of the same name, and no other expression reads that scope.
+#[test]
+fn state_table_scope_policy_lowers_the_ordering_key_scope_apart_from_state() {
+    let lowered = lower_expression(
+        &expression("ordering_key.sequence < 3 AND state.sequence > 1"),
+        SemanticScopePolicy::state_table(false),
+    )
+    .expect("an ordering key condition must lower");
+    let Expr::Binary { left, right, .. } = &lowered.inner else {
+        panic!("the condition lowers to a conjunction: {lowered:?}");
+    };
+    let field_of = |expr: &SpannedExpr| match &expr.inner {
+        Expr::Binary { left, .. } => match &left.inner {
+            Expr::FieldRef(field) => (field.relay.clone(), field.field.clone()),
+            other => panic!("a comparison reads a field: {other:?}"),
+        },
+        other => panic!("each side compares a field: {other:?}"),
+    };
+    assert_eq!(
+        field_of(left),
+        ("ordering_key".to_string(), "sequence".to_string())
+    );
+    assert_eq!(
+        field_of(right),
+        ("state".to_string(), "sequence".to_string())
+    );
+    assert_frontend_error(
+        lower_expression(
+            &expression("ordering_key.sequence = 1"),
+            SemanticScopePolicy::read_only("input"),
+        ),
+        FrontendErrorKind::OrderingKeyScopeOutsideStateTable,
+    );
+}

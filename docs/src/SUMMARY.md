@@ -72,6 +72,7 @@
   - [Parametrization](./parametrization.md)
   - [Architecture Rules And The Debt Ratchet](./architecture-enforcement.md)
   - [Coverage Reports And The Complexity Gate](./coverage-reports.md)
+  - [Build And Test Parallelism](./build-and-test-parallelism.md)
   - [Errors And Diagnostics](./errors-and-diagnostics.md)
   - [Typed States And Validation Boundaries](./typed-states.md)
   - [Node Settings](./node-settings.md)

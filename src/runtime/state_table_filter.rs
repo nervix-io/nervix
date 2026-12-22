@@ -1,8 +1,9 @@
 //! Owner-side Arrow projection and VM predicate filtering for `SHOW … STATE <table> WHERE …`.
 //!
 //! Layer: data plane.
-//! - **Owns.** Lowering, validating and compiling three-scope (`partition`, `branch.`, `state.`)
-//!   state-table predicates, projecting only referenced columns from existing Arrow batches,
+//! - **Owns.** Lowering, validating and compiling state-table predicates over their scopes
+//!   (`partition`, `branch.`, `state.`, and a reorderer's `ordering_key.`), projecting only
+//!   referenced columns from existing Arrow batches,
 //!   charging projected filter batches against the node's bulk pool, and executing the VM
 //!   predicate behind the data-path semaphore.
 //! - **Depends on.** Structured expressions, Arrow schemas/arrays, branch keys, UDF execution,
@@ -18,7 +19,7 @@ use arrow_array::{Array, ArrayRef, UInt32Array};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{Executor, MemoryClass};
-use nervix_models::{Expression, SchemaField, Timestamp};
+use nervix_models::{Expression, ORDERING_KEY_SCOPE, SchemaField, Timestamp};
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
     CompileBinding, CompileError, CompileErrorCode, CompiledPredicate, ExecutionContext,
@@ -57,11 +58,24 @@ pub(crate) const STATE_TABLE_FILTER_CHUNK_ROWS: usize = 1024;
     )
 )]
 pub(crate) enum StateTableWhereError {
-    /// A `branch.<field>` or `state.<column>` reference named a field the table does not offer.
+    /// A `branch.<field>`, `state.<column>` or `ordering_key.<field>` reference named a field the
+    /// table does not offer.
     UnknownColumn { scope: &'static str, column: String },
     /// Any other lowering or VM compile error (unavailable scope on unparametrized node, type
     /// mismatch, out-of-range numeric literal, non-Boolean predicate, disallowed function, etc.).
     InvalidCondition { detail: String },
+}
+
+/// The columns a state table offers a `WHERE` condition, by the scope that names them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StateTableScopes<'a> {
+    /// Whether the table's node is parametrized, which offers `partition` and `branch.`.
+    pub(crate) parametrized: bool,
+    pub(crate) branch: &'a [SchemaField],
+    pub(crate) state: &'a [SchemaField],
+    /// The fields of a reorderer's ordering key, which its `pending` table offers as
+    /// `ordering_key.`; empty for every other table.
+    pub(crate) ordering_key: &'a [SchemaField],
 }
 
 /// Why executing a compiled state-table `WHERE` predicate over an owner's rows failed.
@@ -84,9 +98,20 @@ pub(crate) struct CompiledStateTableFilter {
     reads_partition: bool,
     branch_fields: Vec<SchemaField>,
     state_columns: Vec<usize>,
-    /// True when the condition reads no `state.*` column and uses no volatile function, so one
-    /// evaluation per branch decides every row of that branch.
+    /// The positions among the ordering key's fields of those the condition reads.
+    key_columns: Vec<usize>,
+    /// True when the condition reads no `state.*` or `ordering_key.*` column and uses no volatile
+    /// function, so one evaluation per branch decides every row of that branch.
     branch_only_invariant: bool,
+}
+
+/// The projected columns of one chunk a compiled condition reads, by scope, each in the order
+/// the filter lists the columns it reads: [`CompiledStateTableFilter::state_columns`] and
+/// [`CompiledStateTableFilter::key_columns`].
+pub(crate) struct ChunkColumns {
+    pub(crate) branch: Vec<TypedArray>,
+    pub(crate) state: Vec<TypedArray>,
+    pub(crate) ordering_key: Vec<TypedArray>,
 }
 
 impl CompiledStateTableFilter {
@@ -94,22 +119,22 @@ impl CompiledStateTableFilter {
     /// injector (used by the control plane before planning or contacting any owner).
     pub(crate) fn validate(
         where_clause: &Expression,
-        parametrized: bool,
-        branch_fields: &[SchemaField],
-        state_fields: &[SchemaField],
+        scopes: StateTableScopes<'_>,
         udf_signatures: UdfSignatures,
     ) -> Result<(), StateTableWhereError> {
-        let lowered =
-            match lower_expression(where_clause, SemanticScopePolicy::state_table(parametrized)) {
-                Ok(lowered) => lowered,
-                Err(error) => {
-                    return Err(StateTableWhereError::InvalidCondition {
-                        detail: error.current_context().kind.to_string(),
-                    });
-                }
-            };
-        check_referenced_columns(&lowered.inner, parametrized, branch_fields, state_fields)?;
-        let bindings = full_bindings(parametrized, branch_fields, state_fields);
+        let lowered = match lower_expression(
+            where_clause,
+            SemanticScopePolicy::state_table(scopes.parametrized),
+        ) {
+            Ok(lowered) => lowered,
+            Err(error) => {
+                return Err(StateTableWhereError::InvalidCondition {
+                    detail: error.current_context().kind.to_string(),
+                });
+            }
+        };
+        check_referenced_columns(&lowered.inner, scopes)?;
+        let bindings = full_bindings(scopes);
         let options = PredicateCompileOptions {
             udf_signatures,
             ..PredicateCompileOptions::default()
@@ -124,29 +149,37 @@ impl CompiledStateTableFilter {
     /// by the expression so unreferenced payload columns are never copied or charged for filtering.
     pub(crate) fn compile(
         where_clause: &Expression,
-        parametrized: bool,
-        branch_fields: &[SchemaField],
-        state_fields: &[SchemaField],
+        scopes: StateTableScopes<'_>,
         udfs: Option<&UdfExecutor>,
     ) -> error_stack::Result<Self, StateTableFilterError> {
-        let lowered =
-            lower_expression(where_clause, SemanticScopePolicy::state_table(parametrized))
-                .change_context(StateTableFilterError::Compile)?;
+        let lowered = lower_expression(
+            where_clause,
+            SemanticScopePolicy::state_table(scopes.parametrized),
+        )
+        .change_context(StateTableFilterError::Compile)?;
         let mut refs = ReferencedColumns::default();
         collect_referenced_columns(&lowered.inner, &mut refs);
 
         let mut projected_branch_fields = Vec::new();
-        for field in branch_fields {
+        for field in scopes.branch {
             if refs.branch.contains(field.name.as_str()) {
                 projected_branch_fields.push(field.clone());
             }
         }
         let mut state_columns = Vec::new();
         let mut projected_state_fields = Vec::new();
-        for (index, field) in state_fields.iter().enumerate() {
+        for (index, field) in scopes.state.iter().enumerate() {
             if refs.state.contains(field.name.as_str()) {
                 state_columns.push(index);
                 projected_state_fields.push(field.clone());
+            }
+        }
+        let mut key_columns = Vec::new();
+        let mut projected_key_fields = Vec::new();
+        for (index, field) in scopes.ordering_key.iter().enumerate() {
+            if refs.ordering_key.contains(field.name.as_str()) {
+                key_columns.push(index);
+                projected_key_fields.push(field.clone());
             }
         }
 
@@ -165,9 +198,17 @@ impl CompiledStateTableFilter {
             let (schema, sensitivity) = arrow_schema_and_sensitivity(&projected_branch_fields);
             bindings.push(CompileBinding::readonly("branch", schema).with_sensitivity(sensitivity));
         }
-        if !projected_state_fields.is_empty() || bindings.is_empty() {
+        if !projected_state_fields.is_empty()
+            || (bindings.is_empty() && projected_key_fields.is_empty())
+        {
             let (schema, sensitivity) = arrow_schema_and_sensitivity(&projected_state_fields);
             bindings.push(CompileBinding::readonly("state", schema).with_sensitivity(sensitivity));
+        }
+        if !projected_key_fields.is_empty() {
+            let (schema, sensitivity) = arrow_schema_and_sensitivity(&projected_key_fields);
+            bindings.push(
+                CompileBinding::readonly(ORDERING_KEY_SCOPE, schema).with_sensitivity(sensitivity),
+            );
         }
 
         let mut options = PredicateCompileOptions::default();
@@ -182,19 +223,25 @@ impl CompiledStateTableFilter {
         let immutable = expr_semantics(&lowered)
             .is_some_and(|semantics| semantics.volatility == Volatility::Immutable)
             && !contains_volatile_udf(&lowered.inner, udfs);
-        let branch_only_invariant = state_columns.is_empty() && immutable;
+        let branch_only_invariant = state_columns.is_empty() && key_columns.is_empty() && immutable;
 
         Ok(Self {
             predicate,
             reads_partition: refs.partition,
             branch_fields: projected_branch_fields,
             state_columns,
+            key_columns,
             branch_only_invariant,
         })
     }
 
     pub(crate) fn state_columns(&self) -> &[usize] {
         &self.state_columns
+    }
+
+    /// The positions among the ordering key's fields of those the condition reads.
+    pub(crate) fn key_columns(&self) -> &[usize] {
+        &self.key_columns
     }
 
     pub(crate) fn is_branch_only_invariant(&self) -> bool {
@@ -209,10 +256,20 @@ impl CompiledStateTableFilter {
         branch: Option<&BranchKey>,
         now: Timestamp,
     ) -> error_stack::Result<bool, StateTableFilterError> {
-        debug_assert!(self.state_columns.is_empty());
+        debug_assert!(self.state_columns.is_empty() && self.key_columns.is_empty());
         let branch_arrays = self.project_single_branch_columns(branch, 1)?;
         let matched = self
-            .evaluate_chunk(executor, partition, branch_arrays, Vec::new(), 1, now)
+            .evaluate_chunk(
+                executor,
+                partition,
+                ChunkColumns {
+                    branch: branch_arrays,
+                    state: Vec::new(),
+                    ordering_key: Vec::new(),
+                },
+                1,
+                now,
+            )
             .await?;
         Ok(!matched.is_empty())
     }
@@ -271,24 +328,29 @@ impl CompiledStateTableFilter {
         &self,
         executor: &Executor,
         partition: u32,
-        branch_columns: Vec<TypedArray>,
-        state_columns: Vec<TypedArray>,
+        chunk: ChunkColumns,
         row_count: usize,
         now: Timestamp,
     ) -> error_stack::Result<Vec<usize>, StateTableFilterError> {
         if row_count == 0 {
             return Ok(Vec::new());
         }
+        let ChunkColumns {
+            branch,
+            state,
+            ordering_key,
+        } = chunk;
         let mut columns = Vec::with_capacity(
-            usize::from(self.reads_partition) + branch_columns.len() + state_columns.len(),
+            usize::from(self.reads_partition) + branch.len() + state.len() + ordering_key.len(),
         );
         if self.reads_partition {
             columns.push(TypedArray::UInt32(UInt32Array::from_value(
                 partition, row_count,
             )));
         }
-        columns.extend(branch_columns);
-        columns.extend(state_columns);
+        columns.extend(branch);
+        columns.extend(state);
+        columns.extend(ordering_key);
 
         let batch = TypedBatch::try_new_with_row_count(
             self.predicate.input_schema().clone(),
@@ -395,6 +457,7 @@ struct ReferencedColumns {
     partition: bool,
     branch: ahash::HashSet<String>,
     state: ahash::HashSet<String>,
+    ordering_key: ahash::HashSet<String>,
 }
 
 fn collect_referenced_columns(expr: &Expr, out: &mut ReferencedColumns) {
@@ -406,6 +469,9 @@ fn collect_referenced_columns(expr: &Expr, out: &mut ReferencedColumns) {
             }
             "state" => {
                 out.state.insert(field.field.clone());
+            }
+            ORDERING_KEY_SCOPE => {
+                out.ordering_key.insert(field.field.clone());
             }
             _ => {}
         },
@@ -456,13 +522,11 @@ fn collect_referenced_columns(expr: &Expr, out: &mut ReferencedColumns) {
 fn check_referenced_field(
     scope: &str,
     column: &str,
-    parametrized: bool,
-    branch_fields: &[SchemaField],
-    state_fields: &[SchemaField],
+    scopes: StateTableScopes<'_>,
 ) -> Result<(), StateTableWhereError> {
     match scope {
         "partition" => {
-            if !parametrized {
+            if !scopes.parametrized {
                 return Err(StateTableWhereError::InvalidCondition {
                     detail: "partition is unavailable on an unparametrized node".to_string(),
                 });
@@ -470,67 +534,60 @@ fn check_referenced_field(
             Ok(())
         }
         "branch" => {
-            if !parametrized {
+            if !scopes.parametrized {
                 return Err(StateTableWhereError::InvalidCondition {
                     detail: "branch is unavailable on an unparametrized node".to_string(),
                 });
             }
-            if branch_fields
-                .iter()
-                .any(|declared| declared.name.as_str() == column)
-            {
-                Ok(())
-            } else {
-                Err(StateTableWhereError::UnknownColumn {
-                    scope: "branch",
-                    column: column.to_string(),
-                })
-            }
+            declared_column("branch", column, scopes.branch)
         }
-        "state" => {
-            if state_fields
-                .iter()
-                .any(|declared| declared.name.as_str() == column)
-            {
-                Ok(())
-            } else {
-                Err(StateTableWhereError::UnknownColumn {
-                    scope: "state",
-                    column: column.to_string(),
-                })
-            }
-        }
+        "state" => declared_column("state", column, scopes.state),
+        ORDERING_KEY_SCOPE => declared_column(ORDERING_KEY_SCOPE, column, scopes.ordering_key),
         other => Err(StateTableWhereError::InvalidCondition {
             detail: format!("unavailable scope '{other}' in state table condition"),
         }),
     }
 }
 
+/// Whether `fields`, the columns of `scope`, declare `column`. It scans the declared columns of
+/// one table once for each column a statement's condition names, while the statement is checked,
+/// never for a row.
+fn declared_column(
+    scope: &'static str,
+    column: &str,
+    fields: &[SchemaField],
+) -> Result<(), StateTableWhereError> {
+    if fields
+        .iter()
+        .any(|declared| declared.name.as_str() == column)
+    {
+        return Ok(());
+    }
+    Err(StateTableWhereError::UnknownColumn {
+        scope,
+        column: column.to_string(),
+    })
+}
+
 fn check_referenced_columns(
     expr: &Expr,
-    parametrized: bool,
-    branch_fields: &[SchemaField],
-    state_fields: &[SchemaField],
+    scopes: StateTableScopes<'_>,
 ) -> Result<(), StateTableWhereError> {
     match expr {
-        Expr::FieldRef(field) => check_referenced_field(
-            field.relay.as_str(),
-            field.field.as_str(),
-            parametrized,
-            branch_fields,
-            state_fields,
-        ),
+        Expr::FieldRef(field) => {
+            check_referenced_field(field.relay.as_str(), field.field.as_str(), scopes)
+        }
         Expr::Literal(_) | Expr::InternalFieldRef(_) => Ok(()),
         Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
-            check_referenced_columns(&expr.inner, parametrized, branch_fields, state_fields)
+            check_referenced_columns(&expr.inner, scopes)
         }
         Expr::Binary { left, right, .. } => {
-            check_referenced_columns(&left.inner, parametrized, branch_fields, state_fields)?;
-            check_referenced_columns(&right.inner, parametrized, branch_fields, state_fields)
+            check_referenced_columns(&left.inner, scopes)?;
+            check_referenced_columns(&right.inner, scopes)
         }
         Expr::Call { args, .. } => {
             for arg in args {
-                check_referenced_columns(&arg.inner, parametrized, branch_fields, state_fields)?;
+                check_referenced_columns(&arg.inner, scopes)?;
             }
             Ok(())
         }
@@ -540,67 +597,36 @@ fn check_referenced_columns(
             else_result,
         } => {
             if let Some(operand) = operand {
-                check_referenced_columns(
-                    &operand.inner,
-                    parametrized,
-                    branch_fields,
-                    state_fields,
-                )?;
+                check_referenced_columns(&operand.inner, scopes)?;
             }
             for branch in branches {
-                check_referenced_columns(
-                    &branch.when.inner,
-                    parametrized,
-                    branch_fields,
-                    state_fields,
-                )?;
-                check_referenced_columns(
-                    &branch.result.inner,
-                    parametrized,
-                    branch_fields,
-                    state_fields,
-                )?;
+                check_referenced_columns(&branch.when.inner, scopes)?;
+                check_referenced_columns(&branch.result.inner, scopes)?;
             }
             if let Some(else_result) = else_result {
-                check_referenced_columns(
-                    &else_result.inner,
-                    parametrized,
-                    branch_fields,
-                    state_fields,
-                )?;
+                check_referenced_columns(&else_result.inner, scopes)?;
             }
             Ok(())
         }
         Expr::Membership { operand, set } => {
-            check_referenced_columns(&operand.inner, parametrized, branch_fields, state_fields)?;
+            check_referenced_columns(&operand.inner, scopes)?;
             for element in set {
-                check_referenced_columns(
-                    &element.inner,
-                    parametrized,
-                    branch_fields,
-                    state_fields,
-                )?;
+                check_referenced_columns(&element.inner, scopes)?;
             }
             Ok(())
         }
         Expr::Between { operand, low, high } => {
-            check_referenced_columns(&operand.inner, parametrized, branch_fields, state_fields)?;
-            check_referenced_columns(&low.inner, parametrized, branch_fields, state_fields)?;
-            check_referenced_columns(&high.inner, parametrized, branch_fields, state_fields)
+            check_referenced_columns(&operand.inner, scopes)?;
+            check_referenced_columns(&low.inner, scopes)?;
+            check_referenced_columns(&high.inner, scopes)
         }
-        Expr::Json { document, .. } => {
-            check_referenced_columns(&document.inner, parametrized, branch_fields, state_fields)
-        }
+        Expr::Json { document, .. } => check_referenced_columns(&document.inner, scopes),
     }
 }
 
-fn full_bindings(
-    parametrized: bool,
-    branch_fields: &[SchemaField],
-    state_fields: &[SchemaField],
-) -> Vec<CompileBinding> {
+fn full_bindings(scopes: StateTableScopes<'_>) -> Vec<CompileBinding> {
     let mut bindings = Vec::new();
-    if parametrized {
+    if scopes.parametrized {
         bindings.push(CompileBinding::readonly(
             "partition",
             StdArc::new(ArrowSchema::new(vec![ArrowField::new(
@@ -609,14 +635,21 @@ fn full_bindings(
                 false,
             )])),
         ));
-        let (branch_schema, branch_sensitivity) = arrow_schema_and_sensitivity(branch_fields);
+        let (branch_schema, branch_sensitivity) = arrow_schema_and_sensitivity(scopes.branch);
         bindings.push(
             CompileBinding::readonly("branch", branch_schema).with_sensitivity(branch_sensitivity),
         );
     }
-    let (state_schema, state_sensitivity) = arrow_schema_and_sensitivity(state_fields);
+    let (state_schema, state_sensitivity) = arrow_schema_and_sensitivity(scopes.state);
     bindings
         .push(CompileBinding::readonly("state", state_schema).with_sensitivity(state_sensitivity));
+    if !scopes.ordering_key.is_empty() {
+        let (key_schema, key_sensitivity) = arrow_schema_and_sensitivity(scopes.ordering_key);
+        bindings.push(
+            CompileBinding::readonly(ORDERING_KEY_SCOPE, key_schema)
+                .with_sensitivity(key_sensitivity),
+        );
+    }
     bindings
 }
 
@@ -719,6 +752,20 @@ mod tests {
         }
     }
 
+    /// A table's scopes without an ordering key.
+    fn scopes<'a>(
+        parametrized: bool,
+        branch: &'a [SchemaField],
+        state: &'a [SchemaField],
+    ) -> StateTableScopes<'a> {
+        StateTableScopes {
+            parametrized,
+            branch,
+            state,
+            ordering_key: &[],
+        }
+    }
+
     fn bare(name: &str) -> Expression {
         Expression::Field(FieldReference::bare(
             FieldName::parse(name).assured("valid field name"),
@@ -794,9 +841,7 @@ mod tests {
         assert!(
             CompiledStateTableFilter::validate(
                 &valid_all,
-                true,
-                &branch_fields,
-                &state_fields,
+                scopes(true, &branch_fields, &state_fields),
                 UdfSignatures::default(),
             )
             .is_ok()
@@ -806,9 +851,7 @@ mod tests {
         assert!(matches!(
             CompiledStateTableFilter::validate(
                 &eq(bare("partition"), int(-1)),
-                true,
-                &branch_fields,
-                &state_fields,
+                scopes(true, &branch_fields, &state_fields),
                 UdfSignatures::default(),
             ),
             Err(StateTableWhereError::InvalidCondition { .. })
@@ -816,9 +859,7 @@ mod tests {
         assert!(matches!(
             CompiledStateTableFilter::validate(
                 &eq(scoped(FieldScope::State, "count"), int(300)),
-                true,
-                &branch_fields,
-                &state_fields,
+                scopes(true, &branch_fields, &state_fields),
                 UdfSignatures::default(),
             ),
             Err(StateTableWhereError::InvalidCondition { .. })
@@ -828,9 +869,7 @@ mod tests {
         assert_eq!(
             CompiledStateTableFilter::validate(
                 &eq(scoped(FieldScope::Branch, "missing"), text("x")),
-                true,
-                &branch_fields,
-                &state_fields,
+                scopes(true, &branch_fields, &state_fields),
                 UdfSignatures::default(),
             ),
             Err(StateTableWhereError::UnknownColumn {
@@ -841,9 +880,7 @@ mod tests {
         assert_eq!(
             CompiledStateTableFilter::validate(
                 &eq(scoped(FieldScope::State, "missing"), int(1)),
-                true,
-                &branch_fields,
-                &state_fields,
+                scopes(true, &branch_fields, &state_fields),
                 UdfSignatures::default(),
             ),
             Err(StateTableWhereError::UnknownColumn {
@@ -856,9 +893,7 @@ mod tests {
         assert!(
             CompiledStateTableFilter::validate(
                 &eq(scoped(FieldScope::State, "value"), int(5)),
-                false,
-                &[],
-                &state_fields,
+                scopes(false, &[], &state_fields),
                 UdfSignatures::default(),
             )
             .is_ok()
@@ -866,9 +901,7 @@ mod tests {
         assert!(matches!(
             CompiledStateTableFilter::validate(
                 &eq(bare("partition"), int(0)),
-                false,
-                &[],
-                &state_fields,
+                scopes(false, &[], &state_fields),
                 UdfSignatures::default(),
             ),
             Err(StateTableWhereError::InvalidCondition { .. })
@@ -876,9 +909,7 @@ mod tests {
         assert!(matches!(
             CompiledStateTableFilter::validate(
                 &eq(scoped(FieldScope::Branch, "tenant"), text("acme")),
-                false,
-                &[],
-                &state_fields,
+                scopes(false, &[], &state_fields),
                 UdfSignatures::default(),
             ),
             Err(StateTableWhereError::InvalidCondition { .. })
@@ -892,9 +923,7 @@ mod tests {
                     scoped(FieldScope::State, "value"),
                     int(1),
                 ),
-                true,
-                &branch_fields,
-                &state_fields,
+                scopes(true, &branch_fields, &state_fields),
                 UdfSignatures::default(),
             ),
             Err(StateTableWhereError::InvalidCondition { .. })
@@ -918,9 +947,7 @@ mod tests {
         ]);
         let branch_only = CompiledStateTableFilter::compile(
             &branch_only_expr,
-            true,
-            &branch_fields,
-            &state_fields,
+            scopes(true, &branch_fields, &state_fields),
             None,
         )
         .assured("branch-only predicate compiles");
@@ -941,9 +968,7 @@ mod tests {
         ]);
         let combined = CompiledStateTableFilter::compile(
             &combined_expr,
-            true,
-            &branch_fields,
-            &state_fields,
+            scopes(true, &branch_fields, &state_fields),
             None,
         )
         .assured("combined predicate compiles");
@@ -1056,11 +1081,93 @@ mod tests {
             let state_col = project_runtime_rows_column(&[&r0, &r1, &r2, &r3], 0)
                 .assured("interleaved state column");
             let matched = combined
-                .evaluate_chunk(&executor, 2, branch_cols, vec![state_col], 4, now)
+                .evaluate_chunk(
+                    &executor,
+                    2,
+                    ChunkColumns {
+                        branch: branch_cols,
+                        state: vec![state_col],
+                        ordering_key: Vec::new(),
+                    },
+                    4,
+                    now,
+                )
                 .await
                 .assured("combined evaluation");
             // r0: beta but value=10 (<20); r1: alpha; r2: beta & value=30; r3: beta & value=40.
             assert_eq!(matched, vec![2, 3]);
+        });
+    }
+
+    /// A reorderer's `pending` table offers its rows' ordering key as a scope of its own: a
+    /// condition reads a key field beside a `state` column of the same name, a table without a key
+    /// refuses the scope's column as unknown, and evaluation reads the key's arrays apart from the
+    /// row's.
+    #[test]
+    fn the_ordering_key_scope_reads_key_fields_apart_from_state_columns() {
+        let state_fields = vec![field("sequence", ParseAsType::I64, false)];
+        let key_fields = vec![field("sequence", ParseAsType::I64, false)];
+        let keyed = StateTableScopes {
+            parametrized: false,
+            branch: &[],
+            state: &state_fields,
+            ordering_key: &key_fields,
+        };
+        let condition = and_all([
+            bin(
+                BinaryOperator::LessThan,
+                scoped(FieldScope::OrderingKey, "sequence"),
+                int(3),
+            ),
+            bin(
+                BinaryOperator::GreaterThan,
+                scoped(FieldScope::State, "sequence"),
+                int(10),
+            ),
+        ]);
+        assert!(
+            CompiledStateTableFilter::validate(&condition, keyed, UdfSignatures::default()).is_ok()
+        );
+        assert_eq!(
+            CompiledStateTableFilter::validate(
+                &condition,
+                scopes(false, &[], &state_fields),
+                UdfSignatures::default(),
+            ),
+            Err(StateTableWhereError::UnknownColumn {
+                scope: ORDERING_KEY_SCOPE,
+                column: "sequence".to_string(),
+            })
+        );
+        let filter = CompiledStateTableFilter::compile(&condition, keyed, None)
+            .assured("an ordering key condition compiles");
+        assert_eq!(filter.state_columns(), &[0]);
+        assert_eq!(filter.key_columns(), &[0]);
+        assert!(!filter.is_branch_only_invariant());
+
+        let rt = nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("test runtime");
+        rt.block_on(async {
+            let executor = Executor::default();
+            // Row 0 holds input 20 under key 1, row 1 input 5 under key 2, row 2 input 30 under
+            // key 7: only row 0 reads below 3 in its key and above 10 in its own field.
+            let matched = filter
+                .evaluate_chunk(
+                    &executor,
+                    0,
+                    ChunkColumns {
+                        branch: Vec::new(),
+                        state: vec![TypedArray::Int64(Int64Array::from(vec![20, 5, 30]))],
+                        ordering_key: vec![TypedArray::Int64(Int64Array::from(vec![1, 2, 7]))],
+                    },
+                    3,
+                    Timestamp::from_unix_nanos(1),
+                )
+                .await
+                .assured("the ordering key condition evaluates");
+            assert_eq!(matched, vec![0]);
         });
     }
 }

@@ -14,7 +14,7 @@
 use arrow_buffer::BooleanBuffer;
 use nervix_primitives::time::uuid_v7;
 
-use super::{vm_compile::RuntimeVmCompileError, *};
+use super::{emitter_retry::GivenUpStagedRows, vm_compile::RuntimeVmCompileError, *};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum MessageErrorHandlingError {
@@ -532,13 +532,13 @@ impl Runtime {
         &self,
         domain: &DomainName,
         node: &NodeRef,
-        acks: &[nervix_connector::EmitterRecordAcknowledgements],
+        staged: &[GivenUpStagedRows],
         class: MessageErrorClass,
         error: &Report<C>,
     ) {
         let report = self.report_batch_failure(domain, node, class, error);
-        for ack in acks {
-            ack.reject(report.clone());
+        for rows in staged {
+            rows.reject(report.clone());
         }
     }
 
@@ -639,6 +639,54 @@ impl Runtime {
         );
         for ack in acks {
             ack.no_ack(report.clone());
+        }
+    }
+
+    /// Offers every error a plan recorded, one for each row a program of the node itself rejected,
+    /// to the node's own arms, for a node a drop can destroy while one of them waits.
+    ///
+    /// Once `node_drop` is requested no further error is offered: the row an arm still held and
+    /// every row behind it are released as done, each counted once.
+    pub(in crate::runtime) async fn handle_planned_message_errors_until_dropped(
+        &self,
+        routing: &DomainRoutingSnapshot,
+        domain: &DomainName,
+        node: NodeRef,
+        errors: Vec<PlannedMessageError>,
+        node_drop: &mut NodeDrop,
+    ) {
+        let mut errors = errors.into_iter();
+        while let Some(error) = errors.next() {
+            nervix_primitives::task::consume_budget().await;
+            if node_drop.is_requested() {
+                node_drop.release_shares([&error.message.acks]);
+                node_drop.release_planned_errors(errors);
+                return;
+            }
+            let outcome = self
+                .handle_structured_message_error_until_dropped(
+                    MessageErrorHandling {
+                        routing: Some(routing),
+                        domain,
+                        node_kind: node.kind,
+                        node: &node.identifier,
+                        arms: Some(ErrorArmsSite::Node),
+                        message: error.message,
+                        error: error.error,
+                        partial_output: error.partial_output,
+                        materialized_state: error.materialized_state,
+                        ingest_metadata: None,
+                        execution_now: error.execution_now,
+                    },
+                    node_drop.requested(),
+                )
+                .await;
+            if outcome == MessageErrorOutcome::Dropped {
+                // The handling released its row's shares itself.
+                node_drop.count_released(1);
+                node_drop.release_planned_errors(errors);
+                return;
+            }
         }
     }
 
@@ -882,7 +930,10 @@ mod tests {
         runtime.handle_batch_failure_for_staged_acks(
             &domain,
             &node,
-            &[nervix_connector::EmitterRecordAcknowledgements::new(staged)],
+            &[GivenUpStagedRows::new(
+                nervix_connector::EmitterRecordAcknowledgements::new(staged),
+                1,
+            )],
             MessageErrorClass::UNAVAILABLE,
             &failure,
         );

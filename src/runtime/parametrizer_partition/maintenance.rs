@@ -167,6 +167,9 @@ impl Runtime {
                 return;
             }
         };
+        // The offers of the registry as branches are created end with this task, so whatever stops
+        // or replaces the maintenance ends them too.
+        let offers = self.start_partition_lifecycle_offers(service);
         #[cfg_attr(
             nervix_lint,
             nervix::context(
@@ -176,6 +179,7 @@ impl Runtime {
             )
         )]
         let task = nervix_primitives::task::spawn(async move {
+            let _offers = offers;
             let mut node_save = runtime.inner.node_save.subscribe();
             let mut next_expiration_scan = Instant::now() + scan_interval;
             let mut next_snapshot = Instant::now() + snapshot_interval;

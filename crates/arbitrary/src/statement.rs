@@ -344,9 +344,6 @@ impl Arbitrary<'_> {
             nervix_models::ClusterParameterChange::OwnershipHandoffPollInterval(
                 std::time::Duration::from_millis(self.entropy.between(1..=1000)),
             ),
-            nervix_models::ClusterParameterChange::DomainDrainPollInterval(
-                std::time::Duration::from_millis(self.entropy.between(1..=1000)),
-            ),
             nervix_models::ClusterParameterChange::RuntimeReadinessPropagationBound(
                 std::time::Duration::from_millis(self.entropy.between(1..=1000)),
             ),
@@ -649,7 +646,7 @@ impl Arbitrary<'_> {
             StatementVariant::AlterReorderer => {
                 let operations = self.operations(|arbitrary| match arbitrary.entropy.byte() % 3 {
                     0 => AlterReordererOperation::SetOrderBy {
-                        expressions: arbitrary.key_expression_list(),
+                        key: arbitrary.processor_key(),
                     },
                     1 => AlterReordererOperation::SetMaxTime {
                         max_time: arbitrary.duration(),
@@ -1053,10 +1050,10 @@ impl Arbitrary<'_> {
         Option<nervix_models::StateInspectionPageRequest>,
         InspectionFormat,
     ) {
-        let offered = nervix_models::ProcessorStateSection::offered_tables(kind, 2);
+        let offered = nervix_models::fixed_state_tables(kind);
         let table = if !offered.is_empty() && self.entropy.flag() {
             let pick = usize::from(self.entropy.byte()) % offered.len();
-            FieldName::parse(&offered[pick]).assured("offered state table names are valid")
+            FieldName::parse(offered[pick]).assured("offered state table names are valid")
         } else {
             let candidate: FieldName = self.name();
             if ["for", "where", "limit", "after", "format"]
@@ -1085,9 +1082,10 @@ impl Arbitrary<'_> {
         (table, where_clause, page, format)
     }
 
-    /// A condition over the three state-table scopes (`partition`, `branch.`, `state.`).
+    /// A condition over the state-table scopes (`partition`, `branch.`, `state.` and a reorderer's
+    /// `ordering_key.`).
     fn state_table_condition(&mut self) -> Expression {
-        match self.entropy.byte() % 4 {
+        match self.entropy.byte() % 5 {
             0 => Expression::Binary {
                 operator: BinaryOperator::Equal,
                 left: Box::new(Expression::Field(FieldReference::bare(
@@ -1111,6 +1109,16 @@ impl Arbitrary<'_> {
                 operator: BinaryOperator::GreaterThan,
                 left: Box::new(Expression::Field(FieldReference::scoped(
                     FieldScope::State,
+                    self.expression_name(),
+                ))),
+                right: Box::new(Expression::Literal(Literal::I64(i64::from(
+                    self.entropy.byte(),
+                )))),
+            },
+            3 => Expression::Binary {
+                operator: BinaryOperator::LessThan,
+                left: Box::new(Expression::Field(FieldReference::scoped(
+                    FieldScope::OrderingKey,
                     self.expression_name(),
                 ))),
                 right: Box::new(Expression::Literal(Literal::I64(i64::from(
@@ -1330,17 +1338,6 @@ impl Arbitrary<'_> {
             2 => SubscriptionLiteral::Duration(self.duration_literal()),
             _ => SubscriptionLiteral::Bool(self.entropy.flag()),
         }
-    }
-
-    fn key_expression_list(&mut self) -> Vec<nervix_models::Expression> {
-        let count = self
-            .entropy
-            .positive_count(NonZeroUsize::new(ITEMS).assured("a key holds an expression"));
-        let mut expressions = Vec::with_capacity(count);
-        for _ in 0..count {
-            expressions.push(self.expression());
-        }
-        expressions
     }
 
     fn alter_schema_operation(&mut self) -> AlterSchemaOperation {

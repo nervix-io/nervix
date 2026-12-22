@@ -274,7 +274,12 @@ fn http_emitter_completion_follows_clause_order() {
     let head = format!("{prefix}METHOD 'POST' PATH '/events' ");
     assert_eq!(
         suggest_create_emitter(&head, head.len()),
-        vec!["HEADERS", "ON RESPONSE"]
+        vec!["HEADERS", "ON RESPONSE", "RESPONSE FORMAT"]
+    );
+    let reading = format!("{head}RESPONSE FORMAT JSON ");
+    assert_eq!(
+        suggest_create_emitter(&reading, reading.len()),
+        vec!["MAX RESPONSE SIZE"]
     );
     let head = format!("{head}ON RESPONSE ANY RETRY ");
     assert_eq!(suggest_create_emitter(&head, head.len()), vec!["MODE"]);

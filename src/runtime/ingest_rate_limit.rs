@@ -411,11 +411,11 @@ impl UnitAllowance {
                     side_inputs: &side_inputs,
                     ingest_metadata: Some(&metadata),
                 },
-                (0..rows).map(|_| AckSet::empty()).collect(),
+                &[],
                 None,
             )
             .await
-            .map_err(|failure| failure.error.change_context(AllowanceError::RunMeasure))?;
+            .change_context(AllowanceError::RunMeasure)?;
             if executed.selected_rows.len() != rows || executed.batch.row_count() != rows {
                 return Err(Report::new(AllowanceError::MeasureRows {
                     produced: executed.batch.row_count(),

@@ -37,6 +37,43 @@ impl PublishedBranchState {
         }
     }
 
+    /// Signals the first change of the branch's live state after each publication, and every
+    /// publication.
+    pub(super) fn changed(&self) -> &Notify {
+        match self {
+            Self::Deduplicator(state) => state.generations.changed(),
+            Self::Inferencer(state) => state.generations.changed(),
+            Self::WindowProcessor(state) => state.generations.changed(),
+        }
+    }
+
+    /// Whether the branch task changed its live state after its last publication.
+    pub(super) fn is_live_dirty(&self) -> bool {
+        match self {
+            Self::Deduplicator(state) => state.generations.is_live_dirty(),
+            Self::Inferencer(state) => state.generations.is_live_dirty(),
+            Self::WindowProcessor(state) => state.generations.is_live_dirty(),
+        }
+    }
+
+    /// Whether the branch published a generation it has not saved yet.
+    pub(super) fn holds_unsaved_publication(&self) -> bool {
+        match self {
+            Self::Deduplicator(state) => state.generations.holds_unsaved_publication(),
+            Self::Inferencer(state) => state.generations.holds_unsaved_publication(),
+            Self::WindowProcessor(state) => state.generations.holds_unsaved_publication(),
+        }
+    }
+
+    /// The revision of the generation the branch published last.
+    pub(super) fn published_revision(&self) -> u64 {
+        match self {
+            Self::Deduplicator(state) => state.generations.load().revision,
+            Self::Inferencer(state) => state.generations.load().revision,
+            Self::WindowProcessor(state) => state.generations.load().revision,
+        }
+    }
+
     /// Publish that nothing of the branch is left, unless the last publication already says so, and
     /// return whether it had to.
     pub(super) fn withdraw(&self) -> bool {

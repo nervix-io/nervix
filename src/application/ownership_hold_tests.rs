@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** Coverage of which leadership may keep a hold of a recorded move here, of a release
 //!   that waits for its settled revision and for the committed placement, of the move's record that
-//!   ends a hold whichever leader wrote the end, and of a dropped gate of a move that leaves its
-//!   holds to that record.
+//!   ends a hold whichever leader wrote the end, of a dropped gate of a move that leaves its holds
+//!   to that record, and of the end of the leadership a move is coordinated under.
 //! - **Depends on.** The hold's control plane, consensus for the move's record, the entity gate of
 //!   a running domain and the server test fixture.
 //! - **Must not know.** Connector implementations or how a move's state travels.
@@ -38,7 +38,10 @@ use super::super::{
     subscription::SessionSubscriptions,
     test_fixtures::{TestService, build_test_service, named, test_execution_reference},
 };
-use crate::{registry::Registry, runtime::EntityGateLease};
+use crate::{
+    registry::{RecordCarriers, Registry},
+    runtime::EntityGateLease,
+};
 
 /// How long a test waits for a step the service takes on its own, on a loaded machine.
 const SERVICE_STEP: Duration = Duration::from_secs(60);
@@ -480,22 +483,57 @@ async fn only_the_leading_leadership_engages_and_takes_up_the_hold_of_a_recorded
         deadline_millis: 60_000,
         reason: "a recorded move of a leadership that is over".to_string(),
     };
-    let lease = || EntityGateLease {
-        deadline: Instant::now() + SERVICE_STEP,
+    let lease = |lasting: Duration| EntityGateLease {
+        deadline: Instant::now() + lasting,
         reason: "a recorded move of a leadership that is over",
     };
+    // A step of a leadership this node knows to be over is refused at once.
     let refused = fixture
         .service
-        .engage_requested_entity_gate(&request, lease())
+        .engage_requested_entity_gate(&request, lease(STILL_WAITING))
         .await
         .expect_err("a leadership that is over runs no recorded move");
+    assert!(
+        refused
+            .to_string()
+            .contains("comes from a leadership this node knows to be over"),
+        "{refused}"
+    );
+    assert!(!fixture.is_held(&GateOperation::Move(earlier.clone())));
+
+    // A later leadership may lead without this node having learned of it, so its step waits for
+    // as long as the hold could last. It is refused then, and nothing was held meanwhile.
+    let later = MoveStep {
+        leader: elsewhere.clone(),
+        term: step
+            .term
+            .checked_add(1)
+            .assured("a test term is far below the counter's range"),
+        ..step.clone()
+    };
+    let asked = Instant::now();
+    let refused = fixture
+        .service
+        .engage_requested_entity_gate(
+            &EntityGateRequest {
+                operation: GateOperation::Move(later.clone()),
+                ..request.clone()
+            },
+            lease(STILL_WAITING),
+        )
+        .await
+        .expect_err("a leadership this node does not see leading keeps no hold");
+    assert!(
+        asked.elapsed() >= STILL_WAITING,
+        "the step of a leadership this node does not see leading waits before it is refused"
+    );
     assert!(
         refused
             .to_string()
             .contains("was not sent by the leadership this node sees leading"),
         "{refused}"
     );
-    assert!(!fixture.is_held(&GateOperation::Move(earlier.clone())));
+    assert!(!fixture.is_held(&GateOperation::Move(later)));
 
     // A hold it engaged while it led ends at its deadline unless it takes it up, which it no
     // longer may.
@@ -523,7 +561,7 @@ async fn only_the_leading_leadership_engages_and_takes_up_the_hold_of_a_recorded
                 )),
                 ..request.clone()
             },
-            lease(),
+            lease(SERVICE_STEP),
         )
         .await
         .expect_err("an ownership handoff's hold is kept for a recorded move");
@@ -545,7 +583,7 @@ async fn only_the_leading_leadership_engages_and_takes_up_the_hold_of_a_recorded
                 purpose: EntityGatePurpose::ModelAlteration,
                 ..request
             },
-            lease(),
+            lease(SERVICE_STEP),
         )
         .await
         .assured("an alteration's hold does not depend on who this node sees leading");
@@ -571,6 +609,7 @@ async fn a_dropped_gate_of_a_recorded_move_leaves_its_holds_to_the_moves_record(
                 participants: EntityGateParticipants::AvailableAmong(
                     &std::collections::BTreeSet::from([local]),
                 ),
+                carriers: &RecordCarriers::default(),
             },
             Instant::now() + SERVICE_STEP,
             None,
@@ -592,6 +631,34 @@ async fn a_dropped_gate_of_a_recorded_move_leaves_its_holds_to_the_moves_record(
 
     fixture.end_move(&step).await;
     fixture.wait_until_ended(&held_for).await;
+    fixture.remove();
+}
+
+/// The leadership a planned move is coordinated under ends once another follows it, also when the
+/// same node leads again, and lasts while this node leads under it.
+#[nervix_primitives::test]
+async fn a_coordinators_leadership_ends_with_its_own_term() {
+    let fixture = HeldJunction::build().await;
+    let service = &fixture.service;
+    let leading = service
+        .inner
+        .consensus
+        .current_leader_tenure()
+        .verified("the fixture's node leads");
+    let preceding_term = leading
+        .term()
+        .checked_sub(1)
+        .assured("the fixture's node was elected, so it leads a term after the initial one");
+    let preceding = LeaderTenure::new(leading.leader_id().clone(), preceding_term);
+    timeout(SERVICE_STEP, service.leadership_ended(&preceding))
+        .await
+        .assured("an earlier term of this node has ended");
+    assert!(
+        timeout(STILL_WAITING, service.leadership_ended(&leading))
+            .await
+            .is_err(),
+        "the term this node leads under has not ended"
+    );
     fixture.remove();
 }
 

@@ -69,8 +69,10 @@ Feature: A RabbitMQ emitter can choose what to do when a write loses its broker 
     # The cut connection is already open and writes only alpha's records. Forward far more than
     # the first small publish and the channel's control frames, but less than the 900000-byte bulk
     # body. The broker receives the first publish before the cut and cannot receive the full bulk
-    # publish. Beta's records check that the same interleaved intake completes on the direct path.
-    Given the stallable endpoint "rabbitmq" cuts its connection after forwarding 262144 bytes
+    # publish. Its side of the connection stays open, because RabbitMQ drops a publish it has read
+    # but not handled yet when the connection ends. Beta's records check that the same interleaved
+    # intake completes on the direct path.
+    Given the stallable endpoint "rabbitmq" cuts its client off after forwarding 262144 bytes and leaves its dependency connected
     When endpoint request "records" is posted on node "node-1" host "rabbitmq-lost-{{test_id}}.example.com" path "/events"
       """
       [{"branch":"alpha","record":"alpha-first","message":"first"},

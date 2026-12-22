@@ -755,7 +755,9 @@ typedef enum nx_inspection_column_scope {
     /* A branch key field (`branch.<field>`). */
     NX_INSPECTION_COLUMN_BRANCH = 2,
     /* A column of the inspected state table (`state.<column>`). */
-    NX_INSPECTION_COLUMN_STATE = 3
+    NX_INSPECTION_COLUMN_STATE = 3,
+    /* A field of the key a reorderer's held row is ordered by (`ordering_key.<field>`). */
+    NX_INSPECTION_COLUMN_ORDERING_KEY = 4
 } nx_inspection_column_scope;
 
 /* Retain the typed state envelope independently of outcome. Free with nx_inspection_free. */

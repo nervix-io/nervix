@@ -308,8 +308,9 @@ archive; see [Restore Streams](#restore-streams).
   domain for internal schema, parametrizer, relay, codec, VHOST, signaling protocol, JSON/CBOR/AVRO wire
   schema, or resource choices;
   domain followed by a relay `Model` reference for relay fields; domain followed by a codec
-  `Model` reference for the fields of its output schema; and domain followed by a
-  `Resource` reference for completed resource versions. It MUST use the distinct wire-schema
+  `Model` reference for the fields of its output schema; domain followed by an internal schema
+  `Model` reference for that schema's fields, as an inferencer's state fields are chosen; and
+  domain followed by a `Resource` reference for completed resource versions. It MUST use the distinct wire-schema
   targets when a form requires an exact format. An ingestor-reference target MUST carry a
   domain and MUST match the selected connector and entity; the `HTTP ENDPOINT` and
   `WEBSOCKETS ENDPOINT` targets return endpoints of that `TYPE`, and the others return clients of
@@ -1651,8 +1652,9 @@ Every `SHOW ... STATE` statement and `DESCRIBE LICENSE` return this envelope; [S
 Inspection](./state-inspection.md) describes what each read means. Clients MUST retain
 `CommandOutcome.state` independently of the command message and preserve its
 `Page`-or-`Table`-or-`Rejected` distinction: for `StateTablePage`, the table name, scoped flat
-columns (`Partition`, `Branch`, `State`), unparametrized row frames, returned row count and
-continuation; for `StateInspectionPage` (`DESCRIBE LICENSE`, `SHOW OPERATIONS`, WASM), complete
+columns (`Partition`, `Branch`, `State`, `OrderingKey`), unparametrized row frames, returned row
+count and continuation. A column's scope, not its name, tells its meaning: an `OrderingKey` column
+may share its name with a `State` column; for `StateInspectionPage` (`DESCRIBE LICENSE`, `SHOW OPERATIONS`, WASM), complete
 counts, unit identities, owners/replicas, captured origins, section schemas, watermark positions,
 row frames and continuation; for `Rejected`, the typed reason and optional detail. A refused
 inspection has an unsuccessful command disposition while retaining its typed reason and detail.
@@ -1717,11 +1719,11 @@ absent fingerprint is the unparametrized execution, never an empty or zero finge
 continuation with the same domain, processor and selector; a refused resume starts a new read, and
 entries of the abandoned sequence are not combined with the new one.
 
-Inferencer inspections use that same contract. Clients preserve `header` metadata and each
-`tensor_1` onwards section, including the exact port names, `VEC<U64>` shape and `VEC<F32>`
-values. Float bits and whole-cell redaction survive without numeric conversion. Headers do not
-advance the tensor-row continuation. Section names are distinct from arbitrary model port names;
-their order is the written `STATE` order. See
+Inferencer inspections use that same contract. Clients preserve `header` metadata and the `state`
+section, one row per branch with one column per state schema field, typed as the schema declares
+it. Float bits and cell redaction survive without numeric conversion. Headers do not advance the
+`state`-row continuation. The column names are the state schema's field names, in its field
+order. See
 [Inspect Carried Inference State](./processors.md#inspect-carried-inference-state).
 
 The native Python, Ruby and JVM bindings expose this envelope through

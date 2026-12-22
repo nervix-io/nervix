@@ -886,8 +886,10 @@ Execute `SHOW RELAY events MATERIALIZED STATE record WHERE state.id = 71 LIMIT 1
 Read `outcome.state`, match `StateInspectionResult::Table`, `StateInspectionResult::Page`, or
 `StateInspectionResult::Rejected`. For the six flat state-table statements (materialized relays,
 deduplicators, reorderers, correlators, window processors and inferencers), `StateTablePage`
-exposes the `table` name, scoped `columns` (`Partition`, `Branch`, `State`), unparametrized
-`frames` matching `table.row_schema()`, returned `rows`, and optional `continuation`. Typed cells
+exposes the `table` name, scoped `columns` (`Partition`, `Branch`, `State`, and on a reorderer's
+`pending` table `OrderingKey`, the fields of the key each held row is ordered by), unparametrized
+`frames` matching `table.row_schema()`, returned `rows`, and optional `continuation`. Read a column
+by its scope: an `OrderingKey` column may share its name with a `State` column. Typed cells
 preserve sensitivity, integer widths, float bits, datetime and duration nanoseconds and bytes.
 `state.to_json()` and `state.display_text()` render the same value. Unfiltered totals and resident
 memory remain in `DESCRIBE`. See [Runtime Nodes](processors.md#inspect-remembered-keys) and
@@ -916,9 +918,10 @@ Match `StateInspectionEntity::DomainNode` to access the domain and graph-node re
 materialized-state observation.
 
 `SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
-identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
-`tensor_2` and subsequent sections carry input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values. The whole values cell is redacted when any input or branch-key field is sensitive.
+identifies each returned branch publication and its persistence/replica progress; the `state`
+section carries one row per branch with one column per field of the inferencer's state schema,
+typed as the schema declares it, with bit-exact `F32` values. A field declared sensitive is a
+redacted cell, and every field's cell is redacted when any input or branch-key field is sensitive.
 See [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
 The other libraries read the same envelope through their own typed inspection objects, which

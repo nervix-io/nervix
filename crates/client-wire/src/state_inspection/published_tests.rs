@@ -165,12 +165,9 @@ pub(crate) fn inference_sections(value: u64, bits: [u32; 2], sensitive: bool) ->
             row.push_string("PERSISTED")
         })
         .assured("one inference header fits");
-    let mut tensor = StateRowsEncoder::unparametrized(&limits);
-    tensor
+    let mut record = StateRowsEncoder::unparametrized(&limits);
+    record
         .push_row(|row| {
-            row.push_string("state_in")?;
-            row.push_string("state_out")?;
-            row.push_list(|axes| axes.push_u64(2))?;
             if sensitive {
                 row.push_redacted()
             } else {
@@ -182,7 +179,7 @@ pub(crate) fn inference_sections(value: u64, bits: [u32; 2], sensitive: bool) ->
                 })
             }
         })
-        .assured("one exact F32 tensor fits");
+        .assured("one exact F32 record fits");
     let counts = StateInspectionCounts {
         branches: 0,
         rows: 1,
@@ -198,13 +195,23 @@ pub(crate) fn inference_sections(value: u64, bits: [u32; 2], sensitive: bool) ->
     page.units[0].replicas = vec![name("node_b"), name("node_c")];
     page.units[0].origin.generation = value;
     page.units[0].counts = counts;
+    // The state schema `running_state ( total ARRAY<F32, 2> )`.
+    let state_fields = [SchemaField {
+        name: name("total"),
+        ty: ParseAsType::Array {
+            element: Box::new(ParseAsType::F32),
+            len: std::num::NonZeroU32::new(2).assured("a pair has two elements"),
+        },
+        optional: false,
+        sensitive: false,
+    }];
     let mut sections = Vec::new();
     for (section, encoder) in [
         (ProcessorStateSection::Header, header),
-        (ProcessorStateSection::Tensor(0), tensor),
+        (ProcessorStateSection::State, record),
     ] {
         let schema = RowSchema {
-            fields: section.inferencer_fields(sensitive),
+            fields: section.inferencer_fields(&state_fields, sensitive),
             parametrization: None,
         };
         let frame = encoder.finish(&limits).assured("accepted section finishes");

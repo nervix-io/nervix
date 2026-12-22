@@ -922,16 +922,6 @@ pub(in crate::application) fn format_lookup_describe_output(
     lines.join("\n")
 }
 
-fn format_expression_list(expressions: &[nervix_models::Expression]) -> String {
-    expressions
-        .iter()
-        .map(|expression| {
-            expression_to_plexus(expression).unwrap_or_else(|error| format!("<invalid: {error}>"))
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// The `persistent state:` and `replicated state:` lines a processor's `DESCRIBE` writes for
 /// `state`, the state its branches keep: whether the owner saves it and its replicas copy it, as
 /// the declaration of each kind's state says.
@@ -1118,6 +1108,7 @@ pub(in crate::application) fn format_reorderer_describe_output(
     scheduled_node: Option<&NodeSchedule>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
+    let key = reorderer.order_by.to_canonical_plexus()?;
     let mut lines = vec![
         format!("reorderer: {}", name.as_str()),
         "kind: REORDERER".to_string(),
@@ -1126,7 +1117,7 @@ pub(in crate::application) fn format_reorderer_describe_output(
     lines.extend([
         format!("from: {}", processor_input_names(&reorderer.from)),
         format!("mode: {}", reorderer.mode.as_ref()),
-        format!("order by: {}", format_expression_list(&reorderer.order_by)),
+        format!("order by: {key}"),
         format!("max time: {}", reorderer.max_time),
         format!(
             "filter-where: {}",

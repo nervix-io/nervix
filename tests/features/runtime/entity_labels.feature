@@ -1239,7 +1239,8 @@ Feature: Domain entity labels
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE
         LABELS { 'kind' = 'ingestor' };
-      CREATE REORDERER reorder FROM incoming BY input.sequence MAX TIME 10m
+      CREATE SCHEMA reorder_key ( sequence I64 );
+      CREATE REORDERER reorder FROM incoming BY SCHEMA reorder_key INHERIT sequence MAX TIME 10m
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB
         LABELS { 'kind' = 'reorderer' };

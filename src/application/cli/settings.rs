@@ -63,10 +63,6 @@ impl SettingsArgs {
                 .cluster_parameters
                 .ownership_handoff_poll_interval
                 .map(|value| value.0),
-            domain_drain_poll_interval: self
-                .cluster_parameters
-                .domain_drain_poll_interval
-                .map(|value| value.0),
             runtime_readiness_propagation_bound: self
                 .cluster_parameters
                 .runtime_readiness_propagation_bound

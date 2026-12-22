@@ -520,6 +520,64 @@ fn dedup_users_fixture() -> (Arc<CompiledSchema>, Arc<BranchTemplate>) {
     (schema, template)
 }
 
+/// A branch the unit builds for a key's first batch follows the unit's held-row ordering, as a
+/// restored branch does, so a change that ends the key its rows were admitted under reaches it.
+#[nervix_primitives::test]
+async fn a_branch_built_for_a_first_batch_follows_its_units_held_row_ordering() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    publish_state_identity(
+        &runtime,
+        &domain,
+        ModelKind::Deduplicator,
+        named::<ModelName>("dedup_users"),
+    );
+    let (schema, template) = dedup_users_fixture();
+    let mut instances = ProcessorBranches::new();
+    let domain_clock = runtime
+        .bind_domain_clock(&domain)
+        .expect("the fixture installs a running unpaced clock");
+    let (unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
+    let batch = RelayRecordBatch::from_messages(
+        schema,
+        vec![RelayMessage {
+            key: string_branch_key("tenant", "acme"),
+            record: test_runtime_row([("user_id".to_string(), RuntimeValue::I64(42))]),
+            acks: AckSet::empty(),
+        }],
+    )
+    .expect("branch batch should build");
+
+    dispatch_processor_node_input(
+        ProcessorNodeDispatchContext {
+            runtime_handle: &runtime,
+            domain: &domain,
+            template: &template,
+            domain_clock: &domain_clock,
+            held_rows: &held_rows,
+        },
+        &mut instances,
+        named("orders"),
+        batch,
+        NodeQuiesceWorkGuard::begin(runtime.node_quiesce_counters(
+            &domain,
+            NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("dedup_users")),
+        )),
+    )
+    .await;
+
+    assert_eq!(
+        instances.states().len(),
+        1,
+        "the first batch built its branch"
+    );
+    assert!(
+        unit.receiver_count() > 1,
+        "the new branch watches the unit's own publication of its held-row ordering"
+    );
+}
+
 #[nervix_primitives::test]
 async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
     let runtime = Runtime::default();
@@ -560,6 +618,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
         },
         &mut instances,
         named("orders"),
@@ -577,6 +636,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
         },
         &mut instances,
         named("orders"),
@@ -597,6 +657,7 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
         },
         &mut instances,
         named("orders"),
@@ -664,6 +725,7 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
         },
         &mut instances,
         named("orders"),
@@ -748,6 +810,7 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
             domain_clock: &runtime
                 .bind_domain_clock(&domain)
                 .expect("the fixture installs a running unpaced clock"),
+            held_rows: &continuing_held_rows(),
         },
         &mut instances,
         input_relay.clone(),
@@ -826,6 +889,7 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             domain: &domain,
             template: &template,
             domain_clock: &domain_clock,
+            held_rows: &continuing_held_rows(),
         },
         &mut instances,
         input_relay.clone(),

@@ -380,6 +380,42 @@ enum SchemaFieldContext {
     Wire(ModelKind, WireSchemaName),
 }
 
+/// The schema whose fields a `ref:schema_field` position names: the schema an `ALTER` alters, or the
+/// state schema a `CREATE INFERENCER` names before its `INITIALIZE` and `SAVE` entries.
+fn schema_field_context(tokens: &[Token]) -> Option<SchemaFieldContext> {
+    alter_schema_context(tokens).or_else(|| inferencer_state_schema(tokens))
+}
+
+/// The schema `STATE SCHEMA` names in the inferencer statement being written, once it is written.
+fn inferencer_state_schema(tokens: &[Token]) -> Option<SchemaFieldContext> {
+    kw(Keyword::Create)
+        .ignore_then(if_not_exists_clause())
+        .ignore_then(kw(Keyword::Inferencer))
+        .then_ignore(any().repeated())
+        .then_ignore(end())
+        .parse(tokens)
+        .into_output()?;
+    let name = tokens.windows(3).find_map(|window| match window {
+        [
+            Token::Word(Word::KnownWord {
+                iden: Keyword::State,
+                ..
+            }),
+            Token::Word(Word::KnownWord {
+                iden: Keyword::Schema,
+                ..
+            }),
+            name,
+        ] => Some(name),
+        _ => None,
+    })?;
+    schema_name()
+        .then_ignore(end())
+        .parse(std::slice::from_ref(name))
+        .into_output()
+        .map(SchemaFieldContext::Schema)
+}
+
 fn alter_schema_context(tokens: &[Token]) -> Option<SchemaFieldContext> {
     let internal = kw(Keyword::Schema)
         .ignore_then(schema_name())
@@ -526,7 +562,7 @@ impl ClientStatementGrammar {
     /// of its expressions and fields, are built for each completion.
     pub fn suggest_expectations(&self, input: &str, cursor: usize) -> Vec<CompletionExpectation> {
         let (labels, tokens) = self.completion(input, cursor);
-        let schema = alter_schema_context(&tokens);
+        let schema = schema_field_context(&tokens);
         let expression = expression_completion::ExpressionCompletion::new(&tokens);
         let source = expression.ingestor_reference();
         let references = reference_completion::ReferenceCompletion::new(&tokens, &labels);
@@ -880,9 +916,9 @@ mod tests {
         expect(
             "ALTER DEDUPLICATOR unique_orders SET DEDUPLICATE ON SCHEMA remembered SET order_id = \
              input.",
-            SemanticReference::DeduplicatorInputField(
+            SemanticReference::KeyInputField(nervix_models::KeyedProcessor::Deduplicator(
                 nervix_models::DeduplicatorName::parse("unique_orders").expect("deduplicator name"),
-            ),
+            )),
         );
         let route = format!(
             "{create} remembered INHERIT ALL MAX TIME 1m UNPARAMETRIZED TO outgoing SET value = \
@@ -897,6 +933,64 @@ mod tests {
                         CompletionExpectation::Semantic(SemanticReference::SchemaField(_))
                     )
                 })
+        );
+    }
+
+    #[test]
+    fn named_reorderer_completion_uses_the_key_schema_and_input_relay() {
+        let expect = |text: &str, reference| {
+            assert!(
+                suggest_client_expectations(text, text.len())
+                    .contains(&CompletionExpectation::Semantic(reference),),
+                "{text}"
+            );
+        };
+        let schema =
+            SemanticReference::SchemaField(SchemaName::parse("event_order").expect("schema name"));
+        let incoming =
+            SemanticReference::RelayField(RelayName::parse("incoming").expect("relay name"));
+        let create = "CREATE REORDERER held_events FROM incoming BY SCHEMA";
+        expect(
+            &format!("{create} "),
+            SemanticReference::Model(ModelKind::Schema),
+        );
+        expect(&format!("{create} event_order SET "), schema.clone());
+        expect(
+            &format!("{create} event_order SET sequence = input."),
+            incoming.clone(),
+        );
+        expect(&format!("{create} event_order INHERIT "), incoming.clone());
+        expect(
+            &format!("{create} event_order INHERIT priority SET "),
+            schema.clone(),
+        );
+        expect(
+            &format!("{create} event_order SET sequence = input.id, copy = output."),
+            schema,
+        );
+        expect(
+            &format!("{create} event_order INHERIT priority MAX TIME 1m PARAMETRIZED BY "),
+            SemanticReference::Model(ModelKind::Parametrizer),
+        );
+        expect(
+            "ALTER REORDERER held_events SET BY SCHEMA event_order SET sequence = input.",
+            SemanticReference::KeyInputField(nervix_models::KeyedProcessor::Reorderer(
+                nervix_models::ReordererName::parse("held_events").expect("reorderer name"),
+            )),
+        );
+        let route = format!(
+            "{create} event_order INHERIT ALL MAX TIME 1m UNPARAMETRIZED TO outgoing SET value = \
+             output."
+        );
+        let route_expectations = suggest_client_expectations(&route, route.len());
+        assert!(
+            !route_expectations.iter().any(|candidate| {
+                matches!(
+                    candidate,
+                    CompletionExpectation::Semantic(SemanticReference::SchemaField(_))
+                )
+            }),
+            "a route's output is its relay, not the key: {route_expectations:?}"
         );
     }
 
@@ -1919,8 +2013,8 @@ mod tests {
     fn state_table_completion_offers_tables_and_three_where_scopes() {
         use meticulous::ResultExt as _;
         use nervix_models::{
-            BuiltinFunctionScope, FieldName, InferencerName, RelayName, SemanticReference,
-            StateInspectedProcessor, StateTableTarget, WindowProcessorName,
+            BuiltinFunctionScope, FieldName, RelayName, SemanticReference, StateInspectedProcessor,
+            StateTableTarget, WindowProcessorName,
         };
 
         let table_cases = [
@@ -1955,9 +2049,7 @@ mod tests {
                 "SHOW INFERENCER score STATE ",
                 vec![
                     CompletionExpectation::Literal("header".to_string()),
-                    CompletionExpectation::Semantic(SemanticReference::InferencerStateTable(
-                        InferencerName::parse("score").assured("valid name"),
-                    )),
+                    CompletionExpectation::Literal("state".to_string()),
                 ],
             ),
         ];
@@ -2015,6 +2107,38 @@ mod tests {
                     table: FieldName::parse("record").assured("valid table name"),
                 })
             )
+        );
+
+        // Only a reorderer's pending table carries the ordering_key scope, whose fields are the
+        // reorderer's key fields.
+        let ordered_where = "SHOW REORDERER held STATE pending WHERE ";
+        assert!(
+            suggest_client_expectations(ordered_where, ordered_where.len())
+                .contains(&CompletionExpectation::Literal("ordering_key.".to_string())),
+            "{ordered_where:?} should offer the ordering_key scope"
+        );
+        assert!(
+            !where_suggestions
+                .contains(&CompletionExpectation::Literal("ordering_key.".to_string())),
+            "{where_input:?} offers no ordering_key scope"
+        );
+        let ordering_key_input = "SHOW REORDERER held STATE pending WHERE ordering_key.";
+        assert!(
+            suggest_client_expectations(ordering_key_input, ordering_key_input.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableOrderingKeyField(
+                    nervix_models::ReordererName::parse("held").assured("valid reorderer name"),
+                ))
+            ),
+            "{ordering_key_input:?} should offer the reorderer's key fields"
+        );
+        let other_scope = "SHOW REORDERER held STATE pending WHERE state.";
+        assert!(
+            !suggest_client_expectations(other_scope, other_scope.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableOrderingKeyField(
+                    nervix_models::ReordererName::parse("held").assured("valid reorderer name"),
+                ))
+            ),
+            "{other_scope:?} offers the table's state columns, not the key's fields"
         );
 
         let proc_state_input = "SHOW WINDOW PROCESSOR latency STATE accumulators WHERE state.";

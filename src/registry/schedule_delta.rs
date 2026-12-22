@@ -17,9 +17,9 @@
 use std::collections::BTreeSet;
 
 use nervix_models::{
-    DomainSchedule, DynamicModelUpdate, ModelChangeAspect, ModelKind, NodeRef, NodeUnitRef,
-    ParametrizerName, QuiesceLevel, RelayName, ResolvedParametrization, ScheduledDomain,
-    ScheduledNode, WasmStateResetPhase,
+    DomainSchedule, DynamicModelUpdate, ModelKind, NodeRef, NodeUnitRef, ParametrizerName,
+    QuiesceLevel, RelayName, ResolvedParametrization, ScheduledDomain, ScheduledNode,
+    WasmStateResetPhase,
 };
 use sorted_vec::SortedSet;
 
@@ -242,10 +242,7 @@ impl ScheduleDelta {
                 entities.push(desired_node.identity());
             }
             let schema_fingerprint_may_change = level == QuiesceLevel::EntityPause
-                && (desired_node.kind() == ModelKind::Emitter
-                    || aspects
-                        .aspects()
-                        .contains(&ModelChangeAspect::DeduplicatorKeyspace));
+                && (desired_node.kind() == ModelKind::Emitter || aspects.replaces_processor_key());
             let model_derived_residue_may_change = matches!(
                 desired_node.kind(),
                 ModelKind::Reingestor | ModelKind::Generator
@@ -1023,6 +1020,74 @@ mod tests {
                 reassignments: Vec::new(),
                 dynamic_updates: Vec::new(),
             }
+        );
+    }
+
+    /// A reorderer whose key names another key schema replaces its fingerprint with its key in an
+    /// entity swap, while a fingerprint that moves under an unchanged key still rebuilds.
+    #[test]
+    fn a_reorderer_key_on_another_schema_swaps_the_entity_despite_its_fingerprint() {
+        let key = |schema: &str, field: &str| nervix_models::ProcessorKey {
+            schema: named(schema),
+            inherit: Some(nervix_models::Inheritance::Fields(vec![
+                nervix_models::InheritedField {
+                    field: named(field),
+                    leak_sensitive: false,
+                },
+            ])),
+            assignments: Vec::new(),
+        };
+        let reorderer = nervix_models::CreateReorderer {
+            labels: Default::default(),
+            name: named("order_events"),
+            from: ProcessorInputs::single(named("incoming")),
+            output_routes: ProcessorOutputs::new(vec![ProcessorOutput::new(named("outgoing"))]),
+            parametrized_by: NodeParametrization::unparametrized(),
+            order_by: key("primary_order", "primary_key"),
+            max_time: "1h".to_string(),
+            mode: AckMode::Attached,
+            filter_where: None,
+            materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
+        };
+        let existing = ScheduledDomain::new(
+            DomainName::parse("testing").expect("valid domain"),
+            vec![
+                NodeSchedule::new(
+                    Model::Reorderer(reorderer.clone()),
+                    SchemaFingerprint::from_digest([1; 32]),
+                )
+                .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()))
+                .placed_on(
+                    Some(ClusterNodeName::parse("node-1").expect("valid name")),
+                    vec![ClusterNodeName::parse("node-1").expect("valid name")],
+                ),
+            ],
+            Vec::new(),
+        );
+
+        let mut rekeyed = reorderer.clone();
+        rekeyed.order_by = key("secondary_order", "secondary_key");
+        let mut swapped = existing.clone();
+        *swapped.schedule.nodes[0].config = Model::Reorderer(rekeyed);
+        swapped.schedule.nodes[0].schema_fingerprint = SchemaFingerprint::from_digest([2; 32]);
+        assert_eq!(
+            ScheduleDelta::classify(&existing, &swapped),
+            ScheduleDelta::EntitySwap {
+                entities: vec![NodeRef {
+                    kind: ModelKind::Reorderer,
+                    identifier: named("order_events"),
+                }],
+                reassignments: Vec::new(),
+                dynamic_updates: Vec::new(),
+            }
+        );
+
+        let mut moved = existing.clone();
+        moved.schedule.nodes[0].schema_fingerprint = SchemaFingerprint::from_digest([2; 32]);
+        assert_eq!(
+            ScheduleDelta::classify(&existing, &moved),
+            ScheduleDelta::Rebuild
         );
     }
 

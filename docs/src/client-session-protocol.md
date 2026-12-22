@@ -336,9 +336,12 @@ address and provisioned identity. The Kubernetes deployment runs the listener in
 
 The node validates the complete identity at startup, before opening its stores or listeners.
 Missing material, unreadable files, unusable PEM and mismatched keys fail startup with a typed
-cause; TLS files supplied in HTTP mode are refused. Certificates are loaded once, so rotation
-requires restarting the node. A running listener retains the loaded identity. Client trust remains
-explicit: the native client uses the supplied CA, while the browser uses its own trust store.
+cause; TLS files supplied in HTTP mode are refused. The node reads the certificate and key again
+only when SIGHUP asks it to [reload its files](node-settings.md#reloading-node-files), and presents
+a renewed pair to every handshake after the reload applied it, without a restart; a session already
+established keeps the identity it negotiated, and a pair that fails its checks leaves the listener
+presenting the one it had. Client trust remains explicit: the native client uses the supplied CA,
+while the browser uses its own trust store.
 
 Native listeners, console TLS and HTTPS VHOSTs capture the committed outward cipher/group policy
 for each new handshake. Changes apply without restarting them; established sessions retain their
@@ -361,9 +364,10 @@ the WebSocket connection and never carry a frame.
 
 `--web-console-advertise-addr` names the externally reachable host and port. Its advertised scheme
 is HTTPS when the HTTPS console listener is configured and HTTP otherwise. Without an explicit
-address, the HTTPS listener's address is preferred. The certificate and key are loaded once at
-startup; rotation requires a restart. Console HTTPS configuration is independent of native gRPC
-TLS configuration.
+address, the HTTPS listener's address is preferred. The certificate and key are loaded at startup
+and read again only when SIGHUP asks the node to [reload its files](node-settings.md#reloading-node-files);
+a renewed pair reaches every handshake after the reload applied it, without a restart. Console
+HTTPS configuration is independent of native gRPC TLS configuration.
 
 The console session is served only by the leader. A console session whose node observes that another
 node leads is ended with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader's
@@ -3121,11 +3125,14 @@ is exactly one `Page` (`StateInspectionPage`), `Table` (`StateTablePage`), or `R
 `StateTablePage` answers `SHOW ... STATE <table>` for materialized relays, deduplicators,
 reorderers, correlators, window processors and inferencers. It carries the table `name`, an
 ordered list of `StateTableColumn` values (each pairing `StateTableColumnScope` — `Partition`,
-`Branch`, or `State` — with its unmodified `RowField`, rendered as `partition`, `branch.<field>`,
-or `state.<column>`), bounded unparametrized `NXRB` RowBatch `frames` conforming positionally to
-those columns, `rows` counting the rows returned in this page, and an optional `continuation`.
-Columns appear in scope order (`Partition` -> `Branch` -> `State`) with unique names within each
-scope; unparametrized nodes carry only `State` columns.
+`Branch`, `State` or `OrderingKey` — with its unmodified `RowField`, rendered as `partition`,
+`branch.<field>`, `state.<column>` or `ordering_key.<field>`), bounded unparametrized `NXRB`
+RowBatch `frames` conforming positionally to those columns, `rows` counting the rows returned in
+this page, and an optional `continuation`. Columns appear in scope order (`Partition` -> `Branch`
+-> `State` -> `OrderingKey`) with unique names within each scope, so a column of one scope may share
+its name with a column of another; unparametrized nodes carry no `Partition` or `Branch` columns.
+Only a reorderer's `pending` table carries `OrderingKey` columns: the fields of the key each held
+row is ordered by, in the key schema's order.
 
 `StateInspectionPage` answers `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and `SHOW WASM PROCESSOR ...
 STATE`. It contains complete counts, unit count, ordered unit entries and an optional continuation.
@@ -3165,12 +3172,13 @@ preserves every section through the generic inspection contract.
 
 Stateful processor reads use `StateTablePage` on the same envelope. Deduplicators offer `keys`;
 reorderers offer `pending`; correlators offer `left` and `right`; windows offer `rows`, `header`
-and `accumulators`; inferencers offer `header` and `tensor_1` onwards in `STATE` declaration order.
-Each statement names one table and optional `WHERE` condition. For inferencers, any sensitive input
-or key makes the complete `values` cell redacted while float bits survive without numeric
-conversion. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
-each table's columns. All clients preserve both `StateTablePage` and `StateInspectionPage` through
-their typed inspection surface.
+and `accumulators`; inferencers offer `header` and `state`. Each statement names one table and
+optional `WHERE` condition. An inferencer's `state` table has one row per branch with one column
+per state schema field, typed as the schema declares it, with bit-exact `F32` values. A field
+declared sensitive is a redacted cell, and any sensitive input or key redacts every field's
+cell. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
+each table's columns. All clients preserve both `StateTablePage` and `StateInspectionPage`
+through their typed inspection surface.
 
 A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
 relay delivers typed `DescribeRecord` responses under the command's request ID before its one
@@ -3178,13 +3186,14 @@ terminal `CommandOutcome`, in the order its parts became ready. `DescribeStarted
 node, the zero-based statement index, how many units will report and the lines of the description
 that need no owner. Each `DescribeUnitRecord` gives a unit's `PlacementUnit`, its owner when it has
 one, the `DescribeUnitResult` union (`StateInspectionCounts`, an inferencer's `InferencerUnitFacts`
-with each scheduled replica's `InferencerReplicaFacts`, or the `StateInspectionRefused` that takes
-their place) and the lines a reader prints for it; units arrive as their owners answer, in no fixed
-order, and a later record for a unit replaces an earlier one. `DescribeMetricsRecord` carries the
-metrics lines the owners reported. The terminal outcome's message is the complete description, units
-in unit order, so a client that ignores the records loses nothing. Such a `DESCRIBE` has no time
-limit and never admits itself, so a `CancelRequest` always stops it, answered as cancelled before
-admission. The records' lines are a presentation; a client reads the typed facts.
+with its state, loaded model sessions and their native memory and each scheduled replica's
+`InferencerReplicaFacts`, or the `StateInspectionRefused` that takes their place) and the lines a
+reader prints for it; units arrive as their owners answer, in no fixed order, and a later record for
+a unit replaces an earlier one. `DescribeMetricsRecord` carries the metrics lines the owners
+reported. The terminal outcome's message is the complete description, units in unit order, so a
+client that ignores the records loses nothing. Such a `DESCRIBE` has no time limit and never admits
+itself, so a `CancelRequest` always stops it, answered as cancelled before admission. The records'
+lines are a presentation; a client reads the typed facts.
 
 `StateInspectionCounts` carries the optional `resident_memory` table in both inspection
 envelopes and typed description records. Its two unsigned byte counts describe private state

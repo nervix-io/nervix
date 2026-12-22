@@ -45,7 +45,10 @@ use super::{
     entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants, GateHolder},
     session_service::SessionServiceImpl,
 };
-use crate::runtime::{GuestWasmStateResetRequest, Runtime, WasmStateResetPreparation};
+use crate::{
+    registry::RecordCarriers,
+    runtime::{GuestWasmStateResetRequest, Runtime, WasmStateResetPreparation},
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::application) enum WasmStateResetError {
@@ -458,6 +461,8 @@ impl SessionServiceImpl {
                     purpose,
                     holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::EveryAvailableNode,
+                    // The gate fences dispatch only and waits for no ingestor's records.
+                    carriers: &RecordCarriers::default(),
                 },
                 deadline,
                 None,

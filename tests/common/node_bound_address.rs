@@ -3,7 +3,7 @@
 //!
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
-//! - **Owns.** The port a node-bound fixture address uses, the socket that holds that port from its
+//! - **Owns.** The port a node-bound fixture address uses, the sockets that hold that port from its
 //!   draw, the check when a scenario first names the address with the move to a fresh port when
 //!   another socket took it, what a move reports of the taken port's holders, and giving back every
 //!   port the address drew.
@@ -22,22 +22,33 @@
 //!
 //! # The hold
 //!
-//! From the draw until the scenario gives the port back, a TCP socket bound to the port on the
-//! wildcard address with `SO_REUSEADDR`, which never listens, holds it. Linux picks no port a bound
-//! socket holds for another socket bound to port zero or for an outgoing connection, and it refuses
-//! an explicit bind of the port without `SO_REUSEADDR`. A listener that sets `SO_REUSEADDR`, as
-//! every Tokio listener and so a node's ZeroMQ and syslog stream listeners do, still binds and
-//! listens beside the hold on any loopback address, after a restart as much as the first time.
+//! From the draw until the scenario gives the port back, two TCP sockets hold it, both with
+//! `SO_REUSEADDR`. The first is bound to the port on the wildcard address and never listens. Linux
+//! picks no port a bound socket holds for another socket bound to port zero or for an outgoing
+//! connection, and it refuses an explicit bind of the port without `SO_REUSEADDR`.
 //!
-//! UDP has no such hold: a node's syslog UDP socket binds without `SO_REUSEADDR`, so any UDP socket
-//! on the port, a hold among them, would refuse it.
+//! The second listens on the port on [`KEEPER_HOST`], a loopback address nothing else binds. It
+//! keeps out the listeners the first one lets by, those that bind the port on the wildcard address
+//! with `SO_REUSEADDR`, because Linux refuses that bind while any socket listens on the port. Docker
+//! is one: it publishes a container's port on such a listener, and hands out the ports of the range
+//! the pool draws from in ascending order, so it reaches a drawn port sooner or later. Refused one,
+//! it publishes the next. A hold that only bound the port let it through, and a scenario's emitter
+//! then delivered its record to another scenario's container.
+//!
+//! A listener that sets `SO_REUSEADDR` and binds one loopback address, as every Tokio listener and
+//! so a node's ZeroMQ and syslog stream listeners do, still binds and listens beside both, after a
+//! restart as much as the first time.
+//!
+//! A node's syslog UDP socket binds without `SO_REUSEADDR`, so a UDP socket on the wildcard address
+//! would refuse it. Where a node may bind the port over UDP, the hold therefore has a UDP socket on
+//! [`KEEPER_HOST`] alone. It keeps out every UDP socket on the wildcard address, those the operating
+//! system picks a port for included.
 //!
 //! # The check at first use
 //!
-//! The hold stops neither a listener that binds the port explicitly with `SO_REUSEADDR`, as
-//! Docker's proxy does for a port it publishes, nor a UDP socket. So the first time a scenario
-//! names the address, in the statement that creates the client its node binds, the port is bound
-//! once the way that node will bind it and closed again. A bind refused with `AddrInUse` means
+//! The hold does not stop a socket that binds the port on a node's own address. So the first time a
+//! scenario names the address, in the statement that creates the client its node binds, the port is
+//! bound once the way that node will bind it and closed again. A bind refused with `AddrInUse` means
 //! another socket took the port: the address moves to a freshly drawn and held port before the
 //! statement names it, and the move reports what the kernel lists on the taken port. Any other
 //! failure of that bind is returned, and fails the scenario. Once named, the address never moves,
@@ -51,14 +62,26 @@ use std::{
 
 use error_stack::Report;
 use futures_util::FutureExt as _;
-use nervix_primitives::net::{TcpSocket, UdpSocket};
+use nervix_primitives::net::{TcpListener, TcpSocket, UdpSocket};
 use thiserror::Error;
 
 use super::port_pool::{next_port, release_test_ports};
 
-/// The loopback address statements and senders name. A syslog listener in a cluster binds each
-/// node's own loopback address instead, with the same port.
+/// The loopback address statements and senders name.
 const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+/// The loopback addresses nodes bind the port on. A ZeroMQ PULL socket binds the first, [`HOST`],
+/// on every node. A syslog listener in a cluster binds its node's own, with the same port: these
+/// are the addresses of the three nodes scenarios start.
+const NODE_HOSTS: [Ipv4Addr; 3] = [
+    HOST,
+    Ipv4Addr::new(127, 0, 0, 2),
+    Ipv4Addr::new(127, 0, 0, 3),
+];
+
+/// The loopback address the hold listens on. Nodes and fixtures bind `127.0.0.<n>` to
+/// `127.0.6.<n>`, and nothing else binds this one.
+const KEEPER_HOST: Ipv4Addr = Ipv4Addr::new(127, 0, 255, 254);
 
 /// The most ports one address draws, its first included. A drawn port is free when the pool hands
 /// it out and held at once, so even a second taken port is remote: the limit only ends an address
@@ -171,12 +194,20 @@ impl fmt::Display for AddressMove {
     }
 }
 
-/// A drawn port and the socket that holds it.
+/// A drawn port and the sockets that hold it.
 struct HeldPort {
     port: u16,
-    /// Bound to the port on the wildcard address with `SO_REUSEADDR`, and never listening. Its only
-    /// work is to exist until the address lets the port go.
-    _hold: TcpSocket,
+    _hold: PortHold,
+}
+
+/// The sockets that hold one port. Their only work is to exist until the address lets the port go.
+struct PortHold {
+    /// Bound to the port on the wildcard address with `SO_REUSEADDR`, and never listening.
+    _bound: TcpSocket,
+    /// Listens on the port on [`KEEPER_HOST`].
+    _listening: TcpListener,
+    /// Bound to the port on [`KEEPER_HOST`], where a node may bind the port over UDP.
+    _datagram: Option<UdpSocket>,
 }
 
 impl HeldPort {
@@ -190,7 +221,7 @@ impl HeldPort {
                 Report::new(source).change_context(NodeBoundAddressError::Draw { listener })
             })?;
             drawn.push(port);
-            match hold(port) {
+            match PortHold::on(listener, port) {
                 Ok(hold) => return Ok(Self { port, _hold: hold }),
                 // Another socket took the port between the pool's draw and the hold, so the next
                 // draw finds another.
@@ -208,12 +239,44 @@ impl HeldPort {
     }
 }
 
-/// Binds a socket to `port` on the wildcard address with `SO_REUSEADDR`, without listening.
-fn hold(port: u16) -> io::Result<TcpSocket> {
+impl PortHold {
+    /// Holds `port` for the nodes that bind `listener` on it.
+    fn on(listener: NodeBoundListener, port: u16) -> io::Result<Self> {
+        let bound = bind_reusable(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
+        let keeper = SocketAddr::from((KEEPER_HOST, port));
+        // Nothing connects to the keeper, so it needs no room for connections.
+        let listening = bind_reusable(keeper)?.listen(1)?;
+        let datagram = if listener.may_bind_udp() {
+            Some(bind_udp(keeper)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            _bound: bound,
+            _listening: listening,
+            _datagram: datagram,
+        })
+    }
+}
+
+/// Binds a TCP socket to `address` with `SO_REUSEADDR`, as a Tokio listener does, without listening.
+fn bind_reusable(address: SocketAddr) -> io::Result<TcpSocket> {
     let socket = TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
-    socket.bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
+    socket.bind(address)?;
     Ok(socket)
+}
+
+/// Binds a UDP socket to `address`, without `SO_REUSEADDR`.
+fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    // A literal address needs no lookup, so the bind completes on its first poll and its callers
+    // stay as synchronous as the expansion that runs them.
+    let Some(socket) = UdpSocket::bind(address).now_or_never() else {
+        return Err(io::Error::other(
+            "binding a literal UDP address did not complete on its first poll",
+        ));
+    };
+    socket
 }
 
 impl NodeBoundAddress {
@@ -302,29 +365,20 @@ impl NodeBoundAddress {
     }
 }
 
-/// Binds `port` once as a node that binds `listener` will, and closes it again.
+/// Binds `port` once as the nodes that bind `listener` will, and closes it again.
 ///
-/// TCP binds with `SO_REUSEADDR` on the wildcard address, as a Tokio listener does. Beside the hold
-/// it is refused only where another socket listens on the port, on any address, or holds the port
+/// TCP binds with `SO_REUSEADDR` on each address of [`NODE_HOSTS`], as a Tokio listener does. Beside
+/// the hold it is refused only where another socket listens on the port there, or holds the port
 /// without `SO_REUSEADDR`, which is where a node's own bind is refused too. A syslog listener's
 /// port is bound over UDP as well, without `SO_REUSEADDR`, as its node's UDP socket binds.
 pub(crate) fn bind_as_its_node(listener: NodeBoundListener, port: u16) -> io::Result<()> {
-    let wildcard = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
-    let tcp = TcpSocket::new_v4()?;
-    tcp.set_reuseaddr(true)?;
-    tcp.bind(wildcard)?;
-    drop(tcp);
-    if !listener.may_bind_udp() {
-        return Ok(());
+    for host in NODE_HOSTS {
+        let address = SocketAddr::from((host, port));
+        drop(bind_reusable(address)?);
+        if listener.may_bind_udp() {
+            drop(bind_udp(address)?);
+        }
     }
-    // A literal address needs no lookup, so the bind completes on its first poll and the check
-    // stays as synchronous as the expansion that runs it.
-    let Some(udp) = UdpSocket::bind(wildcard).now_or_never() else {
-        return Err(io::Error::other(
-            "binding a literal UDP address did not complete on its first poll",
-        ));
-    };
-    drop(udp?);
     Ok(())
 }
 

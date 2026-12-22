@@ -261,6 +261,8 @@ class InventoryTests(unittest.TestCase):
             "backup-deduplicator-keys",
             "backup-deduplicator-key-schema-malformed",
             "named-deduplicator-inspection-fields",
+            "named-reorderer-inspection-fields",
+            "reorderer-schema-order-keys",
             "deduplicator-keyspace-admission",
             "backup-window-groups",
             "client-processor-choice-request",
@@ -324,6 +326,7 @@ class InventoryTests(unittest.TestCase):
             "plexus-emitter-envelopes",
             "plexus-error-arms",
             "plexus-http-response-arms",
+            "http-response-judgement",
             "plexus-expression-text",
             "plexus-duration-literal-text",
             "plexus-duration-literal-malformed",
@@ -387,11 +390,13 @@ class InventoryTests(unittest.TestCase):
             "execution-revision-units",
             "registry-model-run-order",
             "branch-partition-hops",
+            "hop-class-observation",
             "registry-graph-loops",
             "registry-entity-hold-order",
             "models-archived-counts",
             "consensus-archived-counts",
             "registry-archived-models",
+            "inferencer-state-sections",
             "inferencer-tensor-columns",
             "runtime-window-archived-counts",
             "simd-constant-division",
@@ -726,7 +731,7 @@ class InventoryTests(unittest.TestCase):
         }
         for target, version in {
             "client-wire-entity-labels": 11,
-            "client-wire-node-inspection": 20,
+            "client-wire-node-inspection": 21,
             "client-wire-command-reports": 7,
             "client-host-command-reports": 3,
             "client-python-command-reports": 7,
@@ -742,9 +747,9 @@ class InventoryTests(unittest.TestCase):
             "backup-native-lifecycle": 9,
             "backup-runtime-state-records": 35,
             "backup-streamed-state-records": 33,
-            "consensus-raft-records-malformed": 134,
-            "interconnect-processor-state-inspection": 31,
-            "interconnect-state-inspection": 32,
+            "consensus-raft-records-malformed": 139,
+            "interconnect-processor-state-inspection": 33,
+            "interconnect-state-inspection": 33,
             "partition-transition-wire": 3,
             "branch-ownership-wire": 2,
             "relay-wire-messages": 44,
@@ -762,31 +767,31 @@ class InventoryTests(unittest.TestCase):
             "backup-partition-topology": 3,
             "benchmark-metrics-report": 1,
             "ingestor-describe-envelope": 39,
-            "plexus-model": 97,
-            "plexus-archive-model": 101,
-            "plexus-statement": 115,
-            "plexus-statement-text": 113,
-            "plexus-format-document": 112,
-            "plexus-format-text": 111,
-            "models-archived-models": 106,
-            "registry-archived-models": 90,
-            "consensus-state-records": 154,
-            "consensus-state-corruption": 154,
-            "consensus-raft-records": 155,
-            "registry-stored-models": 83,
-            "registry-stored-models-corruption": 83,
+            "plexus-model": 100,
+            "plexus-archive-model": 104,
+            "plexus-statement": 119,
+            "plexus-statement-text": 117,
+            "plexus-format-document": 116,
+            "plexus-format-text": 115,
+            "models-archived-models": 109,
+            "registry-archived-models": 93,
+            "consensus-state-records": 160,
+            "consensus-state-corruption": 160,
+            "consensus-raft-records": 161,
+            "registry-stored-models": 86,
+            "registry-stored-models-corruption": 86,
             "domain-writes": 7,
-            "client-config-schema": 35,
-            "console-client-drafts": 34,
+            "client-config-schema": 36,
+            "console-client-drafts": 35,
             "cluster-identity-record-rkyv": 6,
-            "node-settings-command-line": 58,
+            "node-settings-command-line": 61,
             "node-losses": 5,
-            "node-records": 53,
-            "runtime-state-replication-wire": 42,
-            "runtime-state-replication-malformed": 42,
+            "node-records": 56,
+            "runtime-state-replication-wire": 43,
+            "runtime-state-replication-malformed": 43,
             "client-consumer-stream-frames": 36,
             "client-consumer-stream-frames-malformed": 36,
-            "inferencer-describe-envelope": 1,
+            "inferencer-describe-envelope": 2,
             "inferencer-tensor-columns": 2,
             "inferencer-state-snapshots": 14,
             "backup-inferencer-values": 8,
@@ -805,8 +810,8 @@ class InventoryTests(unittest.TestCase):
 
             "inferencer-state-snapshots-malformed": 15,
             "inferencer-native-snapshot-projection": 2,
-            "console-emitter-drafts": 32,
-            "console-processor-drafts": 32,
+            "console-emitter-drafts": 33,
+            "console-processor-drafts": 34,
             "console-placement-drafts": 22,
             "client-requests": 39,
             "client-producer-link-frames": 35,
@@ -821,21 +826,21 @@ class InventoryTests(unittest.TestCase):
     def test_state_inspection_representations_are_bounded_pairs(self) -> None:
         targets = {target.id: target for target in bolero.load_inventory().targets}
         for name, version in (
-            ("client-state-inspection", 32),
+            ("client-state-inspection", 33),
             ("state-inspection-cursor", 32),
             ("interconnect-wasm-state-inspection", 25),
             ("wasm-state-inspection-cursor", 21),
-            ("client-published-processor-sections", 7),
+            ("client-published-processor-sections", 8),
         ):
             with self.subTest(target=name):
                 self.assertEqual(targets[name].domain_version, version)
                 self.assertEqual(targets[name].max_input_bytes, 512)
                 self.assertEqual(targets[name].random_iterations, 128)
 
-    def test_inference_inspection_transport_domain_has_tensor_sections(self) -> None:
+    def test_inference_inspection_transport_domain_has_header_and_state_sections(self) -> None:
         target = next(target for target in bolero.load_inventory().targets
                       if target.id == "interconnect-processor-state-inspection")
-        self.assertEqual(target.domain_version, 31)
+        self.assertEqual(target.domain_version, 33)
         self.assertEqual(target.max_input_bytes, 1024)
         self.assertTrue((target.corpus / "inference-tensor-layout").is_file())
 

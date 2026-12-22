@@ -10,6 +10,7 @@ Feature: Cluster benchmark for one model with and without carried inference stat
       UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
       CREATE SCHEMA features ( vector <input_type> );
       CREATE SCHEMA scores ( score <output_type> );
+      CREATE SCHEMA running_state ( total <input_type> );
       CREATE WIRE JSON SCHEMA feature_wire MODE STRICT ( vector array );
       CREATE WIRE JSON CODEC feature_codec FROM WIRE SCHEMA feature_wire TO SCHEMA features;
       CREATE RELAY features SCHEMA features UNPARAMETRIZED;
@@ -39,8 +40,8 @@ Feature: Cluster benchmark for one model with and without carried inference stat
       """
 
     Examples:
-      | variant       | cluster_size | input_type    | output_type   | tensor_type       | state_input                                                              | state_clause                                                             | state_output                       | final_score |
-      | Without STATE | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | , 'state_in' DENSE TENSOR<F32>[2] = [CAST::< F32 >(0), CAST::< F32 >(0)] |                                                                          | , 'state_out' DENSE TENSOR<F32>[2] | 1.0         |
-      | With STATE    | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |                                                                          | STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS } |                                    | 2201.0      |
-      | Without STATE | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | , 'state_in' DENSE TENSOR<F32>[2] = [CAST::< F32 >(0), CAST::< F32 >(0)] |                                                                          | , 'state_out' DENSE TENSOR<F32>[2] | 1.0         |
-      | With STATE    | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |                                                                          | STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS } |                                    | 2201.0      |
+      | variant       | cluster_size | input_type    | output_type   | tensor_type       | state_input                                                              | state_clause                                                                                              | state_output                       | final_score |
+      | Without STATE | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | , 'state_in' DENSE TENSOR<F32>[2] = [CAST::< F32 >(0), CAST::< F32 >(0)] |                                                                                                           | , 'state_out' DENSE TENSOR<F32>[2] | 1.0         |
+      | With STATE    | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | , 'state_in' DENSE TENSOR<F32>[2] = state.total                          | STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } |                                    | 2201.0      |
+      | Without STATE | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | , 'state_in' DENSE TENSOR<F32>[2] = [CAST::< F32 >(0), CAST::< F32 >(0)] |                                                                                                           | , 'state_out' DENSE TENSOR<F32>[2] | 1.0         |
+      | With STATE    | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | , 'state_in' DENSE TENSOR<F32>[2] = state.total                          | STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } |                                    | 2201.0      |

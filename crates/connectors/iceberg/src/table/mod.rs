@@ -67,7 +67,12 @@ mod staging;
 mod storage;
 mod table_projection;
 
-use std::{collections::BTreeMap, ops::Range, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use ::iceberg::{
     Catalog, CatalogBuilder, Error as IcebergError, ErrorKind as IcebergErrorKind,
@@ -1298,16 +1303,23 @@ impl EmitterLifecycle for IcebergTableEmitter {
         if self.staged_batches.is_empty() {
             return None;
         }
-        let abandoned = std::mem::take(&mut self.staged_batches);
+        self.commit_state.preparation = None;
+        self.appending_to = None;
+        // A drop can interrupt these waits. Keep the batches and their counts in the emitter
+        // until it can hand their acknowledgements back without another wait.
+        while let Some(file) = self.staging_files.first_entry() {
+            nervix_primitives::task::consume_budget().await;
+            Self::remove_staging_file(&file.get().path).await;
+            file.remove();
+        }
+        let mut acknowledgements = Vec::with_capacity(self.staged_batches.len());
+        for batch in &self.staged_batches {
+            nervix_primitives::task::consume_budget().await;
+            acknowledgements.extend(batch.acknowledgements.clone());
+        }
+        self.staged_batches = Vec::new();
         self.staged_rows = 0;
         self.staged_bytes = 0;
-        self.commit_state.preparation = None;
-        let mut acknowledgements = Vec::with_capacity(abandoned.len());
-        for batch in abandoned {
-            nervix_primitives::task::consume_budget().await;
-            acknowledgements.extend(batch.acknowledgements);
-            self.release_staged_batch(batch.file).await;
-        }
         Some(EmitterRecordAcknowledgements::new(
             RetainedAcknowledgements(acknowledgements),
         ))
@@ -1707,9 +1719,16 @@ impl IcebergTableEmitter {
         if self.appending_to == Some(sequence) {
             self.appending_to = None;
         }
-        if let Err(error) = tokio::fs::remove_file(&file.path).await {
+        Self::remove_staging_file(&file.path).await;
+    }
+
+    /// Removes a staging file, including when an interrupted cleanup already removed it.
+    async fn remove_staging_file(path: &Path) {
+        if let Err(error) = tokio::fs::remove_file(path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
             debug!(
-                path = %file.path.display(),
+                path = %path.display(),
                 error = %error,
                 "failed to remove an Iceberg staging file no staged batch holds"
             );

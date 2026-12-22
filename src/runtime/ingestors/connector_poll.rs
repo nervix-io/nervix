@@ -114,8 +114,9 @@ impl RuntimeIngestorHost {
         let messages = match answer {
             IngestorPollAnswer::Messages(messages) => messages,
             IngestorPollAnswer::Refused(refused) => {
-                // The outside system answered, so the poll is over: its refusal is an error of the
-                // ingestor's own, and nothing of it enters the graph.
+                // The outside system answered, so the poll is over: an answer that refuses it, or
+                // that the statement's arms cannot read, is an error of the ingestor's own, and
+                // nothing of it enters the graph.
                 self.consume_refused_poll(refused, observed_at).await;
                 return Ok(PollIntake {
                     entered: false,
@@ -157,7 +158,8 @@ impl RuntimeIngestorHost {
     }
 
     /// Offers the answer `refused` of a poll observed at `observed_at` to the ingestor's own arms,
-    /// as an error of the class the statement gives it and of the operation `poll`.
+    /// as an error of the operation `poll` and of the answer's class: the one the statement gives
+    /// it, or why the statement's arms cannot read it.
     async fn consume_refused_poll(&self, refused: RefusedPollAnswer, observed_at: Timestamp) {
         let RefusedPollAnswer {
             class,

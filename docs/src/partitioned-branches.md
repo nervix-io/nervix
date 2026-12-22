@@ -284,6 +284,14 @@ configuration and leader tenure that requested them. A delayed result cannot rep
 configuration or a successor leader's decision. Publication changes the affected entities while the
 rest of the domain continues running.
 
+After Nervix accepts a transaction's plan, a topic update waits while the transaction still has a
+step to commit in that domain. This also applies to a standalone statement, which uses a transaction
+internally. Once the last step commits, the leader can observe and publish the new layout while the
+servers _apply_ the committed change. The units the statement moved still activate with the state
+they took during the [planned handoff](execution-plans.md#placement-resources-and-recovery). A
+publication that rearranges a reader's units has its own handoff. If another handoff still holds
+those units, the leader publishes the topology again at its next observation.
+
 Before readers change, Nervix drains admitted work, including pending key claims, and transfers
 committed offsets into the new reader layout. Intake resumes after the affected owners install the
 new schedule. Kafka observation follows the leader's `control-plane-kafka-partition-watch-interval`
@@ -351,7 +359,8 @@ Each ingestor entity declares how it may run, and the
   the same subject, queue or topic.
 - **Per transport partition.** `KAFKA TOPIC` and `PULSAR TOPIC` accept `INSTANCES <n>` and also
   `INSTANCES PER TRANSPORT PARTITION`. Kafka requires `OFFSET BY DOMAIN` for it; Pulsar accepts it
-  with every subscription type.
+  with every subscription type, and a fixed count above one only with `TYPE SHARED` or
+  `KEY_SHARED`.
 
 `INSTANCES <n>` schedules instances `0` through `n - 1` as independent units, and the scheduler
 spreads them over the eligible nodes. Which instance reads a record depends on the transport, not
@@ -431,13 +440,25 @@ the two sides correspond:
 | --- | --- | --- |
 | `identity` | Unit for unit: both sides single, two graph nodes of one parametrizer, an ingestor's `INSTANCES PER TRANSPORT PARTITION` instances and the relays it constructs, or an input relay and an emitter's `INSTANCES PER PARTITION` instances. | All four. |
 | `fiber` | A declared mapping from a relay to an emitter: every partition to a single emitter, or partition `p` to instance `p mod n`. | All four, applied to each fiber. |
-| `single↔many` | One side has one unit and the other several, with no declared mapping, such as a partitioned relay that a reingestor reads. | `NEUTRAL` and `SUGGEST SEPARATION`. |
+| `single↔many` | One side has one unit and the other several, with no declared mapping, such as a relay of several partitions that a reingestor reads. | `NEUTRAL` and `SUGGEST SEPARATION`. |
 | `data-dependent` | The unit a record reaches depends on its data or on competing readers: an ingestor or reingestor writing a relay of several units, except the identity case above. | `NEUTRAL` only. |
 
 A rule is validated hop by hop on the policy that wins rank resolution, and a refusal names the
 hop and its class. Every change to the graph classifies every rule again against the candidate
 graph, including changes to a partition count, to instancing, to parametrization and to routes, and
 a change that would leave a rule inapplicable is refused.
+
+The class depends on the declarations alone, never on a count Nervix observes. `PARTITIONS
+INHERITED` counts as several partitions before the first observation and under every observed
+count, one included, and `PARTITIONS n INHERITED` counts as its `n`. A relay of an inherited
+parametrizer feeding a single emitter is therefore a fiber from the moment the rule is created, and
+observing the transport partitions, or a change to their number, never makes a committed rule
+inapplicable.
+
+A route from a graph node's error arms to its error relay is no placement hop: no rule covers it
+and no corridor runs through it, so a rule never places an error relay with the graph node whose
+errors it receives. [Path-gated coverage](placement.md#understanding-path-gated-coverage) lists the
+relationships placement follows.
 
 A domain has no default placement. `CREATE PLACEMENT <name> DOMAIN WIDE <policy> [RANK <n>]` covers
 every eligible hop, with the same rank precedence and the same hop validation as a corridor, so a

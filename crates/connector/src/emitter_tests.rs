@@ -2,9 +2,10 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Evidence that an envelope and a typed header count exactly the bytes of their
-//!   variable-length values, that a property value states its exact type, and that a record
-//!   carries the envelope and the typed header writes the host gives it.
-//! - **Depends on.** The emitter contract's record, envelope and typed header types.
+//!   variable-length values, that a property value states its exact type, that a record carries
+//!   the envelope and the typed header writes the host gives it, and that a rejected record or
+//!   request keeps the class and the code its rejection states.
+//! - **Depends on.** The emitter contract's record, request, envelope and typed header types.
 //! - **Must not know.** Any connector, the host's evaluation of an envelope, or its retention.
 
 #![cfg_attr(
@@ -219,4 +220,38 @@ fn a_destination_limit_and_an_unrepresentable_value_reject_their_record_with_the
             .is_within(nervix_models::MessageErrorClass::LIMIT),
         "a destination's limit is a limit"
     );
+}
+
+/// An answer nothing can judge rejects its request as a `limit` or a `codec` error of `publish`,
+/// not as a refusal: the outside system answered, and its answer's code is all the error knows of
+/// it.
+#[test]
+fn an_answer_nothing_can_judge_rejects_its_request_with_the_code_it_carried() {
+    let request = EmitterHttpRequest {
+        id: EmitterRecordId::new(5),
+        body: Some(b"payload".to_vec()),
+        occurred_at: Timestamp::from_unix_nanos(13),
+    };
+    let code = ExternalErrorCode::new("200");
+
+    for (rejection, class, message) in [
+        (
+            request.answered_over_limit("the answer is too large".to_string(), code.clone()),
+            RejectedErrorClass::Limit,
+            "the answer is too large",
+        ),
+        (
+            request.answered_unreadably("the answer is not JSON".to_string(), code.clone()),
+            RejectedErrorClass::Codec,
+            "the answer is not JSON",
+        ),
+    ] {
+        assert_eq!(rejection.id, EmitterRecordId::new(5));
+        assert_eq!(rejection.error.class, class);
+        assert_eq!(rejection.error.operation, MessageErrorOperation::Publish);
+        assert_eq!(rejection.error.external_code, code);
+        assert_eq!(rejection.error.occurred_at, Timestamp::from_unix_nanos(13));
+        assert_eq!(rejection.error.message, message);
+        assert!(rejection.error.fields.is_empty());
+    }
 }

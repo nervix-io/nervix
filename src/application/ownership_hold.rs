@@ -33,7 +33,7 @@ use nervix_interconnect::{
     RemoteOperationSubject,
 };
 use nervix_models::{ClusterNodeName, DomainName, GateOperation, NodeUnitRef};
-use nervix_primitives::time::sleep;
+use nervix_primitives::time::{sleep, timeout_at};
 use tracing::{debug, warn};
 
 use super::session_service::SessionServiceImpl;
@@ -96,14 +96,29 @@ impl SessionServiceImpl {
     }
 
     /// Engages the hold another node asks this one to keep.
+    ///
+    /// Only the leader coordinates planned moves, so the hold of one waits until this node sees the
+    /// asking node leading: a leader asks as soon as it leads, and this node can learn of its
+    /// election later. A node that is not seen leading before the time it asked the hold for ends
+    /// is refused. The asking node's own end of its request ends the wait too, since the transport
+    /// then drops this answer.
     pub(in crate::application) async fn engage_requested_entity_gate(
         &self,
         request: &RemoteEntityGateRequest,
         lease: EntityGateLease<'_>,
     ) -> Result<(), RemoteOperationFailure> {
         if request.purpose == EntityGatePurpose::OwnershipHandoff {
-            self.require_leading_move_holder(&request.operation, &request.domain)?;
+            #[cfg(feature = "testing")]
+            self.inner
+                .runtime
+                .fault_injection()
+                .pause_planned_move_hold_request_if_armed(
+                    &request.domain,
+                    self.inner.consensus.local_node_id(),
+                )
+                .await;
             if let GateOperation::Move(step) = &request.operation {
+                // Applying the move's record shows this node the leadership that recorded it.
                 self.require_recorded_move_step(step, &request.domain, None)
                     .await
                     .map_err(|error| {
@@ -112,7 +127,23 @@ impl SessionServiceImpl {
                             format!("{error:#}"),
                         )
                     })?;
+                // The leader asks as soon as it leads, and this node can learn of its election
+                // later, so the hold waits to see it leading until the time it asked the hold for.
+                let seen_leading = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait for a coordinator this node does not see leading by the time \
+                     it asked the hold for",
+                    timeout_at(
+                        lease.deadline,
+                        self.wait_for_leading_coordinator(&step.leader, &request.domain),
+                    )
+                )
+                .await;
+                if let Ok(observed) = seen_leading {
+                    observed?;
+                }
             }
+            self.require_leading_move_holder(&request.operation, &request.domain)?;
         }
         self.inner
             .runtime

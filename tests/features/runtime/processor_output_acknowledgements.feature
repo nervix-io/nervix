@@ -47,8 +47,9 @@ Feature: A failed output route answers only the rows it could not forward
         TO output_ack_input INHERIT ALL
           PARAMETRIZED BY output_ack_parametrizer SET branch_name = message.branch_name
           FLUSH EACH 1s MAX BATCH SIZE 1MiB;
+      CREATE SCHEMA output_ack_order ( event_id STRING );
       CREATE REORDERER output_ack_combine
-        FROM output_ack_input ATTACHED BY input.event_id MAX TIME 1m
+        FROM output_ack_input ATTACHED BY SCHEMA output_ack_order INHERIT event_id MAX TIME 1m
           PARAMETRIZED BY output_ack_parametrizer
         TO output_ack_joined INHERIT ALL FLUSH EACH 10s MAX BATCH SIZE 1MiB;
       CREATE JUNCTION output_ack_split

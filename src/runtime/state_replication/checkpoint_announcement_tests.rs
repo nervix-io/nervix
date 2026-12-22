@@ -61,7 +61,7 @@ async fn runtime_report_chain_checkpoint_notification_log() {
             &named("node-1"),
             nervix_interconnect::StateCheckpointAvailable {
                 placement: remote,
-                lsm: REVISION,
+                checkpoint: nervix_interconnect::OfferedCheckpoint::Revision(REVISION),
             },
         );
     })
@@ -166,11 +166,11 @@ async fn branch_lifecycle_confirmation_keeps_its_replica_minimum_and_generation(
         Box::pin(runtime.confirm_branch_lru_checkpoint(&placement, REVISION + 1));
     assert!(confirmation.as_mut().now_or_never().is_none());
     publish(schema(), BTreeSet::from([first_replica.clone()]));
-    nervix_primitives::time::advance(Duration::from_millis(100)).await;
+    // Publishing the assignment wakes the wait at once: no time passes and no replica reports.
     let shrunk = confirmation
         .as_mut()
         .now_or_never()
-        .expect("the placement recheck runs even without a report and with a slower idle poll")
+        .expect("the changed assignment wakes the wait without a report or a timer")
         .expect_err("reassignment cannot reduce a pending checkpoint's replica minimum");
     assert!(matches!(
         shrunk.current_context(),

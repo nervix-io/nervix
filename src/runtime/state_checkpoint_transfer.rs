@@ -51,7 +51,7 @@ use super::{
 };
 
 #[derive(Debug, Error)]
-enum CheckpointTransferError {
+pub(super) enum CheckpointTransferError {
     #[error("checkpoint length {length} does not fit the receiving address space")]
     AddressSpace { length: u64 },
     #[error(

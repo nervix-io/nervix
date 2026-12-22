@@ -14,9 +14,9 @@
 
 use crate::{
     BuiltinFunctionName, CodecWireFormat, CreateRelay, EmitterEntityKind, FieldName,
-    InferencerName, IngestorEntityKind, IngestorReferenceKind, ModelKind, NodeRef,
-    ParametrizerName, RelayName, RelayParametrization, SchemaName, StateInspectedProcessor,
-    WindowBound, WindowStateLimit, WireSchemaName,
+    IngestorEntityKind, IngestorReferenceKind, ModelKind, NodeRef, ParametrizerName, RelayName,
+    RelayParametrization, ReordererName, SchemaName, StateInspectedProcessor, WindowBound,
+    WindowStateLimit, WireSchemaName,
 };
 
 /// The graph node named by a `SHOW <kind> <name> [MATERIALIZED] STATE` statement.
@@ -79,10 +79,9 @@ pub enum SemanticReference {
     SchemaField(SchemaName),
     WireSchemaField(ModelKind, WireSchemaName),
     RelayField(RelayName),
-    /// Fields of the first (schema-equivalent) input of an existing deduplicator.
-    DeduplicatorInputField(crate::DeduplicatorName),
-    /// Dynamic `tensor_<n>` state tables declared by an inferencer.
-    InferencerStateTable(InferencerName),
+    /// Fields of the first (schema-equivalent) input of an existing processor, which the key its
+    /// `ALTER` constructs reads as `input`.
+    KeyInputField(KeyedProcessor),
     /// Branch key fields of the graph node a state-table `WHERE` filters.
     StateTableBranchField(StateTableTarget),
     /// Columns of the named state table in a state-table `WHERE`.
@@ -90,6 +89,9 @@ pub enum SemanticReference {
         target: StateTableTarget,
         table: FieldName,
     },
+    /// Fields of the key a reorderer orders the rows of its `pending` table by, in a state-table
+    /// `WHERE`.
+    StateTableOrderingKeyField(ReordererName),
     BuiltinFunction(BuiltinFunctionScope),
     Resource,
     ResourceVersion,
@@ -97,6 +99,13 @@ pub enum SemanticReference {
     SessionSubscription,
     RuntimeNode,
     Domain,
+}
+
+/// A processor that constructs a named key from its input, named by its own kind.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum KeyedProcessor {
+    Deduplicator(crate::DeduplicatorName),
+    Reorderer(crate::ReordererName),
 }
 
 /// The direction a clause uses the codec it names in.

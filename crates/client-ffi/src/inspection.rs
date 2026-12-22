@@ -23,6 +23,7 @@ pub enum NxInspectionColumnScope {
     Partition = 1,
     Branch = 2,
     State = 3,
+    OrderingKey = 4,
 }
 
 impl From<InspectionColumnScope> for NxInspectionColumnScope {
@@ -31,6 +32,7 @@ impl From<InspectionColumnScope> for NxInspectionColumnScope {
             InspectionColumnScope::Partition => Self::Partition,
             InspectionColumnScope::Branch => Self::Branch,
             InspectionColumnScope::State => Self::State,
+            InspectionColumnScope::OrderingKey => Self::OrderingKey,
         }
     }
 }

@@ -18,13 +18,15 @@ use meticulous::ResultExt as _;
 use nervix_connector::{IngestorConnector as _, OutwardTlsPolicy, PartitionInspectorHost};
 use nervix_execution::{Executor, MemoryClass};
 use nervix_models::ClientConfigEntry;
-use nervix_primitives::sync::oneshot;
+use nervix_primitives::{sync::oneshot, time::sleep};
 use rdkafka::{mocking::MockCluster, producer::DefaultProducerContext};
 
 use super::{
     DomainOffsetPosition, GroupCommitRequest, KafkaConsumer, KafkaGroupCommit, KafkaTopicIngestor,
     KafkaTopicIngestorPlan, TopicPartitionInspector,
-    commit_tests::{GROUP, HELD_ROUND_TRIP, cluster, host_on, plan, publish, read_positions},
+    commit_tests::{
+        GROUP, HELD_ROUND_TRIP, cluster, host_on, plan, publish, read_positions, short_session_plan,
+    },
 };
 use crate::topic::retirement_tests::{
     BusyConnectorWorker, connector_workers_reach, single_connector_worker,
@@ -264,6 +266,106 @@ async fn a_commit_answered_after_its_ingestor_was_dropped_keeps_the_consumer_unt
                 && workers.completed == before.completed + 2
                 && workers.active == 0
         },
+    )
+    .await;
+}
+
+/// A commit whose broker never returns ends with its group's session: it waits no longer for a
+/// coordinator, its job gives its connector worker back, and the consumer is destroyed.
+#[nervix_primitives::test]
+async fn a_commit_whose_broker_never_returns_ends_with_its_group_session() {
+    let broker = cluster();
+    publish(&broker).await;
+    let executor = Executor::default();
+    let host = host_on(&executor);
+    let plan = short_session_plan(&broker, KafkaGroupCommit::EachAcknowledgedBatch);
+    let mut ingestor = KafkaTopicIngestor::open(plan, &host, 0)
+        .await
+        .assured("the ingestor accepts its group and broker configuration");
+    ingestor
+        .resume(&host)
+        .await
+        .assured("the ingestor subscribes to its topic");
+    let positions = read_positions(&mut ingestor, &host).await;
+    broker
+        .broker_round_trip_time(1, HELD_ROUND_TRIP)
+        .assured("the test broker can hold its replies");
+    let before = executor.connector_blocking();
+    let request = GroupCommitRequest::positions(&positions)
+        .assured("the delivered record has a valid next offset");
+    let mut commit = Box::pin(ingestor.commits.commit(
+        &ingestor.control,
+        &ingestor.consumer,
+        GROUP,
+        request,
+    ));
+    let first_poll = poll_fn(|context| Poll::Ready(commit.as_mut().poll(context))).await;
+    assert!(first_poll.is_pending(), "the held broker has not answered");
+    connector_workers_reach(
+        &executor,
+        "the held commit runs on a connector worker",
+        |workers| workers.submitted == before.submitted + 1 && workers.active == 1,
+    )
+    .await;
+    drop(commit);
+    drop(ingestor);
+
+    broker
+        .broker_down(1)
+        .assured("the test broker can close its connections for good");
+
+    connector_workers_reach(
+        &executor,
+        "the commit ends without a coordinator, and then a connector job destroys the consumer",
+        |workers| {
+            workers.submitted == before.submitted + 2
+                && workers.completed == before.completed + 2
+                && workers.active == 0
+        },
+    )
+    .await;
+}
+
+/// A consumer under the driver's cadence commits once more as it closes. A broker lost during that
+/// commit holds its destruction back for at most its group's session.
+#[nervix_primitives::test]
+async fn a_consumer_whose_broker_is_lost_during_its_last_commit_is_destroyed() {
+    let broker = cluster();
+    publish(&broker).await;
+    let executor = Executor::default();
+    let host = host_on(&executor);
+    let plan = short_session_plan(&broker, KafkaGroupCommit::DriverCadence);
+    let mut ingestor = KafkaTopicIngestor::open(plan, &host, 0)
+        .await
+        .assured("the ingestor accepts its group and broker configuration");
+    ingestor
+        .resume(&host)
+        .await
+        .assured("the ingestor subscribes to its topic");
+    read_positions(&mut ingestor, &host).await;
+    broker
+        .broker_round_trip_time(1, HELD_ROUND_TRIP)
+        .assured("the test broker can hold its replies");
+    let before = executor.connector_blocking();
+
+    drop(ingestor);
+    connector_workers_reach(
+        &executor,
+        "a connector job closes the consumer",
+        |workers| workers.submitted == before.submitted + 1 && workers.active == 1,
+    )
+    .await;
+    // The consumer sends its last commit as soon as it closes, and the broker holds the answer. A
+    // broker lost any earlier only leaves the commit without a coordinator from the start.
+    sleep(Duration::from_millis(500)).await;
+    broker
+        .broker_down(1)
+        .assured("the test broker can close its connections for good");
+
+    connector_workers_reach(
+        &executor,
+        "the consumer is destroyed although its broker never answers its last commit",
+        |workers| workers.completed == before.completed + 1 && workers.active == 0,
     )
     .await;
 }

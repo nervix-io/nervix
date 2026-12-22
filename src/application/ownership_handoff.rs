@@ -62,7 +62,8 @@ use super::{
 };
 use crate::{
     registry::{
-        EntityGatePlan, EntityHoldPhase, OwnershipFingerprints, ownership_handoff_gate_participants,
+        EntityGatePlan, EntityHoldPhase, OwnershipFingerprints, RecordCarriers,
+        ownership_handoff_gate_participants,
     },
     runtime::{
         OwnershipHandoffActivationFailure, OwnershipHandoffError, OwnershipHandoffResult, Runtime,
@@ -137,6 +138,8 @@ struct LaterHoldScopes<'a> {
     planned: &'a ScheduledDomain,
     scopes: &'a [EntityHoldPhase],
     former_owners: &'a [ClusterNodeName],
+    /// Where the records of the move's ingestors can wait to be finished.
+    carriers: &'a RecordCarriers,
     preparation_deadline: nervix_primitives::time::Instant,
     handoff: &'a mut PlannedOwnershipHandoff,
 }
@@ -1647,6 +1650,7 @@ impl SessionServiceImpl {
             planned,
             scopes,
             former_owners,
+            carriers,
             preparation_deadline,
             handoff,
         } = later;
@@ -1674,6 +1678,7 @@ impl SessionServiceImpl {
                             participants: EntityGateParticipants::AvailableAmong(
                                 &scope_participants,
                             ),
+                            carriers,
                         },
                         preparation_deadline,
                     ),
@@ -1703,6 +1708,13 @@ impl SessionServiceImpl {
             .await?;
         }
         Ok(())
+    }
+
+    /// Resolves once this node no longer leads under `tenure`, as far as it observes: another
+    /// leadership followed it, or this node stopped observing the leadership.
+    pub(in crate::application) async fn leadership_ended(&self, tenure: &LeaderTenure) {
+        let mut topology = self.inner.consensus.subscribe_topology();
+        topology.changed_tenure(Some(tenure)).await;
     }
 
     #[expect(
@@ -1811,7 +1823,7 @@ impl SessionServiceImpl {
         // its record ends, so the hold grows phase by phase rather than taking a hold per phase,
         // and a unit the move leaves alone between moved units still delivers what they sent it.
         let scopes = gate_plan
-            .hold_order(Some(&current.schedule))
+            .hold_order(Some(current))
             .growing_scopes(gate_plan.relays(), gate_plan.targets());
         let (first_scope, later_scopes) = scopes
             .split_first()
@@ -1857,7 +1869,10 @@ impl SessionServiceImpl {
                     .to_string(),
             })
         })?;
-        let gate = nervix_primitives::declare_timer!(
+        // The hold waits until the records of every moved ingestor are finished, and a node that
+        // takes no other part in the move can hold them.
+        let carriers = gate_plan.record_carriers(Some(current));
+        let engagement = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout_at(
@@ -1870,13 +1885,29 @@ impl SessionServiceImpl {
                         purpose: EntityGatePurpose::OwnershipHandoff,
                         holder: GateHolder::Move(&step),
                         participants: EntityGateParticipants::AvailableAmong(&first_participants),
+                        carriers: &carriers,
                     },
                     preparation_deadline,
                     impact.clone(),
                 ),
             )
-        )
-        .await;
+        );
+        // A participant answers only the node it sees leading, and waits for that. A coordinator
+        // whose leadership ended leaves the recorded move to the executor of the next leader, so
+        // no participant waits for it.
+        let gate = nervix_primitives::select! {
+            biased;
+            engaged = engagement => engaged,
+            () = self.leadership_ended(&tenure) => {
+                return Err(Report::new(DomainAlterError::EntityGate {
+                    domain: domain.clone(),
+                    operation: EntityGatePurpose::OwnershipHandoff.operation_name(),
+                    reason: "this node stopped leading the cluster before every participant held \
+                             the planned move"
+                        .to_string(),
+                }));
+            }
+        };
         let gate = match gate {
             Ok(Ok(gate)) => gate,
             Ok(Err(error)) => {
@@ -1940,6 +1971,7 @@ impl SessionServiceImpl {
                 planned,
                 scopes: later_scopes,
                 former_owners: &former_owners,
+                carriers: &carriers,
                 preparation_deadline,
                 handoff: &mut handoff,
             })

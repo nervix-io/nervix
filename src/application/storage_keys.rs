@@ -1,31 +1,22 @@
-//! The node's storage keys: where its key document comes from, the checks that keep the published
-//! key provider current, and what they report.
+//! The node's storage keys: where its key document comes from, the first read as the node starts,
+//! the check and apply a node file reload makes, and what each reports.
 //!
 //! Layer: edges.
-//! - **Owns.** The provisioned key source, the first check at startup, the reload loop that file
-//!   notifications and the reload interval wake, and the logs and metric observations of each
-//!   check.
-//! - **Depends on.** The storage key provider, the `notify` file-change notifications, primitive
-//!   timers and notifications, and the node's metrics.
-//! - **Must not know.** What stored data a key protects, or how a document is decoded or adopted.
-//!
-//! The directories holding the document and its secret files are watched, not only the files, so
-//! an atomic replacement (a Kubernetes secret's directory swap, an editor's rename) is seen. A
-//! notification only wakes a check; the check decides from what the files are.
+//! - **Owns.** The provisioned key source, the first read at startup, the storage-key participant
+//!   of a node file reload, and the logs and metric observations of each read.
+//! - **Depends on.** The storage key loader and provider, and the node's metrics.
+//! - **Must not know.** What stored data a key protects, how a document is decoded or adopted, or
+//!   when the node reloads its files.
 
-use std::{collections::BTreeSet, fmt, path::PathBuf, time::Duration};
+use std::{fmt, path::PathBuf};
 
+use error_stack::Report;
 use nervix_models::ControlPlaneCapabilities;
-use nervix_primitives::{
-    sync::{Arc, CancellationToken, Notify},
-    task::JoinHandle,
-    time::{MissedTickBehavior, interval},
-};
 use nervix_storage_keys::{
-    CheckOutcome, DocumentLimits, KeySource, Loader, StorageKeys, Unavailability,
+    CheckOutcome, DocumentLimits, KeySource, Loader, ReloadApplied, ReloadCandidate, ReloadRefusal,
+    StorageKeys, Subject, Summary, Unavailability,
 };
-use notify::Watcher as _;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use crate::metrics::{RuntimeMetrics, StorageKeyObservations};
@@ -36,9 +27,10 @@ pub enum StorageKeySource {
     /// The node runs without storage keys.
     #[default]
     None,
-    /// The document itself, fixed until the node restarts.
+    /// The document itself, fixed until the node restarts. A reload reads the secret files it
+    /// names again.
     Inline(Zeroizing<String>),
-    /// A document file, re-read when it or a secret file it references changes.
+    /// A document file, read again with the secret files it names by every reload.
     File(PathBuf),
 }
 
@@ -84,209 +76,131 @@ impl StorageKeySource {
     }
 }
 
-/// The published provider and the loop that keeps it current.
+/// The published provider and, for a node with a key source, its reload participant.
 pub(in crate::application) struct StorageKeyService {
     pub(in crate::application) keys: StorageKeys,
-    pub(in crate::application) reload: Option<JoinHandle<()>>,
+    pub(in crate::application) reload: Option<StorageKeyReload>,
 }
 
-/// Read the source once, publish what it provides, and start the reload loop for a source that
-/// can change.
+/// Reads the source once as the node starts and publishes what it provides.
 pub(in crate::application) async fn start(
     source: StorageKeySource,
     capabilities: &ControlPlaneCapabilities,
     metrics: &RuntimeMetrics,
-    shutdown: CancellationToken,
 ) -> StorageKeyService {
-    let watches_files = matches!(source, StorageKeySource::File(_));
     let limits = DocumentLimits {
         max_document_bytes: capabilities.storage_keys_max_document_bytes().get(),
         max_entries: capabilities.storage_keys_max_entries().get(),
     };
-    let mut loader = Loader::new(source.into_key_source(), limits);
+    let loader = Loader::new(source.into_key_source(), limits);
     let keys = StorageKeys::new(loader.initial_state());
     let observations = StorageKeyObservations::default();
     metrics.install_storage_keys(keys.clone(), observations.clone());
-    let mut reporter = Reporter {
-        observations,
-        reported: None,
+    let outcome = loader.start(&keys).await;
+    report_start(&outcome, &observations);
+    let reload = match outcome {
+        CheckOutcome::NoSource => None,
+        CheckOutcome::Adopted { .. }
+        | CheckOutcome::Refused { .. }
+        | CheckOutcome::Unavailable { .. } => Some(StorageKeyReload {
+            loader,
+            keys: keys.clone(),
+            observations,
+        }),
     };
-    if let KeySource::None = loader.source() {
-        return StorageKeyService { keys, reload: None };
-    }
-    let outcome = loader.check(&keys).await;
-    reporter.report(&outcome);
-    if !watches_files && loader.watched_files().is_empty() {
-        return StorageKeyService { keys, reload: None };
-    }
-    let reload_keys = keys.clone();
-    let reload_interval = capabilities.storage_keys_reload_interval();
-    let reload = nervix_primitives::task::spawn(async move {
-        reload_loop(loader, reload_keys, reporter, reload_interval, shutdown).await;
-    });
-    StorageKeyService {
-        keys,
-        reload: Some(reload),
+    StorageKeyService { keys, reload }
+}
+
+/// Logs what the first read found, and counts a read that adopted nothing.
+fn report_start(outcome: &CheckOutcome, observations: &StorageKeyObservations) {
+    match outcome {
+        CheckOutcome::NoSource => {}
+        CheckOutcome::Adopted {
+            summary,
+            unavailable,
+        } => report_adoption(summary, unavailable, observations),
+        CheckOutcome::Refused { failure } => {
+            observations.record_failure(Unavailability::InvalidMaterial);
+            warn!(
+                "storage keys refused: invalid material: {failure}; no storage keys are available"
+            );
+        }
+        CheckOutcome::Unavailable { class } => {
+            observations.record_failure(*class);
+            warn!("storage key source unavailable: {class}; no storage keys are available");
+        }
     }
 }
 
-/// Logs each distinct outcome once and counts every check that did not adopt.
-struct Reporter {
+fn report_adoption(
+    summary: &Summary,
+    unavailable: &[(Subject, Unavailability)],
+    observations: &StorageKeyObservations,
+) {
+    observations.record_adoption();
+    info!(
+        single = summary.single,
+        dictionary = summary.dictionary,
+        roots = summary.roots,
+        generations = summary.generations,
+        unavailable_generations = summary.unavailable_generations,
+        metadata = summary.metadata,
+        "storage keys adopted"
+    );
+    for (subject, class) in unavailable {
+        warn!(%subject, %class, "a storage key generation is unavailable");
+    }
+}
+
+/// What a reload's check found in the key source.
+pub(in crate::application) struct StorageKeyCandidate(ReloadCandidate);
+
+/// Why the key source a reload read cannot replace the keys in use.
+#[derive(Debug, thiserror::Error)]
+#[error("the storage key source cannot replace the keys in use")]
+pub(in crate::application) struct StorageKeyReloadError;
+
+/// The storage-key participant of a node file reload.
+pub(in crate::application) struct StorageKeyReload {
+    loader: Loader,
+    keys: StorageKeys,
     observations: StorageKeyObservations,
-    reported: Option<String>,
 }
 
-impl Reporter {
-    fn report(&mut self, outcome: &CheckOutcome) {
-        let described = match outcome {
-            CheckOutcome::Unchanged => return,
-            CheckOutcome::Adopted {
+impl StorageKeyReload {
+    /// Reads the whole key source again and checks it can replace the keys in use. Publishes
+    /// nothing.
+    pub(in crate::application) async fn check(
+        &self,
+    ) -> Result<StorageKeyCandidate, Report<StorageKeyReloadError>> {
+        let candidate = self
+            .loader
+            .check_reload(&self.keys)
+            .await
+            .map_err(|report| report.change_context(StorageKeyReloadError))?;
+        Ok(StorageKeyCandidate(candidate))
+    }
+
+    /// Publishes a checked candidate, and returns whether it changed the keys. Cannot fail.
+    pub(in crate::application) fn apply(&mut self, candidate: StorageKeyCandidate) -> bool {
+        match self.loader.apply_reload(&self.keys, candidate.0) {
+            ReloadApplied::Unchanged => false,
+            ReloadApplied::Adopted {
                 summary,
                 unavailable,
             } => {
-                self.observations.record_adoption();
-                info!(
-                    single = summary.single,
-                    dictionary = summary.dictionary,
-                    roots = summary.roots,
-                    generations = summary.generations,
-                    unavailable_generations = summary.unavailable_generations,
-                    metadata = summary.metadata,
-                    "storage keys adopted"
-                );
-                for (subject, class) in unavailable {
-                    warn!(%subject, %class, "a storage key generation is unavailable");
-                }
-                self.reported = None;
-                return;
+                report_adoption(&summary, &unavailable, &self.observations);
+                true
             }
-            CheckOutcome::LossPending { losses } => {
-                debug!(
-                    losses,
-                    "a storage key source went missing; the next check confirms it before the \
-                     keys are dropped"
-                );
-                return;
-            }
-            CheckOutcome::Refused { failure, kept } => {
-                self.observations
-                    .record_failure(Unavailability::InvalidMaterial);
-                let consequence = if *kept {
-                    "keeping the previously adopted keys"
-                } else {
-                    "no storage keys are available"
-                };
-                format!(
-                    "storage keys replacement refused: invalid material: {failure}; {consequence}"
-                )
-            }
-            CheckOutcome::Unavailable { class } => {
-                self.observations.record_failure(*class);
-                format!("storage key source unavailable: {class}; no storage keys are available")
-            }
-        };
-        if self.reported.as_ref() != Some(&described) {
-            warn!("{described}");
-            self.reported = Some(described);
-        }
-    }
-}
-
-/// The directories whose entries hold the watched files.
-fn directories(files: &[PathBuf]) -> BTreeSet<PathBuf> {
-    let mut directories = BTreeSet::new();
-    for file in files {
-        if let Some(parent) = file.parent() {
-            directories.insert(parent.to_path_buf());
-        }
-    }
-    directories
-}
-
-/// File notifications of the watched directories, each of which wakes the next check.
-struct DirectoryWatch {
-    watcher: Option<notify::RecommendedWatcher>,
-    watched: BTreeSet<PathBuf>,
-}
-
-impl DirectoryWatch {
-    fn new(wake: Arc<Notify>) -> Self {
-        let watcher = notify::recommended_watcher(move |_event: notify::Result<notify::Event>| {
-            wake.notify_one();
-        });
-        let watcher = match watcher {
-            Ok(watcher) => Some(watcher),
-            Err(error) => {
-                warn!(
-                    error = %error,
-                    "file notifications are unavailable; storage keys are re-read on the reload interval only"
-                );
-                None
-            }
-        };
-        Self {
-            watcher,
-            watched: BTreeSet::new(),
         }
     }
 
-    /// Watch exactly the directories of `files`.
-    fn follow(&mut self, files: &[PathBuf]) {
-        let Some(watcher) = self.watcher.as_mut() else {
+    /// Counts a reload the key source itself refused, and marks the keys in use as kept.
+    pub(in crate::application) fn record_refusal(&mut self, error: &Report<StorageKeyReloadError>) {
+        let Some(refusal) = error.downcast_ref::<ReloadRefusal>() else {
             return;
         };
-        let wanted = directories(files);
-        for removed in self.watched.difference(&wanted) {
-            if let Err(error) = watcher.unwatch(removed) {
-                debug!(directory = %removed.display(), error = %error, "stopped watching a key directory");
-            }
-        }
-        let mut watched = BTreeSet::new();
-        for directory in wanted {
-            if self.watched.contains(&directory) {
-                watched.insert(directory);
-                continue;
-            }
-            match watcher.watch(&directory, notify::RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    watched.insert(directory);
-                }
-                Err(error) => debug!(
-                    directory = %directory.display(),
-                    error = %error,
-                    "a key directory cannot be watched yet; the reload interval covers it"
-                ),
-            }
-        }
-        self.watched = watched;
-    }
-}
-
-async fn reload_loop(
-    mut loader: Loader,
-    keys: StorageKeys,
-    mut reporter: Reporter,
-    reload_interval: Duration,
-    shutdown: CancellationToken,
-) {
-    let wake = Arc::new(Notify::new());
-    let mut watch = DirectoryWatch::new(Arc::clone(&wake));
-    watch.follow(&loader.watched_files());
-    let mut ticker = nervix_primitives::declare_timer!(
-        outside,
-        "The storage key watcher also reloads files on its approved safety interval",
-        interval(reload_interval)
-    );
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        nervix_primitives::select! {
-            _ = shutdown.cancelled() => break,
-            _ = ticker.tick() => {}
-            _ = wake.notified() => {}
-        }
-        let outcome = loader.check(&keys).await;
-        reporter.report(&outcome);
-        watch.follow(&loader.watched_files());
+        self.observations.record_failure(refusal.class());
+        self.loader.record_refused_reload(&self.keys, refusal);
     }
 }

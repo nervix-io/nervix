@@ -368,9 +368,7 @@ mod tests {
                             if arbitrary.entropy().flag() {
                                 ProcessorStateSection::Header
                             } else {
-                                ProcessorStateSection::Tensor(u32::from(
-                                    arbitrary.entropy().byte() % 4,
-                                ))
+                                ProcessorStateSection::State
                             }
                         }
                         _ => unreachable!("the generated kind is a state-inspected processor"),
@@ -420,11 +418,7 @@ mod tests {
                             ProcessorStateSection::Accumulators,
                         ],
                         ModelKind::Inferencer => {
-                            let mut sections = vec![ProcessorStateSection::Header];
-                            for index in 0..=u32::from(arbitrary.entropy().byte() % 8) {
-                                sections.push(ProcessorStateSection::Tensor(index));
-                            }
-                            sections
+                            vec![ProcessorStateSection::Header, ProcessorStateSection::State]
                         }
                         _ => unreachable!("the generated kind is a state-inspected processor"),
                     };

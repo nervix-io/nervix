@@ -422,28 +422,25 @@ impl CompiledEnvelope {
     ///
     /// Fails only when the envelope cannot be evaluated over the batch at all. A row whose own
     /// envelope cannot be evaluated keeps its reason, and the emitter rejects that row when it
-    /// publishes it.
+    /// publishes it. The batch keeps every acknowledgement it holds, whatever the evaluation ends
+    /// with.
     pub(in crate::runtime) async fn evaluate(
         &self,
         run: ProgramRun<'_>,
         source_relay: &RelayName,
-        published: &mut RelayRecordBatch,
+        published: &RelayRecordBatch,
         input: EnvelopeInput<'_>,
         side_inputs: &HashMap<String, RuntimeValue>,
-    ) -> Result<RowEnvelopes, PlannedGeneralFailure> {
+    ) -> PlannedGeneralResult<RowEnvelopes> {
         let (computed, partitioning) = match &self.computed {
             None => (None, None),
             Some(EnvelopePrograms::Common(computed)) => (Some(computed), None),
             Some(EnvelopePrograms::Sources(sources)) => {
                 let Some(source) = sources.by_relay.get(source_relay) else {
-                    let error = Report::new(EmitterEnvelopeError::MissingSource {
+                    return Err(Report::new(EmitterEnvelopeError::MissingSource {
                         relay: source_relay.clone(),
                     })
-                    .change_context(PlannedGeneralError::Envelope);
-                    return Err(PlannedGeneralFailure::new(
-                        error,
-                        std::mem::take(&mut published.acks),
-                    ));
+                    .change_context(PlannedGeneralError::Envelope));
                 };
                 (source.computed.as_ref(), source.partitioning)
             }
@@ -456,12 +453,9 @@ impl CompiledEnvelope {
                     unreachable!("relay partitioning never selects an instance")
                 }
                 Err(error) => {
-                    return Err(PlannedGeneralFailure::new(
-                        error
-                            .change_context(EmitterEnvelopeError::SourcePartition)
-                            .change_context(PlannedGeneralError::Envelope),
-                        std::mem::take(&mut published.acks),
-                    ));
+                    return Err(error
+                        .change_context(EmitterEnvelopeError::SourcePartition)
+                        .change_context(PlannedGeneralError::Envelope));
                 }
             },
             None => None,
@@ -478,18 +472,14 @@ impl CompiledEnvelope {
                 destination,
             }));
         };
-        let acks = std::mem::take(&mut published.acks);
         let source = match input {
             EnvelopeInput::Published => None,
-            EnvelopeInput::Source { records, rows } => match records.selected(rows) {
-                Ok(selected) => Some(selected),
-                Err(error) => {
-                    let error = error
-                        .change_context(EmitterEnvelopeError::SelectSourceRecords)
-                        .change_context(PlannedGeneralError::Envelope);
-                    return Err(PlannedGeneralFailure::new(error, acks));
-                }
-            },
+            EnvelopeInput::Source { records, rows } => Some(
+                records
+                    .selected(rows)
+                    .change_context(EmitterEnvelopeError::SelectSourceRecords)
+                    .change_context(PlannedGeneralError::Envelope)?,
+            ),
         };
         let namespace_batches = match &source {
             Some(source) => vec![
@@ -512,31 +502,25 @@ impl CompiledEnvelope {
                 side_inputs,
                 ingest_metadata: None,
             },
-            acks,
+            &published.acks,
             None,
         )
         .await?;
         let row_count = published.batch.batch().num_rows();
         let ExecutedFilterMap {
             batch: evaluated,
-            acks,
             selected_rows,
             ..
         } = executed;
-        let rows = match computed.rows(
-            &self.fixed,
-            source_partition,
-            &evaluated,
-            &selected_rows,
-            row_count,
-        ) {
-            Ok(rows) => rows,
-            Err(error) => {
-                let error = error.change_context(PlannedGeneralError::Envelope);
-                return Err(PlannedGeneralFailure::new(error, acks));
-            }
-        };
-        published.acks = acks;
+        let rows = computed
+            .rows(
+                &self.fixed,
+                source_partition,
+                &evaluated,
+                &selected_rows,
+                row_count,
+            )
+            .change_context(PlannedGeneralError::Envelope)?;
         Ok(RowEnvelopes::Evaluated(rows.into_boxed_slice()))
     }
 }

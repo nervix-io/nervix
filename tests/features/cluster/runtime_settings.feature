@@ -15,7 +15,7 @@ Feature: Declared data-plane runtime settings
       """
     Then the last command output contains
       """
-      runtime-replication-poll=5s runtime-relay-memory-recheck=10ms runtime-checkpoint-announcement-retry=100ms runtime-replica-confirmation-recheck=100ms
+      runtime-replication-poll=5s runtime-relay-memory-recheck=10ms runtime-state-publication-interval=1s
       """
 
     Examples:
@@ -26,8 +26,7 @@ Feature: Declared data-plane runtime settings
   @deloxide_stress
   Scenario Outline: A node publishes its relay and replica cadence overrides on <cluster_size> nodes
     Given node-<cluster_size> starts with runtime-relay-memory-recheck = 14ms
-    And node-<cluster_size> starts with runtime-checkpoint-announcement-retry = 130ms
-    And node-<cluster_size> starts with runtime-replica-confirmation-recheck = 160ms
+    And node-<cluster_size> starts with runtime-state-publication-interval = 2s
     And a <cluster_size> node nervix cluster is started
     When these Plexus statements are executed on the leader node
       """
@@ -35,7 +34,7 @@ Feature: Declared data-plane runtime settings
       """
     Then the last command output contains
       """
-      runtime-relay-memory-recheck=14ms runtime-checkpoint-announcement-retry=130ms runtime-replica-confirmation-recheck=160ms
+      runtime-relay-memory-recheck=14ms runtime-state-publication-interval=2s
       """
 
     Examples:
@@ -53,7 +52,7 @@ Feature: Declared data-plane runtime settings
       """
     Then the last command output contains
       """
-      runtime-replica-confirmation-recheck=100ms runtime-stop-report-after=7s
+      runtime-state-publication-interval=1s runtime-stop-report-after=7s
       """
 
     Examples:

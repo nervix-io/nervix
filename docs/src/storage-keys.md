@@ -62,7 +62,7 @@ Each secret is 32 random bytes written as standard base64, and appears in one of
 
 | Form | Where the secret is |
 | --- | --- |
-| `{ "file": "<path>" }` | A file holding the base64 text, optionally followed by one line ending. The file is re-read when it changes. |
+| `{ "file": "<path>" }` | A file holding the base64 text, optionally followed by one line ending. A [file reload](#reading-changes) reads the file again. |
 | `{ "env": "<name>" }` | An environment variable holding the base64 text, read from the node's environment, which is fixed when the process starts. |
 | `{ "base64": "<text>" }` | The secret written inline. Anyone who can read the document reads the secret. |
 
@@ -74,8 +74,8 @@ appears once in its section, and every member not listed here is refused.
 
 | Option | Environment | Meaning |
 | --- | --- | --- |
-| `--storage-keys-file <path>` | `NERVIX_STORAGE_KEYS_FILE` | The document file. The node re-reads it, and the secret files it names, when they change. |
-| `--storage-keys <json>` | `NERVIX_STORAGE_KEYS` | The document itself, fixed until the node restarts. |
+| `--storage-keys-file <path>` | `NERVIX_STORAGE_KEYS_FILE` | The document file. A [file reload](#reading-changes) reads it again, and the secret files it names. |
+| `--storage-keys <json>` | `NERVIX_STORAGE_KEYS` | The document itself, fixed until the node restarts. A file reload reads the secret files it names again. |
 
 The two options exclude each other. A node given neither runs without storage keys. Give every
 node the same document: nodes that derive or read each other's data must agree on the scope, every
@@ -104,52 +104,46 @@ data once its nodes have the document the data was written under, with no import
 
 ## Reading Changes
 
-A node with a document file watches the directories that hold it and its secret files, through the
-operating system's file notifications (inotify on Linux, FSEvents on macOS). Watching the
-directory, not the file, sees an atomic replacement, such as the directory swap with which
-Kubernetes updates a mounted Secret. A notification only wakes a check. The node also checks every
-`storage-keys-reload-interval` (default 10 s), which covers a lost notification and a filesystem
-without them.
+A node reads its key source as it starts, and again only when SIGHUP asks it to [reload its
+files](node-settings.md#reloading-node-files): the document file, or the inline document, and every
+secret file the document names, whatever their timestamps say. A changed file, elapsed time or an
+earlier refusal starts no reload. Install every file first, then signal the node.
 
-A check first compares each watched file's identity, size and modification and change times with
-the previous check, and reads the files only when something changed. It saves what it observed
-before reading so the next check can see a replacement that arrives during the read. Writing a
-replacement to a sibling file and renaming it over the original lets a check see a complete
-document.
+A reload changes the keys only when the document and every secret it names are present and valid,
+and every other file the reload reads passed its check too; otherwise the node keeps every key it
+has. A source that holds the keys in use, secret for secret, changes nothing.
 
 ## Replacing The Document
 
-A check adopts a valid document whole, refuses a malformed one whole, and drops what a source that
-went away supplied:
+As the node starts, it adopts a valid document whole, adopts a generation whose secret it cannot
+read as unavailable, and runs without keys when the document itself cannot be read or decoded,
+reporting why. A reload is stricter, since the node already serves with the keys it holds:
 
-| The check finds | The node |
+| The reload finds | The node |
 | --- | --- |
-| A valid document | Adopts it. A key or generation it leaves out is gone at once: an operation that needs it reports `not_configured`. |
-| A document that is not valid JSON, is half written, breaks a rule of this chapter or exceeds a bound | Refuses it and keeps the adopted keys, reporting `invalid_material`. |
-| A valid document that changes the scope, the metadata secret or the secret of a generation the node holds | Refuses it whole and keeps the adopted keys, reporting `invalid_material`. |
-| A generation's secret file holding something that is not a 32-byte base64 secret | Keeps the secret it holds for that generation, which is still correct since a generation never changes; a generation it never held reports `invalid_material`. |
-| A generation's secret missing or unreadable | Drops that generation: operations that need it report `source_unreachable`, or `access_denied` when reading was refused. Everything else keeps working. |
-| The document missing or unreadable | Drops every key it supplied: operations report `source_unreachable` or `access_denied`. |
+| A valid document whose secrets are all present and valid | Adopts it. A key or generation it leaves out is gone at once: an operation that needs it reports `not_configured`. |
+| A document that is not valid JSON, is half written, breaks a rule of this chapter or exceeds a bound | Refuses the reload and keeps the adopted keys, reporting `invalid_material`. |
+| A valid document that changes the scope, the metadata secret or the secret of a generation the node holds | Refuses the reload and keeps the adopted keys, reporting `invalid_material`. |
+| A secret file holding something that is not a 32-byte base64 secret | Refuses the reload and keeps the adopted keys, reporting `invalid_material`. |
+| A secret missing or unreadable | Refuses the reload and keeps the adopted keys, reporting `source_unreachable`, or `access_denied` when reading was refused. |
+| The document missing or unreadable | Refuses the reload and keeps the adopted keys, reporting `source_unreachable` or `access_denied`. |
 
-A drop is adopted only when the next check sees the same loss, so the instant of an atomic
-replacement never drops keys. Deleting the document, or a secret file, revokes its keys within one
-`storage-keys-reload-interval` or the next notification after it. A brief unmount longer than one
-check makes the keys unavailable until the files return.
-
-A node that starts without a usable document runs without keys, reports why, and adopts the
-document as soon as a check finds it valid. Nothing is remembered across restarts, so a changed
-generation is only detected while a node runs; across a restart, a wrong secret fails the integrity
-check of every data key wrapped under the right one.
+A refused reload is reported as often as it is asked for, and the next SIGHUP reads every file
+again. Deleting a secret file or the document therefore revokes nothing: to remove a key or a
+generation, leave it out of a valid document and reload. A node that started without a usable
+document runs without keys until a reload finds the whole source valid. Nothing is remembered across
+restarts, so a changed generation is only detected while a node runs; across a restart, a wrong
+secret fails the integrity check of every data key wrapped under the right one.
 
 ## Rotation
 
 Rotation is staged so that every node can read what any node writes:
 
-1. Add the new generation to every node's document, keeping the active one. Wait until every node
-   reports the adoption.
-2. Make the new generation active on every node. New writes use it; data written under earlier
-   generations stays readable.
-3. Remove an earlier generation only when no data written under it remains.
+1. Add the new generation to every node's document, keeping the active one, and send every node
+   SIGHUP. Wait until every node reports the adoption.
+2. Make the new generation active on every node and send every node SIGHUP. New writes use it; data
+   written under earlier generations stays readable.
+3. Remove an earlier generation, and reload, only when no data written under it remains.
 
 The metadata secret has no generations: it names historical data and locates it, so changing it
 makes earlier lookups and headers unreadable.
@@ -660,7 +654,7 @@ the line and column, never the document's text.
 | `nervix_storage_keys_state` | `state`: `no_source`, `adopted`, `kept`, `unavailable` | 1 for what the source provides now; `kept` is an adopted document after a refused replacement. |
 | `nervix_storage_keys_entries` | `kind`: `single`, `dictionary`, `root` | Keys of each kind the adopted document defines. |
 | `nervix_storage_keys_generations` | `availability`: `available`, `unavailable` | Generations of the adopted document by whether their secret is available. |
-| `nervix_storage_keys_reload_failures_total` | `class`: `invalid_material`, `source_unreachable`, `access_denied` | Checks that did not adopt a replacement. |
+| `nervix_storage_keys_reload_failures_total` | `class`: `invalid_material`, `source_unreachable`, `access_denied` | Reads that adopted nothing because the key source failed: the first read as the node starts, and each reload the key source refused. |
 | `nervix_storage_keys_last_adoption_timestamp_seconds` | none | When the node last adopted a document, as Unix seconds. |
 
 No key name is a metric label. Each node's availability in cluster diagnostics belongs to a later

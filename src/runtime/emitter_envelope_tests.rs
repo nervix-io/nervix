@@ -119,7 +119,7 @@ fn batch(schema: Arc<CompiledSchema>, rows: Vec<Vec<(&str, RuntimeValue)>>) -> R
 
 async fn evaluate(
     envelope: &CompiledEnvelope,
-    published: &mut RelayRecordBatch,
+    published: &RelayRecordBatch,
     input: EnvelopeInput<'_>,
 ) -> RowEnvelopes {
     envelope
@@ -179,12 +179,12 @@ fn persistent_with_delay() -> RecordEnvelope {
 async fn an_envelope_that_computes_nothing_is_carried_by_every_row_alike() {
     let input = test_schema(&[("id", ParseAsType::String)]);
     let envelope = compile(persistent_with_delay(), Vec::new(), &input, None);
-    let mut published = batch(
+    let published = batch(
         input,
         vec![vec![("id", RuntimeValue::String("a".to_string()))]],
     );
 
-    let envelopes = evaluate(&envelope, &mut published, EnvelopeInput::Published).await;
+    let envelopes = evaluate(&envelope, &published, EnvelopeInput::Published).await;
 
     assert_eq!(envelopes.row_count(), None);
     assert_eq!(
@@ -244,7 +244,7 @@ async fn computed_values_are_evaluated_for_each_published_row_beside_the_fixed_c
         &input,
         None,
     );
-    let mut published = batch(
+    let published = batch(
         input,
         [
             ("first", "2026-10-27T10:00:00Z", 1),
@@ -261,7 +261,7 @@ async fn computed_values_are_evaluated_for_each_published_row_beside_the_fixed_c
         .collect(),
     );
 
-    let envelopes = evaluate(&envelope, &mut published, EnvelopeInput::Published).await;
+    let envelopes = evaluate(&envelope, &published, EnvelopeInput::Published).await;
 
     let expected = |id: &str, at: &str, priority: u8| RecordEnvelope {
         timestamp: Some(nanos(at)),
@@ -323,7 +323,7 @@ async fn a_routing_key_is_computed_for_every_row_and_names_its_clause_where_it_f
         &input,
         None,
     );
-    let mut published = batch(
+    let published = batch(
         input,
         [("orders", 2), ("audit", 0), ("orders", 3)]
             .into_iter()
@@ -336,7 +336,7 @@ async fn a_routing_key_is_computed_for_every_row_and_names_its_clause_where_it_f
             .collect(),
     );
 
-    let envelopes = evaluate(&envelope, &mut published, EnvelopeInput::Published).await;
+    let envelopes = evaluate(&envelope, &published, EnvelopeInput::Published).await;
 
     let outcomes = rows(&envelopes, 3);
     let [first, failed, last] = outcomes[..] else {
@@ -383,7 +383,7 @@ async fn a_row_whose_value_fails_has_no_envelope_and_names_the_value_that_failed
         &input,
         None,
     );
-    let mut published = batch(
+    let published = batch(
         input,
         [(7, 2), (7, 0), (9, 3)]
             .into_iter()
@@ -396,7 +396,7 @@ async fn a_row_whose_value_fails_has_no_envelope_and_names_the_value_that_failed
             .collect(),
     );
 
-    let envelopes = evaluate(&envelope, &mut published, EnvelopeInput::Published).await;
+    let envelopes = evaluate(&envelope, &published, EnvelopeInput::Published).await;
 
     let outcomes = rows(&envelopes, 3);
     let [divided, failed, last] = outcomes[..] else {
@@ -464,7 +464,7 @@ async fn values_read_their_own_source_record_and_the_output_the_route_constructe
     );
     let records = SourceRecords::of(&source);
     // The route kept the second and third source rows, in the reverse of their source order.
-    let mut published = batch(
+    let published = batch(
         output,
         ["beta", "alpha"]
             .into_iter()
@@ -474,7 +474,7 @@ async fn values_read_their_own_source_record_and_the_output_the_route_constructe
 
     let envelopes = evaluate(
         &envelope,
-        &mut published,
+        &published,
         EnvelopeInput::Source {
             records: &records,
             rows: &[2, 1],
@@ -550,16 +550,18 @@ async fn evaluated_envelopes_stay_with_the_publish_batch_they_were_evaluated_ove
             vec![("id", RuntimeValue::String("b".to_string()))],
         ],
     );
-    let publish_batch = EmitterPublishBatch::from_batch(published, Timestamp::from_unix_nanos(1));
+    let mut enveloped = EmitterPublishBatch::from_batch(published, Timestamp::from_unix_nanos(1));
 
-    let enveloped = publish_batch
-        .with_evaluated_envelopes(
+    enveloped
+        .evaluate_envelopes(
             &envelope,
-            &Executor::default(),
-            &SharedRemoteAckTiming::default(),
+            ProgramRun {
+                executor: &Executor::default(),
+                now: Timestamp::from_unix_nanos(1),
+                ack_timing: &SharedRemoteAckTiming::default(),
+            },
             EnvelopeInput::Published,
             &HashMap::default(),
-            Timestamp::from_unix_nanos(1),
         )
         .await
         .expect("the envelope evaluates over the batch");
@@ -627,7 +629,7 @@ async fn every_property_type_carries_a_value_of_its_own_type() {
     let envelope = compile(RecordEnvelope::default(), values, &input, None);
     // Each value lies outside the range of every narrower or differently signed type, so a
     // property read through another type's accessor cannot produce it.
-    let mut published = batch(
+    let published = batch(
         input,
         vec![vec![
             ("f_u8", RuntimeValue::U8(200)),
@@ -644,7 +646,7 @@ async fn every_property_type_carries_a_value_of_its_own_type() {
         ]],
     );
 
-    let envelopes = evaluate(&envelope, &mut published, EnvelopeInput::Published).await;
+    let envelopes = evaluate(&envelope, &published, EnvelopeInput::Published).await;
 
     let property = |name: &'static str, value: PropertyValue| RecordProperty { name, value };
     let expected = RecordEnvelope {
@@ -741,11 +743,11 @@ async fn explicit_keys_keep_their_inferred_value_kind_and_exact_empty_or_binary_
             fixture.context(),
         )
         .expect("the exact key type compiles");
-        let mut published = batch(
+        let published = batch(
             input.clone(),
             vec![vec![("id", RuntimeValue::String("café".to_owned()))]],
         );
-        let envelopes = evaluate(&compiled, &mut published, EnvelopeInput::Published).await;
+        let envelopes = evaluate(&compiled, &published, EnvelopeInput::Published).await;
         let destination = envelopes
             .destination(0)
             .expect("the row retained its explicit key");
@@ -826,7 +828,7 @@ async fn partition_only_envelopes_select_each_source_count_without_a_value_progr
                     ack_timing: &SharedRemoteAckTiming::default(),
                 },
                 &named(source),
-                &mut published,
+                &published,
                 EnvelopeInput::Published,
                 &HashMap::default(),
             )

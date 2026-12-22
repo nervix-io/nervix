@@ -547,9 +547,9 @@ fn every_statement_form_round_trips_canonically() {
 #[test]
 fn calls_and_scopes_named_like_clause_keywords_round_trip_in_every_region() {
     for source in [
-        "CREATE REORDERER peaks_in_order FROM sensors WHERE max(input.readings) > 0 BY \
-         (input.first + input.second) * 2 MAX TIME 10s UNPARAMETRIZED TO ordered_readings INHERIT \
-         ALL FLUSH IMMEDIATE;",
+        "CREATE REORDERER peaks_in_order FROM sensors WHERE max(input.readings) > 0 BY SCHEMA \
+         peak_order SET total = (input.first + input.second) * 2 MAX TIME 10s UNPARAMETRIZED TO \
+         ordered_readings INHERIT ALL FLUSH IMMEDIATE;",
         "CREATE HTTP REQUEST EMITTER send FROM source WHERE output.total > 0 TO api METHOD 'POST' \
          PATH '/events' ON RESPONSE 2xx OK ON RESPONSE 403 MISCONFIGURED ON RESPONSE 401, 407, \
          408, 425, 429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY \
@@ -559,8 +559,11 @@ fn calls_and_scopes_named_like_clause_keywords_round_trip_in_every_region() {
         "CREATE DEDUPLICATOR distinct_peaks FROM sensors FILTER WHERE max(input.readings) > 0 \
          DEDUPLICATE ON SCHEMA remembered INHERIT id SET peak = max(input.readings) MAX TIME 10m \
          UNPARAMETRIZED TO distinct_readings INHERIT ALL FLUSH IMMEDIATE;",
-        "CREATE REORDERER peaks_in_order FROM sensors BY (max(input.readings)) MAX TIME 10s \
-         UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH IMMEDIATE;",
+        "CREATE REORDERER peaks_in_order FROM sensors BY SCHEMA peak_order SET peak = \
+         (max(input.readings)) MAX TIME 10s UNPARAMETRIZED TO ordered_readings INHERIT ALL FLUSH \
+         IMMEDIATE;",
+        "ALTER REORDERER peaks_in_order SET BY SCHEMA peak_order INHERIT id SET name = \
+         replace(input.name, 'a', 'b'), SET MAX TIME 20m;",
         "CREATE CORRELATOR suffix_matches LEFT FROM sensors WHERE (right(left.name, 2) = \
          right.suffix) RIGHT FROM labels WHERE max(right.readings) > output.id CORRELATE WHERE \
          left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \

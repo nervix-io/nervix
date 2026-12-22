@@ -1,22 +1,74 @@
+use meticulous::ResultExt as _;
+
 use super::*;
 
 fn arm(patterns: &[HttpStatusPattern], outcome: HttpResponseOutcome) -> HttpResponseArm {
     HttpResponseArm {
         statuses: patterns.to_vec(),
+        condition: None,
         outcome,
     }
 }
 
-fn rules(arms: Vec<HttpResponseArm>, any: HttpResponseOutcome) -> HttpResponseRules {
-    HttpResponseRules { arms, any }
+/// An arm for 200 answers whose body satisfies `matcher`, with the program that takes its code.
+fn testing_body(
+    matcher: &str,
+    outcome: HttpResponseOutcome,
+    code: Option<&str>,
+) -> HttpResponseArm {
+    HttpResponseArm {
+        condition: Some(HttpBodyCondition {
+            matcher: matcher.to_string(),
+            code: code.map(str::to_string),
+        }),
+        ..arm(&[HttpStatusPattern::Status(200)], outcome)
+    }
 }
 
+fn rules(arms: Vec<HttpResponseArm>, any: HttpResponseOutcome) -> HttpResponseRules {
+    HttpResponseRules {
+        body: None,
+        arms,
+        any,
+    }
+}
+
+/// What the arms of a statement `reader` describes read a body as: JSON, within the bound only an
+/// emitter writes.
+fn json_body(reader: HttpResponseReader) -> HttpJudgedBody {
+    HttpJudgedBody {
+        format: HttpResponseFormat::Json,
+        max_size: match reader {
+            HttpResponseReader::Emitter => Some("64KiB".parse().assured("a valid size")),
+            HttpResponseReader::PollingIngestor => None,
+        },
+    }
+}
+
+const READERS: [HttpResponseReader; 2] = [
+    HttpResponseReader::Emitter,
+    HttpResponseReader::PollingIngestor,
+];
+
+/// The one reason a statement of either kind refuses `rules`.
 fn refusal(rules: &HttpResponseRules) -> HttpResponseRulesError {
+    let [emitter, ingestor] = READERS.map(|reader| refusal_of(rules, reader));
+    assert_eq!(emitter, ingestor, "both statements hold the arms alike");
+    emitter
+}
+
+fn refusal_of(rules: &HttpResponseRules, reader: HttpResponseReader) -> HttpResponseRulesError {
     rules
-        .validate()
+        .validate(reader)
         .expect_err("the arms are refused")
         .current_context()
         .clone()
+}
+
+fn assert_valid(rules: &HttpResponseRules) {
+    for reader in READERS {
+        assert_eq!(rules.validate(reader).ok(), Some(()), "{reader:?}");
+    }
 }
 
 /// A service that answers 409 for a record it already has, written as the second arm.
@@ -48,52 +100,87 @@ fn delivering_conflicts() -> HttpResponseRules {
     )
 }
 
-#[test]
-fn the_first_arm_that_names_a_status_decides_and_any_takes_the_rest() {
-    let rules = delivering_conflicts();
-    assert_eq!(rules.validate().ok(), Some(()));
-    for (status, outcome) in [
-        (200, HttpResponseOutcome::Ok),
-        (204, HttpResponseOutcome::Ok),
-        (299, HttpResponseOutcome::Ok),
-        (409, HttpResponseOutcome::Ok),
-        (401, HttpResponseOutcome::Misconfigured),
-        (403, HttpResponseOutcome::Misconfigured),
-        (429, HttpResponseOutcome::Retry),
-        (500, HttpResponseOutcome::Retry),
-        (599, HttpResponseOutcome::Retry),
-        (413, HttpResponseOutcome::RefusedAsDestinationLimit),
-        (422, HttpResponseOutcome::Refused),
-        (304, HttpResponseOutcome::Refused),
-        (100, HttpResponseOutcome::Refused),
-    ] {
-        assert_eq!(rules.outcome_of(status), outcome, "status {status}");
+/// A service that answers 200 to every request and says in the body whether it failed, for a
+/// statement `reader` describes.
+fn reading_bodies(reader: HttpResponseReader) -> HttpResponseRules {
+    HttpResponseRules {
+        body: Some(json_body(reader)),
+        ..rules(
+            vec![
+                arm(
+                    &[
+                        HttpStatusPattern::Status(502),
+                        HttpStatusPattern::Status(503),
+                    ],
+                    HttpResponseOutcome::Retry,
+                ),
+                testing_body(
+                    ".error == \"ratelimited\"",
+                    HttpResponseOutcome::Retry,
+                    None,
+                ),
+                testing_body(".ok == false", HttpResponseOutcome::Refused, Some(".error")),
+                arm(&[HttpStatusPattern::Hundred(2)], HttpResponseOutcome::Ok),
+            ],
+            HttpResponseOutcome::Refused,
+        )
     }
 }
 
 #[test]
-fn a_list_of_only_the_any_arm_gives_every_status_its_outcome() {
+fn arms_that_name_every_status_once_are_valid() {
+    assert_valid(&delivering_conflicts());
     let every = HttpResponseRules::every_status(HttpResponseOutcome::Retry);
-    assert_eq!(every.validate().ok(), Some(()));
-    for status in [100, 200, 404, 599] {
-        assert_eq!(every.outcome_of(status), HttpResponseOutcome::Retry);
-    }
+    assert_valid(&every);
     assert_eq!(every.to_canonical_plexus(), "ON RESPONSE ANY RETRY");
-    assert_eq!(every.option_value(), "ANY RETRY");
 }
 
 #[test]
 fn the_arms_render_as_a_statement_writes_them() {
-    let rules = delivering_conflicts();
     assert_eq!(
-        rules.to_canonical_plexus(),
+        delivering_conflicts().to_canonical_plexus(),
         "ON RESPONSE 2xx OK ON RESPONSE 409 OK ON RESPONSE 401, 403 MISCONFIGURED ON RESPONSE \
          429, 5xx RETRY ON RESPONSE 413 REFUSED AS DESTINATION LIMIT ON RESPONSE ANY REFUSED"
     );
+}
+
+/// The clauses that say how a body is read come once, before the first arm, and a condition's
+/// program is quoted in the form that holds its text.
+#[test]
+fn arms_that_test_the_body_render_after_the_clauses_that_say_how_it_is_read() {
+    let arms = "ON RESPONSE 502, 503 RETRY ON RESPONSE 200 WHERE JAQ '.error == \"ratelimited\"' \
+                RETRY ON RESPONSE 200 WHERE JAQ '.ok == false' REFUSED CODE JAQ '.error' ON \
+                RESPONSE 2xx OK ON RESPONSE ANY REFUSED";
     assert_eq!(
-        format!("ON RESPONSE {}", rules.option_value()),
-        rules.to_canonical_plexus()
+        reading_bodies(HttpResponseReader::Emitter).to_canonical_plexus(),
+        format!("RESPONSE FORMAT JSON MAX RESPONSE SIZE 64KiB {arms}")
     );
+    assert_eq!(
+        reading_bodies(HttpResponseReader::PollingIngestor).to_canonical_plexus(),
+        format!("RESPONSE FORMAT JSON {arms}")
+    );
+    let quoting = rules(
+        vec![testing_body(
+            ".state == 'late'",
+            HttpResponseOutcome::Misconfigured,
+            Some("\"a\" + 'b'"),
+        )],
+        HttpResponseOutcome::Ok,
+    );
+    assert_eq!(
+        quoting.to_canonical_plexus(),
+        "ON RESPONSE 200 WHERE JAQ \".state == 'late'\" MISCONFIGURED CODE JAQ $s$\"a\" + 'b'$s$ \
+         ON RESPONSE ANY OK"
+    );
+}
+
+#[test]
+fn every_format_is_written_as_its_own_word() {
+    let mut written = Vec::new();
+    for format in HttpResponseFormat::ALL {
+        written.push(format.to_string());
+    }
+    assert_eq!(written, ["JSON", "YAML", "TOML", "XML", "CBOR", "RAW"]);
 }
 
 #[test]
@@ -141,7 +228,7 @@ fn a_pattern_names_a_final_status_a_service_can_answer_with() {
         ],
         HttpResponseOutcome::Refused,
     );
-    assert_eq!(edges.validate().ok(), Some(()));
+    assert_valid(&edges);
 }
 
 #[test]
@@ -191,7 +278,106 @@ fn a_pattern_an_earlier_pattern_already_names_is_refused_as_unreachable() {
         ],
         HttpResponseOutcome::Retry,
     );
-    assert_eq!(narrowed.validate().ok(), Some(()));
+    assert_valid(&narrowed);
+}
+
+/// An arm with a condition leaves the answers it does not match to the arms after it, so the same
+/// status stays reachable there; an arm without one leaves none, to conditions either.
+#[test]
+fn a_condition_leaves_its_statuses_reachable_for_the_arms_after_it() {
+    for reader in READERS {
+        assert_eq!(reading_bodies(reader).validate(reader).ok(), Some(()));
+    }
+
+    let mut decided = reading_bodies(HttpResponseReader::Emitter);
+    decided.arms.swap(1, 3);
+    assert_eq!(
+        refusal_of(&decided, HttpResponseReader::Emitter),
+        HttpResponseRulesError::Unreachable {
+            pattern: "200".to_string(),
+            arm: 3,
+            covered_by: 2,
+        },
+        "the arm for 2xx answers decides every 200 before any condition sees its body"
+    );
+
+    let mut repeated = reading_bodies(HttpResponseReader::Emitter);
+    repeated.arms[1]
+        .statuses
+        .push(HttpStatusPattern::Status(200));
+    assert_eq!(
+        refusal_of(&repeated, HttpResponseReader::Emitter),
+        HttpResponseRulesError::Unreachable {
+            pattern: "200".to_string(),
+            arm: 2,
+            covered_by: 2,
+        },
+        "one arm names a status once"
+    );
+}
+
+#[test]
+fn a_statement_says_how_a_body_is_read_exactly_when_an_arm_tests_one() {
+    for reader in READERS {
+        let mut unread = reading_bodies(reader);
+        assert!(unread.read_bodies());
+        unread.body = None;
+        assert!(!unread.read_bodies());
+        let refused = refusal_of(&unread, reader);
+        assert_eq!(refused, HttpResponseRulesError::FormatRequired { arm: 2 });
+        assert!(
+            refused
+                .to_string()
+                .contains("WHERE JAQ reads the body, so write RESPONSE FORMAT before the arms"),
+            "{refused}"
+        );
+
+        let unused = HttpResponseRules {
+            body: Some(json_body(reader)),
+            ..delivering_conflicts()
+        };
+        assert_eq!(
+            refusal_of(&unused, reader),
+            HttpResponseRulesError::FormatUnused
+        );
+    }
+}
+
+/// An emitter reads a body for its arms alone, so it bounds that body itself; a polling ingestor
+/// bounds every body it reads already.
+#[test]
+fn only_an_emitter_bounds_the_body_its_arms_read_beside_their_format() {
+    let of_emitter = reading_bodies(HttpResponseReader::Emitter);
+    assert_eq!(
+        refusal_of(&of_emitter, HttpResponseReader::PollingIngestor),
+        HttpResponseRulesError::SizeRefused
+    );
+    let of_ingestor = reading_bodies(HttpResponseReader::PollingIngestor);
+    assert_eq!(
+        refusal_of(&of_ingestor, HttpResponseReader::Emitter),
+        HttpResponseRulesError::SizeRequired
+    );
+}
+
+#[test]
+fn an_ok_arm_takes_no_code_from_the_body() {
+    for reader in READERS {
+        let mut accepting = reading_bodies(reader);
+        accepting.arms[2].outcome = HttpResponseOutcome::Ok;
+        assert_eq!(
+            refusal_of(&accepting, reader),
+            HttpResponseRulesError::CodeWithoutError { arm: 3 }
+        );
+        for outcome in [
+            HttpResponseOutcome::Retry,
+            HttpResponseOutcome::Misconfigured,
+            HttpResponseOutcome::Refused,
+            HttpResponseOutcome::RefusedAsDestinationLimit,
+        ] {
+            accepting.arms[2].outcome = outcome;
+            assert_eq!(accepting.validate(reader).ok(), Some(()), "{outcome}");
+        }
+    }
 }
 
 #[test]

@@ -1,10 +1,10 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::ClusterNodeName;
+use nervix_models::{ClusterNodeIncarnation, ClusterNodeName};
 use nervix_primitives::sync::Arc;
 
-use super::{Announcer, AnnouncerStep, CheckpointReplication};
+use super::{Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch};
 
 /// How long an async test waits for a wake-up it expects before failing instead of hanging.
 const WAKE_BOUND: Duration = Duration::from_secs(10);
@@ -15,6 +15,13 @@ fn node(name: &str) -> ClusterNodeName {
 
 fn nodes(names: &[&str]) -> BTreeSet<ClusterNodeName> {
     names.iter().map(|name| node(name)).collect()
+}
+
+fn switch(incarnation: u64, counter: u64) -> ReadinessSwitch {
+    ReadinessSwitch {
+        incarnation: ClusterNodeIncarnation::new(incarnation),
+        counter,
+    }
 }
 
 fn offered(revision: u64, lagging: &[&str]) -> AnnouncerStep {
@@ -48,6 +55,123 @@ fn one_announcer_offers_the_newest_revision_to_the_replicas_that_lack_it() {
     replication.record(&node("node-2"), 5);
     replication.record(&node("node-3"), 7);
     assert_eq!(announcer.next(&replicas), AnnouncerStep::Finished);
+}
+
+#[test]
+fn a_revision_is_offered_to_each_replica_once() {
+    let replication = CheckpointReplication::new();
+    let replicas = nodes(&["node-2", "node-3"]);
+    let mut announcer = replication
+        .offer(3)
+        .assured("an idle replication starts an announcer");
+    assert_eq!(announcer.next(&replicas), offered(3, &["node-2", "node-3"]));
+    assert_eq!(
+        announcer.next(&replicas),
+        AnnouncerStep::Finished,
+        "nothing offers a revision again to a replica it was offered to"
+    );
+    let mut next = replication
+        .offer(4)
+        .assured("an offer after the announcement ended starts another announcer");
+    assert_eq!(next.next(&replicas), offered(4, &["node-2", "node-3"]));
+}
+
+#[test]
+fn a_replica_that_is_not_ready_is_offered_nothing_until_it_is_ready_again() {
+    let replication = CheckpointReplication::new();
+    let replicas = nodes(&["node-2", "node-3"]);
+    replication.replica_not_ready(&node("node-2"), switch(7, 1));
+    let mut announcer = replication
+        .offer(3)
+        .assured("an idle replication starts an announcer");
+    assert_eq!(announcer.next(&replicas), offered(3, &["node-3"]));
+    assert_eq!(announcer.next(&replicas), AnnouncerStep::Finished);
+    assert_eq!(
+        replication.ready_replicas(&replicas),
+        nodes(&["node-3"]),
+        "a replica that said it is not ready does not take offers"
+    );
+
+    let mut resumed = replication
+        .replica_ready(&node("node-2"), switch(7, 2))
+        .assured("a replica ready again is offered the newest revision");
+    assert_eq!(resumed.next(&replicas), offered(3, &["node-2"]));
+    assert_eq!(resumed.next(&replicas), AnnouncerStep::Finished);
+}
+
+#[test]
+fn a_late_switch_never_overrides_a_newer_one() {
+    let replication = CheckpointReplication::new();
+    let replicas = nodes(&["node-2"]);
+    let mut announcer = replication
+        .offer(1)
+        .assured("an idle replication starts an announcer");
+    assert_eq!(announcer.next(&replicas), offered(1, &["node-2"]));
+    assert_eq!(announcer.next(&replicas), AnnouncerStep::Finished);
+    drop(announcer);
+    let mut resumed = replication
+        .replica_ready(&node("node-2"), switch(7, 5))
+        .assured("a replica ready again is offered the newest revision");
+    replication.replica_not_ready(&node("node-2"), switch(7, 4));
+    assert_eq!(
+        resumed.next(&replicas),
+        offered(1, &["node-2"]),
+        "the older not-ready switch arrived late and changed nothing"
+    );
+    drop(resumed);
+    replication.replica_not_ready(&node("node-2"), switch(8, 1));
+    assert!(
+        replication.ready_replicas(&replicas).is_empty(),
+        "a switch of the replica's next run replaces every switch of the run before"
+    );
+}
+
+#[test]
+fn a_ready_replica_that_holds_the_newest_revision_is_offered_nothing() {
+    let replication = CheckpointReplication::new();
+    let replicas = nodes(&["node-2"]);
+    let mut announcer = replication
+        .offer(2)
+        .assured("an idle replication starts an announcer");
+    replication.record(&node("node-2"), 2);
+    assert_eq!(announcer.next(&replicas), AnnouncerStep::Finished);
+    drop(announcer);
+    let mut resumed = replication
+        .replica_ready(&node("node-2"), switch(1, 1))
+        .assured("a replica ready again starts an announcer");
+    assert_eq!(resumed.next(&replicas), AnnouncerStep::Finished);
+}
+
+#[test]
+fn a_replica_whose_offer_ended_undelivered_is_offered_the_newest_revision_again() {
+    let replication = CheckpointReplication::new();
+    let replicas = nodes(&["node-2"]);
+    let mut announcer = replication
+        .offer(3)
+        .assured("an idle replication starts an announcer");
+    assert_eq!(announcer.next(&replicas), offered(3, &["node-2"]));
+    assert_eq!(announcer.next(&replicas), AnnouncerStep::Finished);
+    drop(announcer);
+    let mut again = replication
+        .offer_again(&node("node-2"))
+        .assured("a replica offered again starts an announcer");
+    assert_eq!(
+        again.next(&replicas),
+        offered(3, &["node-2"]),
+        "the replica whose link returned is offered the newest revision once more"
+    );
+    assert_eq!(again.next(&replicas), AnnouncerStep::Finished);
+    drop(again);
+
+    replication.replica_not_ready(&node("node-2"), switch(1, 1));
+    let mut declined = replication
+        .offer_again(&node("node-2"))
+        .assured("offering again starts an announcer");
+    assert_eq!(
+        declined.next(&replicas),
+        AnnouncerStep::Finished,
+        "a replica that said it is not ready is offered nothing"
+    );
 }
 
 #[test]
@@ -159,6 +283,10 @@ enum Operation {
     Cancel,
     /// The replicated state goes away.
     Retire,
+    /// A replica says, with a switch, that it takes offers again.
+    Ready { replica: usize, switch: (u64, u64) },
+    /// A replica says, with a switch, that it cannot take offers.
+    NotReady { replica: usize, switch: (u64, u64) },
 }
 
 impl Operation {
@@ -167,9 +295,13 @@ impl Operation {
         let mut operations = Vec::new();
         let (whole_operations, _trailing_partial) = bytes.as_chunks::<3>();
         for chunk in whole_operations {
-            let operation = match chunk[0] % 8 {
+            let replica = usize::from(chunk[1]) % PROPERTY_REPLICAS;
+            // Two runs of each replica, each numbering its switches from a small range, so late
+            // and repeated switches occur.
+            let switch = (u64::from(chunk[2] >> 7), u64::from(chunk[2] % 8));
+            let operation = match chunk[0] % 10 {
                 0..=2 => Self::Report {
-                    replica: usize::from(chunk[1]) % PROPERTY_REPLICAS,
+                    replica,
                     revision: u64::from(chunk[2] % PROPERTY_REVISIONS),
                 },
                 3 | 4 => Self::Offer {
@@ -179,7 +311,9 @@ impl Operation {
                     assigned: chunk[1] % 16,
                 },
                 6 => Self::Cancel,
-                _ => Self::Retire,
+                7 => Self::Retire,
+                8 => Self::Ready { replica, switch },
+                _ => Self::NotReady { replica, switch },
             };
             operations.push(operation);
         }
@@ -195,6 +329,34 @@ enum ExpectedAnnouncement {
     Retired,
 }
 
+/// What the property expects the owner to know of one replica beside its progress.
+#[derive(Debug, Clone, Copy, Default)]
+struct ExpectedReplica {
+    /// The highest revision the replica reported.
+    held: Option<u64>,
+    /// The replica's newest switch, `(run, number, ready)`.
+    said: Option<(u64, u64, bool)>,
+    /// The newest revision offered to the replica since it last said it is ready.
+    offered: Option<u64>,
+}
+
+impl ExpectedReplica {
+    fn is_ready(&self) -> bool {
+        match self.said {
+            Some((_, _, ready)) => ready,
+            None => true,
+        }
+    }
+
+    /// Whether `switch` replaces the replica's newest switch.
+    fn superseded_by(&self, switch: (u64, u64)) -> bool {
+        match self.said {
+            Some((run, number, _)) => run != switch.0 || switch.1 > number,
+            None => true,
+        }
+    }
+}
+
 /// One placement's replication driven through a sequence, beside what the property expects of it.
 struct ReplicationProperty {
     replicas: [ClusterNodeName; PROPERTY_REPLICAS],
@@ -202,8 +364,9 @@ struct ReplicationProperty {
     production: Option<CheckpointReplication>,
     /// The announcer the property drives, while one runs.
     announcer: Option<Announcer>,
-    /// The highest revision each replica reported.
-    held: [Option<u64>; PROPERTY_REPLICAS],
+    expected: [ExpectedReplica; PROPERTY_REPLICAS],
+    /// The newest revision the owner offered.
+    newest: Option<u64>,
     announcement: ExpectedAnnouncement,
     /// How many replicas of each assignment held each revision after the previous step.
     holding: Vec<usize>,
@@ -220,7 +383,8 @@ impl ReplicationProperty {
             ],
             production: Some(CheckpointReplication::new()),
             announcer: None,
-            held: [None; PROPERTY_REPLICAS],
+            expected: [ExpectedReplica::default(); PROPERTY_REPLICAS],
+            newest: None,
             announcement: ExpectedAnnouncement::Idle,
             holding: Vec::new(),
         };
@@ -236,6 +400,8 @@ impl ReplicationProperty {
                 Operation::Step { assigned } => self.step(assigned),
                 Operation::Cancel => self.cancel(),
                 Operation::Retire => self.retire(),
+                Operation::Ready { replica, switch } => self.ready(replica, switch),
+                Operation::NotReady { replica, switch } => self.not_ready(replica, switch),
             }
             self.check();
         }
@@ -257,18 +423,20 @@ impl ReplicationProperty {
             return;
         };
         production.record(&self.replicas[replica], revision);
-        let raised = match self.held[replica] {
+        let raised = match self.expected[replica].held {
             Some(held) => held.max(revision),
             None => revision,
         };
-        self.held[replica] = Some(raised);
+        self.expected[replica].held = Some(raised);
     }
 
-    fn offer(&mut self, revision: u64) {
-        let Some(production) = self.production.as_ref() else {
-            return;
-        };
-        let started = production.offer(revision);
+    /// Record that the owner announces `revision`, and check whether `started` started an
+    /// announcer as expected.
+    fn expect_announcement(&mut self, revision: u64, started: Option<Announcer>) {
+        self.newest = Some(match self.newest {
+            Some(newest) => newest.max(revision),
+            None => revision,
+        });
         match self.announcement {
             ExpectedAnnouncement::Idle => {
                 assert!(
@@ -295,6 +463,59 @@ impl ReplicationProperty {
         }
     }
 
+    fn offer(&mut self, revision: u64) {
+        let Some(production) = self.production.as_ref() else {
+            return;
+        };
+        let started = production.offer(revision);
+        self.expect_announcement(revision, started);
+    }
+
+    fn ready(&mut self, replica: usize, switch: (u64, u64)) {
+        let Some(production) = self.production.as_ref() else {
+            return;
+        };
+        let started = production.replica_ready(
+            &self.replicas[replica],
+            ReadinessSwitch {
+                incarnation: ClusterNodeIncarnation::new(switch.0),
+                counter: switch.1,
+            },
+        );
+        let expected = &mut self.expected[replica];
+        if !expected.superseded_by(switch) {
+            assert!(started.is_none(), "a late switch changes nothing");
+            return;
+        }
+        expected.said = Some((switch.0, switch.1, true));
+        expected.offered = None;
+        let Some(newest) = self.newest else {
+            assert!(
+                started.is_none(),
+                "a replica of a placement that offered nothing is offered nothing"
+            );
+            return;
+        };
+        self.expect_announcement(newest, started);
+    }
+
+    fn not_ready(&mut self, replica: usize, switch: (u64, u64)) {
+        let Some(production) = self.production.as_ref() else {
+            return;
+        };
+        production.replica_not_ready(
+            &self.replicas[replica],
+            ReadinessSwitch {
+                incarnation: ClusterNodeIncarnation::new(switch.0),
+                counter: switch.1,
+            },
+        );
+        let expected = &mut self.expected[replica];
+        if expected.superseded_by(switch) {
+            expected.said = Some((switch.0, switch.1, false));
+        }
+    }
+
     fn step(&mut self, assigned: u8) {
         let replicas = self.assignment(assigned);
         let Some(announcer) = self.announcer.as_mut() else {
@@ -305,11 +526,11 @@ impl ReplicationProperty {
             ExpectedAnnouncement::Offering(revision) => {
                 let mut lagging = BTreeSet::new();
                 for (index, replica) in self.replicas.iter().enumerate() {
-                    let holds = match self.held[index] {
-                        Some(held) => held >= revision,
-                        None => false,
-                    };
-                    if replicas.contains(replica) && !holds {
+                    let state = &mut self.expected[index];
+                    let holds = state.held.is_some_and(|held| held >= revision);
+                    let offered = state.offered.is_some_and(|offered| offered >= revision);
+                    if replicas.contains(replica) && !holds && state.is_ready() && !offered {
+                        state.offered = Some(revision);
                         lagging.insert(replica.clone());
                     }
                 }
@@ -378,11 +599,18 @@ impl ReplicationProperty {
         let Some(production) = self.production.as_ref() else {
             return;
         };
+        let all = self.assignment(0b1111);
+        let ready = production.ready_replicas(&all);
         for (index, replica) in self.replicas.iter().enumerate() {
             let held = production.with_progress(|progress| progress.held(replica));
             assert_eq!(
-                held, self.held[index],
+                held, self.expected[index].held,
                 "a replica's progress is the highest revision it reported"
+            );
+            assert_eq!(
+                ready.contains(replica),
+                self.expected[index].is_ready(),
+                "a replica takes offers as its newest switch said"
             );
         }
         let holding = self.holding_counts();

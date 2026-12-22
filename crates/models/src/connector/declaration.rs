@@ -115,6 +115,11 @@ pub enum OptionValue {
     /// `ON RESPONSE <statuses> <outcome> … ON RESPONSE ANY <outcome>`: the ordered arms that say
     /// what each answer of an HTTP service means, the last one naming every other status.
     ResponseArms,
+    /// `RESPONSE FORMAT <format> … ON RESPONSE <statuses> WHERE JAQ '<matcher>' <outcome> … ON
+    /// RESPONSE ANY <outcome>`: such arms, of which some also test the answer's body. This is the one
+    /// value a statement opens before its option's keywords, with the clauses that say how the arms
+    /// read a body.
+    ResponseBodyArms,
 }
 
 /// One choice an option offers.

@@ -65,7 +65,7 @@ use crate::{
         MaterializedGenerationRecord, MaterializedInspectionPage, MaterializedPageReply,
         MaterializedStateCapture, MaterializedStateTableFilter, StatePageReadError,
         state_inspection_exchange::{receive_materialized_page, stream_materialized_page},
-        state_table_filter::CompiledStateTableFilter,
+        state_table_filter::{CompiledStateTableFilter, StateTableScopes},
     },
     state_inspection_cursor::{ContinuationScope, InspectedState, StateInspectionCursor},
 };
@@ -491,7 +491,7 @@ impl SessionServiceImpl {
         if table.as_str() != MATERIALIZED_RELAY_STATE_TABLE {
             return Err(StateInspectionRefusal::with_detail(
                 StateInspectionRejection::UnknownTable,
-                unknown_table_detail(ModelKind::Relay, table, 0),
+                unknown_table_detail(ModelKind::Relay, table),
             ));
         }
         let schema = domain_schedule
@@ -536,9 +536,12 @@ impl SessionServiceImpl {
             let udf_signatures = domain_udf_signatures(&domain_schedule.schedule);
             validate_state_table_where(
                 where_clause,
-                parametrized,
-                &branch_fields,
-                &state_fields,
+                StateTableScopes {
+                    parametrized,
+                    branch: &branch_fields,
+                    state: &state_fields,
+                    ordering_key: &[],
+                },
                 udf_signatures,
             )?;
         }
@@ -553,7 +556,7 @@ impl SessionServiceImpl {
         };
         let lookup = plan_direct_lookup(where_clause, parametrization, moving_partitions.is_some());
         let selection = lookup.owner_selection(parametrized);
-        let columns = state_table_columns(parametrized, &branch_fields, &state_fields);
+        let columns = state_table_columns(parametrized, &branch_fields, &state_fields, &[]);
         let limits = self.inner.session_limits;
         let settings = self.inner.runtime.state_inspection_settings();
         let rows = match page {
@@ -1058,9 +1061,12 @@ impl SessionServiceImpl {
             let udfs = self.inner.runtime.udf_executor(&request.domain);
             let filter = CompiledStateTableFilter::compile(
                 where_clause,
-                parametrized,
-                &branch_fields,
-                &state_fields,
+                StateTableScopes {
+                    parametrized,
+                    branch: &branch_fields,
+                    state: &state_fields,
+                    ordering_key: &[],
+                },
                 udfs.as_ref(),
             )
             .map_err(|error| {

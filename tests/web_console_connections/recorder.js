@@ -17,15 +17,24 @@
 //
 // It can also close the newest connection the page holds at a path, as a connection lost under the
 // console closes, and notes when it did.
+//
+// It keeps the first MAX_KEPT_ERRORS errors the page raises, each cut to MAX_ERROR_TEXT characters:
+// an uncaught exception, a rejection nothing handles, and a file of the page that failed to load. A
+// console that never starts constructs no WebSocket, so nothing else here tells why. The page's
+// own loader says when the console's application runs, and the recorder keeps that too.
 (() => {
   const NativeWebSocket = window.WebSocket;
   const FIRST_KEPT_FRAMES = 16;
   const LAST_KEPT_FRAMES = 64;
   const MAX_KEPT_FRAME_BYTES = 16 * 1024;
+  const MAX_KEPT_ERRORS = 16;
+  const MAX_ERROR_TEXT = 512;
   const connections = [];
   const losses = [];
   const entries = new WeakMap();
+  const errors = [];
   let moment = 0;
+  let started = false;
 
   const next = () => {
     moment += 1;
@@ -59,6 +68,32 @@
       received,
       bytes: Array.from(bytes),
     }));
+
+  const keepError = (text) => {
+    if (errors.length < MAX_KEPT_ERRORS) {
+      errors.push({ age: Math.round(performance.now()), text: text.slice(0, MAX_ERROR_TEXT) });
+    }
+  };
+
+  // A file that fails to load raises its event on its own element, which only a capturing listener
+  // sees. Its path names it; a query could carry the page's credentials.
+  window.addEventListener(
+    "error",
+    (event) => {
+      const file = event.target?.src || event.target?.href;
+      keepError(
+        file === undefined ? `${event.message}` : `failed to load ${new URL(file).pathname}`,
+      );
+    },
+    true,
+  );
+  window.addEventListener("unhandledrejection", (event) => {
+    keepError(`unhandled rejection: ${event.reason}`);
+  });
+
+  window.addEventListener("TrunkApplicationStarted", () => {
+    started = true;
+  });
 
   class RecordedWebSocket extends NativeWebSocket {
     constructor(...parameters) {
@@ -109,6 +144,8 @@
         })),
         losses: [...losses],
       }),
+      errors: () => [...errors],
+      started: () => started,
       lose: (path) => {
         for (let index = connections.length - 1; index >= 0; index -= 1) {
           const { entry, socket } = connections[index];

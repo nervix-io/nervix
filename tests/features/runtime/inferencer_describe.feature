@@ -14,6 +14,7 @@ Feature: Inferencer configuration and state summaries
       CREATE SCHEMA scored ( score <output_type> );
       CREATE RELAY features SCHEMA features UNPARAMETRIZED;
       CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER scoring FROM features
         USING RESOURCE inference VERSION 1 FILE '<model_file>' WORKING MEMORY RELEASED
         INPUTS { 'features' <tensor_type>[<input_axes>] = input.vector <extra_input> }
@@ -86,13 +87,13 @@ Feature: Inferencer configuration and state summaries
       """
 
     Examples:
-      | cluster_size | model_file               | state_clause                                                             | state_bytes | tensor_type       | input_type    | output_type   | input_axes | output_axes | output_tensor | extra_input                                       | execution_mode |
-      | 1            | models/simple_score.onnx |                                                                          | 0           | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | 2          | 1           | score         |                                                   | per message    |
-      | 3            | models/simple_score.onnx |                                                                          | 0           | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | 2          | 1           | score         |                                                   | per message    |
-      | 1            | models/running_sum.onnx  | STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS } | 8           | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | 2          | 1           | score         |                                                   | per message    |
-      | 3            | models/running_sum.onnx  | STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS } | 8           | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | 2          | 1           | score         |                                                   | per message    |
-      | 1            | models/batch_score.onnx  |                                                                          | 0           | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 2> | BATCH, 2   | BATCH, 2    | scores        | , 'mask' DENSE TENSOR<F32>[BATCH, 2] = input.mask | batched        |
-      | 3            | models/batch_score.onnx  |                                                                          | 0           | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 2> | BATCH, 2   | BATCH, 2    | scores        | , 'mask' DENSE TENSOR<F32>[BATCH, 2] = input.mask | batched        |
+      | cluster_size | model_file               | state_clause                                                                                              | state_bytes | tensor_type       | input_type    | output_type   | input_axes | output_axes | output_tensor | extra_input                                       | execution_mode | state_type    |
+      | 1            | models/simple_score.onnx |                                                                                                           | 0           | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | 2          | 1           | score         |                                                   | per message    | ARRAY<F32, 2> |
+      | 3            | models/simple_score.onnx |                                                                                                           | 0           | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | 2          | 1           | score         |                                                   | per message    | ARRAY<F32, 2> |
+      | 1            | models/running_sum.onnx  | STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } | 8           | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | 2          | 1           | score         | , 'state_in' DENSE TENSOR<F32>[2] = state.total   | per message    | ARRAY<F32, 2> |
+      | 3            | models/running_sum.onnx  | STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] } | 8           | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | 2          | 1           | score         | , 'state_in' DENSE TENSOR<F32>[2] = state.total   | per message    | ARRAY<F32, 2> |
+      | 1            | models/batch_score.onnx  |                                                                                                           | 0           | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 2> | BATCH, 2   | BATCH, 2    | scores        | , 'mask' DENSE TENSOR<F32>[BATCH, 2] = input.mask | batched        | ARRAY<F32, 2> |
+      | 3            | models/batch_score.onnx  |                                                                                                           | 0           | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 2> | BATCH, 2   | BATCH, 2    | scores        | , 'mask' DENSE TENSOR<F32>[BATCH, 2] = input.mask | batched        | ARRAY<F32, 2> |
 
   @inferencer_describe @inferencer_working_memory
   Scenario Outline: An inferencer states its working memory, which SHOW CREATE renders, DESCRIBE reports and every model run keeps
@@ -229,10 +230,11 @@ Feature: Inferencer configuration and state summaries
         FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER scoring FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE;
       """
@@ -339,9 +341,9 @@ Feature: Inferencer configuration and state summaries
       """
 
     Examples:
-      | cluster_size | replica_count | described_replicas | tensor_type       | input_type    | output_type   |
-      | 1            | 0             | -                  | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 3            | 1             | node-              | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | cluster_size | replica_count | described_replicas | tensor_type       | input_type    | output_type   | state_type    |
+      | 1            | 0             | -                  | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<F32, 2> |
+      | 3            | 1             | node-              | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<F32, 2> |
 
   @inferencer_describe
   Scenario Outline: A partitioned inferencer labels each unit's summary with its partition, as every DESCRIBE does
@@ -368,10 +370,11 @@ Feature: Inferencer configuration and state summaries
         FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER scoring FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE;
       """
@@ -429,9 +432,9 @@ Feature: Inferencer configuration and state summaries
       """
 
     Examples:
-      | cluster_size | tensor_type       | input_type    | output_type   |
-      | 1            | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 3            | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | cluster_size | tensor_type       | input_type    | output_type   | state_type    |
+      | 1            | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<F32, 2> |
+      | 3            | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<F32, 2> |
 
   @inferencer_describe
   Scenario: An inferencer whose unit owner stopped describes every other unit and the typed refusal of that unit
@@ -462,10 +465,11 @@ Feature: Inferencer configuration and state summaries
         FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
       CREATE INFERENCER scoring FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS }
+        INPUTS { 'features' DENSE TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
         OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
         PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE;
       """
@@ -513,6 +517,8 @@ Feature: Inferencer configuration and state summaries
       partition {{stopped_partition}} branches: unavailable (owner_unavailable)
       partition {{stopped_partition}} state bytes: unavailable (owner_unavailable)
       partition {{stopped_partition}} private state bytes: unavailable (owner_unavailable)
+      partition {{stopped_partition}} sessions: unavailable (owner_unavailable)
+      partition {{stopped_partition}} session bytes: unavailable (owner_unavailable)
       partition {{stopped_partition}} published revision: unavailable (owner_unavailable)
       partition {{stopped_partition}} persisted revision: unavailable (owner_unavailable)
       """
@@ -576,6 +582,107 @@ Feature: Inferencer configuration and state summaries
       branches: unavailable (owner_unavailable)
       state bytes: unavailable (owner_unavailable)
       private state bytes: unavailable (owner_unavailable)
+      sessions: unavailable (owner_unavailable)
+      session bytes: unavailable (owner_unavailable)
       published revision: unavailable (owner_unavailable)
       persisted revision: unavailable (owner_unavailable)
       """
+
+  @inferencer_describe @inferencer_session_memory
+  Scenario Outline: Every node reports what an inferencer's model sessions hold, and an evicted branch releases its session
+    # One session holds the model's 4 MiB table, which ONNX Runtime neither packs nor counts in its
+    # own statistics, and one run computes a 4 MiB matrix. Each branch loads a session of its own on
+    # its first record, so two branches hold the table twice. A session that retains its working
+    # memory keeps the matrix's room too. The third tenant's branch takes the place of the one that
+    # was idle longest, so there are still two sessions and what they hold does not grow.
+    Given the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has ONNX fixture resource directory "onnx_model" with "models/table_score.onnx" copied from fixture "table_score.onnx"
+    And the active domain is saved as placeholder "active_domain"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE inference;
+      UPLOAD RESOURCE inference VERSION '{{onnx_model}}';
+      CREATE SCHEMA features ( tenant STRING, vector <input_type> );
+      CREATE SCHEMA scored ( score <output_type> );
+      CREATE WIRE JSON SCHEMA features_wire MODE STRICT ( tenant string, vector array );
+      CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 2 EVICT LRU;
+      CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
+      CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge infer-sessions-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/features';
+      CREATE HTTP ENDPOINT INGESTOR feature_ingestor
+        FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
+        TO features INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE INFERENCER scoring FROM features
+        USING RESOURCE inference VERSION 1 FILE 'models/table_score.onnx' WORKING MEMORY <working_memory>
+        INPUTS { 'features' <tensor_type>[2] = input.vector }
+        OUTPUT SCHEMA { 'score' <tensor_type>[1] }
+        PARAMETRIZED BY by_tenant TO scored SET score = score FLUSH IMMEDIATE;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION scores TO scored;
+      START;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "inferencer" "scoring" is saved as placeholder "inference_owner"
+    And within "60s" every node describes inferencer "scoring" with 0 sessions holding from 0 to 0 bytes
+    When http payload is posted to node "node-1" with host "infer-sessions-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"acme","vector":[1.0,10.0]}
+      """
+    And http payload is posted to node "node-1" with host "infer-sessions-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"beta","vector":[100.0,1000.0]}
+      """
+    And http payload is posted to node "node-1" with host "infer-sessions-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"acme","vector":[2.0,20.0]}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"acme"} | "score":[22.0]
+      key={"tenant":"beta"} | "score":[2200.0]
+      key={"tenant":"acme"} | "score":[44.0]
+      """
+    And within "60s" every node describes inferencer "scoring" with 2 sessions holding from <least_bytes> to <most_bytes> bytes
+    And node "{{inference_owner}}" observability metric "nervix_inferencer_sessions" with labels eventually equals 2
+      """
+      domain="{{active_domain}}"
+      target="scoring"
+      """
+    And node "{{inference_owner}}" observability metric "nervix_inferencer_session_bytes" with labels eventually reaches at least <least_bytes>
+      """
+      domain="{{active_domain}}"
+      target="scoring"
+      """
+    When http payload is posted to node "node-1" with host "infer-sessions-{{test_id}}.example.com" path "/features"
+      """
+      {"tenant":"gamma","vector":[3.0,30.0]}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"gamma"} | "score":[66.0]
+      """
+    And within "60s" every node describes inferencer "scoring" with 2 sessions holding from <least_bytes> to <most_bytes> bytes
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then node "{{inference_owner}}" observability metric "nervix_inferencer_session_bytes" with labels is eventually absent
+      """
+      domain="{{active_domain}}"
+      target="scoring"
+      """
+
+    Examples:
+      | cluster_size | working_memory | least_bytes | most_bytes | tensor_type       | input_type    | output_type   |
+      | 1            | RELEASED       | 8388608     | 10485760   | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 1            | RETAINED       | 16777216    | 33554432   | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 3            | RELEASED       | 8388608     | 10485760   | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 3            | RETAINED       | 16777216    | 33554432   | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |

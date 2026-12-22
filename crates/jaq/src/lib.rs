@@ -1,8 +1,9 @@
 //! Compiled jaq programs and the schemaless wire formats they read and write.
 //!
-//! Codecs and websocket signaling protocols both express boundary behavior as jaq programs over
-//! self-describing payloads. This crate owns compiling those programs once, running them, and
-//! converting each supported format to and from the JSON values programs operate on.
+//! Codecs, websocket signaling protocols and the response arms of HTTP requests all express boundary
+//! behavior as jaq programs over self-describing payloads. This crate owns compiling those programs
+//! once, running them, and converting each supported format to and from the JSON values programs
+//! operate on.
 //!
 //! Layer: engines and infrastructure.
 //!
@@ -35,7 +36,7 @@ use jaq_fmts::{
     write::{self as jaq_write, Writer as JaqWriter},
 };
 use jaq_json::{Num as JaqNum, Val as JaqVal};
-use nervix_models::CodecJaqFormat;
+use nervix_models::{CodecJaqFormat, HttpResponseFormat};
 use serde::Deserialize as _;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use strum::IntoStaticStr;
@@ -151,9 +152,17 @@ impl From<serde_json::error::Category> for JsonNumberIssue {
     }
 }
 
-/// One value read from a payload, in the form a program runs on.
-#[derive(Debug)]
+/// One value read from a payload, in the form a program runs on. A clone shares what the value
+/// holds, so several programs can run on one payload without reading it again.
+#[derive(Debug, Clone)]
 pub struct JaqInput(JaqVal);
+
+impl JaqInput {
+    /// The `null` a program runs on where a payload holds nothing to read.
+    pub fn null() -> Self {
+        Self(JaqVal::Null)
+    }
+}
 
 impl TryFrom<JsonValue> for JaqInput {
     type Error = Report<JaqProgramError>;
@@ -217,6 +226,18 @@ impl CompiledJaqProgram {
         input: JsonValue,
     ) -> error_stack::Result<Option<JsonValue>, JaqProgramError> {
         run_first(&self.filter, JaqInput::try_from(input)?, Vec::new())
+    }
+
+    /// Whether the program, written as a matcher, accepts `input`: the first value it yields is
+    /// neither `null` nor `false`.
+    ///
+    /// Matchers probe payloads they were not written for, so a program that yields nothing, or
+    /// fails, does not accept the payload rather than failing its caller.
+    pub fn accepts(&self, input: JaqInput) -> bool {
+        match self.outputs(input).next() {
+            Some(Ok(JaqOutput(JaqVal::Null | JaqVal::Bool(false)))) | Some(Err(_)) | None => false,
+            Some(Ok(JaqOutput(_))) => true,
+        }
     }
 
     /// Run the program on one input value and yield its outputs in the order it produces them.
@@ -401,14 +422,14 @@ pub struct YamlScalarTagConflict {
 macro_rules! declare_jaq_native_formats {
     (
         common {$($Common:ident => $common_binary:literal,)+}
-        signaling_only {$($SignalingOnly:ident => $signaling_binary:literal,)+}
+        whole_payload {$($WholePayload:ident => $whole_binary:literal,)+}
     ) => {
         /// A self-describing wire format that jaq programs read from and write to.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, IntoStaticStr)]
         #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
         pub enum JaqNativeFormat {
             $($Common,)+
-            $($SignalingOnly,)+
+            $($WholePayload,)+
         }
 
         impl JaqNativeFormat {
@@ -420,14 +441,14 @@ macro_rules! declare_jaq_native_formats {
             pub fn is_binary(self) -> bool {
                 match self {
                     $(Self::$Common => $common_binary,)+
-                    $(Self::$SignalingOnly => $signaling_binary,)+
+                    $(Self::$WholePayload => $whole_binary,)+
                 }
             }
 
             fn jaq_format(self) -> JaqFormat {
                 match self {
                     $(Self::$Common => JaqFormat::$Common,)+
-                    $(Self::$SignalingOnly => JaqFormat::$SignalingOnly,)+
+                    $(Self::$WholePayload => JaqFormat::$WholePayload,)+
                 }
             }
         }
@@ -436,6 +457,15 @@ macro_rules! declare_jaq_native_formats {
             fn from(format: CodecJaqFormat) -> Self {
                 match format {
                     $(CodecJaqFormat::$Common => Self::$Common,)+
+                }
+            }
+        }
+
+        impl From<HttpResponseFormat> for JaqNativeFormat {
+            fn from(format: HttpResponseFormat) -> Self {
+                match format {
+                    $(HttpResponseFormat::$Common => Self::$Common,)+
+                    $(HttpResponseFormat::$WholePayload => Self::$WholePayload,)+
                 }
             }
         }
@@ -450,7 +480,7 @@ declare_jaq_native_formats! {
         Xml => false,
         Cbor => true,
     }
-    signaling_only {
+    whole_payload {
         Raw => false,
     }
 }
@@ -475,13 +505,12 @@ impl JaqNativeFormat {
         }
     }
 
-    /// Decode a payload into the single value it represents.
-    pub fn read_single_value(
+    /// Read the single value `payload` represents, in the form a program runs on.
+    pub fn read_single_input(
         self,
-        payload: &[u8],
-    ) -> error_stack::Result<JsonValue, JaqFormatError> {
-        let bytes = Bytes::copy_from_slice(payload);
-        let mut values = self.read_values(&bytes);
+        payload: &Bytes,
+    ) -> error_stack::Result<JaqInput, JaqFormatError> {
+        let mut values = self.read_values(payload);
         let Some(value) = values.next() else {
             return Err(Report::new(JaqFormatError::NoValue { format: self }));
         };
@@ -489,6 +518,15 @@ impl JaqNativeFormat {
         if values.next().is_some() {
             return Err(Report::new(JaqFormatError::MultipleValues { format: self }));
         }
+        Ok(value)
+    }
+
+    /// Decode a payload into the single value it represents.
+    pub fn read_single_value(
+        self,
+        payload: &[u8],
+    ) -> error_stack::Result<JsonValue, JaqFormatError> {
+        let value = self.read_single_input(&Bytes::copy_from_slice(payload))?;
         jaq_value_to_json(value.0).change_context(JaqFormatError::Decode { format: self })
     }
 
@@ -1333,6 +1371,87 @@ mod tests {
         let input = JaqInput::try_from(JsonValue::Null).expect("the input should convert");
 
         assert_eq!(program.outputs(input).take(3).count(), 3);
+    }
+
+    /// The first value a matcher yields decides, and only `null` and `false` refuse the payload:
+    /// zero and an empty string accept it, as jaq's own `select` reads them. A matcher that yields
+    /// nothing, or fails before its first value, was not written for the payload.
+    #[test]
+    fn a_matcher_accepts_a_payload_by_the_first_value_it_yields() {
+        for (matcher, accepted) in [
+            (".error", true),
+            (".count", true),
+            (".note", true),
+            (".error, false", true),
+            ("true, error(\"unread\")", true),
+            (".ok", false),
+            (".missing", false),
+            ("false, .error", false),
+            ("select(.ok)", false),
+            ("error(\"refused\")", false),
+            (".error.code", false),
+        ] {
+            let input = JaqInput::try_from(json!({
+                "ok": false,
+                "error": "full",
+                "count": 0,
+                "note": ""
+            }))
+            .expect("the input should convert");
+
+            assert_eq!(
+                CompiledJaqProgram::compile(matcher)
+                    .expect("program should compile")
+                    .accepts(input),
+                accepted,
+                "{matcher}"
+            );
+        }
+    }
+
+    /// The first value `source` yields for `input`, as JSON.
+    fn first_output(source: &str, input: JaqInput) -> JsonValue {
+        CompiledJaqProgram::compile(source)
+            .expect("program should compile")
+            .outputs(input)
+            .next()
+            .expect("the program yields a value")
+            .expect("the program runs")
+            .try_into()
+            .expect("the value is JSON")
+    }
+
+    #[test]
+    fn several_programs_run_on_one_reading_of_a_payload() {
+        let payload = Bytes::from_static(br#"{"ok": false, "error": "full"}"#);
+        let input = JaqNativeFormat::Json
+            .read_single_input(&payload)
+            .expect("the payload holds one JSON value");
+
+        assert_eq!(first_output(".ok", input.clone()), json!(false));
+        assert_eq!(first_output(".error", input), json!("full"));
+        assert_eq!(first_output(".error", JaqInput::null()), json!(null));
+    }
+
+    #[test]
+    fn a_raw_payload_that_is_not_text_is_still_one_input() {
+        let payload = Bytes::from_static(b"\xff\xfe private");
+        let input = JaqNativeFormat::Raw
+            .read_single_input(&payload)
+            .expect("RAW reads every payload");
+
+        assert!(
+            CompiledJaqProgram::compile("contains(\"private\")")
+                .expect("program should compile")
+                .accepts(input)
+        );
+    }
+
+    #[test]
+    fn every_response_format_reads_as_the_format_of_its_name() {
+        for format in HttpResponseFormat::ALL {
+            assert_eq!(JaqNativeFormat::from(format).name(), format.keyword());
+        }
     }
 
     #[test]

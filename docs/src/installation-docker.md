@@ -26,8 +26,11 @@ to its `docker run` command:
 Publish the HTTPS listener's port and choose a client-reachable advertised host and port for
 every node. The leaf certificate must cover that advertised hostname or IP address. Clients
 verify it against their configured CA, as shown in [Native Session TLS](installation-cargo.md#native-session-tls).
-The server validates and loads the files at startup. Replace the files in the mounted directory
-and restart the container to rotate them.
+The server validates and loads the files at startup. To rotate them, replace the files in the
+mounted directory and send the container SIGHUP, for example `docker kill --signal HUP <container>`:
+the node [reloads its files](node-settings.md#reloading-node-files) and presents the new
+certificate without a restart. Mount the directory rather than each file, or replace each file in
+place, since a bind mount of a single file keeps the file it was given when the container started.
 
 The console has separate HTTPS listener and certificate options. Its explicit advertised host
 and port must reach that HTTPS listener when it is enabled; see [Web Console](client-tools-web-console.md#opening-the-console).

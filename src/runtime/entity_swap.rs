@@ -831,6 +831,7 @@ impl Runtime {
         // state the previous task reads, so it waits until nothing else of the swap can fail, and
         // the units whose state it deletes start their replacements only after it.
         let mut purges_state = false;
+        let mut held_row_ordering = HeldRowOrdering::Continues;
         for purge in state_purges.get(entity).into_iter().flatten() {
             match purge {
                 nervix_models::StatePurge::DeduplicatorKeyspace => {
@@ -839,11 +840,16 @@ impl Runtime {
                         &entity.identifier,
                     )));
                 }
-                // Reorderer, window, correlator, inferencer and WASM state is carried through
-                // the branch handoff rather than persisted per keyspace, so their replacements
-                // start from the flushed snapshot instead of a purge.
-                nervix_models::StatePurge::ReordererBuffer
-                | nervix_models::StatePurge::WindowAccumulator
+                // The rows a reorderer holds were admitted under the key this swap replaces, so
+                // each branch of the previous task releases them in that key's order as it hands
+                // over, before the replacement takes any input.
+                nervix_models::StatePurge::ReordererBuffer => {
+                    held_row_ordering = HeldRowOrdering::Ends;
+                }
+                // Window, correlator, inferencer and WASM state is carried through the branch
+                // handoff rather than persisted per keyspace, so their replacements start from the
+                // flushed snapshot instead of a purge.
+                nervix_models::StatePurge::WindowAccumulator
                 | nervix_models::StatePurge::CorrelationBuffer
                 | nervix_models::StatePurge::InferencerWarmState
                 | nervix_models::StatePurge::WasmGuestState => {}
@@ -899,6 +905,9 @@ impl Runtime {
             let had_old_task = old_task.is_some();
             if let Some(old_task) = old_task {
                 journal.step(step).record_previous(previous_plan);
+                if held_row_ordering == HeldRowOrdering::Ends {
+                    old_task.end_held_row_ordering();
+                }
                 let handoffs = old_task
                     .handoff()
                     .await

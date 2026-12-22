@@ -185,14 +185,6 @@ fn conflict_target<'src>()
         .delimited_by(tok(Token::LParen), tok(Token::RParen))
 }
 
-fn token_is_keyword(token: &Token, expected: Identifier) -> bool {
-    if let Token::Word(Word::KnownWord { iden, .. }) = token {
-        *iden == expected
-    } else {
-        false
-    }
-}
-
 fn expected_label_error<'src>(
     label: &'static str,
     found: Option<MaybeRef<'src, Token>>,
@@ -247,7 +239,7 @@ fn whole_phrase<'src>(
         let (first_word, rest) = words
             .split_first()
             .assured("every phrase this parser reads names at least one word");
-        let mut matched = token_is_keyword(first_token, *first_word);
+        let mut matched = first_token.is_keyword(*first_word);
         for word in rest {
             if !matched {
                 break;
@@ -255,7 +247,7 @@ fn whole_phrase<'src>(
             let next = inp.next_maybe();
             matched = next
                 .as_deref()
-                .is_some_and(|token| token_is_keyword(token, *word));
+                .is_some_and(|token: &Token| token.is_keyword(*word));
         }
         if matched {
             return Ok(());
@@ -322,7 +314,7 @@ where
             let next = inp.next_maybe();
             let matched = next
                 .as_deref()
-                .is_some_and(|token| token_is_keyword(token, *word));
+                .is_some_and(|token: &Token| token.is_keyword(*word));
             if !matched {
                 inp.rewind(before);
                 return Ok(());

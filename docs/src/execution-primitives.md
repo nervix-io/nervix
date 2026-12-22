@@ -471,7 +471,8 @@ decoding, ingest-group branch preparation and an inferencer's initial `STATE` te
 the data-path semaphore run client batch decoding, inferencer session loads and state snapshots,
 Kafka offset transfer, ingestor unit layouts, the window `COLLECT` gather, materialized snapshot seal
 identities, VM programs over batches above the inline row limit, Iceberg file division, and
-operator code: UDF calls, JAQ transformations, inferencer model runs and WASM guests.
+operator code: UDF calls, JAQ transformations, the JAQ programs an HTTP request's `ON RESPONSE` arms
+[run on an answer's body](./emitters.md#http-response-bodies), inferencer model runs and WASM guests.
 
 Heavy control-plane work that cannot yield runs behind the control semaphore: compiling a UDF, a
 WASM module or a protobuf descriptor and inspecting an ONNX model for a statement (model validation
@@ -494,9 +495,9 @@ execution and synchronous filesystem or database work through the bounded execut
 each job's memory and gives it the cancellation it checks between its bounded units. Work that
 cannot yield runs in the form [Where CPU work runs](#where-cpu-work-runs) gives it
 (`Executor::run`, or `Executor::run_behind` for a job always behind a semaphore). Operator-supplied
-code the node cannot bound, a Roto UDF call, a JAQ transformation, an inferencer's model run or the
-scratch WASM guest a state inspection renders a committed checkpoint on, runs behind the data-path
-semaphore (`CpuSemaphore::DataPath`). It has one permit for each CPU by default, so a graph of such
+code the node cannot bound, a Roto UDF call, a JAQ transformation or response-arm program, an
+inferencer's model run or the scratch WASM guest a state inspection renders a committed checkpoint
+on, runs behind the data-path semaphore (`CpuSemaphore::DataPath`). It has one permit for each CPU by default, so a graph of such
 work can use the whole machine, and a program that never returns holds only the permit it took.
 Password hashing and verification run behind the password semaphore, which has one permit by
 default and its own memory budget, so anyone who can reach a listener spends only those, and

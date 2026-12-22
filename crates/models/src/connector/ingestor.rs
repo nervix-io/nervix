@@ -71,6 +71,11 @@ pub enum IngestorInstancingCapability {
         /// TRANSPORT PARTITION`, such as the domain-owned offsets each instance of a Kafka topic
         /// keeps for the partitions dealt to it. Empty where every statement can write it.
         requires: &'static [ChoiceRequirement],
+        /// The choices of the entity's options a statement must make to write a fixed count above
+        /// one, whose instances compete for the whole source, such as the Pulsar subscription
+        /// types more than one consumer reads at a time. Empty where every statement can write
+        /// any count.
+        competing_requires: &'static [ChoiceRequirement],
     },
 }
 
@@ -88,20 +93,38 @@ impl IngestorInstancingCapability {
         )
     }
 
-    /// The choices of the entity's options a statement must make to write `instances`: none for a
-    /// fixed count, and what the entity declares for the transport-partition form. A form this
-    /// capability does not permit requires nothing here, because the grammar refuses it.
+    /// The choices of the entity's options a statement must make to write `instances`: none for one
+    /// instance, and what the entity declares for a fixed count above one and for the
+    /// transport-partition form. A form this capability does not permit requires nothing here,
+    /// because the grammar refuses it.
     pub const fn requires(self, instances: IngestorInstances) -> &'static [ChoiceRequirement] {
         match (self, instances) {
             (
-                Self::PerTransportPartition { requires },
+                Self::PerTransportPartition { requires, .. },
                 IngestorInstances::PerTransportPartition,
             ) => requires,
+            (Self::PerTransportPartition { .. }, IngestorInstances::Count(_))
+                if instances.competes() =>
+            {
+                self.competing_requires()
+            }
             (
                 Self::Single | Self::Instances | Self::PerTransportPartition { .. },
                 IngestorInstances::Count(_),
             )
             | (Self::Single | Self::Instances, IngestorInstances::PerTransportPartition) => &[],
+        }
+    }
+
+    /// The choices of the entity's options a statement must make to write a fixed count above one,
+    /// whose instances compete for the whole source. A capability that declares none leaves every
+    /// count to every statement.
+    pub const fn competing_requires(self) -> &'static [ChoiceRequirement] {
+        match self {
+            Self::PerTransportPartition {
+                competing_requires, ..
+            } => competing_requires,
+            Self::Single | Self::Instances => &[],
         }
     }
 }
@@ -122,6 +145,16 @@ impl IngestorInstances {
         match self {
             Self::Count(_) => "<count>",
             Self::PerTransportPartition => "PER TRANSPORT PARTITION",
+        }
+    }
+
+    /// Whether this declares instances that compete for the whole source: a fixed count above one.
+    /// One instance competes with none, and the transport-partition form deals the transport's
+    /// partitions among its instances instead.
+    pub const fn competes(self) -> bool {
+        match self {
+            Self::Count(count) => count.get() > 1,
+            Self::PerTransportPartition => false,
         }
     }
 

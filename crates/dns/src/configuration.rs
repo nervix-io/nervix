@@ -101,7 +101,16 @@ pub(crate) struct LoadedConfiguration {
     pub(crate) resolver: ResolverConfig,
     pub(crate) options: ResolverOpts,
     pub(crate) hosts: HostsTable,
-    pub(crate) settings: crate::DnsSettings,
+    pub(crate) files: ConfigurationFiles,
+}
+
+/// The exact bytes one read of the resolver configuration and the hosts file found, compared only
+/// for equality, so a reload that reads the same files keeps the resolver and its answer cache.
+#[cfg(not(feature = "turmoil"))]
+#[derive(PartialEq, Eq)]
+pub(crate) struct ConfigurationFiles {
+    resolver_configuration: Vec<u8>,
+    hosts_file: Vec<u8>,
 }
 
 impl DnsConfiguration {
@@ -117,21 +126,36 @@ impl DnsConfiguration {
     /// Read both files. Blocking file I/O: callers run it on the blocking pool.
     #[cfg(not(feature = "turmoil"))]
     pub(crate) fn read(
-        self,
+        &self,
         settings: crate::DnsSettings,
     ) -> Result<LoadedConfiguration, Report<DnsConfigurationError>> {
-        let file = ResolverConfigurationFile::read(&self.resolver_configuration)?;
+        let resolver_bytes = fs::read(&self.resolver_configuration).map_err(|error| {
+            Report::new(DnsConfigurationError::ReadResolverConfiguration {
+                path: self.resolver_configuration.clone(),
+            })
+            .attach_printable(error)
+        })?;
+        let file = ResolverConfigurationFile::parse(&self.resolver_configuration, &resolver_bytes);
         let name_servers =
             file.name_servers(&self.name_servers, *settings.trust_negative_answers.value())?;
         let search = file.search_list()?;
         let resolver = ResolverConfig::from_parts(None, search, name_servers);
         let options = file.options(&settings);
-        let hosts = HostsTable::read(&self.hosts_file)?;
+        let hosts_bytes = fs::read(&self.hosts_file).map_err(|error| {
+            Report::new(DnsConfigurationError::ReadHostsFile {
+                path: self.hosts_file.clone(),
+            })
+            .attach_printable(error)
+        })?;
+        let hosts = HostsTable::parse(&self.hosts_file, &hosts_bytes)?;
         Ok(LoadedConfiguration {
             resolver,
             options,
             hosts,
-            settings,
+            files: ConfigurationFiles {
+                resolver_configuration: resolver_bytes,
+                hosts_file: hosts_bytes,
+            },
         })
     }
 }
@@ -145,16 +169,10 @@ struct ResolverConfigurationFile {
 
 #[cfg(not(feature = "turmoil"))]
 impl ResolverConfigurationFile {
-    /// Read and parse the file at `path`. A line the grammar cannot read is ignored with a warning,
-    /// as the C library ignores it; a file that cannot be read at all is an error.
-    fn read(path: &Path) -> Result<Self, Report<DnsConfigurationError>> {
-        let bytes = fs::read(path).map_err(|error| {
-            Report::new(DnsConfigurationError::ReadResolverConfiguration {
-                path: path.to_path_buf(),
-            })
-            .attach_printable(error)
-        })?;
-        let (parsed, errors) = resolv_conf::Config::parse_with_errors(&bytes);
+    /// Parse the bytes read from `path`. A line the grammar cannot read is ignored with a warning,
+    /// as the C library ignores it.
+    fn parse(path: &Path, bytes: &[u8]) -> Self {
+        let (parsed, errors) = resolv_conf::Config::parse_with_errors(bytes);
         for error in errors {
             warn!(
                 path = %path.display(),
@@ -162,10 +180,10 @@ impl ResolverConfigurationFile {
                 "ignored a line of the resolver configuration"
             );
         }
-        Ok(Self {
+        Self {
             path: path.to_path_buf(),
             parsed,
-        })
+        }
     }
 
     /// The name servers to ask: the explicit list when one is given, otherwise every `nameserver`
@@ -438,11 +456,6 @@ mod tests {
         );
         assert_eq!(loaded.options.ip_strategy, LookupIpStrategy::Ipv4Only);
         assert!(!loaded.resolver.name_servers()[0].trust_negative_responses);
-        assert_eq!(*loaded.settings.concurrent_lookups.value(), 3);
-        assert_eq!(
-            *loaded.settings.hook_lookup_budget.value(),
-            Duration::from_secs(7)
-        );
     }
 
     #[test]
