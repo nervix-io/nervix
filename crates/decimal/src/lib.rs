@@ -54,9 +54,25 @@ pub struct DecimalDigits {
 
 impl DecimalDigits {
     /// The most digits a decimal holds: the most Arrow's 256-bit decimal holds.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "Arrow's 256-bit decimal holds at most 76 digits, which its \
+                      DECIMAL256_MAX_PRECISION states"
+        )
+    )]
     pub const MAX_PRECISION: u8 = DECIMAL256_MAX_PRECISION;
 
     /// The most digits a value stored in 128 bits holds: the most Arrow's 128-bit decimal holds.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "Arrow's 128-bit decimal holds at most 38 digits, which its \
+                      DECIMAL128_MAX_PRECISION states"
+        )
+    )]
     pub const MAX_PRECISION_IN_128_BITS: u8 = DECIMAL128_MAX_PRECISION;
 
     /// The digits `precision` and `scale` name, or the bound the pair leaves.
