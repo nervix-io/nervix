@@ -9,13 +9,17 @@
 //!   Loom runner of `nervix-model-harness`.
 //! - **Must not know.** Transports, decoding, or the route a request takes into the graph.
 //!
-//! One thread admits a request and the other engages a quiesce and reads the count a drain reads, so
-//! the only synchronization between them is the fence's own. The quiesce decision is a real
-//! publication outside every model, so the draining thread reads the count once before it engages,
-//! for the reason the client batch's admission fence in `client_ingestor_loom_models.rs` gives: Loom
-//! then also explores running the whole admission before the engagement publishes. `just test-loom`
-//! runs the model, and `just test-loom-qualification` shows that a drain loading the count instead of
-//! reading it by read-modify-write makes it fail.
+//! One thread admits a request and the other engages a quiesce and reads the count a stop's drain
+//! reads, so the only synchronization between them is the fence's own. The quiesce decision is a
+//! real publication outside every model: Loom runs its loads and replacements in the order it
+//! schedules the threads, and it schedules a thread only at its own operations. A request looks at
+//! the decision before it counts itself, and one that finds the quiesce engaged never reaches the
+//! count, so a model that ran the drain first would hold no race for Loom to explore. The admission
+//! therefore runs in the model's body, which Loom keeps running until it waits for the other thread.
+//! The first execution takes the whole admission before the engagement publishes, and the count both
+//! threads reach makes Loom also explore the engagement between the request's two looks.
+//! `just test-loom` runs the model, and `just test-loom-qualification` shows that a drain loading
+//! the count instead of reading it by read-modify-write makes it fail.
 
 #![cfg_attr(
     nervix_lint,
@@ -52,44 +56,37 @@ fn loom_an_endpoint_request_racing_a_quiesce_is_counted_by_its_drain_or_kept_out
             metric_labels,
         ));
         let work = Arc::new(NodeQuiesceCounters::default());
-        let admitting_control = Arc::clone(&control);
-        let admitting_work = Arc::clone(&work);
-        // A request let in stays counted past the join, as one on its way into the graph is.
-        let admission = spawn(move || {
-            let intake = admitting_control.pause_endpoint(
-                &admitting_work,
-                b"order",
-                IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(5)),
-                Timestamp::from_unix_nanos(1),
-                None,
-            );
-            match intake {
-                EndpointPauseIntake::Live(admitted) => Some(admitted),
-                EndpointPauseIntake::Refused { .. } => None,
-                EndpointPauseIntake::Buffered | EndpointPauseIntake::Waiting(_) => {
-                    panic!("a rejecting quiesce keeps no request")
-                }
-            }
+        let stopping_control = Arc::clone(&control);
+        let stopping_work = Arc::clone(&work);
+        let stop = spawn(move || {
+            stopping_control.engage(IngestorQuiesceCause::DomainStop);
+            stopping_work.admitted_work_after_quiesce()
         });
 
-        // The read a polling drain makes before the quiesce, which lets the admission run first: see
-        // the module documentation. Nothing is decided on it.
-        let held_before_the_quiesce = work.admitted_work();
-        control.engage(IngestorQuiesceCause::DomainStop);
-        let held = work.admitted_work();
-        // Every decision was taken before the join below, which orders nothing either side read.
-        let admitted = admission
+        let intake = control.pause_endpoint(
+            &work,
+            b"order",
+            IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(5)),
+            Timestamp::from_unix_nanos(1),
+            None,
+        );
+        // A request let in stays counted past the join, as one on its way into the graph is.
+        let admitted = match intake {
+            EndpointPauseIntake::Live(admitted) => Some(admitted),
+            EndpointPauseIntake::Refused { .. } => None,
+            EndpointPauseIntake::Buffered | EndpointPauseIntake::Waiting(_) => {
+                panic!("a rejecting quiesce keeps no request")
+            }
+        };
+        // Every decision was taken before this join, which orders nothing either side read.
+        let held = stop
             .join()
-            .assured("the admitting side only counts and decides one request");
+            .assured("the stopping side only engages the quiesce and reads one count");
         if admitted.is_some() {
             assert!(
                 held != 0,
                 "an endpoint request was let in after a quiesce whose drain did not count it"
             );
         }
-        assert!(
-            held_before_the_quiesce <= 1,
-            "one admission counts one request"
-        );
     });
 }

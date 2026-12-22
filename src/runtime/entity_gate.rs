@@ -656,23 +656,27 @@ impl From<BranchQuiesceDepths> for NodeQuiesceContribution {
 }
 
 impl NodeQuiesceCounters {
-    /// Every work item this node holds, read by read-modify-write for the reason
-    /// [`Self::admitted_work`] gives.
     pub(super) fn outstanding_work(&self) -> usize {
-        self.outstanding.read()
+        self.outstanding.load(Ordering::Acquire)
     }
 
     /// The admitted work this node holds, apart from messages parked on `REQUIRED WAIT` and
-    /// outstanding force-flush obligations, which a local drain weighs on their own, read by
-    /// read-modify-write.
-    ///
-    /// A drain reads this after its side quiesced an ingestor, and the ingestor counts what it
-    /// admits before it reads whether it may. A read-modify-write reads the newest count, and
-    /// read-modify-writes of one count are totally ordered: what was counted before this read is in
-    /// it, and what is counted after it acquires the read and observes the quiesce, so it is not
-    /// admitted. A plain load could miss both: it may return a count from before an increment that
-    /// preceded it, while that admission's read returns the intake still open.
+    /// outstanding force-flush obligations, which a local drain weighs on their own.
     pub(super) fn admitted_work(&self) -> usize {
+        self.admitted.load(Ordering::Acquire)
+    }
+
+    /// The admitted work this node holds, for an observation that has just read the intake as
+    /// quiesced.
+    ///
+    /// An ingestor counts what it admits before it reads whether it may. Read-modify-writes of one
+    /// count are totally ordered, and each reads what the one before it left. So what was counted
+    /// before this read is in it, and what is counted after it acquires this read, observes the
+    /// quiesce and is not admitted. A plain load would leave a gap: it may return a count from
+    /// before an increment that preceded it, although that admission read the intake as still open.
+    /// A drain that joins the count with [`DrainCount::synchronize`] once its side quiesced the
+    /// intake has closed that gap, and reads [`Self::admitted_work`].
+    pub(super) fn admitted_work_after_quiesce(&self) -> usize {
         self.admitted.read()
     }
 

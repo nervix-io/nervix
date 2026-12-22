@@ -82,10 +82,11 @@ impl IngestorQuiesceControl {
     ///
     /// The request counts before the deciding read, so either the drain that follows a quiesce
     /// counts the request and waits until its rows are in the graph, or that read observes the
-    /// quiesce and the request follows the mode. Counting the request and the drain's read of the
-    /// count are both read-modify-writes of that count, so whichever comes second observes the
-    /// first, as [`NodeQuiesceCounters::admitted_work`] explains. A request the first look already
-    /// keeps out never counts: refusing or keeping it moves no work, so it wakes no drain.
+    /// quiesce and the request follows the mode. The request counts itself with a
+    /// read-modify-write, and a drain reaches the count with one after the quiesce, so whichever
+    /// comes second observes the first, as [`NodeQuiesceCounters::admitted_work_after_quiesce`]
+    /// explains. A request the first look already keeps out never counts: refusing or keeping it
+    /// moves no work, so it wakes no drain.
     fn let_in_live(
         &self,
         work: &Arc<NodeQuiesceCounters>,

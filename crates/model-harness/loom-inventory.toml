@@ -342,7 +342,7 @@ path = "src/runtime/state_store.rs"
 weakened = ".fetch_sub(1, Ordering::Relaxed)"
 
 [[invariant]]
-claim = "A client batch whose admission races a quiesce is either counted by the drain that follows the quiesce or refused before anything is dispatched under it: the admission tracks its root and counts the batch among its ingestor's work by read-modify-write before it reads the quiesce publication, the quiesce publishes before the drain reads the root counts or the work, and the drain reads each count by read-modify-write, so one side observes the other."
+claim = "A client batch whose admission races a quiesce is either counted by the drain that follows the quiesce or refused before anything is dispatched under it: the admission tracks its root by read-modify-write before it reads the quiesce publication, the quiesce publishes before the drain reads the root counts, and the drain reads each count by read-modify-write, so one side observes the other."
 id = "runtime.client-ingestor.admission-fence"
 package = "nervix-server"
 test = "runtime::client_ingestor::loom_models::loom_a_client_batch_racing_a_quiesce_is_counted_by_its_drain_or_refused"
@@ -363,10 +363,16 @@ original = "self.ownership_handoff_outstanding.read()"
 path = "src/runtime_ack.rs"
 weakened = "self.ownership_handoff_outstanding.load(Ordering::Acquire)"
 
+[[invariant]]
+claim = "A client batch whose admission races a stop is either in the work the stop's drain reads or refused before anything is dispatched under it: the admission counts the batch among its ingestor's work by read-modify-write before it reads the quiesce publication, the stop publishes its quiesce before its drain reads the work, and the drain reads it by read-modify-write, so one side observes the other. A stop's drain reads no acknowledgement root, so the work is all that tells it of the batch."
+id = "runtime.client-ingestor.stop-fence"
+package = "nervix-server"
+test = "runtime::client_ingestor::loom_models::loom_a_client_batch_racing_a_stop_is_work_its_drain_counts_or_refused"
+
 [[qualification]]
-failure = "a client batch was admitted after a quiesce whose drain did not count it"
-id = "runtime.client-ingestor.drain-loads-the-work"
-invariant = "runtime.client-ingestor.admission-fence"
+failure = "a client batch was admitted after a stop whose drain did not count its work"
+id = "runtime.client-ingestor.stop-drain-loads-the-work"
+invariant = "runtime.client-ingestor.stop-fence"
 original = "self.admitted.read()"
 path = "src/runtime/entity_gate.rs"
 weakened = "self.admitted.load(Ordering::Acquire)"
@@ -395,7 +401,7 @@ test = "runtime::local_drain::loom_models::loom_a_batch_published_while_a_drain_
 failure = "a drain observation reported no work while a batch moved from a node into a relay"
 id = "runtime.local-drain.relaxed-node-work"
 invariant = "runtime.local-drain.moving-batch"
-original = "self.admitted.read()"
+original = "self.admitted.load(Ordering::Acquire)"
 path = "src/runtime/entity_gate.rs"
 weakened = "self.admitted.load(Ordering::Relaxed)"
 

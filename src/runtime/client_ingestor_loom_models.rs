@@ -1,11 +1,12 @@
-//! The memory-ordering claim of the client batch admission fence, explored by Loom over the
-//! production quiesce control and acknowledgement trackers.
+//! The memory-ordering claims of the client batch admission fence, explored by Loom over the
+//! production quiesce control, acknowledgement trackers and node work counts.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** The admission-fence invariant: a client batch whose admission races a quiesce is
+//! - **Owns.** The admission-fence invariants: a client batch whose admission races a quiesce is
 //!   either counted by the drain that follows the quiesce, or refused before anything is
-//!   dispatched under it.
+//!   dispatched under it. One invariant holds for a drain that reads the acknowledgement roots, and
+//!   one for a stop's drain, which reads the ingestor's work alone.
 //! - **Depends on.** `IngestorQuiesceControl::track_client_batch`, the ingestor's acknowledgement
 //!   root trackers and work counts, and the Loom runner of `nervix-model-harness`.
 //! - **Must not know.** The endpoint task, producers, the admission worker, or what a batch holds.
@@ -14,16 +15,18 @@
 //! so the only synchronization between them is the fence's own. The quiesce decision is a real
 //! publication outside every model: Loom runs its loads and replacements in the order it schedules
 //! the threads, and it schedules a thread only at its own operations, exploring the orders of those
-//! that touch the same location. The draining thread therefore reads the root count once before it
+//! that touch the same location. The draining thread therefore reads a count once before it
 //! engages, as a drain that polls does. That read touches the count the admission raises, so Loom
 //! also explores running the whole admission, including its real read of the decision, before the
 //! engagement publishes. The model then observes whether the counts' own orderings close the race.
-//! It reads the ingestor's work, all a stop's drain reads, before the roots: a read-modify-write of a
-//! root count that the admission raised would acquire the admission and hide a stale read of the work.
-//! A yield would not do in place of the read before the engagement: after a thread yields, Loom never
-//! lets its loads return a value the thread saw before the yield, which hides exactly the stale read
-//! the race needs. `just test-loom` runs the model, and `just test-loom-qualification` shows that a
-//! drain loading any of the counts instead of reading it by read-modify-write makes it fail.
+//! A yield would not do: after a thread yields, Loom never lets its loads return a value the thread
+//! saw before the yield, which hides exactly the stale read the race needs.
+//!
+//! Each kind of drain has a model of its own. The admission raises the work last, so a drain that
+//! read the work by read-modify-write and then the roots would acquire the whole admission with the
+//! first read, and the model could no longer show that the roots need theirs. `just test-loom` runs
+//! the models, and `just test-loom-qualification` shows that a drain loading any of the counts
+//! instead of reading it by read-modify-write makes its model fail.
 
 #![cfg_attr(
     nervix_lint,
@@ -44,10 +47,18 @@ use super::{
 };
 
 const ADMISSION_FENCE: InvariantId = InvariantId::new("runtime.client-ingestor.admission-fence");
+const STOP_FENCE: InvariantId = InvariantId::new("runtime.client-ingestor.stop-fence");
 
-#[test]
-fn loom_a_client_batch_racing_a_quiesce_is_counted_by_its_drain_or_refused() {
-    explore(ADMISSION_FENCE, || {
+/// What one client ingestor's admissions and drains share.
+#[derive(Clone)]
+struct ClientIntake {
+    control: Arc<IngestorQuiesceControl>,
+    trackers: Arc<IngestorAckRootTrackers>,
+    work: Arc<NodeQuiesceCounters>,
+}
+
+impl ClientIntake {
+    fn open() -> Self {
         let metrics = RuntimeMetrics::default();
         let domain = DomainName::parse("tenant").assured("a literal domain name");
         let ingestor = IngestorName::parse("orders_in").assured("a literal ingestor name");
@@ -60,38 +71,46 @@ fn loom_a_client_batch_racing_a_quiesce_is_counted_by_its_drain_or_refused() {
                 nervix_models::ClientIngestorEntity::Producer,
             ),
         );
-        let control = Arc::new(IngestorQuiesceControl::new(
-            IngestQuiesceMode::Suspend,
-            metrics,
-            metric_labels,
-        ));
-        let trackers = Arc::new(IngestorAckRootTrackers::detached());
-        let counters = Arc::new(NodeQuiesceCounters::default());
-        let admitting_control = Arc::clone(&control);
-        let admitting_trackers = Arc::clone(&trackers);
-        let admitting_counters = Arc::clone(&counters);
-        // An admitted batch keeps its root unresolved and its work counted past the join, as one on
-        // its way into the graph does.
+        Self {
+            control: Arc::new(IngestorQuiesceControl::new(
+                IngestQuiesceMode::Suspend,
+                metrics,
+                metric_labels,
+            )),
+            trackers: Arc::new(IngestorAckRootTrackers::detached()),
+            work: Arc::new(NodeQuiesceCounters::default()),
+        }
+    }
+}
+
+#[test]
+fn loom_a_client_batch_racing_a_quiesce_is_counted_by_its_drain_or_refused() {
+    explore(ADMISSION_FENCE, || {
+        let intake = ClientIntake::open();
+        let admitting = intake.clone();
+        // An admitted batch keeps its root unresolved past the join, as one dispatched is.
         let admission = spawn(move || {
-            admitting_control
-                .track_client_batch(&admitting_trackers, &admitting_counters)
+            admitting
+                .control
+                .track_client_batch(&admitting.trackers, &admitting.work)
                 .ok()
         });
 
         // The read a polling drain makes before the quiesce, which lets the admission run first:
         // see the module documentation. Nothing is decided on it.
-        let held_before_the_quiesce = trackers.ingestor_outstanding();
-        control.engage(IngestorQuiesceCause::OwnershipHandoff);
-        let work_held = counters.admitted_work();
-        let held = trackers.ingestor_outstanding();
-        let held_for_handoff = trackers.ingestor_outstanding_for_ownership_handoff();
+        let held_before_the_quiesce = intake.trackers.ingestor_outstanding();
+        intake
+            .control
+            .engage(IngestorQuiesceCause::OwnershipHandoff);
+        let held = intake.trackers.ingestor_outstanding();
+        let held_for_handoff = intake.trackers.ingestor_outstanding_for_ownership_handoff();
         // Every decision was taken before the join below, which orders nothing either side read.
         let admitted = admission
             .join()
             .assured("the admitting side only counts and decides one batch");
         if admitted.is_some() {
             assert!(
-                work_held != 0 && held != 0 && held_for_handoff != 0,
+                held != 0 && held_for_handoff != 0,
                 "a client batch was admitted after a quiesce whose drain did not count it"
             );
         }
@@ -99,5 +118,36 @@ fn loom_a_client_batch_racing_a_quiesce_is_counted_by_its_drain_or_refused() {
             held_before_the_quiesce <= 1,
             "one admission tracks one root"
         );
+    });
+}
+
+#[test]
+fn loom_a_client_batch_racing_a_stop_is_work_its_drain_counts_or_refused() {
+    explore(STOP_FENCE, || {
+        let intake = ClientIntake::open();
+        let admitting = intake.clone();
+        // An admitted batch keeps its work counted past the join, as one on its way into the graph
+        // does.
+        let admission = spawn(move || {
+            admitting
+                .control
+                .track_client_batch(&admitting.trackers, &admitting.work)
+                .ok()
+        });
+
+        // As in the model above, this read lets the admission run first.
+        let held_before_the_stop = intake.work.admitted_work();
+        intake.control.engage(IngestorQuiesceCause::DomainStop);
+        let held = intake.work.admitted_work_after_quiesce();
+        let admitted = admission
+            .join()
+            .assured("the admitting side only counts and decides one batch");
+        if admitted.is_some() {
+            assert!(
+                held != 0,
+                "a client batch was admitted after a stop whose drain did not count its work"
+            );
+        }
+        assert!(held_before_the_stop <= 1, "one admission counts one batch");
     });
 }

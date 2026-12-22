@@ -2205,8 +2205,9 @@ impl IngestorQuiesceControl {
     /// The root is tracked and the batch counted before the decision is read, so either the drain
     /// that follows a quiesce counts this batch and waits for it, or this read observes the quiesce
     /// and the batch is refused with its root resolved before anything was dispatched under it.
-    /// Raising each count and the drain's read of it are both read-modify-writes of that count, so
-    /// whichever comes second observes the first, as `AckRootTracker::outstanding` explains.
+    /// Each count is raised with a read-modify-write, and a drain reaches it with one after the
+    /// quiesce, so whichever comes second observes the first, as `AckRootTracker::outstanding`
+    /// explains.
     pub(in crate::runtime) fn track_client_batch(
         &self,
         trackers: &IngestorAckRootTrackers,

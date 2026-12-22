@@ -69,7 +69,9 @@ mkdir -p "${case_dir}"
 # motion finished; one that lists what it cut did not, and one that failed keeps its status. The time
 # the domain began to stop is the one its answer names, to the millisecond.
 epoch_ms() {
-    date +%s%3N
+    local nanoseconds
+    nanoseconds="$(date +%s%N)"
+    printf '%d\n' "$((nanoseconds / 1000000))"
 }
 stopped_requests_cli() {
     cat "${tmp_dir}/cli.txt"
