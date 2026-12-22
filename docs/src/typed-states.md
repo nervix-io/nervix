@@ -387,7 +387,8 @@ mappings, a `REDIS PUBSUB` ingestor's subscription, which is either a `CHANNEL` 
 that header state, inferencer state bindings with their initial expressions, an inferencer's
 required working memory, the typed `payload` expression scope, the `list_range` call that
 selects consecutive list items, an emitter's `INSTANCES` declaration, the `DURATION` type with the duration literals expressions, subscription
-bindings and branch selections hold, a WASM processor's required `MAX TABLE ELEMENTS`, an
+bindings and branch selections hold, the `DECIMAL` type with its checked precision and scale, a WASM
+processor's required `MAX TABLE ELEMENTS`, an
 emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, and the
 error arms each route, each node with routes but a generator, and each emitter writes.
 Placement coverage is one semantic choice: a corridor with named endpoints or a domain-wide
@@ -400,8 +401,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_8ab8261d7a589a0f_` keyspaces and `ClusterState`
-metadata encoding 109 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_23f7911e7cfc5e69_` keyspaces and `ClusterState`
+metadata encoding 110 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,

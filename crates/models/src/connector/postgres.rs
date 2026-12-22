@@ -280,6 +280,12 @@ pub const POSTGRES_STORE_ENCODINGS: StoreEncodings = {
                 reason: "no PostgreSQL column holds a DURATION losslessly",
             },
         ),
+        ScalarEncoding::new(
+            S::Decimal,
+            E::Rejected {
+                reason: "a PostgreSQL emitter writes no DECIMAL",
+            },
+        ),
     ];
     StoreEncodings::new(SCALARS, "native PostgreSQL array", SCALARS)
 };

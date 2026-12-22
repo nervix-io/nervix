@@ -1231,28 +1231,54 @@ impl TryFrom<&WasmProcessorType> for ParseAsType {
     }
 }
 
-impl From<&nervix_models::CreateSchema> for WasmProcessorSchema {
-    fn from(schema: &nervix_models::CreateSchema) -> Self {
-        Self {
+impl TryFrom<&nervix_models::CreateSchema> for WasmProcessorSchema {
+    type Error = WasmTypeRefusal;
+
+    fn try_from(schema: &nervix_models::CreateSchema) -> Result<Self, Self::Error> {
+        let mut fields = Vec::with_capacity(schema.fields.len());
+        for field in &schema.fields {
+            fields.push(WasmProcessorField::try_from(field)?);
+        }
+        Ok(Self {
             name: schema.name.as_str().to_string(),
-            fields: schema.fields.iter().map(WasmProcessorField::from).collect(),
-        }
+            fields,
+        })
     }
 }
 
-impl From<&nervix_models::SchemaField> for WasmProcessorField {
-    fn from(field: &nervix_models::SchemaField) -> Self {
-        Self {
+/// Why a schema type has no type in the guest protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "a schema type the guest protocol cannot carry is a pure conversion refusal"
+    )
+)]
+pub enum WasmTypeRefusal {
+    /// A `DECIMAL`, alone or as a list element, which the guest protocol carries no type for; the
+    /// registry refuses a WASM processor whose schemas hold one before any of its plans exists.
+    #[error("a WASM guest does not read or write a DECIMAL")]
+    Decimal,
+}
+
+impl TryFrom<&nervix_models::SchemaField> for WasmProcessorField {
+    type Error = WasmTypeRefusal;
+
+    fn try_from(field: &nervix_models::SchemaField) -> Result<Self, Self::Error> {
+        Ok(Self {
             name: field.name.as_str().to_string(),
-            ty: WasmProcessorType::from(&field.ty),
+            ty: WasmProcessorType::try_from(&field.ty)?,
             optional: field.optional,
-        }
+        })
     }
 }
 
-impl From<&ParseAsType> for WasmProcessorType {
-    fn from(ty: &ParseAsType) -> Self {
-        match ty {
+impl TryFrom<&ParseAsType> for WasmProcessorType {
+    type Error = WasmTypeRefusal;
+
+    fn try_from(ty: &ParseAsType) -> Result<Self, Self::Error> {
+        let projected = match ty {
             ParseAsType::U8 => Self::U8,
             ParseAsType::I8 => Self::I8,
             ParseAsType::U16 => Self::U16,
@@ -1266,16 +1292,18 @@ impl From<&ParseAsType> for WasmProcessorType {
             ParseAsType::Bytes => Self::Bytes,
             ParseAsType::Datetime => Self::Datetime,
             ParseAsType::Duration => Self::Duration,
+            ParseAsType::Decimal(_) => return Err(WasmTypeRefusal::Decimal),
             ParseAsType::F32 => Self::F32,
             ParseAsType::F64 => Self::F64,
             ParseAsType::Array { element, len } => Self::Array {
-                element: Box::new(Self::from(element.as_ref())),
+                element: Box::new(Self::try_from(element.as_ref())?),
                 len: len.get(),
             },
             ParseAsType::Vec { element } => Self::Vec {
-                element: Box::new(Self::from(element.as_ref())),
+                element: Box::new(Self::try_from(element.as_ref())?),
             },
-        }
+        };
+        Ok(projected)
     }
 }
 
@@ -3136,9 +3164,34 @@ mod tests {
 
     use super::*;
 
-    /// The guest protocol schema of a test schema.
+    /// The guest protocol schema of a test schema, which holds no `DECIMAL`.
     fn guest_schema(schema: &nervix_models::CreateSchema) -> WasmProcessorSchema {
-        WasmProcessorSchema::from(schema)
+        WasmProcessorSchema::try_from(schema).assured("a test schema holds no DECIMAL")
+    }
+
+    #[test]
+    fn a_decimal_has_no_guest_protocol_type() {
+        let decimal = ParseAsType::Decimal(
+            nervix_models::DecimalType::new(10, 2).assured("ten digits, two after the point"),
+        );
+        for ty in [
+            decimal.clone(),
+            ParseAsType::Vec {
+                element: Box::new(decimal.clone()),
+            },
+            ParseAsType::Array {
+                element: Box::new(ParseAsType::Vec {
+                    element: Box::new(decimal),
+                }),
+                len: std::num::NonZeroU32::MIN,
+            },
+        ] {
+            assert_eq!(
+                WasmProcessorType::try_from(&ty),
+                Err(WasmTypeRefusal::Decimal),
+                "{ty}"
+            );
+        }
     }
 
     /// A `DURATION`, alone and as a nested list element, reaches the guest as the protocol's
@@ -3163,7 +3216,8 @@ mod tests {
                 },
             ),
         ] {
-            let ty = WasmProcessorType::from(&schema_type);
+            let ty = WasmProcessorType::try_from(&schema_type)
+                .assured("the guest protocol carries a DURATION");
             assert_eq!(ty.to_protocol(), protocol_type);
             let declared = WasmProcessorType::from_protocol(protocol_type);
             assert_eq!(
@@ -3175,9 +3229,10 @@ mod tests {
 
     #[test]
     fn bytes_schema_type_reaches_wasm_protocol_without_text_conversion() {
-        let ty = WasmProcessorType::from(&ParseAsType::Vec {
+        let ty = WasmProcessorType::try_from(&ParseAsType::Vec {
             element: Box::new(ParseAsType::Bytes),
-        });
+        })
+        .assured("the guest protocol carries BYTES");
         assert_eq!(
             ty.to_protocol(),
             protocol::ProcessorType::Vec {

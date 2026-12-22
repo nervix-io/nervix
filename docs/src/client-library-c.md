@@ -236,6 +236,25 @@ signed length of time, over their whole ranges.
 {{#include ../../tests/client_conformance/c/suite/contract.h:columns}}
 ```
 
+A `DECIMAL` (`NX_TYPE_DECIMAL`) is copied as its unscaled integer, the number times ten to its
+scale, in native byte order: 16 bytes per cell for a precision up to 38 and 32 above it.
+`nx_schema_field_level_decimal` reads the precision and scale of a decimal level, and fails with
+`NX_ERROR_TYPE` for a level that holds none.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_digits}}
+```
+
+C has no exact decimal type, so the binding writes a decimal's canonical text with
+`nx_decimal_text`, every digit of its scale written and no exponent, and reads text back into
+unscaled words with `nx_decimal_words`, exactly: text with a digit the scale would lose, or more
+digits than the precision holds, is refused rather than rounded. A null text buffer asks
+`nx_decimal_text` for the text's length.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_text_and_words}}
+```
+
 An interrupted event names a subscription gap: rows between sessions are unavailable. A restoration
 failure carries a typed cause, message and wait; an ended event is the end of that generation.
 A consumer overflow also ends delivery of that subscription on the session. Handle every kind under
@@ -476,6 +495,21 @@ column.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:build_submit}}
+```
+
+A `DECIMAL` field names its digits, so it is described with `nx_fields_add_decimal`, or
+`nx_fields_element_decimal` inside a list, and never as a bare `NX_TYPE_DECIMAL` level. Its column
+takes unscaled words in native byte order, which `nx_decimal_words` writes from text, and
+`nx_batch_builder_finish` refuses a value with more digits than its field holds with
+`NX_ERROR_INVALID_ARGUMENT`, before anything is sent. In an IPC stream a decimal is an Arrow
+`Decimal128` column up to 38 digits and a `Decimal256` column above.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_fields}}
+```
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_column}}
 ```
 
 A submission owns credit until its outcome is taken with `nx_producer_rejoin` or released with
