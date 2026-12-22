@@ -3169,7 +3169,7 @@ test-relay-channel-miri *args:
         {{ build_parallelism }} cargo relay-channel-miri -- \
         +{{ nightly_toolchain }} miri test --package nervix-relay-channel --lib -- {{ args }}
 
-# Exercise deliberate changes to admission, cancellation, delivery and standstill invariants.
+# Exercise deliberate changes to admission, turns, cancellation, delivery and standstill invariants.
 # Each selector must continue to identify a mutation when the product code changes.
 test-relay-channel-mutants *args:
     #!/usr/bin/env bash
@@ -3186,6 +3186,15 @@ test-relay-channel-mutants *args:
         'replace <impl Drop for Member<T>>::drop with \(\)$'
         'replace Channel<T, K>::finish_retirements with \(\)$'
         'replace != with == in Snapshot<T, K>::check$'
+        'replace Line::grant_next -> Option<Waker> with None$'
+        'delete ! in Line::grant_next$'
+        'replace \|\| with && in Line::take_free$'
+        'replace <impl Drop for Turn<..>>::drop with \(\)$'
+        'replace < with <= in Turn<..>::poll$'
+        'replace Places::close with \(\)$'
+        'replace Unread<T>::drop_empty_slots with \(\)$'
+        'replace Inbox<T>::end with \(\)$'
+        'replace Inbox<T>::end_and_take_unread -> Vec<T> with vec!\[\]$'
     )
     # The ordinary tests never compile the cfg(kani) proof modules, so no test can catch a mutant
     # of them; `just test-kani` owns their evidence.
@@ -3207,7 +3216,13 @@ test-relay-channel-mutants *args:
         channel::tests::capture_finishes_an_unsubscribe_that_was_cancelled_before_the_seal_drained
         channel::tests::dropping_the_channel_frees_the_retained_position_of_a_suspended_reader
         generation::tests::dropping_a_watch_removes_its_waiter_from_the_publication_path
+        inbox::tests::a_reader_takes_every_item_in_order_and_then_sees_the_end
+        inbox::tests::an_inbox_whose_reader_is_gone_gives_back_what_it_had_not_taken
+        inbox::tests::withdrawn_items_leave_no_growing_trace_behind_an_unread_one
         log::tests::draining_slots_allows_the_writer_to_reuse_its_own_blocks
+        places::tests::a_sender_that_leaves_the_line_gives_back_its_turn_once
+        places::tests::closing_ends_the_line_and_leaves_a_granted_place_to_its_sender
+        places::tests::waiting_senders_get_their_places_in_the_order_they_asked
         tests::a_later_small_request_leaves_room_for_the_head
         tests::a_live_shrink_keeps_charges_and_refuses_new_overage
         tests::dropping_the_channel_ends_sends_and_delivers_the_items_it_already_holds

@@ -4256,6 +4256,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/relay-channel/src/tests/__fuzz__/tests__hand_over_reference__bolero_every_item_reaches_every_reader_once_and_senders_are_served_in_order/corpus"
+domain_version = 1
+features = []
+id = "relay-channel-hand-over"
+invariant = "A line of places and the inboxes of up to three readers match an independent reference at every step of asks, polls, reads, joins, leaves, cancellations, withdrawals, resizes and ends: a free place goes to the sender that has waited longest, every reader takes each item handed over while it was joined once and in order, and a place is free once the last reader took, lost or withdrew its item."
+manifest = "Cargo.toml"
+max_input_bytes = 192
+package = "nervix-relay-channel"
+random_iterations = 128
+source = "crates/relay-channel/src/tests/hand_over_reference.rs"
+test = "tests::hand_over_reference::bolero_every_item_reaches_every_reader_once_and_senders_are_served_in_order"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/relay-channel/src/tests/__fuzz__/tests__reference__bolero_channel_matches_reference_and_restores_the_rest_of_the_sequence/corpus"
 domain_version = 1
 features = []

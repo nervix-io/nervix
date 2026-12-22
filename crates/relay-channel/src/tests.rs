@@ -5,6 +5,7 @@
 //! - **Depends on.** The production channel owners.
 //! - **Must not know.** Any Nervix runtime or model type.
 
+mod hand_over_reference;
 mod reference;
 
 use std::{

@@ -16,6 +16,12 @@ name = "nervix-rate-limit"
 
 [[package]]
 checks = [
+  "hand_over_shuttle_checks::shuttle_a_freed_place_goes_to_the_sender_that_has_waited_longest",
+  "hand_over_shuttle_checks::shuttle_a_reader_never_misses_an_item_handed_over_while_it_looks",
+  "hand_over_shuttle_checks::shuttle_a_sender_leaving_as_it_is_granted_passes_the_place_on",
+  "hand_over_shuttle_checks::shuttle_a_withdrawn_item_is_taken_back_or_read_and_frees_its_place_once",
+  "hand_over_shuttle_checks::shuttle_closing_the_line_ends_every_wait_it_did_not_serve",
+  "hand_over_shuttle_checks::shuttle_growing_a_full_line_lets_a_waiting_sender_in_without_a_read",
   "log::shuttle_checks::shuttle_a_later_completed_link_cannot_hide_pending_delivery",
   "shuttle_checks::shuttle_a_departing_reader_releases_its_share_during_an_active_read",
   "shuttle_checks::shuttle_an_older_request_reserves_first_even_when_a_small_request_fits",
