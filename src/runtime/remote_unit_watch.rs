@@ -380,32 +380,20 @@ impl Runtime {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use nervix_interconnect::{MaterializedUnitBranches, StatePlacementEnvelope};
-    use nervix_models::{DomainName, DomainNodeRef, ModelKind, ModelName, SchemaFingerprint, Unit};
+    use nervix_interconnect::MaterializedUnitBranches;
+    use nervix_models::{DomainName, DomainNodeRef, ModelKind, ModelName, Unit};
 
     use super::*;
-    use crate::runtime::{RuntimeState, materialized_unit_watch::MaterializedUnitQuestion};
+    use crate::runtime::materialized_unit_watch::MaterializedUnitQuestion;
 
-    fn awaited_unit() -> (DomainNodeUnitRef, StatePlacementEnvelope) {
+    fn awaited_unit() -> (DomainNodeUnitRef, DomainNodeUnitRef) {
         let domain = DomainName::parse("watches").assured("valid test domain");
         let relay = ModelName::parse("profiles").assured("valid test relay");
-        let unit = Unit::partition(1);
-        (
-            DomainNodeUnitRef::new(
-                DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
-                unit,
-            ),
-            StatePlacementEnvelope {
-                domain,
-                state: RuntimeState::MaterializedRelay {
-                    schema: SchemaFingerprint::from_digest([3; 32]),
-                },
-                kind: ModelKind::Relay,
-                identifier: relay,
-                unit,
-                branch_key: BranchKey::to_remote_key(&None),
-            },
-        )
+        let unit = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(domain, ModelKind::Relay, relay),
+            Unit::partition(1),
+        );
+        (unit.clone(), unit)
     }
 
     /// However many waits join a unit, the owner is asked about it once, and the last wait to leave

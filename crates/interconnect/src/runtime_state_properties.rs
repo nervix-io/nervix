@@ -239,6 +239,13 @@ impl<'a> Messages<'a> {
         }
     }
 
+    fn entity(&mut self) -> nervix_models::NodeRef {
+        nervix_models::NodeRef::new(
+            self.arbitrary.model_kind(),
+            self.arbitrary.rule_name::<ModelName>(),
+        )
+    }
+
     fn placement(&mut self) -> StatePlacementEnvelope {
         let unit = self.unit();
         StatePlacementEnvelope {
@@ -633,7 +640,9 @@ impl<'a> Messages<'a> {
                         None
                     };
                     units.push(AwaitedMaterializedUnit {
-                        placement: self.placement(),
+                        domain: self.arbitrary.rule_name(),
+                        entity: self.entity(),
+                        unit: self.unit(),
                         known,
                     });
                 }
@@ -644,7 +653,9 @@ impl<'a> Messages<'a> {
                 let mut changed = Vec::with_capacity(count);
                 for _ in 0..count {
                     changed.push(ChangedMaterializedUnit {
-                        placement: self.placement(),
+                        domain: self.arbitrary.rule_name(),
+                        entity: self.entity(),
+                        unit: self.unit(),
                         branches: self.unit_branches(),
                     });
                 }
@@ -835,23 +846,13 @@ impl Message {
                     assert_checkpoint_keys(actual, expected);
                 }
             }
+            // The units are named by domain, relay and unit, which carry no branch key, so the
+            // round trip's complete equality is the whole oracle.
             Self::UnitsAwaited(m) => {
-                let decoded = round_trip(executor, MaterializedUnitsAwaitedRequest::CLASS, m).await;
-                for (actual, expected) in decoded.units.iter().zip(&m.units) {
-                    assert_remote_keys_eq(
-                        &actual.placement.branch_key,
-                        &expected.placement.branch_key,
-                    );
-                }
+                round_trip(executor, MaterializedUnitsAwaitedRequest::CLASS, m).await;
             }
             Self::UnitsChanged(m) => {
-                let decoded = round_trip(executor, MaterializedUnitsAwaitedRequest::CLASS, m).await;
-                for (actual, expected) in decoded.changed.iter().zip(&m.changed) {
-                    assert_remote_keys_eq(
-                        &actual.placement.branch_key,
-                        &expected.placement.branch_key,
-                    );
-                }
+                round_trip(executor, MaterializedUnitsAwaitedRequest::CLASS, m).await;
             }
         }
     }

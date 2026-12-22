@@ -524,6 +524,76 @@ enum UnitItem {
     Command(ProcessorNodeCommand),
 }
 
+/// What one turn of a branch task's loop does with the messages its processor parked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParkedTurn {
+    /// Nothing is parked, or the unit is frozen and leaves what it parked parked.
+    Idle,
+    /// The registration was made after the reads that parked the messages, so they read again at
+    /// once.
+    ReadNow,
+    /// The registration preceded the reads that parked the messages, so they wait for one of its
+    /// inputs to change.
+    Wait,
+}
+
+impl ParkedTurn {
+    /// Whether the turn has parked messages to read again.
+    fn has_parked(self) -> bool {
+        self != Self::Idle
+    }
+}
+
+/// What a branch task's parked messages wait on: one registration on every input their reads
+/// consulted, made once a message parks and dropped once none waits.
+#[derive(Default)]
+struct ParkedRows {
+    wait: Option<MaterializedStateWait>,
+}
+
+impl ParkedRows {
+    /// Keeps the registration on what the reads of `processor`'s parked messages in `branch`
+    /// consulted while they wait, and drops it once none does, which withdraws its units from the
+    /// questions to their owners. A `frozen` unit leaves its parked messages parked: they are no
+    /// part of what its move copies, so their source sends them to the unit's next owner.
+    fn follow(
+        &mut self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        branch: &mut BranchRuntime,
+        processor: &ModelName,
+        frozen: bool,
+    ) -> ParkedTurn {
+        if frozen || !branch.processor_has_pending_materialized(processor) {
+            self.wait = None;
+            return ParkedTurn::Idle;
+        }
+        let scope = branch.parked_materialized_scope(processor);
+        match MaterializedStateWait::covering(&mut self.wait, runtime, domain, scope) {
+            Some(_) => ParkedTurn::Wait,
+            None => ParkedTurn::ReadNow,
+        }
+    }
+
+    /// Resolves once the parked messages of `turn` read again: at once unless they wait, and
+    /// otherwise once an input their reads consulted changed.
+    async fn until_ready(&mut self, turn: ParkedTurn) {
+        if turn != ParkedTurn::Wait {
+            return;
+        }
+        if let Some(registered) = self.wait.as_mut() {
+            registered.changed().await;
+        }
+    }
+
+    /// Marks every change so far seen, before the parked messages read again.
+    fn arm(&mut self) {
+        if let Some(registered) = self.wait.as_mut() {
+            registered.arm();
+        }
+    }
+}
+
 /// Resolves once what a pending restore's failed attempt waits for arrived, so its next attempt is
 /// due; never while it has nothing to wait for.
 async fn until_restore_due(restore: &mut Option<PendingProcessorBranchRestore>) {
@@ -1464,8 +1534,7 @@ async fn run_processor_branch_task(
         )
     );
     let domain_clock = branch.domain_clock.clone();
-    // Made once a message parks on a required row, and kept while messages stay parked.
-    let mut materialized_wait = None::<MaterializedStateWait>;
+    let mut parked_rows = ParkedRows::default();
     quiesce_gauges.observe(&branch, &processor);
     let stop_mode;
     let mut handoff_execution_snapshot = None;
@@ -1548,28 +1617,16 @@ async fn run_processor_branch_task(
             branch.buffer_deadlines()
         };
         let has_buffer_deadlines = !buffer_deadlines.is_empty();
-        let has_pending_materialized = branch.processor_has_pending_materialized(&processor);
         // Parked messages wait only under a registration made before the reads that parked them,
         // on every input those reads consulted. Otherwise the task registers and reads them again
         // at once.
-        let retry_parked_now = if has_pending_materialized && !ownership_frozen {
-            let scope = branch.parked_materialized_scope(&processor);
-            match materialized_wait.as_ref() {
-                Some(registered) if registered.covers(&scope) => false,
-                _ => {
-                    materialized_wait = Some(MaterializedStateWait::register(
-                        &runtime_handle,
-                        &domain,
-                        scope,
-                    ));
-                    true
-                }
-            }
-        } else {
-            // Nothing waits: the task keeps no registration, and asks no other node about its units.
-            materialized_wait = None;
-            false
-        };
+        let parked = parked_rows.follow(
+            &runtime_handle,
+            &domain,
+            &mut branch,
+            &processor,
+            ownership_frozen,
+        );
         // A planned move freezes a unit only once it holds nothing, and a frozen unit takes nothing
         // in, so a force flush finds nothing here to release: the branch answers it at once. A later
         // step of the same move can need the domain's next flush, which starts only once every
@@ -1658,21 +1715,13 @@ async fn run_processor_branch_task(
                     }
                 }
             }
-            () = async {
-                if let Some(registered) = materialized_wait.as_mut()
-                    && !retry_parked_now
-                {
-                    registered.changed().await;
-                }
-            }, if has_pending_materialized && !ownership_frozen => {
+            () = parked_rows.until_ready(parked), if parked.has_parked() => {
                 // A frozen unit leaves its parked messages parked. They are no part of what the move
                 // copies, so their source sends them to the unit's next owner.
                 let Some(work) = ownership_freeze.begin_own_work(&quiesce_counters) else {
                     continue;
                 };
-                if let Some(registered) = materialized_wait.as_mut() {
-                    registered.arm();
-                }
+                parked_rows.arm();
                 beside_commands!(commands, branch, events, now, |node| {
                     branch.retry_processor_parked(node)
                 });
@@ -1705,10 +1754,8 @@ async fn run_processor_branch_task(
                 // A generation releases everything the branch can release now, including parked
                 // messages whose materialized dependency arrived after they were parked, which the
                 // flush retries first.
-                if branch.processor_has_pending_materialized(&processor)
-                    && let Some(registered) = materialized_wait.as_mut()
-                {
-                    registered.arm();
+                if branch.processor_has_pending_materialized(&processor) {
+                    parked_rows.arm();
                 }
                 let now = flush_snapshot.now();
                 let flushed = beside_commands!(commands, branch, events, now, |node| {

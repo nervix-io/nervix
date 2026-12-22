@@ -307,8 +307,10 @@ impl ProcessorPartitionMoves {
         let commands = self.commands.clone();
         let ended = self.builds.clone();
         nervix_primitives::task::spawn(async move {
-            let Some(result) = runtime
-                .until_partition_step(&domain, &entity, &ended, || {
+            let Some(result) = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the claimant waits for one key's location once per epoch",
+                runtime.until_partition_step(&domain, &entity, &ended, || {
                     nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
                         "the claimant locates this key once per epoch, again only once what ended \
@@ -316,7 +318,8 @@ impl ProcessorPartitionMoves {
                         runtime.locate_partition_key(&domain, &entity, &transition, &key)
                     )
                 })
-                .await
+            )
+            .await
             else {
                 return;
             };
@@ -337,8 +340,10 @@ impl ProcessorPartitionMoves {
         let commands = self.commands.clone();
         let ended = self.builds.clone();
         nervix_primitives::task::spawn(async move {
-            let Some(result) = runtime
-                .until_partition_step(&domain, &entity, &ended, || {
+            let Some(result) = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a unit waits for its partition catalog once per transition",
+                runtime.until_partition_step(&domain, &entity, &ended, || {
                     nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
                         "a unit reads its partition catalog once per transition, again only once \
@@ -346,7 +351,8 @@ impl ProcessorPartitionMoves {
                         runtime.read_partition_catalog(&domain, &entity, &transition)
                     )
                 })
-                .await
+            )
+            .await
             else {
                 return;
             };
@@ -381,15 +387,18 @@ impl ProcessorPartitionMoves {
         let commands = self.commands.clone();
         let ended = self.builds.clone();
         nervix_primitives::task::spawn(async move {
-            let Some(result) = runtime
-                .until_partition_step(&domain, &entity, &ended, || {
+            let Some(result) = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a claim waits for one key's state once per key and epoch",
+                runtime.until_partition_step(&domain, &entity, &ended, || {
                     nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
                         "a claim moves one key's state between units once per key and epoch",
                         runtime.claim_processor_key(&subject, state, &key)
                     )
                 })
-                .await
+            )
+            .await
             else {
                 return;
             };
@@ -421,11 +430,7 @@ impl ProcessorPartitionMoves {
                 .await;
             let Some(result) = runtime
                 .until_partition_step(&subject.domain, &subject.entity, &ended, || {
-                    nervix_primitives::expect_lint!(
-                        nervix::lifecycle_call,
-                        "a holder forgets one claimed key once its claimant installed the key",
-                        runtime.request_partition_step(&subject, &key, PartitionClaimStep::Forget)
-                    )
+                    runtime.request_partition_step(&subject, &key, PartitionClaimStep::Forget)
                 })
                 .await
             else {

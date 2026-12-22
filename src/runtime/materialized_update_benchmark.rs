@@ -44,7 +44,7 @@ impl MaterializedUpdateBenchmark {
         runtime.publish_state_assignment(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
             ScheduledStateAssignment {
-                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(1),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint,
@@ -54,7 +54,7 @@ impl MaterializedUpdateBenchmark {
             },
         );
         let placement = RuntimeStatePlacement {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(1).into(),
             domain,
             state: RuntimeState::MaterializedRelay {
                 schema: schema_fingerprint,

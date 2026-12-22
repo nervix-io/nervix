@@ -58,7 +58,7 @@ pub(in crate::runtime) struct MaterializedWaitScope {
     /// The partition views that decide whether a read key's branch exists on this node.
     views: Vec<Arc<ParametrizerPartitionService>>,
     /// The relay units other nodes own, with the node that owns each.
-    remote: Vec<(ClusterNodeName, RuntimeStatePlacement)>,
+    remote: Vec<(ClusterNodeName, DomainNodeUnitRef)>,
 }
 
 impl MaterializedWaitScope {
@@ -86,13 +86,13 @@ impl MaterializedWaitScope {
         }
     }
 
-    fn add_remote(&mut self, owner: ClusterNodeName, placement: RuntimeStatePlacement) {
+    fn add_remote(&mut self, owner: ClusterNodeName, unit: DomainNodeUnitRef) {
         if !self
             .remote
             .iter()
-            .any(|(known, unit)| *known == owner && unit.unit_ref() == placement.unit_ref())
+            .any(|(known, known_unit)| *known == owner && *known_unit == unit)
         {
-            self.remote.push((owner, placement));
+            self.remote.push((owner, unit));
         }
     }
 
@@ -114,10 +114,10 @@ impl MaterializedWaitScope {
                 .views
                 .iter()
                 .all(|view| self.views.iter().any(|known| Arc::ptr_eq(known, view)))
-            && other.remote.iter().all(|(owner, placement)| {
+            && other.remote.iter().all(|(owner, unit)| {
                 self.remote
                     .iter()
-                    .any(|(known, unit)| known == owner && unit.unit_ref() == placement.unit_ref())
+                    .any(|(known, known_unit)| known == owner && known_unit == unit)
             })
     }
 }
@@ -142,6 +142,15 @@ pub(in crate::runtime) struct MaterializedStateWait {
 
 impl MaterializedStateWait {
     /// Registers on every input of `scope`, for reads of rows in `domain`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a waiter registers once when a read finds a required row absent, again only \
+                      once what its reads consult grows, and keeps the registration while its \
+                      messages wait"
+        )
+    )]
     pub(in crate::runtime) fn register(
         runtime: &Runtime,
         domain: &DomainName,
@@ -166,9 +175,7 @@ impl MaterializedStateWait {
         let remote = scope
             .remote
             .iter()
-            .filter_map(|(owner, placement)| {
-                runtime.await_remote_materialized_unit(owner, placement)
-            })
+            .filter_map(|(owner, unit)| runtime.await_remote_materialized_unit(owner, unit))
             .collect();
         Self {
             scope,
@@ -201,7 +208,11 @@ impl MaterializedStateWait {
         {
             return slot.as_mut();
         }
-        *slot = Some(Self::register(runtime, domain, scope));
+        *slot = Some(nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a parked batch registers on what its read consulted once, again only once that grows",
+            Self::register(runtime, domain, scope)
+        ));
         None
     }
 
@@ -307,16 +318,13 @@ impl Runtime {
                 if let Some(owner) = owner.as_ref()
                     && !self.is_local_node(owner)
                 {
-                    if let Ok(placement) = self.state_placement_for_unit(
-                        domain,
-                        RuntimeStateKind::MaterializedRelay,
-                        ModelKind::Relay,
-                        relay,
-                        unit,
-                        None,
-                    ) {
-                        scope.add_remote(owner.clone(), placement);
-                    }
+                    scope.add_remote(
+                        owner.clone(),
+                        DomainNodeUnitRef::new(
+                            DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay),
+                            unit,
+                        ),
+                    );
                     continue;
                 }
                 if let Some(publication) = routing

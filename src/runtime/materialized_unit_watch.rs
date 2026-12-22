@@ -21,7 +21,7 @@ use std::pin::Pin;
 
 use nervix_interconnect::{
     AwaitedMaterializedUnit, ChangedMaterializedUnit, MaterializedUnitBranches,
-    MaterializedUnitsAwaitedRequest, MaterializedUnitsAwaitedResponse, StatePlacementEnvelope,
+    MaterializedUnitsAwaitedRequest, MaterializedUnitsAwaitedResponse,
 };
 
 use super::{
@@ -36,7 +36,7 @@ pub(in crate::runtime) struct MaterializedUnitQuestion;
 
 impl RemoteUnitQuestion for MaterializedUnitQuestion {
     type Answer = MaterializedUnitBranches;
-    type Named = StatePlacementEnvelope;
+    type Named = DomainNodeUnitRef;
     type Request = MaterializedUnitsAwaitedRequest;
 
     const ABOUT: &'static str = "the branches of materialized relay units";
@@ -45,7 +45,12 @@ impl RemoteUnitQuestion for MaterializedUnitQuestion {
         MaterializedUnitsAwaitedRequest {
             units: units
                 .into_iter()
-                .map(|(placement, known)| AwaitedMaterializedUnit { placement, known })
+                .map(|(unit, known)| AwaitedMaterializedUnit {
+                    domain: unit.entity.domain,
+                    entity: unit.entity.node,
+                    unit: unit.unit,
+                    known,
+                })
                 .collect(),
         }
     }
@@ -56,9 +61,11 @@ impl RemoteUnitQuestion for MaterializedUnitQuestion {
         response
             .changed
             .into_iter()
-            .filter_map(|change| {
-                let placement = RuntimeStatePlacement::from_remote(change.placement).ok()?;
-                Some((placement.unit_ref(), change.branches))
+            .map(|change| {
+                (
+                    DomainNodeUnitRef::new(change.entity.in_domain(&change.domain), change.unit),
+                    change.branches,
+                )
             })
             .collect()
     }
@@ -72,18 +79,15 @@ impl RemoteUnitQuestion for MaterializedUnitQuestion {
 pub(in crate::runtime) type RemoteMaterializedUnitWait = RemoteUnitWait<MaterializedUnitQuestion>;
 
 impl Runtime {
-    /// Joins the wait for the branches of `placement`'s unit, which `owner`, another node, owns.
-    /// Absent while this node has no interconnect, when no other node can own a unit.
+    /// Joins the wait for the branches of the materialized relay unit `unit`, which `owner`,
+    /// another node, owns. Absent while this node has no interconnect, when no other node can own
+    /// a unit.
     pub(in crate::runtime) fn await_remote_materialized_unit(
         &self,
         owner: &ClusterNodeName,
-        placement: &RuntimeStatePlacement,
+        unit: &DomainNodeUnitRef,
     ) -> Option<RemoteMaterializedUnitWait> {
-        self.await_remote_unit::<MaterializedUnitQuestion>(
-            owner,
-            placement.unit_ref(),
-            placement.to_remote(),
-        )
+        self.await_remote_unit::<MaterializedUnitQuestion>(owner, unit.clone(), unit.clone())
     }
 
     /// Answers another node's `materialized_units_awaited` request: once the branches of one of
@@ -93,14 +97,7 @@ impl Runtime {
         &self,
         request: MaterializedUnitsAwaitedRequest,
     ) -> MaterializedUnitsAwaitedResponse {
-        let units = request
-            .units
-            .into_iter()
-            .filter_map(|unit| {
-                let placement = RuntimeStatePlacement::from_remote(unit.placement.clone()).ok()?;
-                Some((unit, placement))
-            })
-            .collect::<Vec<_>>();
+        let units = request.units;
         let mut assignments = self.state_assignment_publications();
         let mut saves = self.inner.node_save.subscribe();
         loop {
@@ -114,15 +111,14 @@ impl Runtime {
             let mut announcements = Vec::new();
             let mut held = Vec::new();
             let mut changed = Vec::new();
-            for (unit, placement) in &units {
-                let branches = self.observe_materialized_unit_branches(
-                    placement,
-                    &mut announcements,
-                    &mut held,
-                );
+            for unit in &units {
+                let branches =
+                    self.observe_materialized_unit_branches(unit, &mut announcements, &mut held);
                 if unit.known != Some(branches) {
                     changed.push(ChangedMaterializedUnit {
-                        placement: unit.placement.clone(),
+                        domain: unit.domain.clone(),
+                        entity: unit.entity.clone(),
+                        unit: unit.unit,
                         branches,
                     });
                 }
@@ -157,24 +153,39 @@ impl Runtime {
         }
     }
 
-    /// Which branches this node's state of `placement`'s unit holds, after subscribing to each
+    /// Which branches this node's state of the awaited `unit` holds, after subscribing to each
     /// announcement that changes the answer: the unit's installed states in `announcements`, and in
-    /// `held` the state it reads with the branch generation it took before reading it.
+    /// `held` the state it reads with the count of its branch changes it took before reading it.
+    /// The state is the one this node's own assignment of the unit names now, so a unit whose
+    /// relay was created again is answered from its current state.
     fn observe_materialized_unit_branches(
         &self,
-        placement: &RuntimeStatePlacement,
+        unit: &AwaitedMaterializedUnit,
         announcements: &mut Vec<watch::Receiver<u64>>,
         held: &mut Vec<(MaterializedRelayStateRead, u64)>,
     ) -> MaterializedUnitBranches {
+        let unit_ref = DomainNodeUnitRef::new(unit.entity.in_domain(&unit.domain), unit.unit);
         let Some(publication) = self
             .inner
             .state_replication_routing
-            .materialized_unit(&placement.unit_ref())
+            .materialized_unit(&unit_ref)
         else {
             return MaterializedUnitBranches::Absent;
         };
         announcements.push(publication.installed_state_changes());
-        let state = match self.inner.state_replication_routing.resolve(placement) {
+        let Ok(placement) = self.state_placement_for_unit(
+            &unit.domain,
+            RuntimeStateKind::MaterializedRelay,
+            unit.entity.kind,
+            unit.entity.identifier.clone(),
+            unit.unit,
+            None,
+        ) else {
+            // No assignment of the unit is published here; the state assignment publications the
+            // pass subscribed to announce the next one.
+            return MaterializedUnitBranches::Absent;
+        };
+        let state = match self.inner.state_replication_routing.resolve(&placement) {
             Some(route) => match route.state().as_deref() {
                 Some(state_replication::routing::ReplicatedState::MaterializedRelay(state)) => {
                     Some(ReplicatedMaterializedRelayState::read(state))

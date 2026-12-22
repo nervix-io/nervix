@@ -19,7 +19,7 @@
 )]
 
 use nervix_models::{
-    ClusterNodeIncarnation, DomainName, InferencerModelFingerprint, ModelKind, ModelName,
+    ClusterNodeIncarnation, DomainName, InferencerModelFingerprint, ModelKind, ModelName, NodeRef,
     OwnershipStateComponent, SchemaFingerprint, Unit, WasmStateGeneration,
 };
 use rkyv::{Archive, Deserialize, Serialize};
@@ -470,11 +470,14 @@ pub enum MaterializedUnitBranches {
 }
 
 /// One materialized relay unit a [`MaterializedUnitsAwaitedRequest`] names, with what the asking
-/// node last learned of its branches.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+/// node last learned of its branches. The unit is named by its domain, relay and unit; the
+/// answering node finds the unit's state from its own assignments.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AwaitedMaterializedUnit {
-    /// The unit's relay-owned state.
-    pub placement: StatePlacementEnvelope,
+    pub domain: DomainName,
+    /// The relay whose unit this is.
+    pub entity: NodeRef,
+    pub unit: Unit,
     /// What the asking node learned of the unit; absent when it learned nothing yet, which the
     /// owner answers at once.
     pub known: Option<MaterializedUnitBranches>,
@@ -488,22 +491,25 @@ pub struct AwaitedMaterializedUnit {
 /// shared command slot per pair of nodes however many messages wait. The request has no deadline
 /// of its own: like every typed request it ends with its answer, with the asking node that
 /// withdraws it, or when liveness or membership end the peer.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MaterializedUnitsAwaitedRequest {
     pub units: Vec<AwaitedMaterializedUnit>,
 }
 
 /// One unit of a [`MaterializedUnitsAwaitedRequest`] whose branches differ from what the request
 /// named, as the answering node holds them.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChangedMaterializedUnit {
-    pub placement: StatePlacementEnvelope,
+    pub domain: DomainName,
+    /// The relay whose unit this is.
+    pub entity: NodeRef,
+    pub unit: Unit,
     pub branches: MaterializedUnitBranches,
 }
 
 /// The units of a [`MaterializedUnitsAwaitedRequest`] whose branches changed. It is never empty:
 /// the node answers only once one of them changed.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MaterializedUnitsAwaitedResponse {
     pub changed: Vec<ChangedMaterializedUnit>,
 }

@@ -1060,7 +1060,9 @@ async fn the_owner_answers_a_held_unit_question_once_its_branches_change() {
     let mut originator = assignment.originator.take().assured("local origination");
     let question = |known| MaterializedUnitsAwaitedRequest {
         units: vec![AwaitedMaterializedUnit {
-            placement: placed.to_remote(),
+            domain: placed.domain.clone(),
+            entity: nervix_models::NodeRef::new(ModelKind::Relay, placed.identifier.clone()),
+            unit: placed.unit,
             known,
         }],
     };

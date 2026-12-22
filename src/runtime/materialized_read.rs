@@ -351,7 +351,7 @@ impl DomainRoutingSnapshot {
         if self.materialized_read_by_origin(relay, key) {
             return self.materialized_units(relay);
         }
-        let mut units = Vec::with_capacity(2);
+        let mut units = Vec::new();
         if let Ok(unit) = self.relay_partitioning(relay).unit_of(key) {
             units.push(unit);
         }
