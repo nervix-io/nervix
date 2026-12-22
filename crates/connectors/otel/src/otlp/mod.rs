@@ -58,8 +58,8 @@ use nervix_connector::{
     read_tls_file,
 };
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, EmitterBatchPolicy, FieldPath, HeaderPair, OtelValueRule,
-    PayloadSizeLimit, PercentEncodedHeaders, Timestamp,
+    ClientConfigEntry, ConnectorKind, EmitterBatchPolicy, HeaderPair, MappedValueType,
+    OtelValueRule, PayloadSizeLimit, PercentEncodedHeaders, Timestamp,
 };
 use nervix_primitives::{sync::StdArc, time::Instant};
 use opentelemetry_proto::tonic::{
@@ -91,9 +91,11 @@ use tonic::{
 use tracing::{debug, warn};
 
 mod grpc_response;
+mod record_error;
 mod request_memory;
 mod transport;
 
+use record_error::OtelRecordError;
 use request_memory::RequestMemory;
 use transport::TransportBody;
 
@@ -421,63 +423,7 @@ enum OtelTransportOutcome {
     Failed(Report<EmitterWriteError>),
 }
 
-#[derive(Debug, Error)]
-#[error("{reason}")]
-struct OtelRecordError {
-    key: String,
-    reason: String,
-}
-
-impl OtelRecordError {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the caller supplies typed name and error conversions at the OTEL boundary"
-        )
-    )]
-    fn new(key: impl Into<String>, reason: impl Into<String>) -> Report<Self> {
-        Report::new(Self {
-            key: key.into(),
-            reason: reason.into(),
-        })
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "the caller supplies typed name and error conversions at the OTEL boundary"
-        )
-    )]
-    fn from_value(key: impl Into<String>, error: Report<OtelValueError>) -> Report<Self> {
-        let reason = error.current_context().to_string();
-        error.change_context(Self {
-            key: key.into(),
-            reason,
-        })
-    }
-
-    /// The rejection the host delivers for the row this value came from.
-    fn rejected(
-        error: Report<Self>,
-        position: EmitterRecordPosition,
-        occurred_at: Timestamp,
-    ) -> RejectedEmitterMember<EmitterRecordPosition> {
-        let context = error.current_context();
-        let connector = ConnectorKind::Otel.keyword();
-        let mut path = [connector, ".", context.key.as_str()].concat();
-        // Field paths lowercase the connector's name and keep the mapped key as written.
-        let (namespace, _) = path.split_at_mut(connector.len());
-        namespace.make_ascii_lowercase();
-        RejectedEmitterMember::invalid(
-            position,
-            occurred_at,
-            context.reason.clone(),
-            [FieldPath::new(path)],
-        )
-    }
-}
-
-#[derive(Debug, Error)]
+#[derive(Debug, Error, PartialEq, Eq)]
 enum OtelValueError {
     #[error("OTEL {signal} VALUES key '{key}' requires {expected}, found {actual}")]
     InvalidMappedType {
@@ -915,13 +861,11 @@ impl OtlpEncoder {
         }
     }
 
-    fn timestamp_to_unix_nano(value: i64, key: &str) -> error_stack::Result<u64, OtelRecordError> {
-        u64::try_from(value).map_err(|source| {
-            Report::new(source).change_context(OtelRecordError {
-                key: key.to_string(),
-                reason: format!("OTEL {key} cannot be before the Unix epoch"),
-            })
-        })
+    fn timestamp_to_unix_nano(
+        value: i64,
+        key: &'static str,
+    ) -> error_stack::Result<u64, OtelRecordError> {
+        u64::try_from(value).change_context(OtelRecordError::BeforeUnixEpoch { key })
     }
 
     fn observation_time_unix_nano() -> error_stack::Result<u64, OtelRecordError> {
@@ -954,20 +898,10 @@ impl OtlpEncoder {
     ) -> EmitterWriteResult<RowRequestPreparation> {
         let mut preparation = RowRequestPreparation::default();
         let mut prepared_memory = RequestMemory::new(self.buffer_memory.as_ref());
-        let observed_time = {
-            let mapping_input = OtlpEncoder::observation_time_unix_nano();
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err({
-                    let reason = error.current_context().reason.clone();
-                    error
-                        .change_context(EmitterWriteError::Publish {
-                            connector: Self::connector_name(),
-                        })
-                        .attach_printable(reason)
-                }),
-            }
-        }?;
+        let observed_time = match OtlpEncoder::observation_time_unix_nano() {
+            Ok(observed_time) => observed_time,
+            Err(refused) => return Err(OtelRecordError::failed_preparation(refused)),
+        };
         for carrier in &rows.carriers {
             nervix_primitives::task::consume_budget().await;
             self.prepare_carrier(
@@ -1313,29 +1247,33 @@ struct OtelMappedBatch<'a> {
 
 impl OtelMappedBatch<'_> {
     /// The column one signal key was mapped to, or nothing when the emitter does not map it.
-    fn value_array(&self, key: &str) -> error_stack::Result<Option<ArrayRef>, OtelRecordError> {
+    fn value_array(
+        &self,
+        key: &'static str,
+    ) -> error_stack::Result<Option<ArrayRef>, OtelRecordError> {
         let Some(index) = self.value_columns.get(key).copied() else {
             return Ok(None);
         };
-        let array = self.batch.columns().get(index).ok_or_else(|| {
-            OtelRecordError::new(key, format!("OTEL VALUES output omitted key '{key}'"))
-        })?;
+        let array = self
+            .batch
+            .columns()
+            .get(index)
+            .ok_or_else(|| Report::new(OtelRecordError::OmittedValue { key }))?;
         Ok(Some(array.clone()))
     }
 
     fn required_string(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<String, OtelRecordError> {
-        self.optional_string(key, row)?.ok_or_else(|| {
-            OtelRecordError::new(key, format!("OTEL VALUES key '{key}' cannot be NULL"))
-        })
+        self.optional_string(key, row)?
+            .ok_or_else(|| Report::new(OtelRecordError::NullValue { key }))
     }
 
     fn optional_string(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<Option<String>, OtelRecordError> {
         let Some(array) = self.value_array(key)? else {
@@ -1348,24 +1286,26 @@ impl OtelMappedBatch<'_> {
             .as_any()
             .downcast_ref::<StringArray>()
             .ok_or_else(|| {
-                OtelRecordError::new(key, format!("OTEL VALUES key '{key}' is not STRING"))
+                Report::new(OtelRecordError::ValueType {
+                    key,
+                    expected: MappedValueType::String,
+                })
             })?;
         Ok(Some(array.value(row).to_string()))
     }
 
     fn required_timestamp(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<u64, OtelRecordError> {
-        self.optional_timestamp(key, row)?.ok_or_else(|| {
-            OtelRecordError::new(key, format!("OTEL VALUES key '{key}' cannot be NULL"))
-        })
+        self.optional_timestamp(key, row)?
+            .ok_or_else(|| Report::new(OtelRecordError::NullValue { key }))
     }
 
     fn optional_timestamp(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<Option<u64>, OtelRecordError> {
         let Some(array) = self.value_array(key)? else {
@@ -1378,7 +1318,10 @@ impl OtelMappedBatch<'_> {
             .as_any()
             .downcast_ref::<TimestampNanosecondArray>()
             .ok_or_else(|| {
-                OtelRecordError::new(key, format!("OTEL VALUES key '{key}' is not DATETIME"))
+                Report::new(OtelRecordError::ValueType {
+                    key,
+                    expected: MappedValueType::Datetime,
+                })
             })?;
         OtlpEncoder::timestamp_to_unix_nano(array.value(row), key).map(Some)
     }
@@ -1391,13 +1334,10 @@ impl OtelMappedBatch<'_> {
                 .checked_add(offset)
                 .assured("an emitter maps fewer columns than usize can count");
             let array = self.batch.columns().get(index).ok_or_else(|| {
-                OtelRecordError::new(
-                    key.clone(),
-                    format!("OTEL ATTRIBUTES output omitted key '{key}'"),
-                )
+                Report::new(OtelRecordError::OmittedAttribute { key: key.clone() })
             })?;
             if let Some(value) = any_value_at(array, row)
-                .map_err(|error| OtelRecordError::from_value(key.clone(), error))?
+                .change_context_lazy(|| OtelRecordError::Attribute { key: key.clone() })?
             {
                 values.push(KeyValue {
                     key: key.clone(),
@@ -1418,9 +1358,7 @@ impl OtelMappedBatch<'_> {
                 let value = array
                     .as_any()
                     .downcast_ref::<Int32Array>()
-                    .ok_or_else(|| {
-                        OtelRecordError::new("severity_number", "OTEL severity_number is not I32")
-                    })?
+                    .ok_or_else(|| Report::new(OtelRecordError::SeverityNumberType))?
                     .value(row);
                 parse_severity_number(value)?
             }
@@ -1465,24 +1403,14 @@ impl OtelMappedBatch<'_> {
             Some("CLIENT") => i32::from(span::SpanKind::Client),
             Some("PRODUCER") => i32::from(span::SpanKind::Producer),
             Some("CONSUMER") => i32::from(span::SpanKind::Consumer),
-            Some(_) => {
-                return Err(OtelRecordError::new(
-                    "kind",
-                    "OTEL span kind must be INTERNAL, SERVER, CLIENT, PRODUCER, or CONSUMER",
-                ));
-            }
+            Some(_) => return Err(Report::new(OtelRecordError::SpanKind)),
         };
         let status_code = match self.optional_string("status_code", row)?.as_deref() {
             None => None,
             Some("UNSET") => Some(i32::from(status::StatusCode::Unset)),
             Some("OK") => Some(i32::from(status::StatusCode::Ok)),
             Some("ERROR") => Some(i32::from(status::StatusCode::Error)),
-            Some(_) => {
-                return Err(OtelRecordError::new(
-                    "status_code",
-                    "OTEL span status_code must be UNSET, OK, or ERROR",
-                ));
-            }
+            Some(_) => return Err(Report::new(OtelRecordError::SpanStatusCode)),
         };
         let status_message = self.optional_string("status_message", row)?;
         let status = match (status_code, status_message) {
@@ -1622,17 +1550,14 @@ impl OtelMappedBatch<'_> {
         row: usize,
         require_start_time: bool,
     ) -> error_stack::Result<NumberDataPoint, OtelRecordError> {
-        let array = self.value_array("value")?.ok_or_else(|| {
-            OtelRecordError::new("value", "OTEL metric VALUES requires key 'value'")
-        })?;
+        let array = self
+            .value_array("value")?
+            .ok_or_else(|| Report::new(OtelRecordError::UnmappedMetricValue))?;
         if array.is_null(row) {
-            return Err(OtelRecordError::new(
-                "value",
-                "OTEL metric value cannot be NULL",
-            ));
+            return Err(Report::new(OtelRecordError::NullMetricValue));
         }
-        let value = number_value_at(&array, row)
-            .map_err(|error| OtelRecordError::from_value("value", error))?;
+        let value =
+            number_value_at(&array, row).change_context(OtelRecordError::Value { key: "value" })?;
         Ok(NumberDataPoint {
             attributes: self.attributes(row)?,
             start_time_unix_nano: if require_start_time {
@@ -1675,22 +1600,23 @@ impl OtelMappedBatch<'_> {
         })
     }
 
-    fn required_u64(&self, key: &str, row: usize) -> error_stack::Result<u64, OtelRecordError> {
-        let array = self.value_array(key)?.ok_or_else(|| {
-            OtelRecordError::new(key, format!("OTEL VALUES requires key '{key}'"))
-        })?;
+    fn required_u64(
+        &self,
+        key: &'static str,
+        row: usize,
+    ) -> error_stack::Result<u64, OtelRecordError> {
+        let array = self
+            .value_array(key)?
+            .ok_or_else(|| Report::new(OtelRecordError::UnmappedValue { key }))?;
         if array.is_null(row) {
-            return Err(OtelRecordError::new(
-                key,
-                format!("OTEL VALUES key '{key}' cannot be NULL"),
-            ));
+            return Err(Report::new(OtelRecordError::NullValue { key }));
         }
-        integer_as_u64(&array, row).map_err(|error| OtelRecordError::from_value(key, error))
+        integer_as_u64(&array, row).change_context(OtelRecordError::Value { key })
     }
 
     fn optional_f64(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<Option<f64>, OtelRecordError> {
         let Some(array) = self.value_array(key)? else {
@@ -1699,65 +1625,48 @@ impl OtelMappedBatch<'_> {
         if array.is_null(row) {
             return Ok(None);
         }
-        {
-            let mapping_input = numeric_as_f64(&array, row).map(Some);
-            match mapping_input {
-                Ok(mapped_value) => Ok(mapped_value),
-                Err(error) => Err(OtelRecordError::from_value(key, error)),
-            }
-        }
+        let value = numeric_as_f64(&array, row).change_context(OtelRecordError::Value { key })?;
+        Ok(Some(value))
     }
 
     fn required_u64_list(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<Vec<u64>, OtelRecordError> {
-        let array = self.value_array(key)?.ok_or_else(|| {
-            OtelRecordError::new(key, format!("OTEL VALUES requires key '{key}'"))
-        })?;
+        let array = self
+            .value_array(key)?
+            .ok_or_else(|| Report::new(OtelRecordError::UnmappedValue { key }))?;
         let values = list_value(&array, row)
-            .map_err(|error| OtelRecordError::from_value(key, error))?
-            .ok_or_else(|| {
-                OtelRecordError::new(key, format!("OTEL VALUES key '{key}' cannot be NULL"))
-            })?;
+            .change_context(OtelRecordError::Value { key })?
+            .ok_or_else(|| Report::new(OtelRecordError::NullValue { key }))?;
         (0..values.len())
             .map(|index| {
                 if values.is_null(index) {
-                    return Err(OtelRecordError::new(
-                        key,
-                        format!("OTEL {key} cannot contain NULL elements"),
-                    ));
+                    return Err(Report::new(OtelRecordError::NullElement { key }));
                 }
-                integer_as_u64(&values, index)
-                    .map_err(|error| OtelRecordError::from_value(key, error))
+                integer_as_u64(&values, index).change_context(OtelRecordError::Value { key })
             })
             .collect()
     }
 
     fn required_f64_list(
         &self,
-        key: &str,
+        key: &'static str,
         row: usize,
     ) -> error_stack::Result<Vec<f64>, OtelRecordError> {
-        let array = self.value_array(key)?.ok_or_else(|| {
-            OtelRecordError::new(key, format!("OTEL VALUES requires key '{key}'"))
-        })?;
+        let array = self
+            .value_array(key)?
+            .ok_or_else(|| Report::new(OtelRecordError::UnmappedValue { key }))?;
         let values = list_value(&array, row)
-            .map_err(|error| OtelRecordError::from_value(key, error))?
-            .ok_or_else(|| {
-                OtelRecordError::new(key, format!("OTEL VALUES key '{key}' cannot be NULL"))
-            })?;
+            .change_context(OtelRecordError::Value { key })?
+            .ok_or_else(|| Report::new(OtelRecordError::NullValue { key }))?;
         (0..values.len())
             .map(|index| {
                 if values.is_null(index) {
-                    return Err(OtelRecordError::new(
-                        key,
-                        format!("OTEL {key} cannot contain NULL elements"),
-                    ));
+                    return Err(Report::new(OtelRecordError::NullElement { key }));
                 }
-                numeric_as_f64(&values, index)
-                    .map_err(|error| OtelRecordError::from_value(key, error))
+                numeric_as_f64(&values, index).change_context(OtelRecordError::Value { key })
             })
             .collect()
     }
@@ -1774,36 +1683,28 @@ fn parse_severity_number(value: i32) -> error_stack::Result<i32, OtelRecordError
     if OtelValueRule::SeverityNumber.admits_integer(i128::from(value)) {
         Ok(value)
     } else {
-        Err(OtelRecordError::new(
-            "severity_number",
-            "OTEL severity_number must be in the range 0..=24",
-        ))
+        Err(Report::new(OtelRecordError::SeverityNumberRange))
     }
 }
 
 fn parse_hex_id(
     value: &str,
     byte_len: usize,
-    key: &str,
+    key: &'static str,
 ) -> error_stack::Result<Vec<u8>, OtelRecordError> {
     let bytes = value.as_bytes();
+    let digits = byte_len * 2;
     let mut decoded = vec![0_u8; byte_len];
     // faster-hex checks and decodes the digits of both cases in vector registers. An exact length
     // is checked first because it decodes a longer value's leading digits without complaint.
-    if bytes.len() != byte_len * 2 || faster_hex::hex_decode(bytes, &mut decoded).is_err() {
-        return Err(OtelRecordError::new(
+    if bytes.len() != digits || faster_hex::hex_decode(bytes, &mut decoded).is_err() {
+        return Err(Report::new(OtelRecordError::IdentifierDigits {
             key,
-            format!(
-                "OTEL {key} must contain exactly {} hexadecimal characters",
-                byte_len * 2
-            ),
-        ));
+            digits,
+        }));
     }
     if decoded.iter().all(|byte| *byte == 0) {
-        return Err(OtelRecordError::new(
-            key,
-            format!("OTEL {key} cannot be all zeroes"),
-        ));
+        return Err(Report::new(OtelRecordError::ZeroIdentifier { key }));
     }
     Ok(decoded)
 }
@@ -1813,10 +1714,7 @@ fn validate_histogram_buckets(
     explicit_bounds: &[f64],
 ) -> error_stack::Result<(), OtelRecordError> {
     if bucket_counts.len() != explicit_bounds.len() + 1 {
-        return Err(OtelRecordError::new(
-            "bucket_counts",
-            "OTEL histogram bucket_counts length must equal explicit_bounds length plus one",
-        ));
+        return Err(Report::new(OtelRecordError::BucketCountsLength));
     }
     Ok(())
 }
@@ -2854,10 +2752,12 @@ mod tests {
             "0011223344556677 ",
         ] {
             let error = parse_hex_id(invalid, 8, "span_id").expect_err("not eight hex bytes");
-            let error = error.current_context();
-            assert_eq!(error.key, "span_id", "{invalid}");
             assert_eq!(
-                error.reason, "OTEL span_id must contain exactly 16 hexadecimal characters",
+                *error.current_context(),
+                OtelRecordError::IdentifierDigits {
+                    key: "span_id",
+                    digits: 16
+                },
                 "{invalid}"
             );
         }
@@ -2998,23 +2898,6 @@ mod tests {
             .expect("the receiver's RetryInfo is the export's back-off hint");
         assert_eq!(hint.delay(), Duration::from_secs(2));
         assert_eq!(hint.source(), BackoffHintSource::GrpcRetryInfo);
-    }
-
-    #[test]
-    fn row_conversion_keeps_its_typed_cause_without_a_value() {
-        let report =
-            OtelRecordError::from_value("value", Report::new(OtelValueError::NegativeUnsigned));
-        assert!(report.contains::<OtelValueError>());
-        assert_eq!(report.current_context().key, "value");
-        assert_eq!(
-            report.current_context().reason,
-            "OTEL unsigned value cannot be negative"
-        );
-
-        let timestamp = OtlpEncoder::timestamp_to_unix_nano(-1, "time")
-            .expect_err("negative event time is invalid for OTLP");
-        assert!(timestamp.contains::<std::num::TryFromIntError>());
-        assert_eq!(timestamp.current_context().key, "time");
     }
 
     #[test]

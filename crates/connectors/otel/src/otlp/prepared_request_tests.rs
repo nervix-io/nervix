@@ -9,7 +9,7 @@ use nervix_connector::{
     RowRequestDivision, RowRequestOutcomeParts, RowRequestWriteEnd,
 };
 use nervix_models::{
-    ConnectorOutcome, ExternalErrorCode, FailedErrorClass, MessageErrorOperation,
+    ConnectorOutcome, ExternalErrorCode, FailedErrorClass, FieldPath, MessageErrorOperation,
     OTEL_EXPORT_RESPONSE_BYTES, RejectedErrorClass,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess;

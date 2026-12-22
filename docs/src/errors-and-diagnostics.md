@@ -1675,10 +1675,14 @@ without displaying the file's contents. The ingestor reports it as
 the same way before it commits it, as `OfflineClientConfigError::InvalidKey`, whose public message
 names only the key.
 
-OTEL keeps a row conversion failure in the invalid-record channel and names its mapped key as the
-affected field. A lower OTEL value type or range error stays in the internal report until the
-rejection is constructed. Database emitter insert reports keep transport driver or pool causes while the
-connector inspects the current typed error for definite row rejection. Postgres SQLSTATE, MySQL
+OTEL refuses a row it cannot convert with an `OtelRecordError`: the rule the row broke, typed with
+the key it was mapped to and what the rule requires, such as the type or the number of hexadecimal
+digits. When OTLP cannot carry the value itself, the value's own type or range error stays beneath.
+No sentence is built while the row is converted. It is rendered once, when the invalid-record
+rejection is constructed, and the mapped key is the affected field.
+
+Database emitter insert reports keep transport driver or pool causes while the connector inspects
+the current typed error for definite row rejection. Postgres SQLSTATE, MySQL
 SQLSTATE and code, and ClickHouse named rejection remain the same external classifications.
 Database response text that could quote a bound value is discarded after extracting that safe
 classification; diagnostics do not quote the row payload.
