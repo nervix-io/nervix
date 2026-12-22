@@ -901,7 +901,6 @@ fn apply_batch_rejects_a_correlation_key_side_whose_construction_does_not_fit_th
             )) && rendered.contains(detail),
             "{case}: {rendered}"
         );
-
     }
 }
 
