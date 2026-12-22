@@ -208,7 +208,10 @@ fn displayed_table_rows(table: &StateTablePage) -> Vec<DisplayedRow> {
                     if let Some(cell) = row.get(index)
                         && !matches!(cell, CellView::Null)
                     {
-                        map.insert(name.to_owned(), table_cell_json(cell));
+                        map.insert(
+                            name.to_owned(),
+                            table_cell_json(cell, &table.columns[index].field.ty),
+                        );
                     }
                 }
                 Value::Object(map)
@@ -218,7 +221,10 @@ fn displayed_table_rows(table: &StateTablePage) -> Vec<DisplayedRow> {
                 if let Some(cell) = row.get(index)
                     && !matches!(cell, CellView::Null)
                 {
-                    fields.insert(name.to_owned(), table_cell_json(cell));
+                    fields.insert(
+                        name.to_owned(),
+                        table_cell_json(cell, &table.columns[index].field.ty),
+                    );
                 }
             }
             let key = match key_scope {
@@ -229,7 +235,10 @@ fn displayed_table_rows(table: &StateTablePage) -> Vec<DisplayedRow> {
                         if let Some(cell) = row.get(index)
                             && !matches!(cell, CellView::Null)
                         {
-                            key.insert(name.to_owned(), table_cell_json(cell));
+                            key.insert(
+                                name.to_owned(),
+                                table_cell_json(cell, &table.columns[index].field.ty),
+                            );
                         }
                     }
                     Some((scope, key))
@@ -411,7 +420,10 @@ fn section_times(state: &StateInspection, name: &str, column: &str) -> Vec<(Stri
                     if let Some(cell) = row.get(branch_index)
                         && !matches!(cell, CellView::Null)
                     {
-                        map.insert(branch_name.to_owned(), table_cell_json(cell));
+                        map.insert(
+                            branch_name.to_owned(),
+                            table_cell_json(cell, &table.columns[branch_index].field.ty),
+                        );
                     }
                 }
                 serde_json::to_string(&Value::Object(map)).assured("branch key serializes")

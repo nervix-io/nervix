@@ -305,8 +305,10 @@ fn extract_branch_json_literal(expr: &Expression, expected: &ParseAsType) -> Opt
         | ParseAsType::U32
         | ParseAsType::U64 => extract_branch_integer_literal(inner, expected),
         ParseAsType::F32 | ParseAsType::F64 => extract_branch_float_literal(inner, expected),
+        // No literal writes a DECIMAL yet, so a decimal key field is never fixed by one.
         ParseAsType::Bytes
         | ParseAsType::Datetime
+        | ParseAsType::Decimal(_)
         | ParseAsType::Array { .. }
         | ParseAsType::Vec { .. } => None,
     }

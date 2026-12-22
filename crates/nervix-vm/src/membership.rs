@@ -37,6 +37,8 @@ use arrow_array::{
     },
 };
 use arrow_buffer::{BooleanBuffer, MutableBuffer, bit_util::apply_bitwise_binary_op};
+use meticulous::OptionExt as _;
+use nervix_models::{DecimalWidth, i256};
 use nervix_primitives::sync::StdArc;
 use sorted_vec::SortedSet;
 
@@ -93,6 +95,10 @@ enum Elements {
     Datetime(Members<i64>),
     /// Duration elements as signed counts of nanoseconds.
     Duration(Members<i64>),
+    /// Decimal elements of up to 38 digits, as unscaled values in the operand's digits.
+    Decimal128(Members<i128>),
+    /// Decimal elements of 39 to 76 digits, as unscaled values in the operand's digits.
+    Decimal256(Members<i256>),
 }
 
 /// Distinct elements of one type, compared one by one or looked up by key.
@@ -227,36 +233,52 @@ impl MembershipSet {
                 }),
             });
         }
-        let elements = match operand {
-            RegisterType::UInt8
-            | RegisterType::Int8
-            | RegisterType::UInt16
-            | RegisterType::Int16
-            | RegisterType::UInt32
-            | RegisterType::Int32
-            | RegisterType::UInt64
-            | RegisterType::Int64
-            | RegisterType::Datetime
-            | RegisterType::Duration => Elements::native(operand, elements)?,
-            RegisterType::Float32 => {
-                let values = element_values(elements, |array: &Float32Array| array.value(0))?;
-                Elements::Float32(Members::collect(values.into_iter().filter_map(f32_member)))
-            }
-            RegisterType::Float64 => {
-                let values = element_values(elements, |array: &Float64Array| array.value(0))?;
-                Elements::Float64(Members::collect(values.into_iter().filter_map(f64_member)))
-            }
-            RegisterType::Boolean => {
-                let values = element_values(elements, |array: &BooleanArray| array.value(0))?;
-                Elements::Boolean(Members::collect(values))
-            }
-            RegisterType::Utf8 => {
-                let values =
-                    element_values(elements, |array: &StringArray| Box::from(array.value(0)))?;
-                Elements::Utf8(Members::keyed(values))
-            }
-            RegisterType::Binary | RegisterType::Generic => return None,
-        };
+        let elements =
+            match operand {
+                RegisterType::UInt8
+                | RegisterType::Int8
+                | RegisterType::UInt16
+                | RegisterType::Int16
+                | RegisterType::UInt32
+                | RegisterType::Int32
+                | RegisterType::UInt64
+                | RegisterType::Int64
+                | RegisterType::Datetime
+                | RegisterType::Duration => Elements::native(operand, elements)?,
+                RegisterType::Float32 => {
+                    let values = element_values(elements, |array: &Float32Array| array.value(0))?;
+                    Elements::Float32(Members::collect(values.into_iter().filter_map(f32_member)))
+                }
+                RegisterType::Float64 => {
+                    let values = element_values(elements, |array: &Float64Array| array.value(0))?;
+                    Elements::Float64(Members::collect(values.into_iter().filter_map(f64_member)))
+                }
+                RegisterType::Boolean => {
+                    let values = element_values(elements, |array: &BooleanArray| array.value(0))?;
+                    Elements::Boolean(Members::collect(values))
+                }
+                RegisterType::Utf8 => {
+                    let values =
+                        element_values(elements, |array: &StringArray| Box::from(array.value(0)))?;
+                    Elements::Utf8(Members::keyed(values))
+                }
+                RegisterType::Decimal(operand) => {
+                    let members = crate::decimal::members_in(operand, elements)?;
+                    match operand.width() {
+                        DecimalWidth::Bits128 => {
+                            let mut narrow = Vec::with_capacity(members.len());
+                            for member in members {
+                                narrow.push(member.to_i128().verified(
+                                    "a member moved to digits of up to 38 fits 128 bits",
+                                ));
+                            }
+                            Elements::Decimal128(Members::collect(narrow))
+                        }
+                        DecimalWidth::Bits256 => Elements::Decimal256(Members::collect(members)),
+                    }
+                }
+                RegisterType::Binary | RegisterType::Generic => return None,
+            };
         Some(Self {
             prepared: StdArc::new(PreparedMembers {
                 elements,
@@ -321,6 +343,12 @@ impl MembershipSet {
             (Elements::Duration(members), TypedArray::Duration(values)) => {
                 Some(primitive_membership(members, values, Some, includes_null))
             }
+            (Elements::Decimal128(members), TypedArray::Decimal128(values)) => {
+                Some(primitive_membership(members, values, Some, includes_null))
+            }
+            (Elements::Decimal256(members), TypedArray::Decimal256(values)) => {
+                Some(primitive_membership(members, values, Some, includes_null))
+            }
             (Elements::Boolean(members), TypedArray::Boolean(values)) => {
                 Some(members.evaluate(values, includes_null, |lane| Some(values.value(lane))))
             }
@@ -356,6 +384,7 @@ impl Elements {
             | RegisterType::Float64
             | RegisterType::Boolean
             | RegisterType::Utf8
+            | RegisterType::Decimal(_)
             | RegisterType::Binary
             | RegisterType::Generic => return None,
         };

@@ -700,12 +700,18 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   codec, client, guest and UDF, and the edges that refuse it: database, Iceberg and OTEL `VALUES`,
   header writes, envelope expressions and properties, and inferencer tensors. A clause duration such
   as `FLUSH EACH 100ms` is not a `DURATION` value and reads more spellings.
+- Declare an exact amount such as a price or a rate as a `DECIMAL<p, s>`, `p` digits in all from 1
+  to 76 and `s` of them after the point, never as an `F64`. Read `Schemas And Codecs` → `Decimals`:
+  each pair of digits is its own type, a decimal enters only from a client ingestor's Arrow column,
+  comparisons compare decimals of any digits by their numbers, and codecs, WASM guests, UDFs,
+  database, Iceberg and OTEL `VALUES`, header writes, envelopes, inferencer tensors, arithmetic,
+  conversions and aggregates refuse it when the statement is created.
 - For every expression, read `Expression Functions`: `Where Expressions Run` for the functions each
   context allows, `Function Properties` and `Errors` for optional results, sensitivity, and where a
   failure goes, then the section of each operator and function the expression uses. Check that:
   - literals are `I64` and `F64`, so a narrower operand's literal is cast (`input.count > CAST::<U32>(5)`),
-    a float is one word (`2.5`, never `2 .5`), and there is no exponent, `DATETIME`, or `BYTES`
-    literal;
+    a float is one word (`2.5`, never `2 .5`), and there is no exponent, `DATETIME`, `BYTES`, or
+    `DECIMAL` literal; a decimal compares only with another decimal, of any digits;
   - a `DURATION` literal is one or more parts, each a number with its unit `ns`, `us`, `ms`, `s`,
     `m`, `h` or `d` written right after it (`30s`, `1h 30m`); months, years, weeks and spellings
     such as `min` are refused, and a cast converts a duration to and from no other type;

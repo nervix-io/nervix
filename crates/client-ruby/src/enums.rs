@@ -191,6 +191,7 @@ U8 = 1 as "U8",
         FixedList = 15 as "FIXED_LIST",
         List = 16 as "LIST",
         Duration = 17 as "DURATION",
+        Decimal = 18 as "DECIMAL",
 } }
 
 host_enum! { Part from Part {

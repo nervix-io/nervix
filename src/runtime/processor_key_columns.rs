@@ -10,11 +10,13 @@
     nervix::layer(data_plane, reason = "owns conversion of data-plane key columns")
 )]
 
+use arch_into::ArchInto as _;
 use arrow_array::{Array, ArrayRef, FixedSizeListArray, ListArray, cast::AsArray as _};
 use arrow_buffer::{NullBufferBuilder, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, FieldRef};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_models::DecimalType;
 use nervix_primitives::sync::StdArc;
 use ordered_float::OrderedFloat;
 
@@ -34,8 +36,12 @@ pub(in crate::runtime) fn column_depth(data_type: &DataType) -> usize {
     }
 }
 
-/// The projected width for a missing field. A null fixed list still occupies its child slots.
+/// The projected width for a missing field. A null fixed list still occupies its child slots, and a
+/// null decimal the whole width of its column's values.
 pub(in crate::runtime) fn masked_key_bytes(data_type: &DataType) -> Option<u64> {
+    if let Some(decimal) = DecimalType::of_arrow(data_type) {
+        return Some(decimal.width().bytes().arch_into());
+    }
     let DataType::FixedSizeList(element, width) = data_type else {
         return Some(8);
     };
