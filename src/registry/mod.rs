@@ -35,6 +35,7 @@ mod error;
 mod execution_revision;
 mod graph;
 mod graph_loop;
+mod hostname_transfer;
 mod inferencer_archive_plan;
 mod ingestor_delivery;
 mod ingestor_plan;
@@ -79,7 +80,8 @@ pub(crate) use branch_state_schemas::{
 };
 pub(crate) use creation_order::creation_order;
 pub(crate) use domain_activation_plan::{
-    DomainActivationPlan, PlannedCodec, PlannedCodecWireFormat, PlannedSignalingProtocol,
+    DomainActivationPlan, PlannedCodec, PlannedCodecWireFormat, PlannedEndpoint,
+    PlannedSignalingProtocol,
 };
 pub(crate) use entity_gate::{
     EntityGateEngagementOrder, EntityGatePlan, entity_pause_relays_for_schedule, gate_boundary,
@@ -99,10 +101,12 @@ pub(crate) use error::RegistryError;
 #[cfg(test)]
 pub(crate) use execution_revision::ExecutionRevisionError;
 pub(crate) use execution_revision::{
-    DynamicExecutionUpdate, EntitySwapExecution, ExecutionDelta, ExecutionNode, ExecutionRevision,
-    ExecutionUnit, InstalledSchedule, PlannedClusterRevision, inferencer_model_fingerprint,
+    CommittedRevision, DynamicExecutionUpdate, EntitySwapExecution, ExecutionDelta, ExecutionNode,
+    ExecutionRevision, ExecutionUnit, InstalledSchedule, PlannedClusterRevision,
+    inferencer_model_fingerprint,
 };
 pub(crate) use graph::{ActiveGraph, EdgeKind};
+pub(crate) use hostname_transfer::{HeldHostname, HostnameTransfers, ServedHostnames};
 pub(crate) use ingestor_plan::{
     ClientIngestorPlan, ClientIngestorStartPlan, EndpointIntakeStartPlan, EndpointRequestPlan,
     HttpEndpointIngestorStartPlan, HttpIngestorStartPlan, HttpRequestIngestorStartPlan,

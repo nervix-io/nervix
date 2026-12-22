@@ -112,6 +112,7 @@ use nervix_primitives::{
     time::{Instant, sleep, sleep_until, timeout_at},
 };
 use nervix_recovery::{Discarded as _, NoReceiver as _};
+use nervix_revision_installation::RevisionInstallation;
 use nervix_roto::{UdfExecutor, UdfProgram};
 #[cfg(test)]
 use nervix_vm::VmInlineRowLimit;
@@ -267,6 +268,9 @@ mod forced_recovery_decision;
 mod generator;
 mod held_batches;
 mod held_rows_journal;
+#[cfg(test)]
+pub(crate) mod hostname_fixtures;
+mod hostname_switch;
 mod inferencer;
 mod inferencer_admission;
 #[cfg(test)]
@@ -714,7 +718,6 @@ use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
 use reorderer::{ReordererFlushContext, RowKey, flush_branch_reorderer_output};
 pub(crate) use schedule_apply::CommittedRuntimeFacts;
-use schedule_apply::ScheduleApplication;
 use scheduled_node::{
     EmitterTaskBuildDeps, EmitterTaskDeps, ExecutionBuildDeps, PlacedNodeState, PlacementTasks,
     ScheduledNodePlacement, ScheduledNodeTask,

@@ -124,10 +124,11 @@ pub(in crate::runtime) struct RuntimeInner {
     /// so that restoring a processor's guests never waits for a compilation.
     pub(in crate::runtime) compiled_wasm_modules:
         DashMap<WasmModuleFile, WasmCompiledBranchProcessor, RandomState>,
-    /// Serializes schedule application on this node, and holds what it has applied. Ingestor
-    /// starts and persisted ownership-handoff activation take the same lock so they observe a
-    /// schedule that is not half applied.
-    pub(in crate::runtime) schedule_application: Mutex<ScheduleApplication>,
+    /// Serializes schedule application on this node, and holds which revision it installed and
+    /// whether hostnames of that revision still wait for their next owners. Ingestor starts and
+    /// persisted ownership-handoff activation take the same lock so they observe a schedule that is
+    /// not half applied.
+    pub(in crate::runtime) schedule_application: Mutex<RevisionInstallation>,
     /// The committed schedule each domain's execution runs, as the test-only application paths
     /// record it in place of the control plane.
     #[cfg(test)]

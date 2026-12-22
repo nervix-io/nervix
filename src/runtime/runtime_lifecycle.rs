@@ -77,8 +77,11 @@ impl ExecutionsStop {
 pub(in crate::runtime) enum ExecutionRoutes {
     /// Withdraws them and ends every lifetime still bound to them.
     Withdraw,
-    /// Keeps them published for the execution that replaces this one, whose installation replaces
-    /// them: the stop of a rebuild.
+    /// Ends every lifetime still bound to them and leaves them published, for the revision that ends
+    /// the domain to take away beside everything else it changes.
+    LeaveToRevision,
+    /// Keeps them published with the stand-ins on them, for the revision that installs the domain's
+    /// next execution to replace: the stop of a rebuild.
     KeepForReplacement,
 }
 
@@ -231,7 +234,7 @@ impl Runtime {
                 message_error_routes: DashMap::default(),
                 compiled_domain_udfs: DashMap::default(),
                 compiled_wasm_modules: DashMap::default(),
-                schedule_application: Mutex::new(ScheduleApplication::default()),
+                schedule_application: Mutex::new(RevisionInstallation::default()),
                 #[cfg(test)]
                 test_installed_schedule: Mutex::new(crate::registry::InstalledSchedule::default()),
                 domain_instantiation_errors: DashMap::default(),
@@ -1065,8 +1068,14 @@ impl Runtime {
         if enforced {
             self.inner.state_snapshot_tasks.abandon_last_writes(domain);
         }
-        if endpoints == ExecutionRoutes::Withdraw {
-            self.inner.endpoint_intake_routes.withdraw_domain(domain);
+        match endpoints {
+            ExecutionRoutes::Withdraw => {
+                self.inner.endpoint_intake_routes.withdraw_domain(domain);
+            }
+            ExecutionRoutes::LeaveToRevision => {
+                self.inner.endpoint_intake_routes.end_domain(domain);
+            }
+            ExecutionRoutes::KeepForReplacement => {}
         }
         for emitter_task in execution.emitter_tasks.values() {
             emitter_task.finish_by(emitter_finish_deadline);

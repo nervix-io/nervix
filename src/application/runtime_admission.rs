@@ -4,9 +4,10 @@
 //!
 //! - **Owns.** The process-local linearizable catch-up proof and ordering of coherent runtime-state
 //!   installation and activation after that proof and this run's committed capacity claim: the
-//!   one installation turn, the task each installation or activation runs to its end in, and the
-//!   staged build and publication of the registry view of each admitted revision, with the wait
-//!   of every reader that needs one.
+//!   one installation turn, the task each installation or activation runs to its end in, the order
+//!   of planning a revision and switching the hostnames an earlier plan held, and the staged build
+//!   and publication of the registry view of each admitted revision, with the wait of every reader
+//!   that needs one.
 //! - **Depends on.** Consensus observation, the registry view, execution primitive
 //!   synchronization and shutdown, and the test harness's hold of a view build, which a node built
 //!   without the harness never takes.
@@ -20,7 +21,7 @@
     )
 )]
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use error_stack::ResultExt as _;
 use meticulous::ResultExt as _;
@@ -35,7 +36,8 @@ use tracing::{debug, info, warn};
 use crate::{
     cluster::ClusterHandle,
     registry::{
-        InstalledSchedule, Registry, RegistryError, RegistryRevision, RegistryView, ViewPublication,
+        CommittedRevision, InstalledSchedule, Registry, RegistryError, RegistryRevision,
+        RegistryView, ViewPublication,
     },
     runtime::{CommittedRuntimeFacts, Runtime, RuntimeError},
 };
@@ -43,11 +45,20 @@ use crate::{
 /// What this node's runtime applied of the committed schedule.
 #[derive(Debug, Default)]
 struct AppliedSchedule {
-    /// The last revision this node applied to every domain; none before its first.
+    /// The last revision this node applied whole to every domain; none before its first. A revision
+    /// that left hostnames with their previous owners is not applied whole until it switched them.
     revision: Option<u64>,
     /// The committed schedule each domain's execution runs, which that domain's next change is
     /// planned against.
     installed: InstalledSchedule,
+}
+
+/// How one application of a committed revision left this node.
+pub(in crate::application) struct RevisionApplication {
+    /// The hostnames that the domains which had them before the revision still answer here, with
+    /// their routes and so with their certificates.
+    pub(in crate::application) held_hostnames: BTreeSet<String>,
+    pub(in crate::application) result: error_stack::Result<(), RuntimeError>,
 }
 
 /// The process-start barrier and runtime-installation sequencer shared by every installation path.
@@ -221,23 +232,42 @@ impl RuntimeAdmission {
         self.admitted.subscribe()
     }
 
+    /// Applies what this node has left to apply of `state`. A revision that hands hostnames to other
+    /// domains leaves them with their previous owners first, and is applied again once
+    /// [`Self::switch_held_hostnames`] switched them.
     pub(in crate::application) async fn apply_planned_cluster_state(
         &self,
         runtime: &Runtime,
         local_node_id: &ClusterNodeName,
         state: &ConsensusRuntimeState,
-    ) -> error_stack::Result<(), RuntimeError> {
+    ) -> RevisionApplication {
         let mut applied = self.applied_schedule.lock().await;
         if applied
             .revision
             .is_some_and(|revision| state.revision <= revision)
         {
-            return Ok(());
+            return RevisionApplication {
+                held_hostnames: runtime.held_hostnames(),
+                result: Ok(()),
+            };
         }
+        let committed = CommittedRevision {
+            schedule: &state.schedule,
+            domains: &state.domains,
+        };
         let planned = applied
             .installed
-            .plan(&state.schedule)
-            .change_context(RuntimeError::PlanScheduleRevision)?;
+            .plan(local_node_id, committed, &runtime.served_hostnames())
+            .change_context(RuntimeError::PlanScheduleRevision);
+        let planned = match planned {
+            Ok(planned) => planned,
+            Err(error) => {
+                return RevisionApplication {
+                    held_hostnames: runtime.held_hostnames(),
+                    result: Err(error),
+                };
+            }
+        };
         let application = runtime
             .apply_planned_cluster_state(
                 local_node_id,
@@ -286,9 +316,32 @@ impl RuntimeAdmission {
                  change replaces their execution"
             );
         }
-        application?;
-        applied.revision = Some(state.revision);
-        Ok(())
+        // A failed application published no routes of the revision, so the hostnames it was to hold
+        // still have their previous owners.
+        let held_hostnames = planned
+            .transfers
+            .hostnames
+            .into_keys()
+            .collect::<BTreeSet<_>>();
+        if application.is_ok() && held_hostnames.is_empty() {
+            applied.revision = Some(state.revision);
+        }
+        RevisionApplication {
+            held_hostnames,
+            result: application,
+        }
+    }
+
+    /// Switches the hostnames that the application of `revision` held and whose next owners this
+    /// node runs, and returns them. No revision is planned meanwhile: a plan made from what the node
+    /// served before the switch would give the hostnames back.
+    pub(in crate::application) async fn switch_held_hostnames(
+        &self,
+        runtime: &Runtime,
+        revision: u64,
+    ) -> error_stack::Result<BTreeSet<String>, RuntimeError> {
+        let _planning = self.applied_schedule.lock().await;
+        runtime.switch_held_hostnames(revision).await
     }
 
     /// Waits for this node's installation turn, which serializes each local runtime installation
@@ -468,6 +521,10 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use super::*;
+    use crate::runtime::hostname_fixtures::{
+        Node, Reader, SHOP, claimed, claimed_answers, given, given_answers, graph, hostnames,
+        running_domains,
+    };
 
     /// The admitted state of `revision`: one domain whose one relay is named after the revision,
     /// so a view's Models say which revision built them.
@@ -724,6 +781,7 @@ mod tests {
         admission
             .apply_planned_cluster_state(&runtime, &local, &current)
             .await
+            .result
             .assured("the empty current revision applies");
 
         let stale = ConsensusRuntimeState {
@@ -755,9 +813,82 @@ mod tests {
         admission
             .apply_planned_cluster_state(&runtime, &local, &stale)
             .await
+            .result
             .assured("a stale state does not plan or replace its predecessor");
         let applied = admission.applied_schedule.lock().await;
         assert_eq!(applied.revision, Some(2));
+    }
+
+    /// The committed state of `revision`, which runs every domain of `graphs`.
+    fn running_state(revision: u64, graphs: &[ScheduledDomain]) -> ConsensusRuntimeState {
+        ConsensusRuntimeState {
+            parameters: None,
+            revision,
+            schedule: ClusterSchedule::from_iter(graphs.iter().cloned()),
+            checkpoint_lineages: BTreeMap::new(),
+            domains: running_domains(graphs),
+            domain_clock_authorities: BTreeMap::new(),
+            mqtt_session_retirements: BTreeMap::new(),
+        }
+    }
+
+    /// A revision that gives a hostname to another domain is complete only once the hostname passed
+    /// on. Every application until then says that its previous owner still answers it, and leaves
+    /// something to apply after the switch.
+    #[nervix_primitives::test]
+    async fn a_revision_that_passes_a_hostname_on_is_applied_again_after_the_switch() {
+        let admission = admission();
+        let node = Node::start().await;
+        let apply = async |state: &ConsensusRuntimeState| {
+            let application = admission
+                .apply_planned_cluster_state(&node.runtime, &node.name, state)
+                .await;
+            application
+                .result
+                .assured("nothing in the revision can fail on this node");
+            application.held_hostnames
+        };
+        let applied_revision = async || admission.applied_schedule.lock().await.revision;
+
+        let before = running_state(1, &[graph("orders", &given(SHOP)), graph("billing", &[])]);
+        assert_eq!(apply(&before).await, hostnames(&[]));
+        assert_eq!(applied_revision().await, Some(1));
+        node.runtime
+            .start_running_domain_ingestors()
+            .await
+            .assured("the endpoint ingestors of the first revision start");
+
+        let after = running_state(
+            2,
+            &[
+                graph("orders", &[]),
+                graph("billing", &claimed(SHOP, Reader::Here)),
+            ],
+        );
+        for _ in 0..2 {
+            assert_eq!(apply(&after).await, hostnames(&[SHOP]));
+            assert_eq!(applied_revision().await, Some(1));
+        }
+        assert_eq!(node.answers(SHOP), given_answers("orders"));
+
+        let switched = admission
+            .switch_held_hostnames(&node.runtime, 2)
+            .await
+            .assured("the endpoint ingestors of the next owner start");
+        assert_eq!(switched, hostnames(&[SHOP]));
+        assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+        assert_eq!(applied_revision().await, Some(1));
+
+        assert_eq!(apply(&after).await, hostnames(&[]));
+        assert_eq!(applied_revision().await, Some(2));
+        let switched_again = admission
+            .switch_held_hostnames(&node.runtime, 2)
+            .await
+            .assured("nothing is left to start");
+        assert_eq!(switched_again, hostnames(&[]));
+        assert_eq!(apply(&after).await, hostnames(&[]));
+        assert_eq!(node.answers(SHOP), claimed_answers("billing"));
+        node.runtime.shutdown().await;
     }
 
     /// A section runs in a task of its own, where a panic would end only that task. The caller

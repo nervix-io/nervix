@@ -2,10 +2,11 @@
 //! each request.
 //!
 //! Layer: test harness.
-//! - **Owns.** Tagged requests posted to every route of a hostname at once, the domain whose relay
-//!   delivered each, and the wait for a node to hold a committed change of a hostname's owner.
-//! - **Depends on.** The public HTTP listeners, named client subscriptions and the committed state
-//!   each node applied.
+//! - **Owns.** Tagged requests posted to every route of a hostname at once, over HTTP or over HTTPS
+//!   under one certificate, the domain whose relay delivered each, and the wait for a node to hold a
+//!   committed change of a hostname's owner.
+//! - **Depends on.** The public HTTP and HTTPS listeners, named client subscriptions and the
+//!   committed state each node applied.
 //! - **Must not know.** The runtime's route table or how an installation publishes routes.
 
 use std::{
@@ -22,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     ScenarioWorld,
     common::{cluster::node_name, phase_deadline::PhaseDeadline},
-    expand_placeholders, next_named_client_payload,
+    expand_placeholders, next_named_client_payload, resource_directory_ca_pem,
 };
 
 /// How long one request of a route set may take to answer.
@@ -75,6 +76,16 @@ struct AskedRoute {
     tag: u64,
 }
 
+/// The listener of a node that a route set is asked through.
+enum RouteSetListener {
+    Http,
+    /// The HTTPS listener, which has to present a certificate for the hostname that the authority
+    /// in this PEM text signed.
+    Https {
+        authority: String,
+    },
+}
+
 /// Posts one tagged record to every path of the table at once and requires the whole set to answer
 /// as the table says. A path a domain takes names the client that subscribes to that domain's
 /// relay, and that client's next payloads have to be the records of its paths, in whichever order
@@ -87,8 +98,37 @@ async fn answers_with_route_set(
     host: String,
     #[step] step: &cucumber::gherkin::Step,
 ) {
-    let node = expand_placeholders(world, &node);
-    let host = expand_placeholders(world, &host);
+    require_route_set(world, &node, &host, &RouteSetListener::Http, step).await;
+}
+
+/// Asks the same over HTTPS. Every directory's certificate has an authority of its own, so no
+/// request succeeds where the node presents the certificate of another directory.
+#[then(
+    expr = "node {string} answers for host {string} with the certificate from resource directory \
+            {string} and this route set"
+)]
+async fn answers_with_certificate_and_route_set(
+    world: &mut ScenarioWorld,
+    node: String,
+    host: String,
+    resource_directory: String,
+    #[step] step: &cucumber::gherkin::Step,
+) {
+    let listener = RouteSetListener::Https {
+        authority: resource_directory_ca_pem(world, &resource_directory),
+    };
+    require_route_set(world, &node, &host, &listener, step).await;
+}
+
+async fn require_route_set(
+    world: &mut ScenarioWorld,
+    node: &str,
+    host: &str,
+    listener: &RouteSetListener,
+    step: &cucumber::gherkin::Step,
+) {
+    let node = expand_placeholders(world, node);
+    let host = expand_placeholders(world, host);
     let table = step
         .table
         .as_ref()
@@ -108,30 +148,42 @@ async fn answers_with_route_set(
             tag: world.route_set_tag,
         });
     }
-    let client = reqwest::Client::builder()
-        .timeout(ANSWER_BOUND)
+    let cluster = world.cluster();
+    let mut client = reqwest::Client::builder().timeout(ANSWER_BOUND);
+    if let RouteSetListener::Https { authority } = listener {
+        let authority = reqwest::Certificate::from_pem(authority.as_bytes())
+            .assured("the resource directory holds the PEM text of its own authority");
+        let address = cluster
+            .https_address(&node)
+            .unwrap_or_else(|error| panic!("endpoint node '{node}' is unavailable: {error}"));
+        client = client
+            .add_root_certificate(authority)
+            .resolve(&host, address);
+    }
+    let client = client
         .build()
         .unwrap_or_else(|error| panic!("failed to build the route set client: {error}"));
     let mut requests = Vec::with_capacity(routes.len());
     for route in &routes {
-        let uri = world
-            .cluster()
-            .http_uri(&node, &route.path)
-            .unwrap_or_else(|error| panic!("endpoint node '{node}' is unavailable: {error}"));
-        requests.push(
-            client
-                .post(uri)
-                .header(reqwest::header::HOST, &host)
-                .json(&TaggedRecord { tag: route.tag })
-                .send(),
-        );
+        let uri = match listener {
+            RouteSetListener::Http => cluster.http_uri(&node, &route.path),
+            RouteSetListener::Https { .. } => cluster.https_uri(&node, &host, &route.path),
+        };
+        let uri =
+            uri.unwrap_or_else(|error| panic!("endpoint node '{node}' is unavailable: {error}"));
+        let mut request = client.post(uri).json(&TaggedRecord { tag: route.tag });
+        if let RouteSetListener::Http = listener {
+            // The URI names the node's address, so the request names the hostname itself.
+            request = request.header(reqwest::header::HOST, &host);
+        }
+        requests.push(request.send());
     }
     let answers = join_all(requests).await;
     let mut found = Vec::with_capacity(routes.len());
     for (route, answer) in routes.iter().zip(answers) {
         let answer = answer.unwrap_or_else(|error| {
             panic!(
-                "node '{node}' did not answer '{host}{}': {error}",
+                "node '{node}' did not answer '{host}{}': {error:?}",
                 route.path
             )
         });
@@ -184,29 +236,59 @@ async fn holds_committed_release(
     node: String,
     domain: String,
 ) {
+    wait_for_committed_routes(world, &within, &node, &domain, CommittedRoutes::Absent).await;
+}
+
+/// The committed state `node` applied holds a VHOST or an endpoint of `domain`, whatever the node
+/// installed of it.
+#[then(expr = "within {string} node {string} holds domain {string} committed with its routes")]
+async fn holds_committed_claim(
+    world: &mut ScenarioWorld,
+    within: String,
+    node: String,
+    domain: String,
+) {
+    wait_for_committed_routes(world, &within, &node, &domain, CommittedRoutes::Present).await;
+}
+
+/// Whether a domain has VHOSTs or endpoints in the committed state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommittedRoutes {
+    Absent,
+    Present,
+}
+
+async fn wait_for_committed_routes(
+    world: &ScenarioWorld,
+    within: &str,
+    node: &str,
+    domain: &str,
+    expected: CommittedRoutes,
+) {
     let deadline =
-        PhaseDeadline::after(parse_duration_text(&within).assured("the step names a duration"));
-    let node = expand_placeholders(world, &node);
+        PhaseDeadline::after(parse_duration_text(within).assured("the step names a duration"));
+    let node = expand_placeholders(world, node);
     let domain =
-        DomainName::parse(&expand_placeholders(world, &domain)).assured("the step names a domain");
+        DomainName::parse(&expand_placeholders(world, domain)).assured("the step names a domain");
     let observer = world.fault_injection.consensus_observer(&node_name(&node));
     loop {
         nervix_primitives::task::consume_budget().await;
         let inputs = observer.domain_planning_inputs(&domain).await;
-        let routes = match inputs.schedule() {
-            Some(schedule) => schedule
-                .nodes
-                .keys()
-                .filter(|entity| matches!(entity.kind, ModelKind::Vhost | ModelKind::Endpoint))
-                .count(),
-            None => 0,
-        };
-        if routes == 0 {
+        let mut committed = CommittedRoutes::Absent;
+        if let Some(schedule) = inputs.schedule() {
+            for entity in schedule.nodes.keys() {
+                if let ModelKind::Vhost | ModelKind::Endpoint = entity.kind {
+                    committed = CommittedRoutes::Present;
+                }
+            }
+        }
+        if committed == expected {
             return;
         }
         assert!(
             !deadline.has_passed(),
-            "node '{node}' still holds {routes} routes of '{domain}' committed after {within}"
+            "node '{node}' holds the routes of '{domain}' committed as {committed:?} after \
+             {within}, not as {expected:?}"
         );
         deadline.pause(POLL_INTERVAL).await;
     }

@@ -622,6 +622,17 @@ with:
 - Each revision is attempted once. A failed installation leaves the previous certificates in place,
   is recorded with its reason for that revision, and is attempted again at the next revision.
 
+A hostname that the revision gives to another domain can keep its certificate a little longer. The
+node goes on answering such a hostname for its previous owner until the next owner's ingestors run
+([Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains)),
+and until then its listener presents the previous owner's certificate for it. All other hostnames
+present the certificates of the revision at once. The installation has loaded and checked the next
+owner's certificate together with all others, so the node reports the revision's certificates as
+installed, and presenting this one later cannot fail. The routes switch first and the certificate
+right after them. A connection opened between the two is greeted with the previous owner's
+certificate and reaches the next owner's routes. A hostname that gains or loses TLS with its new
+owner follows the same rule.
+
 Each node records its listener's latest installation in its application progress, in the same
 change as the revision it prepared. A command that creates, changes, or drops a VHOST confirms the
 installation on every live process incarnation through a barrier over those records, described in

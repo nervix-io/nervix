@@ -1276,5 +1276,6 @@ impl SessionServiceImpl {
                 &state,
             )
             .await
+            .result
     }
 }

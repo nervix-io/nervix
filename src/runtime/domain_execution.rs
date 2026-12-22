@@ -400,27 +400,6 @@ impl std::ops::DerefMut for DomainExecution {
     }
 }
 
-impl DomainExecution {
-    /// The host and path keys inbound routing uses to reach this domain's endpoint routes.
-    pub(super) fn routed_endpoints(
-        &self,
-    ) -> impl Iterator<Item = (HttpRouteKey, RoutedEndpoint)> + '_ {
-        self.endpoint_routes.values().flat_map(|route| {
-            route.hostnames.iter().map(|host| {
-                (
-                    HttpRouteKey {
-                        host: host.clone(),
-                        path: route.path.clone(),
-                    },
-                    RoutedEndpoint {
-                        kind: route.kind.clone(),
-                    },
-                )
-            })
-        })
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct LookupRuntime {
     pub(super) plan: LookupResourcePlan,
@@ -489,6 +468,21 @@ pub(super) struct RuntimeDomainState {
 }
 
 impl RuntimeDomainState {
+    /// The state of `domain` this lifecycle was installed from, without its labels and its stop.
+    #[cfg(test)]
+    pub(in crate::runtime) fn committed_state(&self, domain: &DomainName) -> DomainState {
+        DomainState {
+            id: domain.clone(),
+            config: self.config.clone(),
+            labels: nervix_models::EntityLabels::default(),
+            status: self.status.clone(),
+            start_version: self.start_version,
+            last_start: self.last_start.clone(),
+            clock: self.mapping.clone(),
+            stop: None,
+        }
+    }
+
     /// Whether this installed lifecycle is the committed `state` in everything but the authority
     /// fence.
     fn holds_lifecycle_of(&self, state: &DomainState) -> bool {
@@ -1282,7 +1276,7 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use super::*;
-    use crate::runtime::domain_clock::DomainClockAccessError;
+    use crate::{registry::HostnameTransfers, runtime::domain_clock::DomainClockAccessError};
 
     #[test]
     fn routing_cache_observes_only_complete_published_revisions() {
@@ -1771,7 +1765,7 @@ mod tests {
             Vec::new(),
         );
 
-        let mut execution = runtime
+        let execution = runtime
             .build_passive_execution_from_schedule(&domain, &schedule)
             .await
             .expect("a stopped domain can install its planned surfaces");
@@ -1790,7 +1784,9 @@ mod tests {
             execution.endpoint_routes["receive"].hostnames,
             vec!["events.example.com".to_string()]
         );
-        runtime.publish_routed_endpoints(&domain, &execution);
+        let nothing_passes = HostnameTransfers::default();
+        runtime.inner.executions.insert(domain.clone(), execution);
+        runtime.publish_installed_routes(&nothing_passes);
         assert!(
             runtime
                 .resolve_endpoint("events.example.com", "/ingest")
@@ -1798,19 +1794,27 @@ mod tests {
                 .is_none()
         );
 
-        execution.routing.passive_only = false;
-        runtime.publish_routed_endpoints(&domain, &execution);
+        runtime
+            .inner
+            .executions
+            .get_mut(&domain)
+            .assured("the execution was just installed")
+            .routing
+            .passive_only = false;
+        runtime.publish_installed_routes(&nothing_passes);
         assert!(
             runtime
                 .resolve_endpoint("events.example.com", "/ingest")
                 .into_route()
                 .is_some()
         );
-        execution.routing.deactivate();
-        runtime
+        let (_, mut execution) = runtime
             .inner
-            .endpoint_intake_routes
-            .withdraw_domain(&domain);
+            .executions
+            .remove(&domain)
+            .assured("the execution was just installed");
+        execution.routing.deactivate();
+        runtime.publish_installed_routes(&nothing_passes);
         assert!(
             runtime
                 .resolve_endpoint("events.example.com", "/ingest")

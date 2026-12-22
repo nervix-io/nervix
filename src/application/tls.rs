@@ -2,12 +2,13 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Reading TLS material from disk, the per-vhost SNI resolver every node's HTTPS
-//!   listener presents, the certificates the node's own client-session and web-console listeners
+//! - **Owns.** Reading TLS material from disk, the certificate every node's HTTPS listener presents
+//!   for each hostname, the certificates the node's own client-session and web-console listeners
 //!   present, and checking and applying the interconnect credentials and listener certificates a
 //!   node file reload reads.
 //! - **Depends on.** The resource store for vhost material, the admitted runtime state for the
-//!   vhosts, the interconnect transport and the node's prerequisite publication.
+//!   vhosts, which hostnames their previous owners still answer, the interconnect transport and the
+//!   node's prerequisite publication.
 //! - **Must not know.** What travels over a connection once it is established, or when a node
 //!   reloads its files.
 
@@ -17,7 +18,7 @@
 )]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
 };
@@ -36,9 +37,9 @@ use nervix_primitives::{
     sync::{Arc, Mutex as AsyncMutex, StdArc, blocking::RwLock},
 };
 use rustls::{
-    RootCertStore, ServerConfig,
+    ConfigBuilder, RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer},
-    server::{ClientHello, ResolvesServerCert, ResolvesServerCertUsingSni},
+    server::{ClientHello, ResolvesServerCert, ResolvesServerCertUsingSni, WantsServerCert},
     sign::CertifiedKey,
 };
 use rustls_pki_types::pem::{Error as PemError, PemObject};
@@ -769,17 +770,14 @@ impl ListenerVhosts {
         Ok(Self { vhosts })
     }
 
-    /// The server configuration presenting these VHOSTs, absent when there is none to present.
-    async fn server_config(
+    /// Loads the certificate of every hostname and checks everything presenting it needs.
+    async fn load(
         &self,
         resource_store: &ResourceStore,
         policy: &nervix_tls::OutwardTlsPolicy,
-    ) -> Result<Option<StdArc<ServerConfig>>, Report<HttpsListenerError>> {
-        if self.vhosts.is_empty() {
-            return Ok(None);
-        }
+    ) -> Result<LoadedCertificates, Report<HttpsListenerError>> {
         nervix_crypto::tls::install_default_provider();
-        let mut resolver = ResolvesServerCertUsingSni::new();
+        let mut certificates = HostnameCertificates::default();
         for (key, presented) in &self.vhosts {
             nervix_primitives::task::consume_budget().await;
             let certified_key = load_vhost_tls_materials(resource_store, &presented.resource)
@@ -790,9 +788,10 @@ impl ListenerVhosts {
                     resource: presented.resource.identifier.clone(),
                     version: presented.resource.version,
                 })?;
+            let certified_key = StdArc::new(certified_key);
             for hostname in &presented.hostnames {
-                resolver
-                    .add(hostname, certified_key.clone())
+                certificates
+                    .insert(hostname, &certified_key)
                     .map_err(|source| {
                         Report::new(HttpsListenerError::Hostname {
                             domain: key.domain.clone(),
@@ -803,14 +802,81 @@ impl ListenerVhosts {
                     })?;
             }
         }
-        let config = ServerConfig::builder_with_provider(policy.provider())
+        let configuration = ServerConfig::builder_with_provider(policy.provider())
             .with_safe_default_protocol_versions()
             .map_err(|source| Report::new(TlsMaterialError::Algorithms { source }))
             .change_context(HttpsListenerError::Algorithms)?
-            .with_no_client_auth()
-            .with_cert_resolver(StdArc::new(resolver));
-        Ok(Some(StdArc::new(policy.server_config(config))))
+            .with_no_client_auth();
+        Ok(LoadedCertificates {
+            certificates,
+            configuration,
+        })
     }
+}
+
+/// The certificate each hostname presents, by the lowercase name a handshake asks for.
+#[derive(Debug, Clone, Default)]
+struct HostnameCertificates(BTreeMap<String, StdArc<CertifiedKey>>);
+
+impl HostnameCertificates {
+    /// Presents `certificate` for `hostname`, replacing the one it had. Refused under the check
+    /// rustls makes of every certificate it picks by server name: the certificate must name the
+    /// hostname.
+    fn insert(
+        &mut self,
+        hostname: &str,
+        certificate: &StdArc<CertifiedKey>,
+    ) -> Result<(), rustls::Error> {
+        ResolvesServerCertUsingSni::new().add(hostname, CertifiedKey::clone(certificate))?;
+        self.0
+            .insert(hostname.to_ascii_lowercase(), certificate.clone());
+        Ok(())
+    }
+
+    /// These certificates, but for each hostname of `held` what `presented` has for it, which may
+    /// be none.
+    fn keeping(&self, held: &BTreeSet<String>, presented: &Self) -> Self {
+        let mut kept = self.clone();
+        for hostname in held {
+            match presented.0.get(hostname) {
+                Some(certificate) => {
+                    kept.0.insert(hostname.clone(), certificate.clone());
+                }
+                None => {
+                    kept.0.remove(hostname);
+                }
+            }
+        }
+        kept
+    }
+
+    /// Whether every hostname presents the very same loaded certificate in both.
+    fn presents_the_same_as(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(&other.0)
+                .all(|((hostname, certificate), (other, presented))| {
+                    hostname == other && StdArc::ptr_eq(certificate, presented)
+                })
+    }
+}
+
+impl ResolvesServerCert for HostnameCertificates {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<StdArc<CertifiedKey>> {
+        let hostname = client_hello.server_name()?;
+        self.0.get(hostname).cloned()
+    }
+}
+
+/// What an installation loaded and checked, which leaves nothing that can fail for a hostname that
+/// presents its certificate later.
+struct LoadedCertificates {
+    certificates: HostnameCertificates,
+    /// Every configuration that presents certificates starts from this one. Each is a new one, so
+    /// no handshake resumes a session that another certificate authenticated.
+    configuration: ConfigBuilder<ServerConfig, WantsServerCert>,
 }
 
 #[cfg(not(feature = "testing"))]
@@ -823,8 +889,13 @@ impl ConfiguredFaultInjection {
 
 /// What the HTTPS listener presents and how its latest installation ended.
 struct ListenerInstallation {
-    /// The TLS VHOSTs the current server configuration presents.
-    presented: ListenerVhosts,
+    /// The TLS VHOSTs of the latest installation that succeeded.
+    vhosts: ListenerVhosts,
+    /// What that installation loaded, absent before the first that found a TLS VHOST.
+    loaded: Option<LoadedCertificates>,
+    /// What the current server configuration presents. A hostname whose previous owner still
+    /// answers it presents that owner's certificate instead of the loaded one.
+    presented: HostnameCertificates,
     /// The latest installation attempt, absent before this process attempted one.
     latest: Option<HttpsListenerInstallation>,
 }
@@ -832,9 +903,11 @@ struct ListenerInstallation {
 /// The certificates this node's HTTPS listener presents.
 ///
 /// Every node installs them from the TLS VHOSTs of the runtime state it applies, so all listeners
-/// present the certificates of the same revision. Established connections keep the session they
-/// negotiated; only new handshakes see an installation. A failed installation leaves the
-/// certificates already presented in place and is reported for the revision that asked for it.
+/// present the certificates of the same revision. A hostname that the revision hands to another
+/// domain keeps the certificate of the domain that still answers it here, and changes it once the
+/// node switched its routes. Established connections keep the session they negotiated; only new
+/// handshakes see a change. A failed installation leaves the certificates already presented in
+/// place and is reported for the revision that asked for it.
 #[derive(Clone)]
 pub(in crate::application) struct HttpsListenerCertificates {
     inner: Arc<HttpsListenerCertificatesInner>,
@@ -875,7 +948,9 @@ impl HttpsListenerCertificates {
                 outward_tls,
                 server_config: RwLock::new(None),
                 installation: AsyncMutex::new(ListenerInstallation {
-                    presented: ListenerVhosts::default(),
+                    vhosts: ListenerVhosts::default(),
+                    loaded: None,
+                    presented: HostnameCertificates::default(),
                     latest: None,
                 }),
             }),
@@ -888,24 +963,71 @@ impl HttpsListenerCertificates {
         self.inner.server_config.read().clone()
     }
 
-    /// Presents the TLS VHOSTs of the runtime state at `revision`. An unchanged set of VHOSTs keeps
-    /// the configuration already presented. Each revision is attempted once: a node applies one
-    /// revision from several paths, and the outcome its first attempt reported is the one every
-    /// barrier for that revision observes, so a revision already attempted, or older than the
-    /// latest attempt, is ignored. A failed installation is attempted again at the next revision.
+    /// Presents the TLS VHOSTs of the runtime state at `revision`, while each hostname of `held`,
+    /// which its previous owner still answers on this node, keeps the certificate it presents until
+    /// [`Self::present`] releases it.
+    ///
+    /// An unchanged set of VHOSTs is not loaded again. Each revision is attempted once: a node
+    /// applies one revision from several paths, and the outcome its first attempt reported is the
+    /// one every barrier for that revision observes, so a revision already attempted, or older than
+    /// the latest attempt, loads nothing. A failed installation is attempted again at the next
+    /// revision.
     pub(in crate::application) async fn install(
         &self,
         revision: u64,
         schedule: &ClusterSchedule,
+        held: &BTreeSet<String>,
     ) -> Result<(), Report<HttpsListenerError>> {
         let desired = ListenerVhosts::from_schedule(schedule)?;
         let mut installation = self.inner.installation.lock().await;
+        let attempt = self.attempt(&mut installation, revision, desired).await;
+        self.present_holding(&mut installation, held);
+        attempt
+    }
+
+    /// Presents every certificate the latest successful installation loaded, except that each
+    /// hostname of `held` keeps the one it presents. The installation checked all of them, so this
+    /// cannot fail.
+    pub(in crate::application) async fn present(&self, held: &BTreeSet<String>) {
+        let mut installation = self.inner.installation.lock().await;
+        self.present_holding(&mut installation, held);
+    }
+
+    fn present_holding(&self, installation: &mut ListenerInstallation, held: &BTreeSet<String>) {
+        let Some(loaded) = &installation.loaded else {
+            return;
+        };
+        let presented = loaded.certificates.keeping(held, &installation.presented);
+        if presented.presents_the_same_as(&installation.presented) {
+            return;
+        }
+        let server_config = if presented.0.is_empty() {
+            None
+        } else {
+            let config = loaded
+                .configuration
+                .clone()
+                .with_cert_resolver(StdArc::new(presented.clone()));
+            Some(StdArc::new(self.inner.outward_tls.server_config(config)))
+        };
+        *self.inner.server_config.write() = server_config;
+        installation.presented = presented;
+    }
+
+    /// Loads the certificates of `desired` for `revision`, unless a revision at least as new was
+    /// attempted, and records how it ended.
+    async fn attempt(
+        &self,
+        installation: &mut ListenerInstallation,
+        revision: u64,
+        desired: ListenerVhosts,
+    ) -> Result<(), Report<HttpsListenerError>> {
         if let Some(latest) = &installation.latest
             && latest.revision() >= revision
         {
             return Ok(());
         }
-        if desired == installation.presented {
+        if desired == installation.vhosts {
             installation.latest = Some(HttpsListenerInstallation::Installed { revision });
             return Ok(());
         }
@@ -915,17 +1037,17 @@ impl HttpsListenerCertificates {
             .inner
             .fault_injection
             .take_armed_https_listener_installation_failure(local_node.node_id());
-        let server_config = if injected {
+        let loaded = if injected {
             Err(Report::new(HttpsListenerError::FaultInjected))
         } else {
             desired
-                .server_config(&self.inner.resource_store, &self.inner.outward_tls)
+                .load(&self.inner.resource_store, &self.inner.outward_tls)
                 .await
         };
-        match server_config {
-            Ok(server_config) => {
-                *self.inner.server_config.write() = server_config;
-                installation.presented = desired;
+        match loaded {
+            Ok(loaded) => {
+                installation.vhosts = desired;
+                installation.loaded = Some(loaded);
                 installation.latest = Some(HttpsListenerInstallation::Installed { revision });
                 info!(revision, "installed HTTPS listener TLS configuration");
                 Ok(())
@@ -950,7 +1072,11 @@ impl HttpsListenerCertificates {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, io, path::PathBuf};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        io,
+        path::PathBuf,
+    };
 
     use error_stack::Report;
     use nervix_interconnect::HttpsListenerInstallation;
@@ -959,17 +1085,21 @@ mod tests {
         SchemaFingerprint, VhostTlsResource,
     };
     use nervix_primitives::sync::StdArc;
-    use rustls_pki_types::pem::Error as PemError;
+    use rustls::{
+        ClientConfig, ClientConnection, ConnectionCommon, HandshakeKind, RootCertStore,
+        ServerConnection,
+    };
+    use rustls_pki_types::{CertificateDer, ServerName, pem::Error as PemError};
 
     use super::{
         super::test_fixtures::{
             TestService, build_test_service, named, node_named, test_tls_files,
         },
-        AppError, HttpsListenerError, InterconnectCredentialsError, InterconnectTlsPaths,
-        ListenerCertificate, ListenerCertificateCandidate, ListenerCertificateFiles,
-        ListenerVhostKey, ListenerVhosts, ResourceFileError, ResourceStore, ServerTlsConfig,
-        TlsFileKind, TlsMaterialError, TlsPemFailure, VHOST_TLS_CA_PATH, VHOST_TLS_CERT_PATH,
-        VHOST_TLS_KEY_PATH, load_vhost_tls_materials,
+        AppError, HttpsListenerCertificates, HttpsListenerError, InterconnectCredentialsError,
+        InterconnectTlsPaths, ListenerCertificate, ListenerCertificateCandidate,
+        ListenerCertificateFiles, ListenerVhostKey, ListenerVhosts, ResourceFileError,
+        ResourceStore, ServerTlsConfig, TlsFileKind, TlsMaterialError, TlsPemFailure,
+        VHOST_TLS_CA_PATH, VHOST_TLS_CERT_PATH, VHOST_TLS_KEY_PATH, load_vhost_tls_materials,
     };
 
     /// The client-session gRPC listener's TLS configuration, as the node builds it from these
@@ -1427,7 +1557,7 @@ mod tests {
             "a listener that attempted nothing has no installation to report"
         );
         certificates
-            .install(5, &first)
+            .install(5, &first, &BTreeSet::new())
             .await
             .expect("the first version's bundle loads");
         assert_eq!(
@@ -1439,7 +1569,7 @@ mod tests {
             .expect("the TLS VHOST is presented");
 
         certificates
-            .install(6, &first)
+            .install(6, &first, &BTreeSet::new())
             .await
             .expect("an unchanged VHOST set installs without reloading");
         let unchanged = certificates
@@ -1448,7 +1578,7 @@ mod tests {
         assert!(StdArc::ptr_eq(&presented, &unchanged));
 
         let error = certificates
-            .install(7, &second)
+            .install(7, &second, &BTreeSet::new())
             .await
             .expect_err("the second version has no bundle on this node");
         assert!(
@@ -1470,12 +1600,12 @@ mod tests {
         assert!(StdArc::ptr_eq(&presented, &kept));
 
         certificates
-            .install(6, &first)
+            .install(6, &first, &BTreeSet::new())
             .await
             .expect("an older runtime state is ignored");
         write_test_bundle(&service.inner.resource_store, 2);
         certificates
-            .install(7, &second)
+            .install(7, &second, &BTreeSet::new())
             .await
             .expect("an attempted revision is not attempted again");
         assert!(
@@ -1486,7 +1616,7 @@ mod tests {
             "neither the older state nor the attempted revision replaces the failure of revision 7"
         );
         certificates
-            .install(8, &second)
+            .install(8, &second, &BTreeSet::new())
             .await
             .expect("the next revision attempts the installation again");
         assert_eq!(
@@ -1700,7 +1830,7 @@ mod tests {
         )]);
 
         let error = certificates
-            .install(3, &schedule)
+            .install(3, &schedule, &BTreeSet::new())
             .await
             .expect_err("the certificate names only localhost");
 
@@ -1756,12 +1886,12 @@ mod tests {
             cluster_schedule(vec![("orders", vec![vhost("edge", "localhost", None)])]);
 
         certificates
-            .install(1, &with_tls)
+            .install(1, &with_tls, &BTreeSet::new())
             .await
             .expect("the bundle loads");
         assert!(certificates.server_config().is_some());
         certificates
-            .install(2, &without_tls)
+            .install(2, &without_tls, &BTreeSet::new())
             .await
             .expect("a VHOST without TLS needs no certificate");
 
@@ -1769,6 +1899,293 @@ mod tests {
         assert_eq!(
             certificates.latest().await,
             Some(HttpsListenerInstallation::Installed { revision: 2 })
+        );
+
+        drop(service);
+        std::fs::remove_dir_all(&path).expect("the test database directory is removed");
+    }
+    /// Writes a usable bundle, whose certificate names `hostname`, into version 1 of `domain`'s
+    /// `tls_bundle` resource and returns that certificate.
+    fn write_bundle_naming(
+        resource_store: &ResourceStore,
+        domain: &str,
+        hostname: &str,
+    ) -> CertificateDer<'static> {
+        let identity = rcgen::generate_simple_self_signed(vec![hostname.to_owned()])
+            .expect("the fixture certificate is generated");
+        let content =
+            resource_store.content_root(&ResourceId::new(named(domain), named("tls_bundle"), 1));
+        std::fs::create_dir_all(&content).expect("the fixture bundle directory is created");
+        // The certificate signs itself, so it is its own authority.
+        for path in [VHOST_TLS_CA_PATH, VHOST_TLS_CERT_PATH] {
+            std::fs::write(content.join(path), identity.cert.pem())
+                .expect("the fixture certificate is written");
+        }
+        std::fs::write(
+            content.join(VHOST_TLS_KEY_PATH),
+            identity.key_pair.serialize_pem(),
+        )
+        .expect("the fixture private key is written");
+        identity.cert.der().clone()
+    }
+
+    /// A client that keeps its TLS sessions and trusts exactly the certificates it was given.
+    struct ListenerClient(StdArc<ClientConfig>);
+
+    impl ListenerClient {
+        fn trusting(certificates: &[&CertificateDer<'static>]) -> Self {
+            let mut roots = RootCertStore::empty();
+            for certificate in certificates {
+                roots
+                    .add(CertificateDer::clone(certificate))
+                    .expect("a self-signed certificate is its own trust anchor");
+            }
+            let provider = nervix_crypto::tls::outward_tls_provider().rustls();
+            let config = ClientConfig::builder_with_provider(StdArc::new(provider))
+                .with_safe_default_protocol_versions()
+                .expect("the outward provider supports the default TLS versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Self(StdArc::new(config))
+        }
+
+        /// How the listener answers a new connection for `hostname`, absent where it has no
+        /// certificate for the hostname and refuses the connection.
+        fn connect(
+            &self,
+            certificates: &HttpsListenerCertificates,
+            hostname: &str,
+        ) -> Option<Connected> {
+            let server_config = certificates.server_config()?;
+            let server_name = ServerName::try_from(hostname.to_owned())
+                .expect("the fixture hostname is a server name");
+            let mut client = ClientConnection::new(self.0.clone(), server_name)
+                .expect("the client configuration is complete");
+            let mut server = ServerConnection::new(server_config)
+                .expect("the listener configuration is complete");
+            while client.is_handshaking() || server.is_handshaking() {
+                if deliver(&mut client, &mut server).is_err() {
+                    return None;
+                }
+                deliver(&mut server, &mut client)
+                    .expect("the client trusts every certificate of its test");
+            }
+            let chain = client
+                .peer_certificates()
+                .expect("a completed handshake authenticated the listener");
+            Some(Connected {
+                certificate: chain[0].clone(),
+                resumed: client.handshake_kind() == Some(HandshakeKind::Resumed),
+            })
+        }
+    }
+
+    /// One connection the listener accepted.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Connected {
+        certificate: CertificateDer<'static>,
+        /// Whether it resumed the session of an earlier connection, which the certificate of that
+        /// connection authenticated.
+        resumed: bool,
+    }
+
+    impl Connected {
+        fn anew(certificate: &CertificateDer<'static>) -> Self {
+            Self {
+                certificate: certificate.clone(),
+                resumed: false,
+            }
+        }
+    }
+
+    /// Hands `to` every TLS record `from` holds for it.
+    fn deliver<From, To>(
+        from: &mut ConnectionCommon<From>,
+        to: &mut ConnectionCommon<To>,
+    ) -> Result<(), rustls::Error> {
+        let mut records = Vec::new();
+        while from.wants_write() {
+            from.write_tls(&mut records)
+                .expect("writing TLS records into memory cannot fail");
+        }
+        let mut unread = records.as_slice();
+        while !unread.is_empty() {
+            to.read_tls(&mut unread)
+                .expect("TLS records are readable from memory");
+            to.process_new_packets()?;
+        }
+        Ok(())
+    }
+
+    /// The hostname passes to another domain while this node still answers it with the routes of the
+    /// first one. The revision is installed and reported at once, and new connections get the
+    /// certificate that belongs to those routes until the node switched them.
+    #[nervix_primitives::test]
+    async fn a_held_hostname_presents_its_previous_certificate_until_it_switches() {
+        let TestService { service, path, .. } = build_test_service(false).await;
+        let certificates = service.inner.https_certificates.clone();
+        let resource_store = &service.inner.resource_store;
+        let given = write_bundle_naming(resource_store, "orders", "shop.example.com");
+        let claimed = write_bundle_naming(resource_store, "billing", "shop.example.com");
+        let beside = write_bundle_naming(resource_store, "parcels", "depot.example.com");
+        let client = ListenerClient::trusting(&[&given, &claimed, &beside]);
+        let before = cluster_schedule(vec![(
+            "orders",
+            vec![vhost("edge", "shop.example.com", Some(1))],
+        )]);
+        let after = cluster_schedule(vec![
+            ("billing", vec![vhost("edge", "Shop.Example.com", Some(1))]),
+            ("parcels", vec![vhost("edge", "depot.example.com", Some(1))]),
+        ]);
+        let held = BTreeSet::from(["shop.example.com".to_owned()]);
+        let released = BTreeSet::new();
+
+        certificates
+            .install(1, &before, &released)
+            .await
+            .expect("the bundle of the first owner loads");
+        assert_eq!(
+            client.connect(&certificates, "shop.example.com"),
+            Some(Connected::anew(&given))
+        );
+        assert_eq!(
+            client.connect(&certificates, "shop.example.com"),
+            Some(Connected {
+                certificate: given.clone(),
+                resumed: true,
+            }),
+            "the client resumes its session as long as the presented certificates stay"
+        );
+
+        certificates
+            .install(2, &after, &held)
+            .await
+            .expect("the bundles of the next owners load");
+        assert_eq!(
+            certificates.latest().await,
+            Some(HttpsListenerInstallation::Installed { revision: 2 })
+        );
+        assert_eq!(
+            client.connect(&certificates, "shop.example.com"),
+            Some(Connected::anew(&given))
+        );
+        assert_eq!(
+            client.connect(&certificates, "depot.example.com"),
+            Some(Connected::anew(&beside)),
+            "a hostname that no previous owner answers presents its certificate at once"
+        );
+
+        certificates.present(&released).await;
+        assert_eq!(
+            client.connect(&certificates, "shop.example.com"),
+            Some(Connected::anew(&claimed)),
+            "no session of the first owner's certificate reaches the next owner"
+        );
+        let switched = certificates
+            .server_config()
+            .expect("both hostnames are presented");
+        certificates.present(&released).await;
+        let unchanged = certificates
+            .server_config()
+            .expect("both hostnames are presented");
+        assert!(StdArc::ptr_eq(&switched, &unchanged));
+
+        drop(service);
+        std::fs::remove_dir_all(&path).expect("the test database directory is removed");
+    }
+
+    /// One owner of the hostname has TLS and the other has none, in both orders. The listener
+    /// presents a certificate for it exactly while the owner that has one answers it.
+    #[nervix_primitives::test]
+    async fn a_held_hostname_gains_or_loses_tls_when_it_switches() {
+        let TestService { service, path, .. } = build_test_service(false).await;
+        let resource_store = &service.inner.resource_store;
+        let secured = write_bundle_naming(resource_store, "orders", "shop.example.com");
+        let client = ListenerClient::trusting(&[&secured]);
+        let with_tls = cluster_schedule(vec![(
+            "orders",
+            vec![vhost("edge", "shop.example.com", Some(1))],
+        )]);
+        let without_tls = cluster_schedule(vec![(
+            "billing",
+            vec![vhost("edge", "shop.example.com", None)],
+        )]);
+        let held = BTreeSet::from(["shop.example.com".to_owned()]);
+        let released = BTreeSet::new();
+        let certificates = service.inner.https_certificates.clone();
+        let presented = Some(Connected::anew(&secured));
+
+        certificates
+            .install(1, &with_tls, &released)
+            .await
+            .expect("the bundle loads");
+        certificates
+            .install(2, &without_tls, &held)
+            .await
+            .expect("a VHOST without TLS needs no certificate");
+        assert_eq!(client.connect(&certificates, "shop.example.com"), presented);
+        certificates.present(&released).await;
+        assert!(certificates.server_config().is_none());
+
+        certificates
+            .install(3, &with_tls, &held)
+            .await
+            .expect("the bundle loads again");
+        assert!(
+            certificates.server_config().is_none(),
+            "the owner that still answers the hostname has no certificate for it"
+        );
+        certificates.present(&released).await;
+        assert_eq!(client.connect(&certificates, "shop.example.com"), presented);
+
+        drop(service);
+        std::fs::remove_dir_all(&path).expect("the test database directory is removed");
+    }
+
+    /// A later revision whose installation fails while the hostname is held changes nothing that is
+    /// presented, and the hostname still gets the certificate loaded for its next owner.
+    #[nervix_primitives::test]
+    async fn a_held_hostname_switches_to_the_loaded_certificate_after_a_failed_installation() {
+        let TestService { service, path, .. } = build_test_service(false).await;
+        let certificates = service.inner.https_certificates.clone();
+        let resource_store = &service.inner.resource_store;
+        let given = write_bundle_naming(resource_store, "orders", "shop.example.com");
+        let claimed = write_bundle_naming(resource_store, "billing", "shop.example.com");
+        let client = ListenerClient::trusting(&[&given, &claimed]);
+        let first_owner = cluster_schedule(vec![(
+            "orders",
+            vec![vhost("edge", "shop.example.com", Some(1))],
+        )]);
+        let next_owner = cluster_schedule(vec![(
+            "billing",
+            vec![vhost("edge", "shop.example.com", Some(1))],
+        )]);
+        let unavailable = cluster_schedule(vec![(
+            "billing",
+            vec![vhost("edge", "shop.example.com", Some(2))],
+        )]);
+        let held = BTreeSet::from(["shop.example.com".to_owned()]);
+
+        certificates
+            .install(1, &first_owner, &BTreeSet::new())
+            .await
+            .expect("the bundle of the first owner loads");
+        certificates
+            .install(2, &next_owner, &held)
+            .await
+            .expect("the bundle of the next owner loads");
+        certificates
+            .install(3, &unavailable, &held)
+            .await
+            .expect_err("the second version has no bundle on this node");
+        assert_eq!(
+            client.connect(&certificates, "shop.example.com"),
+            Some(Connected::anew(&given))
+        );
+        certificates.present(&BTreeSet::new()).await;
+        assert_eq!(
+            client.connect(&certificates, "shop.example.com"),
+            Some(Connected::anew(&claimed))
         );
 
         drop(service);

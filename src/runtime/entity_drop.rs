@@ -131,10 +131,13 @@ impl DomainDropLedger {
 
 /// The runtime revisions this run of the node applied: the first tells a report for an earlier
 /// revision, whose discards an earlier run made, from one this run made.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AppliedRuntimeRevisions {
     first: Option<u64>,
     latest: Option<u64>,
+    /// Each domain that still runs something the latest revision drops, so as to answer a hostname
+    /// until its next owner does, with the newest revision this run applied to it in full.
+    holding: BTreeMap<DomainName, Option<u64>>,
 }
 
 impl AppliedRuntimeRevisions {
@@ -143,25 +146,40 @@ impl AppliedRuntimeRevisions {
         self.latest
     }
 
-    /// The revisions once this run applied `revision`.
-    fn applied(self, revision: u64) -> Self {
-        let first = match self.first {
-            Some(first) => first,
-            None => revision,
-        };
-        Self {
-            first: Some(first),
-            latest: Some(revision),
+    /// The newest revision whose every change to `domain` this run applied, if there is one.
+    pub(super) fn latest_of(&self, domain: &DomainName) -> Option<u64> {
+        match self.holding.get(domain) {
+            Some(applied) => *applied,
+            None => self.latest,
         }
+    }
+
+    /// Records that this run applied `revision`, all of it but what the domains `holding` names
+    /// still run of what it drops.
+    fn apply<'a>(&mut self, revision: u64, holding: impl IntoIterator<Item = &'a DomainName>) {
+        let mut applied = BTreeMap::new();
+        for domain in holding {
+            applied.insert(domain.clone(), self.latest_of(domain));
+        }
+        self.holding = applied;
+        if self.first.is_none() {
+            self.first = Some(revision);
+        }
+        self.latest = Some(revision);
     }
 }
 
 impl Runtime {
-    /// Records that this run of the node applied every domain change of `revision`.
-    pub(in crate::runtime) fn record_applied_runtime_revision(&self, revision: u64) {
+    /// Records that this run of the node applied every domain change of `revision`, but for what
+    /// the domains `holding` names go on running until a hostname passes to its next owner.
+    pub(in crate::runtime) fn record_applied_runtime_revision<'a>(
+        &self,
+        revision: u64,
+        holding: impl IntoIterator<Item = &'a DomainName>,
+    ) {
         self.inner
             .applied_runtime_revisions
-            .send_modify(|applied| *applied = applied.applied(revision));
+            .send_modify(|applied| applied.apply(revision, holding));
     }
 
     /// Records what applying `revision` discarded for `domain`. Collected entries of the domain's
@@ -177,21 +195,21 @@ impl Runtime {
     }
 
     /// What this node discarded for `domain` from `revision` through the optional end, answered
-    /// once this run applied `revision`, and unknown when the requested history no longer belongs
-    /// to the retained ledger.
+    /// once this run applied every change `revision` makes to the domain, and unknown when the
+    /// requested history no longer belongs to the retained ledger.
     pub(crate) async fn drop_report_once_applied(
         &self,
         domain: &DomainName,
         revision: u64,
         through_revision: Option<u64>,
     ) -> DropReportAnswer {
-        self.wait_until_applied(revision).await;
+        self.wait_until_applied(domain, revision).await;
         self.drop_report(domain, revision, through_revision)
             .verified("the node applied the revision the report waited for")
     }
 
     /// What this node discarded for `domain` from `revision` through the optional end, or nothing
-    /// while this run has not applied `revision` yet.
+    /// while this run has not applied every change `revision` makes to the domain.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -205,8 +223,11 @@ impl Runtime {
         revision: u64,
         through_revision: Option<u64>,
     ) -> Option<DropReportAnswer> {
-        let applied = *self.inner.applied_runtime_revisions.borrow();
-        let (Some(first), Some(latest)) = (applied.first, applied.latest) else {
+        let (first, latest) = {
+            let applied = self.inner.applied_runtime_revisions.borrow();
+            (applied.first, applied.latest_of(domain))
+        };
+        let (Some(first), Some(latest)) = (first, latest) else {
             return None;
         };
         if latest < revision {
@@ -808,7 +829,7 @@ mod tests {
         };
         assert_eq!(runtime.drop_report(&domain, 3, None), None);
 
-        runtime.record_applied_runtime_revision(3);
+        runtime.record_applied_runtime_revision(3, []);
         assert_eq!(
             runtime.drop_report(&domain, 3, None),
             Some(DropReportAnswer::Reported(NodeDropReport::default())),
@@ -822,7 +843,7 @@ mod tests {
         assert_eq!(runtime.drop_report(&domain, 4, None), None);
 
         runtime.record_drop(&domain, 4, report_with(held.clone()));
-        runtime.record_applied_runtime_revision(4);
+        runtime.record_applied_runtime_revision(4, []);
         assert_eq!(
             runtime.drop_report(&domain, 4, None),
             Some(DropReportAnswer::Reported(report_with(held.clone())))
@@ -835,7 +856,7 @@ mod tests {
 
         // The domain's next drop replaces the collected report.
         runtime.record_drop(&domain, 5, NodeDropReport::default());
-        runtime.record_applied_runtime_revision(5);
+        runtime.record_applied_runtime_revision(5, []);
         assert_eq!(
             runtime.drop_report(&domain, 4, None),
             Some(DropReportAnswer::Unknown),
@@ -858,7 +879,7 @@ mod tests {
             kind: DiscardedWorkKind::UndeliveredRecords,
             items: 3,
         };
-        runtime.record_applied_runtime_revision(3);
+        runtime.record_applied_runtime_revision(3, []);
         let asking = runtime.clone();
         let asked = domain.clone();
         let mut answer = nervix_primitives::task::spawn(async move {
@@ -871,7 +892,7 @@ mod tests {
             "a node that has not applied the drop holds its answer"
         );
         runtime.record_drop(&domain, 4, report_with(held.clone()));
-        runtime.record_applied_runtime_revision(4);
+        runtime.record_applied_runtime_revision(4, []);
         assert_eq!(
             answer.await.assured("the held report's task returns"),
             DropReportAnswer::Reported(report_with(held))
@@ -892,11 +913,11 @@ mod tests {
             items: 5,
             ..first.clone()
         };
-        runtime.record_applied_runtime_revision(3);
+        runtime.record_applied_runtime_revision(3, []);
         // This node installed the first drop at 5, one revision after the transaction published it.
         runtime.record_drop(&domain, 5, report_with(first.clone()));
         runtime.record_drop(&domain, 8, report_with(later.clone()));
-        runtime.record_applied_runtime_revision(8);
+        runtime.record_applied_runtime_revision(8, []);
         assert_eq!(
             runtime.drop_report(&domain, 4, Some(6)),
             Some(DropReportAnswer::Reported(report_with(first))),
@@ -909,13 +930,68 @@ mod tests {
 
     #[test]
     fn applied_revisions_keep_the_first_revision_of_the_run() {
-        let applied = AppliedRuntimeRevisions::default().applied(7).applied(9);
+        let mut applied = AppliedRuntimeRevisions::default();
+        applied.apply(7, []);
+        applied.apply(9, []);
         assert_eq!(
             applied,
             AppliedRuntimeRevisions {
                 first: Some(7),
                 latest: Some(9),
+                holding: BTreeMap::new(),
             }
+        );
+    }
+
+    /// A domain that goes on running what a revision drops has applied that revision only once it
+    /// no longer does, however many revisions the node installs meanwhile.
+    #[test]
+    fn a_domain_that_runs_what_a_revision_drops_stays_at_the_one_it_applied_in_full() {
+        let holding = DomainName::parse("orders").assured("the test domain name is valid");
+        let other = DomainName::parse("billing").assured("the test domain name is valid");
+        let mut applied = AppliedRuntimeRevisions::default();
+        applied.apply(7, []);
+
+        applied.apply(8, [&holding]);
+        assert_eq!(applied.latest(), Some(8));
+        assert_eq!(applied.latest_of(&other), Some(8));
+        assert_eq!(applied.latest_of(&holding), Some(7));
+
+        applied.apply(9, [&holding]);
+        assert_eq!(applied.latest_of(&holding), Some(7));
+
+        // The same revision again, whose second pass dropped the rest.
+        applied.apply(9, []);
+        assert_eq!(applied.latest_of(&holding), Some(9));
+    }
+
+    /// The report of a drop waits until the dropped ingestor no longer answers for its hostname,
+    /// and then holds what it discarded, while the domains beside it report at once.
+    #[nervix_primitives::test]
+    async fn a_drop_report_waits_until_a_held_hostname_switched() {
+        let runtime = Runtime::default();
+        let holding = DomainName::parse("orders").assured("the test domain name is valid");
+        let other = DomainName::parse("billing").assured("the test domain name is valid");
+        let released = DiscardedWork {
+            entity_kind: ModelKind::Ingestor,
+            entity: named("intake"),
+            kind: DiscardedWorkKind::HeldRows,
+            items: 1,
+        };
+        runtime.record_applied_runtime_revision(3, []);
+
+        runtime.record_applied_runtime_revision(4, [&holding]);
+        assert_eq!(runtime.drop_report(&holding, 4, None), None);
+        assert_eq!(
+            runtime.drop_report(&other, 4, None),
+            Some(DropReportAnswer::Reported(NodeDropReport::default()))
+        );
+
+        runtime.record_drop(&holding, 4, report_with(released.clone()));
+        runtime.record_applied_runtime_revision(4, []);
+        assert_eq!(
+            runtime.drop_report(&holding, 4, None),
+            Some(DropReportAnswer::Reported(report_with(released)))
         );
     }
 }
