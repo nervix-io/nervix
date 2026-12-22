@@ -1024,12 +1024,9 @@ async fn a_held_clock_moves_only_when_its_check_holds_it_at_another_instant() {
             state: DomainClockObservedState::Unpaced,
         })
     );
-    let DomainIngestionRead::Available(ingestion) = lifecycle
+    let ingestion = lifecycle
         .ingestion_read()
-        .assured("a running domain's clock reads")
-    else {
-        panic!("a running domain admits ingestion");
-    };
+        .assured("a running domain's clock reads");
     assert!(
         ingestion.window.is_none(),
         "a held clock paces no admission"

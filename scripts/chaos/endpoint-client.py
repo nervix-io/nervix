@@ -1,6 +1,6 @@
-"""The external endpoint client of the endpoints scenario.
+"""The external endpoint client of the endpoints and paused-endpoint scenarios.
 
-Runs inside the pinned Python tool image and uses only the standard library. Two modes share one
+Runs inside the pinned Python tool image and uses only the standard library. Three modes share one
 ledger format, one NDJSON object per line on standard output, flushed as it is written, so the
 runner reads the ledger from the container's log and the client writes nothing into the run's
 directories:
@@ -13,10 +13,15 @@ http       Posts every record of the input file to an HTTP endpoint route, one r
 websocket  Opens one WebSocket connection, sends its records as text frames, waits for the runner
            to replace the source, sends one more frame on the retained connection and records how
            the endpoint closes it, then opens a new connection and sends the remaining records.
+posts      Posts every record of the input file once to an HTTP endpoint route, from several
+           workers, each due one record per interval on the monotonic clock, through the nodes in
+           turn. Nothing is attempted again: the one answer a post gets is the endpoint's verdict on
+           its record. Every post is one ledger line, with its status and retry delay or the error
+           that ended it.
 
 Hold and stop files follow the continuous load's contract: while the hold file exists and names a
 count of records the client has already sent, it waits, and the runner releases it by removing the
-file. An empty hold file holds the client where it stands.
+file. An empty hold file holds the client where it stands. The posts mode reads only the stop file.
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ import pathlib
 import socket
 import struct
 import sys
+import threading
 import time
 
 WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -48,12 +54,17 @@ def wall_ms() -> int:
 
 class Ledger:
     """Writes one JSON object per line to standard output and flushes it, so a killed client loses
-    no written line."""
+    no written line. Workers share one ledger, and its lock keeps every line whole."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
 
     def write(self, entry: dict) -> None:
         entry["at_ms"] = wall_ms()
-        sys.stdout.write(json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n")
-        sys.stdout.flush()
+        line = json.dumps(entry, separators=(",", ":"), sort_keys=True) + "\n"
+        with self.lock:
+            sys.stdout.write(line)
+            sys.stdout.flush()
 
 
 class Control:
@@ -180,6 +191,49 @@ def run_http(arguments: argparse.Namespace) -> int:
         else:
             due_ms = now + interval_ms
     ledger.write({"kind": "http_finished", "produced": produced})
+    return 0
+
+
+def run_posts(arguments: argparse.Namespace) -> int:
+    """Posts each record once. Worker w takes every workers-th record from record w on, so every
+    record has exactly one post, and a record the endpoint did not take is never sent again: the
+    runner judges every answer."""
+    targets = arguments.targets.split(",")
+    records = read_records(pathlib.Path(arguments.input))
+    ledger = Ledger()
+    control = Control(pathlib.Path(arguments.control), arguments.hold_file, arguments.stop_file)
+    interval_ms = arguments.interval_ms
+    catch_up_ms = interval_ms // 2
+
+    def work(worker: int) -> None:
+        posted = 0
+        due_ms = monotonic_ms()
+        for record in records[worker::arguments.workers]:
+            now = monotonic_ms()
+            if now < due_ms:
+                time.sleep((due_ms - now) / 1000)
+            if control.stopped():
+                break
+            sequence = json.loads(record)["sequence"]
+            target = targets[sequence % len(targets)]
+            started_ms = wall_ms()
+            attempt = post_once(target, arguments.host, arguments.path, record.encode("utf-8"),
+                                arguments.attempt_timeout_seconds)
+            ledger.write({"kind": "post", "sequence": sequence, "worker": worker, "target": target,
+                          "started_ms": started_ms, **attempt})
+            posted += 1
+            now = monotonic_ms()
+            if now - due_ms <= catch_up_ms:
+                due_ms += interval_ms
+            else:
+                due_ms = now + interval_ms
+        ledger.write({"kind": "posts_finished", "worker": worker, "posted": posted})
+
+    workers = [threading.Thread(target=work, args=(worker,)) for worker in range(arguments.workers)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join()
     return 0
 
 
@@ -325,7 +379,7 @@ def run_websocket(arguments: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     modes = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("http", "websocket"):
+    for mode in ("http", "websocket", "posts"):
         subparser = modes.add_parser(mode)
         subparser.add_argument("--host", required=True, help="the Host header naming the endpoint's VHOST")
         subparser.add_argument("--path", required=True)
@@ -338,6 +392,9 @@ def main() -> int:
     http_mode = modes.choices["http"]
     http_mode.add_argument("--targets", required=True, help="comma-separated HOST:PORT node listeners")
     http_mode.add_argument("--record-deadline-seconds", type=int, default=240)
+    posts_mode = modes.choices["posts"]
+    posts_mode.add_argument("--targets", required=True, help="comma-separated HOST:PORT node listeners")
+    posts_mode.add_argument("--workers", type=int, default=2, help="the workers posting at once")
     websocket_mode = modes.choices["websocket"]
     websocket_mode.add_argument("--target", required=True, help="the HOST:PORT node listener to connect to")
     websocket_mode.add_argument("--retained-records", type=int, required=True)
@@ -347,6 +404,10 @@ def main() -> int:
     arguments = parser.parse_args()
     if arguments.mode == "http":
         return run_http(arguments)
+    if arguments.mode == "posts":
+        if arguments.workers < 1:
+            raise SystemExit("endpoint client: --workers must be at least 1")
+        return run_posts(arguments)
     return run_websocket(arguments)
 
 

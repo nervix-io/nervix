@@ -1,0 +1,61 @@
+BEGIN;
+
+CREATE SCHEMA chaos_paused_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+
+CREATE WIRE JSON SCHEMA chaos_paused_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+
+CREATE WIRE JSON CODEC chaos_paused_json
+  FROM WIRE SCHEMA chaos_paused_wire
+  TO SCHEMA chaos_paused_record;
+
+CREATE SCHEMA chaos_paused_branch_key (
+  branch_name STRING
+);
+
+// The scenario changes MAX BRANCHES again and again. Each change pauses the running domain while its
+// execution is rebuilt around the new shares, which stops the endpoint's ingestor and starts it again
+// when the domain resumes.
+CREATE PARAMETRIZER chaos_paused_branch SCHEMA chaos_paused_branch_key TTL 1h PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+
+CREATE RELAY chaos_paused_records SCHEMA chaos_paused_record PARAMETRIZED BY chaos_paused_branch CAPACITY 1;
+
+CREATE KAFKA CLIENT chaos_paused_kafka
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE VHOST chaos_paused_edge chaos-paused.example;
+
+CREATE HTTP ENDPOINT chaos_paused_ingress ON chaos_paused_edge PATH '/records';
+
+// A request that arrives while the domain is paused is kept in the pause buffer and answered 202 at
+// once; the buffer has room for every request the client sends during a pause.
+CREATE HTTP ENDPOINT INGESTOR chaos_paused_source
+  FROM chaos_paused_ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE
+  DECODE USING chaos_paused_json
+  TO chaos_paused_records
+    INHERIT ALL
+    PARAMETRIZED BY chaos_paused_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_paused_output
+  FROM chaos_paused_records
+  ATTACHED
+  TO chaos_paused_kafka TOPIC 'chaos_paused_output'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_paused_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;
