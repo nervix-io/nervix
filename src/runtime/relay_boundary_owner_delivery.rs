@@ -89,6 +89,40 @@ pub(super) enum OwnerEntryPermits<'gate> {
     },
 }
 
+/// Where the batch of one delivery to an owner on another node comes from. A producer's lifetime
+/// belongs only to a batch a producer here made, so a batch the relay already accepted never
+/// carries one.
+#[derive(Clone, Copy)]
+enum OwnerDeliverySource<'token> {
+    /// A producer here made the batch. When the producer has a lifetime of its own, its end also
+    /// ends the delivery's waits for the relay's gates and for its channel.
+    Producer {
+        lifetime: Option<&'token CancellationToken>,
+    },
+    /// Another node delivered the batch to the relay's owner here, and the relay accepted it; a
+    /// route change moved the owner before this node's buffer took it in. No producer here can end
+    /// the delivery's waits.
+    Accepted,
+}
+
+impl<'token> OwnerDeliverySource<'token> {
+    /// How the batch passes the relay's gates on this node.
+    fn entry(self) -> OwnerEntry {
+        match self {
+            Self::Producer { .. } => OwnerEntry::Produced,
+            Self::Accepted => OwnerEntry::Accepted,
+        }
+    }
+
+    /// The producer lifetime that also ends the delivery's waits, when the batch has one.
+    fn producer_lifetime(self) -> Option<&'token CancellationToken> {
+        match self {
+            Self::Producer { lifetime } => lifetime,
+            Self::Accepted => None,
+        }
+    }
+}
+
 impl RelayBoundaryServices {
     /// Takes the permits `entry` passes the relay's gates with on its way into the owner's buffer
     /// of `unit`, on this node or on another: a producer's batch enters the gate of `unit`, the
@@ -204,8 +238,7 @@ impl RelayBoundaryServices {
                     unit,
                     batch,
                     &branch,
-                    None,
-                    OwnerEntry::Accepted,
+                    OwnerDeliverySource::Accepted,
                 ),
             )
             .await
@@ -232,8 +265,9 @@ impl RelayBoundaryServices {
                     unit,
                     batch,
                     branch,
-                    producer_lifetime,
-                    OwnerEntry::Produced,
+                    OwnerDeliverySource::Producer {
+                        lifetime: producer_lifetime,
+                    },
                 ),
             )
             .await
@@ -246,14 +280,14 @@ impl RelayBoundaryServices {
         unit: Unit,
         batch: &RelayRecordBatch,
         branch: &RelayBranchChannels,
-        producer_lifetime: Option<&CancellationToken>,
-        entry: OwnerEntry,
+        source: OwnerDeliverySource<'_>,
     ) -> OwnerDelivery {
         // A batch on its way to the relay's owner on another node waits for that owner to take
         // it, through every gate, encoding and attempt, until the delivery ends.
         let _waiting = self.fanout.held_messages().wait_for_room(batch);
         let dispatch_gate = self.fanout.dispatch_gate();
-        let permits = self.pass_owner_gates(&dispatch_gate, unit, &batch.key, entry);
+        let producer_lifetime = source.producer_lifetime();
+        let permits = self.pass_owner_gates(&dispatch_gate, unit, &batch.key, source.entry());
         let permits = match producer_lifetime {
             Some(lifetime) => lifetime.run_until_cancelled(permits).await,
             None => Some(permits.await),
