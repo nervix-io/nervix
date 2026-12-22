@@ -3453,6 +3453,13 @@ so a server's idle runtime workers take one entry. The read has 180 seconds and 
 most 64 KiB. A host without `gdb` gets the observation alone, and the failure says why the stacks
 are missing. A startup that fails is described with the same stacks.
 
+**A process held on a file.** A scenario about a file that a node never finishes reading puts a FIFO
+at the file's path. The step that holds the node there goes on only once one of the process's
+threads waits in the kernel, either to open a FIFO that nothing writes to or to read one that is
+open and empty. Having the FIFO open is not enough: a signal that arrives between the open and the
+read makes the node abandon the read before any thread waits in it. The process then exits at once,
+and the scenario checks an exit that had nothing to wait for.
+
 A whole-cluster restart polls every persisted voter's executable read, launch and readiness
 concurrently, then checks convergence through public status endpoints. Each voter retains its own
 120-second startup deadline, including its executable read. This lets a started voter probe while
@@ -5061,8 +5068,10 @@ Its limits:
   what the read brought in before the process touches it, and the shared libraries a server loads
   are not read.
 - A process observation reads procfs at one moment. A thread's wait channel names the kernel
-  function it waits in, not the call in the process that led there, and a futex wait does not say
-  whether the thread waits for a lock or for work.
+  function it waits in, not the call in the process that led there. A futex wait does not say whether
+  the thread waits for a lock or for work, and a pipe wait does not say which pipe. Kernels rename
+  these functions, so a step that waits for one lists every name it is known by and fails on a
+  kernel that uses another.
 - A server process says why its startup ended only in the text of its report, so a lost bind is
   recognised by comparing the report's outermost context with how the node's application error
   renders. Until the process binds its gRPC port, a readiness probe dials whatever holds that port:
@@ -5109,6 +5118,7 @@ tasks, most of them on a paused clock, stand-in executable images and stand-in c
 | A server process launch reads exactly the ranges its executable maps, refuses an image it cannot read, and reads nothing once its deadline has passed | `a_preparation_reads_each_mapped_range_once_and_nothing_else`, `the_server_executable_maps_less_than_its_whole_file`, `a_file_that_is_not_an_elf_image_is_refused`, `a_file_shorter_than_an_elf_header_is_refused`, `a_program_header_table_outside_the_file_is_refused`, `program_headers_of_another_size_are_refused`, `a_mapped_range_past_the_end_of_the_file_is_refused`, `a_preparation_whose_deadline_has_passed_reads_nothing` |
 | A server process report names the listener another socket held only when its outermost context is a lost bind, read without its emphasis | `a_report_names_its_outermost_context_without_its_emphasis`, `the_last_report_a_launch_wrote_is_the_one_read`, `a_log_without_a_report_names_no_context`, `control_sequences_are_removed_and_the_text_between_them_is_kept`, `a_report_of_a_lost_bind_names_the_listener_the_next_launch_moves`, `a_report_of_any_other_failure_names_no_listener` |
 | A failed server process startup keeps what its readiness probes saw and what the still-running process was doing, within a bound | `a_history_without_probes_says_none_completed`, `consecutive_probes_of_one_kind_form_one_run`, `a_kind_that_returns_starts_a_new_run`, `a_long_history_keeps_its_first_and_latest_runs`, `a_sleeping_child_is_described_with_its_thread_and_its_host`, `a_stopped_child_is_described_as_stopped`, `a_reaped_child_is_described_as_ended`, `a_description_lists_a_bounded_number_of_groups_and_names`, `a_description_orders_groups_from_the_largest` |
+| A step that holds a process on a FIFO goes on only once the kernel holds one of its threads there, opening the FIFO or reading it | `a_child_opening_a_fifo_nothing_writes_to_is_counted_in_its_kernel_wait`, `a_child_that_has_a_fifo_open_counts_as_reading_it_only_once_it_reads` |
 | Synchronous step work leaves the runner task polling, and a stall of that task is measured | `a_step_job_leaves_the_runner_task_polling_other_scenarios`, `a_step_job_returns_its_result_to_the_step`, `a_step_job_fails_its_step_with_its_own_panic`, `a_step_that_blocks_the_runner_task_is_reported_with_its_length` |
 | The actual Syslog TLS sender completes its handshake and full write while its runner stops polling it, under the unchanged one-second peer deadline | `a_syslog_tls_publication_finishes_while_the_runner_is_unpolled`, `a_syslog_tls_split_write_finishes_while_the_runner_is_unpolled` |
 | The actual Syslog TLS sender, presenting no certificate, observes a peer that requires one refuse it, whether as its handshake's failure or as the alert or end its session's first read returns | `a_syslog_tls_sender_without_a_certificate_observes_a_peer_that_requires_one_refuse_it` |

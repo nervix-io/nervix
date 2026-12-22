@@ -183,6 +183,7 @@ use crate::common::{
     node_trace_export::{CollectorProvisioning, NodeTraceExport, TraceExportLaunch},
     peer_addressing::{FixtureAnswer, PeerAddressing},
     phase_deadline::{BeforeDeadline, PhaseDeadline},
+    process_observation::PipeWait,
     process_program::{
         ProcessProgram, SERVER_PROGRAM, build_tools_directory, dependency_lifecycle_helper_command,
         scenario_executable, server_command,
@@ -5217,7 +5218,7 @@ async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
         .send_signal(nix::sys::signal::Signal::SIGHUP)
         .unwrap_or_else(|error| panic!("{error}"));
     process
-        .wait_for_a_thread_opening_a_fifo()
+        .wait_for_a_thread_held_by_a_pipe(PipeWait::Open)
         .await
         .unwrap_or_else(|error| panic!("{error}"));
 }
