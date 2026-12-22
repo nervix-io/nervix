@@ -2,11 +2,10 @@
 //! keep running or after the whole cluster restarts.
 //!
 //! Layer: test harness.
-//! - **Owns.** Starting a plain three-process cluster, or a cluster of one or three processes with
-//!   a seeded state snapshot interval, naming its members by role in placeholders, delivering a
-//!   signal to one member and observing how it exited, restarting it from its own database,
-//!   killing and restarting all members together, posting HTTP payloads to one member, connecting
-//!   a named client to one member, and reading placement and `DESCRIBE INGESTOR` through the leader.
+//! - **Owns.** Starting real-process clusters with a registry-view build hold or a seeded state
+//!   snapshot interval, naming members by role, killing and restarting one or all members from
+//!   their databases, posting HTTP payloads, connecting clients, and reading public descriptions
+//!   and cluster status through the leader.
 //! - **Depends on.** The real-process cluster fixture, the scenario's placeholders, its named
 //!   clients and its Plexus statement splitting.
 //! - **Must not know.** How the server reacts to a fault; scenarios observe that through the
@@ -100,6 +99,23 @@ async fn given_plain_server_process_cluster_is_started(world: &mut ScenarioWorld
         Some(held) => ServerProcessCluster::start_holding_bootstrap_ports(&[], held).await,
         None => ServerProcessCluster::start(&[]).await,
     };
+    world.server_process_cluster = Some(
+        started.unwrap_or_else(|error| panic!("failed to start the real-process cluster: {error}")),
+    );
+}
+
+/// Starts three real processes, each of which holds the first registry view build of a start
+/// that a scenario asks to hold, between two domains of the revision it builds.
+#[given("a 3 node nervix-server process cluster is started with registry view build holds")]
+async fn given_server_process_cluster_with_registry_view_build_holds_is_started(
+    world: &mut ScenarioWorld,
+) {
+    assert!(
+        world.server_process_cluster.is_none(),
+        "a scenario starts at most one real-process cluster"
+    );
+    initialize_scenario_identity(world);
+    let started = ServerProcessCluster::start(&[ServerProcessOption::RegistryViewBuildHold]).await;
     world.server_process_cluster = Some(
         started.unwrap_or_else(|error| panic!("failed to start the real-process cluster: {error}")),
     );
@@ -353,8 +369,87 @@ async fn when_all_server_process_cluster_nodes_restart(world: &mut ScenarioWorld
         .unwrap_or_else(|error| panic!("the server process cluster did not restart: {error}"));
 }
 
+/// What a server process logs when its registry view build reaches the hold a scenario armed.
+const REGISTRY_VIEW_BUILD_HOLD_RECORD: &str =
+    "the test holds the registry view build of this node between two domains";
+
+/// Starts an exited member again from its own database with its first registry view build held
+/// after the first domain it builds, and waits until the process logs that the build reached the
+/// hold. The member is neither ready nor converged then, so a step that ends it there ends it in
+/// the middle of the build.
+#[when(
+    expr = "server process node {string} restarts from its existing database and holds its \
+            registry view build between two domains"
+)]
+async fn when_server_process_node_restarts_holding_its_registry_view_build(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let cluster = world.process_cluster_mut();
+    cluster
+        .hold_next_registry_view_build(&node_id)
+        .unwrap_or_else(|error| {
+            panic!(
+                "server process node '{node_id}' cannot hold its next registry view build: {error}"
+            )
+        });
+    cluster
+        .restart_without_waiting(&node_id)
+        .await
+        .unwrap_or_else(|error| panic!("server process node '{node_id}' did not restart: {error}"));
+    cluster
+        .wait_for_log(&node_id, REGISTRY_VIEW_BUILD_HOLD_RECORD)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("server process node '{node_id}' did not hold its registry view build: {error}")
+        });
+}
+
+/// Runs `DESCRIBE INGESTOR` through the running leader until its output holds every line of the
+/// docstring. The leader reads a client ingestor's producer counts from the node that executes it.
+#[then(expr = "within {string} the server process cluster describes ingestor {string} with")]
+async fn then_server_process_cluster_describes_ingestor_with(
+    world: &mut ScenarioWorld,
+    within: String,
+    ingestor: String,
+    #[step] step: &Step,
+) {
+    let within = parse_duration_text(&within).expect("the step names a valid duration");
+    let expected = expand_placeholders(world, docstring(step));
+    let ingestor = expand_placeholders(world, &ingestor);
+    let command = format!("DESCRIBE INGESTOR {ingestor};");
+    let deadline = Instant::now() + within;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let described = world
+            .process_cluster()
+            .run_commands(&world.domain, &command)
+            .await;
+        let output = match described {
+            Ok(output) => output,
+            Err(error) => format!("DESCRIBE failed: {error}"),
+        };
+        let mut missing = Vec::new();
+        for line in expected.lines().map(str::trim) {
+            if !line.is_empty() && !output.contains(line) {
+                missing.push(line.to_string());
+            }
+        }
+        if missing.is_empty() {
+            world.last_command_output = Some(output);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "DESCRIBE INGESTOR {ingestor} never reported {missing:?}; last output:\n{output}"
+        );
+        nervix_primitives::time::sleep(OBSERVATION_POLL_INTERVAL).await;
+    }
+}
+
 /// Runs an entity's description through the running leader until the expected observations arrive.
-#[then(expr = "within {string} the server process cluster describes {word} {string} with")]
+#[then(expr = "within {string} the server process cluster describes the {word} {string} with")]
 async fn then_server_process_cluster_describes_with(
     world: &mut ScenarioWorld,
     within: String,

@@ -210,7 +210,7 @@ Feature: Checkpoints belong to the owner run that wrote them
     When physical time passes for "4s"
     And server process node "{{owner}}" receives SIGKILL
     Then server process node "{{owner}}" is terminated by SIGKILL
-    And within "60s" the server process cluster describes deduplicator "ledger" with
+    And within "60s" the server process cluster describes the deduplicator "ledger" with
       """
       owner: {{replica}}
       """
@@ -314,7 +314,7 @@ Feature: Checkpoints belong to the owner run that wrote them
       """
       ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 4s;
       """
-    Then within "60s" the server process cluster describes deduplicator "ledger" with
+    Then within "60s" the server process cluster describes the deduplicator "ledger" with
       """
       owner: {{replica}}
       """
@@ -331,7 +331,7 @@ Feature: Checkpoints belong to the owner run that wrote them
       """
     # The production scheduler keeps the returning former owner out of the replica set. The
     # surviving assigned replica must continue from the successor's state instead.
-    Then within "60s" the server process cluster describes deduplicator "ledger" with
+    Then within "60s" the server process cluster describes the deduplicator "ledger" with
       """
       owner: {{replica}}
       replicas: {{entry}}
@@ -392,7 +392,7 @@ Feature: Checkpoints belong to the owner run that wrote them
       """
       ALTER CLUSTER SET NODE_UNAVAILABILITY_TIMEOUT = 4s;
       """
-    Then within "60s" the server process cluster describes inferencer "running" with
+    Then within "60s" the server process cluster describes the inferencer "running" with
       """
       owner: {{inferencer_replica}}
       """

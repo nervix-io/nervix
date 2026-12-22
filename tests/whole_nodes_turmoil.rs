@@ -94,6 +94,41 @@ fn whole_nodes_run_the_graph_through_client_sessions() {
 }
 
 #[test]
+fn whole_nodes_answer_a_returning_node_from_one_committed_revision_after_a_leader_change() {
+    Scenario {
+        name: "a returning node answers graph reads only from the revision it caught up to",
+        fault_plan: "crash a follower, change two domains and move leadership while it is down, \
+                     restart it behind a partition, require a read through it to answer no graph \
+                     definition before it caught up, and require both domains to answer the \
+                     newest committed definitions once the partition heals",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::Registry(RegistryFault::LeaderChange))
+    });
+}
+
+#[test]
+fn whole_nodes_answer_a_returning_node_from_one_committed_revision_after_snapshot_catch_up() {
+    Scenario {
+        name: "a node that installs a snapshot answers graph reads only from that revision",
+        fault_plan: "crash a follower, change two domains while it is down until the leader \
+                     purges the log it needs, restart it behind a partition, require a read \
+                     through it to answer no graph definition before it caught up, and require \
+                     both domains to answer the newest committed definitions once it installed a \
+                     snapshot past its old log",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::Registry(RegistryFault::SnapshotCatchUp))
+    });
+}
+
+#[test]
 fn whole_nodes_admit_a_learner_when_its_replication_link_returns() {
     Scenario {
         name: "admission resumes when a learner can replicate",
@@ -667,6 +702,16 @@ enum Check {
     UnreplicatedState,
     Listener(ListenerFault),
     ClockAttachment(AttachmentFault),
+    Registry(RegistryFault),
+}
+
+/// How a follower that crashed catches up again while a read through it waits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegistryFault {
+    /// Leadership moves while the follower is down, and it catches up by replaying the log.
+    LeaderChange,
+    /// The leader purges the log the follower needs, so the follower installs a snapshot.
+    SnapshotCatchUp,
 }
 
 /// A fault the owner of a parametrizer's keyed units meets while it holds the leader's question
@@ -958,7 +1003,8 @@ impl Fixture {
             | Check::Retirement(_)
             | Check::UnreplicatedState
             | Check::Listener(_)
-            | Check::ClockAttachment(_) => run.simulate_with_control(setup, move |simulation| {
+            | Check::ClockAttachment(_)
+            | Check::Registry(_) => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -1023,6 +1069,16 @@ impl Fixture {
         }
         if check == Check::ForwardedConsumers {
             settings.execution.bulk_memory_bytes = Some(ByteUnit::Mebibyte(FORWARDED_BULK_MIB));
+        }
+        if check == Check::Registry(RegistryFault::SnapshotCatchUp) {
+            settings.raft_retention = nervix_consensus::RaftRetentionSettings::resolve(
+                nervix_consensus::RaftRetentionBounds {
+                    snapshot_entry_threshold: Some(REGISTRY_SNAPSHOT_ENTRIES),
+                    covered_entries_retained: Some(REGISTRY_RETAINED_ENTRIES),
+                    ..nervix_consensus::RaftRetentionBounds::default()
+                },
+            )
+            .assured("the retention bounds declare no validation");
         }
         if matches!(
             check,
@@ -1239,6 +1295,9 @@ async fn exercise(
                 fault,
             )
             .await;
+        }
+        Check::Registry(fault) => {
+            return registry_admission_plan(trace, faults, pauses, leader, fault).await;
         }
         Check::ClockAttachment(fault) => {
             return clock_attachment_plan(
@@ -2195,6 +2254,254 @@ async fn restart_holding_preparation(
         .await
         .map_err(|_| io::Error::other(format!("{node}'s new run never held its preparation")))?;
     wait_for_node_live(observer, host).await
+}
+
+/// The entries after which a node seals a snapshot, and how many covered entries it keeps, in the
+/// snapshot catch-up of a returning node: few enough that the changes it misses purge its log.
+const REGISTRY_SNAPSHOT_ENTRIES: u64 = 8;
+const REGISTRY_RETAINED_ENTRIES: u64 = 2;
+/// How long a read through the partitioned returning node has to answer a graph definition, which
+/// it must not do before it caught up.
+const REGISTRY_HELD_READ: Duration = Duration::from_secs(20);
+
+/// Labels the relay of each of the two registry domains with `step`, through `session`.
+async fn label_registry_domains(session: &Client, step: &str) -> io::Result<()> {
+    for (domain, relay) in [
+        ("registry_orders", "order_events"),
+        ("registry_billing", "billing_events"),
+    ] {
+        session
+            .set_domain(Some(
+                domain.parse().assured("the registry domain name is valid"),
+            ))
+            .await;
+        command(
+            session,
+            &format!("SET LABELS ON RELAY {relay} {{ 'step' = '{step}' }};"),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Whether `refusal` names the wait for the live cluster parameters a node is in before it can
+/// serve a graph read: a node cut off from its peers learns them only from the cluster.
+fn explains_wait(refusal: &io::Error) -> bool {
+    let refusal = refusal.to_string();
+    [
+        "waiting for a live cluster parameter publication",
+        "catching up with its live cluster parameter publication",
+        "completing initialization with its live cluster parameters",
+    ]
+    .iter()
+    .any(|wait| refusal.contains(wait))
+}
+
+/// Reads `relay` of `domain` through `session` until the node answers it, while it refuses the read
+/// with the wait it is in, and answers the command's text.
+async fn read_once_served(
+    session: &Client,
+    domain: &'static str,
+    relay: &'static str,
+) -> io::Result<String> {
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            match begin_read(session, domain, relay)
+                .await
+                .map_err(io::Error::other)?
+            {
+                Ok(answer) => return Ok(answer),
+                Err(refusal) if explains_wait(&refusal) => sleep(POLL).await,
+                Err(refusal) => return Err(refusal),
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("{relay} of {domain} was never read")))?
+}
+
+/// Reads `relay` of `domain` through `session`, and answers the command's text.
+fn begin_read(
+    session: &Client,
+    domain: &'static str,
+    relay: &'static str,
+) -> AbortOnDropHandle<io::Result<String>> {
+    let session = session.clone();
+    AbortOnDropHandle::new(spawn(async move {
+        session
+            .set_domain(Some(
+                domain.parse().assured("the registry domain name is valid"),
+            ))
+            .await;
+        let outcome = command(&session, &format!("SHOW CREATE RELAY {relay};")).await?;
+        Ok(outcome.message)
+    }))
+}
+
+async fn registry_admission_plan(
+    trace: SemanticTrace,
+    faults: mpsc::Sender<FaultRequest>,
+    controls: ConfiguredFaultInjection,
+    leader: ClusterNodeName,
+    fault: RegistryFault,
+) -> io::Result<()> {
+    let leader_host = host_name(&leader)?;
+    let mut followers = NODES.into_iter().filter(|name| *name != leader_host);
+    let returning_host = followers.next().assured("three nodes leave two followers");
+    let other_host = followers.next().assured("three nodes leave two followers");
+    let returning: ClusterNodeName = returning_host.parse().assured("the follower is named");
+    let other: ClusterNodeName = other_host.parse().assured("the follower is named");
+    // Changes go through the node that stays up and keeps a quorum with the leader, so none of
+    // them depends on the node that crashes.
+    let observer = &ready(other_host).await?;
+    command(observer, "CREATE UNPACED DOMAIN registry_orders;").await?;
+    command(observer, "CREATE UNPACED DOMAIN registry_billing;").await?;
+    for (domain, schema, relay) in [
+        ("registry_orders", "order_event", "order_events"),
+        ("registry_billing", "billing_event", "billing_events"),
+    ] {
+        observer
+            .set_domain(Some(
+                domain.parse().assured("the registry domain name is valid"),
+            ))
+            .await;
+        command(observer, &format!("CREATE SCHEMA {schema} ( value U32 );")).await?;
+        command(
+            observer,
+            &format!(
+                "CREATE RELAY {relay} SCHEMA {schema} UNPARAMETRIZED LABELS {{ 'step' = 'before' \
+                 }};"
+            ),
+        )
+        .await?;
+    }
+    let stopped_head = controls
+        .consensus_observer(&returning)
+        .raft_log_retention()
+        .last_log_index;
+    request(&faults, Fault::Crash(returning_host)).await?;
+    trace.record("observer", format!("{returning} crashed"));
+    label_registry_domains(observer, "after").await?;
+    match fault {
+        RegistryFault::LeaderChange => {
+            controls.request_leadership_transfer(leader.clone(), other.clone());
+            let leading = controls.consensus_observer(&other);
+            timeout(READY, async {
+                loop {
+                    consume_budget().await;
+                    if let Some(tenure) = leading.current_leader_tenure()
+                        && tenure.leader_id() == &other
+                    {
+                        return;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .map_err(|_| io::Error::other("leadership never moved to the other follower"))?;
+            trace.record("observer", format!("leadership moved to {other}"));
+        }
+        RegistryFault::SnapshotCatchUp => {
+            let retention = controls.consensus_observer(&leader);
+            timeout(READY, async {
+                let mut round = 0_u64;
+                loop {
+                    consume_budget().await;
+                    if retention.raft_log_retention().purged_index > stopped_head {
+                        return Ok::<(), io::Error>(());
+                    }
+                    // Each round writes new labels, so each commits entries of its own.
+                    round = round
+                        .checked_add(1)
+                        .assured("the bounded wait runs few rounds");
+                    label_registry_domains(observer, &format!("filler-{round}")).await?;
+                }
+            })
+            .await
+            .map_err(|_| {
+                io::Error::other("the leader never purged the log the follower needs")
+            })??;
+            trace.record(
+                "observer",
+                format!("the leader purged the log {returning} needs"),
+            );
+        }
+    }
+    request(&faults, Fault::Partition(returning_host)).await?;
+    request(&faults, Fault::Restart(returning_host)).await?;
+    let returning_session = ready(returning_host).await?;
+    trace.record(
+        "observer",
+        format!("{returning} restarted behind a partition"),
+    );
+    // Cut off from both peers, the node has caught up with nothing, so a read through it answers no
+    // graph definition: it is refused with the wait the node is in, or it waits.
+    let orders = begin_read(&returning_session, "registry_orders", "order_events");
+    sleep(REGISTRY_HELD_READ).await;
+    let mut waiting_read = None;
+    if orders.is_finished() {
+        match orders.await.map_err(io::Error::other)? {
+            Ok(answer) => {
+                return Err(io::Error::other(format!(
+                    "{returning} answered a graph read before it caught up with the cluster: \
+                     {answer}"
+                )));
+            }
+            Err(refusal) if explains_wait(&refusal) => {}
+            Err(refusal) => {
+                return Err(io::Error::other(format!(
+                    "{returning} refused a graph read without naming the wait it is in: {refusal}"
+                )));
+            }
+        }
+    } else {
+        waiting_read = Some(orders);
+    }
+    label_registry_domains(observer, "latest").await?;
+    request(&faults, Fault::Repair(returning_host)).await?;
+    trace.record("observer", format!("{returning}'s partition healed"));
+    if let Some(orders) = waiting_read {
+        let answered = timeout(READY, orders)
+            .await
+            .map_err(|_| io::Error::other("the waiting read never answered after the heal"))?
+            .map_err(io::Error::other)??;
+        if !answered.contains("'step' = 'latest'") {
+            return Err(io::Error::other(format!(
+                "{returning} answered the waiting read from another revision than the newest it \
+                 caught up to: {answered}"
+            )));
+        }
+    }
+    // Once it serves reads again, it answers each domain from the newest revision.
+    for (domain, relay) in [
+        ("registry_orders", "order_events"),
+        ("registry_billing", "billing_events"),
+    ] {
+        let answer = read_once_served(&returning_session, domain, relay).await?;
+        if !answer.contains("'step' = 'latest'") {
+            return Err(io::Error::other(format!(
+                "{returning} answered {domain} from another revision than the newest it caught up \
+                 to: {answer}"
+            )));
+        }
+    }
+    if fault == RegistryFault::SnapshotCatchUp {
+        let installed = controls
+            .consensus_observer(&returning)
+            .raft_log_retention()
+            .snapshot_index;
+        if installed <= stopped_head {
+            return Err(io::Error::other(format!(
+                "{returning} caught up without installing a snapshot past its old log"
+            )));
+        }
+    }
+    trace.record(
+        "observer",
+        format!("{returning} answered both domains from the newest committed revision"),
+    );
+    Ok(())
 }
 
 async fn listener_fault_plan(

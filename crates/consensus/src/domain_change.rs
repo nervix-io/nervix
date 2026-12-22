@@ -86,6 +86,14 @@ impl DomainPlanningInputs {
         Some(&self.scheduled.as_deref()?.schedule)
     }
 
+    /// The Models the domain's committed schedule holds, empty for a domain without one.
+    pub fn committed_models(&self) -> nervix_models::ModelIndex {
+        match self.schedule() {
+            Some(schedule) => schedule.models(),
+            None => nervix_models::ModelIndex::new(),
+        }
+    }
+
     /// Where the domain's units run.
     pub fn placement(&self) -> Option<&DomainPlacement> {
         Some(&self.scheduled.as_deref()?.placement)

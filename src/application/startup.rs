@@ -20,15 +20,12 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::{Consensus, ConsensusSettings};
 use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{HandlerRegistrationError, Transport};
-use nervix_primitives::sync::{Arc, StdArc};
+use nervix_primitives::sync::StdArc;
 use nervix_recovery::Discarded as _;
 use thiserror::Error;
 
 use super::{Application, Args, NodeIdentity, NodeSettings, error, error::AppError};
-use crate::{
-    ConfiguredFaultInjection, cluster, registry::Registry, resource::ResourceStore,
-    runtime::Runtime,
-};
+use crate::{ConfiguredFaultInjection, cluster, resource::ResourceStore, runtime::Runtime};
 
 const CONSENSUS_DATABASE_DIRECTORY: &str = "consensus";
 const CONSENSUS_KEYSPACE_PREFIX: &str = "raft_";
@@ -59,7 +56,6 @@ pub(in crate::application) struct ApplicationStartup {
     pub(in crate::application) consensus_path: PathBuf,
     /// A `std` reference count because the runtime publishes the same store through `ArcSwap`.
     pub(in crate::application) resource_store: StdArc<ResourceStore>,
-    pub(in crate::application) registry: Arc<Registry>,
     pub(in crate::application) runtime: Runtime,
     pub(in crate::application) consensus: Option<Consensus>,
     pub(in crate::application) interconnect: Option<Transport>,
@@ -84,7 +80,7 @@ impl ApplicationStartup {
         let reservation = executor
             .reserve(MemoryClass::Management, STORAGE_JOB_RESERVATION_BYTES)
             .await
-            .change_context(AppError::OpenRegistry)?;
+            .change_context(AppError::OpenNodeDatabase)?;
         let opened_path = path.clone();
         let opened = executor
             .run_blocking(reservation, move |_, _| {
@@ -111,14 +107,14 @@ impl ApplicationStartup {
                 Ok(db)
             })
             .await
-            .change_context(AppError::OpenRegistry)?;
+            .change_context(AppError::OpenNodeDatabase)?;
         match opened {
             Ok(db) => Ok(db),
             Err(report) => {
                 let context = match report.current_context() {
                     NodeDatabaseOpenError::Open => {
                         error!(db_path = %path.display(), error = ?report, "failed to open node fjall database");
-                        AppError::OpenRegistry
+                        AppError::OpenNodeDatabase
                     }
                     NodeDatabaseOpenError::ConsensusNotDedicated => {
                         error!(db_path = %path.display(), "consensus keyspaces found in node fjall database");
@@ -449,7 +445,7 @@ mod tests {
         .assured("a file cannot be opened as a database directory");
         assert!(matches!(
             failure.current_context(),
-            crate::application::error::AppError::OpenRegistry
+            crate::application::error::AppError::OpenNodeDatabase
         ));
         assert!(failure.contains::<fjall::Error>());
     }
