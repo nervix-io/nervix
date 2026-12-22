@@ -136,10 +136,11 @@ stateful_placed_on() {
     local owner="$1"
     local ingest_node="$2"
     local output_dir="$3"
+    local support_node="${4:-${owner}}"
     stateful_placement "${node_hosts[0]}" "${output_dir}" || return 1
-    jq -e --arg owner "${owner}" --arg ingest "${ingest_node}" --argjson partitions "${stateful_partitions}" '
+    jq -e --arg owner "${owner}" --arg ingest "${ingest_node}" --arg support "${support_node}" --argjson partitions "${stateful_partitions}" '
         to_entries | all(.[]; if (.key | startswith("INGESTOR ")) then .value.owner == $ingest
-                              else .value.owner == $owner
+                              else .value.owner == (if .key == "DEDUPLICATOR chaos_dedup" or .key == "WINDOW PROCESSOR chaos_window" then $owner else $support end)
                                 and (if (.key | startswith("EMITTER ")) or $partitions == 1 then (.value.units | length) == 0
                                      else (.value.units | map(.unit) | sort) == [range(0; $partitions)] end)
                               end)
@@ -563,6 +564,7 @@ run_stateful() {
     phase 'stateful: placement'
     local state_owner="${node_names[0]}"
     local ingest_node="${node_names[0]}"
+    local support_node
     if [[ "${node_count}" == 3 ]]; then
         wait_for 'settled cluster before stateful placement' 120 cluster_settled "${case_dir}"
         local leader
@@ -584,16 +586,42 @@ run_stateful() {
                 break
             fi
         done
+        support_node="${state_owner}"
         local selection
         selection="$(printf '%s, ' "${stateful_owned_entities[@]}")"
-        domain_cli_command "RELOCATE ${selection%, } ONTO NODE ${state_owner} IGNORE PREFERENCES;" \
-            >"${case_dir}/relocate-state.txt" 2>&1
+        if [[ "${fault}" == owner-restart-then-crash ]]; then
+            # Keep the unrelated graph path on a survivor. Several relays in the full stateful
+            # fixture have no replica, so moving them with the two target processors would make
+            # post-failover Kafka delivery depend on their separate recovery behavior.
+            for node in node-1 node-2 node-3; do
+                if [[ "${node}" != "${state_owner}" && "${node}" != "${ingest_node}" ]]; then
+                    support_node="${node}"
+                    break
+                fi
+            done
+            domain_cli_command "RELOCATE ${selection%, } ONTO NODE ${support_node} IGNORE PREFERENCES;" \
+                >"${case_dir}/relocate-support.txt" 2>&1
+            domain_cli_command "RELOCATE DEDUPLICATOR chaos_dedup, WINDOW PROCESSOR chaos_window ONTO NODE ${state_owner} IGNORE PREFERENCES;" \
+                >"${case_dir}/relocate-state.txt" 2>&1
+        else
+            domain_cli_command "RELOCATE ${selection%, } ONTO NODE ${state_owner} IGNORE PREFERENCES;" \
+                >"${case_dir}/relocate-state.txt" 2>&1
+        fi
         selection="$(printf '%s, ' "${stateful_ingestors[@]}")"
         domain_cli_command "RELOCATE ${selection%, } ONTO NODE ${ingest_node} IGNORE PREFERENCES;" \
             >"${case_dir}/relocate-ingestors.txt" 2>&1
+    else
+        support_node="${state_owner}"
     fi
     wait_for "stateful work on ${state_owner}, ingestion on ${ingest_node}" "${stateful_placement_bound}" \
-        stateful_placed_on "${state_owner}" "${ingest_node}" "${case_dir}/placement-before"
+        stateful_placed_on "${state_owner}" "${ingest_node}" "${case_dir}/placement-before" "${support_node}"
+
+    if [[ "${fault}" == owner-restart-then-crash ]]; then
+        # shellcheck source=checkpoint-owner-run.sh
+        source "${script_dir}/checkpoint-owner-run.sh"
+        run_checkpoint_owner_restart "${case_dir}" "${state_owner}" "${ingest_node}" "${support_node}"
+        return
+    fi
 
     # Inspection reads through a node the fault leaves running.
     local inspection_host=""

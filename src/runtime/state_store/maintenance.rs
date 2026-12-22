@@ -426,12 +426,16 @@ impl RuntimeStateStore {
         let chunk_keys = chunks
             .checked_mul(chunk_key_bytes)
             .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
-        // One header, one receipt, and an index whose value is the placement key.
+        // One header, one receipt, and an index whose value is the placement key. The index key
+        // adds a separator, the committed lineage and the local revision to that placement key.
         let metadata_keys = key_bytes
             .checked_mul(4)
             .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
         let metadata_keys = metadata_keys
-            .checked_add(9)
+            .checked_add(
+                u64::try_from(1 + 2 * std::mem::size_of::<u64>())
+                    .verified("fixed index coordinates fit u64"),
+            )
             .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
         let encoded_metadata = u64::try_from(header_bytes)
             .verified("bounded header fits u64")
@@ -542,6 +546,7 @@ pub(in crate::runtime::state_store) mod tests {
 
     pub(super) fn placement(domain: &str) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse(domain).assured("the test domain is valid"),
             kind: ModelKind::Ingestor,
             identifier: ModelName::parse("source").assured("the test name is valid"),
@@ -573,6 +578,7 @@ pub(in crate::runtime::state_store) mod tests {
                 &authority(generation),
                 placement,
                 CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 3,
                     length: u64::try_from(payload.len()).verified("test payload fits u64"),
                     digest: *blake3::hash(payload).as_bytes(),
@@ -613,6 +619,7 @@ pub(in crate::runtime::state_store) mod tests {
             &authority(20),
             &other,
             CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 1,
                 length: 1,
                 digest: *blake3::hash(b"x").as_bytes(),
@@ -649,6 +656,7 @@ pub(in crate::runtime::state_store) mod tests {
             &authority(19),
             &checkpoint,
             CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 3,
                 length: u64::try_from(payload.len()).verified("test payload fits"),
                 digest: *blake3::hash(&payload).as_bytes(),
@@ -787,6 +795,7 @@ pub(in crate::runtime::state_store) mod tests {
             let mut chunk = chunk_prefix(
                 &key,
                 &CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 3,
                     length: 0,
                     digest: [0; 32],
@@ -868,6 +877,7 @@ pub(in crate::runtime::state_store) mod tests {
         let Err(error) = store.admit_restore_checkpoint(
             &key,
             CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 1,
                 length: u64::MAX,
                 digest: [3; 32],
@@ -973,6 +983,7 @@ pub(in crate::runtime::state_store) mod tests {
                 &authority(20),
                 &beside,
                 CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 3,
                     length: u64::try_from(payload.len()).verified("test payload fits u64"),
                     digest: *blake3::hash(&payload).as_bytes(),
@@ -1027,6 +1038,7 @@ pub(in crate::runtime::state_store) mod tests {
             &authority(19),
             &invoices,
             CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 3,
                 length: u64::try_from(payload.len()).verified("test payload fits u64"),
                 digest: [9; 32],

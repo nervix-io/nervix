@@ -10,6 +10,107 @@
 
 use super::*;
 
+/// A survivor may have published a branch lifecycle but not reached its periodic disk snapshot.
+/// Forced recovery must keep that live, current-history checkpoint available for promotion.
+#[nervix_primitives::test]
+async fn forced_recovery_keeps_a_live_current_history_before_its_periodic_snapshot() {
+    let dir = tempdir().expect("temporary runtime state directory should open");
+    let db = Database::builder(dir.path())
+        .open()
+        .expect("database should open");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+        .expect("runtime with persistence should open");
+    let domain = domain("default");
+    let processor = named::<ModelName>("live_window");
+    publish_state_identity(
+        &runtime,
+        &domain,
+        ModelKind::WindowProcessor,
+        processor.clone(),
+    );
+    let placement = runtime
+        .state_placement(
+            &domain,
+            RuntimeStateKind::BranchLru,
+            ModelKind::WindowProcessor,
+            processor,
+            None,
+        )
+        .expect("the processor's lifecycle is placed");
+    let lifecycle = runtime.replicated_branch_lifecycle(&placement);
+    lifecycle.publish(branch_lifecycle_snapshot(7, &[]));
+    assert!(
+        runtime
+            .stored_runtime_state_snapshot(&placement)
+            .expect("the store can be read")
+            .is_none(),
+        "the published lifecycle has not reached its periodic snapshot"
+    );
+
+    let recovered = runtime
+        .forced_recovery_checkpoint(&placement, &[], Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("the live lifecycle can be captured for recovery");
+    let copy = recovered
+        .copy
+        .expect("the survivor keeps its live checkpoint");
+    assert_eq!(copy.metadata().lsm, 7);
+    assert_eq!(
+        copy.metadata().lineage,
+        placement.checkpoint_lineage.current()
+    );
+    runtime.shutdown().await;
+}
+
+/// A returning former owner's route can still be visible when a newer owner history is being
+/// recovered. The live bytes remain eligible only with the history that actually published them.
+#[nervix_primitives::test]
+async fn forced_recovery_keeps_the_history_of_a_live_former_owner() {
+    let dir = tempdir().expect("temporary runtime state directory should open");
+    let db = Database::builder(dir.path())
+        .open()
+        .expect("database should open");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+        .expect("runtime with persistence should open");
+    let domain = domain("default");
+    let processor = named::<ModelName>("former_window");
+    publish_state_identity(
+        &runtime,
+        &domain,
+        ModelKind::WindowProcessor,
+        processor.clone(),
+    );
+    let former = runtime
+        .state_placement(
+            &domain,
+            RuntimeStateKind::BranchLru,
+            ModelKind::WindowProcessor,
+            processor,
+            None,
+        )
+        .expect("the former owner's lifecycle is placed");
+    runtime
+        .replicated_branch_lifecycle(&former)
+        .publish(branch_lifecycle_snapshot(9, &[]));
+    let mut current = former.clone();
+    current.checkpoint_lineage = nervix_models::CheckpointLineage::new(11).into();
+
+    let recovered = runtime
+        .forced_recovery_checkpoint(&current, &[], Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("recovery can inspect the former owner's live checkpoint");
+    let copy = recovered
+        .copy
+        .expect("the former owner's checkpoint remains available");
+    assert_eq!(copy.metadata().lsm, 9);
+    assert_eq!(copy.metadata().lineage, former.checkpoint_lineage.current());
+    assert_ne!(
+        copy.metadata().lineage,
+        current.checkpoint_lineage.current()
+    );
+    runtime.shutdown().await;
+}
+
 /// Forced recovery selects checkpoints only from the generation it recovers. A snapshot of a replaced
 /// generation stays on disk with a higher revision than anything current, and is still never
 /// selected.
@@ -105,6 +206,7 @@ async fn a_restore_releases_only_the_transferred_lifecycle_it_read() {
         PreparedRuntimeStateSnapshot {
             preparation: RuntimeStatePreparationIdentity::ForcedRecovery,
             copy: CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm,
                 length: u64::try_from(snapshot.payload.len()).expect("the length fits"),
                 digest: *blake3::hash(&snapshot.payload).as_bytes(),
