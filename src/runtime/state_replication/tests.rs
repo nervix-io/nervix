@@ -545,7 +545,11 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
         let placement = runtime
             .state_placement(&domain, kind, entity.kind, &entity.identifier, None)
             .expect("the installed revision should publish the state identity");
-        let checkpoint = PersistedRuntimeStateEntry { lsm: 9, payload };
+        let checkpoint = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
+            lsm: 9,
+            payload,
+        };
         store
             .persist_latest_snapshot(&placement, checkpoint.lsm, &checkpoint.payload)
             .expect("the replica's checkpoint should persist");
@@ -639,6 +643,7 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
     let destination = named::<ClusterNodeName>("node-2");
     let operation_id = "forced-recovery";
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -650,6 +655,7 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
     };
     let payload = empty_sealed_container().expect("empty materialized state should seal");
     let prepared = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 5,
         payload: payload.clone(),
     };
@@ -865,6 +871,7 @@ async fn forced_recovery_recreates_state_only_for_a_complete_reset_decision() {
     let destination = named::<ClusterNodeName>("node-2");
     attach_loopback_cluster(&runtime, &destination).await;
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -971,6 +978,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
     let source = named::<ClusterNodeName>("node-1");
     let destination = named::<ClusterNodeName>("node-2");
     let kafka_placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::KafkaOffset,
         kind: ModelKind::Ingestor,
@@ -1003,6 +1011,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
         )
         .expect("Kafka offset should update");
     let deduplicator_placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::Deduplicator {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -1013,6 +1022,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
         branch_key: string_branch_key("tenant", "acme"),
     };
     let sibling_branch_placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         unit: nervix_models::Unit::SINGLE,
         branch_key: string_branch_key("tenant", "globex"),
         ..deduplicator_placement.clone()
@@ -1035,6 +1045,7 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
         .expect("deduplicator state should snapshot")
         .payload;
     let other_entity_placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         identifier: named("other_deduplicator"),
         unit: nervix_models::Unit::SINGLE,
         branch_key: string_branch_key("tenant", "acme"),
@@ -1069,10 +1080,12 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
         target_schedule_fingerprint: [9; 32],
     };
     let kafka_prepared = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 5,
         payload: kafka_payload.clone(),
     };
     let deduplicator_prepared = PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 5,
         payload: deduplicator_payload.clone(),
     };
@@ -1265,6 +1278,7 @@ fn runtime_state_store_persists_latest_snapshot_with_monotonic_lsm() {
     )
     .expect("state store should open");
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::Deduplicator {
             schema: unchanged_schema_fingerprint(),
@@ -1305,6 +1319,7 @@ async fn deduplicator_snapshot_task_persists_published_keys_on_interval() {
     let runtime = Runtime::with_persistence(Some(db), Duration::from_millis(10))
         .expect("runtime should open persisted state");
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::Deduplicator {
             schema: unchanged_schema_fingerprint(),
@@ -1368,6 +1383,7 @@ async fn deduplicator_snapshot_task_persists_published_keys_after_the_branch_tas
     let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
         .expect("runtime should open persisted state");
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::Deduplicator {
             schema: unchanged_schema_fingerprint(),
@@ -1428,6 +1444,7 @@ async fn materialized_relay_snapshot_task_owns_persistence() {
     let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
         .expect("runtime should open persisted state");
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::MaterializedRelay {
             schema: unchanged_schema_fingerprint(),
@@ -1465,7 +1482,10 @@ async fn materialized_relay_snapshot_task_owns_persistence() {
 
     assert_eq!(state.read().current_lsm(), 1);
     assert!(persistence.is_dirty());
-    assert_eq!(persistence.last_persisted_lsm(), 0);
+    assert_eq!(
+        persistence.last_persisted_revision(),
+        nervix_models::CheckpointRevision::new(nervix_models::CheckpointLineage::new(0), 0)
+    );
     assert!(
         runtime
             .inner
@@ -1507,6 +1527,7 @@ async fn kafka_offset_snapshot_task_owns_persistence() {
     let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
         .expect("runtime should open persisted state");
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::KafkaOffset,
         kind: ModelKind::Ingestor,
@@ -1552,7 +1573,10 @@ async fn kafka_offset_snapshot_task_owns_persistence() {
         "the offset commit path must not encode or persist a snapshot"
     );
     assert_eq!(originator.read().current_lsm(), 1);
-    assert_eq!(persistence.last_persisted_lsm(), 0);
+    assert_eq!(
+        persistence.last_persisted_revision(),
+        nervix_models::CheckpointRevision::new(nervix_models::CheckpointLineage::new(0), 0)
+    );
 
     writer.write_last();
     runtime
@@ -1588,6 +1612,7 @@ fn runtime_state_store_purges_only_stale_schema_fingerprints() {
     )
     .expect("state store should open");
     let base = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::Deduplicator {
             schema: SchemaFingerprint::from_digest([1; 32]),
@@ -1599,6 +1624,7 @@ fn runtime_state_store_purges_only_stale_schema_fingerprints() {
     };
     let current_schema = SchemaFingerprint::from_digest([2; 32]);
     let current = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         state: RuntimeState::Deduplicator {
             schema: current_schema,
         },
@@ -1660,6 +1686,7 @@ fn runtime_state_store_purges_only_the_requested_entity() {
     )
     .expect("state store should open");
     let removed = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([1; 32]),
@@ -1670,6 +1697,7 @@ fn runtime_state_store_purges_only_the_requested_entity() {
         branch_key: None,
     };
     let retained = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         identifier: named("audit"),
         ..removed.clone()
     };
@@ -1718,6 +1746,7 @@ fn kafka_offset_state_roundtrips_partition_schedule_through_fjall() {
     )
     .expect("state store should open");
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::KafkaOffset,
         kind: ModelKind::Ingestor,
@@ -1774,6 +1803,7 @@ fn kafka_offset_state_roundtrips_partition_schedule_through_fjall() {
 fn branch_aggregated_state_snapshot_roundtrips_metrics() {
     let metrics = RuntimeMetrics::default();
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::BranchAggregated,
         kind: ModelKind::Ingestor,
@@ -1837,6 +1867,7 @@ fn a_metrics_update_after_a_flush_took_its_snapshot_is_persisted_by_the_next_flu
     let metrics = RuntimeMetrics::default();
     let node = ClusterNodeName::parse("node-1").assured("a literal node name");
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::BranchAggregated,
         kind: ModelKind::Ingestor,
@@ -1867,7 +1898,7 @@ fn a_metrics_update_after_a_flush_took_its_snapshot_is_persisted_by_the_next_flu
 
     batch_metrics.observe(3, 96, None);
     state.mark_metrics_updated();
-    state.persisted(first.lsm);
+    state.persisted(first.revision());
 
     let next = state
         .snapshot_to_persist(&metrics)
@@ -1887,6 +1918,7 @@ async fn state_sync_request_returns_latest_snapshot_only_when_lsm_advances() {
     let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
         .expect("runtime with persistence should open");
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::Deduplicator {
             schema: unchanged_schema_fingerprint(),
@@ -1949,6 +1981,7 @@ fn owned_placement(
     branch: Option<BranchKey>,
 ) -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state,
         kind,
@@ -2031,6 +2064,7 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
     runtime
         .replicated_branch_lifecycle(&lifecycle)
         .publish(PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 2,
             payload: encode_branch_lru_snapshot(&[]).expect("an empty lifecycle encodes"),
         });
@@ -2044,6 +2078,124 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
     assert!(
         held_lifecycle.is_none(),
         "a held lifecycle is answered from its own revision, not from storage"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_returning_former_owner_serves_its_stored_history_as_a_replica() {
+    let dir = tempdir().expect("temporary runtime state directory should open");
+    let db = Database::builder(dir.path())
+        .open()
+        .expect("runtime state database should open");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+        .expect("runtime should open persisted state");
+    let store = runtime
+        .inner
+        .state_store
+        .clone()
+        .expect("the runtime has a state store");
+    let placement = owned_placement(
+        RuntimeState::WindowProcessor {
+            schema: unchanged_schema_fingerprint(),
+        },
+        ModelKind::WindowProcessor,
+        "former_owner",
+        string_branch_key("tenant", "alpha"),
+    );
+    let former = nervix_models::CheckpointLineage::new(10);
+    let current = nervix_models::CheckpointLineage::new(11);
+    store
+        .persist_captured_snapshot(
+            &placement,
+            &PersistedRuntimeStateEntry {
+                lineage: former,
+                lsm: 50,
+                payload: b"former owner's copy".to_vec(),
+            },
+        )
+        .expect("the former owner saves its copy");
+    placement.checkpoint_lineage.store(current);
+
+    let source = runtime
+        .answer_state_sync_request(
+            StateReplicationRequest {
+                placement: placement.clone(),
+                state: None,
+                owner: false,
+            },
+            None,
+        )
+        .await
+        .expect("the replica can describe its saved copy")
+        .expect("the saved copy is available");
+    let described = runtime.describe_checkpoint_source(&source).await;
+    assert_eq!(described.lineage, former);
+    assert_eq!(described.lsm, 50);
+    let recovered = runtime
+        .forced_recovery_checkpoint(&placement, &[], Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("local recovery can inspect the saved former-owner copy");
+    assert_eq!(
+        recovered
+            .copy
+            .expect("the local copy remains available")
+            .metadata()
+            .lineage,
+        former,
+        "local recovery cannot relabel the former owner's stored bytes"
+    );
+
+    let after_current = runtime
+        .answer_state_sync_request(
+            StateReplicationRequest {
+                placement,
+                state: None,
+                owner: false,
+            },
+            Some(nervix_models::CheckpointRevision::new(current, 2)),
+        )
+        .await
+        .expect("a later owner history rejects the former owner's copy");
+    assert!(after_current.is_none());
+}
+
+#[test]
+fn a_replaced_owners_in_flight_state_keeps_its_original_history() {
+    let runtime = Runtime::new();
+    let placement = owned_placement(
+        RuntimeState::WindowProcessor {
+            schema: unchanged_schema_fingerprint(),
+        },
+        ModelKind::WindowProcessor,
+        "replaced_owner",
+        string_branch_key("tenant", "alpha"),
+    );
+    let former = nervix_models::CheckpointLineage::new(10);
+    let current = nervix_models::CheckpointLineage::new(11);
+    let unit = placement.unit_ref();
+    placement.checkpoint_lineage.store(former);
+    runtime
+        .inner
+        .checkpoint_lineages
+        .insert(unit.clone(), placement.checkpoint_lineage.clone());
+    let revision_plan = PlannedClusterRevision::between(None, &ClusterSchedule::default())
+        .expect("an empty schedule has a complete revision plan");
+    let local = ClusterNodeName::parse("node-1").expect("the local node name is valid");
+
+    runtime.install_checkpoint_lineages(
+        &BTreeMap::from([(unit.clone(), current)]),
+        &revision_plan,
+        &local,
+    );
+    assert_eq!(placement.checkpoint_lineage.current(), former);
+    assert_eq!(
+        runtime
+            .inner
+            .checkpoint_lineages
+            .get(&unit)
+            .expect("the new placement keeps a handle")
+            .current(),
+        current,
     );
 }
 
@@ -2143,6 +2295,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
         vec![CatalogedCheckpoint {
             branch: acme.clone(),
             state: state_kind,
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 0,
         }]
     );
@@ -2185,6 +2338,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
         vec![CatalogedCheckpoint {
             branch: acme,
             state: state_kind,
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: revision,
         }]
     );
@@ -2193,6 +2347,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
 #[test]
 fn deduplicator_key_reservation_reports_new_and_duplicate_keys() {
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::Deduplicator {
             schema: unchanged_schema_fingerprint(),
@@ -2224,6 +2379,7 @@ fn deduplicator_key_reservation_reports_new_and_duplicate_keys() {
 #[test]
 fn runtime_state_placement_storage_key_includes_branch_key() {
     let tenant_beta = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::Deduplicator {
             schema: SchemaFingerprint::from_digest([1; 32]),
@@ -2234,6 +2390,7 @@ fn runtime_state_placement_storage_key_includes_branch_key() {
         branch_key: string_branch_key("tenant", "beta"),
     };
     let tenant = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::Deduplicator {
             schema: SchemaFingerprint::from_digest([1; 32]),
@@ -2246,6 +2403,7 @@ fn runtime_state_placement_storage_key_includes_branch_key() {
 
     assert_ne!(tenant_beta.as_storage_key(), tenant.as_storage_key());
     let branch_aggregated = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::BranchAggregated,
         kind: ModelKind::Deduplicator,
@@ -2258,6 +2416,7 @@ fn runtime_state_placement_storage_key_includes_branch_key() {
         branch_aggregated.as_storage_key()
     );
     let deduplicator_global = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain("default"),
         state: RuntimeState::Deduplicator {
             schema: SchemaFingerprint::from_digest([1; 32]),
@@ -2553,10 +2712,9 @@ fn installing_one_nodes_identities_leaves_every_other_node_as_installed() {
     );
 }
 
-/// Branch-aggregated metrics and Kafka offsets depend on no schema, so they are placed without any
-/// published identity. Every other kind of state is placed only under the schema fingerprint the
-/// committed schedule publishes for its node, and WASM guest state also in the generation it names,
-/// so a node without them reports which one is missing instead of addressing some other state.
+/// Every replicated state needs a published owner history. Branch-aggregated metrics and Kafka
+/// offsets need no schema in that history. Other state also needs the schema fingerprint the
+/// committed schedule publishes, and WASM guest state needs its named generation.
 #[test]
 fn schema_bound_state_is_placed_only_under_a_published_identity() {
     let runtime = Runtime::default();
@@ -2565,17 +2723,9 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
     let place = |state| {
         runtime.state_placement(&domain, state, ModelKind::WasmProcessor, &identifier, None)
     };
-    for (state, placed) in [
-        (
-            RuntimeStateKind::BranchAggregated,
-            RuntimeState::BranchAggregated,
-        ),
-        (RuntimeStateKind::KafkaOffset, RuntimeState::KafkaOffset),
-    ] {
-        let placement = place(state).expect("state that depends on no schema needs no identity");
-        assert_eq!(placement.state, placed);
-    }
     for state in [
+        RuntimeStateKind::BranchAggregated,
+        RuntimeStateKind::KafkaOffset,
         RuntimeStateKind::Correlator,
         RuntimeStateKind::Deduplicator,
         RuntimeStateKind::MaterializedRelay,
@@ -2583,15 +2733,26 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
         RuntimeStateKind::WindowProcessor,
         RuntimeStateKind::BranchLru,
     ] {
-        let unpublished = place(state).expect_err("schema-bound state needs a published identity");
+        let unpublished =
+            place(state).expect_err("replicated state needs a published owner history");
         assert!(matches!(
             unpublished.current_context(),
-            StateIdentityError::SchemaFingerprintUnpublished { .. }
+            StateIdentityError::SchemaFingerprint { .. }
         ));
     }
 
     let node = wasm_processor_node();
     runtime.install_state_identities_from_graph(&domain, std::slice::from_ref(&node));
+    for (state, placed) in [
+        (
+            RuntimeStateKind::BranchAggregated,
+            RuntimeState::BranchAggregated,
+        ),
+        (RuntimeStateKind::KafkaOffset, RuntimeState::KafkaOffset),
+    ] {
+        let placement = place(state).expect("the owner history needs no state schema");
+        assert_eq!(placement.state, placed);
+    }
     let lifecycle = place(RuntimeStateKind::BranchLru).expect("a graph publishes the fingerprint");
     assert_eq!(
         lifecycle.state,
@@ -2603,7 +2764,7 @@ fn schema_bound_state_is_placed_only_under_a_published_identity() {
         .expect_err("a graph publishes no guest-state generation");
     assert!(matches!(
         ungenerated.current_context(),
-        StateIdentityError::GenerationUnpublished { .. }
+        StateIdentityError::GuestGeneration { .. }
     ));
 
     runtime.install_schedule_state_identities(&ScheduledDomain::new(
@@ -2739,156 +2900,8 @@ fn guest_state_placement(
         .expect("the installed schedule publishes the processor's generations")
 }
 
-/// Only the generation the committed schedule names for a branch is current. A branch
-/// transition leaves every other branch in its lifetime, a transition of every branch replaces all
-/// of them at once, and installing the same committed schedule again changes nothing.
-#[test]
-fn only_the_committed_generation_of_each_branch_is_current() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    let acme = string_branch_key("tenant", "acme");
-    let beta = string_branch_key("tenant", "beta");
-    let mut node = wasm_processor_node();
-    let install = |node: &NodeSchedule| {
-        runtime.install_schedule_state_identities(&ScheduledDomain::new(
-            domain.clone(),
-            vec![node.clone()],
-            Vec::new(),
-        ));
-    };
-
-    install(&node);
-    let first_acme = guest_state_placement(&runtime, &domain, acme.clone());
-    let first_beta = guest_state_placement(&runtime, &domain, beta.clone());
-    assert!(runtime.runtime_state_placement_is_current(&first_acme));
-    assert!(runtime.runtime_state_placement_is_current(&first_beta));
-
-    let acme_fingerprint = acme
-        .as_ref()
-        .expect("the acme branch is concrete")
-        .fingerprint();
-    node.placement
-        .begin_wasm_branch_state_generation(acme_fingerprint, None);
-    install(&node);
-    let second_acme = guest_state_placement(&runtime, &domain, acme.clone());
-    assert_ne!(second_acme, first_acme);
-    assert!(!runtime.runtime_state_placement_is_current(&first_acme));
-    assert!(runtime.runtime_state_placement_is_current(&second_acme));
-    assert_eq!(
-        guest_state_placement(&runtime, &domain, beta.clone()),
-        first_beta
-    );
-    assert!(runtime.runtime_state_placement_is_current(&first_beta));
-
-    node.placement.begin_wasm_state_generation();
-    install(&node);
-    install(&node);
-    let third_acme = guest_state_placement(&runtime, &domain, acme);
-    let third_beta = guest_state_placement(&runtime, &domain, beta);
-    for replaced in [&first_acme, &second_acme, &first_beta] {
-        assert!(!runtime.runtime_state_placement_is_current(replaced));
-    }
-    assert_eq!(third_acme.state, third_beta.state);
-    assert!(runtime.runtime_state_placement_is_current(&third_acme));
-    assert!(runtime.runtime_state_placement_is_current(&third_beta));
-}
-
-/// A branch task that outlives a generation transition must not publish or persist its next
-/// checkpoint: nothing restores the lifetime that checkpoint describes.
-#[test]
-fn a_checkpoint_of_a_replaced_generation_is_refused_before_it_is_published() {
-    let runtime = Runtime::default();
-    let domain = domain("default");
-    let mut node = wasm_processor_node();
-    runtime.install_schedule_state_identities(&ScheduledDomain::new(
-        domain.clone(),
-        vec![node.clone()],
-        Vec::new(),
-    ));
-    let placement = guest_state_placement(&runtime, &domain, string_branch_key("tenant", "acme"));
-    let state = runtime
-        .replicated_wasm_processor_state(placement)
-        .expect("guest state should initialize");
-    assert_eq!(
-        runtime
-            .wasm_checkpoint_boundary(&state)
-            .expect("a checkpoint in the current generation is authorized"),
-        WasmCheckpointBoundary::LocalStorage
-    );
-
-    node.placement.begin_wasm_state_generation();
-    runtime.install_schedule_state_identities(&ScheduledDomain::new(
-        domain,
-        vec![node],
-        Vec::new(),
-    ));
-
-    let refused = runtime
-        .wasm_checkpoint_boundary(&state)
-        .expect_err("a checkpoint of a replaced generation must be refused");
-    assert!(matches!(
-        refused.current_context(),
-        StateReplicationError::Superseded { .. }
-    ));
-    assert!(refused.current_context().is_authority_rejection());
-    assert_eq!(state.committed_revision(), 0);
-}
-
 #[path = "recovery_lifetime_tests.rs"]
 mod recovery_lifetime_tests;
 
-/// Evicting a window branch of a partitioned window processor withdraws the state the evicting
-/// partition unit retains for it, not the state of the same key under the processor's single unit.
-#[nervix_primitives::test]
-async fn evicting_a_window_branch_withdraws_the_state_of_the_unit_that_evicts_it() {
-    let runtime = Runtime::default();
-    let domain = DomainName::parse("payments").expect("the test domain is valid");
-    let processor = ModelName::parse("pair_window").expect("the test processor is valid");
-    let unit = nervix_models::Unit::partition(3);
-    runtime.publish_unit_state_assignment(
-        DomainNodeUnitRef::new(
-            DomainNodeRef::node_in(
-                domain.clone(),
-                ModelKind::WindowProcessor,
-                processor.clone(),
-            ),
-            unit,
-        ),
-        ScheduledStateAssignment {
-            identity: ScheduledStateIdentity {
-                schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
-                inferencer_model: None,
-                wasm_state_generations: None,
-            },
-            checkpoint_owners: None,
-        },
-    );
-    let branch = crate::runtime::test_fixtures::string_branch_key("tenant", "beta");
-    let placement = runtime
-        .state_placement_for_unit(
-            &domain,
-            RuntimeStateKind::WindowProcessor,
-            ModelKind::WindowProcessor,
-            processor.clone(),
-            unit,
-            branch.clone(),
-        )
-        .expect("the partition unit's window state is placed");
-    runtime
-        .replicated_window_processor_state(placement.clone())
-        .expect("the partition unit retains the branch's window state");
-    assert!(
-        runtime
-            .inner
-            .replicated_window_processor_states
-            .contains_key(&placement)
-    );
-    runtime.release_departed_branch_state(&placement);
-    assert!(
-        !runtime
-            .inner
-            .replicated_window_processor_states
-            .contains_key(&placement),
-        "the evicted branch's window state stays retained under its partition unit"
-    );
-}
+#[path = "tests/placement_tests.rs"]
+mod placement_tests;

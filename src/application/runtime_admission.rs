@@ -37,7 +37,7 @@ use crate::{
     registry::{
         InstalledSchedule, Registry, RegistryError, RegistryRevision, RegistryView, ViewPublication,
     },
-    runtime::{Runtime, RuntimeError},
+    runtime::{CommittedRuntimeFacts, Runtime, RuntimeError},
 };
 
 /// What this node's runtime applied of the committed schedule.
@@ -242,9 +242,12 @@ impl RuntimeAdmission {
             .apply_planned_cluster_state(
                 local_node_id,
                 state.revision,
-                &state.domains,
-                &state.domain_clock_authorities,
-                &state.mqtt_session_retirements,
+                CommittedRuntimeFacts {
+                    domains: &state.domains,
+                    domain_clock_authorities: &state.domain_clock_authorities,
+                    mqtt_session_retirements: &state.mqtt_session_retirements,
+                    checkpoint_lineages: &state.checkpoint_lineages,
+                },
                 &planned,
             )
             .await;
@@ -492,6 +495,7 @@ mod tests {
             parameters: None,
             revision,
             schedule: nervix_models::ClusterSchedule::from_iter(scheduled),
+            checkpoint_lineages: BTreeMap::new(),
             domains: std::collections::BTreeMap::new(),
             domain_clock_authorities: std::collections::BTreeMap::new(),
             mqtt_session_retirements: std::collections::BTreeMap::new(),
@@ -712,6 +716,7 @@ mod tests {
             parameters: None,
             revision: 2,
             schedule: ClusterSchedule::default(),
+            checkpoint_lineages: BTreeMap::new(),
             domains: BTreeMap::new(),
             domain_clock_authorities: BTreeMap::new(),
             mqtt_session_retirements: BTreeMap::new(),
@@ -724,6 +729,7 @@ mod tests {
         let stale = ConsensusRuntimeState {
             parameters: None,
             revision: 1,
+            checkpoint_lineages: BTreeMap::new(),
             schedule: ClusterSchedule::from_iter([ScheduledDomain::new(
                 nervix_models::DomainName::parse("testing")
                     .assured("the fixture domain name is valid"),
