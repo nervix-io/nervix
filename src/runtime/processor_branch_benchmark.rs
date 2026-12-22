@@ -116,7 +116,8 @@ pub(in crate::runtime) enum FixtureFlush {
 pub(in crate::runtime) enum FixtureProcessor {
     /// Passes every row on at once.
     Junction,
-    /// Orders rows `BY input.value` and holds them for `MAX TIME`, or until its route flushes.
+    /// Orders rows by the key `value_key` inherits their `value` into, and holds them for
+    /// `MAX TIME`, or until its route flushes.
     Reorderer {
         max_time: &'static str,
         flush: FixtureFlush,
@@ -160,7 +161,16 @@ impl FixtureProcessor {
                 from: ProcessorInputs::single(inputs[0].clone()),
                 output_routes: ProcessorOutputs::new(vec![inheriting_route(output, flush)]),
                 parametrized_by: NodeParametrization::unparametrized(),
-                order_by: vec![expression("input.value")],
+                order_by: nervix_models::ProcessorKey {
+                    schema: name("value_key"),
+                    inherit: Some(nervix_models::Inheritance::Fields(vec![
+                        nervix_models::InheritedField {
+                            field: name("value"),
+                            leak_sensitive: false,
+                        },
+                    ])),
+                    assignments: Vec::new(),
+                },
                 max_time: max_time.to_owned(),
                 mode: AckMode::Attached,
                 filter_where: None,
@@ -320,6 +330,7 @@ impl ProcessorBranchFixture {
             runtime.publish_state_assignment(
                 DomainNodeRef::node_in(domain.clone(), kind, processor.clone()),
                 ScheduledStateAssignment {
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                     identity: ScheduledStateIdentity {
                         schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
                         inferencer_model: None,
@@ -339,6 +350,20 @@ impl ProcessorBranchFixture {
                         name: name("id_key"),
                         fields: vec![SchemaField {
                             name: name("id"),
+                            ty: ParseAsType::I64,
+                            optional: false,
+                            sensitive: false,
+                        }],
+                    }),
+                },
+                PlannedModel {
+                    kind: ModelKind::Schema,
+                    identifier: name("value_key"),
+                    model: Model::Schema(CreateSchema {
+                        labels: Default::default(),
+                        name: name("value_key"),
+                        fields: vec![SchemaField {
+                            name: name("value"),
                             ty: ParseAsType::I64,
                             optional: false,
                             sensitive: false,

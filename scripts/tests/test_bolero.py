@@ -208,6 +208,8 @@ class InventoryTests(unittest.TestCase):
             "runtime-checkpoint-description-wire",
             "runtime-state-replication-wire",
             "runtime-state-replication-malformed",
+            "replica-progress-owner-history",
+            "checkpoint-owner-history-sequences",
             "runtime-checkpoint-listing-owner",
             "runtime-checkpoint-listing-malformed",
             "remote-correlation-lifetimes",
@@ -261,6 +263,8 @@ class InventoryTests(unittest.TestCase):
             "backup-deduplicator-keys",
             "backup-deduplicator-key-schema-malformed",
             "named-deduplicator-inspection-fields",
+            "named-reorderer-inspection-fields",
+            "reorderer-schema-order-keys",
             "deduplicator-keyspace-admission",
             "backup-window-groups",
             "client-processor-choice-request",
@@ -386,13 +390,13 @@ class InventoryTests(unittest.TestCase):
             "domain-writes",
             "execution-revision-units",
             "registry-model-run-order",
+            "registry-view-projection",
             "branch-partition-hops",
             "hop-class-observation",
             "registry-graph-loops",
             "registry-entity-hold-order",
             "models-archived-counts",
             "consensus-archived-counts",
-            "registry-archived-models",
             "inferencer-state-sections",
             "inferencer-tensor-columns",
             "runtime-window-archived-counts",
@@ -452,8 +456,6 @@ class InventoryTests(unittest.TestCase):
             "consensus-state-corruption",
             "consensus-raft-records",
             "consensus-raft-records-malformed",
-            "registry-stored-models",
-            "registry-stored-models-corruption",
             "runtime-state-keys",
             "inferencer-state-snapshots",
             "inferencer-state-snapshots-malformed",
@@ -728,7 +730,7 @@ class InventoryTests(unittest.TestCase):
         }
         for target, version in {
             "client-wire-entity-labels": 11,
-            "client-wire-node-inspection": 20,
+            "client-wire-node-inspection": 21,
             "client-wire-command-reports": 7,
             "client-host-command-reports": 3,
             "client-python-command-reports": 7,
@@ -744,48 +746,45 @@ class InventoryTests(unittest.TestCase):
             "backup-native-lifecycle": 9,
             "backup-runtime-state-records": 35,
             "backup-streamed-state-records": 33,
-            "consensus-raft-records-malformed": 136,
-            "interconnect-processor-state-inspection": 32,
-            "interconnect-state-inspection": 32,
+            "consensus-raft-records-malformed": 141,
+            "interconnect-processor-state-inspection": 33,
+            "interconnect-state-inspection": 33,
             "partition-transition-wire": 3,
             "branch-ownership-wire": 2,
-            "relay-wire-messages": 44,
-            "relay-wire-messages-malformed": 44,
+            "relay-wire-messages": 45,
+            "relay-wire-messages-malformed": 45,
             "remote-relay-rows": 37,
             "remote-relay-rows-malformed": 37,
             "restore-native-lifecycle": 8,
-            "runtime-checkpoint-description-wire": 3,
+            "runtime-checkpoint-description-wire": 4,
             "runtime-checkpoint-listing-malformed": 6,
             "runtime-checkpoint-listing-owner": 6,
-            "runtime-state-store-checkpoints": 37,
-            "scheduled-units": 41,
+            "runtime-state-store-checkpoints": 38,
+            "scheduled-units": 42,
             "wasm-stored-checkpoints": 34,
             "wasm-stored-checkpoints-malformed": 7,
             "backup-partition-topology": 3,
             "benchmark-metrics-report": 1,
             "ingestor-describe-envelope": 39,
-            "plexus-model": 99,
-            "plexus-archive-model": 103,
-            "plexus-statement": 118,
-            "plexus-statement-text": 116,
-            "plexus-format-document": 115,
-            "plexus-format-text": 114,
-            "models-archived-models": 108,
-            "registry-archived-models": 92,
-            "consensus-state-records": 157,
-            "consensus-state-corruption": 157,
-            "consensus-raft-records": 158,
-            "registry-stored-models": 85,
-            "registry-stored-models-corruption": 85,
+            "plexus-model": 101,
+            "plexus-archive-model": 105,
+            "plexus-statement": 120,
+            "plexus-statement-text": 118,
+            "plexus-format-document": 117,
+            "plexus-format-text": 116,
+            "models-archived-models": 110,
+            "consensus-state-records": 162,
+            "consensus-state-corruption": 162,
+            "consensus-raft-records": 163,
             "domain-writes": 7,
             "client-config-schema": 36,
             "console-client-drafts": 35,
             "cluster-identity-record-rkyv": 6,
-            "node-settings-command-line": 60,
+            "node-settings-command-line": 62,
             "node-losses": 5,
-            "node-records": 54,
-            "runtime-state-replication-wire": 42,
-            "runtime-state-replication-malformed": 42,
+            "node-records": 57,
+            "runtime-state-replication-wire": 44,
+            "runtime-state-replication-malformed": 44,
             "client-consumer-stream-frames": 36,
             "client-consumer-stream-frames-malformed": 36,
             "inferencer-describe-envelope": 2,
@@ -808,7 +807,7 @@ class InventoryTests(unittest.TestCase):
             "inferencer-state-snapshots-malformed": 15,
             "inferencer-native-snapshot-projection": 2,
             "console-emitter-drafts": 33,
-            "console-processor-drafts": 33,
+            "console-processor-drafts": 34,
             "console-placement-drafts": 22,
             "client-requests": 39,
             "client-producer-link-frames": 35,
@@ -823,7 +822,7 @@ class InventoryTests(unittest.TestCase):
     def test_state_inspection_representations_are_bounded_pairs(self) -> None:
         targets = {target.id: target for target in bolero.load_inventory().targets}
         for name, version in (
-            ("client-state-inspection", 32),
+            ("client-state-inspection", 33),
             ("state-inspection-cursor", 32),
             ("interconnect-wasm-state-inspection", 25),
             ("wasm-state-inspection-cursor", 21),
@@ -837,7 +836,7 @@ class InventoryTests(unittest.TestCase):
     def test_inference_inspection_transport_domain_has_header_and_state_sections(self) -> None:
         target = next(target for target in bolero.load_inventory().targets
                       if target.id == "interconnect-processor-state-inspection")
-        self.assertEqual(target.domain_version, 32)
+        self.assertEqual(target.domain_version, 33)
         self.assertEqual(target.max_input_bytes, 1024)
         self.assertTrue((target.corpus / "inference-tensor-layout").is_file())
 
@@ -919,18 +918,18 @@ class InventoryTests(unittest.TestCase):
 
     def test_prepared_targets_name_distinct_registered_harnesses(self) -> None:
         inventory = bolero.load_inventory()
-        self.assertEqual(inventory.prepared_targets, ("registry-archived-models", "client-arrow-rows"))
+        self.assertEqual(inventory.prepared_targets, ("registry-model-run-order", "client-arrow-rows"))
         self.assertEqual(
             {harness.describe() for harness in inventory.prepared_harnesses()},
             {"nervix-server lib (no features)", "nervix-server lib (testing)"},
         )
         text = bolero.INVENTORY.read_text()
-        prepared = 'prepared_targets = ["registry-archived-models", "client-arrow-rows"]'
+        prepared = 'prepared_targets = ["registry-model-run-order", "client-arrow-rows"]'
         for value, message in (
-            ('"registry-archived-models"', "must list registered target ids"),
-            ('["registry-archived-models", 58]', "must list registered target ids"),
+            ('"registry-model-run-order"', "must list registered target ids"),
+            ('["registry-model-run-order", 58]', "must list registered target ids"),
             ('["absent"]', "unregistered targets"),
-            ('["registry-archived-models", "relay-channel-lifetimes"]', "one harness more than once"),
+            ('["registry-model-run-order", "relay-channel-lifetimes"]', "one harness more than once"),
         ):
             with self.subTest(value=value):
                 self.assert_invalid_inventory(
@@ -2172,7 +2171,7 @@ class ShardTests(unittest.TestCase):
         described = bolero.describe_plan(self.inventory, 3)
         self.assertEqual(described["plan_sha256"], bolero.plan_digest(plan))
         self.assertEqual([shard["prepared_targets"] for shard in described["shards"]],
-                         [["registry-archived-models"], ["client-arrow-rows"], []])
+                         [["registry-model-run-order"], ["client-arrow-rows"], []])
         self.assertEqual([shard["targets"] for shard in described["shards"]],
                          [[target.id for target in shard] for shard in plan])
         estimates = [shard["estimated_seconds"] for shard in described["shards"]]
@@ -2188,7 +2187,7 @@ class ShardTests(unittest.TestCase):
             bolero.shard_plan(self.inventory, 0)
 
     def test_shard_preparation_builds_only_its_own_prepared_harnesses(self) -> None:
-        for number, expected in ((1, ["registry-archived-models"]), (2, ["client-arrow-rows"]), (3, [])):
+        for number, expected in ((1, ["registry-model-run-order"]), (2, ["client-arrow-rows"]), (3, [])):
             with (
                 self.subTest(number=number),
                 mock.patch.object(bolero, "prepare_target") as prepare,

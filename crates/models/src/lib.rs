@@ -62,6 +62,7 @@ mod name_spelling;
 mod names;
 mod node_capabilities;
 pub use database_settings::*;
+mod checkpoint_lineage;
 mod node_endpoint;
 mod node_loss;
 mod node_operations;
@@ -129,6 +130,7 @@ pub use canonical::{
     canonical_plexus_document, expression_to_plexus, ingest_quiesce_to_plexus,
     ingestor_input_body_to_plexus, string_literal,
 };
+pub use checkpoint_lineage::{CheckpointLineage, CheckpointRevision};
 pub use client_consumer::{
     ClientConsumerLimits, MAX_CLIENT_CONSUMER_BATCHES, MAX_CLIENT_CONSUMERS_PER_SESSION,
 };
@@ -146,8 +148,8 @@ pub use command::{
     CommandExecutionReferenceTimestampError,
 };
 pub use completion::{
-    BuiltinFunctionScope, CodecDirection, RelayQuestion, RelayRule, SemanticReference,
-    StateTableTarget, WindowRouteValue,
+    BuiltinFunctionScope, CodecDirection, KeyedProcessor, RelayQuestion, RelayRule,
+    SemanticReference, StateTableTarget, WindowRouteValue,
 };
 /// The required receive limit of a Pulsar client.
 pub use connector::PULSAR_MAX_MESSAGE_SIZE_KEY;
@@ -518,11 +520,12 @@ pub use state_branch_selection::{
     ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
 };
 pub use state_inspection::{
-    MATERIALIZED_RELAY_STATE_TABLE, PartitionTransitionTotals, ProcessorStateSection,
-    ResidentStateMemory, RotateContinuationSecret, StateInspectionBranchSelection,
-    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
-    StateInspectionRefusal, StateInspectionRejection, StateInspectionStage, StateTableColumn,
-    StateTableColumnScope, UnitPartitionCounts, fixed_state_tables,
+    MATERIALIZED_RELAY_STATE_TABLE, ORDERING_KEY_SCOPE, PartitionTransitionTotals,
+    ProcessorStateSection, ResidentStateMemory, RotateContinuationSecret,
+    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionEntity,
+    StateInspectionOrigin, StateInspectionPosition, StateInspectionRefusal,
+    StateInspectionRejection, StateInspectionStage, StateTableColumn, StateTableColumnScope,
+    UnitPartitionCounts, fixed_state_tables,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{

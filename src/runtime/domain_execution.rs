@@ -1503,10 +1503,17 @@ mod tests {
     }
 
     #[test]
-    fn sync_domains_preserves_clock_state_but_rejects_ingestion_while_paused() {
+    fn sync_domains_preserves_clock_state_and_ingestion_time_while_paused() {
         let runtime = Runtime::new();
+        let mut running = paced_domain_state("paced");
+        running.start_version = 1;
+        running.clock = Some(DomainClockState::new(
+            Timestamp::now(),
+            Timestamp::from_unix_nanos(0),
+            DomainTimeRate::ONE,
+        ));
         let mut domains = BTreeMap::new();
-        domains.insert(domain("paced"), paced_domain_state("paced"));
+        domains.insert(domain("paced"), running.clone());
         runtime.sync_domains(&domains);
         runtime
             .handle_domain_tick(
@@ -1521,9 +1528,15 @@ mod tests {
                 },
             )
             .expect("the fixture domain exists");
+        let before_pause = runtime
+            .ingestion_time(&domain("paced"), &named("ing"))
+            .assured("the running domain gives its ingestors their ingestion time")
+            .now();
 
-        let mut paused = paced_domain_state("paced");
+        // An alteration pause commits no mapping of its own and keeps the running generation.
+        let mut paused = running;
         paused.status = DomainStatus::Paused;
+        paused.clock = None;
         domains.insert(domain("paced"), paused);
         runtime.sync_domains(&domains);
 
@@ -1539,14 +1552,17 @@ mod tests {
                 .map(|progress| progress.tick_id),
             Some(1)
         );
-        let error = runtime
+        // A pause holds new intake through the ingestors' quiesce; the work they admitted before
+        // it still takes its ingestion time, which goes on from where it was.
+        let during_pause = runtime
             .ingestion_time(&domain("paced"), &named("ing"))
-            .err()
-            .assured("paused domain must reject ingestion");
-        assert!(matches!(
-            error.current_context(),
-            super::ingestion_time::IngestionTimeError::Paused { .. }
-        ));
+            .assured("a paused domain gives the work its ingestors admitted its ingestion time")
+            .now();
+        assert!(
+            during_pause >= before_pause,
+            "the ingestion time during the pause, {during_pause:?}, went back from the time \
+             before it, {before_pause:?}"
+        );
     }
 
     #[test]

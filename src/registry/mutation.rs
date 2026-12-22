@@ -18,9 +18,9 @@ use nervix_models::{
     AlterClient, AlterCorrelator, AlterDeduplicator, AlterEmitter, AlterGenerator, AlterInferencer,
     AlterIngestor, AlterJunction, AlterParametrizer, AlterPlacement, AlterReingestor, AlterRelay,
     AlterReorderer, AlterSchema, AlterWasmProcessor, AlterWindowProcessor, AlterWireSchema,
-    AvroType, CborType, DomainName, DomainSchedule, DropModel, JsonType, Model, ModelChangeAspect,
-    ModelIndex, ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion, ResourceName,
-    StatePurge, Statement,
+    AvroType, CborType, DomainSchedule, DropModel, JsonType, Model, ModelChangeAspect, ModelIndex,
+    ModelKind, NodeRef, QuiesceLevel, RequestedResourceVersion, ResourceName, StatePurge,
+    Statement,
 };
 use nervix_recovery::Discarded;
 use thiserror::Error;
@@ -28,7 +28,7 @@ use thiserror::Error;
 use crate::registry::{
     domain_state::DomainState,
     graph::ActiveGraph,
-    storage::{ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS, RuntimeChanges},
+    view::{ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS, RuntimeChanges},
 };
 /// One change to a domain's Models.
 ///
@@ -365,9 +365,6 @@ pub(in crate::registry) enum RegistryPersistMutation {
 
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedMutations {
-    pub(in crate::registry) domain: DomainName,
-    pub(in crate::registry) batch_size: usize,
-    pub(in crate::registry) operation_name: String,
     pub(in crate::registry) base_models: ModelIndex,
     pub(in crate::registry) base_graph: ActiveGraph,
     pub(in crate::registry) domain_state: DomainState,
@@ -424,6 +421,15 @@ impl PlannedMutations {
 
     pub(crate) fn base_graph(&self) -> &ActiveGraph {
         &self.base_graph
+    }
+
+    /// The graph that publishing the domain's Models from before the batch gives it again: its base
+    /// graph, or none for a domain the batch started from no Model.
+    pub(crate) fn restored_graph(&self) -> Option<ActiveGraph> {
+        if self.base_models.is_empty() {
+            return None;
+        }
+        Some(self.base_graph.clone())
     }
 
     pub(crate) fn resulting_graph(&self) -> &ActiveGraph {
@@ -541,6 +547,21 @@ impl QuiescePlan {
     pub(crate) fn changed(&self) -> &[ChangedModelImpact] {
         &self.changed
     }
+
+    /// The reorderers whose ordering key the change replaces, by `ALTER REORDERER … SET BY` or by
+    /// an edit of their key schema's fields, each named once: the rows each holds were admitted
+    /// under a key that ends with the change, so they leave in that key's order before it applies.
+    pub(crate) fn ending_orderings(&self) -> Vec<nervix_models::ReordererName> {
+        let mut ending = Vec::new();
+        for change in &self.changed {
+            if change.node.kind == ModelKind::Reorderer
+                && change.state_resets.contains(&StatePurge::ReordererBuffer)
+            {
+                ending.push(nervix_models::ReordererName::from(&change.node.identifier));
+            }
+        }
+        ending
+    }
 }
 
 pub(in crate::registry) fn classify_quiesce(
@@ -558,18 +579,21 @@ pub(in crate::registry) fn classify_quiesce(
             Some(candidate_model) => {
                 let aspects = base_model.change_aspects_against(candidate_model);
                 let mut purges = aspects.state_purges();
-                if deduplicator_key_schema_changed(base, candidate, base_model, candidate_model)
-                    && !purges.contains(&StatePurge::DeduplicatorKeyspace)
+                if let Some(purge) =
+                    key_schema_change_purge(base, candidate, base_model, candidate_model)
+                    && !purges.contains(&purge)
                 {
-                    purges.push(StatePurge::DeduplicatorKeyspace);
+                    purges.push(purge);
                 }
                 if aspects.is_empty() && purges.is_empty() {
                     continue;
                 }
-                let level = if purges.contains(&StatePurge::DeduplicatorKeyspace) {
-                    aspects.quiesce_level().max(QuiesceLevel::EntityPause)
-                } else {
+                // Every purge an aspect declares comes at entity pause or above, and so does the
+                // purge an edit of the key schema's fields adds to a processor that did not change.
+                let level = if purges.is_empty() {
                     aspects.quiesce_level()
+                } else {
+                    aspects.quiesce_level().max(QuiesceLevel::EntityPause)
                 };
                 (level, purges)
             }
@@ -636,18 +660,33 @@ pub(in crate::registry) fn classify_quiesce(
     }
 }
 
-fn deduplicator_key_schema_changed(
+/// The state a processor keeps under its named key that an edit of the key schema's fields
+/// invalidates, when `before` and `after` are one deduplicator or one reorderer whose key schema's
+/// fields differ between `base` and `candidate`.
+fn key_schema_change_purge(
     base: &ModelIndex,
     candidate: &ModelIndex,
     before: &Model,
     after: &Model,
-) -> bool {
-    let (Model::Deduplicator(before), Model::Deduplicator(after)) = (before, after) else {
-        return false;
+) -> Option<StatePurge> {
+    let (before_key, after_key, purge) = match (before, after) {
+        (Model::Deduplicator(before), Model::Deduplicator(after)) => (
+            &before.deduplicate_on,
+            &after.deduplicate_on,
+            StatePurge::DeduplicatorKeyspace,
+        ),
+        (Model::Reorderer(before), Model::Reorderer(after)) => (
+            &before.order_by,
+            &after.order_by,
+            StatePurge::ReordererBuffer,
+        ),
+        _ => return None,
     };
-    base.configured::<nervix_models::CreateSchema>(&before.deduplicate_on.schema)
-        .map(|schema| &schema.fields)
-        != candidate
-            .configured::<nervix_models::CreateSchema>(&after.deduplicate_on.schema)
-            .map(|schema| &schema.fields)
+    let before_fields = base
+        .configured::<nervix_models::CreateSchema>(&before_key.schema)
+        .map(|schema| &schema.fields);
+    let after_fields = candidate
+        .configured::<nervix_models::CreateSchema>(&after_key.schema)
+        .map(|schema| &schema.fields);
+    (before_fields != after_fields).then_some(purge)
 }

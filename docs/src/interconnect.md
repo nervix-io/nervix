@@ -399,7 +399,10 @@ pass after the gate deadline reclaims work whose move could still commit during 
 The same reconciliation ends the handoff holds that another process than the leader's own
 coordinated, as if their coordinator had released them at the barrier's position. Only the leader
 coordinates planned moves, and nothing its predecessors proposed applies after the barrier, so such a
-hold has no move left to commit.
+hold has no move left to commit. A destination refuses a second preparation of a unit while another
+hold over it lasts, so a preparation the leader asks for waits until any hold of another coordinator
+process over the same unit has ended, which this reconciliation brings about, before it takes the
+operations lock the reconciliation needs.
 
 An ownership handoff sends engagement, drain status and release only to the hold's participants:
 the live nodes that run part of the moved unit's boundary, as
@@ -410,14 +413,17 @@ prepared the published runtime revision before the destination activates, so suc
 part in its activation deadline either. Every other planned handoff activates after the
 cluster-wide runtime-revision barrier of the command that moved it.
 Ownership-handoff engagement answers after admission is fenced and its force flush is requested.
-The coordinator then asks every participant at once to answer when its hold drains. Each participant
-observes its retained work and requests more flushes as the work moves. It streams the latest
-pending counts for timeout diagnostics and eventually answers drained. Capture requires that
-coordination identity's freeze, published with the drained answer, and the held gate.
+The coordinator then drains the hold. When the rows of the move can pass between cluster nodes it
+takes two steps, and asks every participant each of them at once: first to answer when its share
+handed on everything it held, and, once all of them have, to answer when its share settled. Otherwise
+it asks for the second step alone. Each participant observes its retained work and requests more
+flushes as the work moves. It streams the latest pending counts for timeout diagnostics and
+eventually answers drained. The answer to the second step publishes the freeze of the hold's
+coordination identity. Capture requires that freeze and the held gate.
 
 The [drain exchange](#drain-exchange) carries these questions with every other drain the
-coordinator asks the participant about. The receiver observes only holds already registered under
-the questions' identities.
+coordinator asks the participant about. Each question names the hold it asks about, and the receiver
+observes only holds already registered under that identity.
 
 A hold of an ingestor also waits until the ingestor's records are finished, wherever they are. While
 a participant's newest counts show outstanding acknowledgements, the coordinator asks each node that
@@ -434,7 +440,9 @@ with the same identities. Engagement retries retain the original identity and co
 use their declared retry interval. A retry observes the existing receiver-owned operation and lease.
 
 A receiver engages an ownership-handoff hold, and answers its drain status, only for the node it sees
-leading. The hold's lease first ends at the engagement's deadline, so a delayed engagement nobody
+leading. An engagement from a node it does not see leading waits: until the receiver sees that node
+lead, until the engagement's deadline, when it is refused, or until its sender resets the stream.
+The hold's lease first ends at the engagement's deadline, so a delayed engagement nobody
 follows up, or one that never drains, ends by itself. The receiver publishes its capture freeze and
 takes the hold up when it observes the drain. From then on it keeps the hold until release. An
 observation racing the deadline either takes the hold up or is refused. A release names the revision
@@ -529,10 +537,10 @@ the node names, cluster name and database directories. During a CA change, a nod
 using a different trust set from its peers will have its new connections refused. After the
 restart, check voters and connectivity from the cluster status before returning it to service.
 
-For a renewal under the same CA, stage the certificate and key together and let the existing
-[credential watcher](#connection-and-credential-lifecycle) load them. If a candidate fails
-validation, the watcher keeps the active bundle and reports the failure. Plan a trust-anchor
-change across all nodes, including any that are offline when the other nodes change.
+For a renewal under the same CA, install the certificate and key together and then send the node
+SIGHUP, which [reloads its files](node-file-reload.md). If the candidate fails
+validation, the node keeps the active bundle and logs the refusal. Plan a trust-anchor change across
+all nodes, including any that are offline when the other nodes change.
 
 ## The Join Contract
 
@@ -646,6 +654,8 @@ commands and snapshots. Its private key travels only over the authenticated inte
 identity observation and backup source metadata use their separate public projections.
 The current fingerprint includes the conditional orphaned model-pause recovery command, its exact
 mutation lease, typed recovery reply and typed mutation-fence and restore-installation conflicts.
+It also covers the typed deferral of a topology observation while an admitted transaction has a
+step left to commit.
 It also covers the node record announcement: the `consensus.announce_node_record` request and the
 Raft command that commit a node's capacity claim, detected properties and tags as one record, and
 the relay acknowledgement stream: its path, the encoded resolutions it carries and the receipts that
@@ -684,6 +694,10 @@ the revision, branch incarnation, tensor shapes and float bits. The interconnect
 bounded frame through the existing snapshot bulk quota; the inferencer codec validates its shape.
 A deduplicator checkpoint records the incarnation of the branch its keys belong to, which the
 deduplicator codec reads, so nodes that exchange one also agree on that shape.
+Checkpoint descriptions, branch catalogs and announcements, fetch requests, replication
+acknowledgements, and Kafka offset stream headers carry the committed owner history with the local
+revision. Receivers compare the pair in that order and reject a fetch or acknowledgement from a
+different history. A larger local number alone cannot make a former owner's copy current.
 The current fingerprint also covers materialized inspection page requests and their typed
 descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
 covers processor state pages whose sections name every one of their bounded bodies, the drain
@@ -701,7 +715,7 @@ Emitter statements exchanged through the control plane use explicit `KEY` expres
 `WIRE_CONTRACT` fingerprint identifies the replicated changes of a domain's schedule, each with
 [what it depends on and the Models and unit records it
 writes](./consensus-storage-and-replication.md#domain-schedule-records), and that archived Model
-layout, including the structured conversion function and its optional written result type, the `parametrizer` Model with a required positive branch maximum, rate-limit clauses on NATS subject, Redis pub/sub and WebSocket connection ingestors, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
+layout, including the structured conversion function and its optional written result type and the optional written result type of each JSON value read, the `parametrizer` Model with a required positive branch maximum, rate-limit clauses on NATS subject, Redis pub/sub and WebSocket connection ingestors, the error arms of each route and emitter with the changes an `ALTER` makes to them, an
 inferencer's required `WORKING MEMORY` policy, a WASM processor's required `MAX TABLE ELEMENTS`, a
 codec's `ISO8601`, `NANOS`, `MICROS`, `MILLIS` and `SECONDS` rules with their rounding words, the
 typed `payload` expression scope, the `list_range` call that selects consecutive list items,
@@ -723,13 +737,13 @@ retry policy's optional `GIVE UP AFTER`, the client emitter description a forwar
 receives with that limit, and the dataflow node status that says whether an emitter's retried
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
-key counts, and the [drain exchange](#drain-exchange)'s questions of every kind, an entity gate's
-drain, a paused domain's with the revision that paused it, each step of a backup cut's, a
-drop's report and the delivery of the records an ingestor's hold waits for, with their readings and
-answers. It also covers the states a forced recovery reports
-it reset, among them those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with
-the `no_replica` cause, in the committed schedule's ownership transitions and in a destination's
-answer to the recovery's preparation. Peers must match it exactly.
+key counts, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
+entity gate's drain with the hold it asks about, a paused domain's with the revision that paused it,
+each step of a backup cut's, a drop's report and the delivery of the records an ingestor's hold
+waits for, with their readings and answers. It also covers the states a forced recovery reports it
+reset, among them those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the
+`no_replica` cause, in the committed schedule's ownership transitions and in a destination's answer
+to the recovery's preparation. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -1194,15 +1208,27 @@ coordination identity. A question either settles, and the node answers it once i
 asked state, or stands, and the node acts on it and announces each new reading until the coordinator
 withdraws it:
 
-- **Entity.** Settles once the node's part of an entity gate's hold drained, as
-  [The Hold Of A Planned Move](./control-plane.md#the-hold-of-a-planned-move) and the gates of
-  model changes use it.
+- **Entity.** One step of the drain of an entity gate's hold, which the question names beside its own
+  identity. The relay step settles once the relays the hold closed handed on every batch they
+  accepted, whatever their readers hold. The hand-on step settles once the node's share of the hold
+  handed on everything it held, whatever its ingestors still wait for and whatever another participant
+  hands on to it later. The settle step settles once the share holds nothing and no acknowledgement of
+  its ingestors is outstanding, and then freezes what a planned move moves. A planned move asks for
+  the steps each phase of its hold needs, the next one once every participant answered, as
+  [Planned Ownership Handoffs](./control-plane.md#planned-ownership-handoffs-and-failover) explains.
+  The gate of a model change asks the settle step alone. A phase of its hold asks the hand-on step
+  before it when rows can pass between the cluster nodes the hold covers, because the next phase
+  relies on what every one of them handed on.
 - **Paused domain.** Stands. The node announces its part of a paused domain: whether an ingestor
   admits, a generator produces, an acknowledgement root is unresolved or an emitter holds a message.
   The coordinator finishes once every node's newest reading shows none of them. The question names
   the runtime revision whose application paused the domain on the coordinator, and the node
   announces nothing until it applied that revision itself, so no reading comes from a state older
-  than the pause.
+  than the pause. It also names the reorderers whose ordering key the change that paused the domain
+  replaces: once the node applied that revision, every branch of theirs it runs releases the rows
+  it holds, in the order of the key that admitted them, and every row that reaches it during the
+  pause at once, so the rows leave while the rest of the domain still carries them on. A node
+  whose domain runs on without the change, as after a drain that ran out, holds its rows again.
 - **Backup cut.** One step of a backup cut's drain: the quiet step stands, the confirming
   force-flush generation and the last look settle.
   [Backup And Restore Architecture](./backup-and-restore-architecture.md#the-quiesced-cut) owns the
@@ -3586,16 +3612,19 @@ connection, or the deadline its caller named passes first, which fails the excha
 [A Quorum Over A Lossy Link](./consensus-storage-and-replication.md#a-quorum-over-a-lossy-link)
 describes what it means for commits.
 
-Interconnect certificate, key, and CA files are watched as one credential bundle. A candidate must
-be complete, valid, and identical in two consecutive reads before it replaces the active bundle, so
-a multi-file update cannot install a mixed generation. Valid means it passes every check startup
-makes, as [Peer Identity And Authentication](#peer-identity-and-authentication) lists them, its own
-chain included, judged once the candidate is read and again at the one point where the transport
-publishes it. An invalid or partially written candidate leaves the current credentials active while
-the watcher continues trying, and the watcher logs each distinct refusal once.
+Interconnect certificate, key, and CA files are one credential bundle, which a node reads again only
+when SIGHUP asks it to [reload its files](node-file-reload.md). The operator
+signals once every file is installed, so a multi-file update cannot install a mixed generation. A
+candidate replaces the active bundle only when it is complete and valid, and only when every other
+file the reload reads passed its check too. Valid means it passes every check startup makes, as
+[Peer Identity And Authentication](#peer-identity-and-authentication) lists them, its own chain
+included, judged once the candidate is read and again at the one point where the transport publishes
+it. An invalid or partially written candidate refuses the whole reload: the current credentials stay
+active, the node logs the refusal, and nothing tries again until the next SIGHUP. A candidate that
+holds the bundle in use changes nothing, and no connection is retired for it.
 
 TLS loading identifies the CA certificate, node certificate, or node private key by kind and keeps
-PEM parsing failures as typed categories. Error reports and watcher logs omit credential file paths
+PEM parsing failures as typed categories. Error reports and reload logs omit credential file paths
 and malformed PEM input bytes.
 
 After a valid replacement, new outbound pools use the new credentials and existing inbound HTTP/2

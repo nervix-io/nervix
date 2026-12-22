@@ -468,27 +468,24 @@ Each runs when an input it reads changes and at the exact instant something it k
 [The Leader's Maintenance](control-plane.md#the-leaders-maintenance), [Archive
 Retention](backup-and-restore-architecture.md#archive-retention) and [Restore Staging
 Maintenance](backup-and-restore-architecture.md#restore-staging-maintenance) describe, so none of
-them works on a node where nothing changes and nothing is due. Two failures whose end nothing
-announces keep a retry of their own, armed only while one is owed. A node that could not synchronize
-its registry with the committed schedule after its leadership changed tries again after
-`--control-plane-leadership-sync-retry`, 250ms by default, or as soon as a new schedule commits. A
-restore staging round is skipped while the executor's `bulk` memory class has no room for its fixed
-working set: it never waits in that class's queue, because a queued charge would hold every other
-bulk charge on the node behind it. Nothing announces that room returned, so the skipped round runs
-again after `--control-plane-restore-staging-memory-retry-interval`, one second by default. [Node
-Memory 07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this setting with it.
+them works on a node where nothing changes and nothing is due. A failure whose end nothing announces
+keeps a retry of its own, armed only while one is owed. A restore staging round is skipped while the
+executor's `bulk` memory class has no room for its fixed working set: it never waits in that class's
+queue, because a queued charge would hold every other bulk charge on the node behind it. Nothing
+announces that room returned, so the skipped round runs again after
+`--control-plane-restore-staging-memory-retry-interval`, one second by default. [Node Memory
+07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this setting with it.
 
 | Capability | Default |
 | --- | --- |
 | Scheduling and application-health rounds | 1s |
 | Retry after a resource fetch or local installation failed | 1s |
-| Registry synchronization retry after a leadership change | 250ms |
 | Runtime-state admission, installation and capability-announcement retry | 500ms |
-| Restore staging retry after bulk memory had no room, and interconnect TLS reload | 1s |
+| Restore staging retry after bulk memory had no room | 1s |
 | Leader's Kafka partition watch | 1s |
 | Inferencer model inspection deadline | 30s |
 | Concurrent transaction recoveries / resource replications | 8 / 4 |
-| Storage key re-check / largest key document / most key document secrets | 10s / 16 MiB / 100,000 |
+| Largest key document / most key document secrets | 16 MiB / 100,000 |
 | Session frame / transfer / string bytes | 4 MiB / 64 MiB / 64 MiB |
 | Session nesting / vector entries | 64 / 262,144 |
 | Per-session outbound queue memory | 128 MiB |
@@ -499,8 +496,7 @@ Memory 07](https://app.clickup.com/t/86bd821tg) removes the bulk pool and this s
 | Producer answer / consumer answer / consumer writer queues | 64 / 64 / 64 |
 
 The `--control-plane-*`, `--session-*`, `--client-link-*`,
-`--authentication-attempts-per-second`, `--interconnect-tls-reload-interval` and
-`--storage-keys-reload-interval`, `--storage-keys-max-document-bytes` and
+`--authentication-attempts-per-second`, `--storage-keys-max-document-bytes` and
 `--storage-keys-max-entries` options expose these capabilities; the generated server reference
 lists each option. [Storage Keys](storage-keys.md#bounds) describes the storage key capabilities. The leader's partition
 topology observer polls a domain's Kafka partition sources every
@@ -1619,11 +1615,11 @@ the physical clock of node 'node-1' is beyond this node's clock-skew-tolerance o
 the cluster already has its largest membership of 316 members
 ```
 
-The trust root follows the credentials a node holds. A credential reload that changes the trust
-anchors republishes the record, and the node's later handshakes carry the new fingerprint. Two
-nodes that hold different anchors cannot open a connection between them: during a rotation that
-has reached some nodes and not others, the connections a reload replaces are refused until both
-ends hold the same anchors. A node that has joined does not stop for it.
+The trust root follows the credentials a node holds. A [file reload](node-file-reload.md) that
+changes the trust anchors republishes the record, and the node's later handshakes carry the new
+fingerprint. Two nodes that hold different anchors cannot open a connection between them: during a
+rotation that has reached some nodes and not others, the connections a reload replaces are refused
+until both ends hold the same anchors. A node that has joined does not stop for it.
 
 `DESCRIBE CLUSTER` lists every live node's published record and marks each timing that differs
 from the leader's, and `nervix_cluster_timing_drift_nodes` counts the nodes whose timings differ.
@@ -1648,6 +1644,15 @@ Each accepts a nonnegative `u64` value; the byte options accept the normal byte 
 `ALTER CLUSTER SET` validates each complete committed label map against the complete proposed
 policy. A reduction that would invalidate a map has no effects. Existing outer command and
 archive limits continue to bound allocation. See [Entity Labels](entity-labels.md).
+
+## Reloading Node Files
+
+A node reads the files its options name, its interconnect credentials, its listener certificates,
+its resolver files and its storage-key source, as it starts and again only when its process
+receives SIGHUP; nothing else starts a reload. A reload checks every file in one round and applies
+the whole set or none of it. [Node File Reload](node-file-reload.md) owns the contract: the options
+that take part, the checks and the apply, the outcomes the node logs, and the checklist for an
+option that adds a file a node reads.
 
 ## Typed Definitions And Defaults
 
@@ -1695,8 +1700,10 @@ The session listener's `--client-session-grpc-server-tls-cert` and `--client-ses
 group, with `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT` and `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY` as their environment variables. They
 have no default and are both required in HTTPS mode; HTTP mode refuses them. Resolution produces
 an HTTP transport or an HTTPS transport carrying both paths. Material is validated and loaded
-once before startup opens listeners; changing it requires a node restart. Console TLS paths have
-the same startup lifetime. TLS algorithm policy remains separate from these node-specific files.
+before startup opens listeners, and read again only when SIGHUP asks the node to [reload its
+files](node-file-reload.md), which presents a renewed pair to every later handshake without a
+restart. Console TLS paths follow the same lifetime. TLS algorithm policy remains separate from
+these node-specific files.
 
 The edge converts each group once, and the application carries the result: a `NodeIdentity` and a
 `NodeSettings` holding every group. The shutdown coordinator is derived from the shutdown timeout
@@ -1743,8 +1750,8 @@ describes, defaults included.
 | `--control-plane-*` | node capability | local maintenance and recovery |
 | `--session-*` | node capability | session verification, queues and observations |
 | `--client-link-*` | node capability | producer and consumer forwarding |
-| `--authentication-attempts-per-second`, `--interconnect-tls-reload-interval` | node capability | authentication pacing and local TLS material refresh |
-| `--storage-keys-reload-interval`, `--storage-keys-max-document-bytes`, `--storage-keys-max-entries` | node capability | [storage key](storage-keys.md) re-checks and document bounds |
+| `--authentication-attempts-per-second` | node capability | authentication pacing |
+| `--storage-keys-max-document-bytes`, `--storage-keys-max-entries` | node capability | [storage key](storage-keys.md) document bounds |
 
 Cluster-parameter options are optional seeds for the first bootstrap. An explicit command-line
 or environment value, including a value equal to the default, refuses the start of every node that

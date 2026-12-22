@@ -35,7 +35,7 @@ use super::{
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
     snapshot_staging::SnapshotStaging,
-    vm_compile::compile_named_key_projection,
+    vm_compile::{KeyProjectionKind, compile_named_key_projection},
 };
 
 #[derive(Debug)]
@@ -484,10 +484,17 @@ pub(super) fn compile_deduplicator_key_program(
             },
         ));
     }
-    let compiled = compile_named_key_projection(processor, key, input_schema, udfs, vm_settings)
-        .change_context_lazy(|| ProcessorCompileError::DeduplicatorKeyProgram {
-            processor: processor.clone(),
-        })?;
+    let compiled = compile_named_key_projection(
+        KeyProjectionKind::Deduplicator,
+        processor,
+        key,
+        input_schema,
+        udfs,
+        vm_settings,
+    )
+    .change_context_lazy(|| ProcessorCompileError::DeduplicatorKeyProgram {
+        processor: processor.clone(),
+    })?;
     Ok(CompiledDeduplicatorKeyProgram {
         key_column_offset: 0,
         key_count: key.schema.fields.len(),
@@ -636,6 +643,7 @@ impl ReplicatedDeduplicatorState {
         published: &Generation<PublishedKeys>,
     ) -> Result<PersistedRuntimeStateEntry, Report<RuntimePersistenceError>> {
         Ok(PersistedRuntimeStateEntry {
+            lineage: self.placement.checkpoint_lineage.current(),
             lsm: published.revision,
             payload: encode_deduplicator_snapshot(&published.value)?,
         })
@@ -659,7 +667,7 @@ impl BranchSnapshotCodec for DeduplicatorSnapshotCodec {
             return Ok(None);
         };
         store
-            .persist_latest_snapshot(&state.placement, snapshot.lsm, &snapshot.payload)
+            .persist_captured_snapshot(&state.placement, &snapshot)
             .change_context(RuntimeStateOperationError::Persistence)?;
         Ok(Some(snapshot.lsm))
     }
@@ -1055,6 +1063,7 @@ mod tests {
     /// published in it.
     fn state_of(branch_key: Option<BranchKey>) -> Arc<ReplicatedDeduplicatorState> {
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("test").assured("the domain name is well formed"),
             state: RuntimeState::Deduplicator {
                 schema: SchemaFingerprint::from_digest([7; 32]),

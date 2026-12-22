@@ -56,6 +56,7 @@ impl StagedCheckpoint {
 
     fn placement(self) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse(DOMAINS[self.domain]).assured("the test domain is valid"),
             kind: ModelKind::Ingestor,
             identifier: ModelName::parse(ENTITIES[self.entity]).assured("the test entity is valid"),
@@ -129,6 +130,7 @@ impl History {
             &authority(checkpoint.generation),
             &checkpoint.placement(),
             CheckpointMetadata {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 1,
                 length,
                 digest,

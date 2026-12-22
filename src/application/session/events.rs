@@ -44,6 +44,7 @@ use tracing::{debug, warn};
 use super::{SessionShared, SessionTransport};
 use crate::{
     application::{observation::dataflow_metric_target, session_service::SessionServiceImpl},
+    registry::RegistryView,
     runtime::RuntimeEvent,
 };
 
@@ -243,7 +244,12 @@ impl SessionShared {
         let Some(domain) = selected else {
             return true;
         };
-        let summary = self.service.cluster_observation().await;
+        // A node that has not installed an admitted revision yet has no graph to summarize or
+        // show, and sends neither until a later tick finds one.
+        let Some(view) = self.service.inner.runtime_admission.registry_view() else {
+            return true;
+        };
+        let summary = self.service.cluster_observation(&view).await;
         match summary.encode(self.limits()) {
             Ok(frame) => {
                 if !self.send_event(frame).await {
@@ -254,7 +260,10 @@ impl SessionShared {
                 warn!(error = %format_args!("{error:#}"), "a cluster summary does not fit a session frame")
             }
         }
-        let snapshot = self.service.domain_snapshot(&domain, *self.limits()).await;
+        let snapshot = self
+            .service
+            .domain_snapshot(&view, &domain, *self.limits())
+            .await;
         match snapshot {
             Some(frame) => self.send_event(frame).await,
             None => true,
@@ -336,7 +345,7 @@ impl SessionServiceImpl {
         infos
     }
 
-    async fn cluster_observation(&self) -> ClusterObserved {
+    async fn cluster_observation(&self, view: &RegistryView) -> ClusterObserved {
         let domains = self.inner.consensus.current_domains().await;
         let mut running_domains = 0_u64;
         for state in domains.values() {
@@ -348,7 +357,7 @@ impl SessionServiceImpl {
         }
         let mut graph_nodes = 0_u64;
         let mut relays = 0_u64;
-        for (_, graph) in self.inner.registry.active_graphs() {
+        for (_, graph) in view.active_graphs() {
             let counts = graph.dataflow_graph_counts();
             let nodes: u64 = counts.nodes.arch_into();
             let graph_relays: u64 = counts.relays.arch_into();
@@ -372,12 +381,13 @@ impl SessionServiceImpl {
     /// prepared or does not fit a frame.
     async fn domain_snapshot(
         &self,
+        view: &RegistryView,
         domain: &DomainName,
         limits: SessionLimits,
     ) -> Option<EncodedFrame<ServerFrame>> {
         self.inner.consensus.current_domain(domain).await?;
-        let graph = self.domain_graph(domain).await;
-        let entities = self.domain_entities(domain).await;
+        let graph = self.domain_graph(view, domain).await;
+        let entities = self.domain_entities(view, domain).await;
         let executor = self.inner.runtime.executor();
         let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64();
         let reservation = match executor.reserve(MemoryClass::Bulk, chunk_bytes).await {
@@ -416,8 +426,8 @@ impl SessionServiceImpl {
 
     /// The live graph of one domain, with the runtime statistics and node health a snapshot
     /// shows. A domain without an active graph is an empty graph.
-    async fn domain_graph(&self, domain: &DomainName) -> DataflowGraph {
-        let mut graph = match self.inner.registry.active_graph(domain) {
+    async fn domain_graph(&self, view: &RegistryView, domain: &DomainName) -> DataflowGraph {
+        let mut graph = match view.active_graph(domain) {
             Some(active) => active.to_dataflow_graph(domain.as_str()),
             None => DataflowGraph::new(domain.as_str()),
         };
@@ -460,9 +470,9 @@ impl SessionServiceImpl {
     }
 
     /// The models and resources one domain declares, models first.
-    async fn domain_entities(&self, domain: &DomainName) -> Vec<DomainEntity> {
+    async fn domain_entities(&self, view: &RegistryView, domain: &DomainName) -> Vec<DomainEntity> {
         let mut entities = Vec::new();
-        for node in self.inner.registry.active_domain_entities(domain) {
+        for node in view.active_domain_entities(domain) {
             entities.push(DomainEntity::Model(node));
         }
         let resources = self.inner.consensus.current_resources().await;

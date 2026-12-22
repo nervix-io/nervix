@@ -203,9 +203,10 @@ Feature: Duration values
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO first_waits INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SCHEMA wait_order ( wait DURATION );
       CREATE REORDERER order_by_wait FROM timed_requests
         COLLECT FOR 2s MAX BATCH SIZE 1MiB
-        BY input.wait
+        BY SCHEMA wait_order INHERIT wait
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO ordered_waits INHERIT ALL FLUSH IMMEDIATE;

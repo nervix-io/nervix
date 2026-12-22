@@ -340,6 +340,16 @@ stream admission is observed by the gauge, without claiming a decision was commi
 provides and how its checks went, with fixed label sets and no key name.
 [Storage Keys](storage-keys.md#what-a-node-reports) owns their meaning.
 
+## Node File Reloads
+
+A node file reload has no metric of its own. Each attempt's outcome is a line of the node's log, and
+what a node uses is read from the node, as [Verifying What A Node
+Uses](node-file-reload.md#verifying-what-a-node-uses) describes. Its effects show in the families of
+what it changed: the storage key metrics above, and
+`nervix_interconnect_connections_established_total`, which counts the connections a node dials
+again, and its peers dial to it, after it applied renewed interconnect credentials. A reload that
+found no change dials nothing.
+
 ## Client Ingestors
 
 The six client-ingestor families describe the node that executes the ingestor and use `domain` and
@@ -561,9 +571,8 @@ Control-plane configuration:
 
 - `nervix_control_plane_cadence_seconds{operation="..."}` is a gauge of the scraped node's
   configured reconcile cadence or failure retry delay. Its fixed `operation` values are
-  `scheduling`, `health`, `leadership_sync_retry`, `runtime_state_retry` and
-  `restore_staging_memory_retry`. The default values are respectively 1, 1, 0.25, 0.5 and 1
-  seconds. Membership reconciliation, resource replication, leader maintenance, archive retention
+  `scheduling`, `health`, `runtime_state_retry` and `restore_staging_memory_retry`. The default
+  values are respectively 1, 1, 0.5 and 1 seconds. Membership reconciliation, resource replication, leader maintenance, archive retention
   and restore staging maintenance follow changes and due instants. When an operation has a failure
   retry delay, it arms that delay only while a retry is owed. Resource replication has a separate
   setting for its retry delay.
@@ -573,7 +582,7 @@ Control-plane configuration:
   lists the options and the matching incarnation claim in `DESCRIBE CLUSTER`.
 - `nervix_control_plane_maintenance_passes_total{loop="..."}` counts the passes each of the scraped
   node's control-plane maintenance loops ran since it started. Its fixed `loop` values are `leader`
-  (leadership, registry synchronization, resumption, recovery and expiry), `membership`,
+  (leadership, resumption, recovery and expiry), `membership`,
   `archive_retention` and `restore_staging`. A loop runs a pass only when an event changed what
   it would do or something it keeps became due. Once an idle node has settled, the counts stay
   steady.

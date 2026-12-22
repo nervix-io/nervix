@@ -55,7 +55,7 @@ Options:
   --partition-seconds N  Minimum verified partition window, 20..600 (default: ${partition_seconds}).
   --isolation-seconds N  former-owner-restart window in which the restarted former owner stays
                          isolated before startup admission, 20..600 (default: ${isolation_seconds}).
-  --fault FAULT          stateful fault: none, owner-crash, owner-pause, owner-partition or
+  --fault FAULT          stateful fault: none, owner-crash, owner-restart-then-crash, owner-pause, owner-partition or
                          cluster-restart; endpoints and lifetimes fault: none, owner-crash,
                          owner-partition or cluster-restart; repartition fault: none,
                          holder-crash, claimant-crash, or leader-crash with --growth
@@ -150,10 +150,19 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures source-replay source-unread'
     [window-terminal]='window-results negative-acknowledgements emitter-failures'
     [returning-branch]='window-results returning-row-lost'
+    [relocated-chain]='chain-readings-lost direct-readings-lost moves-refused chain-results
+        direct-results negative-acknowledgements emitter-failures'
     [observed-handoff]='change-reported-failed records-stalled duplicate-records missing-records
         changed-records unexpected-records'
+    [paused-endpoint]='statement-refused refused-not-found refused-unavailable unanswered-posts
+        unexpected-answers duplicate-records missing-records changed-records unexpected-records'
     [inferencer-errors]='inferencer-scores inferencer-audit inferencer-error-duplicates
         inferencer-error-records negative-acknowledgements emitter-failures'
+    [credential-renewal]='reload-outcome-missing reload-outcome-repeated unchanged-reload-changed
+        renewal-presented-early renewal-not-applied renewal-not-presented refused-reload-not-reported
+        refusal-changed-certificate output-stalled node-restarted cluster-not-whole ownership-moved
+        leadership-changed duplicate-records missing-records changed-records unexpected-records
+        negative-acknowledgements emitter-failures error-events'
 )
 
 # Prints the symptoms the verdict of SCENARIO can name, one per line, or nothing.
@@ -282,14 +291,16 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == window-result || "${scenario}" == inferencer-errors ]]; then
                 record_count=180
                 overall_timeout=600
-            elif [[ "${scenario}" == window-terminal ]]; then
+            elif [[ "${scenario}" == window-terminal || "${scenario}" == relocated-chain ]]; then
                 record_count=180
                 overall_timeout=1800
-            elif [[ "${scenario}" == returning-branch || "${scenario}" == observed-handoff ]]; then
+            elif [[ "${scenario}" == returning-branch || "${scenario}" == observed-handoff \
+                || "${scenario}" == paused-endpoint ]]; then
                 record_count=180
                 overall_timeout=1200
             elif [[ "${scenario}" == capability-roll || "${scenario}" == parameter-return \
-                || "${scenario}" == parameter-live || "${scenario}" == prerequisite-refusal ]]; then
+                || "${scenario}" == parameter-live || "${scenario}" == prerequisite-refusal \
+                || "${scenario}" == credential-renewal ]]; then
                 record_count=1000
                 overall_timeout=1800
             fi
@@ -585,8 +596,8 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | acknowledgements | inferencer-errors) ;;
-    capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition) ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | relocated-chain | paused-endpoint | acknowledgements | inferencer-errors) ;;
+    capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | credential-renewal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
 # The node-settings scenarios start every node through node-launch.sh, which applies the settings
@@ -668,8 +679,8 @@ case "${repartition_state_replicas}" in
 esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | acknowledgements | inferencer-errors) recovery_scenario=true ;;
-    repartition) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | relocated-chain | paused-endpoint | acknowledgements | inferencer-errors) recovery_scenario=true ;;
+    repartition | credential-renewal) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -696,19 +707,22 @@ case "${scenario}" in
     restore-fault) restore_guest_bytes=$((2 * 1024 * 1024)) ;;
     restore-volume) restore_guest_bytes=$((40 * 1024 * 1024)) ;;
 esac
-# Every scenario that injects a fault drives Pumba through the local Docker daemon.
+# Every scenario that injects a fault drives Pumba through the local Docker daemon. A credential
+# renewal only signals its nodes, through Docker itself.
 uses_pumba=true
 case "${scenario}" in
-    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | alteration-handover | key-failures | correlator-comparison | window-result | parameter-live | acknowledgements | inferencer-errors) uses_pumba=false ;;
+    baseline | backup | backup-cycles | restore-fresh-cluster | restore-volume | alteration-handover | key-failures | correlator-comparison | window-result | paused-endpoint | parameter-live | acknowledgements | inferencer-errors | credential-renewal) uses_pumba=false ;;
 esac
-if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${node_count}" != 3 ]]; then
+if [[ "${scenario}" != baseline && "${scenario}" != backup && "${scenario}" != backup-cycles && "${scenario}" != rolling-restart && "${scenario}" != leader-crash && "${scenario}" != cluster-restart && "${scenario}" != stateful && "${scenario}" != endpoints && "${scenario}" != binding-endpoints && "${scenario}" != lifetimes && "${scenario}" != domain-time && "${scenario}" != alteration-handover && "${scenario}" != correlator-comparison && "${scenario}" != returning-branch && "${scenario}" != paused-endpoint && "${node_count}" != 3 ]]; then
     setup_error "${scenario} requires --nodes 3"
 fi
 case "${scenario}" in
     stateful)
         case "${fault}" in
+            owner-restart-then-crash)
+                [[ "${node_count}" == 3 ]] || setup_error 'owner-restart-then-crash requires three nodes' ;;
             none | owner-crash | owner-pause | owner-partition | cluster-restart) ;;
-            *) setup_error "--fault for stateful must be none, owner-crash, owner-pause, owner-partition or cluster-restart, not ${fault}" ;;
+            *) setup_error "--fault for stateful must be none, owner-crash, owner-restart-then-crash, owner-pause, owner-partition or cluster-restart, not ${fault}" ;;
         esac
         ;;
     repartition)
@@ -798,6 +812,9 @@ if [[ "${scenario}" == restore-volume && "${outage_option_set}" == true ]]; then
 fi
 if [[ "${node_settings_scenario}" == true && "${outage_option_set}" == true ]]; then
     setup_error "${scenario} holds each node down until its own conditions; --outage-seconds is for crash and cluster-restart scenarios"
+fi
+if [[ "${scenario}" == credential-renewal && "${outage_option_set}" == true ]]; then
+    setup_error 'credential-renewal stops no node; --outage-seconds is for crash and cluster-restart scenarios'
 fi
 if [[ "${scenario}" == restore-fault && "${fault}" == leader-partition && "${outage_option_set}" == true ]]; then
     setup_error 'leader-partition holds its isolation until the restore ends; --outage-seconds is for the crash faults'
@@ -1013,7 +1030,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | relocated-chain | paused-endpoint | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1298,6 +1315,8 @@ if [[ "${scenario}" == stateful || "${scenario}" == repartition ]]; then
     compose_args+=(--profile stateful)
 elif [[ "${scenario}" == endpoints ]]; then
     compose_args+=(--profile endpoints)
+elif [[ "${scenario}" == paused-endpoint ]]; then
+    compose_args+=(--profile paused-endpoint)
 elif [[ "${scenario}" == binding-endpoints ]]; then
     compose_args+=(--profile binding)
 elif [[ "${scenario}" == lifetimes ]]; then
@@ -1308,6 +1327,10 @@ elif [[ "${scenario}" == domain-time ]]; then
     compose_args+=(--profile paced)
 elif [[ "${scenario}" == alteration-handover || "${scenario}" == key-failures || "${scenario}" == correlator-comparison ]]; then
     compose_args+=(--profile events)
+elif [[ "${scenario}" == credential-renewal ]]; then
+    # The error-event observers and the helper that probes the certificate each interconnect
+    # listener presents.
+    compose_args+=(--profile events --profile credential-renewal)
 fi
 if [[ "${node_settings_scenario}" == true ]]; then
     compose_args+=(--file "${script_dir}/compose.node-settings.yaml")
@@ -1689,6 +1712,10 @@ finish() {
         kill "${cluster_restart_sampler_pid}" 2>/dev/null
         wait "${cluster_restart_sampler_pid}" 2>/dev/null
     fi
+    if [[ -n "${relocated_chain_trickle_pid:-}" ]]; then
+        kill "${relocated_chain_trickle_pid}" 2>/dev/null
+        wait "${relocated_chain_trickle_pid}" 2>/dev/null
+    fi
     if declare -F outward_tls_stop_commit >/dev/null; then
         outward_tls_stop_commit
     fi
@@ -1714,7 +1741,7 @@ finish() {
         done < <(docker container ls --quiet --filter "label=io.nervix.chaos.run=${run_id}" \
             --filter label=io.nervix.chaos.role=node 2>/dev/null)
     fi
-    if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff ]]; then
+    if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain ]]; then
         local heal_prefix=network
         if [[ "${scenario}" == partition-recovery ]]; then
             heal_prefix=partition
@@ -1909,7 +1936,7 @@ finish() {
             fi
         elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison \
             || "${scenario}" == window-result || "${scenario}" == window-terminal || "${scenario}" == returning-branch \
-            || "${scenario}" == inferencer-errors ]]; then
+            || "${scenario}" == relocated-chain || "${scenario}" == paused-endpoint || "${scenario}" == inferencer-errors ]]; then
             # These runs take no option beyond their records and what an alteration replaces;
             # window-terminal's restart is part of the scenario. An expected failure is part of their
             # reproduction.
@@ -1942,9 +1969,10 @@ finish() {
             if [[ "${outage_option_set}" == true ]]; then
                 reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
             fi
-        elif [[ "${scenario}" == graceful-stop || "${scenario}" == key-failures || "${scenario}" == observed-handoff ]]; then
-            # A graceful stop, the key failures and an observed handoff run only on three nodes, and
-            # an expected failure is part of their run.
+        elif [[ "${scenario}" == graceful-stop || "${scenario}" == key-failures || "${scenario}" == observed-handoff \
+            || "${scenario}" == credential-renewal ]]; then
+            # A graceful stop, the key failures, an observed handoff and a credential renewal run only
+            # on three nodes, and an expected failure is part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -2093,8 +2121,8 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful repartition endpoints lifetimes domain-time mixed graceful-stop \
-                alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch observed-handoff inferencer-errors capability-roll parameter-return \
-                parameter-live prerequisite-refusal; do
+                alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch observed-handoff relocated-chain paused-endpoint inferencer-errors capability-roll parameter-return \
+                parameter-live prerequisite-refusal credential-renewal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
                     evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
@@ -2102,6 +2130,13 @@ finish() {
                     \( -name '*.json' -o -name '*.ndjson' -o -name 'pumba*.txt' -o -name '*.log' \) \
                     -size +0c 2>/dev/null | sort)
             done
+            # A credential renewal's steps: each step's record, signal, logs and probe documents.
+            if [[ -d "${artifact_dir}/credential-renewal/steps" ]]; then
+                while IFS= read -r evidence_path; do
+                    evidence_paths+=("${evidence_path#"${artifact_dir}/"}")
+                done < <(find "${artifact_dir}/credential-renewal/steps" -mindepth 2 -maxdepth 2 -type f \
+                    \( -name '*.json' -o -name '*.ndjson' -o -name '*.log' \) -size +0c 2>/dev/null | sort)
+            fi
         fi
         if [[ "${scenario}" == degraded-links ]]; then
             for evidence_path in results/degraded-progress.json results/degraded-links.json \
@@ -2335,10 +2370,15 @@ select_run_network() {
         --arg three "${CHAOS_NODE_3_ADDRESS}"
 }
 
+# Issues NODE_ID a key and a certificate from the run's authority that name HOSTNAME and the node's
+# nervix://cluster/CLUSTER/node/NODE_ID identity, appending OpenSSL's output to DIAGNOSTICS. The key,
+# request, extension and certificate are STEM-key.pem, STEM.csr, STEM.ext and STEM.pem in the run's
+# TLS directory, STEM being NODE_ID unless a fifth argument names another, as a renewal of the same
+# identity does.
 issue_interconnect_certificate() {
-    local cluster="$1" node_id="$2" hostname="$3" diagnostics="$4"
+    local cluster="$1" node_id="$2" hostname="$3" diagnostics="$4" stem="${5:-$2}"
     local tls_dir="${artifact_dir}/tls"
-    local extension="${tls_dir}/${node_id}.ext"
+    local extension="${tls_dir}/${stem}.ext"
     cat >"${extension}" <<EOF
 basicConstraints=critical,CA:FALSE
 keyUsage=critical,${interconnect_leaf_key_usage}
@@ -2347,15 +2387,15 @@ subjectAltName=DNS:${hostname},URI:nervix://cluster/${cluster}/node/${node_id}
 EOF
     run_bounded 30 openssl req -newkey "${interconnect_key_algorithm}" "${interconnect_digest_args[@]}" -nodes \
         -subj "/CN=${hostname}" \
-        -keyout "${tls_dir}/${node_id}-key.pem" \
-        -out "${tls_dir}/${node_id}.csr" >>"${diagnostics}" 2>&1
+        -keyout "${tls_dir}/${stem}-key.pem" \
+        -out "${tls_dir}/${stem}.csr" >>"${diagnostics}" 2>&1
     run_bounded 30 openssl x509 -req "${interconnect_digest_args[@]}" -days 2 \
-        -in "${tls_dir}/${node_id}.csr" \
+        -in "${tls_dir}/${stem}.csr" \
         -CA "${tls_dir}/ca.pem" \
         -CAkey "${tls_dir}/ca-key.pem" \
         -CAcreateserial \
         -extfile "${extension}" \
-        -out "${tls_dir}/${node_id}.pem" >>"${diagnostics}" 2>&1
+        -out "${tls_dir}/${stem}.pem" >>"${diagnostics}" 2>&1
 }
 
 generate_tls() {
@@ -2595,7 +2635,9 @@ if [[ "${uses_pumba}" == true ]]; then
     resolve_tool_image pumba "${CHAOS_PUMBA_IMAGE}"
     pumba_image_id="${tool_image_ids[pumba]}"
 fi
-if [[ "${scenario}" == endpoints || ( "${scenario}" == leader-crash && "${node_count}" == "3" ) ]]; then
+if [[ "${scenario}" == endpoints || "${scenario}" == paused-endpoint \
+    || ( "${scenario}" == leader-crash && "${node_count}" == "3" ) \
+    || "${scenario}" == credential-renewal ]]; then
     resolve_tool_image python "${CHAOS_PYTHON_IMAGE}"
 fi
 if [[ -n "${binding_image_ref}" ]]; then
@@ -2606,7 +2648,7 @@ fi
 if [[ "${scenario}" == lifetimes ]]; then
     resolve_tool_image postgres "${CHAOS_POSTGRES_IMAGE}"
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain ]]; then
     resolve_tool_image nettools "${CHAOS_NETTOOLS_IMAGE}"
 fi
 # A recorded tool image is the one its recorded image ID names in a store of the recording kind, or
@@ -2687,7 +2729,7 @@ if [[ "${uses_pumba}" == true ]]; then
     elif [[ "${scenario}" == pause-resume || "${fault}" == *-pause ]]; then
         pumba_preflight=(pause --duration 1s impossible-chaos-preflight-target)
     elif [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${fault}" == *-partition \
-        || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff ]]; then
+        || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain ]]; then
         pumba_preflight=(netem --duration 1s --target 192.0.2.1 loss --percent 100 impossible-chaos-preflight-target)
     fi
     run_bounded 30 docker run --rm \
@@ -2697,7 +2739,7 @@ if [[ "${uses_pumba}" == true ]]; then
         >"${artifact_dir}/diagnostics/pumba-docker-preflight.txt" 2>&1 \
         || setup_error 'Pumba cannot access the selected Docker daemon'
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain ]]; then
     # Pumba's netem and iptables faults must take effect on this worker's kernel and heal on SIGTERM.
     network_preflight_status=0
     run_bounded 120 "${script_dir}/network-faults.sh" preflight --run-id "${run_id}" \
@@ -2898,7 +2940,7 @@ elif [[ "${scenario}" == alteration-handover ]]; then
         scenario_topics+=(chaos_alter_failures)
     fi
 elif [[ "${scenario}" == key-failures ]]; then
-    scenario_topics=(chaos_keys_acked_input chaos_keys_unacked_input chaos_keys_output)
+    scenario_topics=(chaos_keys_acked_input chaos_keys_unacked_input chaos_keys_output chaos_keys_ordered_output)
 elif [[ "${scenario}" == correlator-comparison ]]; then
     scenario_topics=(chaos_correlate_orders_input chaos_correlate_unacked_orders_input chaos_correlate_payments_input
         chaos_correlate_output)
@@ -2909,10 +2951,15 @@ elif [[ "${scenario}" == window-terminal ]]; then
     scenario_topics=(chaos_terminal_ack_input chaos_terminal_no_ack_input chaos_terminal_totals)
 elif [[ "${scenario}" == returning-branch ]]; then
     scenario_topics=(chaos_returning_input chaos_returning_totals)
+elif [[ "${scenario}" == relocated-chain ]]; then
+    scenario_topics=(chaos_chain_ack_input chaos_chain_no_ack_input chaos_chain_direct_input
+        chaos_chain_totals chaos_direct_totals)
 elif [[ "${scenario}" == observed-handoff ]]; then
     # The reader runs one instance for each partition of its topic.
     scenario_topics=(chaos_observed_input chaos_observed_output chaos_observed_copy)
     scenario_topic_partitions[chaos_observed_input]=32
+elif [[ "${scenario}" == paused-endpoint ]]; then
+    scenario_topics=(chaos_paused_output)
 elif [[ "${scenario}" == acknowledgements ]]; then
     scenario_topics=(chaos_ack_healthy_input chaos_ack_oversized_input chaos_ack_output)
 elif [[ "${scenario}" == inferencer-errors ]]; then
@@ -3304,6 +3351,12 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=stateful-scenario.sh
         source "${script_dir}/stateful-scenario.sh"
         run_stateful
+        if [[ "${fault}" == owner-restart-then-crash ]]; then
+            # This focused fault judges its own Kafka input, replicated branch state and output.
+            # The generic tail below reads chaos_input, which this fault does not produce.
+            current_phase="complete"
+            exit 0
+        fi
     elif [[ "${scenario}" == repartition ]]; then
         # shellcheck source=repartition-scenario.sh
         source "${script_dir}/repartition-scenario.sh"
@@ -3354,10 +3407,18 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=returning-branch-scenario.sh
         source "${script_dir}/returning-branch-scenario.sh"
         run_returning_branch
+    elif [[ "${scenario}" == relocated-chain ]]; then
+        # shellcheck source=relocated-chain-scenario.sh
+        source "${script_dir}/relocated-chain-scenario.sh"
+        run_relocated_chain
     elif [[ "${scenario}" == observed-handoff ]]; then
         # shellcheck source=observed-handoff-scenario.sh
         source "${script_dir}/observed-handoff-scenario.sh"
         run_observed_handoff
+    elif [[ "${scenario}" == paused-endpoint ]]; then
+        # shellcheck source=paused-endpoint-scenario.sh
+        source "${script_dir}/paused-endpoint-scenario.sh"
+        run_paused_endpoint
     elif [[ "${scenario}" == acknowledgements ]]; then
         # shellcheck source=acknowledgements-scenario.sh
         source "${script_dir}/acknowledgements-scenario.sh"
@@ -3370,6 +3431,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=node-settings-scenario.sh
         source "${script_dir}/node-settings-scenario.sh"
         run_node_settings
+    elif [[ "${scenario}" == credential-renewal ]]; then
+        # shellcheck source=credential-renewal-scenario.sh
+        source "${script_dir}/credential-renewal-scenario.sh"
+        run_credential_renewal
     elif [[ "${scenario}" == mixed-instability ]]; then
         # shellcheck source=mixed-scenario.sh
         source "${script_dir}/mixed-scenario.sh"
@@ -3474,20 +3539,27 @@ observed_count="$(wc -l <"${artifact_dir}/traffic/observed-output.ndjson")"
 phase "external ledger verification"
 ledger_args=()
 # The graceful stop, alteration handover, key failures, correlator comparison, inferencer errors,
-# window result and observed handoff scenarios use their own domains, so their baseline paths keep a
-# strict ledger. The
+# window result, observed handoff and paused endpoint scenarios use their own domains, so their
+# baseline paths keep a strict ledger. The
 # node-settings scenarios crash no node. Their graceful stops or parameter changes retain
-# every accepted payload, so their ledger is strict too.
+# every accepted payload, so their ledger is strict too, as is a credential renewal's, which only
+# retires connections.
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != alteration-handover && "${scenario}" != key-failures \
         && "${scenario}" != correlator-comparison && "${scenario}" != window-result \
-        && "${scenario}" != inferencer-errors && "${scenario}" != observed-handoff && "${node_settings_scenario}" != true ]]; then
+        && "${scenario}" != inferencer-errors && "${scenario}" != observed-handoff \
+        && "${scenario}" != paused-endpoint && "${node_settings_scenario}" != true \
+        && "${scenario}" != credential-renewal ]]; then
     ledger_args+=(--allow-replay-duplicates)
 fi
 # A live parameter change also takes the strict verdict of the baseline path, with the counters and
 # error events of its window as inputs, and records every symptom as a finding first.
 if [[ "${scenario}" == parameter-live ]]; then
     parameter_live_delivery_verdict
+fi
+# So does a credential renewal, whose verdict, and the symptoms it names, join the strict verdict's.
+if [[ "${scenario}" == credential-renewal ]]; then
+    credential_renewal_delivery_verdict
 fi
 "${script_dir}/verify-ledger.sh" \
     "${artifact_dir}/traffic/accepted-input.ndjson" \

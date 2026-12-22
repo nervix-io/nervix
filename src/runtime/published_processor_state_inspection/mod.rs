@@ -49,7 +49,8 @@ use super::{
     published_generation::Generation,
     state_memory::{StateMemoryMeasure, slots as state_slots},
     state_table_filter::{
-        STATE_TABLE_FILTER_CHUNK_ROWS, project_runtime_rows_column, typed_array_from_arrow,
+        ChunkColumns, STATE_TABLE_FILTER_CHUNK_ROWS, project_runtime_rows_column,
+        typed_array_from_arrow,
     },
     window_state::{
         AdmittedWindowSnapshot, WindowAccumulatorSnapshot, WindowProcessorStateSnapshot,

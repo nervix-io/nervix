@@ -249,9 +249,9 @@ struct SharedParts<'a> {
     materialized_state: &'a [MaterializedStateDependency],
 }
 
-/// The ordered key expressions and holding time of a keyed processor Model.
+/// The named key and holding time of a keyed processor Model.
 struct KeyedParts<'a> {
-    expressions: &'a [Expression],
+    key: &'a nervix_models::ProcessorKey,
     max_time: &'a str,
 }
 
@@ -276,8 +276,28 @@ fn keyed_draft(
     let mut draft = shared_draft(family, parts);
     let keyed = draft
         .keyed_mut()
-        .assured("a deduplicator or reorderer draft holds its ordered keys");
-    keyed.expressions = keys.expressions.iter().map(expression).collect();
+        .assured("a deduplicator or reorderer draft holds its named key");
+    let key = keys.key;
+    keyed.schema = Some(SelectedReference::chosen(key.schema.clone()));
+    if let Some(inherit) = &key.inherit {
+        let fragment = nervix_models::ProcessorKey {
+            schema: key.schema.clone(),
+            inherit: Some(inherit.clone()),
+            assignments: Vec::new(),
+        }
+        .to_canonical_plexus()
+        .assured("the inherited fields render");
+        let schema = nervix_models::NamePosition::Bare.spell(key.schema.as_str());
+        keyed.inherit = fragment
+            .strip_prefix(&format!("SCHEMA {schema} INHERIT "))
+            .assured("the fragment is a schema and its inheritance clause")
+            .into();
+    }
+    keyed.expressions = key
+        .assignments
+        .iter()
+        .map(|assignment| format!("{} = {}", assignment.target, expression(&assignment.value)))
+        .collect();
     keyed.max_time = keys.max_time.to_string();
     draft
 }
@@ -541,49 +561,23 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 materialized_state: &value.materialized_state,
             },
         ),
-        Model::Deduplicator(value) => {
-            let mut draft = shared_draft(
-                ProcessorFamily::Deduplicator,
-                SharedParts {
-                    name: value.name.to_string(),
-                    from: &value.from,
-                    output_routes: &value.output_routes,
-                    error_arms: &value.error_arms,
-                    parametrized_by: Some(&value.parametrized_by),
-                    mode: value.mode,
-                    filter_where: &value.filter_where,
-                    materialized_state: &value.materialized_state,
-                },
-            );
-            let keyed = draft
-                .keyed_mut()
-                .assured("the deduplicator has a key draft");
-            let key = &value.deduplicate_on;
-            keyed.schema = Some(SelectedReference::chosen(key.schema.clone()));
-            if let Some(inherit) = &key.inherit {
-                let fragment = nervix_models::ProcessorKey {
-                    schema: key.schema.clone(),
-                    inherit: Some(inherit.clone()),
-                    assignments: Vec::new(),
-                }
-                .to_canonical_plexus()
-                .assured("the inherited fields render");
-                let schema = nervix_models::NamePosition::Bare.spell(key.schema.as_str());
-                keyed.inherit = fragment
-                    .strip_prefix(&format!("SCHEMA {schema} INHERIT "))
-                    .assured("the fragment is a schema and its inheritance clause")
-                    .into();
-            }
-            keyed.expressions = key
-                .assignments
-                .iter()
-                .map(|assignment| {
-                    format!("{} = {}", assignment.target, expression(&assignment.value))
-                })
-                .collect();
-            keyed.max_time = value.max_time.clone();
-            draft
-        }
+        Model::Deduplicator(value) => keyed_draft(
+            ProcessorFamily::Deduplicator,
+            SharedParts {
+                name: value.name.to_string(),
+                from: &value.from,
+                output_routes: &value.output_routes,
+                error_arms: &value.error_arms,
+                parametrized_by: Some(&value.parametrized_by),
+                mode: value.mode,
+                filter_where: &value.filter_where,
+                materialized_state: &value.materialized_state,
+            },
+            KeyedParts {
+                key: &value.deduplicate_on,
+                max_time: &value.max_time,
+            },
+        ),
         Model::Reorderer(value) => keyed_draft(
             ProcessorFamily::Reorderer,
             SharedParts {
@@ -597,7 +591,7 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 materialized_state: &value.materialized_state,
             },
             KeyedParts {
-                expressions: &value.order_by,
+                key: &value.order_by,
                 max_time: &value.max_time,
             },
         ),
@@ -702,6 +696,40 @@ fn a_carried_state_survives_the_round_trip_in_written_order() {
         "the inferencer carries state"
     );
     round_trip(model, create.if_not_exists);
+}
+
+/// A deduplicator's and a reorderer's key that inherits fields and then sets fields, one of them
+/// overwriting an inherited field through `output.`, comes back with its inheritance and every
+/// assignment in written order. The generated property above reaches a key's inheritance only when
+/// its input outlasts the processors drawn before the key, so this round trip covers it on every
+/// run.
+#[test]
+fn a_key_that_inherits_and_sets_fields_survives_the_round_trip_in_written_order() {
+    for source in [
+        "CREATE DEDUPLICATOR unique_events FROM incoming DEDUPLICATE ON SCHEMA seen_key INHERIT \
+         tenant, priority SET sequence = input.sequence, priority = -output.priority MAX TIME 1m \
+         UNPARAMETRIZED TO unique INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+        "CREATE REORDERER held_events FROM incoming BY SCHEMA event_order INHERIT tenant, \
+         priority SET sequence = input.sequence, priority = -output.priority MAX TIME 10s \
+         UNPARAMETRIZED TO ordered INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+    ] {
+        let ClientStatement::Server(Statement::Create(create)) =
+            parse_client_statement(source).assured("the keyed processor is valid Plexus")
+        else {
+            panic!("CREATE of a keyed processor is a server statement that creates a Model");
+        };
+        let model = *create.body;
+        let key = match &model {
+            Model::Deduplicator(deduplicator) => &deduplicator.deduplicate_on,
+            Model::Reorderer(reorderer) => &reorderer.order_by,
+            other => panic!("{:?} is not a keyed processor", other.kind()),
+        };
+        assert!(
+            key.inherit.is_some() && key.assignments.len() == 2,
+            "the key inherits fields and sets two: {key:?}"
+        );
+        round_trip(model, create.if_not_exists);
+    }
 }
 
 /// A declaration that repeats a state field, which no schema can declare, is renamed at the place

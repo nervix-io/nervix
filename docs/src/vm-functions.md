@@ -135,11 +135,14 @@ Window routes have their own lowering in `window.rs`, described under
 
 `SemanticScopePolicy` decides what a bare read or write means. A scope the route kind does not
 expose is a typed `FrontendError`, never a fabricated name that later fails name resolution.
-Lowering settles each conversion's type, and the result type of each `SUM`, `AVG`, `sum` and
-`mean`, from its written argument or the declared assignment field. The whole result of each
-conditional arm shares the assignment's type context. Conditions,
-operands and arguments receive no assignment type. Window routes and inspection use the same rule
-with the output schema captured for that graph. Lowering also translates these surface forms.
+Lowering settles the type of each conversion and of each `JSON_VALUE` or `TRY_JSON_VALUE` read,
+and the result type of each `SUM`, `AVG`, `sum` and `mean`, from its written argument or the
+declared assignment field. A read takes the field's type through the schema type its Arrow type
+represents, the vocabulary's one inverse of `ParseAsType::arrow_data_type`, so a field the read
+cannot fill, such as a `DATETIME` one, is refused exactly as the same written type is. The whole
+result of each conditional arm shares the assignment's type context. Conditions, operands and
+arguments receive no assignment type. Window routes and inspection use the same rule with the
+output schema captured for that graph. Lowering also translates these surface forms.
 
 | Surface form | Lowered to |
 | --- | --- |
@@ -1602,7 +1605,7 @@ refuse the type and carry it in a later change, as the codecs, WASM guests and U
    alike, with positive, negative and completion-context tests and a clean `just
    plexus-completion-walk`.
 3. **Stored shapes and the interconnect.** A new `ParseAsType` or `Literal` variant changes the
-   registry's Model archive header, the consensus keyspace namespace (its [stored-shape
+   consensus keyspace namespace (its [stored-shape
    marker](./consensus-storage-and-replication.md#keyspace-names-and-the-stored-shape-marker)), the
    consensus `ClusterState` metadata encoding and the interconnect's `WIRE_CONTRACT` fingerprint in
    the same change. Every other archived enum the type reaches either changes its own marker, as
