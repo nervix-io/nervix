@@ -52,9 +52,13 @@ struct Target {
 
 impl InjectedFailure {
     pub(super) fn from_environment() -> Self {
-        let target = std::env::var(FAILURE).ok().map(|named| {
-            Target::parse(&named).assured("the scenario names a known local database operation")
-        });
+        let target = match std::env::var(FAILURE) {
+            Ok(named) => Some(
+                Target::parse(&named)
+                    .assured("the scenario names a known local database operation"),
+            ),
+            Err(_) => None,
+        };
         Self {
             target,
             trigger: std::env::var_os(TRIGGER).map(PathBuf::from),

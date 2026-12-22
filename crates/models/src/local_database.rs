@@ -153,7 +153,10 @@ impl LocalDatabaseFault {
             }
             next = current.source();
         }
-        described.map_or(Self::Engine, |kind| Self::Io { kind, code: None })
+        match described {
+            Some(kind) => Self::Io { kind, code: None },
+            None => Self::Engine,
+        }
     }
 }
 

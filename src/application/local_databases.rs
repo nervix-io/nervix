@@ -30,6 +30,11 @@ use nervix_models::{
 use nervix_models::{LocalDatabaseOperation, LocalDatabaseStore};
 use nervix_primitives::sync::StdArc;
 
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+use super::local_database_testing::InjectedFailure;
 use super::shutdown::{FatalCause, ShutdownCoordinator};
 
 /// The reporting handles of a node's two local databases, which share one owner.
@@ -42,14 +47,22 @@ pub(in crate::application) struct LocalDatabaseHandles {
 impl LocalDatabaseHandles {
     /// The handles whose failures stop the node `shutdown` coordinates.
     pub(in crate::application) fn of(shutdown: &ShutdownCoordinator) -> Self {
-        let owner: StdArc<dyn LocalDatabaseFailureOwner> = StdArc::new(NodeLocalDatabases {
+        let databases = NodeLocalDatabases {
             shutdown: shutdown.clone(),
-            #[cfg(all(
-                feature = "testing",
-                not(any(feature = "shuttle", feature = "turmoil"))
-            ))]
-            injected: super::local_database_testing::InjectedFailure::from_environment(),
+        };
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        let owner: StdArc<dyn LocalDatabaseFailureOwner> = StdArc::new(InjectingLocalDatabases {
+            databases,
+            injected: InjectedFailure::from_environment(),
         });
+        #[cfg(not(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        )))]
+        let owner: StdArc<dyn LocalDatabaseFailureOwner> = StdArc::new(databases);
         Self {
             node: LocalDatabaseFailures::owned(LocalDatabase::Node, owner.clone()),
             consensus: LocalDatabaseFailures::owned(LocalDatabase::Consensus, owner),
@@ -59,12 +72,6 @@ impl LocalDatabaseHandles {
 
 struct NodeLocalDatabases {
     shutdown: ShutdownCoordinator,
-    /// The failure a real-process scenario asked this node's databases to report.
-    #[cfg(all(
-        feature = "testing",
-        not(any(feature = "shuttle", feature = "turmoil"))
-    ))]
-    injected: super::local_database_testing::InjectedFailure,
 }
 
 impl LocalDatabaseFailureOwner for NodeLocalDatabases {
@@ -83,11 +90,32 @@ impl LocalDatabaseFailureOwner for NodeLocalDatabases {
         #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
         super::process_exit::fatal::hold_until_exit();
     }
+}
 
-    #[cfg(all(
-        feature = "testing",
-        not(any(feature = "shuttle", feature = "turmoil"))
-    ))]
+/// A testing node's databases, which also report the one failure a real-process scenario asked
+/// for.
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+struct InjectingLocalDatabases {
+    databases: NodeLocalDatabases,
+    injected: InjectedFailure,
+}
+
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+impl LocalDatabaseFailureOwner for InjectingLocalDatabases {
+    fn record(&self, failure: LocalDatabaseFailure) {
+        self.databases.record(failure);
+    }
+
+    fn hold(&self) {
+        self.databases.hold();
+    }
+
     fn injects(
         &self,
         database: LocalDatabase,
