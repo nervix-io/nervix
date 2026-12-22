@@ -215,9 +215,13 @@ mod branch_aggregated_state;
 mod branch_buffering;
 mod branch_checkpoint_catalog;
 mod branch_key;
+mod branch_key_order;
 mod branch_lifecycle_state;
 mod branch_lru_state;
 mod branch_runtime;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub mod branch_table_benchmark;
 mod capacity_attempt;
 mod client_emitter;
 mod client_ingestor;

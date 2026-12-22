@@ -64,12 +64,12 @@ impl Runtime {
         if !belongs {
             return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
         }
-        if owner
+        // The source may still run the schedule of another key schema.
+        let key = owner
             .table
-            .branches
-            .get(&key)
-            .is_some_and(|entry| entry.draining)
-        {
+            .ordered(key)
+            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
+        if owner.table.is_draining(key.key()) {
             return Err(RemoteOperationFailure::not_ready(subject_failure(&subject)));
         }
         // An HTTP or reingestor entry point can run on a node without a scheduled graph unit.
@@ -85,7 +85,7 @@ impl Runtime {
             );
         }
         let _backup_publication = self.backup_publication(&subject.domain);
-        if !owner.registry.contains_key(&key) {
+        if !owner.registry.contains_key(key.key()) {
             nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a new key makes at most one claim from its previous partition during the current \
@@ -390,7 +390,7 @@ impl Runtime {
                 .skip(start)
                 .take(count)
                 .map(|(key, entry)| BranchTableEntryWire {
-                    key: BranchKey::to_remote_key(&Some(key.clone())),
+                    key: BranchKey::to_remote_key(&Some(key.key().clone())),
                     incarnation: entry.incarnation,
                     draining: entry.draining,
                 })

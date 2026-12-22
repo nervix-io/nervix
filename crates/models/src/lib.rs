@@ -109,6 +109,7 @@ mod state_branch_selection;
 mod state_inspection;
 mod state_inspection_catalog;
 mod state_inspection_settings;
+mod state_table_position;
 mod statement;
 mod timestamp;
 mod udf;
@@ -531,6 +532,11 @@ pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionK
 pub use state_inspection_settings::{
     StateInspectionMaxRows, StateInspectionMaxSections, StateInspectionReadTimeout,
     StateInspectionSettings, StateInspectionSettingsError,
+};
+pub use state_table_position::{
+    BranchKeyPosition, HeldRowPosition, SeenKeyPosition, StateTableBranchPosition,
+    StateTableBranchRows, StateTableLane, StateTablePosition, StateTableReach,
+    StateTableRowPosition, StateTableRowPositions,
 };
 pub use statement::{
     AckWindow, AlterGenerator, AlterGeneratorError, AlterGeneratorOperation, AlterIngestor,

@@ -153,6 +153,7 @@ ciborium = { workspace = true }
 ciborium-ll = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 clap_complete = { workspace = true }
+equivalent = { workspace = true }
 error-stack = { workspace = true }
 eventsource-stream = { workspace = true }
 faster-hex = { workspace = true }
@@ -372,6 +373,11 @@ required-features = ["benchmarks"]
 [[bench]]
 harness = false
 name = "processor_branches"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
+name = "branch_table"
 required-features = ["benchmarks"]
 
 [[bench]]
@@ -602,6 +608,7 @@ data-encoding = "2.11"
 # The deadlock detector of the `deloxide` diagnostic mode. Pinned to the exact release its adapter
 # in nervix-primitives was qualified against: a later release may change what it tracks or reports.
 deloxide = { version = "=1.1.0", default-features = false }
+equivalent = "1"
 error-stack = "0.5"
 # The maintained fork strips the full UTF-8 BOM; upstream 0.2.3 slices inside that character.
 eventsource-stream = { git = "https://github.com/nervix-io/eventsource-stream.git", rev = "b318ee5447771317391e72669d876725a1d8a6cf" }

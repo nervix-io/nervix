@@ -4367,6 +4367,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
     cargo bench --profile dev --package nervix-server --bench state_replication --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench processor_branches --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench branch_table --features benchmarks -- target/branch-table-smoke.json --smoke
     cargo bench --profile dev --package nervix-server --bench window_sketches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_collection --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_row_admission --features benchmarks -- --test
@@ -4464,6 +4465,16 @@ bench-relay-interaction *args: build-web-console
 # match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
+
+# Measure what one parametrizer partition's branch table costs: finding the branch of a record
+# among 100, 10,000 and 100,000 branches when most keys are present and when most are new, creating,
+# retiring and expiring branches, and the bytes the owner and each follower keep for a branch.
+bench-branch-table output="target/branch-table.json": build-web-console
+    cargo bench --package nervix-server --bench branch_table --features benchmarks -- {{ quote(output) }}
+
+# Measure an exact preserved build when comparing the branch table before and after a source change.
+bench-branch-table-executable executable output:
+    {{ quote(executable) }} {{ quote(output) }}
 
 # Build the SIMD kernel crate's optimized unit-test binary for the x86-64-v3 payload the Docker
 # image ships, in its own target directory, so the generated instructions of each dispatch level can

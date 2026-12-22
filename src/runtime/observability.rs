@@ -764,7 +764,7 @@ impl Runtime {
             };
             branches.extend(view.branches.keys().map(|key| {
                 nervix_dataflow_graph::DataflowBranchStatistics {
-                    branch: key.fingerprint().to_string(),
+                    branch: key.key().fingerprint().to_string(),
                     statistics: Default::default(),
                 }
             }));

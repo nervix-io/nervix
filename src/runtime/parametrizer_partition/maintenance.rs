@@ -112,11 +112,19 @@ impl Runtime {
                                     {
                                         complete = false;
                                     }
-                                } else if nervix_primitives::expect_lint!(
+                                    continue;
+                                }
+                                let Some(key) = owner.table.ordered(cataloged.key) else {
+                                    // The previous partition still runs the schedule of another
+                                    // key schema, and lists only keys of this one once it does not.
+                                    complete = false;
+                                    continue;
+                                };
+                                if nervix_primitives::expect_lint!(
                                     nervix::lifecycle_call,
                                     "one catalog key is claimed from its previous partition \
                                      during this repartition epoch",
-                                    self.claim_partition_key(service, owner, &cataloged.key,),
+                                    self.claim_partition_key(service, owner, &key),
                                 )
                                 .await
                                 .is_err()
@@ -289,7 +297,7 @@ impl Runtime {
                         nervix::lifecycle_call,
                         "a moved key is forgotten only after its claimant has the branch \
                          lifetime; a failed attempt retries on the next maintenance tick",
-                        runtime.forget_claimed_partition_key(owner, key, holder),
+                        runtime.forget_claimed_partition_key(owner, key.key(), holder),
                     )
                     .await
                     .is_ok()

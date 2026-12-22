@@ -23,7 +23,7 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     runtime::{
-        parametrizer_partition::BranchTableView,
+        parametrizer_partition::{BranchTableView, tenant_order},
         processor_wasm_state_reset::processor_reset_target_keys,
         scheduled_node::ScheduledNodeHandoffError,
     },
@@ -98,6 +98,7 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
 
     let beta = string_branch_key("tenant", "beta").expect("the fixture branch key must be present");
     let owner_view = BranchTableView::replace_from_wire(
+        tenant_order(),
         named("node-1"),
         1,
         vec![

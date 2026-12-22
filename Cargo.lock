@@ -8516,6 +8516,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "criterion 0.5.1",
+ "equivalent",
  "error-stack",
  "eventsource-stream",
  "faster-hex",

@@ -1,0 +1,329 @@
+//! Where an ordered read of a state table stands, named by the values of the row it examined last.
+//!
+//! Layer: vocabulary.
+//! - **Owns.** The order a state table is read in, the position of a branch key and of a row in that
+//!   order, and the positions the rows of one page take.
+//! - **Depends on.** Execution units, timestamps, serialization and hexadecimal text.
+//! - **Must not know.** A table's columns, how a key's values are written into its position, where
+//!   state is held, owners, transport or how a continuation is sealed.
+//!
+//! A state table is read lane by lane, each lane branch by branch in the order of the branch keys,
+//! and each branch row by row in the order its kind of state gives its rows. A position is made of
+//! those values and never of a count of rows, so rows that appear or go while an operator reads do
+//! not move it.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(vocabulary, reason = "owns the boundary declared above")
+)]
+
+use std::fmt;
+
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use serde::{Deserialize, Serialize};
+
+use crate::{Timestamp, Unit};
+
+/// One stretch of a state table that is read in key order. A read takes the lanes of a table in
+/// this order, and each one to its end before the next.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub enum StateTableLane {
+    /// The branches one execution unit answers for. Partitions are read by their number.
+    Unit(Unit),
+    /// The branches of every unit as one sequence by key. It is the only lane of a read that began
+    /// while keys an external system places were moving between units, since such a key names no
+    /// unit it moves to.
+    Merged,
+}
+
+/// A branch key's position in the order of its schema: the key's values, written so that two
+/// positions compare as their keys do and are equal for one key alone.
+///
+/// The bytes hold every value of the key, sensitive ones included, so the `Debug` text says only
+/// how many there are.
+#[derive(
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(transparent)]
+pub struct BranchKeyPosition(#[serde(with = "position_hex")] Vec<u8>);
+
+impl BranchKeyPosition {
+    /// The position whose bytes the key order wrote.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for BranchKeyPosition {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "BranchKeyPosition({} bytes)", self.0.len())
+    }
+}
+
+mod position_hex {
+    use serde::{Deserialize as _, Deserializer, Serializer, de::Error as _};
+
+    pub(super) fn serialize<S: Serializer>(
+        bytes: &Vec<u8>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&faster_hex::hex_string(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let mut bytes = vec![0; text.len().div_ceil(2)];
+        faster_hex::hex_decode(text.as_bytes(), &mut bytes).map_err(D::Error::custom)?;
+        Ok(bytes)
+    }
+}
+
+/// A row a reorderer holds, by the output route that holds it and its arrival in the branch.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct HeldRowPosition {
+    pub route: u32,
+    pub arrival: u64,
+}
+
+/// A key a deduplicator remembers, by when it was first seen and its number among the keys the
+/// branch first saw at that same instant. Keys seen at one instant expire together, so the number
+/// stays with the key for as long as the branch remembers it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct SeenKeyPosition {
+    pub seen_at: Timestamp,
+    pub number: u64,
+}
+
+/// A row's position among the rows its branch keeps: a value the row holds for as long as it
+/// exists. A kind of state that keeps one row for each branch needs none.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub enum StateTableRowPosition {
+    /// A row a window retains, by the sequence number its branch admitted it under.
+    Sequence(u64),
+    /// An accumulator a window keeps, by its index among those its plan declares.
+    Accumulator(u32),
+    /// A record a correlator holds, by its number among the records its side ever held.
+    HeldRecord(u64),
+    HeldRow(HeldRowPosition),
+    SeenKey(SeenKeyPosition),
+}
+
+/// Which rows of one branch a read has examined.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub enum StateTableBranchRows {
+    /// Every row the branch kept when its turn came.
+    All,
+    /// The rows up to and including this one.
+    Through(StateTableRowPosition),
+}
+
+/// The last branch of a lane a read examined, and which of its rows.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct StateTableBranchPosition {
+    /// The branch, or nothing for unparametrized work.
+    pub branch: Option<BranchKeyPosition>,
+    pub rows: StateTableBranchRows,
+}
+
+/// How far into one lane a read has come.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub enum StateTableReach {
+    /// To the lane's end.
+    End,
+    /// Through this branch, and through every branch before it.
+    Branch(StateTableBranchPosition),
+}
+
+/// Where a read of a state table continues: after everything its last reply examined.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct StateTablePosition {
+    pub lane: StateTableLane,
+    pub reached: StateTableReach,
+}
+
+/// The positions of the rows of one page, in the page's order.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub enum StateTableRowPositions {
+    /// Each branch keeps one row, which the branch alone names.
+    OnePerBranch,
+    Sequences(Vec<u64>),
+    Accumulators(Vec<u32>),
+    HeldRecords(Vec<u64>),
+    HeldRows(Vec<HeldRowPosition>),
+    SeenKeys(Vec<SeenKeyPosition>),
+}
+
+impl StateTableRowPositions {
+    /// How many rows the page has, where the positions of its rows say it. A page of rows their
+    /// branches name counts them by its branches.
+    pub fn rows(&self) -> Option<usize> {
+        match self {
+            Self::OnePerBranch => None,
+            Self::Sequences(rows) | Self::HeldRecords(rows) => Some(rows.len()),
+            Self::Accumulators(rows) => Some(rows.len()),
+            Self::HeldRows(rows) => Some(rows.len()),
+            Self::SeenKeys(rows) => Some(rows.len()),
+        }
+    }
+
+    /// What a read that examined its branch through the page's row `index` has examined of it, or
+    /// nothing for a row the page does not have.
+    pub fn through(&self, index: usize) -> Option<StateTableBranchRows> {
+        let position = match self {
+            Self::OnePerBranch => return Some(StateTableBranchRows::All),
+            Self::Sequences(rows) => StateTableRowPosition::Sequence(*rows.get(index)?),
+            Self::Accumulators(rows) => StateTableRowPosition::Accumulator(*rows.get(index)?),
+            Self::HeldRecords(rows) => StateTableRowPosition::HeldRecord(*rows.get(index)?),
+            Self::HeldRows(rows) => StateTableRowPosition::HeldRow(*rows.get(index)?),
+            Self::SeenKeys(rows) => StateTableRowPosition::SeenKey(*rows.get(index)?),
+        };
+        Some(StateTableBranchRows::Through(position))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use meticulous::ResultExt as _;
+
+    use super::*;
+
+    #[test]
+    fn lanes_are_read_by_partition_number() {
+        let lanes = [
+            StateTableLane::Unit(Unit::SINGLE),
+            StateTableLane::Unit(Unit::partition(0)),
+            StateTableLane::Unit(Unit::partition(2)),
+            StateTableLane::Unit(Unit::partition(10)),
+        ];
+        assert!(lanes.is_sorted());
+    }
+
+    #[test]
+    fn a_key_position_is_written_as_hexadecimal_text() {
+        let position = BranchKeyPosition::new(vec![0, 0x61, 0xff]);
+        let written = serde_json::to_string(&position).assured("bytes always write as text");
+        assert_eq!(written, "\"0061ff\"");
+        let read: BranchKeyPosition =
+            serde_json::from_str(&written).assured("the written text reads back");
+        assert_eq!(read, position);
+        for malformed in ["\"006\"", "\"0g\"", "[0, 97]"] {
+            assert!(
+                serde_json::from_str::<BranchKeyPosition>(malformed).is_err(),
+                "{malformed} names no position"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_positions_debug_text_holds_none_of_the_keys_values() {
+        let position = BranchKeyPosition::new(b"acme".to_vec());
+        assert_eq!(format!("{position:?}"), "BranchKeyPosition(4 bytes)");
+    }
+
+    #[test]
+    fn a_page_names_what_was_examined_through_each_of_its_rows() {
+        let sequences = StateTableRowPositions::Sequences(vec![4, 9]);
+        assert_eq!(sequences.rows(), Some(2));
+        assert_eq!(
+            sequences.through(1),
+            Some(StateTableBranchRows::Through(
+                StateTableRowPosition::Sequence(9)
+            ))
+        );
+        assert_eq!(sequences.through(2), None);
+
+        let records = StateTableRowPositions::OnePerBranch;
+        assert_eq!(records.rows(), None);
+        assert_eq!(records.through(0), Some(StateTableBranchRows::All));
+    }
+}
