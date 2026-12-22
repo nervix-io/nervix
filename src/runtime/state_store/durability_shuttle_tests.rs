@@ -26,7 +26,8 @@ use nervix_recovery::Discarded as _;
 
 use super::{DurabilityBarrier, DurabilityRound};
 use crate::{
-    local_database::testing::RecordedFailures, runtime::state_store::RuntimePersistenceError,
+    local_database::{StoreFailures, testing::RecordedFailures},
+    runtime::state_store::RuntimePersistenceError,
 };
 
 const MODEL_TASK_JOINS: &str =
@@ -118,7 +119,10 @@ impl BarrierRecord {
         let started = self.started.fetch_add(1, StdOrdering::SeqCst);
         nervix_primitives::task::yield_now().await;
         drop(running);
-        let failures = self.reported.handle(nervix_models::LocalDatabase::Node);
+        let failures = StoreFailures::new(
+            self.reported.handle(nervix_models::LocalDatabase::Node),
+            nervix_models::LocalDatabaseStore::RuntimeState,
+        );
         if started == 0
             && let FailingRound::First = self.failing
         {

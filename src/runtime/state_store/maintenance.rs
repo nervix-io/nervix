@@ -19,9 +19,9 @@
 
 use std::collections::BTreeSet;
 
-use nervix_models::{LocalDatabaseFailures, LocalDatabaseOperation};
+use nervix_models::LocalDatabaseOperation;
 
-use super::{RUNTIME_STATE, generation::*, *};
+use super::{generation::*, *};
 use crate::metrics::RestoreStagingObservation;
 
 #[derive(Clone, Copy)]
@@ -140,12 +140,7 @@ impl RuntimeStateStore {
             {
                 check()?;
                 cursor = next;
-                let active = backup::active_namespace(
-                    &self.failures,
-                    &view,
-                    &self.restore_publications,
-                    &domain,
-                )?;
+                let active = self.active_namespace(&view, &domain)?;
                 if namespace == StateNamespace::Initial
                     || (!kind.is_receipt() && namespace == active)
                 {
@@ -157,11 +152,7 @@ impl RuntimeStateStore {
                     // from the keyspace a second time for its length.
                     let (key, value) = item
                         .into_inner()
-                        .stop_on_failure(
-                            &self.failures,
-                            RUNTIME_STATE,
-                            LocalDatabaseOperation::Iterate,
-                        )
+                        .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                         .change_context(RuntimePersistenceError::ReadValue)?;
                     physical_namespace(&key)?;
                     let key_bytes = u64::try_from(key.len()).verified("database keys fit u64");
@@ -241,12 +232,7 @@ impl RuntimeStateStore {
                 {
                     check()?;
                     cursor = next;
-                    let active = backup::active_namespace(
-                        &self.failures,
-                        &view,
-                        &self.restore_publications,
-                        &domain,
-                    )?;
+                    let active = self.active_namespace(&view, &domain)?;
                     if namespace == active
                         && let MaintenanceKeyspace::Chunks = kind
                     {
@@ -291,7 +277,7 @@ impl RuntimeStateStore {
             if reclaimed > 0 {
                 self.db
                     .persist(PersistMode::SyncAll)
-                    .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Sync)
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Sync)
                     .change_context(RuntimePersistenceError::Synchronize)?;
             }
             // The chunk sets a newer checkpoint replaced were removed by its header switch; they
@@ -329,13 +315,7 @@ impl RuntimeStateStore {
                 }
                 let (namespace, tail) = physical_namespace(address)?;
                 let domain = Self::restore_key_domain(tail)?;
-                if backup::active_namespace(
-                    &self.failures,
-                    &view,
-                    &self.restore_publications,
-                    &domain,
-                )? != namespace
-                {
+                if self.active_namespace(&view, &domain)? != namespace {
                     continue;
                 }
                 let Some(item) = view
@@ -346,11 +326,7 @@ impl RuntimeStateStore {
                 };
                 let key = item
                     .key()
-                    .stop_on_failure(
-                        &self.failures,
-                        RUNTIME_STATE,
-                        LocalDatabaseOperation::Iterate,
-                    )
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                     .change_context(RuntimePersistenceError::ReadValue)?;
                 if !key.starts_with(address) {
                     continue;
@@ -375,7 +351,7 @@ impl RuntimeStateStore {
             if reclaimed > 0 {
                 self.db
                     .persist(PersistMode::SyncAll)
-                    .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Sync)
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Sync)
                     .change_context(RuntimePersistenceError::Synchronize)?;
             }
             Ok(reclaimed)
@@ -407,11 +383,7 @@ impl RuntimeStateStore {
             };
             let key = item
                 .key()
-                .stop_on_failure(
-                    &self.failures,
-                    RUNTIME_STATE,
-                    LocalDatabaseOperation::Iterate,
-                )
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                 .change_context(RuntimePersistenceError::ReadValue)?;
             if !key.starts_with(&prefix) {
                 break;
@@ -506,7 +478,7 @@ impl RuntimeStateStore {
 
 /// The required trailing zero separator gives every physical namespace a bounded exclusive end.
 fn next_namespace(
-    failures: &LocalDatabaseFailures,
+    failures: &StoreFailures,
     view: &fjall::Snapshot,
     keyspace: &Keyspace,
     cursor: &[u8],
@@ -525,7 +497,7 @@ fn next_namespace(
     };
     let key = item
         .key()
-        .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Iterate)
+        .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
         .change_context(RuntimePersistenceError::ReadValue)?;
     let (namespace, tail) = physical_namespace(&key)?;
     let domain = RuntimeStateStore::restore_key_domain(tail)?;

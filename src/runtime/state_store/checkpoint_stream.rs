@@ -15,7 +15,7 @@ use std::io::Read;
 
 use nervix_models::LocalDatabaseOperation;
 
-use super::{RUNTIME_STATE, generation::*, *};
+use super::{generation::*, *};
 
 /// A periodic writer pins its namespace before it waits for the executor's workers.
 pub(in crate::runtime) struct CheckpointStreamWriter {
@@ -101,20 +101,8 @@ impl CheckpointStreamWriter {
         let writer = &self.writer;
         writer.with_installation(|| {
             check()?;
-            let namespace = backup::active_namespace(
-                &writer.failures,
-                &writer.namespace_view,
-                &writer.restore_publications,
-                &placement.domain,
-            )?;
-            if namespace
-                != backup::active_namespace(
-                    &writer.failures,
-                    &writer.db.snapshot(),
-                    &writer.restore_publications,
-                    &placement.domain,
-                )?
-            {
+            let namespace = writer.active_namespace(&writer.namespace_view, &placement.domain)?;
+            if namespace != writer.active_namespace(&writer.db.snapshot(), &placement.domain)? {
                 return Ok(());
             }
             let placement_key = namespace.key(placement)?;
@@ -143,11 +131,7 @@ impl CheckpointStreamWriter {
                 batch.insert(&self.chunks, key, &buffer[..size]);
                 batch
                     .commit()
-                    .stop_on_failure(
-                        &self.writer.failures,
-                        RUNTIME_STATE,
-                        LocalDatabaseOperation::Write,
-                    )
+                    .stop_on_failure(&self.writer.failures, LocalDatabaseOperation::Write)
                     .map_err(|cause| {
                         Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
                     })?;

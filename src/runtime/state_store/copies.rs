@@ -18,10 +18,10 @@
 
 use std::num::NonZeroUsize;
 
-use nervix_models::{LocalDatabaseFailures, LocalDatabaseOperation};
+use nervix_models::LocalDatabaseOperation;
 use nervix_primitives::collections::{DashMap, dash_map::Entry};
 
-use super::{RUNTIME_STATE, generation::*, *};
+use super::{generation::*, *};
 
 /// The chunk sets something other than a selected header still needs: a receive in progress, a
 /// prepared handoff or forced recovery, or a copy offered to another node, each counted by the
@@ -173,7 +173,7 @@ impl HeldCopy {
 /// them until a header names them, and every write lands in the database's one journal before
 /// that header, so a header that survives a crash finds its chunks.
 pub(super) fn write_chunks(
-    failures: &LocalDatabaseFailures,
+    failures: &StoreFailures,
     chunks: &Keyspace,
     prefix: &[u8],
     payload: &[u8],
@@ -191,7 +191,7 @@ pub(super) fn write_chunks(
 /// Copy the chunk set `metadata` names from under the placement key `from` to under `to`, one
 /// chunk at a time, reading through `view`.
 pub(super) fn copy_chunks(
-    failures: &LocalDatabaseFailures,
+    failures: &StoreFailures,
     view: &fjall::Snapshot,
     chunks: &Keyspace,
     from: &[u8],
@@ -203,7 +203,7 @@ pub(super) fn copy_chunks(
     for item in view.prefix(chunks, &source) {
         let (key, bytes) = item
             .into_inner()
-            .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Iterate)
+            .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
             .change_context(RuntimePersistenceError::ReadValue)?;
         let Some(offset) = key.strip_prefix(source.as_slice()) else {
             return Err(Report::new(
@@ -214,14 +214,14 @@ pub(super) fn copy_chunks(
         copied.extend_from_slice(offset);
         chunks
             .insert(copied, bytes)
-            .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Write)
+            .stop_on_failure(failures, LocalDatabaseOperation::Write)
             .change_context(RuntimePersistenceError::WriteValue)?;
     }
     Ok(())
 }
 
 fn write_chunk(
-    failures: &LocalDatabaseFailures,
+    failures: &StoreFailures,
     chunks: &Keyspace,
     prefix: &[u8],
     offset: u64,
@@ -231,7 +231,7 @@ fn write_chunk(
     key.extend_from_slice(&offset.to_be_bytes());
     chunks
         .insert(key, chunk)
-        .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Write)
+        .stop_on_failure(failures, LocalDatabaseOperation::Write)
         .change_context(RuntimePersistenceError::WriteValue)
 }
 
@@ -245,12 +245,7 @@ impl LatestSnapshotWriter {
         metadata: CheckpointMetadata,
     ) -> error_stack::Result<(HeldCopy, Vec<u8>), RuntimePersistenceError> {
         self.with_installation(|| {
-            let namespace = backup::active_namespace(
-                &self.failures,
-                &self.db.snapshot(),
-                &self.restore_publications,
-                &placement.domain,
-            )?;
+            let namespace = self.active_namespace(&self.db.snapshot(), &placement.domain)?;
             let held = self.hold_in(namespace, placement, metadata)?;
             let prefix = held.hold.address.clone();
             Ok((held, prefix))
@@ -266,12 +261,7 @@ impl LatestSnapshotWriter {
     ) -> error_stack::Result<Option<HeldCopy>, RuntimePersistenceError> {
         self.with_installation(|| {
             let view = self.db.snapshot();
-            let namespace = backup::active_namespace(
-                &self.failures,
-                &view,
-                &self.restore_publications,
-                &placement.domain,
-            )?;
+            let namespace = self.active_namespace(&view, &placement.domain)?;
             let selected = self.selected(&view, &namespace.key(placement)?)?;
             if selected.chunks != Some(metadata) {
                 return Ok(None);
@@ -312,13 +302,7 @@ impl LatestSnapshotWriter {
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
         self.with_installation(|| {
             let view = self.db.snapshot();
-            if backup::active_namespace(
-                &self.failures,
-                &view,
-                &self.restore_publications,
-                &placement.domain,
-            )? != copy.namespace
-            {
+            if self.active_namespace(&view, &placement.domain)? != copy.namespace {
                 return match when {
                     CopySelection::Replace => {
                         Err(Report::new(RuntimePersistenceError::StalePreparedCopies))

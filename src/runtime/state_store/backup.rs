@@ -21,9 +21,9 @@
 use std::io::Read;
 
 use nervix_interconnect::backup::RestoreStateInventory;
-use nervix_models::{LocalDatabaseFailures, LocalDatabaseOperation, RestoreStateAuthority};
+use nervix_models::{LocalDatabaseOperation, RestoreStateAuthority};
 
-use super::{RUNTIME_STATE, generation::*, *};
+use super::{generation::*, *};
 
 /// One domain's stored checkpoints of the selected kinds, listed from one database snapshot. The
 /// listing requests only keys and lengths: a checkpoint value is requested through the same
@@ -49,14 +49,14 @@ struct RestorePublication {
     nervix::dispatch(reason = "the storage owner supplies one immutable Fjall snapshot view")
 )]
 fn publication(
-    failures: &LocalDatabaseFailures,
+    failures: &StoreFailures,
     view: &impl Readable,
     publications: &Keyspace,
     domain: &DomainName,
 ) -> error_stack::Result<Option<RestorePublication>, RuntimePersistenceError> {
     let Some(raw) = view
         .get(publications, domain.as_str().as_bytes())
-        .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+        .stop_on_failure(failures, LocalDatabaseOperation::Read)
         .map_err(|cause| Report::new(cause).change_context(RuntimePersistenceError::ReadValue))?
     else {
         return Ok(None);
@@ -68,8 +68,8 @@ fn publication(
     Ok(Some(record))
 }
 
-pub(super) fn active_namespace(
-    failures: &LocalDatabaseFailures,
+fn active_namespace(
+    failures: &StoreFailures,
     view: &impl Readable,
     publications: &Keyspace,
     domain: &DomainName,
@@ -80,7 +80,27 @@ pub(super) fn active_namespace(
     }
 }
 
+impl LatestSnapshotWriter {
+    /// The namespace that holds `domain`'s selected checkpoints, as `view` sees the store.
+    pub(super) fn active_namespace(
+        &self,
+        view: &impl Readable,
+        domain: &DomainName,
+    ) -> error_stack::Result<StateNamespace, RuntimePersistenceError> {
+        active_namespace(&self.failures, view, &self.restore_publications, domain)
+    }
+}
+
 impl RuntimeStateStore {
+    /// The namespace that holds `domain`'s selected checkpoints, as `view` sees the store.
+    pub(super) fn active_namespace(
+        &self,
+        view: &impl Readable,
+        domain: &DomainName,
+    ) -> error_stack::Result<StateNamespace, RuntimePersistenceError> {
+        active_namespace(&self.failures, view, &self.restore_publications, domain)
+    }
+
     fn check_restore_authority(
         &self,
         domain: &DomainName,
@@ -156,7 +176,7 @@ impl RuntimeStateStore {
             // A failed retry cannot leave the receipt of a different byte stream marked complete.
             self.restore_staging
                 .remove(&receipt_key)
-                .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Write)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
                 .map_err(|cause| {
                     Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
                 })?;
@@ -164,7 +184,7 @@ impl RuntimeStateStore {
             all_chunks.push(0);
             self.latest
                 .remove(&placement_key)
-                .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Write)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
                 .map_err(|cause| {
                     Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
                 })?;
@@ -215,7 +235,7 @@ impl RuntimeStateStore {
                 batch.insert(&self.checkpoint_chunks, key, &buffer[..size]);
                 batch
                     .commit()
-                    .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Write)
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
                     .map_err(|cause| {
                         Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
                     })?;
@@ -239,7 +259,7 @@ impl RuntimeStateStore {
             batch.insert(&self.restore_staging, receipt_key, encoded.to_vec());
             batch
                 .commit()
-                .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Write)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
                 .map_err(|cause| {
                     Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
                 })?;
@@ -261,7 +281,7 @@ impl RuntimeStateStore {
         for whole in [&self.restore_staging, &self.latest] {
             if whole
                 .contains_key(placement_key)
-                .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
                 .change_context(RuntimePersistenceError::ReadValue)?
             {
                 return Ok(true);
@@ -273,11 +293,7 @@ impl RuntimeStateStore {
             if let Some(entry) = prefixed.prefix(&entries).next() {
                 entry
                     .key()
-                    .stop_on_failure(
-                        &self.failures,
-                        RUNTIME_STATE,
-                        LocalDatabaseOperation::Iterate,
-                    )
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                     .change_context(RuntimePersistenceError::ReadValue)?;
                 return Ok(true);
             }
@@ -299,11 +315,7 @@ impl RuntimeStateStore {
             check()?;
             let (key, raw) = item
                 .into_inner()
-                .stop_on_failure(
-                    &self.failures,
-                    RUNTIME_STATE,
-                    LocalDatabaseOperation::Iterate,
-                )
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                 .map_err(|cause| {
                     Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
                 })?;
@@ -331,7 +343,7 @@ impl RuntimeStateStore {
             let placement_key = key;
             let Some(raw) = view
                 .get(&self.latest, &placement_key)
-                .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
                 .map_err(|cause| {
                     Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
                 })?
@@ -367,11 +379,7 @@ impl RuntimeStateStore {
         for item in view.prefix(&self.latest, namespace.prefix(domain)) {
             check()?;
             item.key()
-                .stop_on_failure(
-                    &self.failures,
-                    RUNTIME_STATE,
-                    LocalDatabaseOperation::Iterate,
-                )
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                 .map_err(|cause| {
                     Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
                 })?;
@@ -417,11 +425,7 @@ impl RuntimeStateStore {
                     self.validate_restore_inventory(domain, authority, expected, &mut check)?;
                     self.db
                         .persist(PersistMode::SyncAll)
-                        .stop_on_failure(
-                            &self.failures,
-                            RUNTIME_STATE,
-                            LocalDatabaseOperation::Sync,
-                        )
+                        .stop_on_failure(&self.failures, LocalDatabaseOperation::Sync)
                         .map_err(|cause| {
                             Report::new(cause).change_context(RuntimePersistenceError::Synchronize)
                         })?;
@@ -439,11 +443,7 @@ impl RuntimeStateStore {
                     );
                     batch
                         .commit()
-                        .stop_on_failure(
-                            &self.failures,
-                            RUNTIME_STATE,
-                            LocalDatabaseOperation::Write,
-                        )
+                        .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
                         .map_err(|cause| {
                             Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
                         })?;
@@ -453,7 +453,7 @@ impl RuntimeStateStore {
             // that same publication durable before any handle can attach to it.
             self.db
                 .persist(PersistMode::SyncAll)
-                .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Sync)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Sync)
                 .map_err(|cause| {
                     Report::new(cause).change_context(RuntimePersistenceError::Synchronize)
                 })?;
@@ -518,8 +518,7 @@ impl RuntimeStateStore {
         cancellation: &nervix_execution::Cancellation,
     ) -> error_stack::Result<Option<u64>, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace =
-            active_namespace(&self.failures, &view, &self.restore_publications, domain)?;
+        let namespace = self.active_namespace(&view, domain)?;
         let mut largest = None;
         for placement in placements {
             cancellation
@@ -534,11 +533,7 @@ impl RuntimeStateStore {
             };
             let raw_bytes = item
                 .size()
-                .stop_on_failure(
-                    &self.failures,
-                    RUNTIME_STATE,
-                    LocalDatabaseOperation::Iterate,
-                )
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                 .change_context(RuntimePersistenceError::ReadValue)?;
             let (_, stored) = physical_placement(&key)?;
             let checkpoint = checkpoint_reader::ListedCheckpoint::new(
@@ -564,8 +559,7 @@ impl RuntimeStateStore {
         kinds: &[RuntimeStateKind],
     ) -> error_stack::Result<BackupCheckpointView, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace =
-            active_namespace(&self.failures, &view, &self.restore_publications, domain)?;
+        let namespace = self.active_namespace(&view, domain)?;
         let mut checkpoints = Vec::new();
         let prefix = namespace.prefix(domain);
         // Both iterators traverse the same immutable view in key order. The first requests only
@@ -576,11 +570,7 @@ impl RuntimeStateStore {
         {
             let key = key_item
                 .key()
-                .stop_on_failure(
-                    &self.failures,
-                    RUNTIME_STATE,
-                    LocalDatabaseOperation::Iterate,
-                )
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                 .map_err(|cause| {
                     Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
                 })?;
@@ -591,11 +581,7 @@ impl RuntimeStateStore {
             }
             let raw_bytes = size_item
                 .size()
-                .stop_on_failure(
-                    &self.failures,
-                    RUNTIME_STATE,
-                    LocalDatabaseOperation::Iterate,
-                )
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                 .map_err(|cause| {
                     Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
                 })?;
@@ -1255,12 +1241,8 @@ mod tests {
             b"previous"
         );
         let result = store.publish_restored_state(&domain, &authority, expected, || {
-            if active_namespace(
-                &store.failures,
-                &store.db.snapshot(),
-                &store.restore_publications,
-                &domain,
-            )? == StateNamespace::Restored(authority.generation)
+            if store.active_namespace(&store.db.snapshot(), &domain)?
+                == StateNamespace::Restored(authority.generation)
             {
                 return Err(Report::new(RuntimePersistenceError::Cancelled));
             }

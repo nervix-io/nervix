@@ -33,13 +33,26 @@ pub(crate) fn is_genuine(error: &fjall::Error) -> bool {
     !matches!(error, fjall::Error::KeyspaceDeleted | fjall::Error::Locked)
 }
 
+/// Where the owner of one store of a local database reports that store's genuine failures: the
+/// database's failure handle, bound to the store every report through it names.
+#[derive(Clone)]
+pub(crate) struct StoreFailures {
+    failures: LocalDatabaseFailures,
+    store: LocalDatabaseStore,
+}
+
+impl StoreFailures {
+    pub(crate) fn new(failures: LocalDatabaseFailures, store: LocalDatabaseStore) -> Self {
+        Self { failures, store }
+    }
+}
+
 pub(crate) trait LocalDatabaseResultExt<T> {
-    /// Reports a genuine failure of `operation` on `store` through `failures`, which stops the
-    /// node; every other error stays the caller's.
+    /// Reports a genuine failure of `operation` on the store `failures` is bound to, which stops
+    /// the node; every other error stays the caller's.
     fn stop_on_failure(
         self,
-        failures: &LocalDatabaseFailures,
-        store: LocalDatabaseStore,
+        failures: &StoreFailures,
         operation: LocalDatabaseOperation,
     ) -> fjall::Result<T>;
 }
@@ -47,15 +60,15 @@ pub(crate) trait LocalDatabaseResultExt<T> {
 impl<T> LocalDatabaseResultExt<T> for fjall::Result<T> {
     fn stop_on_failure(
         self,
-        failures: &LocalDatabaseFailures,
-        store: LocalDatabaseStore,
+        failures: &StoreFailures,
         operation: LocalDatabaseOperation,
     ) -> fjall::Result<T> {
+        let StoreFailures { failures, store } = failures;
         #[cfg(any(test, feature = "testing"))]
         let result = match self {
             // The operation completed before the test failed it, as a real failure can complete
             // a write it then reports as failed.
-            Ok(_) if failures.injects(store, operation) => Err(fjall::Error::Io(
+            Ok(_) if failures.injects(*store, operation) => Err(fjall::Error::Io(
                 std::io::Error::from_raw_os_error(libc::ENOSPC),
             )),
             result => result,
@@ -65,7 +78,7 @@ impl<T> LocalDatabaseResultExt<T> for fjall::Result<T> {
         if let Err(error) = &result
             && is_genuine(error)
         {
-            failures.stop(store, operation, LocalDatabaseFault::of(error));
+            failures.stop(*store, operation, LocalDatabaseFault::of(error));
         }
         result
     }

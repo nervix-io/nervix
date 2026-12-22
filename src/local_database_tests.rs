@@ -9,7 +9,9 @@ use nervix_models::{
 use nervix_primitives::sync::{StdArc, blocking::mpsc};
 use nervix_recovery::NoReceiver as _;
 
-use super::{LocalDatabaseResultExt as _, poison_listener, testing::RecordedFailures};
+use super::{
+    LocalDatabaseResultExt as _, StoreFailures, poison_listener, testing::RecordedFailures,
+};
 
 /// How long the storage engine's background worker may take to fail a flush.
 const BACKGROUND_FAILURE_BOUND: Duration = Duration::from_secs(30);
@@ -18,26 +20,20 @@ const BACKGROUND_FAILURE_BOUND: Duration = Duration::from_secs(30);
 fn a_genuine_failure_is_reported_with_its_store_and_operation() {
     let recorded = RecordedFailures::new();
     let failures = recorded.handle(LocalDatabase::Node);
+    let runtime_state = StoreFailures::new(failures.clone(), LocalDatabaseStore::RuntimeState);
+    let registry = StoreFailures::new(failures, LocalDatabaseStore::Registry);
 
     let failed: fjall::Result<()> =
         Err(fjall::Error::Io(io::Error::from_raw_os_error(libc::ENOSPC)));
     assert!(
         failed
-            .stop_on_failure(
-                &failures,
-                LocalDatabaseStore::RuntimeState,
-                LocalDatabaseOperation::Write
-            )
+            .stop_on_failure(&runtime_state, LocalDatabaseOperation::Write)
             .is_err()
     );
     let refused: fjall::Result<()> = Err(fjall::Error::Poisoned);
     assert!(
         refused
-            .stop_on_failure(
-                &failures,
-                LocalDatabaseStore::Registry,
-                LocalDatabaseOperation::Sync
-            )
+            .stop_on_failure(&registry, LocalDatabaseOperation::Sync)
             .is_err()
     );
 
@@ -67,27 +63,21 @@ fn a_genuine_failure_is_reported_with_its_store_and_operation() {
 fn a_deleted_keyspace_or_a_held_lock_stays_the_callers_outcome() {
     let recorded = RecordedFailures::new();
     let failures = recorded.handle(LocalDatabase::Node);
+    let runtime_state = StoreFailures::new(failures.clone(), LocalDatabaseStore::RuntimeState);
+    let registry = StoreFailures::new(failures, LocalDatabaseStore::Registry);
 
     for outcome in [fjall::Error::KeyspaceDeleted, fjall::Error::Locked] {
         let result: fjall::Result<()> = Err(outcome);
         assert!(
             result
-                .stop_on_failure(
-                    &failures,
-                    LocalDatabaseStore::RuntimeState,
-                    LocalDatabaseOperation::Write
-                )
+                .stop_on_failure(&runtime_state, LocalDatabaseOperation::Write)
                 .is_err()
         );
     }
     let read: fjall::Result<Option<u8>> = Ok(None);
     assert_eq!(
-        read.stop_on_failure(
-            &failures,
-            LocalDatabaseStore::Registry,
-            LocalDatabaseOperation::Read
-        )
-        .assured("an absent value is an ordinary read"),
+        read.stop_on_failure(&registry, LocalDatabaseOperation::Read)
+            .assured("an absent value is an ordinary read"),
         None
     );
 
@@ -97,7 +87,10 @@ fn a_deleted_keyspace_or_a_held_lock_stays_the_callers_outcome() {
 #[test]
 fn an_injected_failure_fails_a_completed_operation_once() {
     let recorded = RecordedFailures::new();
-    let failures = recorded.handle(LocalDatabase::Node);
+    let runtime_state = StoreFailures::new(
+        recorded.handle(LocalDatabase::Node),
+        LocalDatabaseStore::RuntimeState,
+    );
     recorded.fail_next(
         LocalDatabase::Node,
         LocalDatabaseStore::RuntimeState,
@@ -107,21 +100,13 @@ fn an_injected_failure_fails_a_completed_operation_once() {
     let synced: fjall::Result<()> = Ok(());
     assert!(
         synced
-            .stop_on_failure(
-                &failures,
-                LocalDatabaseStore::RuntimeState,
-                LocalDatabaseOperation::Sync
-            )
+            .stop_on_failure(&runtime_state, LocalDatabaseOperation::Sync)
             .is_err()
     );
     let again: fjall::Result<()> = Ok(());
     assert!(
         again
-            .stop_on_failure(
-                &failures,
-                LocalDatabaseStore::RuntimeState,
-                LocalDatabaseOperation::Sync
-            )
+            .stop_on_failure(&runtime_state, LocalDatabaseOperation::Sync)
             .is_ok()
     );
     assert_eq!(recorded.failures().len(), 1);

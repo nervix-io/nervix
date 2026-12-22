@@ -179,13 +179,9 @@ pub(super) fn entity_purge_reclaims_chunks_after_reopen() {
             .is_none()
     );
     assert_eq!(
-        backup::active_namespace(
-            &reopened.failures,
-            &reopened.db.snapshot(),
-            &reopened.restore_publications,
-            &checkpoint.domain
-        )
-        .assured("the durable pointer reads"),
+        reopened
+            .active_namespace(&reopened.db.snapshot(), &checkpoint.domain)
+            .assured("the durable pointer reads"),
         StateNamespace::Restored(19)
     );
 }

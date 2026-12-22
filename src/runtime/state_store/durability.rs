@@ -19,14 +19,14 @@ use error_stack::{Report, ResultExt as _};
 use fjall::PersistMode;
 use meticulous::OptionExt as _;
 use nervix_execution::MemoryClass;
-use nervix_models::{LocalDatabaseFailures, LocalDatabaseOperation};
+use nervix_models::LocalDatabaseOperation;
 use nervix_primitives::sync::{
     Arc, Notify,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use super::{RUNTIME_STATE, RuntimePersistenceError, RuntimeStateStore};
-use crate::local_database::LocalDatabaseResultExt as _;
+use super::{RuntimePersistenceError, RuntimeStateStore};
+use crate::local_database::{LocalDatabaseResultExt as _, StoreFailures};
 
 /// Makes the writes a store already applied durable, sharing one synchronization among every
 /// writer that asks while it runs or before it starts.
@@ -147,9 +147,9 @@ impl DurabilityRound {
     fn finish(
         self,
         flushed: fjall::Result<()>,
-        failures: &LocalDatabaseFailures,
+        failures: &StoreFailures,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        match flushed.stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Sync) {
+        match flushed.stop_on_failure(failures, LocalDatabaseOperation::Sync) {
             Ok(()) => {
                 self.succeeded();
                 Ok(())
@@ -232,6 +232,16 @@ impl RuntimeStateStore {
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         DurabilityBarrier::synchronize(&self.durability, |round| self.synchronize_storage(round))
             .await
+    }
+
+    /// Puts every write this store applied on stable storage within the calling blocking job,
+    /// without sharing the synchronization: for a write its caller may not answer before it is
+    /// durable. A failure is the runtime state's failed sync, which stops the node.
+    pub(super) fn sync_now(&self) -> error_stack::Result<(), RuntimePersistenceError> {
+        self.db
+            .persist(PersistMode::SyncAll)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Sync)
+            .change_context(RuntimePersistenceError::WriteValue)
     }
 
     /// Synchronize the database in an ordinary blocking call as `round`, which the storage job owns

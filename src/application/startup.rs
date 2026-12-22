@@ -28,7 +28,7 @@ use thiserror::Error;
 use super::{Application, Args, NodeIdentity, NodeSettings, error, error::AppError};
 use crate::{
     ConfiguredFaultInjection, cluster,
-    local_database::{self, LocalDatabaseResultExt as _},
+    local_database::{self, LocalDatabaseResultExt as _, StoreFailures},
     registry::Registry,
     resource::ResourceStore,
     runtime::Runtime,
@@ -109,8 +109,7 @@ impl ApplicationStartup {
                     .with_poison_listener(local_database::poison_listener(failures.clone()))
                     .open()
                     .stop_on_failure(
-                        &failures,
-                        LocalDatabaseStore::Engine,
+                        &StoreFailures::new(failures, LocalDatabaseStore::Engine),
                         LocalDatabaseOperation::Open,
                     )
                     .change_context(NodeDatabaseOpenError::Open)?;
@@ -208,8 +207,7 @@ impl ApplicationStartup {
     ) {
         db.persist(PersistMode::SyncAll)
             .stop_on_failure(
-                failures,
-                LocalDatabaseStore::Engine,
+                &StoreFailures::new(failures.clone(), LocalDatabaseStore::Engine),
                 LocalDatabaseOperation::Close,
             )
             .discarded(

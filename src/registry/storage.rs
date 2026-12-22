@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 use crate::{
-    local_database::LocalDatabaseResultExt as _,
+    local_database::{LocalDatabaseResultExt as _, StoreFailures},
     registry::{
         domain_state::{DomainState, RegistryState, in_node_order},
         error::RegistryError,
@@ -973,14 +973,11 @@ fn log_registry_state(message: &str, state: &RegistryState) {
     }
 }
 
-/// The store a failure of the registry's storage names.
-const REGISTRY: LocalDatabaseStore = LocalDatabaseStore::Registry;
-
 struct ModelStorage {
     db: Database,
     index: Keyspace,
-    /// Reports the database's genuine failures, which stop the node, as each call meets one.
-    failures: LocalDatabaseFailures,
+    /// Reports the registry's genuine failures, which stop the node, as each call meets one.
+    failures: StoreFailures,
 }
 
 /// The output schema of a window route is read only when an omitted type needs it.
@@ -1048,7 +1045,7 @@ impl ModelStorage {
         let key = encode_key(domain, M::KIND, identifier)?;
         let Some(raw) = snapshot
             .get(&self.index, key)
-            .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Read)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .change_context(RegistryError::ReadValue)?
         else {
             return Ok(None);
@@ -1070,9 +1067,10 @@ impl ModelStorage {
         db: Database,
         failures: LocalDatabaseFailures,
     ) -> Result<Self, Report<RegistryError>> {
+        let failures = StoreFailures::new(failures, LocalDatabaseStore::Registry);
         let index = db
             .keyspace("models", keyspace_options)
-            .stop_on_failure(&failures, REGISTRY, LocalDatabaseOperation::Open)
+            .stop_on_failure(&failures, LocalDatabaseOperation::Open)
             .change_context(RegistryError::OpenKeyspace)?;
 
         Ok(Self {
@@ -1095,7 +1093,7 @@ impl ModelStorage {
         if self
             .index
             .get(key.clone())
-            .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Read)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .change_context(RegistryError::ReadValue)?
             .is_some()
         {
@@ -1114,7 +1112,7 @@ impl ModelStorage {
 
         self.index
             .insert(key, value)
-            .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Write)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
             .change_context(RegistryError::WriteValue)
     }
 
@@ -1152,7 +1150,7 @@ impl ModelStorage {
         }
         batch
             .commit()
-            .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Write)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Write)
             .change_context(RegistryError::WriteValue)
     }
 
@@ -1167,7 +1165,7 @@ impl ModelStorage {
         let Some(raw) = self
             .index
             .get(key)
-            .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Read)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .change_context(RegistryError::ReadValue)?
         else {
             return Ok(None);
@@ -1185,7 +1183,7 @@ impl ModelStorage {
         let key = encode_key(domain, kind, identifier.into())?;
         self.index
             .contains_key(key)
-            .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Read)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .change_context(RegistryError::ReadValue)
     }
 
@@ -1242,7 +1240,7 @@ impl ModelStorage {
         for guard in self.index.iter() {
             let (raw_key, raw_value) = guard
                 .into_inner()
-                .stop_on_failure(&self.failures, REGISTRY, LocalDatabaseOperation::Iterate)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
                 .change_context(RegistryError::ReadValue)?;
 
             let StoredModelKey {

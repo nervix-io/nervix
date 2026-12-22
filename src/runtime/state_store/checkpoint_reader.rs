@@ -17,12 +17,11 @@
 
 use std::io::{self, Cursor, Read};
 
-use nervix_models::{LocalDatabaseFailures, LocalDatabaseOperation};
+use nervix_models::LocalDatabaseOperation;
 
 #[cfg(any(test, feature = "testing"))]
 use super::generation::read_checkpoint;
 use super::{
-    RUNTIME_STATE,
     generation::{
         ArchivedStoredCheckpoint, CheckpointMetadata, RESTORE_STATE_CHUNK_BYTES, StoredCheckpoint,
         chunk_prefix,
@@ -43,7 +42,7 @@ pub(in crate::runtime) enum CheckpointReader {
         hasher: Box<blake3::Hasher>,
         /// Reports a genuine failure of a chunk read, which the reader's caller only sees as an
         /// I/O error.
-        failures: LocalDatabaseFailures,
+        failures: StoreFailures,
     },
 }
 
@@ -55,7 +54,7 @@ impl CheckpointReader {
         chunks: Keyspace,
         key: &[u8],
         checkpoint: StoredCheckpoint,
-        failures: LocalDatabaseFailures,
+        failures: StoreFailures,
     ) -> Self {
         match checkpoint {
             StoredCheckpoint::Inline(entry) => Self::Inline(Cursor::new(entry.payload)),
@@ -78,7 +77,7 @@ impl CheckpointReader {
         chunks: Keyspace,
         key: &[u8],
         metadata: CheckpointMetadata,
-        failures: LocalDatabaseFailures,
+        failures: StoreFailures,
     ) -> Self {
         Self::select(
             view,
@@ -154,7 +153,7 @@ impl Read for CheckpointReader {
                     key.extend_from_slice(&offset.to_be_bytes());
                     let chunk = view
                         .get(&*chunks, key)
-                        .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+                        .stop_on_failure(failures, LocalDatabaseOperation::Read)
                         .map_err(io::Error::other)?
                         .ok_or_else(|| io::Error::other("checkpoint chunk is missing"))?;
                     let expected = (metadata.length - *offset)
@@ -198,16 +197,11 @@ impl RuntimeStateStore {
         placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<Option<SelectedCopy>, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace = backup::active_namespace(
-            &self.failures,
-            &view,
-            &self.restore_publications,
-            &placement.domain,
-        )?;
+        let namespace = self.active_namespace(&view, &placement.domain)?;
         let key = namespace.key(placement)?;
         let Some(raw) = view
             .get(&self.latest, &key)
-            .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .map_err(|cause| {
                 Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
             })?
@@ -241,16 +235,11 @@ impl RuntimeStateStore {
         placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<Option<CheckpointReader>, RuntimePersistenceError> {
         let view = self.db.snapshot();
-        let namespace = backup::active_namespace(
-            &self.failures,
-            &view,
-            &self.restore_publications,
-            &placement.domain,
-        )?;
+        let namespace = self.active_namespace(&view, &placement.domain)?;
         let key = namespace.key(placement)?;
         let Some(raw) = view
             .get(&self.latest, &key)
-            .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .map_err(|cause| {
                 Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
             })?
@@ -289,7 +278,7 @@ pub(in crate::runtime) struct ListedCheckpoint {
     key: Vec<u8>,
     raw_bytes: u64,
     /// Reports a genuine failure of the reads that open the checkpoint later.
-    failures: LocalDatabaseFailures,
+    failures: StoreFailures,
 }
 
 /// A checkpoint's revision and its whole payload in one allocation aligned for archived access.
@@ -309,7 +298,7 @@ impl ListedCheckpoint {
         chunks: Keyspace,
         key: Vec<u8>,
         raw_bytes: u32,
-        failures: LocalDatabaseFailures,
+        failures: StoreFailures,
     ) -> Self {
         Self {
             placement,
@@ -344,7 +333,7 @@ impl ListedCheckpoint {
         let raw = self
             .view
             .get(&self.latest, &self.key)
-            .stop_on_failure(&self.failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Read)
             .map_err(|cause| {
                 Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
             })?;

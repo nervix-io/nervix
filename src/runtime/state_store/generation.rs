@@ -17,9 +17,9 @@
     )
 )]
 
-use nervix_models::{LocalDatabaseFailures, LocalDatabaseOperation};
+use nervix_models::LocalDatabaseOperation;
 
-use super::{RUNTIME_STATE, *};
+use super::*;
 
 /// Layout size of one persisted checkpoint segment.
 #[cfg_attr(
@@ -236,7 +236,7 @@ pub(super) fn indexed_revision(
 /// One current checkpoint has exactly one revision-index entry in the same database view.
 /// Comparing revisions never loads or decodes the retained payload.
 pub(super) fn latest_indexed_revision(
-    failures: &LocalDatabaseFailures,
+    failures: &StoreFailures,
     view: &fjall::Snapshot,
     latest: &Keyspace,
     index: &Keyspace,
@@ -249,7 +249,7 @@ pub(super) fn latest_indexed_revision(
         Some(item) => {
             let key = item
                 .key()
-                .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Iterate)
+                .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
                 .change_context(RuntimePersistenceError::ReadValue)?;
             Some(indexed_revision(placement_key, &key)?)
         }
@@ -257,13 +257,13 @@ pub(super) fn latest_indexed_revision(
     };
     if let Some(item) = entries.next() {
         item.key()
-            .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Iterate)
+            .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
             .change_context(RuntimePersistenceError::ReadValue)?;
         return Err(Report::new(RuntimePersistenceError::InvalidStorageFormat));
     }
     if view
         .size_of(latest, placement_key)
-        .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+        .stop_on_failure(failures, LocalDatabaseOperation::Read)
         .change_context(RuntimePersistenceError::ReadValue)?
         .is_some()
         != revision.is_some()
@@ -411,13 +411,13 @@ impl CheckpointChunkSet<'_> {
 
     pub(super) fn is_selected(
         &self,
-        failures: &LocalDatabaseFailures,
+        failures: &StoreFailures,
         view: &fjall::Snapshot,
         latest: &Keyspace,
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
         let Some(bytes) = view
             .size_of(latest, self.placement_key)
-            .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+            .stop_on_failure(failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
         else {
             return Ok(false);
@@ -430,7 +430,7 @@ impl CheckpointChunkSet<'_> {
         }
         let raw = view
             .get(latest, self.placement_key)
-            .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+            .stop_on_failure(failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
             .ok_or(RuntimePersistenceError::ReadValue)?;
         match StoredCheckpoint::decode(&raw)? {
@@ -463,7 +463,7 @@ pub(super) fn check_placement_bound(
 )]
 /// Non-security BLAKE3: checks node-owned checkpoint chunks against their selected metadata.
 pub(super) fn visit_chunks(
-    failures: &LocalDatabaseFailures,
+    failures: &StoreFailures,
     view: &impl Readable,
     chunks: &Keyspace,
     placement_key: &[u8],
@@ -481,7 +481,7 @@ pub(super) fn visit_chunks(
     for item in view.prefix(chunks, &prefix) {
         let (key, bytes) = item
             .into_inner()
-            .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Iterate)
+            .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
             .map_err(|cause| {
                 Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
             })?;
@@ -523,7 +523,7 @@ pub(super) fn visit_chunks(
 }
 
 pub(super) fn read_checkpoint(
-    failures: &LocalDatabaseFailures,
+    failures: &StoreFailures,
     view: &impl Readable,
     chunks: &Keyspace,
     placement_key: &[u8],
@@ -565,7 +565,7 @@ pub(super) fn read_checkpoint(
     )
 )]
 pub(super) fn remove_bounded(
-    failures: &LocalDatabaseFailures,
+    failures: &StoreFailures,
     db: &Database,
     keyspace: &Keyspace,
     prefix: &[u8],
@@ -579,7 +579,7 @@ pub(super) fn remove_bounded(
         check()?;
         let key = item
             .key()
-            .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Iterate)
+            .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
             .map_err(|cause| {
                 Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
             })?;
@@ -593,7 +593,7 @@ pub(super) fn remove_bounded(
         }
         let value_bytes = keyspace
             .size_of(&key)
-            .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Read)
+            .stop_on_failure(failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
             .ok_or(RuntimePersistenceError::ReadValue)?;
         let key_value_bytes = u64::try_from(key.len())
@@ -610,7 +610,7 @@ pub(super) fn remove_bounded(
         if bytes >= DELETE_BATCH_BYTES {
             batch
                 .commit()
-                .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Write)
+                .stop_on_failure(failures, LocalDatabaseOperation::Write)
                 .map_err(|cause| {
                     Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
                 })?;
@@ -621,7 +621,7 @@ pub(super) fn remove_bounded(
     if bytes > 0 {
         batch
             .commit()
-            .stop_on_failure(failures, RUNTIME_STATE, LocalDatabaseOperation::Write)
+            .stop_on_failure(failures, LocalDatabaseOperation::Write)
             .map_err(|cause| {
                 Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
             })?;
