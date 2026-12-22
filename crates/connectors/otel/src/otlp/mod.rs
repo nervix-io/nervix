@@ -2258,6 +2258,13 @@ mod prepared_request_tests;
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
+mod record_error_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
 mod tests {
     use nervix_connector::BackoffHintSource;
     use nervix_dns::{DnsConfiguration, NameServers};
