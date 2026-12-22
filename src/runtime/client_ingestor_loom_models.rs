@@ -7,7 +7,7 @@
 //!   either counted by the drain that follows the quiesce, or refused before anything is
 //!   dispatched under it.
 //! - **Depends on.** `IngestorQuiesceControl::track_client_batch`, the ingestor's acknowledgement
-//!   root trackers, and the Loom runner of `nervix-model-harness`.
+//!   root trackers and work counts, and the Loom runner of `nervix-model-harness`.
 //! - **Must not know.** The endpoint task, producers, the admission worker, or what a batch holds.
 //!
 //! One thread admits a batch and the other engages a quiesce and reads the counts a drain reads,
@@ -17,11 +17,13 @@
 //! that touch the same location. The draining thread therefore reads the root count once before it
 //! engages, as a drain that polls does. That read touches the count the admission raises, so Loom
 //! also explores running the whole admission, including its real read of the decision, before the
-//! engagement publishes. The model then observes whether the root counts' own orderings close the
-//! race. A yield would not do: after a thread yields, Loom never lets its loads return a value the
-//! thread saw before the yield, which hides exactly the stale read the race needs. `just test-loom`
-//! runs the model, and `just test-loom-qualification` shows that a drain loading either count
-//! instead of reading it by read-modify-write makes it fail.
+//! engagement publishes. The model then observes whether the counts' own orderings close the race.
+//! It reads the ingestor's work, all a stop's drain reads, before the roots: a read-modify-write of a
+//! root count that the admission raised would acquire the admission and hide a stale read of the work.
+//! A yield would not do in place of the read before the engagement: after a thread yields, Loom never
+//! lets its loads return a value the thread saw before the yield, which hides exactly the stale read
+//! the race needs. `just test-loom` runs the model, and `just test-loom-qualification` shows that a
+//! drain loading any of the counts instead of reading it by read-modify-write makes it fail.
 
 #![cfg_attr(
     nervix_lint,
@@ -38,7 +40,7 @@ use nervix_primitives::sync::Arc;
 
 use super::{
     IngestQuiesceMode, IngestorAckRootTrackers, IngestorQuiesceCause, IngestorQuiesceControl,
-    RuntimeMetrics,
+    NodeQuiesceCounters, RuntimeMetrics,
 };
 
 const ADMISSION_FENCE: InvariantId = InvariantId::new("runtime.client-ingestor.admission-fence");
@@ -64,12 +66,15 @@ fn loom_a_client_batch_racing_a_quiesce_is_counted_by_its_drain_or_refused() {
             metric_labels,
         ));
         let trackers = Arc::new(IngestorAckRootTrackers::detached());
+        let counters = Arc::new(NodeQuiesceCounters::default());
         let admitting_control = Arc::clone(&control);
         let admitting_trackers = Arc::clone(&trackers);
-        // An admitted batch keeps its root unresolved past the join, as one dispatched is.
+        let admitting_counters = Arc::clone(&counters);
+        // An admitted batch keeps its root unresolved and its work counted past the join, as one on
+        // its way into the graph does.
         let admission = spawn(move || {
             admitting_control
-                .track_client_batch(&admitting_trackers)
+                .track_client_batch(&admitting_trackers, &admitting_counters)
                 .ok()
         });
 
@@ -77,15 +82,16 @@ fn loom_a_client_batch_racing_a_quiesce_is_counted_by_its_drain_or_refused() {
         // see the module documentation. Nothing is decided on it.
         let held_before_the_quiesce = trackers.ingestor_outstanding();
         control.engage(IngestorQuiesceCause::OwnershipHandoff);
+        let work_held = counters.admitted_work();
         let held = trackers.ingestor_outstanding();
         let held_for_handoff = trackers.ingestor_outstanding_for_ownership_handoff();
         // Every decision was taken before the join below, which orders nothing either side read.
         let admitted = admission
             .join()
-            .assured("the admitting side only tracks and decides one batch");
+            .assured("the admitting side only counts and decides one batch");
         if admitted.is_some() {
             assert!(
-                held != 0 && held_for_handoff != 0,
+                work_held != 0 && held != 0 && held_for_handoff != 0,
                 "a client batch was admitted after a quiesce whose drain did not count it"
             );
         }

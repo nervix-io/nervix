@@ -28,23 +28,20 @@ use crate::runtime_ack::{AckCompletion, AckSet};
 /// Generously longer than any step here takes, so only a hang reaches it.
 const WAIT: Duration = Duration::from_secs(30);
 
-#[nervix_primitives::test]
-async fn runtime_report_chain_admitted_client_batch_log() {
-    use crate::{
-        runtime::report_observer::ReportLogObserver,
-        runtime_schema::{RuntimeValue, test_runtime_row},
-    };
-
-    let runtime = Runtime::default();
-    let domain = domain("tenant");
-    let ingestor = named::<IngestorName>("orders_in");
-    install_unpaced_test_domain(&runtime, &domain);
+/// The admission worker of the client ingestor `ingestor` of `domain`, which `runtime` runs. Its one
+/// route copies each row's `id` into the relay `orders`, whose branch entrypoint `senders` names.
+pub(super) fn admission_worker(
+    runtime: &Runtime,
+    domain: &DomainName,
+    ingestor: &IngestorName,
+    senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
+) -> ClientIntake {
     let handles = runtime
-        .ingest_task_handles(&domain, &ingestor, nervix_models::Unit::SINGLE)
+        .ingest_task_handles(domain, ingestor, nervix_models::Unit::SINGLE)
         .assured("the fixture ingestor attaches before its domain ends");
     let schema = test_schema(&[("id", ParseAsType::U64)]);
     let route = bind_ingestor_route_for_test(
-        &ModelName::from(&ingestor),
+        &ModelName::from(ingestor),
         IngestorMetadataDeclaration::NONE,
         false,
         &nervix_plexus::parse_route_construction("SET id = input.id")
@@ -66,13 +63,13 @@ async fn runtime_report_chain_admitted_client_batch_log() {
     .assured("the fixture route binds its one field");
     let metrics = runtime.inner.metrics.clone();
     let labels = metrics.register_ingestor_quiesce(
-        &domain,
-        &ingestor,
+        domain,
+        ingestor,
         nervix_models::Unit::SINGLE,
         None,
         nervix_models::IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer),
     );
-    let intake = ClientIntake {
+    ClientIntake {
         runtime: runtime.clone(),
         schema,
         request: RequestIntake {
@@ -91,11 +88,11 @@ async fn runtime_report_chain_admitted_client_batch_log() {
                 }),
                 filter_where: None,
             },
-            parametrized_senders: HashMap::default(),
+            parametrized_senders: senders,
             metrics: metrics.resolve_global_node_message_metrics(
-                &domain,
+                domain,
                 ModelKind::Ingestor,
-                &ModelName::from(&ingestor),
+                &ModelName::from(ingestor),
                 None,
                 "received",
             ),
@@ -104,34 +101,56 @@ async fn runtime_report_chain_admitted_client_batch_log() {
                 metrics,
                 labels,
             )),
+            work: runtime.unit_quiesce_counters(
+                domain,
+                NodeUnitRef::new(
+                    NodeRef::new(ModelKind::Ingestor, ingestor),
+                    nervix_models::Unit::SINGLE,
+                ),
+            ),
         },
         ack_timeout: WAIT,
         allowance: None,
-    };
+    }
+}
+
+/// One row a producer submitted, as the admission worker takes it over.
+pub(super) async fn submitted_row(runtime: &Runtime) -> AdmissionJob {
+    use crate::runtime_schema::{RuntimeValue, test_runtime_row};
+
     let body = test_runtime_row([("id".into(), RuntimeValue::U64(1))])
         .one_row_batch()
         .encode_arrow_ipc(runtime.executor())
         .await
         .assured("the fixture has a valid Arrow batch for client admission");
+    AdmissionJob {
+        user: UserName::parse("fixture_user").assured("a literal user name"),
+        attachment: ClientAttachmentId::from_u128(1),
+        submission: submission(1),
+        body: Bytes::copy_from_slice(body.as_ref()),
+        max_batch_rows: NonZeroU32::new(nervix_models::ClientBatchRows::DEFAULT)
+            .assured("the default row allowance is nonzero"),
+        max_batch_bytes: NonZeroU64::new(1024 * 1024)
+            .assured("the fixture grants a nonzero batch allowance"),
+    }
+}
+
+#[nervix_primitives::test]
+async fn runtime_report_chain_admitted_client_batch_log() {
+    use crate::runtime::report_observer::ReportLogObserver;
+
+    let runtime = Runtime::default();
+    let domain = domain("tenant");
+    let ingestor = named::<IngestorName>("orders_in");
+    install_unpaced_test_domain(&runtime, &domain);
+    let intake = admission_worker(&runtime, &domain, &ingestor, HashMap::default());
+    let batch = submitted_row(&runtime).await;
     runtime
         .domain_clock_lifecycle(&domain)
         .assured("the fixture retains routing while withdrawing its clock publication")
         .mark_missing();
     let mut logs = ReportLogObserver::new();
-    let outcome = logs
-        .observe(
-            intake.admit(AdmissionJob {
-                user: UserName::parse("fixture_user").assured("a literal user name"),
-                attachment: ClientAttachmentId::from_u128(1),
-                submission: submission(1),
-                body: Bytes::copy_from_slice(body.as_ref()),
-                max_batch_rows: NonZeroU32::new(nervix_models::ClientBatchRows::DEFAULT)
-                    .assured("the default row allowance is nonzero"),
-                max_batch_bytes: NonZeroU64::new(1024 * 1024)
-                    .assured("the fixture grants a nonzero batch allowance"),
-            }),
-        )
-        .await;
+    let outcome = logs.observe(intake.admit(batch)).await;
     let AdmissionResult::Admitted { completion, .. } = outcome else {
         panic!("a decoded batch that fails during dispatch was already admitted");
     };
@@ -890,7 +909,7 @@ fn a_detail_is_cut_to_its_bound_at_a_character_boundary() {
 }
 
 #[test]
-fn a_batch_validated_under_a_hold_is_refused_with_its_root_resolved() {
+fn a_batch_validated_under_a_hold_is_refused_with_nothing_left_for_a_drain() {
     let metrics = RuntimeMetrics::default();
     let domain = DomainName::parse("tenant").assured("a literal domain name");
     let ingestor = IngestorName::parse("orders_in").assured("a literal ingestor name");
@@ -903,21 +922,33 @@ fn a_batch_validated_under_a_hold_is_refused_with_its_root_resolved() {
     );
     let control = IngestorQuiesceControl::new(IngestQuiesceMode::Suspend, metrics, metric_labels);
     let trackers = IngestorAckRootTrackers::detached();
+    let counters = Arc::new(NodeQuiesceCounters::default());
 
-    let (root, _completion) = control
-        .track_client_batch(&trackers)
+    let AdmittedClientBatch {
+        root,
+        completion: _completion,
+        work,
+    } = control
+        .track_client_batch(&trackers, &counters)
         .assured("an open control admits the batch");
     assert_eq!(
         trackers.ingestor_outstanding(),
         1,
         "an admitted batch's root is tracked before it is dispatched"
     );
+    assert_eq!(
+        counters.admitted_work(),
+        1,
+        "an admitted batch counts among its ingestor's work before it is dispatched"
+    );
+    drop(work);
+    assert_eq!(counters.admitted_work(), 0);
     root.ack_success();
     assert_eq!(trackers.ingestor_outstanding(), 0);
 
     control.engage(IngestorQuiesceCause::EntityHold);
     let refused = control
-        .track_client_batch(&trackers)
+        .track_client_batch(&trackers, &counters)
         .err()
         .assured("an engaged hold refuses the batch");
     assert_eq!(refused, ClientSubmissionRefusal::Suspended);
@@ -926,11 +957,16 @@ fn a_batch_validated_under_a_hold_is_refused_with_its_root_resolved() {
         0,
         "a refused batch leaves no root for a drain to wait for"
     );
+    assert_eq!(
+        counters.admitted_work(),
+        0,
+        "a refused batch leaves no work for a drain to wait for"
+    );
 
     control.release(IngestorQuiesceCause::EntityHold);
     control.engage(IngestorQuiesceCause::OwnershipHandoff);
     let refused = control
-        .track_client_batch(&trackers)
+        .track_client_batch(&trackers, &counters)
         .err()
         .assured("an ownership handoff refuses the batch for good");
     assert_eq!(refused, ClientSubmissionRefusal::Draining);

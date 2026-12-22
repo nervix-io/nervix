@@ -1609,6 +1609,10 @@ impl MemoryPressurePause {
 #[path = "ingestor_quiesce_endpoint_tests.rs"]
 mod endpoint_tests;
 
+#[cfg(all(test, feature = "loom"))]
+#[path = "ingestor_quiesce_endpoint_loom_models.rs"]
+mod endpoint_loom_models;
+
 #[cfg(test)]
 #[cfg_attr(
     nervix_lint,

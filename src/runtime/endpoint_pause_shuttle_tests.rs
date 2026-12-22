@@ -25,7 +25,10 @@ use nervix_primitives::task::spawn;
 use super::*;
 use crate::{
     metrics::RuntimeMetrics,
-    runtime::ingestor_quiesce::{EndpointPauseIntake, IngestorQuiesceCause},
+    runtime::{
+        NodeQuiesceCounters,
+        ingestor_quiesce::{EndpointPauseIntake, IngestorQuiesceCause},
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -64,6 +67,7 @@ fn ending_races_resume(ending: ClientEnding) {
         let client = spawn(async move {
             let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(4));
             let EndpointPauseIntake::Waiting(wait) = client_control.pause_endpoint(
+                &Arc::new(NodeQuiesceCounters::default()),
                 b"held",
                 metadata,
                 Timestamp::from_unix_nanos(1),
@@ -158,6 +162,7 @@ fn disconnect_races_returning_the_body() {
         let client_control = control.clone();
         let client = spawn(async move {
             let EndpointPauseIntake::Waiting(wait) = client_control.pause_endpoint(
+                &Arc::new(NodeQuiesceCounters::default()),
                 b"held",
                 IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(4)),
                 Timestamp::from_unix_nanos(1),
@@ -248,8 +253,15 @@ fn admitted_request_races_a_pause() {
             })
         };
         let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(8));
-        match control.pause_endpoint(b"admitted", metadata, Timestamp::from_unix_nanos(1), None) {
-            EndpointPauseIntake::Live => {
+        let work = Arc::new(NodeQuiesceCounters::default());
+        match control.pause_endpoint(
+            &work,
+            b"admitted",
+            metadata,
+            Timestamp::from_unix_nanos(1),
+            None,
+        ) {
+            EndpointPauseIntake::Live(_admitted) => {
                 lifecycle.ingestion_time(&domain, &ingestor).assured(
                     "a request let in before the quiesce takes its ingestion time wherever the \
                      pause lands",

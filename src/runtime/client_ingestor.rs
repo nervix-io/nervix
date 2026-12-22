@@ -911,6 +911,7 @@ impl IngestorInstance<RuntimeIngestorHostSpec> for ClientProducerConnector {
             quiesce,
             readiness,
             connector_host,
+            unit,
             ..
         } = host;
         let Self(ClientProducerConnectorPlan { plan, generation }) = *self;
@@ -932,6 +933,10 @@ impl IngestorInstance<RuntimeIngestorHostSpec> for ClientProducerConnector {
                 "a client ingestor's endpoint ended while its execution was installed"
             );
         }
+        let work = runtime.unit_quiesce_counters(
+            &domain,
+            NodeUnitRef::new(NodeRef::new(ModelKind::Ingestor, &ingestor), unit),
+        );
         let intake = ClientIntake {
             runtime,
             request: RequestIntake {
@@ -946,6 +951,7 @@ impl IngestorInstance<RuntimeIngestorHostSpec> for ClientProducerConnector {
                 parametrized_senders,
                 metrics,
                 quiesce: quiesce.clone(),
+                work,
             },
             schema: plan.schema,
             ack_timeout: plan.policy.ack_timeout,
@@ -1950,9 +1956,13 @@ impl ClientIntake {
     /// that fails at once. Under a quiesce the batch is refused instead and charged nothing, since
     /// its producer sends it again once admission reopens.
     async fn consume_rejected(&self, rejection: &RateLimitRejection) -> AdmissionResult {
-        let trackers = self.request.context.handles.ack_root_trackers();
-        let (root, completion) = match self.request.quiesce.track_client_batch(trackers) {
-            Ok(tracked) => tracked,
+        // The batch counts among the ingestor's work until its own arms handled the rejection.
+        let AdmittedClientBatch {
+            root,
+            completion,
+            work: _handled,
+        } = match self.request.track_client_batch() {
+            Ok(admitted) => admitted,
             Err(refusal) => {
                 return AdmissionResult::Refused {
                     refusal,
@@ -2069,9 +2079,12 @@ impl ClientIntake {
                 };
             }
         };
-        let trackers = self.request.context.handles.ack_root_trackers();
-        let (root, completion) = match self.request.quiesce.track_client_batch(trackers) {
-            Ok(tracked) => tracked,
+        let AdmittedClientBatch {
+            root,
+            completion,
+            work,
+        } = match self.request.track_client_batch() {
+            Ok(admitted) => admitted,
             Err(refusal) => {
                 return AdmissionResult::Refused {
                     refusal,
@@ -2090,6 +2103,8 @@ impl ClientIntake {
             .request
             .dispatch_client_batch(&self.runtime, batch)
             .await;
+        // The batch's rows are in the graph, which counts them from here on.
+        drop(work);
         match dispatched {
             Ok(()) => root.ack_success(),
             Err(error) => {
@@ -2109,25 +2124,51 @@ impl ClientIntake {
     }
 }
 
+/// A validated client batch its ingestor's quiesce let in.
+pub(in crate::runtime) struct AdmittedClientBatch {
+    /// The batch's ACK root, whose own share its holder resolves once the batch is dispatched.
+    pub(in crate::runtime) root: AckSet,
+    pub(in crate::runtime) completion: AckCompletion,
+    /// Counts the batch among its ingestor's work until its rows are in the graph. A stop's drain
+    /// reads no ACK root, so this is what it waits for.
+    pub(in crate::runtime) work: NodeQuiesceWorkGuard,
+}
+
+impl RequestIntake {
+    /// Admits a validated client batch as [`IngestorQuiesceControl::track_client_batch`] decides,
+    /// under this intake's ACK roots and counted among its ingestor's work.
+    fn track_client_batch(&self) -> Result<AdmittedClientBatch, ClientSubmissionRefusal> {
+        self.quiesce
+            .track_client_batch(self.context.handles.ack_root_trackers(), &self.work)
+    }
+}
+
 impl IngestorQuiesceControl {
-    /// Tracks the ACK root of a validated client batch and then decides whether it may be
-    /// dispatched: the fence against a quiesce that engaged while the batch was validated.
+    /// Tracks the ACK root of a validated client batch and counts the batch among its ingestor's
+    /// `work`, and then decides whether it may be dispatched: the fence against a quiesce that
+    /// engaged while the batch was validated.
     ///
-    /// The root is tracked before the decision is read, so either the drain that follows a
-    /// quiesce counts this root and waits for it, or this read observes the quiesce and the batch
-    /// is refused with its root resolved before anything was dispatched under it. Tracking the
-    /// root and the drain's read of the root count are both read-modify-writes of that count, so
+    /// The root is tracked and the batch counted before the decision is read, so either the drain
+    /// that follows a quiesce counts this batch and waits for it, or this read observes the quiesce
+    /// and the batch is refused with its root resolved before anything was dispatched under it.
+    /// Raising each count and the drain's read of it are both read-modify-writes of that count, so
     /// whichever comes second observes the first, as `AckRootTracker::outstanding` explains.
     pub(in crate::runtime) fn track_client_batch(
         &self,
         trackers: &IngestorAckRootTrackers,
-    ) -> Result<(AckSet, AckCompletion), ClientSubmissionRefusal> {
+        work: &Arc<NodeQuiesceCounters>,
+    ) -> Result<AdmittedClientBatch, ClientSubmissionRefusal> {
         let (root, completion) = trackers.tracked_root();
+        let work = NodeQuiesceWorkGuard::begin(work.clone());
         if let Some(refusal) = self.client_intake_state().refusal() {
             root.ack_success();
             return Err(refusal);
         }
-        Ok((root, completion))
+        Ok(AdmittedClientBatch {
+            root,
+            completion,
+            work,
+        })
     }
 
     /// Whether a client ingestor admits a batch under the current publication. An ownership

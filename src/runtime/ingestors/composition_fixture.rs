@@ -383,6 +383,16 @@ impl ComposingNode {
         test_ingestor_quiesce_control(&self.runtime, &self.domain, &self.ingestor().name, mode)
     }
 
+    /// Registers `quiesce` as the control of the fixture's unit, as preparing the unit does, so a
+    /// pause or a stop of its domain engages it.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn register_quiesce(&self, quiesce: &Arc<IngestorQuiesceControl>) {
+        self.runtime
+            .inner
+            .ingestor_quiescence
+            .insert(self.ingestor().runtime_key(), quiesce.clone());
+    }
+
     /// Holds the domain's clock at the instant it reads now, and returns that instant. From then on
     /// the clock reads only the instants [`Self::hold_clock_at`] holds it at, so a busy host can
     /// delay a unit's cadence but never move the instant one of its beats falls due.

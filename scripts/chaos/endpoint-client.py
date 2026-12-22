@@ -1,4 +1,4 @@
-"""The external endpoint client of the endpoints and paused-endpoint scenarios.
+"""The external endpoint client of the endpoints, paused-endpoint and stopped-requests scenarios.
 
 Runs inside the pinned Python tool image and uses only the standard library. Three modes share one
 ledger format, one NDJSON object per line on standard output, flushed as it is written, so the

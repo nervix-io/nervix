@@ -174,7 +174,8 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
 2. **Messages in motion finish.** The domain's graph keeps running, and so does its clock. Every
    collector, route buffer and emitter buffer is flushed whatever its cadence, and a publish attempt
    already on the wire runs to its outcome. The stop waits, with no limit, until nothing is in
-   motion: no step in hand, no batch queued for a consumer that takes it, no publish on the wire.
+   motion: no admitted request or client batch still on its way to a relay, no step in hand, no
+   batch queued for a consumer that takes it, no publish on the wire.
 3. **Held work is cut and reported.** Work that cannot move on does not hold the stop open: messages
    a `REQUIRED WAIT` retains, records an emitter holds for a retry, rows a reorderer or correlator
    holds until their time or their partner, and work queued behind any of them. Until each kind
@@ -245,7 +246,7 @@ stop waits. Each count has its own unit:
 
 | In the answer | What it counts |
 | --- | --- |
-| `steps and batches in hand` | Steps a node was running, and batches it had queued, collected or buffered for a route |
+| `steps and batches in hand` | Steps a node was running, requests and client batches an ingestor had admitted and not yet handed to its routes, and batches a node had queued, collected or buffered for a route |
 | `batches being delivered` | Batches a relay held for consumers that take them; a batch waiting for attached and for detached consumers counts once for each of the two |
 | `a relay admitting a batch` | The relay itself, once, when it took a batch while its node looked at what the domain held |
 | `records still to publish` | Records an emitter held to publish and its connector had not confirmed, the records of a publish on the wire included |

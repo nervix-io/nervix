@@ -746,11 +746,11 @@ impl RuntimeIngestorHost {
                     quiesce: self.quiesce.clone(),
                     metrics: self.metrics.clone(),
                     parametrized_senders: self.parametrized_senders.clone(),
+                    work: self.work.clone(),
                 },
                 codec: self.codec.clone(),
                 decode_rejections: self.decode_rejections.clone(),
                 unfolding_refused: self.interactions.unfolding_refused.clone(),
-                work: self.work.clone(),
             }),
         }
     }

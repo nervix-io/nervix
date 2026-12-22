@@ -2017,9 +2017,9 @@ impl FilledCpuPlace {
     }
 }
 
-/// Lets the work a modeled drop races take some turns first, in half of the schedules. A drop takes
-/// far fewer turns than the work it ends, so without them nearly every schedule finds that work where
-/// it waited as the race began, and none finds it further on.
+/// Lets the work a modeled drop or stop races take some turns first, in half of the schedules. Either
+/// takes far fewer turns than the work it meets, so without them nearly every schedule finds that
+/// work where it waited as the race began, and none finds it further on.
 #[cfg(feature = "shuttle")]
 pub(super) async fn let_the_raced_work_go_on() {
     use shuttle::rand::{Rng as _, thread_rng};

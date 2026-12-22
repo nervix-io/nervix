@@ -342,7 +342,7 @@ path = "src/runtime/state_store.rs"
 weakened = ".fetch_sub(1, Ordering::Relaxed)"
 
 [[invariant]]
-claim = "A client batch whose admission races a quiesce is either counted by the drain that follows the quiesce or refused before anything is dispatched under it: the admission tracks its root by read-modify-write before it reads the quiesce publication, the quiesce publishes before the drain reads the root counts, and the drain reads each count by read-modify-write, so one side observes the other."
+claim = "A client batch whose admission races a quiesce is either counted by the drain that follows the quiesce or refused before anything is dispatched under it: the admission tracks its root and counts the batch among its ingestor's work by read-modify-write before it reads the quiesce publication, the quiesce publishes before the drain reads the root counts or the work, and the drain reads each count by read-modify-write, so one side observes the other."
 id = "runtime.client-ingestor.admission-fence"
 package = "nervix-server"
 test = "runtime::client_ingestor::loom_models::loom_a_client_batch_racing_a_quiesce_is_counted_by_its_drain_or_refused"
@@ -363,6 +363,28 @@ original = "self.ownership_handoff_outstanding.read()"
 path = "src/runtime_ack.rs"
 weakened = "self.ownership_handoff_outstanding.load(Ordering::Acquire)"
 
+[[qualification]]
+failure = "a client batch was admitted after a quiesce whose drain did not count it"
+id = "runtime.client-ingestor.drain-loads-the-work"
+invariant = "runtime.client-ingestor.admission-fence"
+original = "self.admitted.read()"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "An endpoint request whose admission races a quiesce is either counted by the drain that follows the quiesce or kept out of the graph: the admission counts the request among its ingestor's work by read-modify-write before the read of the quiesce publication that lets it in, the quiesce publishes before the drain reads the work, and the drain reads it by read-modify-write, so one side observes the other."
+id = "runtime.endpoint-request.admission-fence"
+package = "nervix-server"
+test = "runtime::ingestor_quiesce::endpoint_loom_models::loom_an_endpoint_request_racing_a_quiesce_is_counted_by_its_drain_or_kept_out"
+
+[[qualification]]
+failure = "an endpoint request was let in after a quiesce whose drain did not count it"
+id = "runtime.endpoint-request.drain-loads-the-work"
+invariant = "runtime.endpoint-request.admission-fence"
+original = "self.admitted.read()"
+path = "src/runtime/entity_gate.rs"
+weakened = "self.admitted.load(Ordering::Acquire)"
+
 [[invariant]]
 claim = "A batch a node publishes into a relay while a drain observes the domain is never missing from the observation: the relay admits the batch before the node lets it go, the observation reads every relay's admission sequence before and after the node's count, and acquiring the node's release makes the admission visible to the closing read."
 id = "runtime.local-drain.moving-batch"
@@ -373,7 +395,7 @@ test = "runtime::local_drain::loom_models::loom_a_batch_published_while_a_drain_
 failure = "a drain observation reported no work while a batch moved from a node into a relay"
 id = "runtime.local-drain.relaxed-node-work"
 invariant = "runtime.local-drain.moving-batch"
-original = "self.admitted.load(Ordering::Acquire)"
+original = "self.admitted.read()"
 path = "src/runtime/entity_gate.rs"
 weakened = "self.admitted.load(Ordering::Relaxed)"
 
