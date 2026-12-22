@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Focused tests of which stored revision ends a claim's wait, of when a failed save is
-//!   tried again, and of what one save stores, waits for and leaves behind as its unit ends, or as
+//! - **Owns.** Focused tests of which stored revision ends a claim's wait, of which claims the unit
+//!   owes a save, and of what one save stores, waits for and leaves behind as its unit ends, or as
 //!   the unit's owner history goes on.
 //! - **Depends on.** The production accounting and save, the runtime's executor and state store in
 //!   a temporary directory.
@@ -222,75 +222,68 @@ fn lifecycle_of(count: u64) -> Vec<BranchSnapshotEntry<Option<BranchKey>>> {
 /// such as the save that was already running as the claim installed, does not end its wait.
 #[test]
 fn a_claim_waits_for_a_stored_lifecycle_of_its_revision_or_a_newer_one() {
-    let mut lifecycle = ClaimedLifecycle::new(RuntimeReconnectBackoff::default());
-    assert!(
-        !lifecycle.owes_save(),
-        "a unit no claim waits in stores nothing for one"
-    );
+    let mut lifecycle = ClaimedLifecycle::new();
     let first = lifecycle.await_stored(3);
     let mut second = std::pin::pin!(lifecycle.await_stored(5).reached());
-    assert!(lifecycle.owes_save());
 
     lifecycle.observe_stored(4);
     assert_eq!(first.reached().now_or_never(), Some(true));
-    assert_eq!(second.as_mut().now_or_never(), None);
-    assert!(
-        lifecycle.owes_save(),
+    assert_eq!(
+        second.as_mut().now_or_never(),
+        None,
         "the stored lifecycle does not name the second claim's key"
     );
 
     lifecycle.observe_stored(5);
     assert_eq!(second.now_or_never(), Some(true));
-    assert!(
-        !lifecycle.owes_save(),
-        "one save covers every claim it names"
-    );
 }
 
-/// A failed save is tried again at its backoff's pace, and only while a claim waits for it: any
-/// other save of the lifecycle that covers the claim ends the retry with the wait.
+/// The claims that installed before a save starts share it, and each claim is given one save: when
+/// it fails, its claims wait for whatever else stores the lifecycle, and only a claim that installs
+/// later asks for another.
 #[test]
-fn a_failed_save_is_tried_again_after_its_backoff_only_while_a_claim_waits() {
-    let mut lifecycle = ClaimedLifecycle::new(RuntimeReconnectBackoff::default());
-    lifecycle.save_failed();
-    assert_eq!(
-        lifecycle.next_retry(),
-        None,
-        "no claim waits for the save that failed"
-    );
-
-    let claim = lifecycle.await_stored(3);
-    let failed_at = Instant::now();
-    lifecycle.save_failed();
-    let retry_at = lifecycle
-        .next_retry()
-        .expect("a failed save that a claim waits for is tried again");
-    assert!(retry_at > failed_at);
-    lifecycle.retry_due(failed_at);
+fn a_unit_starts_one_save_for_its_claims_and_another_only_for_a_later_claim() {
+    let mut lifecycle = ClaimedLifecycle::new();
     assert!(
-        !lifecycle.owes_save(),
-        "the failed save waits for its next attempt"
+        !lifecycle.take_due_save(),
+        "a unit no claim waits in stores nothing for one"
     );
-    lifecycle.retry_due(retry_at);
-    assert!(lifecycle.owes_save(), "the next attempt is due");
-    assert_eq!(lifecycle.next_retry(), None);
+    let first = lifecycle.await_stored(3);
+    let second = lifecycle.await_stored(5);
+    assert!(lifecycle.take_due_save());
+    assert!(
+        !lifecycle.take_due_save(),
+        "one save is started for both claims, and none again when it fails"
+    );
 
-    lifecycle.save_failed();
-    lifecycle.observe_stored(3);
-    assert_eq!(
-        lifecycle.next_retry(),
-        None,
+    let third = lifecycle.await_stored(7);
+    assert!(
+        lifecycle.take_due_save(),
+        "a claim that installed since asks for a save of its own"
+    );
+    lifecycle.observe_stored(7);
+    for claim in [first, second, third] {
+        assert_eq!(
+            claim.reached().now_or_never(),
+            Some(true),
+            "the later save names the keys of the earlier claims as well"
+        );
+    }
+
+    let fourth = lifecycle.await_stored(9);
+    lifecycle.observe_stored(9);
+    assert_eq!(fourth.reached().now_or_never(), Some(true));
+    assert!(
+        !lifecycle.take_due_save(),
         "another save stored what the claim waited for"
     );
-    assert!(!lifecycle.owes_save());
-    assert_eq!(claim.reached().now_or_never(), Some(true));
 }
 
 /// The claims of a unit end with its moves, so a claim still waiting then learns that no stored
 /// lifecycle names its key.
 #[test]
 fn a_claim_whose_unit_ended_its_moves_learns_that_no_lifecycle_names_its_key() {
-    let mut lifecycle = ClaimedLifecycle::new(RuntimeReconnectBackoff::default());
+    let mut lifecycle = ClaimedLifecycle::new();
     let claim = lifecycle.await_stored(3);
     drop(lifecycle);
     assert_eq!(claim.reached().now_or_never(), Some(false));

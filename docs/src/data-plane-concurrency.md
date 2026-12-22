@@ -2824,9 +2824,9 @@ each other cannot deadlock. A claimed branch's build that waits for capacity rep
 and the end of the unit's moves (its stop, its handoff or its retired transition) ends that wait. A
 retained branch that resumes once its origin is confirmed builds the same way, and a forget or the
 expiry of its released slot while the build waits drops what was built: the key's location then
-resolves as if the slot had never been retained. A failed step is tried again after the runtime's
-reconnect backoff, which grows with each failure; each request is bounded by the
-partition-transition request's deadline.
+resolves as if the slot had never been retained. A failed step, other than a processor claimant's
+save of its lifecycle, is tried again after the runtime's reconnect backoff, which grows with each
+failure; each request is bounded by the partition-transition request's deadline.
 
 A materialized read of a key whose row may still lie in its holder reads the key's unit under the
 current count, then the holder, then the current unit again. The holder's row is the value that was
@@ -2916,10 +2916,10 @@ The save runs on a task of its own, so that even a large lifecycle does not hold
 reads and commands. The unit also goes on taking its other keys' input until more input of installed
 claims waits than their bound allows. One save runs at a time. It covers every claim that installed
 before it started, and a claim that installs while it runs waits for the next one. The save takes
-its working set from the bulk memory class and waits for room there. A save that fails starts again
-after the runtime's reconnect backoff while a claim still waits for it. A lifecycle that needs more
-memory than the whole class has cannot be saved this way, so the unit's own snapshot, which takes no
-charge, falls due at once and stores it.
+its working set from the bulk memory class and waits for room there. A save that fails is reported
+and not repeated: its claims wait for the unit's next periodic snapshot, or for the save of a claim
+that installs before that. A lifecycle that needs more memory than the whole class has cannot be
+saved this way, so the unit's own snapshot, which takes no charge, falls due at once and stores it.
 
 The save puts the lifecycle in the node's memory before it writes the store. A unit started again in
 the same process goes on from the lifecycle in memory, so that one must never be older than the

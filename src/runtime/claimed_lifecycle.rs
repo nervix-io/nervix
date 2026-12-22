@@ -4,7 +4,7 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Which revision of a claimant unit's lifecycle is known to be stored, the newest one
-//!   its installed claims wait for, when a failed save is tried again, and the one save of the
+//!   its installed claims wait for, whether the unit owes them a save, and the one save of the
 //!   lifecycle that runs beside the unit's loop for them.
 //! - **Depends on.** A unit's branch keys and lifetimes, its owner history, the lifecycle's measured
 //!   encoding, the lifecycle this node holds in memory, the bounded executor and the state store.
@@ -20,8 +20,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "claims that installed their keys' branches share one save of their unit's \
-                  lifecycle, again only after a failed one"
+        reason = "claims that installed their keys' branches since the last save share one save \
+                  of their unit's lifecycle"
     )
 )]
 
@@ -33,12 +33,11 @@ use nervix_execution::{
 use nervix_primitives::{
     sync::{CancellationToken, StdArc, watch},
     task::AbortOnDropHandle,
-    time::Instant,
 };
 
 use super::{
     BranchKey, BranchSnapshotEntry, CheckpointLineageHandle, PersistedRuntimeStateEntry, Runtime,
-    RuntimeReconnectBackoff, RuntimeStatePlacement, RuntimeStateStore,
+    RuntimeStatePlacement, RuntimeStateStore,
     branch_lifecycle_state::BranchLifecycleCheckpoint,
     branch_lru_state::{BranchLruSnapshotError, LifecycleFootprint},
 };
@@ -55,36 +54,43 @@ mod tests;
 /// and the key is claimed again from the holder that still keeps its state. Any save of the
 /// lifecycle settles it, whether made for the claim, by the unit's periodic snapshot, by an offer
 /// to its replicas or by a reset's commit.
+///
+/// The unit starts one save for each claim, shared with the claims that installed before it. A save
+/// that fails is not repeated: its claims wait for whichever of the other saves comes next.
 pub(super) struct ClaimedLifecycle {
     /// The newest stored revision these claims were told of, which each of them waits on.
     stored: watch::Sender<u64>,
-    /// The newest revision an installed claim waits for, until a stored one covers it.
-    owed: Option<u64>,
-    /// When the save is tried again after it failed, while it is still owed.
-    retry_at: Option<Instant>,
-    backoff: RuntimeReconnectBackoff,
+    /// What the installed claims wait for, until a stored revision covers it.
+    owed: Option<OwedLifecycle>,
+}
+
+/// The lifecycle the installed claims of a unit wait for.
+struct OwedLifecycle {
+    /// The newest revision one of the claims waits for.
+    revision: u64,
+    /// Whether a claim installed since the last save for these claims started, so the unit starts
+    /// another.
+    save_due: bool,
 }
 
 impl ClaimedLifecycle {
-    /// The accounting of a unit that installed no claim yet, whose failed saves are tried again at
-    /// the pace of `backoff`.
-    pub(super) fn new(backoff: RuntimeReconnectBackoff) -> Self {
+    /// The accounting of a unit that installed no claim yet.
+    pub(super) fn new() -> Self {
         let (stored, _) = watch::channel(0);
-        Self {
-            stored,
-            owed: None,
-            retry_at: None,
-            backoff,
-        }
+        Self { stored, owed: None }
     }
 
     /// Makes a claim, whose key's branch the unit's lifecycle names since `revision`, wait until a
     /// lifecycle of that revision or a newer one is stored.
     pub(super) fn await_stored(&mut self, revision: u64) -> StoredRevision {
-        self.owed = match self.owed {
-            Some(owed) => Some(owed.max(revision)),
-            None => Some(revision),
+        let newest = match &self.owed {
+            Some(owed) => owed.revision.max(revision),
+            None => revision,
         };
+        self.owed = Some(OwedLifecycle {
+            revision: newest,
+            save_due: true,
+        });
         StoredRevision {
             stored: self.stored.subscribe(),
             revision,
@@ -95,49 +101,28 @@ impl ClaimedLifecycle {
     /// it covers.
     pub(super) fn observe_stored(&mut self, revision: u64) {
         // The unit asks on every pass of its loop, and almost always no claim waits.
-        let Some(owed) = self.owed else {
+        let Some(owed) = &self.owed else {
             return;
         };
-        let advanced = self.stored.send_if_modified(|stored| {
+        let covers_every_claim = owed.revision <= revision;
+        self.stored.send_if_modified(|stored| {
             if revision <= *stored {
                 return false;
             }
             *stored = revision;
             true
         });
-        if advanced {
-            self.retry_at = None;
-            self.backoff.reset();
-        }
-        if owed <= revision {
+        if covers_every_claim {
             self.owed = None;
         }
     }
 
-    /// Whether a claim waits for a lifecycle no save has stored yet, so the unit starts one now.
-    pub(super) fn owes_save(&self) -> bool {
-        self.owed.is_some() && self.retry_at.is_none()
-    }
-
-    /// Notes that a save failed: it is tried again after the next backoff delay, unless another
-    /// save stored what the claims wait for meanwhile.
-    pub(super) fn save_failed(&mut self) {
-        if self.owed.is_some() {
-            self.retry_at = Some(Instant::now() + self.backoff.take_next_delay());
-        }
-    }
-
-    /// When a failed save is tried again, while it is owed.
-    pub(super) fn next_retry(&self) -> Option<Instant> {
-        self.retry_at
-    }
-
-    /// Lets a failed save start again once its time has come by `now`.
-    pub(super) fn retry_due(&mut self, now: Instant) {
-        if let Some(retry_at) = self.retry_at
-            && retry_at <= now
-        {
-            self.retry_at = None;
+    /// Whether the unit starts a save for its claims now, because one of them installed since the
+    /// last such save started. The caller starts it, for every claim that waits.
+    pub(super) fn take_due_save(&mut self) -> bool {
+        match &mut self.owed {
+            Some(owed) => std::mem::take(&mut owed.save_due),
+            None => false,
         }
     }
 }
@@ -303,9 +288,13 @@ async fn store_lifecycle(
         Some(Err(error)) => return LifecycleSaveEnd::unencoded(error),
         None => return LifecycleSaveEnd::Withdrawn,
     };
-    runtime
-        .replicated_branch_lifecycle(&placement)
-        .install_own(&held, &placement.checkpoint_lineage);
+    let lifecycle = nervix_primitives::expect_lint!(
+        nervix::lifecycle_call,
+        "a claimed key's installation stores its unit's lifecycle once; the record path does not \
+         invoke it",
+        runtime.replicated_branch_lifecycle(&placement)
+    );
+    lifecycle.install_own(&held, &placement.checkpoint_lineage);
     let written = store
         .persist_owned_snapshot(&placement, snapshot, charge)
         .await
@@ -408,10 +397,8 @@ fn saving_bytes(
     let entries = branches.len();
     let too_large = || Report::new(BranchLruSnapshotError::Encode { entries });
     let read: u64 = size_of_val(branches).arch_into();
-    let encoding = footprint
-        .encoding_bytes()
-        .and_then(|encoding| encoding.checked_add(read))
-        .ok_or_else(too_large)?;
+    let encoding = footprint.encoding_bytes().ok_or_else(too_large)?;
+    let encoding = encoding.checked_add(read).ok_or_else(too_large)?;
     let payload: u64 = footprint.payload_bytes().ok_or_else(too_large)?.arch_into();
     let storing = RuntimeStateStore::bounded_snapshot_working_bytes(payload)
         .change_context(BranchLruSnapshotError::Encode { entries })?;

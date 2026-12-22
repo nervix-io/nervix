@@ -24,12 +24,12 @@ use nervix_models::{
     ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain,
     StateInspectionBranchSelection, UnitPartitionCounts,
 };
-use nervix_primitives::time::sleep_until;
 
 use super::*;
 use crate::runtime::{
     ExecutionRevision, NodeQuiesceWorkGuard,
     branch_lru_state::BranchLruSnapshotError,
+    branch_runtime::persist_branch_lru_snapshot,
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     entity_drop::DiscardedWorkCounts,
     partition_claims::{CatalogedKey, ReadCatalog, UnitPartitionTransition},
@@ -821,47 +821,49 @@ async fn a_claim_that_installs_while_a_save_runs_waits_for_the_next_one() {
     assert_eq!(claims.settle(&upsilon).await, vec![3]);
 }
 
-/// A save that failed starts again after its backoff, and the claims it was for wait meanwhile.
+/// A save that failed is not repeated, at once or by a timer: its claim waits until the unit's own
+/// snapshot stores the lifecycle, in that snapshot's own time.
 #[nervix_primitives::test]
-async fn a_failed_save_is_tried_again_while_its_claim_waits() {
+async fn a_claim_whose_save_failed_waits_for_the_units_own_snapshot() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
     let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
     let beta = tenant("beta");
     assert!(claims.admit(&beta, 20).is_none());
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));
     claims.install(&beta, 4).await;
-    let before = claims.moves.next_retry();
+    let next_step = claims.moves.next_retry();
+    claims.store_owed();
+    assert!(claims.save.runs());
+    // The save ends before it has begun to write, and the unit learns that it failed.
+    claims.save = ClaimedLifecycleSave::default();
     let snapshot_due = claims.moves.lifecycle_saved(
         &unit.domain,
         Some(LifecycleSaveEnd::Failed(Report::new(
             BranchLruSnapshotError::Persist { lsm: 1 },
         ))),
     );
-    assert!(!snapshot_due, "the save itself is tried again");
+    assert!(!snapshot_due, "the unit's snapshot comes in its own time");
     claims.store_owed();
-    assert!(!claims.save.runs(), "the save waits for its next attempt");
-    let retry_at = claims
-        .moves
-        .next_retry()
-        .expect("the unit wakes for the next attempt");
-    assert!(before.is_none_or(|earlier| retry_at <= earlier));
+    assert!(!claims.save.runs(), "the failed save is not repeated");
+    assert_eq!(
+        claims.moves.next_retry(),
+        next_step,
+        "nothing wakes the unit for the failed save"
+    );
+    claims.assert_unsettled().await;
+    assert_eq!(unit.stored(), None);
 
-    timeout(WAIT, async {
-        while !claims.save.runs() {
-            let retry_at = claims
-                .moves
-                .next_retry()
-                .expect("a retry is due while the claim waits");
-            sleep_until(retry_at).await;
-            claims
-                .moves
-                .retry_due(&unit.runtime, &unit.domain, &claims.template);
-            claims.store_owed();
-        }
-    })
-    .await
-    .expect("the failed save starts again");
-    claims.saved().await;
+    let mut persisted = 0;
+    persist_branch_lru_snapshot(
+        &unit.runtime,
+        &unit.domain,
+        &claims.template,
+        &claims.instances,
+        &mut persisted,
+    )
+    .expect("the unit's own snapshot stores the lifecycle");
+    claims.moves.observe_stored_lifecycle(persisted);
+    assert_eq!(unit.stored(), named_branches(&[&beta]));
     assert_eq!(claims.settle(&beta).await, vec![20]);
 }
 

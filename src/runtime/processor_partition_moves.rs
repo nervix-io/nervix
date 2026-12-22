@@ -48,7 +48,7 @@ use tracing::{debug, warn};
 use super::{
     BranchKey, BranchRegistry, BranchScope, BranchTemplate, DomainClock, ProcessorBranchLifetime,
     ProcessorBranchTask, ProcessorNodeCommand, ProcessorRuntimeContext, RetainedStateOpening,
-    Runtime, RuntimeReconnectBackoff, RuntimeStateKind, RuntimeStatePlacement, WindowRecoveries,
+    Runtime, RuntimeStateKind, RuntimeStatePlacement, WindowRecoveries,
     branch_lru_state::BranchLruSnapshotError,
     branch_runtime::branch_lru_placement,
     capacity_attempt::CapacityAttempt,
@@ -262,10 +262,7 @@ impl ProcessorPartitionMoves {
             holdings,
             commands,
             retries: ClaimRetries::new(),
-            lifecycle: ClaimedLifecycle::new(RuntimeReconnectBackoff::from_settings(
-                runtime.inner.data_plane,
-                runtime.inner.connector_host.retry,
-            )),
+            lifecycle: ClaimedLifecycle::new(),
             may_owe_forgets,
             builds,
             _builds_end: builds_end,
@@ -287,13 +284,9 @@ impl ProcessorPartitionMoves {
         self.may_owe_forgets
     }
 
-    /// When the next failed step, or the failed save of the lifecycle installed claims wait for, is
-    /// tried again.
+    /// When the next failed step is tried again.
     pub(super) fn next_retry(&self) -> Option<nervix_primitives::time::Instant> {
-        match (self.retries.next_due(), self.lifecycle.next_retry()) {
-            (Some(step), Some(save)) => Some(step.min(save)),
-            (step, save) => step.or(save),
-        }
+        self.retries.next_due()
     }
 
     /// Notes that this unit's lifecycle of `revision` is stored, whatever stored it, which settles
@@ -302,9 +295,8 @@ impl ProcessorPartitionMoves {
         self.lifecycle.observe_stored(revision);
     }
 
-    /// Starts storing the lifecycle `instances` form as `save`, when an installed claim waits for
-    /// one that no save has stored yet and none runs. One save covers every claim installed before
-    /// it starts.
+    /// Starts storing the lifecycle `instances` form as `save`, when a claim installed since the
+    /// last save started and none runs. One save covers every claim installed before it starts.
     pub(super) fn store_owed_lifecycle(
         &mut self,
         save: &mut ClaimedLifecycleSave,
@@ -312,7 +304,7 @@ impl ProcessorPartitionMoves {
         template: &BranchTemplate,
         instances: &ProcessorBranches,
     ) {
-        if save.runs() || !self.lifecycle.owes_save() {
+        if save.runs() || !self.lifecycle.take_due_save() {
             return;
         }
         let runtime = &context.runtime_handle;
@@ -325,7 +317,7 @@ impl ProcessorPartitionMoves {
             ),
             Err(error) => {
                 let error = error.change_context(BranchLruSnapshotError::Unplaced);
-                self.lifecycle_save_failed(&context.domain, &error);
+                self.report_failed_save(&context.domain, &error);
             }
         }
     }
@@ -333,6 +325,9 @@ impl ProcessorPartitionMoves {
     /// Takes the end of the save [`Self::store_owed_lifecycle`] started, or nothing when the
     /// runtime ended it as it shut down. Returns whether the unit's own snapshot is due now,
     /// because no save beside the unit's loop can hold a lifecycle as large as this one.
+    ///
+    /// A failed save is reported and not repeated: its claims wait for the unit's next snapshot, or
+    /// for whatever else stores the lifecycle before it.
     pub(super) fn lifecycle_saved(
         &mut self,
         domain: &DomainName,
@@ -340,7 +335,7 @@ impl ProcessorPartitionMoves {
     ) -> bool {
         match saved {
             Some(LifecycleSaveEnd::Stored { revision }) => self.observe_stored_lifecycle(revision),
-            Some(LifecycleSaveEnd::Failed(error)) => self.lifecycle_save_failed(domain, &error),
+            Some(LifecycleSaveEnd::Failed(error)) => self.report_failed_save(domain, &error),
             Some(LifecycleSaveEnd::Oversized(error)) => {
                 debug!(
                     domain = domain.as_str(),
@@ -349,8 +344,6 @@ impl ProcessorPartitionMoves {
                     "the branch lifecycle that names claimed keys is too large for a save of its \
                      own; the unit's snapshot stores it"
                 );
-                // The snapshot can fail too, and only this pace then asks for the next one.
-                self.lifecycle.save_failed();
                 return true;
             }
             // The unit ends, and its own end decides what its claims do.
@@ -359,19 +352,14 @@ impl ProcessorPartitionMoves {
         false
     }
 
-    fn lifecycle_save_failed(
-        &mut self,
-        domain: &DomainName,
-        error: &Report<BranchLruSnapshotError>,
-    ) {
+    fn report_failed_save(&self, domain: &DomainName, error: &Report<BranchLruSnapshotError>) {
         warn!(
             domain = domain.as_str(),
             processor = self.entity.identifier.as_str(),
             error = %format_args!("{error:#}"),
             "failed to store the branch lifecycle that names claimed keys; their input waits for \
-             the next attempt"
+             the unit's next snapshot"
         );
-        self.lifecycle.save_failed();
     }
 
     fn publish(&self) {
@@ -629,8 +617,7 @@ impl ProcessorPartitionMoves {
         });
     }
 
-    /// Tries every failed step whose time came again, and lets a failed save of the lifecycle start
-    /// again once its own time came.
+    /// Tries every failed step whose time came again.
     pub(super) fn retry_due(
         &mut self,
         runtime: &Runtime,
@@ -638,7 +625,6 @@ impl ProcessorPartitionMoves {
         template: &BranchTemplate,
     ) {
         let now = nervix_primitives::time::Instant::now();
-        self.lifecycle.retry_due(now);
         for step in self.retries.take_due(now) {
             match step {
                 RetryStep::Locate { key } => self.spawn_locate(runtime, domain, key),

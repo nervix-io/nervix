@@ -570,8 +570,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         {
             did_scheduled_work = true;
         }
-        // Whatever stored the lifecycle settles the installed claims it names. Only claims no save
-        // covers yet ask for one of their own, which a reset holds back as it does the snapshots.
+        // Whatever stored the lifecycle settles the installed claims it names. Claims that installed
+        // since the last save for them ask for another, which a reset holds back as it does the
+        // snapshots.
         if let Some(moves) = moves.as_mut() {
             moves.observe_stored_lifecycle(last_persisted_lru_lsm);
             if snapshots_lifecycle && ending.is_none() {

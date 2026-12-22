@@ -109,6 +109,13 @@ pub(super) fn write_branch_lru_snapshot(
 /// [`encode_branch_lru_snapshot`] writes for the same branches. Each entry is converted when it is
 /// serialized and again when it is resolved, so one converted entry exists at a time. `nested` is
 /// the most serializer scratch the key of any one entry takes.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "each caller's iterator converts the branches of one lifecycle it already holds; \
+                  it waits for nothing and acquires nothing"
+    )
+)]
 fn stream_branch_lru_snapshot(
     entries: impl ExactSizeIterator<Item = BranchLruSnapshotEntry> + Clone,
     nested: usize,
