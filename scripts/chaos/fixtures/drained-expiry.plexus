@@ -161,7 +161,7 @@ CREATE REORDERER chaos_drained_orderer
   FROM chaos_drained_unordered
   ATTACHED
   BY SCHEMA chaos_drained_order
-    INHERIT sequence
+  INHERIT sequence
   MAX TIME 45s
   PARAMETRIZED BY chaos_drained_branch
   TO chaos_drained_outgoing
