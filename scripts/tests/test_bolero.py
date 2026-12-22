@@ -407,6 +407,7 @@ class InventoryTests(unittest.TestCase):
             "simd-xml-chars",
             "syslog-client-sides",
             "syslog-stream-framing",
+            "syslog-collector-framing",
             "syslog-listener-metadata",
             "rabbitmq-client-address",
             "rabbitmq-amqp-properties",

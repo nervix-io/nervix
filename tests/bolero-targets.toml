@@ -2366,6 +2366,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/syslog/src/collector/__fuzz__/collector__framing_tests__bolero_a_collector_writes_the_frames_rfc_6587_reads_back/corpus"
+domain_version = 1
+features = []
+id = "syslog-collector-framing"
+invariant = "However a connection takes its writes, a Syslog collector's stream carries exactly the RFC 6587 frames, as an independent reader and the listener's own decoder read them, of the payloads the client's framing can hold, each flushed before it counts as written. A connection that breaks at any byte carries the frames written before it and the exact start of the next one, and the failure names the write or the flush, keeps the connection's error and says whether any byte of the frame was taken."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-connector-syslog"
+random_iterations = 256
+source = "crates/connectors/syslog/src/collector/framing_tests.rs"
+test = "collector::framing_tests::bolero_a_collector_writes_the_frames_rfc_6587_reads_back"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/syslog/src/listener/__fuzz__/listener__metadata__tests__bolero_listener_metadata_is_retained_exactly/corpus"
 domain_version = 2
 features = []
