@@ -111,7 +111,8 @@ impl fmt::Display for OtlpStatus {
 }
 
 /// An answer other than success that ends the write it answers, holding the status the receiver
-/// answered with: the receiver asks for the request again, or refuses it in a way no resend changes.
+/// answered with: the receiver asks for the request again, or refuses it in a way no resend
+/// changes.
 #[derive(Debug, Error)]
 pub(super) enum OtlpAnswerError {
     #[error("OTEL HTTP export returned status {status}")]
