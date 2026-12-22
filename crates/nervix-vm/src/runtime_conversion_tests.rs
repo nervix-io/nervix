@@ -994,17 +994,11 @@ fn a_window_argument_error_shows_only_a_value_that_is_not_sensitive() {
     .expect("an aggregate over a sensitive argument fills a sensitive field");
 
     let arguments = &route.argument_program;
-    let mut columns = Vec::new();
-    for field in arguments.input_schema.fields() {
-        let column = match field.name().as_str() {
-            "input.public" => texts(vec![Some("public-1")]),
-            "input.secret" => texts(vec![Some("secret-2")]),
-            _ => TypedArray::uninitialized(field.data_type().clone(), 1),
-        };
-        columns.push(column);
-    }
-    let batch = TypedBatch::try_new(arguments.input_schema.clone(), columns)
-        .expect("the batch matches the argument program's input");
+    let batch = TypedBatch::try_new(
+        arguments.input_schema.clone(),
+        vec![texts(vec![Some("public-1")]), texts(vec![Some("secret-2")])],
+    )
+    .expect("the argument program reads the two input fields in order");
     let output = execute_program_sync(arguments, &batch).expect("execution must succeed");
     assert_eq!(
         reason_texts(output.errors()),
