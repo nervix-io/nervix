@@ -94,6 +94,16 @@ The ingestor-logic NATS fixture waits for the scheduled instance's successful re
 publishing. That resume follows the driver's subscription flush. It publishes each assertion
 record once; relay output is not a signal to publish the same record again.
 
+A processor that reads a materialized relay receives its input on another path than the relay
+receives its rows. Neither the 202 of a `NO ACK` endpoint nor an acknowledged post covers the stored
+row, as [Materialized State](relay.md#materialized-state) describes. A scenario whose next record
+reads that row with `REQUIRED SKIP` or `DEFAULT` therefore waits first until the relay reports it:
+`within "30s" node "node-1" eventually reports materialized state for relay "tiers" containing`.
+Without that wait a busy runner can bring the record before the row. The processor then drops it or
+reads its constants, and the failure looks like a lost record. `REQUIRED WAIT` needs no such wait.
+Records sent after a stop, a rebuild, a move or a repartition do not get one either: there the
+scenario has to show that the operation kept the rows.
+
 The Kafka consumer-retirement fixture gives its eight local mock-broker clients a six-second
 session and one-second heartbeat. The mock broker's rebalance delay is the session timeout minus
 one second, so staggered joins fit inside the existing sixty-second first-delivery wait. This
