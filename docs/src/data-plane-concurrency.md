@@ -3039,7 +3039,10 @@ An ingestor's host takes in input nothing acknowledges by the same order, with i
 in place of a root. It counts the input before it reads the quiesce publication it takes the input
 in under, and it counts a payload its pause buffer hands back before the payload leaves the buffer.
 A drain that finds nothing in hand after its engagement published therefore leaves the input to the
-decision that engagement published.
+decision that engagement published. A domain stop's decision still sends the input on, so one gap
+remains. A stop treats an ingestor as closed before the ingestor's loop has noticed the stop, and
+what the loop reads until then can reach a graph whose clock has ended. [Deliver a record that an
+ingestor reads just as a STOP begins](https://app.clickup.com/t/1k5v1m794e5) records it.
 
 ### Assignment generations
 
