@@ -1,23 +1,28 @@
-//! A domain stop's drain and report requests over the production transport while one of three
-//! nodes answers late, its drain view held and its report cut off by a partition, and while the
-//! owner of a stop that waits without a time limit is lost and the next owner goes on with it.
+//! A domain stop's drain and report questions over the production drain exchange while one of three
+//! nodes answers late, its view held and its report cut off by a partition, and while the owner of a
+//! stop that waits without a time limit is lost and the next owner goes on with it.
 //!
 //! Layer: test harness outside the product layer order.
-//! - **Owns.** One stop owner and two nodes exchanging the production stop drain and report
-//!   requests, a held view and a partition on the late node's link, and the views and reports the
-//!   owner holds.
-//! - **Depends on.** The authenticated transport fixture and the production stop request shapes,
-//!   their deadlines and their coordination identity.
-//! - **Must not know.** Raft, the server's stop owner, or how a node classifies its work.
+//! - **Owns.** One stop owner and two nodes exchanging the production drain exchange's stop drain
+//!   and stop report questions, a held view and a partition on the late node's link, and the views
+//!   and reports the owner collects.
+//! - **Depends on.** The authenticated transport fixture, the production drain exchange's frames
+//!   and the coordination identity of the stop's owner.
+//! - **Must not know.** Raft, the server's stop owner and its exchange bookkeeping, or how a node
+//!   classifies its work.
 
 use std::collections::BTreeMap;
 
-use nervix_interconnect::domain_stop::{
-    StopDrainAction, StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest,
-    StopWaitEntry, StopWaitKind,
+use futures_util::stream;
+use nervix_interconnect::{
+    ChargedItem, DrainExchange, DrainProgress, DrainQuestion, DrainStatus, DrainUpdate, DrainWatch,
+    DuplexItems, DuplexReceiver, DuplexResponses, DuplexSender, StreamHandlerError,
+    domain_stop::{
+        StopDrainRequest, StopDrainStatus, StopDrainStep, StopReportAnswer, StopReportRequest,
+        StopWaitEntry, StopWaitKind,
+    },
 };
 use nervix_models::{CoordinationIdentity, NodeRef, StopCutKind, StopCuts};
-use nervix_primitives::time::Instant;
 
 use super::*;
 
@@ -25,7 +30,7 @@ const OWNER: &str = "owner";
 const PROMPT: &str = "prompt";
 const LATE: &str = "late";
 /// How long one host waits for another to reach a stage. A repaired partition can take most of
-/// the liveness recovery budget before the transport carries requests again, so a stage wait
+/// the liveness recovery budget before the transport carries exchanges again, so a stage wait
 /// spans it.
 const STAGE_DEADLINE: Duration = Duration::from_secs(75);
 /// How long the observer waits for every host to finish, within the fault configuration's 85
@@ -34,17 +39,21 @@ const RUN_DEADLINE: Duration = Duration::from_secs(80);
 /// The relay admissions each node counted for the domain, which a confirming round compares.
 const PROMPT_MOTION: u64 = 17;
 const LATE_MOTION: u64 = 23;
+/// The start version the stop ended the domain at, which its report question names.
+const START_VERSION: u64 = 3;
+/// How long the owner watches a held question for a reading or an answer the node must not give
+/// yet.
+const HELD_WINDOW: Duration = Duration::from_secs(5);
 
 /// What the owner asks the late node to do next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum OwnerRequest {
     Nothing,
-    /// The held view has kept the round waiting; the late node releases its views.
+    /// The held view has kept the release step waiting on the live link; the late node publishes
+    /// its view.
     ReleaseViews,
-    /// The partitioned report request ended and the link is repaired; the late node's teardown
-    /// is still running.
-    Repaired,
-    /// The owner saw the late node's report pending; its teardown ends.
+    /// The owner saw the repaired link hold the report question unanswered; the late node's
+    /// teardown ends.
     EndTeardown,
 }
 
@@ -93,6 +102,19 @@ fn releasing() -> StopDrainStatus {
     }
 }
 
+/// A publish on the wire the stop waits for.
+fn publishing() -> StopDrainStatus {
+    StopDrainStatus {
+        entries: vec![StopWaitEntry {
+            entity: Some(entity(ModelKind::Emitter, "published")),
+            kind: StopWaitKind::PublishOnTheWire,
+            items: 1,
+        }],
+        flush_obligations: 0,
+        motion: LATE_MOTION,
+    }
+}
+
 fn cuts(kind: ModelKind, name: &str, cut: StopCutKind, items: u64) -> StopCuts {
     let mut cuts = StopCuts::default();
     cuts.add(entity(kind, name), cut, items);
@@ -117,7 +139,7 @@ fn late_cuts() -> StopCuts {
     )
 }
 
-/// Answers liveness probes, so a peer can tell when a repaired link carries requests again.
+/// Answers liveness probes, so a peer can tell when a repaired link carries exchanges again.
 fn answer_liveness(transport: &Transport) {
     transport
         .register_handler::<LivenessRequest, _, _>(|context, _| async move {
@@ -143,115 +165,300 @@ where
     .assured("the peer reaches the expected stage within the simulated deadline");
 }
 
-/// Whether an exchange that started at `started` ended within `deadline`, allowing a quarter of the
-/// deadline for the simulated transport to report the failure.
-fn ended_within(started: Instant, deadline: Duration) -> bool {
-    started.elapsed() <= deadline + deadline / 4
+/// What one fixture node answers a stop's questions with: its view, unpublished while the node
+/// holds it, and what its teardown cut, absent while the teardown runs.
+#[derive(Clone)]
+struct StopNode {
+    views: watch::Receiver<Option<StopDrainStatus>>,
+    report: watch::Receiver<Option<StopCuts>>,
 }
 
-/// How long the owner's request waits on the live link while the late node holds its view.
-const HELD_VIEW_WAIT: Duration = Duration::from_secs(5);
+/// One exchange a fixture node serves: the owner that asks, the questions still to read, and the
+/// release step it holds, with the view it last announced for it.
+struct Serving {
+    owner: ClusterNodeName,
+    items: DuplexItems<DrainQuestion>,
+    node: StopNode,
+    standing: Option<CoordinationIdentity>,
+    announced: Option<StopDrainStatus>,
+}
 
-/// How long the owner waits for a report across a partition before it stops waiting, as the
-/// stop's own ceiling stops it: longer than liveness takes to end an established connection.
-const PARTITIONED_WAIT: Duration = Duration::from_secs(10);
+type Frame = Result<DrainProgress, error_stack::Report<StreamHandlerError>>;
 
-/// Whether `outcome` is the failure an exchange across a partition meets: liveness ended the
-/// connection it was sent on, or its caller stopped waiting before a connection could be made.
-fn unanswered<T: std::fmt::Debug>(outcome: &Result<T, error_stack::Report<RequestError>>) -> bool {
-    match outcome {
-        Ok(_) => false,
-        Err(error) => matches!(
-            error.current_context(),
-            RequestError::Transport { .. }
-                | RequestError::DeadlinePassed {
-                    deadline: nervix_interconnect::ExchangeDeadlineKind::Caller,
-                    ..
+fn refused(reason: &'static str) -> Frame {
+    Err(error_stack::Report::new(StreamHandlerError::new(reason)))
+}
+
+impl Serving {
+    /// The next frame the node sends: each new view of the release step it holds, until the owner
+    /// withdraws it, or the answer of the next question it reads. `None` once the owner ends the
+    /// exchange.
+    async fn next_frame(mut self) -> Option<(Frame, Self)> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(coordination) = self.standing.clone() {
+                let view = self.node.views.borrow_and_update().clone();
+                if view.is_some() && view != self.announced {
+                    self.announced = view.clone();
+                    let update = DrainUpdate::Pending(DrainStatus::StopDrain(
+                        view.assured("the view was checked present above"),
+                    ));
+                    return Some((
+                        Ok(DrainProgress {
+                            coordination,
+                            update,
+                        }),
+                        self,
+                    ));
                 }
-        ),
+                nervix_primitives::select! {
+                    changed = self.node.views.changed() => {
+                        changed.assured("the fixture node keeps its view publication");
+                    }
+                    item = self.items.next() => match item {
+                        Ok(Some(ChargedItem {
+                            item: DrainQuestion::Cancel(withdrawn),
+                            charge: _,
+                        })) if withdrawn == coordination => {
+                            self.standing = None;
+                            self.announced = None;
+                        }
+                        Ok(Some(_)) => {
+                            return Some((
+                                refused("the fixture holds one stop question at a time"),
+                                self,
+                            ));
+                        }
+                        Ok(None) | Err(_) => return None,
+                    },
+                }
+                continue;
+            }
+            let watch = match self.items.next().await {
+                Ok(Some(ChargedItem {
+                    item: DrainQuestion::Watch(watch),
+                    charge: _,
+                })) => watch,
+                Ok(Some(ChargedItem {
+                    item: DrainQuestion::Cancel(_),
+                    charge: _,
+                })) => continue,
+                Ok(None) | Err(_) => return None,
+            };
+            assert_eq!(
+                watch.coordination().coordinator(),
+                &self.owner,
+                "an owner asks under identities of its own"
+            );
+            let frame = match watch {
+                DrainWatch::StopDrain(request) => {
+                    assert_eq!(request.domain, domain());
+                    match request.step {
+                        StopDrainStep::Release => {
+                            self.standing = Some(request.coordination);
+                            continue;
+                        }
+                        // The fixture's view already reflects the confirming generation, so both
+                        // settling steps answer with it.
+                        StopDrainStep::Confirm | StopDrainStep::Settle => {
+                            let view = self.current_view().await;
+                            DrainProgress {
+                                coordination: request.coordination,
+                                update: DrainUpdate::Answered(Ok(DrainStatus::StopDrain(view))),
+                            }
+                        }
+                    }
+                }
+                DrainWatch::StopReport(request) => {
+                    assert_eq!(request.domain, domain());
+                    assert_eq!(request.start_version, START_VERSION);
+                    // The node holds the question until its teardown ended.
+                    let cuts = self.torn_down().await;
+                    DrainProgress {
+                        coordination: request.coordination,
+                        update: DrainUpdate::Answered(Ok(DrainStatus::StopReport(
+                            StopReportAnswer::Reported(cuts),
+                        ))),
+                    }
+                }
+                DrainWatch::Entity(_)
+                | DrainWatch::PausedDomain(_)
+                | DrainWatch::BackupCut(_)
+                | DrainWatch::DropReport(_)
+                | DrainWatch::PartitionTransition(_)
+                | DrainWatch::RecordDelivery(_) => {
+                    return Some((refused("the fixture answers only a stop's questions"), self));
+                }
+            };
+            return Some((Ok(frame), self));
+        }
+    }
+
+    async fn current_view(&mut self) -> StopDrainStatus {
+        let view = self
+            .node
+            .views
+            .wait_for(Option::is_some)
+            .await
+            .assured("the fixture node keeps its view publication");
+        (*view).clone().assured("the wait above found a view")
+    }
+
+    async fn torn_down(&mut self) -> StopCuts {
+        let report = self
+            .node
+            .report
+            .wait_for(Option::is_some)
+            .await
+            .assured("the fixture node keeps its report publication");
+        (*report).clone().assured("the wait above found a report")
     }
 }
 
-fn drain(coordination: &CoordinationIdentity, action: StopDrainAction) -> StopDrainRequest {
-    StopDrainRequest {
-        coordination: coordination.clone(),
-        domain: domain(),
-        action,
-    }
-}
-
-fn report(coordination: &CoordinationIdentity) -> StopReportRequest {
-    StopReportRequest {
-        coordination: coordination.clone(),
-        domain: domain(),
-        start_version: 3,
-    }
-}
-
-/// The view `peer` answers to `request`, which must arrive.
-async fn view(
-    transport: &Transport,
-    peer: &ClusterNodeName,
-    request: StopDrainRequest,
-) -> StopDrainStatus {
+/// Serves the drain exchange of a node that answers a stop's questions as `node` decides.
+fn serve_stop(transport: &Transport, node: StopNode) {
     transport
-        .request(peer, request)
-        .await
-        .assured("the reachable node answers the drain request")
-        .assured("the fixture node reports its view")
+        .register_duplex_handler::<DrainExchange, _, _>(move |context, _, items| {
+            let serving = Serving {
+                owner: context.peer_node_id().clone(),
+                items,
+                node: node.clone(),
+                standing: None,
+                announced: None,
+            };
+            async move {
+                Ok(DuplexResponses::new(stream::unfold(
+                    serving,
+                    Serving::next_frame,
+                )))
+            }
+        })
+        .assured("the fixture registers its drain exchange handler once");
+}
+
+/// A node's fixture publications, which the test drives, and the node they serve.
+fn stop_node(
+    view: Option<StopDrainStatus>,
+    report: Option<StopCuts>,
+) -> (
+    watch::Sender<Option<StopDrainStatus>>,
+    watch::Sender<Option<StopCuts>>,
+    StopNode,
+) {
+    let (views, views_rx) = watch::channel(view);
+    let (reports, report_rx) = watch::channel(report);
+    (
+        views,
+        reports,
+        StopNode {
+            views: views_rx,
+            report: report_rx,
+        },
+    )
+}
+
+/// The owner's end of one peer's drain exchange.
+struct Exchange {
+    questions: DuplexSender<DrainExchange>,
+    answers: DuplexReceiver<DrainExchange>,
+}
+
+impl Exchange {
+    async fn open(transport: &Transport, peer: &ClusterNodeName) -> Self {
+        let (questions, answers) = transport
+            .open_duplex_stream(peer, DrainExchange)
+            .await
+            .assured("the reachable node accepts the drain exchange");
+        Self { questions, answers }
+    }
+
+    async fn ask(&mut self, watch: DrainWatch) {
+        self.questions
+            .send(DrainQuestion::Watch(watch))
+            .await
+            .assured("the reachable node takes the question");
+    }
+
+    async fn withdraw(&mut self, coordination: &CoordinationIdentity) {
+        self.questions
+            .send(DrainQuestion::Cancel(coordination.clone()))
+            .await
+            .assured("the reachable node takes the withdrawal");
+    }
+
+    /// The next frame of the exchange, within a stage's deadline.
+    async fn next(&mut self) -> Result<Option<DrainProgress>, error_stack::Report<RequestError>> {
+        nervix_primitives::time::timeout(STAGE_DEADLINE, self.answers.next())
+            .await
+            .assured("the exchange ends or answers within the simulated stage deadline")
+    }
+
+    /// The next frame of the exchange, which must arrive.
+    async fn frame(&mut self) -> DrainProgress {
+        self.next()
+            .await
+            .assured("the exchange carries the node's frame")
+            .assured("the node answers before it ends the exchange")
+    }
+}
+
+fn step(coordination: &CoordinationIdentity, step: StopDrainStep) -> DrainWatch {
+    DrainWatch::StopDrain(StopDrainRequest {
+        coordination: coordination.clone(),
+        domain: domain(),
+        step,
+    })
+}
+
+fn report(coordination: &CoordinationIdentity) -> DrainWatch {
+    DrainWatch::StopReport(StopReportRequest {
+        coordination: coordination.clone(),
+        domain: domain(),
+        start_version: START_VERSION,
+    })
+}
+
+fn announced(coordination: &CoordinationIdentity, view: StopDrainStatus) -> DrainProgress {
+    DrainProgress {
+        coordination: coordination.clone(),
+        update: DrainUpdate::Pending(DrainStatus::StopDrain(view)),
+    }
+}
+
+fn answered(coordination: &CoordinationIdentity, view: StopDrainStatus) -> DrainProgress {
+    DrainProgress {
+        coordination: coordination.clone(),
+        update: DrainUpdate::Answered(Ok(DrainStatus::StopDrain(view))),
+    }
+}
+
+fn reported(coordination: &CoordinationIdentity, cuts: StopCuts) -> DrainProgress {
+    DrainProgress {
+        coordination: coordination.clone(),
+        update: DrainUpdate::Answered(Ok(DrainStatus::StopReport(StopReportAnswer::Reported(
+            cuts,
+        )))),
+    }
+}
+
+fn identity(transport: &Transport) -> CoordinationIdentity {
+    transport
+        .next_coordination_identity()
+        .assured("the fixture owner allocates an identity for each question")
 }
 
 #[test]
 fn a_stop_waits_for_a_node_that_answers_late_and_collects_its_report_after_repair() {
     Scenario {
         name: "a stop waits for a node that answers late and collects its report after repair",
-        fault_plan: "hold the late node's drain view while the owner's request keeps waiting on \
-                     the live link and the prompt node answers, release it, which answers that \
-                     request, for the confirming rounds, then partition the late node from the \
-                     owner across a report request and repair; the late node reports pending \
-                     until its teardown ends",
+        fault_plan: "hold the late node's view while its release step stands on the live link and \
+                     the prompt node announces, publish it, which the standing step announces, \
+                     for the confirming and settling steps, then partition the late node from the \
+                     owner while it holds a report question and repair; the same question asked \
+                     again over the repaired link is answered once the late node's teardown ends",
         seeds: &[151, 153],
     }
     .check(fault_config, stop_with_a_late_node);
-}
-
-/// Serves the stop requests of a node whose views and report the closures decide.
-fn serve_stop<V, R>(transport: &Transport, view: V, report: R)
-where
-    V: Fn(StopDrainAction) -> watch::Receiver<Option<StopDrainStatus>> + Send + Sync + 'static,
-    R: Fn() -> StopReportAnswer + Send + Sync + 'static,
-{
-    transport
-        .register_handler::<StopDrainRequest, _, _>(move |context, request| {
-            assert_eq!(
-                request.coordination.coordinator(),
-                context.peer_node_id(),
-                "an owner drains under an identity of its own"
-            );
-            assert_eq!(request.domain, domain());
-            let mut answer = view(request.action);
-            async move {
-                loop {
-                    nervix_primitives::task::consume_budget().await;
-                    if let Some(view) = answer.borrow_and_update().clone() {
-                        return Ok(view);
-                    }
-                    answer
-                        .changed()
-                        .await
-                        .assured("the node keeps its view publication");
-                }
-            }
-        })
-        .assured("the fixture registers its drain handler once");
-    transport
-        .register_handler::<StopReportRequest, _, _>(move |context, request| {
-            assert_eq!(request.coordination.coordinator(), context.peer_node_id());
-            assert_eq!(request.start_version, 3);
-            let answer = report();
-            async move { Ok(answer) }
-        })
-        .assured("the fixture registers its report handler once");
 }
 
 fn stop_with_a_late_node(run: ScenarioRun) -> Result<(), SimulationError> {
@@ -293,137 +500,118 @@ fn stop_with_a_late_node(run: ScenarioRun) -> Result<(), SimulationError> {
                     let late = node(LATE);
                     wait_for_connection(&transport, &prompt).await;
                     wait_for_connection(&transport, &late).await;
-                    let coordination = transport
-                        .next_coordination_identity()
-                        .assured("the fixture owner allocates its drain identity");
+                    let mut prompt_exchange = Exchange::open(&transport, &prompt).await;
+                    let mut late_exchange = Exchange::open(&transport, &late).await;
 
-                    // The releasing round: the prompt node still releases a batch, and the late
-                    // node's view is held, so the round cannot find the domain at rest.
-                    let releasing_view = view(
-                        &transport,
-                        &prompt,
-                        drain(&coordination, StopDrainAction::FlushMovingWork),
-                    )
-                    .await;
-                    assert!(releasing_view.moving());
-                    let started = Instant::now();
-                    let held = transport.request(
-                        &late,
-                        drain(&coordination, StopDrainAction::FlushMovingWork),
+                    // The release step stands on both nodes: the prompt node announces the batch
+                    // it still releases, and the late node holds its view, so the step cannot
+                    // find the domain at rest.
+                    let prompt_release = identity(&transport);
+                    let late_release = identity(&transport);
+                    prompt_exchange
+                        .ask(step(&prompt_release, StopDrainStep::Release))
+                        .await;
+                    late_exchange
+                        .ask(step(&late_release, StopDrainStep::Release))
+                        .await;
+                    assert_eq!(
+                        prompt_exchange.frame().await,
+                        announced(&prompt_release, releasing())
                     );
-                    let mut held = std::pin::pin!(held);
-                    // A late node on a live link costs the round latency, never its view.
-                    let early = nervix_primitives::time::timeout(HELD_VIEW_WAIT, &mut held).await;
+                    // A late node on a live link costs the step latency, never its view.
+                    let early =
+                        nervix_primitives::time::timeout(HELD_WINDOW, late_exchange.next()).await;
                     assert!(
                         early.is_err(),
-                        "the held view ended while it was held: {early:?}"
+                        "the held view ended the standing step: {early:?}"
                     );
                     trace.record(
                         OWNER,
-                        "a held view keeps the round waiting on the live link",
+                        "a held view keeps the release step waiting on the live link",
                     );
                     request.send_replace(OwnerRequest::ReleaseViews);
-                    let released = held
-                        .await
-                        .assured("the late node answers the view it held")
-                        .assured("the late node reports its view");
-                    assert!(!released.moving(), "the released view is at rest");
-                    assert!(started.elapsed() >= HELD_VIEW_WAIT);
-
-                    // The confirming round and the round that compares it: every node answers at
-                    // rest, the late node's view arrives intact, and nothing moved between them.
-                    let mut confirming = BTreeMap::new();
-                    for (peer, action) in [
-                        (&prompt, StopDrainAction::Confirm),
-                        (&late, StopDrainAction::Confirm),
-                    ] {
-                        let answered = view(&transport, peer, drain(&coordination, action)).await;
-                        assert!(!answered.moving());
-                        confirming.insert(peer.clone(), answered.motion);
-                    }
-                    let mut observed = BTreeMap::new();
-                    for peer in [&prompt, &late] {
-                        let answered = view(
-                            &transport,
-                            peer,
-                            drain(&coordination, StopDrainAction::Observe),
-                        )
-                        .await;
-                        assert_eq!(answered.flush_obligations, 0);
-                        observed.insert(peer.clone(), answered);
-                    }
                     assert_eq!(
-                        observed.get(&late),
-                        Some(&at_rest(LATE_MOTION)),
-                        "the late node's view arrives intact once it answers"
+                        late_exchange.frame().await,
+                        announced(&late_release, at_rest(LATE_MOTION)),
+                        "the late node's view arrives intact once it publishes it"
                     );
-                    let observed_motion = observed
-                        .iter()
-                        .map(|(peer, view)| (peer.clone(), view.motion))
-                        .collect::<BTreeMap<_, _>>();
-                    assert_eq!(observed_motion, confirming);
-                    trace.record(OWNER, "the confirming rounds find every node at rest");
+                    // The step stands until every node's newest view is quiet.
+                    assert_eq!(
+                        prompt_exchange.frame().await,
+                        announced(&prompt_release, at_rest(PROMPT_MOTION)),
+                        "the standing step announces the prompt node's view as its work rests"
+                    );
+                    prompt_exchange.withdraw(&prompt_release).await;
+                    late_exchange.withdraw(&late_release).await;
 
-                    // The stop ended; its report is collected across a partition of the late
-                    // node, which the owner retries until it reports.
+                    // The confirming and settling steps: every node answers at rest, and nothing
+                    // moved between them.
+                    let mut confirming = BTreeMap::new();
+                    let mut settled = BTreeMap::new();
+                    for (peer, exchange, motion) in [
+                        (&prompt, &mut prompt_exchange, PROMPT_MOTION),
+                        (&late, &mut late_exchange, LATE_MOTION),
+                    ] {
+                        let confirm = identity(&transport);
+                        exchange.ask(step(&confirm, StopDrainStep::Confirm)).await;
+                        assert_eq!(exchange.frame().await, answered(&confirm, at_rest(motion)));
+                        confirming.insert(peer.clone(), motion);
+                        let settle = identity(&transport);
+                        exchange.ask(step(&settle, StopDrainStep::Settle)).await;
+                        let frame = exchange.frame().await;
+                        assert_eq!(frame, answered(&settle, at_rest(motion)));
+                        settled.insert(peer.clone(), motion);
+                    }
+                    assert_eq!(settled, confirming);
+                    trace.record(
+                        OWNER,
+                        "the confirming and settling steps find every node at rest",
+                    );
+
+                    // The stop ended. The prompt node's teardown ended and it reports at once; the
+                    // late node holds its report question, and a partition ends the exchange.
+                    let prompt_report = identity(&transport);
+                    prompt_exchange.ask(report(&prompt_report)).await;
+                    assert_eq!(
+                        prompt_exchange.frame().await,
+                        reported(&prompt_report, prompt_cuts())
+                    );
+                    let late_report = identity(&transport);
+                    late_exchange.ask(report(&late_report)).await;
                     turmoil::partition(OWNER, LATE);
-                    let started = Instant::now();
-                    let partitioned = transport
-                        .request_by(
-                            &late,
-                            report(&coordination),
-                            nervix_interconnect::ExchangeDeadline::Caller(
-                                started + PARTITIONED_WAIT,
-                            ),
-                        )
-                        .await;
+                    let partitioned = late_exchange.next().await;
                     assert!(
-                        unanswered(&partitioned),
-                        "partitioned report outcome: {partitioned:?}"
+                        partitioned.is_err(),
+                        "a partition ends the exchange of a held report question: {partitioned:?}"
                     );
-                    assert!(
-                        ended_within(started, PARTITIONED_WAIT),
-                        "the partitioned report ended after {:?}",
-                        started.elapsed()
+                    trace.record(
+                        OWNER,
+                        "the partition ends the held report question's exchange",
                     );
-                    trace.record(OWNER, "a report across the partition ends unanswered");
+                    drop(late_exchange);
                     turmoil::repair(OWNER, LATE);
-                    request.send_replace(OwnerRequest::Repaired);
                     wait_for_connection(&transport, &late).await;
                     wait_for_liveness_recovery(&transport, &late).await;
-                    let pending = transport
-                        .request(&late, report(&coordination))
-                        .await
-                        .assured("the repaired late node answers its report request")
-                        .assured("the late node answers its report");
-                    assert_eq!(pending, StopReportAnswer::Pending);
+
+                    // The same question asked again over the repaired link is held until the late
+                    // node's teardown ended, and answered then.
+                    let mut late_exchange = Exchange::open(&transport, &late).await;
+                    late_exchange.ask(report(&late_report)).await;
+                    let early =
+                        nervix_primitives::time::timeout(HELD_WINDOW, late_exchange.next()).await;
+                    assert!(
+                        early.is_err(),
+                        "the late node reported before its teardown ended: {early:?}"
+                    );
                     request.send_replace(OwnerRequest::EndTeardown);
-                    let mut late_report = None;
-                    for _ in 0..8 {
-                        nervix_primitives::task::consume_budget().await;
-                        let answer = transport
-                            .request(&late, report(&coordination))
-                            .await
-                            .assured("the repaired late node answers its report request")
-                            .assured("the late node answers its report");
-                        if answer != StopReportAnswer::Pending {
-                            late_report = Some(answer);
-                            break;
-                        }
-                        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
-                    }
                     assert_eq!(
-                        late_report,
-                        Some(StopReportAnswer::Reported(late_cuts())),
+                        late_exchange.frame().await,
+                        reported(&late_report, late_cuts()),
                         "the late node reports what its teardown cut once it ended"
                     );
-                    let prompt_report = transport
-                        .request(&prompt, report(&coordination))
-                        .await
-                        .assured("the prompt node answers its report request")
-                        .assured("the prompt node answers its report");
-                    assert_eq!(prompt_report, StopReportAnswer::Reported(prompt_cuts()));
                     trace.record(OWNER, "every node's report is collected after the repair");
+                    drop(prompt_exchange);
+                    drop(late_exchange);
                     done.send_replace(true);
                     transport.shutdown(super::teardown_ceiling()).await;
                     Ok::<(), io::Error>(())
@@ -437,32 +625,27 @@ fn stop_with_a_late_node(run: ScenarioRun) -> Result<(), SimulationError> {
         let prompt_finished = finished.clone();
         let prompt_done_rx = done_rx.clone();
         let prompt_owner_ready = owner_ready_rx.clone();
+        let prompt_request_rx = request_rx.clone();
         simulation.host(PROMPT, move || {
             let credentials = prompt_credentials.clone();
             let ready = prompt_ready.clone();
             let mut owner_ready = prompt_owner_ready.clone();
             let mut done = prompt_done_rx.clone();
+            let mut request = prompt_request_rx.clone();
             let finished = prompt_finished.clone();
             async move {
                 let result = HostSupervisor::run(async move {
                     let transport = bind(PROMPT, credentials, seed + 1).await;
                     answer_liveness(&transport);
-                    serve_stop(
-                        &transport,
-                        |action| {
-                            let answer = match action {
-                                StopDrainAction::FlushMovingWork => releasing(),
-                                StopDrainAction::Confirm | StopDrainAction::Observe => {
-                                    at_rest(PROMPT_MOTION)
-                                }
-                            };
-                            watch::channel(Some(answer)).1
-                        },
-                        || StopReportAnswer::Reported(prompt_cuts()),
-                    );
+                    let (views, _reports, stop) = stop_node(Some(releasing()), Some(prompt_cuts()));
+                    serve_stop(&transport, stop);
                     transport.replace_live_nodes(&live());
                     ready.send_replace(true);
                     wait_for(&mut owner_ready).await;
+                    // The prompt node's batch reaches its destination while the late node holds
+                    // its view, so every later step finds it at rest.
+                    wait_until(&mut request, OwnerRequest::ReleaseViews).await;
+                    views.send_replace(Some(at_rest(PROMPT_MOTION)));
                     wait_until(&mut done, true).await;
                     transport.shutdown(super::teardown_ceiling()).await;
                     Ok::<(), io::Error>(())
@@ -489,31 +672,20 @@ fn stop_with_a_late_node(run: ScenarioRun) -> Result<(), SimulationError> {
                 let result = HostSupervisor::run(async move {
                     let transport = bind(LATE, credentials, seed + 2).await;
                     answer_liveness(&transport);
-                    // The view stays unpublished, so a request waits for it, until the owner's
-                    // request to release it.
-                    let (views, views_rx) = watch::channel(None::<StopDrainStatus>);
-                    let (teardown_ended, teardown_ended_rx) = watch::channel(false);
-                    serve_stop(
-                        &transport,
-                        move |_| views_rx.clone(),
-                        move || {
-                            if *teardown_ended_rx.borrow() {
-                                StopReportAnswer::Reported(late_cuts())
-                            } else {
-                                StopReportAnswer::Pending
-                            }
-                        },
-                    );
+                    // The view stays unpublished, so the standing step announces nothing, until the
+                    // owner's request to publish it.
+                    let (views, reports, stop) = stop_node(None, None);
+                    serve_stop(&transport, stop);
                     transport.replace_live_nodes(&live());
                     ready.send_replace(true);
                     wait_for(&mut owner_ready).await;
 
                     wait_until(&mut request, OwnerRequest::ReleaseViews).await;
                     views.send_replace(Some(at_rest(LATE_MOTION)));
-                    trace.record(LATE, "views released");
+                    trace.record(LATE, "view published");
 
                     wait_until(&mut request, OwnerRequest::EndTeardown).await;
-                    teardown_ended.send_replace(true);
+                    reports.send_replace(Some(late_cuts()));
                     trace.record(LATE, "teardown ended");
                     wait_until(&mut done, true).await;
                     transport.shutdown(super::teardown_ceiling()).await;
@@ -547,7 +719,8 @@ fn stop_with_a_late_node(run: ScenarioRun) -> Result<(), SimulationError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum OwnerChange {
     Draining,
-    /// The first owner waits for work in motion, and is cut off from both other nodes.
+    /// The first owner holds the release step of a node with work in motion, and is cut off from
+    /// both other nodes.
     Lost,
     /// The next owner's operator enforced the stop, so the node that holds its work tears it down.
     Enforced,
@@ -557,25 +730,13 @@ enum OwnerChange {
 fn a_waiting_stop_whose_owner_is_lost_goes_on_with_the_next_owner() {
     Scenario {
         name: "a waiting stop whose owner is lost goes on with the next owner",
-        fault_plan: "the first owner finds work in motion and is partitioned from both other \
-                     nodes before it can end the stop; the next owner drains under an identity of \
-                     its own, finds the same work, ends the stop by force and collects its report",
+        fault_plan: "the first owner's release step finds work in motion and the owner is \
+                     partitioned from both other nodes before it can end the stop; the next owner \
+                     asks under identities of its own, finds the same work, ends the stop by \
+                     force and collects its report once the node's teardown ended",
         seeds: &[155, 157],
     }
     .check(fault_config, stop_with_a_lost_owner);
-}
-
-/// A publish on the wire the stop waits for.
-fn publishing() -> StopDrainStatus {
-    StopDrainStatus {
-        entries: vec![StopWaitEntry {
-            entity: Some(entity(ModelKind::Emitter, "published")),
-            kind: StopWaitKind::PublishOnTheWire,
-            items: 1,
-        }],
-        flush_obligations: 0,
-        motion: LATE_MOTION,
-    }
 }
 
 fn stop_with_a_lost_owner(run: ScenarioRun) -> Result<(), SimulationError> {
@@ -618,30 +779,27 @@ fn stop_with_a_lost_owner(run: ScenarioRun) -> Result<(), SimulationError> {
                     register_peer(&transport, LATE).await;
                     let holder = node(LATE);
                     wait_for_connection(&transport, &holder).await;
-                    let coordination = transport
-                        .next_coordination_identity()
-                        .assured("the fixture owner allocates its drain identity");
-                    let found = view(
-                        &transport,
-                        &holder,
-                        drain(&coordination, StopDrainAction::FlushMovingWork),
-                    )
-                    .await;
-                    assert_eq!(found, publishing(), "the stop waits for work in motion");
+                    let mut exchange = Exchange::open(&transport, &holder).await;
+                    let release = identity(&transport);
+                    exchange.ask(step(&release, StopDrainStep::Release)).await;
+                    assert_eq!(
+                        exchange.frame().await,
+                        announced(&release, publishing()),
+                        "the stop waits for work in motion"
+                    );
                     turmoil::partition(OWNER, LATE);
                     turmoil::partition(OWNER, PROMPT);
                     change.send_replace(OwnerChange::Lost);
-                    let lost = transport
-                        .request_by(
-                            &holder,
-                            drain(&coordination, StopDrainAction::FlushMovingWork),
-                            nervix_interconnect::ExchangeDeadline::Caller(
-                                Instant::now() + PARTITIONED_WAIT,
-                            ),
-                        )
-                        .await;
-                    assert!(unanswered(&lost), "a lost owner's round: {lost:?}");
-                    trace.record(OWNER, "the first owner's round ends unanswered");
+                    let lost = exchange.next().await;
+                    assert!(
+                        lost.is_err(),
+                        "a lost owner's standing step ends with its exchange: {lost:?}"
+                    );
+                    trace.record(
+                        OWNER,
+                        "the first owner's standing step ends with its exchange",
+                    );
+                    drop(exchange);
                     wait_until(&mut done, true).await;
                     transport.shutdown(super::teardown_ceiling()).await;
                     Ok::<(), io::Error>(())
@@ -680,43 +838,28 @@ fn stop_with_a_lost_owner(run: ScenarioRun) -> Result<(), SimulationError> {
                     let holder = node(LATE);
                     wait_for_connection(&transport, &holder).await;
                     wait_until(&mut changed, OwnerChange::Lost).await;
-                    let coordination = transport
-                        .next_coordination_identity()
-                        .assured("the next owner allocates its own drain identity");
-                    let found = view(
-                        &transport,
-                        &holder,
-                        drain(&coordination, StopDrainAction::FlushMovingWork),
-                    )
-                    .await;
+                    let mut exchange = Exchange::open(&transport, &holder).await;
+                    let release = identity(&transport);
+                    exchange.ask(step(&release, StopDrainStep::Release)).await;
                     assert_eq!(
-                        found,
-                        publishing(),
+                        exchange.frame().await,
+                        announced(&release, publishing()),
                         "the next owner finds what the stop still waits for"
                     );
                     trace.record(PROMPT, "the next owner goes on with the waiting stop");
-                    let pending = transport
-                        .request(&holder, report(&coordination))
-                        .await
-                        .assured("the reachable node answers its report request")
-                        .assured("the fixture node answers its report");
-                    assert_eq!(pending, StopReportAnswer::Pending);
+                    exchange.withdraw(&release).await;
+                    let collected = identity(&transport);
+                    exchange.ask(report(&collected)).await;
+                    let early =
+                        nervix_primitives::time::timeout(HELD_WINDOW, exchange.next()).await;
+                    assert!(
+                        early.is_err(),
+                        "the node reported before its teardown ended: {early:?}"
+                    );
                     change.send_replace(OwnerChange::Enforced);
-                    let mut cut = StopReportAnswer::Pending;
-                    for _ in 0..8 {
-                        nervix_primitives::task::consume_budget().await;
-                        cut = transport
-                            .request(&holder, report(&coordination))
-                            .await
-                            .assured("the reachable node answers its report request")
-                            .assured("the fixture node answers its report");
-                        if cut != StopReportAnswer::Pending {
-                            break;
-                        }
-                        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    assert_eq!(cut, StopReportAnswer::Reported(late_cuts()));
+                    assert_eq!(exchange.frame().await, reported(&collected, late_cuts()));
                     trace.record(PROMPT, "the enforced stop's report is collected");
+                    drop(exchange);
                     done.send_replace(true);
                     transport.shutdown(super::teardown_ceiling()).await;
                     Ok::<(), io::Error>(())
@@ -741,22 +884,13 @@ fn stop_with_a_lost_owner(run: ScenarioRun) -> Result<(), SimulationError> {
                 let result = HostSupervisor::run(async move {
                     let transport = bind(LATE, credentials, seed + 2).await;
                     answer_liveness(&transport);
-                    let enforced = changed.clone();
-                    serve_stop(
-                        &transport,
-                        |_| watch::channel(Some(publishing())).1,
-                        move || {
-                            if *enforced.borrow() == OwnerChange::Enforced {
-                                StopReportAnswer::Reported(late_cuts())
-                            } else {
-                                StopReportAnswer::Pending
-                            }
-                        },
-                    );
+                    let (_views, reports, stop) = stop_node(Some(publishing()), None);
+                    serve_stop(&transport, stop);
                     transport.replace_live_nodes(&live());
                     ready.send_replace(true);
                     wait_for(&mut owner_ready).await;
                     wait_until(&mut changed, OwnerChange::Enforced).await;
+                    reports.send_replace(Some(late_cuts()));
                     trace.record(LATE, "teardown ended");
                     wait_until(&mut done, true).await;
                     transport.shutdown(super::teardown_ceiling()).await;

@@ -7342,6 +7342,7 @@ dependencies = [
 name = "nervix-connector-http"
 version = "0.1.0-dev"
 dependencies = [
+ "arch-into",
  "async-trait",
  "base64 0.22.1",
  "bolero",
@@ -7352,10 +7353,13 @@ dependencies = [
  "hyper",
  "hyper-util",
  "meticulous",
+ "nervix-arbitrary",
  "nervix-connector",
  "nervix-connector-fake",
  "nervix-crypto",
  "nervix-dns",
+ "nervix-execution",
+ "nervix-jaq",
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
@@ -7363,6 +7367,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rustls",
  "rustls-pki-types",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -7426,6 +7431,7 @@ dependencies = [
  "bolero",
  "criterion 0.5.1",
  "error-stack",
+ "futures-util",
  "humantime",
  "meticulous",
  "nervix-connector",
@@ -11039,7 +11045,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#a19e96de968d71283e2f8411cae36ed153d172ac"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#1141471d7bdd0dfe1e4b18aa97698e2280f7b73e"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -11056,7 +11062,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#a19e96de968d71283e2f8411cae36ed153d172ac"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#1141471d7bdd0dfe1e4b18aa97698e2280f7b73e"
 dependencies = [
  "aws-lc-fips-sys",
  "aws-lc-sys",

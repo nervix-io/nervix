@@ -472,10 +472,12 @@ would find the compilation fresh and the next run would measure nothing. The com
 keeps the measurements, and the runner prints each configuration's largest compilation and every
 admission that waited or did not fit.
 
-Admission covers the declared analysis compilations only. Clippy's compilations go through kache's
-own scheduler, and tests, scenario clusters and other work on the host are admitted by nothing; each
-decision sees the memory they use, not the memory they will use. The queue belongs to one user on
-one host, so separate users, containers and machines have queues of their own.
+Admission covers the declared analysis compilations only. Clippy's compilations are steps of the
+[sizing owner](build-and-test-parallelism.md), which holds a memory share for each step that
+compiles the server, and kache's own scheduler weighs each compile. The owner sizes each test run as
+it starts. None of that work waits in this queue, so each decision sees the memory it uses, not the
+memory it will use. The queue belongs to one user on one host, so separate users, containers and
+machines have queues of their own.
 
 The Rust queue uses the existing lease directory, lease fields, exclusive advisory locks and
 decision semantics, so every worktree of this user shares one admission protocol. Its decision
@@ -611,7 +613,7 @@ The [concurrency](data-plane-concurrency.md), [error](errors-and-diagnostics.md)
 
 CI runs the complete gate for every pull request: the `checks` job's two shards run
 `just validate-ci 1/2` and `just validate-ci 2/2` on runners of their own, through kache, each step
-sized by the [build sizing owner](developing-nervix.md#how-much-runs-at-once) from its runner.
+sized by the [build sizing owner](build-and-test-parallelism.md) from its runner.
 The second lints the Shuttle and Loom modes and the compiler tooling and runs
 `just ratchet` after its lints, and the first runs every other source and lint check.
 `ValidationEntrypointTests` in `scripts/tests/test_validation_entrypoint.py`, part of `just test-ratchet-units`,

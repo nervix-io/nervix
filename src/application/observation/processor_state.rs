@@ -174,7 +174,7 @@ fn section_fields(
         }
         ProcessorStateSection::Header
         | ProcessorStateSection::Accumulators
-        | ProcessorStateSection::Tensor(_) => {}
+        | ProcessorStateSection::State => {}
         ProcessorStateSection::Left | ProcessorStateSection::Right => {
             // The key a record waits under, field by field as its schema declares it.
             if key_types.len() != layout.key.len()
@@ -826,23 +826,12 @@ impl SessionServiceImpl {
             )
             .await
             .map_err(StateInspectionRefusal::new)?;
-        let inferencer_tensors = if processor.kind == ModelKind::Inferencer {
-            layout
-                .sections
-                .iter()
-                .filter(|section| matches!(section.section, ProcessorStateSection::Tensor(_)))
-                .count()
-        } else {
-            0
-        };
-        let Some(section) = ProcessorStateSection::from_table_name(
-            processor.kind,
-            show.table.as_str(),
-            inferencer_tensors,
-        ) else {
+        let Some(section) =
+            ProcessorStateSection::from_table_name(processor.kind, show.table.as_str())
+        else {
             return Err(StateInspectionRefusal::with_detail(
                 StateInspectionRejection::UnknownTable,
-                unknown_table_detail(processor.kind, &show.table, inferencer_tensors),
+                unknown_table_detail(processor.kind, &show.table),
             ));
         };
         let section_layout = layout

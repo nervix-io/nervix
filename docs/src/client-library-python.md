@@ -209,9 +209,10 @@ sections describe the answering node's committed policy; `SHOW OPERATIONS;` uses
 `"OPERATIONS"` with `operations` and `waits` sections.
 
 `SHOW INFERENCER <name> STATE <table>` returns `header` (publication and persistence/replica
-progress) or `tensor_1`, `tensor_2`, ... (input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values) as flat tables in `inspection.table`. The whole values cell is redacted when any
-input or branch-key field is sensitive. See
+progress) or `state` (one row per branch with one column per field of the inferencer's state
+schema, typed as the schema declares it, with bit-exact `F32` values) as flat tables in
+`inspection.table`. A field declared sensitive is a redacted cell, and every field's cell is
+redacted when any input or branch-key field is sensitive. See
 [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
 For page results, `counts` cover the selected cut, units carry their own counts, owner, ordered

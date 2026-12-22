@@ -125,11 +125,12 @@ pub(in crate::registry) fn visit_model_expressions(
             visit_inputs(&model.from, visitor);
             visit_filter(&model.filter_where, visitor);
             for mapping in &model.inputs {
-                visitor(&mapping.expression);
+                if let Some(expression) = mapping.expression() {
+                    visitor(expression);
+                }
             }
-            for state in &model.state {
-                if let nervix_models::InferencerStateInitial::Constant(expression) = &state.initial
-                {
+            for entry in model.state.iter().flat_map(|state| &state.initialize) {
+                if let nervix_models::InferencerStateInitial::Constant(expression) = &entry.value {
                     visitor(expression);
                 }
             }

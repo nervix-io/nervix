@@ -3,16 +3,19 @@
 //!
 //! Layer: vocabulary.
 //!
-//! - **Owns.** The arms' Model, the rules that make a list of arms complete and reachable, the
-//!   one reading of a final status through them, and their canonical Plexus text.
-//! - **Depends on.** Nothing beyond the Model derives.
-//! - **Must not know.** The HTTP client library, how a request is sent, or what the host does
-//!   with each outcome.
+//! - **Owns.** The arms' Model, with the body some of them test and the clauses that say how it is
+//!   read; the rules that make a list of arms complete, reachable and readable; and their canonical
+//!   Plexus text.
+//! - **Depends on.** The vocabulary's byte sizes and string literals.
+//! - **Must not know.** The HTTP client library, how a request is sent, the engine that runs the
+//!   arms' programs, or what the host does with each outcome.
 //!
-//! The statement, not Nervix, says what an answer means: services use statuses differently, and a
-//! table in Nervix's code would guess. The arms are tried in written order and the first one
-//! whose statuses match decides; the last arm is `ON RESPONSE ANY …`, so every final status has
-//! exactly one outcome and none is left to a hidden default.
+//! The statement, not Nervix, says what an answer means: services use statuses differently, some
+//! answer `200` and say in the body that the request failed, and a table in Nervix's code would
+//! guess. The arms are tried in written order and the first one decides whose statuses name the
+//! answer's and whose `WHERE JAQ` condition, where it has one, the body satisfies; the last arm is
+//! `ON RESPONSE ANY …`, so every answer has exactly one outcome and none is left to a hidden
+//! default.
 
 #![cfg_attr(
     nervix_lint,
@@ -26,8 +29,22 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::PayloadSizeLimit;
+
 /// The keywords that open every arm.
 pub const HTTP_RESPONSE_ARM_CLAUSE: &str = "ON RESPONSE";
+
+/// The clause before the arms that says what the arms read an answer's body as.
+pub const HTTP_RESPONSE_FORMAT_CLAUSE: &str = "RESPONSE FORMAT";
+
+/// The clause that bounds what an emitter's arms read of an answer's body.
+pub const HTTP_MAX_RESPONSE_SIZE_CLAUSE: &str = "MAX RESPONSE SIZE";
+
+/// The clause an arm tests an answer's body with.
+pub const HTTP_BODY_CONDITION_CLAUSE: &str = "WHERE JAQ";
+
+/// The clause an arm takes the service's own error code from an answer's body with.
+pub const HTTP_BODY_CODE_CLAUSE: &str = "CODE JAQ";
 
 /// The lowest final status an arm can name.
 #[cfg_attr(
@@ -179,7 +196,8 @@ pub enum HttpResponseOutcome {
     /// retry policy gives up.
     Retry,
     /// `MISCONFIGURED`: the request as configured is wrong. The work is kept, the misconfigured
-    /// state is shown, and the request is tried again at the slowest cadence.
+    /// state is shown, and the request is tried again on the retry cadence, whatever the service's
+    /// `Retry-After` asks.
     Misconfigured,
     /// `REFUSED`: the service refuses this data for good, a `refused` error at once.
     Refused,
@@ -216,33 +234,163 @@ impl fmt::Display for HttpResponseOutcome {
     }
 }
 
-/// `ON RESPONSE <status>, … <outcome>`: one arm that names statuses, at least one pattern.
+/// `RESPONSE FORMAT <format>`: what the arms that test an answer's body read it as, before their
+/// JAQ programs run on it. A body holds one value of the format.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub enum HttpResponseFormat {
+    Json,
+    Yaml,
+    Toml,
+    Xml,
+    Cbor,
+    /// The whole body as one string.
+    Raw,
+}
+
+impl HttpResponseFormat {
+    /// Every format, in the order a statement offers them.
+    pub const ALL: [Self; 6] = [
+        Self::Json,
+        Self::Yaml,
+        Self::Toml,
+        Self::Xml,
+        Self::Cbor,
+        Self::Raw,
+    ];
+
+    /// The word `RESPONSE FORMAT` writes for this format.
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Json => "JSON",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+            Self::Xml => "XML",
+            Self::Cbor => "CBOR",
+            Self::Raw => "RAW",
+        }
+    }
+}
+
+impl fmt::Display for HttpResponseFormat {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.keyword())
+    }
+}
+
+/// How the arms that test an answer's body read it: the clauses a statement writes once, before its
+/// first arm, exactly when an arm has a condition.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct HttpJudgedBody {
+    pub format: HttpResponseFormat,
+    /// `MAX RESPONSE SIZE <bytes>`: the most of a body an emitter's arms read, which an emitter
+    /// always writes. A polling ingestor writes none: its `MAX BODY SIZE` bounds every body it
+    /// reads.
+    pub max_size: Option<PayloadSizeLimit>,
+}
+
+impl fmt::Display for HttpJudgedBody {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{HTTP_RESPONSE_FORMAT_CLAUSE} {}", self.format)?;
+        match self.max_size {
+            Some(size) => write!(formatter, " {HTTP_MAX_RESPONSE_SIZE_CLAUSE} {size}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// `WHERE JAQ '<matcher>'` on an arm: the test it puts an answer's body to, with the program that
+/// takes the service's own error code from the same body.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct HttpBodyCondition {
+    /// The JAQ matcher. The body satisfies it when the first value it yields is neither `null` nor
+    /// `false`, as a signaling protocol's matchers are satisfied.
+    pub matcher: String,
+    /// `CODE JAQ '<program>'`: the JAQ program whose first value, a string or a number, is the
+    /// answer's `error.external_code` in place of its status.
+    pub code: Option<String>,
+}
+
+/// `ON RESPONSE <status>, … [WHERE JAQ '<matcher>'] <outcome> [CODE JAQ '<program>']`: one arm that
+/// names statuses, at least one pattern.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct HttpResponseArm {
     pub statuses: Vec<HttpStatusPattern>,
+    /// The test an answer of these statuses puts its body to before the arm decides it. Without
+    /// one, the statuses alone decide and the arm reads no body.
+    pub condition: Option<HttpBodyCondition>,
     pub outcome: HttpResponseOutcome,
 }
 
 impl HttpResponseArm {
-    fn matches(&self, status: u16) -> bool {
-        self.statuses.iter().any(|pattern| pattern.matches(status))
-    }
-
-    /// The statuses and outcome, as the arm writes them after `ON RESPONSE`.
+    /// The arm as a statement writes it after `ON RESPONSE`.
     fn after_keywords(&self) -> String {
-        let statuses = self
-            .statuses
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{statuses} {}", self.outcome)
+        let mut words = vec![
+            self.statuses
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
+        ];
+        if let Some(condition) = &self.condition {
+            words.push(format!(
+                "{HTTP_BODY_CONDITION_CLAUSE} {}",
+                crate::string_literal(&condition.matcher)
+            ));
+        }
+        words.push(self.outcome.to_string());
+        if let Some(condition) = &self.condition
+            && let Some(code) = &condition.code
+        {
+            words.push(format!(
+                "{HTTP_BODY_CODE_CLAUSE} {}",
+                crate::string_literal(code)
+            ));
+        }
+        words.join(" ")
     }
 }
 
-/// Why a statement's `ON RESPONSE` arms cannot judge every answer exactly once.
+/// The statement whose arms judge its answers, which decides the clause that bounds a body they
+/// read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpResponseReader {
+    /// An emitter reads a body only for its arms, within the `MAX RESPONSE SIZE` it writes beside
+    /// their format.
+    Emitter,
+    /// A polling ingestor reads every body it decodes, within its `MAX BODY SIZE`, so its arms need
+    /// no bound of their own.
+    PollingIngestor,
+}
+
+/// Why a statement's `ON RESPONSE` arms cannot judge every answer exactly once, or cannot read the
+/// bodies they test.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[cfg_attr(
     nervix_lint,
@@ -264,28 +412,71 @@ pub enum HttpResponseRulesError {
         arm: usize,
         covered_by: usize,
     },
+    #[error(
+        "ON RESPONSE arm {arm} tests the body, but the statement does not say how to read it: \
+         WHERE JAQ reads the body, so write RESPONSE FORMAT before the arms"
+    )]
+    FormatRequired { arm: usize },
+    #[error(
+        "RESPONSE FORMAT says how the arms read the body, but no ON RESPONSE arm reads it with \
+         WHERE JAQ"
+    )]
+    FormatUnused,
+    #[error(
+        "the emitter's ON RESPONSE arms read the body, so write MAX RESPONSE SIZE after RESPONSE \
+         FORMAT"
+    )]
+    SizeRequired,
+    #[error(
+        "a polling ingestor writes no MAX RESPONSE SIZE: its MAX BODY SIZE bounds every body it \
+         reads"
+    )]
+    SizeRefused,
+    #[error(
+        "ON RESPONSE arm {arm} takes an error's code from the body with CODE JAQ, but an OK \
+         answer is no error"
+    )]
+    CodeWithoutError { arm: usize },
 }
 
-/// The `ON RESPONSE` arms of one HTTP request's statement: the arms that name statuses, in written
-/// order, and the outcome of the last arm, `ON RESPONSE ANY`, which every other status takes.
+/// The `ON RESPONSE` arms of one HTTP request's statement: how the arms that test a body read it,
+/// the arms that name statuses, in written order, and the outcome of the last arm, `ON RESPONSE
+/// ANY`, which every other answer takes.
 ///
-/// The last arm is a field of its own, so every list judges every status. [`Self::validate`] holds
-/// the named statuses to ones a service can answer with, each reachable; the grammar and the
-/// registry both call it, so a stored list always is.
+/// The last arm is a field of its own, so every list judges every answer. [`Self::validate`] holds
+/// the named statuses to ones a service can answer with, each reachable, and the clauses that say
+/// how a body is read to the arms that read one; the grammar and the registry both call it, so a
+/// stored list always is.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct HttpResponseRules {
+    /// `RESPONSE FORMAT <format> [MAX RESPONSE SIZE <bytes>]`, written exactly when an arm below has
+    /// a condition.
+    pub body: Option<HttpJudgedBody>,
     pub arms: Vec<HttpResponseArm>,
-    /// `ON RESPONSE ANY <outcome>`: the outcome of every status no arm above names.
+    /// `ON RESPONSE ANY <outcome>`: the outcome of every answer no arm above decides.
     pub any: HttpResponseOutcome,
 }
 
 impl HttpResponseRules {
-    /// Holds the arms to statuses a service can answer with, at least one an arm, and no pattern
-    /// an earlier pattern already names. Arms are counted from 1, as a statement writes them.
-    pub fn validate(&self) -> error_stack::Result<(), HttpResponseRulesError> {
-        let mut written: Vec<(HttpStatusPattern, usize)> = Vec::new();
+    /// Holds the arms to statuses a service can answer with, at least one an arm, and no pattern an
+    /// earlier pattern already decides; and, for a statement `reader` describes, the clauses that
+    /// say how a body is read to the arms that read one. Arms are counted from 1, as a statement
+    /// writes them.
+    pub fn validate(
+        &self,
+        reader: HttpResponseReader,
+    ) -> error_stack::Result<(), HttpResponseRulesError> {
+        self.validate_statuses()?;
+        self.validate_body(reader)
+    }
+
+    /// An arm without a condition decides every answer of its statuses, so no later pattern they
+    /// cover is ever reached. An arm with one leaves the answers it does not match to the arms
+    /// after it, and covers only its own later patterns.
+    fn validate_statuses(&self) -> error_stack::Result<(), HttpResponseRulesError> {
+        let mut decided: Vec<(HttpStatusPattern, usize)> = Vec::new();
         for (index, arm) in self.arms.iter().enumerate() {
             let position = index + 1;
             if arm.statuses.is_empty() {
@@ -293,55 +484,96 @@ impl HttpResponseRules {
                     arm: position,
                 }));
             }
+            let mut named: Vec<(HttpStatusPattern, usize)> = Vec::new();
             for pattern in &arm.statuses {
                 pattern.validate()?;
-                if let Some((_, covered_by)) =
-                    written.iter().find(|(earlier, _)| earlier.covers(*pattern))
-                {
+                // A statement writes a handful of patterns, and the grammar holds all of them.
+                let covered = decided
+                    .iter()
+                    .chain(&named)
+                    .find(|(earlier, _)| earlier.covers(*pattern));
+                if let Some((_, covered_by)) = covered {
                     return Err(Report::new(HttpResponseRulesError::Unreachable {
                         pattern: pattern.to_string(),
                         arm: position,
                         covered_by: *covered_by,
                     }));
                 }
-                written.push((*pattern, position));
+                named.push((*pattern, position));
+            }
+            if arm.condition.is_none() {
+                decided.append(&mut named);
             }
         }
         Ok(())
     }
 
-    /// The outcome of a final `status`: that of the first arm whose statuses match it, or the
-    /// `ANY` arm's.
-    pub fn outcome_of(&self, status: u16) -> HttpResponseOutcome {
-        match self.arms.iter().find(|arm| arm.matches(status)) {
-            Some(arm) => arm.outcome,
-            None => self.any,
+    /// The clauses before the arms say how a body is read, so they are written exactly when an arm
+    /// tests one, and a code is taken from it only where the answer is an error that carries one.
+    fn validate_body(
+        &self,
+        reader: HttpResponseReader,
+    ) -> error_stack::Result<(), HttpResponseRulesError> {
+        let mut first_condition = None;
+        for (index, arm) in self.arms.iter().enumerate() {
+            let position = index + 1;
+            let Some(condition) = &arm.condition else {
+                continue;
+            };
+            if first_condition.is_none() {
+                first_condition = Some(position);
+            }
+            if condition.code.is_some() && arm.outcome == HttpResponseOutcome::Ok {
+                return Err(Report::new(HttpResponseRulesError::CodeWithoutError {
+                    arm: position,
+                }));
+            }
         }
+        let refusal = match (first_condition, self.body) {
+            (Some(arm), None) => HttpResponseRulesError::FormatRequired { arm },
+            (None, Some(_)) => HttpResponseRulesError::FormatUnused,
+            (None, None) => return Ok(()),
+            (Some(_), Some(body)) => match (reader, body.max_size) {
+                (HttpResponseReader::Emitter, Some(_))
+                | (HttpResponseReader::PollingIngestor, None) => return Ok(()),
+                (HttpResponseReader::Emitter, None) => HttpResponseRulesError::SizeRequired,
+                (HttpResponseReader::PollingIngestor, Some(_)) => {
+                    HttpResponseRulesError::SizeRefused
+                }
+            },
+        };
+        Err(Report::new(refusal))
     }
 
-    /// One arm, `ON RESPONSE ANY <outcome>`, which gives every status `outcome`.
+    /// Whether some arm tests the body of an answer, which `RESPONSE FORMAT` then says how to read.
+    pub fn read_bodies(&self) -> bool {
+        self.body.is_some()
+    }
+
+    /// One arm, `ON RESPONSE ANY <outcome>`, which gives every answer `outcome`.
     pub fn every_status(outcome: HttpResponseOutcome) -> Self {
         Self {
+            body: None,
             arms: Vec::new(),
             any: outcome,
         }
     }
 
-    /// The arms as a statement writes them, one after another.
+    /// The whole list as a statement writes it: how a body is read, where an arm tests one, then
+    /// the arms one after another, the `ANY` arm last.
     pub fn to_canonical_plexus(&self) -> String {
-        format!("{HTTP_RESPONSE_ARM_CLAUSE} {}", self.option_value())
-    }
-
-    /// The arms as the declared `ON RESPONSE` option writes them after its own first keywords: the
-    /// first arm's statuses and outcome, then every later arm whole, the `ANY` arm last.
-    pub fn option_value(&self) -> String {
-        let mut arms = self
-            .arms
-            .iter()
-            .map(HttpResponseArm::after_keywords)
-            .collect::<Vec<_>>();
-        arms.push(format!("ANY {}", self.any));
-        arms.join(&format!(" {HTTP_RESPONSE_ARM_CLAUSE} "))
+        let mut clauses = Vec::new();
+        if let Some(body) = self.body {
+            clauses.push(body.to_string());
+        }
+        for arm in &self.arms {
+            clauses.push(format!(
+                "{HTTP_RESPONSE_ARM_CLAUSE} {}",
+                arm.after_keywords()
+            ));
+        }
+        clauses.push(format!("{HTTP_RESPONSE_ARM_CLAUSE} ANY {}", self.any));
+        clauses.join(" ")
     }
 }
 

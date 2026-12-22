@@ -51,7 +51,7 @@ Feature: State tables with WHERE filtering across all stateful kinds
       CREATE CORRELATOR match_orders
         LEFT FROM incoming
         RIGHT FROM payments
-        CORRELATE WHERE left.txn_id = right.txn_id
+        CORRELATE BY SCHEMA dedup_key LEFT INHERIT txn_id RIGHT INHERIT txn_id
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
@@ -61,10 +61,11 @@ Feature: State tables with WHERE filtering across all stateful kinds
       CREATE WINDOW PROCESSOR latency_windows FROM incoming
         WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB PARAMETRIZED BY by_tenant
         TO summaries SET samples = COUNT(input.latency), total = SUM(input.latency);
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM incoming
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS { 'features' <tensor_type>[2] = input.vector }
-        STATE { 'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS }
+        INPUTS { 'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA { 'score' <tensor_type>[1] }
         PARAMETRIZED BY by_tenant
         TO scored SET score = score FLUSH IMMEDIATE;
@@ -219,12 +220,12 @@ Feature: State tables with WHERE filtering across all stateful kinds
       """
     When client "reader" executes these Plexus commands
       """
-      SHOW INFERENCER running STATE tensor_1 WHERE branch.tenant = 'alpha' AND state.input = 'state_in' FORMAT JSON;
+      SHOW INFERENCER running STATE state WHERE branch.tenant = 'alpha' AND max(state.total) = 6.0 FORMAT JSON;
       """
     Then the last command output is a JSON document where
       """
       /outcome = "table"
-      /table = "tensor_1"
+      /table = "state"
       /rows = 1
       """
     When client "reader" executes these Plexus commands
@@ -247,9 +248,9 @@ Feature: State tables with WHERE filtering across all stateful kinds
       """
 
     Examples:
-      | cluster_size | input_type    | output_type   | tensor_type       |
-      | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
   Scenario Outline: Sensitive filtering keeps returned cells redacted and unparametrized or invalid table/column/FOR reads are refused on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"

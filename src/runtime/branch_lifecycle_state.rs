@@ -19,11 +19,12 @@ use ahash::{HashMap, HashSet};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_checkpoint_replication::CheckpointReplication;
-use nervix_interconnect::RuntimeState;
+use nervix_interconnect::{BranchCheckpointCursor, RuntimeState};
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption},
     sync::{
-        Arc, StdArc,
+        Arc, CancellationToken, StdArc,
+        atomic::{AtomicBool, Ordering},
         blocking::{Mutex, MutexGuard, OnceLock},
     },
 };
@@ -63,6 +64,18 @@ pub(super) struct ReplicatedBranchLifecycle {
     /// Changed under a short lock that belongs to this one entity and is never held across an
     /// await: an announcement adds to it, and the replica task takes everything at once.
     announcements: Mutex<AnnouncedCheckpoints>,
+    /// Ends the task that offers the entity's changed branches to its replicas when this node lets
+    /// go of the lifecycle.
+    offers_end: CancellationToken,
+    /// Whether that task started: the first branch snapshot task the owner starts for the entity
+    /// starts it, once.
+    offers_started: AtomicBool,
+}
+
+impl Drop for ReplicatedBranchLifecycle {
+    fn drop(&mut self) {
+        self.offers_end.cancel();
+    }
 }
 
 /// The revision of every branch checkpoint this replica installed in its store and has not yet
@@ -89,7 +102,26 @@ impl ReplicatedBranchLifecycle {
             replication: CheckpointReplication::new(),
             catalog: BranchCheckpointCatalog::new(retained_removals),
             announcements: Mutex::default(),
+            offers_end: CancellationToken::new(),
+            offers_started: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the caller is the first to start the task offering the entity's changed branches.
+    pub(super) fn claim_changed_branch_offers(&self) -> bool {
+        !self.offers_started.swap(true, Ordering::AcqRel)
+    }
+
+    /// Whether the task offering the entity's changed branches started, which the first branch of
+    /// the entity that publishes state on this node starts.
+    pub(super) fn offers_changed_branches(&self) -> bool {
+        self.offers_started.load(Ordering::Acquire)
+    }
+
+    /// What ends the task offering the entity's changed branches: this node letting go of the
+    /// lifecycle.
+    pub(super) fn offers_ended(&self) -> CancellationToken {
+        self.offers_end.clone()
     }
 
     pub(super) fn placement_is_current(&self, placement: &RuntimeStatePlacement) -> bool {
@@ -199,6 +231,17 @@ pub(super) struct AnnouncedCheckpoints {
         )
     )]
     pub(super) branches: HashMap<Option<BranchKey>, AnnouncedCheckpoint>,
+    /// The newest offer of what changed among the entity's branches, when the owner made one.
+    pub(super) changed: Option<ChangedBranches>,
+}
+
+/// An owner's offer of what changed among the branches of an entity: the newest lifecycle revision
+/// it held and how far its catalog of the entity's branch checkpoints reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChangedBranches {
+    /// The newest lifecycle revision the owner held, or nothing before it held one.
+    pub(super) lifecycle: Option<u64>,
+    pub(super) catalog: BranchCheckpointCursor,
 }
 
 /// One branch checkpoint an owner announced.
@@ -351,6 +394,31 @@ impl ReplicatedBranchLifecycle {
             };
             if newer {
                 announced.branches.insert(branch, checkpoint);
+            }
+        }
+        self.replication.announced();
+    }
+
+    /// Record the owner's offer of what changed among the entity's branches, and wake the replica
+    /// task. Of two offers of one catalog, the one that reached further is kept.
+    pub(super) fn announce_branches_changed(
+        &self,
+        lifecycle: Option<u64>,
+        catalog: BranchCheckpointCursor,
+    ) {
+        {
+            let mut announced = self.announcements();
+            let offered = ChangedBranches { lifecycle, catalog };
+            let newer = match announced.changed {
+                Some(earlier) => {
+                    earlier.catalog.epoch != catalog.epoch
+                        || earlier.catalog.sequence < catalog.sequence
+                        || earlier.lifecycle < lifecycle
+                }
+                None => true,
+            };
+            if newer {
+                announced.changed = Some(offered);
             }
         }
         self.replication.announced();

@@ -1839,8 +1839,9 @@ table WasmStateRecord { body: WasmStateRecordBody (required); }
 
 /// One scheduled replica of an inferencer unit and the newest revision it reported.
 table InferencerReplicaFacts { node: string (required); replicated_revision: ulong = null; }
-/// What an inferencer unit's owner reports of the state the unit carries.
-table InferencerUnitFacts { branches: ulong; state_bytes: ulong; published_revision: ulong = null; persisted_revision: ulong = null; replicas: [InferencerReplicaFacts] (required); }
+/// What an inferencer unit's owner reports of the state the unit carries, and of the model sessions
+/// its branches have loaded with the native memory they hold.
+table InferencerUnitFacts { branches: ulong; state_bytes: ulong; sessions: ulong; session_bytes: ulong; published_revision: ulong = null; persisted_revision: ulong = null; replicas: [InferencerReplicaFacts] (required); }
 /// A unit's state summary: its counts, an inferencer unit's facts, or the typed refusal that takes
 /// their place when the unit's owner cannot answer.
 union DescribeUnitResult { StateInspectionCounts, InferencerUnitFacts, StateInspectionRefused }

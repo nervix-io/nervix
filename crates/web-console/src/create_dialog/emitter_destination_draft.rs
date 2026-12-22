@@ -251,6 +251,7 @@ impl EmitterDestinationDraft {
                     _ => None,
                 }
             }
+            vocabulary::HTTP_RESPONSE_ARM_CLAUSE => self.responses.choose(choice),
             _ => {}
         }
     }
@@ -270,6 +271,7 @@ impl EmitterDestinationDraft {
                 Some(MetricChoice::Histogram) => Some("HISTOGRAM"),
                 None => None,
             },
+            vocabulary::HTTP_RESPONSE_ARM_CLAUSE => Some(self.responses.choice()),
             _ => None,
         }
     }
@@ -410,7 +412,10 @@ impl EmitterDestinationDraft {
     }
 
     fn http_entity(&self) -> error_stack::Result<EmitterEntity, EmitterDraftError> {
-        let responses = self.responses.build(EmitterDraftError::ResponseArms)?;
+        let responses = self.responses.build(
+            vocabulary::HttpResponseReader::Emitter,
+            EmitterDraftError::ResponseArms,
+        )?;
         Ok(EmitterEntity::Http(vocabulary::HttpEmitter::Request(
             vocabulary::HttpRequestEmitter {
                 mode: self.publication.http()?,

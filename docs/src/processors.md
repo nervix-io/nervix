@@ -784,17 +784,19 @@ the model, so the choice applies once per branch.
   another branch's run can use it.
 - `RETAINED` keeps a run's working memory for the branch's next run, in a memory pool of the
   branch's own and a memory plan for each set of input shapes it has run. A later run then
-  allocates almost nothing. The pool never shrinks: each branch keeps up to the largest
-  working memory any of its runs needed until the branch ends, and a batched model keeps a plan
-  for every batch size it runs.
+  allocates almost nothing. The pool grows in steps that double and never shrinks, so until the
+  branch ends it keeps at least the largest working memory any of its runs needed and often more,
+  and a batched model keeps a plan for every batch size it runs.
 
 `RELEASED` costs one allocation and one release per intermediate tensor in every run. That is
 noticeable only for a model made of many small operations, run on small batches: a model of 120
 small operations, run one message at a time, measured about 9% slower per run released than
 retained. A model whose operators do substantial work, or whose batch sizes vary, gains nothing
-measurable from `RETAINED` and keeps the most memory with it. No executor budget counts the memory
-`RETAINED` keeps, and it is kept once per branch, so choose `RETAINED` only for a model
-you have measured; see [Capacity Planning](capacity-planning.md#per-branch-cost-structure).
+measurable from `RETAINED` and keeps the most memory with it. No executor budget limits the memory
+`RETAINED` keeps, and it is kept once per branch, so choose `RETAINED` only for a model you have
+measured. `DESCRIBE INFERENCER` reports what the loaded models hold, retained working memory
+included, as `session bytes`; see [What A Model Session
+Holds](capacity-planning.md#what-a-model-session-holds).
 
 `SHOW CREATE INFERENCER` renders the clause after `FILE`, and `DESCRIBE INFERENCER` reports it as
 `working memory: released` or `working memory: retained`. Nervix also sets every other option of
@@ -857,87 +859,127 @@ Acknowledgements wait for dispatch: the inferencer releases its share of a messa
 has taken or buffered its own. A route failure's error record carries the admitted input message as
 `input`, never the generated tensors.
 
-### State tensors
+### Carried state
 
-A model can carry state between rows of one branch. Declare each state input and its
-successor output between `INPUTS` and `OUTPUT SCHEMA`:
+A model can carry state from one message of a branch to the next. Name the carried values with the
+fields of an internal schema, give a fresh branch the first value of every field with
+`INITIALIZE`, hand a field to a model input with `state.<field>`, and declare with `SAVE` which
+model output holds each field's next value:
 
 ```plexus
+CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
+
 CREATE INFERENCER running_total
   FROM features
   USING RESOURCE scoring VERSION 1
   FILE 'running_sum.onnx'
   WORKING MEMORY RELEASED
-  INPUTS { 'features' DENSE TENSOR<F32>[2] = input.features }
-  STATE {
-    'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS
+  INPUTS {
+    'features' DENSE TENSOR<F32>[2] = input.features,
+    'state_in' DENSE TENSOR<F32>[2] = state.total
   }
+  STATE SCHEMA running_state
+    INITIALIZE { total = ZEROS }
+    SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
   OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
   PARAMETRIZED BY by_tenant
   TO scores SET score = score FLUSH IMMEDIATE;
 ```
 
-`INITIAL ZEROS` initializes every element to zero. `INITIAL [CAST::<F32>(1), CAST::<F32>(10)]` supplies a
-constant two-element tensor instead. The expression must have exactly the declared non-null type
-and shape, use deterministic functions, read no fields and perform no side effects. An uncast
-floating-point literal is `F64`, so cast each element to `F32` explicitly.
+The schema field gives the carried value a stable name for authors and operators, while the model
+keeps its own port names. `STATE SCHEMA` names an existing internal schema of the domain. Each of
+its fields is a required `F32` or a fixed-size `ARRAY` of `F32`, such as `ARRAY<F32, 2>` or
+`ARRAY<F32, 2, 3>`; an `OPTIONAL` field is refused. A field's type fixes its tensor type: `F32` is
+`DENSE TENSOR<F32>[]` and `ARRAY<F32, 2, 3>` is `DENSE TENSOR<F32>[2, 3]`. Referencing a schema for
+state places no requirement on processor key equality or ordering.
 
-State tensors require fixed axes and dense `F32` elements. A stateful inferencer cannot declare
-`BATCH` in any input, output or state tensor. Port names are distinct across the declaration, and
-every ONNX input and output must be bound exactly once, including both sides of every state pair.
-Both model state ports must match the declared shape; a dynamic ONNX axis may be instantiated with
-the fixed size the declaration supplies.
+`INITIALIZE { <field> = <value>, ... }` is the complete record a fresh branch starts from. It sets
+every field of the schema exactly once; an unknown, repeated or missing field is refused. `ZEROS`
+fills a field with zeros at its declared type and shape. Any other value is a constant expression
+of the field's exact non-null type, such as `[CAST::<F32>(1), CAST::<F32>(10)]` for
+`ARRAY<F32, 2>` or `CAST::<F32>(1)` for `F32`. It uses deterministic functions, reads no row, branch, materialized value,
+model result, previous state or other field, and performs no side effects. An uncast
+floating-point literal is `F64`, so cast each element to `F32`. Nervix validates the whole record
+before storing the inferencer and prepares it once per revision, shared by every fresh branch.
 
-`STATE` is a variation of [one message at a time](#execution): each branch invokes the model once
-for each admitted message, in arrival order, and carries its tensors from one message to the next.
-All state successors advance together after a message the model accepts. A message that fails
-alone leaves the preceding state intact, and `FILTER WHERE` runs before the model, so a filtered
-row changes no state. A batch too large for one job runs its messages as several jobs, and its
-state advances only once every job's outputs are joined into the batch's outputs. Messages that
-fail because their outputs cannot be joined leave the preceding state intact as well, so each
-comes again and counts once.
+`INPUTS` hands a field to the model with `'<port>' <tensor type> = state.<field>`. The binding is
+the whole value of that model input, with no function, cast or arithmetic, and the VM never
+compiles it: the tensor a branch carries goes to the model as it is. An input that reads a state
+field inside a larger expression, such as `abs(state.total)`, is refused before activation. Every
+field is read by exactly one model input, whose tensor type is exactly the field's.
 
-Each admitted batch that advances the state publishes an immutable tensor generation. Nervix
+`SAVE { <field> = '<port>' <tensor type>, ... }` names, for every field exactly once, the model
+output that holds its next value, with the output's tensor type written as `OUTPUT SCHEMA` writes
+it and equal to the field's. A `SAVE` value is only a model output: a function call, cast,
+arithmetic, field reference or conversion is refused, and the VM never compiles it. A saved output
+holds a state update, so it appears in no other clause and routes cannot read it; `OUTPUT SCHEMA`
+declares the outputs routes read. A model that also reports its state to routes returns it on a
+separate output.
+
+A stateful inferencer cannot declare `BATCH` in any input or output. Port names are distinct across
+the declaration, and every ONNX input and output must be bound exactly once, by `INPUTS`,
+`OUTPUT SCHEMA` or `SAVE`. Each state port must match its declared shape; a dynamic ONNX axis may
+be instantiated with the fixed size the declaration supplies.
+
+Carried state is a variation of [one message at a time](#execution): each branch invokes the model
+once for each admitted message, in arrival order, and carries its fields from one message to the
+next. A message the model accepts advances every field together, from the outputs `SAVE` names; no
+input row, prior state or other field supplies a field's next value. A message that fails alone,
+including one whose saved output has the wrong shape, leaves the whole preceding record intact, and
+`FILTER WHERE` runs before the model, so a filtered row changes no state. A batch too large for one
+job runs its messages as several jobs, and its state advances only once every job's outputs are
+joined into the batch's outputs. Messages that fail because their outputs cannot be joined leave the
+preceding state intact as well, so each comes again and counts once. Route count and flushing never
+decide whether the state advances.
+
+Each admitted batch that advances the state publishes an immutable generation of the record. Nervix
 persists the newest generation on the runtime state snapshot interval and once more during a
-graceful stop; replicas receive the same generation. A restart continues from the newest surviving snapshot for that
-model binding and branch incarnation. Recovery can skip updates made after that snapshot.
-Inference hands each input's acknowledgement share on with the output row it dispatches for it, so
-an input stays unacknowledged, and holds the ingestor's position, until that row and every other
-attached consumer of the input have finished. A redelivered input invokes the model again,
-including when the restored state already reflects it. A graceful stop
-persists the final generation before the branch ends. `STOP` followed by `START` retains it.
+graceful stop; replicas receive the same generation. A restart continues from the newest surviving
+snapshot for that model binding and branch incarnation. Recovery can skip updates made after that
+snapshot. Inference hands each input's acknowledgement share on with the output row it dispatches
+for it, so an input stays unacknowledged, and holds the ingestor's position, until that row and
+every other attached consumer of the input have finished. A redelivered input invokes the model
+again, including when the restored state already reflects it. A graceful stop persists the final
+generation before the branch ends. `STOP` followed by `START` retains it.
 A planned ownership handoff, by `RELOCATE`, a node drain or a placement change, carries the
 generation each branch published at the handoff's freeze, so the new owner continues every branch
 from every input the former owner admitted. An owner loss continues from the newest surviving
 snapshot, or reports the branches it reset; see
 [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone).
-A [backup](backup-and-restore.md) also carries each active branch's published tensors with their
+A [backup](backup-and-restore.md) also carries each active branch's published record with its
 shapes, pinned model identity and branch incarnation. Quiesced capture forces publication;
 `WITHOUT PAUSE` captures the latest published generation without a common quiesced boundary.
-Restore validates that identity and installs exact tensor bits on the scheduled owner and replicas.
-Both `RESUME` and a later normal `START` preserve the tensors; `WITHOUT STATE` on backup or restore
-starts branches from `INITIAL`.
+Restore validates that identity and installs exact float bits on the scheduled owner and replicas.
+Both `RESUME` and a later normal `START` preserve the record; `WITHOUT STATE` on backup or restore
+starts branches from `INITIALIZE`.
 
-Branch eviction by `TTL` or `MAX BRANCHES` discards the tensors and publishes an empty final
-generation, so a returning key starts from `INITIAL`. Dropping the inferencer removes its stored
-state. The state identity includes the resource, pinned version, file and complete `STATE`
-declarations; changing that identity starts fresh state. `UNPARAMETRIZED` owns one state sequence;
-`PARAMETRIZED BY` owns one per branch key.
+Branch eviction by `TTL` or `MAX BRANCHES` discards the record and publishes an empty final
+generation, so a returning key starts from `INITIALIZE`. Dropping the inferencer removes its stored
+state. The state identity includes the resource, pinned version and file, the state declaration
+with its `INITIALIZE` and `SAVE` clauses, the model inputs that read state, and every schema the
+inferencer depends on, the state schema included; changing that identity starts fresh state.
+`UNPARAMETRIZED` owns one record; `PARAMETRIZED BY` owns one per branch key.
 
-`REBIND RESOURCE` to a different version starts every stateful branch from its declared `INITIAL`,
-even when the new version contains identical ONNX bytes. Applying the running domain's schedule
-removes snapshots under the replaced fingerprint, so a restart uses only the current binding's
-state. Uploading a newer version alone, rebinding to the version already pinned, or rejecting an
-incompatible model leaves the existing tensors intact. Dropping and recreating the inferencer with
-another `STATE` declaration uses that declaration's initial values. The operation retains its
+The state schema is a dependency of the inferencer. `DROP SCHEMA` is refused while the inferencer
+names it, and an `ALTER SCHEMA` that leaves the declaration invalid, such as one that adds a field
+`INITIALIZE` does not set, is refused with the inferencer's reason. Change the schema and the
+inferencer together in one transaction, as [Altering Schemas](schemas-and-codecs.md#altering-schemas)
+describes; any change to the state schema starts every branch from the new `INITIALIZE`.
+
+`REBIND RESOURCE` to a different version starts every stateful branch from its `INITIALIZE`, even
+when the new version contains identical ONNX bytes. Applying the running domain's schedule removes
+snapshots under the replaced fingerprint, so a restart uses only the current binding's state.
+Uploading a newer version alone, rebinding to the version already pinned, or rejecting an
+incompatible model leaves the existing record intact. Dropping and recreating the inferencer with
+another state declaration starts from that declaration's `INITIALIZE`. The operation retains its
 `ENTITY_PAUSE` classification; see [Rebinding](resource-versions.md#rebinding).
 
-State ports are internal model inputs and outputs, not fields available to route construction.
-`SHOW CREATE INFERENCER` preserves the state declaration and its initial expression.
+`SHOW CREATE INFERENCER` renders `STATE SCHEMA` with its `INITIALIZE` values and `SAVE` outputs,
+and the `state.<field>` bindings among `INPUTS`.
 
 The declared state must fit one configured runtime snapshot section, including its shape and
 framing metadata. Nervix checks the derived bound at `CREATE` before storing the inferencer and
-again while preparing INITIAL before publishing the processor plan. A message's working set
+again while preparing `INITIALIZE` before publishing the processor plan. A message's working set
 includes the carried state, so the state counts against the relay operation limit
 [Execution](#execution) applies to every message. The state is retained once per active branch;
 use the parametrizer's `MAX BRANCHES` to bound the number of live branches.
@@ -948,23 +990,42 @@ published, persisted, replicated, moved, archived and recovered.
 ### Inspect inference configuration and state
 
 `DESCRIBE INFERENCER <name>;` reports the pinned resource version and file, working memory,
-execution mode, `INPUTS`, `STATE` and `OUTPUT SCHEMA` declarations, branch policy and output routes. The static
-state bytes per branch count the declared native `F32` tensor elements; snapshot framing and
-ONNX session memory are outside that count. A stateless inferencer reports zero.
+execution mode, the complete declaration with its `INPUTS`, `STATE SCHEMA` and `OUTPUT SCHEMA`
+clauses, branch policy and output routes. A stateful inferencer also names its state schema and
+summarizes each field: its type, its `INITIALIZE` value, the model input that reads it and the
+model output `SAVE` takes its next value from:
 
-For a running stateful inferencer, the summary reports each execution unit's owner and replicas,
-the branches in its published state and their bytes, and publication, persistence and replica
-progress:
+```text
+state bytes per branch: 8
+state schema: running_state
+state field total: ARRAY<F32, 2>, initialized to ZEROS, read by 'state_in', saved from 'state_out'
+```
+
+The static state bytes per branch count the declared native `F32` elements of every field;
+snapshot framing and ONNX session memory are outside that count. A stateless inferencer reports
+zero.
+
+For a running inferencer, the summary reports each execution unit's owner and replicas, the branches
+in its published state and their bytes, the model sessions its branches have loaded and the native
+memory those hold, and publication, persistence and replica progress:
 
 ```text
 owner: node-1
 replicas: node-2
 branches: 2
 state bytes: 16
+private state bytes: 16
+sessions: 2
+session bytes: 8576512
 published revision: 7
 persisted revision: 7
 replica node-2 replicated revision: 7
 ```
+
+`branches` counts the branches that publish carried state, so it is zero for a stateless inferencer
+whatever `sessions` reports. [What A Model Session
+Holds](capacity-planning.md#what-a-model-session-holds) says what `session bytes` covers and how it
+is measured.
 
 These are observations of immutable publications, not a synchronized state cut. Revisions
 are branch-local: a unit's revision at each stage is the highest branch revision observed at that
@@ -981,41 +1042,45 @@ branch-key values. Any node can serve the command by asking the scheduled unit o
 typed facts.
 
 The [inferencer state metrics](metrics-and-observability.md#inferencer-state) measure active state
-bytes, snapshot failures and branch initialization on each execution owner.
+bytes, loaded sessions and their memory, snapshot failures and branch initialization on each
+execution owner.
 
 ### Inspect Carried Inference State
 
 ```plexus
-SHOW INFERENCER running STATE tensor_1
+SHOW INFERENCER running STATE state
   WHERE branch.tenant = 'alpha' LIMIT 100 FORMAT JSON;
 ```
 
-`SHOW INFERENCER <name> STATE <table>` reads the immutable tensor generation published by each
-selected branch and returns one flat table (`header` or `tensor_1`, `tensor_2`, ... in `STATE`
-declaration order). It uses the [shared state-table envelope](state-inspection.md#the-envelope),
-owner routing, ordered `WHERE` and paging clauses, declared read bounds and typed refusals.
-An inferencer without `STATE` returns `not_materialized`. A stateful inferencer with no live
-branches returns zero rows and no continuation.
+`SHOW INFERENCER <name> STATE <table>` reads the immutable generation of the carried record
+published by each selected branch and returns one flat table, `header` or `state`. It uses the
+[shared state-table envelope](state-inspection.md#the-envelope), owner routing, ordered `WHERE`
+and paging clauses, declared read bounds and typed refusals. An inferencer without
+`STATE SCHEMA` returns `not_materialized`. A stateful inferencer with no live branches returns
+zero rows and no continuation.
 
 Each branch has a `header` row with its fingerprint, incarnation, publication revision, persisted
-revision, tensor bytes, confirmed and assigned replica counts, and persistence stage. Stages are
+revision, state bytes, confirmed and assigned replica counts, and persistence stage. Stages are
 `PUBLISHED`, `PERSISTED` and, when at least one replica is assigned and all confirm the captured revision,
 `REPLICA_CONFIRMED`. Progress describes that captured generation; it does not hold up a read.
 
-Sections `tensor_1` onwards follow the `STATE` declaration order. Each row carries `input` and
-`output` port names, its `shape` as `VEC<U64>` and its `values` as `VEC<F32>`. Float bits are
-preserved. If any input or branch-key field is sensitive, the entire `values` cell is redacted;
-port names, shape and lifecycle metadata remain visible. There is no implicit leakage exception.
+The `state` table has one row per branch and one column per field of the state schema, named and
+typed as the schema declares it: a field `total ARRAY<F32, 2>` reads as `ARRAY<F32, 2>`, and an
+`F32` field as `F32`. Float bits are preserved. A `WHERE` condition reads a field as
+`state.<field>`, so `WHERE max(state.total) > 10.0` keeps the branches whose total holds an element
+above 10. A field declared `SENSITIVE` is a redacted cell, and when any input or branch-key field is
+sensitive every field's cell is redacted; lifecycle metadata remains visible. A condition can still
+read a redacted field. There is no implicit leakage exception.
 
-Complete row counts, `LIMIT` and continuation offsets count tensor rows. Header rows consume
-the reply's section and byte bounds separately. The owner charges for the tensor values, shape
-elements, port text, offsets and branch headers that the page builds. It reuses one publication
-charge as it copies tensors from one branch at a time. A page read through another node also sets
+Complete row counts, `LIMIT` and continuation offsets count the table's rows, one per branch. The
+owner charges for the field values or branch headers that the page builds. It reuses one
+publication charge as it copies the record of one branch at a time, and a filtered read also charges
+each record it keeps until it builds the page. A page read through another node also sets
 aside the Arrow bodies that carry its rows. A page therefore ends before a row
 the bulk memory left cannot hold, with complete counts and a continuation, and it always returns its
 first row: when the owner's bulk memory cannot hold even that row now, the read waits for room for
 it rather than being refused. A continuation names the complete selected
-publication cut, owner incarnations, committed revision and selector. Changed tensors, branch
+publication cut, owner incarnations, committed revision and selector. A changed record, branch
 membership, ownership or configuration make it stale. Start a new read after
 `stale_continuation`; do not combine rows from different cuts. During repartitioning, the
 installed claimant or its holder supplies each key exactly once. Reads leave inference,
@@ -1420,7 +1485,7 @@ How the error ends decides what the row's source is told:
 | An arm handles it and ends with `RETHROW` | Not acknowledged, with the error's message as the reason |
 | No arm handles it, or the route writes none | Reported as `LOG` reports it, and not acknowledged, with the error's message as the reason |
 | The arm itself fails: its `WHERE` cannot be evaluated, or a record it sends cannot be constructed or is refused | The failure is reported as a runtime event and the row is not acknowledged, with that failure as the reason. What the arm sent before it failed stays sent, and no other arm is tried |
-| The node is dropped while the arm waits: its `WHERE` or a record's `SET` for a worker, a data-path permit or memory, or a record for room in its error relay | Released as done, as a drop releases everything the node holds. The arm ends there: what it sent before stays sent, it sends nothing more, and nothing is reported |
+| The node is dropped while the arm waits: its `WHERE` or a record's `SET` for a worker, a data-path permit or memory, or a record for room in its error relay | Released as done, as a drop releases everything a reingestor or an emitter holds, or, in a processor's branch, refused with the work the drop throws away, as the drop statements of the [Plexus Overview](./plexus-overview.md) say. The arm ends there: what it sent before stays sent, it sends nothing more, and nothing is reported |
 
 No arm is added that a route does not write, so dropping a row is always a written choice. `RETHROW`
 reports nothing by itself: a route that expects failures at a high rate returns them to its source
@@ -1459,8 +1524,9 @@ classes](./errors-and-diagnostics.md#the-message-error-record), `error.node` and
 name the node that failed, and `error.external_code`, when an outside system refused the row with a
 code of its own such as a PostgreSQL SQLSTATE, holds that code and is null otherwise.
 `error.payload`, an optional `SENSITIVE` `BYTES` value, holds the bytes a transport payload's codec
-refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT`
-refused, which only an ingestor's own arms receive, and is null otherwise;
+refused (the value that failed, for a payload read value by value), those of a payload its `RATE
+LIMIT` refused, or the body of an HTTP poll's answer its `ON RESPONSE` arms refuse or cannot read,
+which only an ingestor's own arms receive, and is null otherwise;
 see [Errors Before The Routes](ingestors.md#errors-before-the-routes).
 `error.retry_after` is an optional `DURATION`; a `THROTTLED` rate-limit error fills it with the
 allowance engine's wait for that payload's cost. Its `error.operation_index` names the limiting

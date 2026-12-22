@@ -154,23 +154,31 @@ impl NodePartitionTransition {
     }
 }
 
-/// The complete pinned model and ordered STATE declaration define one tensor-state lifetime.
+/// The complete pinned model, the state declaration and the model inputs that read state define one
+/// carried-state lifetime. The state schema's own layout is part of the node's schema fingerprint.
 pub(crate) fn inferencer_model_fingerprint(
     node: &ScheduledNode,
 ) -> Option<nervix_models::InferencerModelFingerprint> {
     let nervix_models::Model::Inferencer(model) = node.config.as_ref() else {
         return None;
     };
-    if model.state.is_empty() {
-        return None;
-    }
+    let state = model.state.as_ref()?;
+    let state_inputs = model
+        .inputs
+        .iter()
+        .filter(|input| input.state_field().is_some())
+        .collect::<Vec<_>>();
     let bytes = serde_json::to_vec(&(
         &model.resource,
         model.resource_version,
         &model.file,
-        &model.state,
+        state,
+        state_inputs,
     ))
-    .assured("model names, pinned versions and bit-preserving STATE expressions serialize");
+    .assured(
+        "model names, pinned versions, bit-preserving INITIALIZE expressions and port bindings \
+         serialize",
+    );
     Some(nervix_models::InferencerModelFingerprint::from_digest(
         nervix_crypto::digest::sha256(&bytes),
     ))
@@ -933,7 +941,8 @@ mod tests {
     #[test]
     fn inferencer_model_identity_covers_every_pinned_model_and_state_field() {
         use nervix_models::{
-            AckMode, CreateInferencer, InferencerStateBinding, InferencerStateInitial,
+            AckMode, CreateInferencer, InferencerInputSource, InferencerStateDeclaration,
+            InferencerStateInitial, InferencerStateInitialization, InferencerStateSave,
             InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorElementType,
             InferencerTensorMapping, InferencerTensorRepresentation, InferencerTensorSchema,
             NodeParametrization, ProcessorInputs, ProcessorOutputs,
@@ -955,18 +964,34 @@ mod tests {
             resource_version: 17,
             file: "models/running_sum.onnx".into(),
             working_memory: nervix_models::InferencerWorkingMemory::Released,
-            inputs: vec![InferencerTensorMapping {
-                tensor: "features".into(),
-                schema: schema(2),
-                expression: nervix_plexus::parse_expression("input.vector")
-                    .expect("current mapping"),
-            }],
-            state: vec![InferencerStateBinding {
-                input: "state_in".into(),
-                output: "state_out".into(),
-                schema: schema(2),
-                initial: InferencerStateInitial::Zeros,
-            }],
+            inputs: vec![
+                InferencerTensorMapping {
+                    tensor: "features".into(),
+                    schema: schema(2),
+                    source: InferencerInputSource::Expression(
+                        nervix_plexus::parse_expression("input.vector").expect("current mapping"),
+                    ),
+                },
+                InferencerTensorMapping {
+                    tensor: "state_in".into(),
+                    schema: schema(2),
+                    source: InferencerInputSource::State(named("total")),
+                },
+            ],
+            state: Some(InferencerStateDeclaration {
+                schema: named("running_state"),
+                initialize: vec![InferencerStateInitialization {
+                    field: named("total"),
+                    value: InferencerStateInitial::Zeros,
+                }],
+                save: vec![InferencerStateSave {
+                    field: named("total"),
+                    output: InferencerTensorDeclaration {
+                        tensor: "state_out".into(),
+                        schema: schema(2),
+                    },
+                }],
+            }),
             output_schema: vec![InferencerTensorDeclaration {
                 tensor: "score".into(),
                 schema: schema(1),
@@ -982,6 +1007,9 @@ mod tests {
                 SchemaFingerprint::from_digest([7; 32]),
             ))
         };
+        fn state(model: &mut CreateInferencer) -> &mut InferencerStateDeclaration {
+            model.state.as_mut().expect("the base declares state")
+        }
         let expected = identity(base.clone()).expect("stateful models have an identity");
         assert_eq!(identity(base.clone()), Some(expected));
         let mut changed = base.clone();
@@ -994,34 +1022,35 @@ mod tests {
         changed.file = "models/another.onnx".into();
         assert_ne!(identity(changed), Some(expected));
         let mut changed = base.clone();
-        changed.state[0].input = "another_input".into();
+        state(&mut changed).schema = named("another_state");
         assert_ne!(identity(changed), Some(expected));
         let mut changed = base.clone();
-        changed.state[0].output = "another_output".into();
+        changed.inputs[1].tensor = "another_input".into();
         assert_ne!(identity(changed), Some(expected));
         let mut changed = base.clone();
-        changed.state[0].schema = schema(3);
+        state(&mut changed).save[0].output.tensor = "another_output".into();
         assert_ne!(identity(changed), Some(expected));
         let mut changed = base.clone();
-        changed.state[0].initial = InferencerStateInitial::Constant(
+        state(&mut changed).save[0].output.schema = schema(3);
+        assert_ne!(identity(changed), Some(expected));
+        let mut changed = base.clone();
+        state(&mut changed).initialize[0].value = InferencerStateInitial::Constant(
             nervix_plexus::parse_expression("[0.0, 0.0]").expect("current constant"),
         );
         let positive_zero = identity(changed.clone());
-        changed.state[0].initial = InferencerStateInitial::Constant(
+        state(&mut changed).initialize[0].value = InferencerStateInitial::Constant(
             nervix_plexus::parse_expression("[-0.0, 0.0]").expect("current constant"),
         );
         assert_ne!(identity(changed), positive_zero);
-        let mut ordered = base.clone();
-        let mut another = ordered.state[0].clone();
-        another.input = "second_input".into();
-        another.output = "second_output".into();
-        ordered.state.push(another);
-        let ordered_identity = identity(ordered.clone());
-        assert_ne!(ordered_identity, Some(expected));
-        ordered.state.reverse();
-        assert_ne!(identity(ordered), ordered_identity);
+        // A message input is outside the carried state's identity.
+        let mut changed = base.clone();
+        changed.inputs[0].source = InferencerInputSource::Expression(
+            nervix_plexus::parse_expression("input.other").expect("current mapping"),
+        );
+        assert_eq!(identity(changed), Some(expected));
         let mut stateless = base;
-        stateless.state.clear();
+        stateless.state = None;
+        stateless.inputs.truncate(1);
         assert_eq!(identity(stateless), None);
     }
 
@@ -1208,6 +1237,50 @@ mod tests {
         assert_ne!(target(&redefined, &staying), target(&before, &staying));
     }
 
+    /// What a node's parametrization declares is part of its target, a partition count its
+    /// parametrizer declares included. The count an inherited parametrizer takes from its topics is
+    /// observed, so the target is the same before the first observation and under every count.
+    #[test]
+    fn a_target_covers_a_declared_partition_count_and_no_observed_one() {
+        use nervix_models::ResolvedParametrizerPartitions::{Direct, Inherited};
+
+        let owner = named::<ClusterNodeName>("node-1");
+        let moved = NodeUnitRef::new(relay(), Unit::SINGLE);
+        let target = |partitions: Option<nervix_models::ResolvedParametrizerPartitions>| {
+            let mut scheduled = schedule(nonzero!(2usize));
+            place_relay(&mut scheduled, &owner);
+            let key_schema = scheduled
+                .schedule
+                .configured::<CreateSchema>(named::<ModelName>("event"))
+                .assured("the schedule declares its key schema")
+                .clone();
+            let awaiting =
+                ResolvedParametrization::awaiting_topology(named("by_value"), key_schema);
+            scheduled
+                .schedule
+                .nodes
+                .get_mut(&relay())
+                .assured("the fixture schedules its relay")
+                .resolved_parametrization = Some(match partitions {
+                Some(partitions) => awaiting.with_partitions(partitions),
+                None => awaiting,
+            });
+            OwnershipFingerprints::of(&scheduled)
+                .assured("the fixture schedule fingerprints")
+                .target(&moved)
+        };
+        let unobserved = target(None);
+        for count in [nonzero!(1u16), nonzero!(2u16), nonzero!(u16::MAX)] {
+            assert_eq!(target(Some(Inherited(count))), unobserved);
+            assert_ne!(target(Some(Direct(count))), unobserved);
+        }
+        assert_ne!(
+            target(Some(Direct(nonzero!(2u16)))),
+            target(Some(Direct(nonzero!(4u16)))),
+            "another declared count places the unit's keys otherwise"
+        );
+    }
+
     #[test]
     fn bolero_execution_revision_preserves_unit_placement_and_reassignment() {
         bolero::check!()
@@ -1296,10 +1369,16 @@ mod tests {
                     ScheduleDelta::EntitySwap { reassignments, .. }
                         if reassignments == vec![NodeUnitRef::new(relay.clone(), unit)]
                 ));
+                let mut observed = before.clone();
+                observed.schedule.partition_topology = arbitrary.partition_topology();
+                let observes =
+                    observed.schedule.partition_topology != before.schedule.partition_topology;
                 let committed =
                     OwnershipFingerprints::of(&before).assured("the schedule fingerprints");
                 let moved =
                     OwnershipFingerprints::of(&after).assured("the moved schedule fingerprints");
+                let observed = OwnershipFingerprints::of(&observed)
+                    .assured("the observed schedule fingerprints");
                 for (key, assignment) in &before.placement.of(&relay).units {
                     let member = NodeUnitRef::new(relay.clone(), *key);
                     assert_eq!(revision.ownership_base(&member), committed.base(&member));
@@ -1307,6 +1386,8 @@ mod tests {
                         revision.ownership_target(&member),
                         committed.target(&member)
                     );
+                    assert_eq!(committed.base(&member) != observed.base(&member), observes);
+                    assert_eq!(committed.target(&member), observed.target(&member));
                     if *key == unit {
                         assert_ne!(committed.base(&member), moved.base(&member));
                         assert_ne!(committed.target(&member), moved.target(&member));
@@ -1740,9 +1821,10 @@ mod tests {
             (
                 "CREATE INFERENCER running FROM features USING RESOURCE inference VERSION 1 FILE \
                  'models/running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'features' DENSE \
-                 TENSOR<F32>[2] = input.vector } STATE { 'state_in' FROM 'state_out' DENSE \
-                 TENSOR<F32>[2] INITIAL ZEROS } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } \
-                 PARAMETRIZED BY by_tenant TO scored SET tenant = branch.tenant, score = score \
+                 TENSOR<F32>[2] = input.vector, 'state_in' DENSE TENSOR<F32>[2] = state.total } \
+                 STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = \
+                 'state_out' DENSE TENSOR<F32>[2] } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] \
+                 } PARAMETRIZED BY by_tenant TO scored SET tenant = branch.tenant, score = score \
                  FLUSH IMMEDIATE",
                 vec![
                     State::BranchAggregated,

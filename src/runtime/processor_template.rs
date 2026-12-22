@@ -717,6 +717,7 @@ impl RelayProcessorTemplate {
                     let prepared = prepared
                         .as_ref()
                         .ok_or_else(|| Report::new(ProcessorTemplateError::InferencerSession))?;
+                    let metrics = runtime.inferencer_state_metrics(domain, &self.processor, unit);
                     let carried = match &prepared.state {
                         Some(state) => {
                             let context = || ProcessorTemplateError::ReplicatedState {
@@ -742,8 +743,6 @@ impl RelayProcessorTemplate {
                                 )
                                 .await
                                 .change_context_lazy(context)?;
-                            let metrics =
-                                runtime.inferencer_state_metrics(domain, &self.processor, unit);
                             let snapshot_bytes =
                                 state.plan.snapshot_bytes().change_context_lazy(context)?;
                             Some(inferencer::CarriedState::restore(
@@ -751,7 +750,7 @@ impl RelayProcessorTemplate {
                                 state,
                                 incarnation,
                                 snapshot_bytes,
-                                metrics,
+                                metrics.clone(),
                             ))
                         }
                         None => None,
@@ -763,7 +762,7 @@ impl RelayProcessorTemplate {
                         file: file.clone(),
                         compiled_input_program: compiled_input_program.clone(),
                         prepared: prepared.clone(),
-                        session: Box::new(inferencer::InferenceSession::new(carried)),
+                        session: Box::new(inferencer::InferenceSession::new(carried, metrics)),
                     }
                 }
                 RelayProcessorOperationTemplate::WasmProcessor {

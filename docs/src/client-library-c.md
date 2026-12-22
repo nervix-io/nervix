@@ -189,9 +189,10 @@ State](client-implementation-manual.md#reading-typed-materialized-state) states 
 preserve.
 
 `SHOW INFERENCER <name> STATE <table>` reads `header` (branch publication and persistence/replica
-progress) or `tensor_1`, `tensor_2`, ... (input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values) as flat tables through the same `nx_inspection_table*` accessors. The whole
-values cell is redacted when any input or branch-key field is sensitive. See
+progress) or `state` (one row per branch with one column per field of the inferencer's state
+schema, typed as the schema declares it, with bit-exact `F32` values) as flat tables through the
+same `nx_inspection_table*` accessors. A field declared sensitive is a redacted cell, and every
+field's cell is redacted when any input or branch-key field is sensitive. See
 [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
 `SHOW WASM PROCESSOR <processor> STATE` returns the same inspection handle. Its units have no

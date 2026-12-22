@@ -1,5 +1,6 @@
 //! Layer: data plane.
-//! Owns: bounded, cancellable collection of one current inferencer unit's scalar state facts.
+//! Owns: bounded, cancellable collection of one current inferencer unit's scalar state and session
+//! facts.
 //! Depends on: typed execution identities, immutable replication routes and bounded execution.
 //! Must not know: Models, Plexus, tensor contents or rendering.
 
@@ -37,6 +38,20 @@ impl Runtime {
             domain,
             name,
             unit,
+            dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+        )
+    }
+
+    /// The model sessions `target`'s branches have loaded on this node.
+    fn inferencer_session_totals(
+        &self,
+        target: &DomainNodeUnitRef,
+    ) -> crate::metrics::InferencerSessionTotals {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        self.inner.metrics.inferencer_session_totals(
+            &target.entity.domain,
+            &target.entity.node.identifier,
+            target.unit,
             dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
         )
     }
@@ -106,10 +121,11 @@ impl Runtime {
             .reserve(MemoryClass::Bulk, working)
             .await
             .change_context(RuntimeObservationError::InferencerExecution)?;
+        let sessions = self.inferencer_session_totals(&target);
         let summary = self
             .inner
             .state_replication_routing
-            .describe_inferencer(&target, expected, bytes_per_branch, replicas)
+            .describe_inferencer(&target, expected, bytes_per_branch, sessions, replicas)
             .await;
         drop(charge);
         summary

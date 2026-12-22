@@ -6,8 +6,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CreateCorrelator,
     CreateDeduplicator, CreateGenerator, CreateInferencer, CreateJunction, CreateReingestor,
-    CreateReorderer, CreateWasmProcessor, CreateWindowProcessor, Expression,
-    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    CreateReorderer, CreateWasmProcessor, CreateWindowProcessor, Expression, FieldName,
+    InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
+    InferencerStateInitialization, InferencerStateSave, InferencerTensorDeclaration,
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerWorkingMemory,
     RequestedResourceVersion, WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound,
@@ -263,6 +264,9 @@ impl Arbitrary<'_> {
     /// An inferencer mapping expressions onto the input tensors of a model resource.
     pub fn create_inferencer(&mut self) -> CreateInferencer<RequestedResourceVersion> {
         let batched = self.entropy.flag();
+        // Whether the model carries state is drawn before its tensors, so a short input still
+        // reaches a state declaration.
+        let stateful = !batched && self.entropy.flag();
         let inputs_count = self
             .entropy
             .positive_count(NonZeroUsize::new(ITEMS).assured("an inferencer reads a tensor"));
@@ -271,7 +275,7 @@ impl Arbitrary<'_> {
             inputs.push(InferencerTensorMapping {
                 tensor: self.string(),
                 schema: self.tensor_schema(batched),
-                expression: self.expression(),
+                source: InferencerInputSource::Expression(self.expression()),
             });
         }
         let outputs_count = self
@@ -284,12 +288,22 @@ impl Arbitrary<'_> {
                 schema: self.tensor_schema(batched),
             });
         }
-        let mut state = Vec::new();
-        if !batched && self.entropy.flag() {
-            for _ in 0..self
+        let mut state = None;
+        if stateful {
+            let fields = self
                 .entropy
-                .positive_count(NonZeroUsize::new(ITEMS).assured("state holds at least one tensor"))
-            {
+                .positive_count(NonZeroUsize::new(ITEMS).assured("state holds at least one field"));
+            let mut initialize = Vec::with_capacity(fields);
+            let mut save = Vec::with_capacity(fields);
+            for _ in 0..fields {
+                let field: FieldName = self.name();
+                // A schema declares every field once, so a repeated draw adds no field.
+                if initialize
+                    .iter()
+                    .any(|entry: &InferencerStateInitialization| entry.field == field)
+                {
+                    continue;
+                }
                 let mut schema = self.tensor_schema(false);
                 for dimension in &mut schema.dimensions {
                     *dimension = InferencerTensorDimension::Fixed(
@@ -297,17 +311,32 @@ impl Arbitrary<'_> {
                             .verified("a bounded state axis is positive"),
                     );
                 }
-                state.push(InferencerStateBinding {
-                    input: self.string(),
-                    output: self.string(),
-                    schema,
-                    initial: if self.entropy.flag() {
+                initialize.push(InferencerStateInitialization {
+                    field: field.clone(),
+                    value: if self.entropy.flag() {
                         InferencerStateInitial::Zeros
                     } else {
                         InferencerStateInitial::Constant(self.expression())
                     },
                 });
+                save.push(InferencerStateSave {
+                    field: field.clone(),
+                    output: InferencerTensorDeclaration {
+                        tensor: self.string(),
+                        schema: schema.clone(),
+                    },
+                });
+                inputs.push(InferencerTensorMapping {
+                    tensor: self.string(),
+                    schema,
+                    source: InferencerInputSource::State(field),
+                });
             }
+            state = Some(InferencerStateDeclaration {
+                schema: self.name(),
+                initialize,
+                save,
+            });
         }
         CreateInferencer {
             error_arms: self.error_arms(),

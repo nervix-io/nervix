@@ -8,6 +8,9 @@ Use it for:
 
 - control-plane and data-plane structure
 - [coverage reports: producer scopes, source mapping, integrity verdicts, advisory scores and the complexity gate](./coverage-reports.md)
+- [build and test parallelism: the sizing owner, its readings and modes, the start gate and memory
+  shares, its decision record, test runners' counts, the contract register and its validator, and
+  the evidence behind each value](./build-and-test-parallelism.md)
 - [execution primitives: backend selection, native and browser capabilities, permissions, and verification boundaries](./execution-primitives.md)
 - [data-plane concurrency: publication, ownership, ordering, production-owner models, and diagnostic locks](./data-plane-concurrency.md)
 - [execution plans: the committed schedule, typed revisions, local binding, publication, and recovery](./execution-plans.md)

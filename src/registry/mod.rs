@@ -52,6 +52,7 @@ mod partition_topology;
 mod placement;
 mod processor_plan;
 mod rate_limit_plan;
+mod record_carriers;
 mod references;
 mod reingestor_plan;
 mod relay_edges;
@@ -136,7 +137,7 @@ pub(crate) use placement::{
     placement_members,
 };
 pub(crate) use processor_plan::{
-    CorrelationKeyPlan, InferencerStatePlan, InferencerStatePortPlan,
+    CorrelationKeyPlan, InferencerMessageInputPlan, InferencerStatePlan, InferencerStatePortPlan,
     ParametrizedProcessorNodeSpec, ParametrizedProcessorOperationSpec,
     ParametrizedProcessorOutputSpec, ParametrizedProcessorOutputsSpec, ParametrizedProcessorSpec,
     ProcessorKeyPlan,
@@ -147,6 +148,7 @@ pub(crate) use rate_limit_plan::{
     IngestorRateLimitPlan, LoweredMeasure, RateLimitCharge, RateLimitClauseIssue,
     RateLimitClausePlan, clause_quota,
 };
+pub(crate) use record_carriers::RecordCarriers;
 pub(crate) use reingestor_plan::{ReingestorInputPlan, ReingestorPlan};
 pub(crate) use relocation::{RelocationCoverage, RelocationMemberReason, RelocationUnit};
 pub(crate) use resource_plan::{

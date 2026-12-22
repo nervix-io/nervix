@@ -1919,9 +1919,6 @@ impl Application {
         service
             .register_backup_state_handlers(&interconnect)
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
-        service
-            .register_domain_stop_handlers(&interconnect)
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
         interconnect
             .register_handler::<PublishResourceReplica, _, _>(move |context, request| {
                 let service = resource_replica_service.clone();
@@ -2705,6 +2702,23 @@ impl Application {
                                         &message.peer_node_id,
                                         checkpoint,
                                     );
+                            }
+                            Envelope::Control(ControlEnvelope::BranchCheckpointsChanged(
+                                changed,
+                            )) => {
+                                service_for_interconnect
+                                    .inner
+                                    .runtime
+                                    .handle_branch_checkpoints_changed(
+                                        &message.peer_node_id,
+                                        changed,
+                                    );
+                            }
+                            Envelope::Control(ControlEnvelope::StateReplicaReadiness(said)) => {
+                                service_for_interconnect
+                                    .inner
+                                    .runtime
+                                    .handle_state_replica_readiness(&message.peer_node_id, said);
                             }
                             Envelope::Control(ControlEnvelope::RuntimeErrorEvent(event)) => {
                                 service_for_interconnect

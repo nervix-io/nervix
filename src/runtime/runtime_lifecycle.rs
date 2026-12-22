@@ -224,6 +224,7 @@ impl Runtime {
                 in_flight_by_ingestor: DashMap::default(),
                 generator_activity_by_domain: DashMap::default(),
                 stop_ledgers: DashMap::default(),
+                stop_ledgers_changed: Notify::new(),
                 drop_ledgers: DashMap::default(),
                 reingestor_discards: DashMap::default(),
                 applied_runtime_revisions: watch::channel(
@@ -313,9 +314,11 @@ impl Runtime {
                     )
                     .assured("runtime bootstrap inputs have positive durations"),
                 ),
+                cluster_parameter_installs: watch::Sender::new(0),
+                state_assignment_publications: watch::Sender::new(0),
                 state_replication_poll_interval: settings.data_plane.replication_poll(),
-                checkpoint_announcement_retry: settings.data_plane.checkpoint_announcement_retry,
-                replica_confirmation_recheck: settings.data_plane.replica_confirmation_recheck,
+                state_publication_interval: settings.data_plane.state_publication_interval,
+                replica_readiness: Default::default(),
                 stop_report_after: settings.data_plane.stop_report_after,
                 temp_dir,
                 executor,
@@ -458,6 +461,19 @@ impl Runtime {
             .outward_tls
             .install(values.tls_cipher_suites(), values.tls_key_exchange_groups());
         self.inner.cluster_parameters.store(StdArc::new(values));
+        self.inner
+            .cluster_parameter_installs
+            .send_modify(|installs| {
+                *installs = installs
+                    .checked_add(1)
+                    .assured("a node installs fewer than 2^64 cluster parameter records");
+            });
+    }
+
+    /// The announcements of every installation of the cluster parameters. A waiter subscribes
+    /// before it reads what the parameters hold for it.
+    pub(in crate::runtime) fn cluster_parameter_installs(&self) -> watch::Receiver<u64> {
+        self.inner.cluster_parameter_installs.subscribe()
     }
 
     pub(crate) fn entity_gate_deadline(&self) -> Duration {

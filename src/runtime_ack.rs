@@ -124,8 +124,9 @@ pub struct AckRootTracker {
     outstanding: DrainCount,
     ownership_handoff_outstanding: DrainCount,
     /// The confirmed roots among `outstanding` that resolved and wait for their owner to confirm
-    /// the outcome outside the tree, such as a source's transport answering an acknowledgement.
-    confirming: AtomicUsize,
+    /// the outcome outside the tree, such as a source's transport answering an acknowledgement. A
+    /// saving node registers with it to wake as the last confirmation ends.
+    confirming: DrainCount,
 }
 
 /// Parks the acknowledgement shares of some sets for as long as it lives.
@@ -407,7 +408,13 @@ impl AckRootTracker {
     /// moment it resolves, before its owner observes the resolution, until the owner drops its
     /// completion, so a reader never misses a confirmation that its root's resolution started.
     pub fn confirming(&self) -> usize {
-        self.confirming.fetch_add(0, Ordering::AcqRel)
+        self.confirming.read()
+    }
+
+    /// The count of [`Self::confirming`], which a saving node registers with to wake when a
+    /// confirmation ends.
+    pub(crate) fn confirming_count(&self) -> &DrainCount {
+        &self.confirming
     }
 }
 
@@ -649,7 +656,7 @@ impl AckHandle {
             }
             TrackerRelease::AfterConfirmation => {
                 for tracker in &self.0.root_trackers {
-                    tracker.confirming.fetch_add(1, Ordering::AcqRel);
+                    tracker.confirming.add(1);
                 }
                 Some(AckConfirmation {
                     trackers: self.0.root_trackers.clone(),
@@ -805,7 +812,7 @@ impl AckHandle {
 impl Drop for AckConfirmation {
     fn drop(&mut self) {
         for tracker in &self.trackers {
-            tracker.confirming.fetch_sub(1, Ordering::AcqRel);
+            tracker.confirming.subtract(1);
             if self.ownership_handoff {
                 tracker.ownership_handoff_outstanding.subtract(1);
             }

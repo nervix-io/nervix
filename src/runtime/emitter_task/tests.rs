@@ -77,6 +77,10 @@ fn batch_context<'a>(
         without_body: false,
         materialized_state,
         remote_ack_timing: &context.remote_ack_timing,
+        node_drop: NodeDrop::new(
+            CancellationToken::new(),
+            DiscardedWorkKind::UndeliveredRecords,
+        ),
     }
 }
 
@@ -492,7 +496,7 @@ async fn publish_success_clears_retry_state_and_releases_the_caller_batch() {
     let node = ModelName::from(&context.emitter);
     let source_filters = HashMap::default();
     let materialized_state = Vec::new();
-    let batch_context = batch_context(
+    let mut batch_context = batch_context(
         &context,
         &mut routing,
         &output_metrics,
@@ -511,7 +515,7 @@ async fn publish_success_clears_retry_state_and_releases_the_caller_batch() {
             Ok(None),
             &mut pending_batch,
             &context,
-            &batch_context,
+            &mut batch_context,
             EmitterPublishOutcomeContext {
                 emitter_label: "test",
                 codec_route: true,
@@ -546,7 +550,7 @@ async fn retryable_caller_failure_retains_the_batch_and_defers_one_retry() {
     let node = ModelName::from(&context.emitter);
     let source_filters = HashMap::default();
     let materialized_state = Vec::new();
-    let batch_context = batch_context(
+    let mut batch_context = batch_context(
         &context,
         &mut routing,
         &output_metrics,
@@ -570,7 +574,7 @@ async fn retryable_caller_failure_retains_the_batch_and_defers_one_retry() {
             Err(failure),
             &mut pending_batch,
             &context,
-            &batch_context,
+            &mut batch_context,
             EmitterPublishOutcomeContext {
                 emitter_label: "test",
                 codec_route: true,
@@ -601,7 +605,7 @@ async fn terminal_buffer_failure_drains_and_routes_every_owned_batch() {
     let node = ModelName::from(&context.emitter);
     let source_filters = HashMap::default();
     let materialized_state = Vec::new();
-    let batch_context = batch_context(
+    let mut batch_context = batch_context(
         &context,
         &mut routing,
         &output_metrics,
@@ -627,7 +631,7 @@ async fn terminal_buffer_failure_drains_and_routes_every_owned_batch() {
             Err(failure),
             &mut pending_batch,
             &context,
-            &batch_context,
+            &mut batch_context,
             EmitterPublishOutcomeContext {
                 emitter_label: "test",
                 codec_route: true,
@@ -656,7 +660,7 @@ async fn a_terminal_failure_counts_the_rows_delivered_before_it_as_sent() {
     let node = ModelName::from(&context.emitter);
     let source_filters = HashMap::default();
     let materialized_state = Vec::new();
-    let batch_context = batch_context(
+    let mut batch_context = batch_context(
         &context,
         &mut routing,
         &output_metrics,
@@ -694,7 +698,7 @@ async fn a_terminal_failure_counts_the_rows_delivered_before_it_as_sent() {
             Err(failure),
             &mut pending_batch,
             &context,
-            &batch_context,
+            &mut batch_context,
             EmitterPublishOutcomeContext {
                 emitter_label: "test",
                 codec_route: true,
@@ -1458,7 +1462,7 @@ async fn a_failed_batch_missing_its_kept_source_rows_is_reported_and_refused() {
     let output_metrics = output_metrics(&context);
     let node = ModelName::from(&context.emitter);
     let source_filters = HashMap::default();
-    let batch_context = EmitterBatchContext {
+    let mut batch_context = EmitterBatchContext {
         error_arms_read_rows: true,
         ..batch_context(
             &context,
@@ -1554,7 +1558,7 @@ async fn fail_a_partly_delivered_batch(batch: EmitterPublishBatch, messages: Vec
     let output_metrics = output_metrics(&context);
     let node = ModelName::from(&context.emitter);
     let source_filters = HashMap::default();
-    let batch_context = EmitterBatchContext {
+    let mut batch_context = EmitterBatchContext {
         error_arms_read_rows: true,
         ..batch_context(
             &context,
@@ -1633,7 +1637,7 @@ async fn emitter_outcomes_terminal_failure_counts_only_rows_routed_to_message_po
     let output_metrics = output_metrics(&context);
     let node = ModelName::from(&context.emitter);
     let source_filters = HashMap::default();
-    let batch_context = batch_context(
+    let mut batch_context = batch_context(
         &context,
         &mut routing,
         &output_metrics,
