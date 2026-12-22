@@ -5183,9 +5183,10 @@ scheduled, so a capped hint reads shorter there.
   their round-robin admission into the execution's one acknowledgement window, and every batch's
   outcome. The execution's admission worker validates a batch as one canonical Arrow IPC stream of
   the input schema, checking bounded IPC message and buffer declarations before Arrow decoding.
-  It then tracks a new ACK root with the ingestor's drain accounting, reads the quiesce
-  state, and only then dispatches the batch through the ingestor's filter and routes, so a quiesce
-  either counts the batch or refuses it with nothing dispatched. The batch's outcome is its ACK
+  It then tracks a new ACK root with the ingestor's drain accounting, counts the batch among the
+  ingestor's admitted work until its rows are handed to the routes, reads the quiesce state, and
+  only then dispatches the batch through the ingestor's filter and routes, so a quiesce either
+  counts the batch or refuses it with nothing dispatched. The batch's outcome is its ACK
   root's resolution under the declared ACK timeout, which counts time without acknowledgement
   progress. An alteration that keeps the endpoint contract finds the same producers attached once
   the new execution is installed; a changed contract, a new domain generation, removal,
