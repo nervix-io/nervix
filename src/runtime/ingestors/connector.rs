@@ -494,13 +494,13 @@ impl IngestorStatus {
 /// The contract's own context names only the operation that failed, such as a resume. The cause a
 /// connector reports beneath it, such as a refused connection or a conflicting client identity, is
 /// what the ingestor's transient status shows. The most specific cause of a TLS file the node could
-/// not read names no file, so that status shows the file with it.
+/// not read names no file, so that status shows the file with it, as it does for a damaged one.
 fn ingestor_failure_reason(error: &Report<IngestorError>) -> String {
     if let Some(verification) = EntityVerificationError::description(error) {
         return verification;
     }
-    if let Some(unreadable) = ClientConfigError::unreadable_tls_file(error) {
-        return unreadable;
+    if let Some(unusable) = ClientConfigError::unusable_tls_file(error) {
+        return unusable;
     }
     let mut cause = None;
     for frame in error.frames() {

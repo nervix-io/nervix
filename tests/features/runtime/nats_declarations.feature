@@ -164,6 +164,255 @@ Feature: NATS declarations
       | 1            |
       | 3            |
 
+  Scenario Outline: A NATS SUBJECT ingestor refuses a client whose timeout_ms it would ignore
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT without_limit CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT with_limit CONFIG {
+        'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576, 'timeout_ms' = 2000
+      };
+      """
+    When these Plexus commands fail
+      """
+      CREATE NATS SUBJECT INGESTOR intake
+        FROM with_limit SUBJECT 'orders' QUEUE GROUP 'readers' INSTANCES 1
+        MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      """
+    Then the last command error contains
+      """
+      NATS SUBJECT ingestor 'intake'
+      """
+    And the last command error contains
+      """
+      cannot use client 'with_limit'
+      """
+    And the last command error contains
+      """
+      NATS SUBJECT ingestor does not read client config key 'timeout_ms' in CONFIG
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE NATS SUBJECT INGESTOR intake
+        FROM without_limit SUBJECT 'orders' QUEUE GROUP 'readers' INSTANCES 1
+        MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      """
+    When these Plexus commands fail
+      """
+      ALTER NATS SUBJECT INGESTOR intake SET CLIENT with_limit;
+      """
+    Then the last command error contains
+      """
+      NATS SUBJECT ingestor 'intake'
+      """
+    And the last command error contains
+      """
+      cannot use client 'with_limit'
+      """
+    And the last command error contains
+      """
+      NATS SUBJECT ingestor does not read client config key 'timeout_ms' in CONFIG
+      """
+    When these Plexus commands fail
+      """
+      ALTER CLIENT without_limit SET CONFIG { 'timeout_ms' = 2000 };
+      """
+    Then the last command error contains
+      """
+      NATS SUBJECT ingestor 'intake'
+      """
+    And the last command error contains
+      """
+      NATS SUBJECT ingestor does not read client config key 'timeout_ms' in CONFIG
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE INGESTOR intake;
+      """
+    Then the last command output contains
+      """
+      FROM without_limit SUBJECT 'orders'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT without_limit;
+      """
+    Then the last command output does not contain
+      """
+      timeout_ms
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A NATS STREAM emitter refuses a client whose timeout_ms it would ignore
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT without_limit CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT with_limit CONFIG {
+        'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576, 'timeout_ms' = 2000
+      };
+      """
+    When these Plexus commands fail
+      """
+      CREATE NATS STREAM EMITTER publishing FROM events
+        TO with_limit STREAM 'orders' SUBJECT 'orders.created'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      """
+    Then the last command error contains
+      """
+      NATS STREAM emitter 'publishing'
+      """
+    And the last command error contains
+      """
+      cannot use client 'with_limit'
+      """
+    And the last command error contains
+      """
+      NATS STREAM emitter does not read client config key 'timeout_ms' in CONFIG
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE NATS STREAM EMITTER publishing FROM events
+        TO without_limit STREAM 'orders' SUBJECT 'orders.created'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      """
+    When these Plexus commands fail
+      """
+      ALTER NATS STREAM EMITTER publishing SET CLIENT with_limit;
+      """
+    Then the last command error contains
+      """
+      NATS STREAM emitter 'publishing'
+      """
+    And the last command error contains
+      """
+      cannot use client 'with_limit'
+      """
+    And the last command error contains
+      """
+      NATS STREAM emitter does not read client config key 'timeout_ms' in CONFIG
+      """
+    When these Plexus commands fail
+      """
+      ALTER CLIENT without_limit SET CONFIG { 'timeout_ms' = 2000 };
+      """
+    Then the last command error contains
+      """
+      NATS STREAM emitter 'publishing'
+      """
+    And the last command error contains
+      """
+      NATS STREAM emitter does not read client config key 'timeout_ms' in CONFIG
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE EMITTER publishing;
+      """
+    Then the last command output contains
+      """
+      TO without_limit STREAM 'orders'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE CLIENT without_limit;
+      """
+    Then the last command output does not contain
+      """
+      timeout_ms
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: NATS SUBJECT emitters and STREAM ingestors use a client that sets timeout_ms
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT without_limit CONFIG { 'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576 }
+        INGESTOR { 'max_pull_bytes' = 65536 };
+      CREATE NATS CLIENT with_limit CONFIG {
+        'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576, 'timeout_ms' = 2000
+      } INGESTOR { 'max_pull_bytes' = 65536 };
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE NATS STREAM INGESTOR limited_intake
+        FROM with_limit STREAM 'orders' CONSUMER 'reader' MODE ACK SEQUENTIAL ACK TIMEOUT 5s
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE NATS SUBJECT EMITTER limited_publishing FROM events
+        TO with_limit SUBJECT 'orders.created'
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      CREATE NATS STREAM INGESTOR intake
+        FROM without_limit STREAM 'orders' CONSUMER 'second_reader' MODE ACK SEQUENTIAL ACK TIMEOUT 5s
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE NATS SUBJECT EMITTER publishing FROM events
+        TO without_limit SUBJECT 'orders.created'
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLIENT without_limit SET CONFIG { 'timeout_ms' = 3000 };
+      SHOW CREATE CLIENT without_limit;
+      """
+    Then the last command output contains
+      """
+      'timeout_ms' = '3000'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER NATS STREAM INGESTOR intake SET CLIENT with_limit;
+      SHOW CREATE INGESTOR intake;
+      """
+    Then the last command output contains
+      """
+      FROM with_limit STREAM 'orders' CONSUMER 'second_reader'
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER NATS SUBJECT EMITTER publishing SET CLIENT with_limit;
+      SHOW CREATE EMITTER publishing;
+      """
+    Then the last command output contains
+      """
+      TO with_limit SUBJECT 'orders.created'
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: NATS SUBJECT declarations preserve subject literals in both directions
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -174,8 +423,7 @@ Feature: NATS declarations
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576,
-        'timeout_ms' = '1000'
+        'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576
       };
       """
     When these Plexus commands are executed on the leader node

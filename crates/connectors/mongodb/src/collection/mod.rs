@@ -13,8 +13,8 @@
 //!   BSON size of what each carries, the upsert model of a conflict action, the server codes that
 //!   refuse a document for good, and the account a failed write gives of each document it carried.
 //!   The `checkout_wait` module beside it publishes the emitter's waits for a pooled connection.
-//! - **Depends on.** The `checkout_wait`, `offline_config` and `tls_identity` modules; the
-//!   connector contract's row emitter, host handle, pooled-client service and lease, division of
+//! - **Depends on.** The `checkout_wait`, `offline_config`, `tls_files` and `tls_identity` modules;
+//!   the connector contract's row emitter, host handle, pooled-client service and lease, division of
 //!   rows into requests and per-record outcomes; the node's bounded executor, which the
 //!   pooled-client host hands over; vocabulary values; the primitives boundary's shared ownership,
 //!   cooperative budget and instants; and `async-trait`, `error-stack`, `meticulous`, `thiserror`,
@@ -42,8 +42,8 @@
         metrics,
         pool,
         reason = "the MongoDB collection emitter writes through the client its host leased for \
-                  it, which opens through the node's bounded executor, and records the writes it \
-                  prepares"
+                  it, which opens and looks at refused TLS files through the node's bounded \
+                  executor, and records the writes it prepares"
     )
 )]
 
@@ -251,17 +251,18 @@ impl MongoDbClient {
             .change_context(EmitterOpenError::Initialize {
                 connector: MongoDbCollectionEmitter::connector_name(),
             })?;
-        executor
+        let PreparedMongoDbClient {
+            mut options,
+            identity,
+            tls_files,
+        } = prepared;
+        let constructed: EmitterStartResult<Self> = executor
             .run_blocking(charge, move |_, cancellation| {
                 cancellation
                     .check()
                     .change_context(EmitterOpenError::Initialize {
                         connector: MongoDbCollectionEmitter::connector_name(),
                     })?;
-                let PreparedMongoDbClient {
-                    mut options,
-                    identity,
-                } = prepared;
                 options.cmap_event_handler = Some(EventHandler::callback(checkout_wait::on_event));
                 // The native constructor synchronously reads CA/identity files and parses PEM.
                 let driver = DriverClient::with_options(options).change_context(
@@ -277,7 +278,22 @@ impl MongoDbClient {
             .await
             .change_context(EmitterOpenError::Initialize {
                 connector: MongoDbCollectionEmitter::connector_name(),
-            })?
+            })?;
+        let failure = match constructed {
+            Ok(client) => return Ok(client),
+            Err(failure) => failure,
+        };
+        if let Some(tls_files) = tls_files
+            && let Some(driver) = failure.downcast_ref::<mongodb::error::Error>()
+            && let Some(refusal) = tls_files.refusal(driver).await
+        {
+            return Err(
+                refusal.change_context(EmitterOpenError::InvalidConfiguration {
+                    connector: MongoDbCollectionEmitter::connector_name(),
+                }),
+            );
+        }
+        Err(failure)
     }
 }
 

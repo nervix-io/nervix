@@ -1178,24 +1178,6 @@ fn an_ingestor_names_the_entity_its_lookup_failed_for_and_what_failed_it() {
     );
 }
 
-/// An ingestor whose client names a TLS file the node cannot read shows that file with the reason.
-/// The reason is the most specific cause, and alone it names no file.
-#[test]
-fn an_ingestor_names_the_tls_file_its_client_cannot_read_and_why() {
-    let directory = tempfile::tempdir().assured("a temporary directory can be created");
-    let missing = directory.path().join("missing.pem");
-    let unread = nervix_connector::read_tls_file(&missing, "TLS CA certificate")
-        .expect_err("nothing was written to the fixture's path")
-        .change_context(IngestorError::Resume { connector: "fake" });
-    assert_eq!(
-        ingestor_failure_reason(&unread),
-        format!(
-            "failed to read TLS CA certificate '{}': No such file or directory (os error 2)",
-            missing.display()
-        )
-    );
-}
-
 #[nervix_primitives::test]
 async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
     use nervix_connector_fake::{ProvisionedTopic, ProvisionedTopicState};

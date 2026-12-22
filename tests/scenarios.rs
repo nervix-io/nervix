@@ -303,6 +303,7 @@ mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;
 mod process_fatal_shutdown;
+mod process_node_files;
 mod processor_state_inspection;
 mod pulsar_delivery;
 mod pulsar_emission;
@@ -6531,6 +6532,24 @@ fn then_server_process_log_does_not_contain(world: &mut ScenarioWorld, fragment:
     );
 }
 
+#[then(expr = "the server process log shows neither {string} nor its bytes")]
+fn then_server_process_log_shows_neither(world: &mut ScenarioWorld, secret: String) {
+    let process = world
+        .server_process
+        .as_ref()
+        .expect("a nervix-server process must be started first");
+    assert!(
+        process.has_exited(),
+        "a line is only known to be absent from the log of a process that has exited"
+    );
+    let log = process
+        .log()
+        .unwrap_or_else(|error| panic!("the server process log is unreadable: {error}"));
+    for line in log.lines() {
+        assert_shows_neither_text_nor_bytes("the server process log", line, &secret);
+    }
+}
+
 /// Nothing the process loaded wrote to the cache directory its environment named, as ONNX
 /// Runtime's telemetry writes its device identifier and its queue of unsent events there.
 /// Asserted once the process has exited, so nothing can still write there.
@@ -12613,16 +12632,28 @@ async fn given_node_has_resource_directory_containing(
     placeholder: String,
     #[step] step: &Step,
 ) {
-    let base_dir = world
-        .cluster()
-        .node_base_dir(&node_id)
-        .expect("node base dir should exist");
-    let resource_dir = base_dir.join("fixtures").join(&placeholder);
-    if resource_dir.exists() {
-        std::fs::remove_dir_all(&resource_dir).expect("old fixture directory should be removed");
-    }
-    std::fs::create_dir_all(&resource_dir).expect("fixture directory should be created");
+    let resource_dir = fresh_resource_directory(world, &node_id, &placeholder);
+    write_resource_files(&resource_dir, step);
+}
 
+#[given(expr = "the server process has resource directory {string} containing")]
+async fn given_server_process_has_resource_directory_containing(
+    world: &mut ScenarioWorld,
+    placeholder: String,
+    #[step] step: &Step,
+) {
+    let base_dir = world
+        .server_process
+        .as_ref()
+        .expect("a nervix-server process must be started first")
+        .root()
+        .to_path_buf();
+    let resource_dir = fresh_resource_directory_under(world, &base_dir, &placeholder);
+    write_resource_files(&resource_dir, step);
+}
+
+/// Writes the files a docstring describes: a JSON object of each one's path and its content.
+fn write_resource_files(resource_dir: &Path, step: &Step) {
     let files: BTreeMap<String, String> =
         serde_json::from_str(docstring(step)).expect("fixture docstring must be valid JSON");
     for (relative_path, contents) in files {
@@ -12633,10 +12664,6 @@ async fn given_node_has_resource_directory_containing(
         std::fs::create_dir_all(parent).expect("fixture parent directory should be created");
         std::fs::write(destination, contents).expect("fixture file should be written");
     }
-
-    world
-        .placeholders
-        .insert(placeholder, resource_dir.display().to_string());
 }
 
 /// An empty fixture directory under `node_id`'s base directory, named by `placeholder`, which the
@@ -12650,6 +12677,15 @@ fn fresh_resource_directory(
         .cluster()
         .node_base_dir(node_id)
         .expect("node base dir should exist");
+    fresh_resource_directory_under(world, &base_dir, placeholder)
+}
+
+/// An empty fixture directory under `base_dir`, which commands read as `{{placeholder}}` as well.
+fn fresh_resource_directory_under(
+    world: &mut ScenarioWorld,
+    base_dir: &Path,
+    placeholder: &str,
+) -> PathBuf {
     let resource_dir = base_dir.join("fixtures").join(placeholder);
     if resource_dir.exists() {
         std::fs::remove_dir_all(&resource_dir).expect("old fixture directory should be removed");
@@ -12733,16 +12769,7 @@ async fn given_resource_directory_additionally_contains(
         .get(&placeholder)
         .map(PathBuf::from)
         .unwrap_or_else(|| panic!("resource directory placeholder '{placeholder}' must exist"));
-    let files: BTreeMap<String, String> =
-        serde_json::from_str(docstring(step)).expect("fixture docstring must be valid JSON");
-    for (relative_path, contents) in files {
-        let destination = resource_dir.join(PathBuf::from(relative_path));
-        let parent = destination
-            .parent()
-            .expect("fixture file must have a parent directory");
-        std::fs::create_dir_all(parent).expect("fixture parent directory should be created");
-        std::fs::write(destination, contents).expect("fixture file should be written");
-    }
+    write_resource_files(&resource_dir, step);
 }
 
 /// Removes every file of a resource directory, so a connector that reads one of them again finds
@@ -27595,6 +27622,53 @@ async fn when_these_plexus_commands_fail_with(
     }
 }
 
+/// Sends every statement of the table to the leader on its own and requires each to be refused with
+/// its row's diagnostic. Every row is tried, so one failure names all the statements that were
+/// accepted or were refused with another message.
+#[when("each of these Plexus statements is refused with its diagnostic")]
+async fn when_each_plexus_statement_is_refused(world: &mut ScenarioWorld, #[step] step: &Step) {
+    world.last_command_error = None;
+    world.last_command_output = None;
+    world.last_server_error = None;
+    world.active_session = None;
+    world.active_session_node = None;
+    world.active_session_has_subscription = false;
+
+    let table = step
+        .table
+        .as_ref()
+        .expect("the step lists statements with their diagnostics");
+    let [header, refusals @ ..] = table.rows.as_slice() else {
+        panic!("the table names its columns");
+    };
+    assert_eq!(header.as_slice(), ["statement", "diagnostic"]);
+    assert!(
+        !refusals.is_empty(),
+        "the table lists at least one statement"
+    );
+    let mut unmet = Vec::new();
+    for refusal in refusals {
+        nervix_primitives::task::consume_budget().await;
+        let [statement, diagnostic] = refusal.as_slice() else {
+            panic!("a row holds one statement and one diagnostic: {refusal:?}");
+        };
+        let statement = expand_placeholders(world, statement);
+        let diagnostic = expand_placeholders(world, diagnostic);
+        match execute_plexus_commands_on_leader(world, &statement).await {
+            Ok(_) => unmet.push(format!("{statement}\n  was accepted")),
+            Err(error) => {
+                if !error.contains(&diagnostic) {
+                    unmet.push(format!(
+                        "{statement}\n  expected {diagnostic:?}\n  got {error}"
+                    ));
+                }
+                world.last_command_error = Some(error);
+            }
+        }
+    }
+    assert!(unmet.is_empty(), "{}", unmet.join("\n\n"));
+}
+
 #[when(
     expr = "within {string} these Plexus commands on node {string} eventually fail with {string}"
 )]
@@ -31729,6 +31803,40 @@ async fn then_last_command_error_does_not_contain(world: &mut ScenarioWorld, #[s
         "unexpected command error fragment {} in {error}",
         unexpected.trim()
     );
+}
+
+/// Asserts that what `shown_by` shows holds `secret` neither as text nor as the numbers of its
+/// bytes, which is how a parser's error can repeat what it read. Whitespace counts for neither,
+/// because a rendering may break a line anywhere.
+fn assert_shows_neither_text_nor_bytes(shown_by: &str, shown: &str, secret: &str) {
+    let without_whitespace: String = shown.split_whitespace().collect();
+    assert!(
+        !without_whitespace.contains(secret),
+        "{shown_by} shows {secret:?}: {shown}"
+    );
+    let numbers: Vec<String> = secret.bytes().map(|byte| byte.to_string()).collect();
+    assert!(
+        !without_whitespace.contains(&numbers.join(",")),
+        "{shown_by} shows the bytes of {secret:?}: {shown}"
+    );
+}
+
+#[then(expr = "the last command output shows neither {string} nor its bytes")]
+async fn then_last_command_output_shows_neither(world: &mut ScenarioWorld, secret: String) {
+    let output = world
+        .last_command_output
+        .as_deref()
+        .expect("a command output must exist before assertion");
+    assert_shows_neither_text_nor_bytes("the command output", output, &secret);
+}
+
+#[then(expr = "the last command error shows neither {string} nor its bytes")]
+async fn then_last_command_error_shows_neither(world: &mut ScenarioWorld, secret: String) {
+    let error = world
+        .last_command_error
+        .as_deref()
+        .expect("a command error must exist before assertion");
+    assert_shows_neither_text_nor_bytes("the command error", error, &secret);
 }
 
 /// Every whitespace-separated field of the first `SHOW CLUSTER STATUS` schedule line naming the
