@@ -299,7 +299,9 @@ impl Runtime {
     ///
     /// Force-flush obligations are read first, so an obligation seen complete makes everything its
     /// participant did for the flush visible to the reads that follow. The relays' admission
-    /// sequences are read next and once more at the end, as the local drain reads them.
+    /// sequences are read next and once more at the end, as the local drain reads them. The intake
+    /// is read before the nodes' admitted work, so the view counts everything that an ingestor it
+    /// finds quiesced let in and still holds.
     pub(in crate::runtime) fn observe_stopping_domain(
         &self,
         domain: &DomainName,
@@ -323,7 +325,7 @@ impl Runtime {
             view.add(
                 Some(entity.clone()),
                 StopWaitKind::NodeWork,
-                count(counters.value().admitted_work()),
+                count(counters.value().admitted_work_after_quiesce()),
             );
             view.add(
                 Some(entity.clone()),

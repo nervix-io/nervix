@@ -81,6 +81,8 @@ pub(super) struct UnfoldingDomain {
     /// The `RATE LIMIT` clauses of the units the next hosts run, in place of the fixture's own
     /// ingestor's, which declares none.
     pub(super) rate_limit: Option<Arc<BoundRateLimit>>,
+    /// Ends what the hosts this fixture made have in hand, as an enforced stop of the unit does.
+    cut: CancellationToken,
 }
 
 impl UnfoldingDomain {
@@ -123,6 +125,7 @@ impl UnfoldingDomain {
             delivered,
             entrypoints: Vec::new(),
             rate_limit: None,
+            cut: CancellationToken::new(),
         }
     }
 
@@ -224,6 +227,7 @@ impl UnfoldingDomain {
             parametrized_senders: entrypoints.senders,
             quiesce,
             shutdown,
+            cut: self.cut.clone(),
             unit: Unit::SINGLE,
             readiness: self.runtime.prepare_ingestor_readiness(
                 &self.domain,
@@ -1058,6 +1062,157 @@ async fn the_ingestor_stopping_ends_a_poll_waiting_for_a_data_path_permit() {
         "the undelivered poll leaves no row behind"
     );
     filled.release().await;
+    fixture.finish().await;
+}
+
+/// What a loop has under way at its host.
+#[cfg(feature = "testing")]
+#[derive(Clone, Copy, Debug)]
+enum UnderWay {
+    UnacknowledgedIntake,
+    AcknowledgedIntake,
+    PollIntake,
+    /// The delivery of a payload a pause retained.
+    Replay,
+}
+
+/// The unit's cut, which an enforced stop gives, ends whatever a loop has under way at its host,
+/// and what the loop begins at its host afterwards. All of it ends as stopped, so the loop takes it
+/// for its stop and not for a failure, and nothing of it stays counted as the unit's work.
+///
+/// The source itself is not stopped here, and the rows wait on the way to their routes, where its
+/// stop alone would let them finish.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn an_enforced_stops_cut_ends_whatever_a_loop_has_under_way() {
+    for work in [
+        UnderWay::UnacknowledgedIntake,
+        UnderWay::AcknowledgedIntake,
+        UnderWay::PollIntake,
+        UnderWay::Replay,
+    ] {
+        let mut fixture = UnfoldingDomain::start().await;
+        let quiesce = quiesce_control(
+            &fixture,
+            IngestQuiesceMode::Buffer {
+                max_size: "1MiB".to_string(),
+                overflow: IngestQuiesceOverflow::DropOldest,
+            },
+        );
+        let (_running, shutdown) = watch::channel(false);
+        let mut host = fixture
+            .host(quiesce.clone(), shutdown, WAITING_INTAKE)
+            .await;
+        if let UnderWay::Replay = work {
+            quiesce.engage(IngestorQuiesceCause::EntityHold);
+            take_in_unacknowledged(&mut host, 7)
+                .await
+                .expect("the pause buffer retains the batch");
+            quiesce.release(IngestorQuiesceCause::EntityHold);
+        }
+        let ingestor = DomainNodeRef::node_in(
+            fixture.domain.clone(),
+            ModelKind::Ingestor,
+            fixture.ingestor.clone(),
+        );
+        let faults = &fixture.runtime.inner.fault_injection;
+        faults.pause_ingestor_dispatch(ingestor.clone());
+
+        let payload = br#"{"user_id":7}"#;
+        let looped = nervix_primitives::task::spawn(async move {
+            let messages = vec![IngestorIntakeMessage {
+                payload,
+                metadata: IngestMetadataRow::headers(
+                    &NoIngestHeaders,
+                    &nervix_connector::NoIngestMetadata(0),
+                ),
+            }];
+            let ended = match work {
+                UnderWay::UnacknowledgedIntake => {
+                    IngestorLoopServices::intake_unacknowledged(&mut host, messages, None).await
+                }
+                UnderWay::AcknowledgedIntake => {
+                    IngestorLoopServices::intake_acknowledged(&mut host, messages, None)
+                        .await
+                        .map(drop)
+                }
+                UnderWay::PollIntake => {
+                    PacedIngestorLoopServices::intake_poll(&mut host, poll_of(7), NonZeroUsize::MIN)
+                        .await
+                        .map(drop)
+                }
+                UnderWay::Replay => IngestorLoopServices::replay_buffered(&mut host)
+                    .await
+                    .map(drop),
+            };
+            let begun_later = IngestorLoopServices::flush(&mut host).await;
+            [ended, begun_later]
+        });
+        nervix_primitives::time::timeout(
+            Duration::from_secs(10),
+            faults.wait_for_ingestor_dispatch_pause(&ingestor),
+        )
+        .await
+        .expect("the row reaches the way to its routes");
+        assert_eq!(fixture.admitted_work(), 1, "{work:?}");
+        fixture.cut.cancel();
+
+        let ended = nervix_primitives::time::timeout(Duration::from_secs(10), looped)
+            .await
+            .expect("the cut ends the work while its rows still wait")
+            .expect("the loop's task does not panic");
+        for ended in ended {
+            let stopped = ended.expect_err("the cut ends the work before it completes");
+            assert!(stopped.current_context().stopped(), "{work:?}: {stopped:#}");
+        }
+        assert_eq!(fixture.admitted_work(), 0, "{work:?}");
+        assert_eq!(quiesce.counters().buffered_records, 0, "{work:?}");
+        fixture.finish().await;
+    }
+}
+
+/// A loop allocates the future of every intake, delivery and flush it begins at its host. The cut
+/// that can end one holds it in place, so it never stores the work a second time.
+#[nervix_primitives::test]
+async fn the_cut_stores_none_of_the_work_it_can_end_again() {
+    fn assert_stored_once(work: &str, own: usize, entered: usize) {
+        // The cut's token and its wait, and what the loop hands its host.
+        const ENTRY_BYTES: usize = 512;
+        assert!(
+            entered <= own + ENTRY_BYTES,
+            "{work} of {own} bytes takes {entered} bytes where the loop enters it"
+        );
+    }
+
+    let mut fixture = UnfoldingDomain::start().await;
+    let quiesce = quiesce_control(&fixture, IngestQuiesceMode::Suspend);
+    let (_running, shutdown) = watch::channel(false);
+    let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
+
+    let own = size_of_val(&host.admit_and_take_in_unacknowledged(Vec::new(), None));
+    let entered = size_of_val(&*host.intake_unacknowledged(Vec::new(), None));
+    assert_stored_once("an unacknowledged intake", own, entered);
+
+    let own = size_of_val(&host.admit_and_take_in_acknowledged(Vec::new(), None));
+    let entered = size_of_val(&*host.intake_acknowledged(Vec::new(), None));
+    assert_stored_once("an acknowledged intake", own, entered);
+
+    let own = size_of_val(&host.intake_poll(poll_of(7), NonZeroUsize::MIN));
+    let entered = size_of_val(&*PacedIngestorLoopServices::intake_poll(
+        &mut host,
+        poll_of(7),
+        NonZeroUsize::MIN,
+    ));
+    assert_stored_once("the intake of a poll", own, entered);
+
+    let own = size_of_val(&host.deliver_retained());
+    let entered = size_of_val(&*host.replay_buffered());
+    assert_stored_once("the delivery of a retained payload", own, entered);
+
+    let own = size_of_val(&host.flush_open_group());
+    let entered = size_of_val(&*IngestorLoopServices::flush(&mut host));
+    assert_stored_once("a flush", own, entered);
+
     fixture.finish().await;
 }
 

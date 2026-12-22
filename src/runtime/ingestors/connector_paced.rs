@@ -56,7 +56,9 @@ impl PacedIngestorLoopServices for RuntimeIngestorHost {
         poll: IngestorPoll,
         intake_batch: NonZeroUsize,
     ) -> IngestorIntakeResult<PollIntake> {
-        RuntimeIngestorHost::intake_poll(self, poll, intake_batch).await
+        let cut = self.cut.clone();
+        let intake = RuntimeIngestorHost::intake_poll(self, poll, intake_batch);
+        unless_cut(cut, std::pin::pin!(intake)).await
     }
 
     fn begin_poll(&mut self) -> bool {
@@ -256,6 +258,8 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
                 continue;
             }
             Ok(false) => {}
+            // The stop ended the delivery, which is no failure, and it ends the loop.
+            Err(error) if error.current_context().stopped() => break,
             Err(error) => {
                 host.report_error(format!("{error:#}"));
                 flush_paced_ingestor(&mut host).await;
@@ -437,11 +441,14 @@ where
     }
 }
 
+/// Hands the open group's rows on. A flush the stop ended is no failure to report.
 async fn flush_paced_ingestor<H>(host: &mut H)
 where
     H: IngestorLoopServices,
 {
-    if let Err(error) = host.flush().await {
+    if let Err(error) = host.flush().await
+        && !error.current_context().stopped()
+    {
         host.report_error(format!("{error:#}"));
     }
 }

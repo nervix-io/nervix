@@ -287,6 +287,20 @@
           "run": ["paused-endpoint", "--nodes", "3"]
         },
         {
+          "id": "stopped-requests-1",
+          "shard": 18,
+          "budget_minutes": 12,
+          "note": "domain STOPs while the node has acknowledged HTTP requests in hand",
+          "run": ["stopped-requests", "--nodes", "1"]
+        },
+        {
+          "id": "stopped-requests-3",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "domain STOPs while every node has an acknowledged HTTP request in hand",
+          "run": ["stopped-requests", "--nodes", "3"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,
@@ -774,14 +788,14 @@
         },
         {
           "id": "stopped-poll-1",
-          "shard": 10,
+          "shard": 11,
           "budget_minutes": 10,
           "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
           "run": ["stopped-poll", "--nodes", "1"]
         },
         {
           "id": "stopped-poll-3",
-          "shard": 18,
+          "shard": 15,
           "budget_minutes": 12,
           "note": "the chaos reproduction of samples lost by a STOP while their ingestor still read them",
           "run": ["stopped-poll", "--nodes", "3"]

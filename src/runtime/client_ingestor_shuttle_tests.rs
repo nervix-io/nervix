@@ -2,7 +2,9 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariants the admission fence against a quiesce and an endpoint's answers are
-//!   held to while admissions, acknowledgements, closes and endings race.
+//!   held to while admissions, acknowledgements, closes and endings race. The invariant that a
+//!   graceful stop counts an admitted batch until its rows are in the graph, and that an enforced
+//!   one answers every batch the admission worker has exactly once.
 //! - **Depends on.** The client ingestor endpoint, the ingestor quiesce control, ACK roots and
 //!   their trackers, and the model harness's Shuttle runner.
 //! - **Must not know.** Sessions, the interconnect, or the graph behind the admission worker.
@@ -17,11 +19,11 @@ use std::{
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
 };
 
-use nervix_model_harness::shuttle::check_interleavings;
+use nervix_model_harness::shuttle::{check_interleavings, check_random_and_pct};
 use nervix_models::{
     AckWindow, ClientEndpointContract, ClientProcessingFailure, ClientProducerEndReason,
     ClientProducerLimits, ClientProducerPolicy, ClientSubmissionOutcome, FieldName,
-    IngestQuiesceMode, ParseAsType, SchemaField,
+    IngestQuiesceMode, ParseAsType, SchemaField, StopEnding, StopRequestId,
 };
 use nervix_primitives::sync::{StdArc, mpsc, oneshot};
 // Real atomics are not Shuttle scheduling points, so each record below changes in the same
@@ -31,6 +33,7 @@ use nervix_primitives::unmodeled::sync::atomic::{
 };
 
 use super::*;
+use crate::runtime::test_fixtures::let_the_raced_work_go_on;
 
 const CHECK_TASK_JOINS: &str =
     "a check task that panics fails the execution before its join returns";
@@ -53,9 +56,15 @@ fn submission(id: u64) -> ClientSubmissionId {
 async fn admit_one_batch(
     control: Arc<IngestorQuiesceControl>,
     trackers: Arc<IngestorAckRootTrackers>,
+    counters: Arc<NodeQuiesceCounters>,
     drained: StdArc<AtomicBool>,
 ) {
-    let Ok((root, _completion)) = control.track_client_batch(&trackers) else {
+    let Ok(AdmittedClientBatch {
+        root,
+        completion: _completion,
+        work,
+    }) = control.track_client_batch(&trackers, &counters)
+    else {
         return;
     };
     assert!(
@@ -63,6 +72,7 @@ async fn admit_one_batch(
         "a batch was dispatched after the drain that followed the quiesce concluded"
     );
     nervix_primitives::task::yield_now().await;
+    drop(work);
     root.ack_success();
 }
 
@@ -70,6 +80,7 @@ async fn admit_one_batch(
 async fn quiesce_and_drain(
     control: Arc<IngestorQuiesceControl>,
     trackers: Arc<IngestorAckRootTrackers>,
+    counters: Arc<NodeQuiesceCounters>,
     drained: StdArc<AtomicBool>,
 ) {
     control.engage(IngestorQuiesceCause::EntityHold);
@@ -84,7 +95,7 @@ async fn quiesce_and_drain(
     control.release(IngestorQuiesceCause::EntityHold);
     assert!(
         matches!(
-            control.track_client_batch(&trackers),
+            control.track_client_batch(&trackers, &counters),
             Err(ClientSubmissionRefusal::Suspended)
         ),
         "releasing the intake hold reopened admission while the full hold remained engaged"
@@ -114,16 +125,22 @@ fn a_batch_racing_a_quiesce_is_counted_or_refused() {
             metric_labels,
         ));
         let trackers = Arc::new(IngestorAckRootTrackers::detached());
+        let counters = Arc::new(NodeQuiesceCounters::default());
         let drained = StdArc::new(AtomicBool::new(false));
         // The drain spins until the admitted root resolves, so it is spawned after the admission
         // it waits for.
         let admission = nervix_primitives::task::spawn(admit_one_batch(
             control.clone(),
             trackers.clone(),
+            counters.clone(),
             drained.clone(),
         ));
-        let drain =
-            nervix_primitives::task::spawn(quiesce_and_drain(control, trackers.clone(), drained));
+        let drain = nervix_primitives::task::spawn(quiesce_and_drain(
+            control,
+            trackers.clone(),
+            counters.clone(),
+            drained,
+        ));
         admission.await.assured(CHECK_TASK_JOINS);
         drain.await.assured(CHECK_TASK_JOINS);
         assert_eq!(
@@ -131,6 +148,7 @@ fn a_batch_racing_a_quiesce_is_counted_or_refused() {
             0,
             "every tracked root resolved"
         );
+        assert_eq!(counters.admitted_work(), 0, "every counted batch left");
     });
 }
 
@@ -142,25 +160,26 @@ fn shuttle_a_batch_racing_a_quiesce_is_either_counted_by_its_drain_or_refused_un
     check_interleavings(a_batch_racing_a_quiesce_is_counted_or_refused);
 }
 
-/// Stops the domain's intake as a node applies a stopping domain, waits for every batch it
-/// admitted to resolve, as the stop's drain does, and then calls the stop off, as a domain whose
-/// last request was withdrawn runs on.
+/// Stops the domain's intake as a node applies a stopping domain, waits until every batch it
+/// admitted left the ingestor's work, as the stop's drain does, which reads no root, and then calls
+/// the stop off, as a domain whose last request was withdrawn runs on.
 async fn stop_drain_and_call_off(
     control: Arc<IngestorQuiesceControl>,
     trackers: Arc<IngestorAckRootTrackers>,
+    counters: Arc<NodeQuiesceCounters>,
     drained: StdArc<AtomicBool>,
 ) {
     control.engage(IngestorQuiesceCause::DomainStop);
     loop {
         nervix_primitives::task::consume_budget().await;
-        if trackers.ingestor_outstanding() == 0 {
+        if counters.admitted_work() == 0 {
             break;
         }
         nervix_primitives::task::yield_now().await;
     }
     assert!(
         matches!(
-            control.track_client_batch(&trackers),
+            control.track_client_batch(&trackers, &counters),
             Err(ClientSubmissionRefusal::Suspended)
         ),
         "a stopping domain's producer admitted a batch after its drain concluded"
@@ -172,10 +191,10 @@ async fn stop_drain_and_call_off(
     // from here on is the running domain's, which no drain of the stop owed anything.
     drained.store(false, RecordOrdering::SeqCst);
     control.release(IngestorQuiesceCause::DomainStop);
-    let (reopened, _completion) = control
-        .track_client_batch(&trackers)
+    let reopened = control
+        .track_client_batch(&trackers, &counters)
         .assured("a domain whose stop was called off admits its producers' batches again");
-    reopened.ack_success();
+    reopened.root.ack_success();
 }
 
 fn a_batch_racing_the_stop_is_counted_or_refused() {
@@ -205,17 +224,20 @@ fn a_batch_racing_the_stop_is_counted_or_refused() {
             metric_labels,
         ));
         let trackers = Arc::new(IngestorAckRootTrackers::detached());
+        let counters = Arc::new(NodeQuiesceCounters::default());
         let drained = StdArc::new(AtomicBool::new(false));
-        // The drain spins until the admitted root resolves, so it is spawned after the admission
-        // it waits for.
+        // The drain spins until the admitted batch leaves the ingestor's work, so it is spawned
+        // after the admission it waits for.
         let admission = nervix_primitives::task::spawn(admit_one_batch(
             control.clone(),
             trackers.clone(),
+            counters.clone(),
             drained.clone(),
         ));
         let stop = nervix_primitives::task::spawn(stop_drain_and_call_off(
             control.clone(),
             trackers.clone(),
+            counters.clone(),
             drained,
         ));
         admission.await.assured(CHECK_TASK_JOINS);
@@ -225,6 +247,7 @@ fn a_batch_racing_the_stop_is_counted_or_refused() {
             0,
             "every tracked root resolved"
         );
+        assert_eq!(counters.admitted_work(), 0, "every counted batch left");
         assert_eq!(
             control.counters().buffered_records,
             0,
@@ -240,6 +263,209 @@ fn a_batch_racing_the_stop_is_counted_or_refused() {
 #[test]
 fn shuttle_a_batch_racing_the_stop_is_either_counted_by_its_drain_or_refused_undispatched() {
     check_interleavings(a_batch_racing_the_stop_is_counted_or_refused);
+}
+
+/// How often the check looks at the node before it takes a stop that never ends as a failure.
+const LOOKS: usize = 1024;
+
+/// One row a producer submitted, which the admission worker of its running ingestor takes into the
+/// graph while the domain stops.
+///
+/// The check takes the stop's place: it stops the domain's intake, as every node does once it
+/// applies the stop, and looks at the node until nothing is in motion there, which is what lets a
+/// stop end. The channel the ingestor's route sends to stands for the graph.
+fn a_stop_meets_a_batch_on_its_way_into_the_graph() {
+    shuttle::future::block_on(async {
+        let runtime = Runtime::default();
+        let (worker, mut graph) = tests::worker_feeding_a_graph(&runtime);
+        let domain = worker.request.context.domain.clone();
+        let unit = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                domain.clone(),
+                ModelKind::Ingestor,
+                worker.request.context.ingestor.clone(),
+            ),
+            nervix_models::Unit::SINGLE,
+        );
+        runtime
+            .inner
+            .ingestor_quiescence
+            .insert(unit.clone(), worker.request.quiesce.clone());
+        let (shutdown, mut stop) = watch::channel(false);
+        runtime.inner.ingestors.insert(
+            unit,
+            IngestorRuntime {
+                shutdown: StdArc::new(shutdown),
+                cut: CancellationToken::new(),
+                parametrized: Vec::new(),
+                tasks: Vec::new(),
+                endpoint_intake: None,
+                domain_offsets: None,
+            },
+        );
+        let batch = tests::submitted_row(&runtime).await;
+        let admission =
+            nervix_primitives::task::spawn(async move { worker.admit(batch, &mut stop).await });
+
+        let_the_raced_work_go_on().await;
+        runtime.engage_domain_stop_intake(&domain);
+        let mut looks = 0;
+        while runtime.observe_stopping_domain(&domain).moving() {
+            nervix_primitives::task::consume_budget().await;
+            looks += 1;
+            assert!(looks < LOOKS, "the stopping domain never came to rest");
+            nervix_primitives::task::yield_now().await;
+        }
+        let in_the_graph = graph.try_recv().is_ok();
+
+        let outcome = admission.await.assured(CHECK_TASK_JOINS);
+        let let_in = match outcome {
+            AdmissionResult::Admitted { .. } => true,
+            AdmissionResult::Refused { refusal, .. } => {
+                assert_eq!(refusal, ClientSubmissionRefusal::Suspended);
+                false
+            }
+            AdmissionResult::Interrupted => {
+                panic!("only an enforced stop cuts a batch on its way into the graph")
+            }
+        };
+        assert!(
+            graph.try_recv().is_err(),
+            "the stopping domain had nothing in motion, and then the row of a batch it had let in \
+             entered the graph"
+        );
+        assert_eq!(
+            in_the_graph, let_in,
+            "a stop that finds nothing in motion finds the row of every batch it let in in the \
+             graph, and of no other"
+        );
+    });
+}
+
+/// A client batch racing the stop is either let in, and then counted until its rows are in the
+/// graph, or refused, and then nothing of it enters.
+#[test]
+fn shuttle_a_stop_counts_an_admitted_batch_until_its_rows_are_in_the_graph() {
+    check_random_and_pct(a_stop_meets_a_batch_on_its_way_into_the_graph);
+}
+
+/// Two batches one producer submitted, which the admission worker of its running ingestor has in
+/// hand or waiting while an enforced stop tears the domain down.
+///
+/// The channel the ingestor's route sends to stands for the graph and has no room, so nothing but
+/// the unit's cut ends an admitted batch's way into it.
+fn an_enforced_stop_meets_a_worker_with_batches() {
+    shuttle::future::block_on(async {
+        let runtime = Runtime::default();
+        let (worker, mut graph) = tests::worker_feeding_a_graph(&runtime);
+        let domain = worker.request.context.domain.clone();
+        let unit = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                domain.clone(),
+                ModelKind::Ingestor,
+                worker.request.context.ingestor.clone(),
+            ),
+            nervix_models::Unit::SINGLE,
+        );
+        let occupied = worker
+            .request
+            .parametrized_senders
+            .get(&named::<RelayName>("orders"))
+            .cloned()
+            .assured("the fixture's route feeds this relay")
+            .try_reserve_owned()
+            .assured("the graph has one free place before anything is admitted");
+        let work = worker.request.work.clone();
+        let cut = worker.cut.clone();
+        let (handed_over, jobs) = mpsc::channel(2);
+        for id in [1, 2] {
+            let job = AdmissionJob {
+                submission: submission(id),
+                ..tests::submitted_row(&runtime).await
+            };
+            handed_over
+                .send(job)
+                .await
+                .assured("the worker's channel has room for both batches");
+        }
+        let (reports, mut reported) = mpsc::unbounded_channel();
+        let (shutdown, stopping) = watch::channel(false);
+        let running = nervix_primitives::task::spawn(worker.run(ClientSubmissions {
+            jobs,
+            reports,
+            shutdown: stopping,
+        }));
+        runtime.inner.ingestors.insert(
+            unit,
+            IngestorRuntime {
+                shutdown: StdArc::new(shutdown),
+                cut,
+                parametrized: Vec::new(),
+                tasks: vec![running],
+                endpoint_intake: None,
+                domain_offsets: None,
+            },
+        );
+
+        let_the_raced_work_go_on().await;
+        end_test_domain_stop(
+            &runtime,
+            &domain,
+            StopEnding::Enforced {
+                by: StopRequestId::Licensing,
+            },
+        );
+        runtime
+            .stop_domain_ingestors(&domain, RouteStop::Now, runtime.graceful_task_stop())
+            .await;
+
+        let mut answered = BTreeSet::new();
+        while let Some(command) = reported.recv().await {
+            let EndpointCommand::Admission(AdmissionReport {
+                submission, result, ..
+            }) = command
+            else {
+                panic!("a worker only reports the batches it was handed");
+            };
+            assert!(
+                answered.insert(submission.get().get()),
+                "a batch an enforced stop met was answered twice"
+            );
+            match result {
+                AdmissionResult::Refused { refusal, .. } => {
+                    assert_eq!(refusal, ClientSubmissionRefusal::Suspended);
+                }
+                AdmissionResult::Interrupted => {}
+                // The ending stops the domain's clock ahead of the teardown, and a batch that
+                // reads it in between fails.
+                AdmissionResult::Admitted { completion, .. } => {
+                    let outcome = completion.wait().await;
+                    assert!(
+                        matches!(outcome, AckOutcome::NoAck(_)),
+                        "a batch that never entered the graph was completed: {outcome:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            answered,
+            BTreeSet::from([1, 2]),
+            "an enforced stop left a batch without an answer"
+        );
+        assert_eq!(work.admitted_work(), 0, "a cut batch stayed in hand");
+        drop(occupied);
+        assert!(
+            graph.try_recv().is_err(),
+            "nothing of a batch an enforced stop met enters the graph after it"
+        );
+    });
+}
+
+/// An enforced stop ends a client ingestor whatever its worker has in hand: every batch has exactly
+/// one answer, none is told that it was completed, and none stays counted.
+#[test]
+fn shuttle_an_enforced_stop_answers_every_batch_a_worker_has_once_and_leaves_none_in_hand() {
+    check_random_and_pct(an_enforced_stop_meets_a_worker_with_batches);
 }
 
 /// How the model ends its producer.
