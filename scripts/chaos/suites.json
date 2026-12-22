@@ -235,6 +235,13 @@
           "run": ["cluster-restart", "--nodes", "3"]
         },
         {
+          "id": "database-failure-node-volume",
+          "shard": 1,
+          "budget_minutes": 20,
+          "note": "the chaos reproduction of Fatal Stops 02 on the node database",
+          "run": ["database-failure", "--fault", "node-volume"]
+        },
+        {
           "id": "mixed-seed-45",
           "shard": 2,
           "budget_minutes": 60,
@@ -499,6 +506,13 @@
           "shard": 8,
           "budget_minutes": 20,
           "run": ["stateful", "--nodes", "3", "--fault", "owner-crash"]
+        },
+        {
+          "id": "database-failure-consensus-volume",
+          "shard": 8,
+          "budget_minutes": 20,
+          "note": "the chaos reproduction of Fatal Stops 02 on the consensus database",
+          "run": ["database-failure", "--fault", "consensus-volume"]
         },
         {
           "id": "stateful-3-owner-pause",
