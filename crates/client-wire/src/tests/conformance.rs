@@ -24,10 +24,11 @@ use nervix_models::{
     ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
     ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
     CommandExecutionReference, DomainClockObservation, DomainClockObservedState,
-    DomainClockTickObservation, DropReport, ModelKind, ModelName, NodeRef, NodeStopReport,
-    ParseAsType, PlacementPolicy, RequestedResourceVersion, ResourceUploadIdentity, RestoreArchive,
-    RestoreMode, RestoreReport, RestoreStep, RestoreStepOutcome, RestoreStepReport, RestoredDomain,
-    RestoredUsers, SchemaField, StopEnding, StopReport, StopRequestId, Timestamp,
+    DomainClockTickObservation, DropReport, MessageErrorClass, ModelKind, ModelName, NodeRef,
+    NodeStopReport, ParseAsType, PlacementPolicy, ReportedError, RequestedResourceVersion,
+    ResourceUploadIdentity, RestoreArchive, RestoreMode, RestoreReport, RestoreStep,
+    RestoreStepOutcome, RestoreStepReport, RestoredDomain, RestoredUsers, SchemaField, StopEnding,
+    StopReport, StopRequestId, Timestamp,
 };
 
 use super::{
@@ -215,22 +216,21 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
         .assured("a corpus notice fits the default limits")
         .into_bytes()
     };
-    let runtime_error_notice = ServerNotice {
-        level: NoticeLevel::Error,
-        kind: NoticeKind::Runtime,
-        message: "ingestor 'orders_in' message error in domain 'tenant': decode rejection"
-            .to_string(),
-        error: Some(nervix_models::ReportedError {
-            class: nervix_models::MessageErrorClass::CODEC,
-            node: nervix_models::NodeRef::new(
-                nervix_models::ModelKind::Ingestor,
-                nervix_models::ModelName::parse("orders_in").assured("a valid node name"),
-            ),
-        }),
-    }
-    .encode(&limits())
-    .assured("a corpus notice fits the default limits")
-    .into_bytes();
+    let runtime_error_notice =
+        |class: MessageErrorClass, kind: ModelKind, node: &str, message: &str| {
+            ServerNotice {
+                level: NoticeLevel::Error,
+                kind: NoticeKind::Runtime,
+                message: message.to_string(),
+                error: Some(ReportedError {
+                    class,
+                    node: NodeRef::new(kind, ModelName::parse(node).assured("a valid node name")),
+                }),
+            }
+            .encode(&limits())
+            .assured("a corpus notice fits the default limits")
+            .into_bytes()
+        };
     let download = |frame: crate::EncodedFrame<BackupDownloadFrame>| frame.into_bytes();
     let backup = CommandOutcome {
         backup: Some(Box::new(backup_archive())),
@@ -1072,7 +1072,25 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
                 "node 'node-2' restarted (incarnation 1793845627114630656)",
             ),
         ),
-        ("server_notice_runtime.nxsm", runtime_error_notice),
+        (
+            "server_notice_runtime.nxsm",
+            runtime_error_notice(
+                MessageErrorClass::CODEC,
+                ModelKind::Ingestor,
+                "orders_in",
+                "ingestor 'orders_in' message error in domain 'tenant': decode rejection",
+            ),
+        ),
+        (
+            "server_notice_runtime_destination_limit.nxsm",
+            runtime_error_notice(
+                MessageErrorClass::DESTINATION_LIMIT,
+                ModelKind::Emitter,
+                "audit_log",
+                "emitter 'audit_log' message error in domain 'tenant': encoded Syslog UDP payload \
+                 is 65541 bytes; maximum is 65507",
+            ),
+        ),
         (
             "server_producer_admission.nxsm",
             producer_admission.into_bytes(),
@@ -2320,7 +2338,9 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
                     for line in &report.lines {
                         lines.push(format!(
                             "NODE_HELD_LINE holder={} bytes={}",
-                            crate::wire::NodeHeldMemoryHolder::from(line.holder).0,
+                            schema_name(
+                                wire::NodeHeldMemoryHolder::from(line.holder).variant_name()
+                            ),
                             line.bytes
                         ));
                     }

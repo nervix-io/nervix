@@ -241,13 +241,14 @@ DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206
 DIAGNOSTIC span=none message=str:
 NODE name=node-1 live=true voter=true cordoned=false terminating=false
 NODE_HELD_MEMORY total=18446744073709551615
-NODE_HELD_LINE holder=0 bytes=0
-NODE_HELD_LINE holder=1 bytes=1
-NODE_HELD_LINE holder=2 bytes=18446744073709551615
-NODE_HELD_LINE holder=3 bytes=3
-NODE_HELD_LINE holder=4 bytes=4
-NODE_HELD_LINE holder=5 bytes=5
-NODE_HELD_LINE holder=6 bytes=6
+NODE_HELD_LINE holder=Ingest bytes=0
+NODE_HELD_LINE holder=Buffers bytes=1
+NODE_HELD_LINE holder=Relays bytes=18446744073709551615
+NODE_HELD_LINE holder=WaitingForRoom bytes=3
+NODE_HELD_LINE holder=Deliveries bytes=4
+NODE_HELD_LINE holder=Emitters bytes=5
+NODE_HELD_LINE holder=Generators bytes=6
+NODE_HELD_LINE holder=State bytes=7
 NODE_RECORD revision=18446744073709551615 cpu_count=24 memory_limit=none architecture=str:7838365f3634
 NODE_TAG key=str:6f776e6572 value=str:4461746120ce943d4f7073
 NODE_TAG key=str:7a6f6e65 value=str:6575
@@ -507,6 +508,8 @@ FRAME server_notice_membership.nxsm
 EVENT NOTICE level=Info kind=Membership message=str:6e6f646520276e6f64652d3227207265737461727465642028696e6361726e6174696f6e203137393338343536323731313436333036353629
 FRAME server_notice_runtime.nxsm
 EVENT NOTICE level=Error kind=Runtime message=str:696e676573746f7220276f72646572735f696e27206d657373616765206572726f7220696e20646f6d61696e202774656e616e74273a206465636f64652072656a656374696f6e error=Codec node=Ingestor/orders_in
+FRAME server_notice_runtime_destination_limit.nxsm
+EVENT NOTICE level=Error kind=Runtime message=str:656d6974746572202761756469745f6c6f6727206d657373616765206572726f7220696e20646f6d61696e202774656e616e74273a20656e636f646564205379736c6f6720554450207061796c6f61642069732036353534312062797465733b206d6178696d756d206973203635353037 error=DestinationLimit node=Emitter/audit_log
 FRAME server_producer_admission.nxsm
 EVENT PRODUCER_ADMISSION producer=19 admission=Suspended
 FRAME server_producer_credit_granted.nxsm

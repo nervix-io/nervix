@@ -18,6 +18,21 @@ module RubySuite
       assert_nil execute('DESCRIBE LICENSE;').node_inspection
     end
 
+    def test_state_memory_is_the_state_line_of_the_node_that_holds_it
+      relay = unique('remembered')
+      ingestor = unique('remember_in')
+      completed("CREATE RELAY #{relay} SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;")
+      completed("CREATE CLIENT PRODUCER INGESTOR #{ingestor} FROM SCHEMA suite_row " \
+                'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ' \
+                "ON QUIESCE SUSPEND TIMESTAMP NOW TO #{relay} INHERIT ALL UNPARAMETRIZED " \
+                'FLUSH IMMEDIATE;')
+      writing = producer(session, ingestor)
+      submission = writing.submit(build(writing.schema, 72), cancel: RubySuite.deadline)
+      assert_equal NX::SubmissionResult::COMPLETED, writing.rejoin(submission, cancel: RubySuite.deadline).result
+      # The relay keeps its last row as state, on whichever node owns it.
+      RubySuite.wait_until('no node held state memory') { state_memory.any?(&:positive?) }
+    end
+
     def test_inspection_metadata_and_verified_frames_survive_their_parents
       relay = unique('inspected')
       ingestor = unique('inspect_in')
@@ -162,6 +177,19 @@ module RubySuite
       assert_equal %w[ordering_key.amount ordering_key.id], key_columns.map(&:display_name)
       assert_includes columns.map(&:display_name), 'state.amount'
       # ANCHOR_END: ordering_key
+    end
+
+    private
+
+    # The bytes in the `State` line of every node that reports its held memory, in node order. The
+    # same reply shows the figures in the server's own text, and both must agree.
+    def state_memory
+      outcome = execute('SHOW NODES;')
+      nodes = JSON.parse(outcome.node_inspection.json).fetch('nodes')
+      lines = nodes.filter_map { |node| node.dig('held_memory', 'Reported', 'lines') }.flatten
+      typed = lines.select { |line| line.fetch('holder') == 'State' }.map { |line| line.fetch('bytes') }
+      assert_equal outcome.message.scan(/ state=(\d+)/).flatten.map(&:to_i), typed
+      typed
     end
   end
 end

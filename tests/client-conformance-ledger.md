@@ -387,9 +387,13 @@ serving node logical reading through the Rust, Go, and TypeScript readers. Produ
 the open, submit, and close requests with a batch carried as opaque bytes, an opened producer with
 its description under a parallel window, a refused open, a closed producer, a submission of
 each of the four outcome classes with a typed cause, and the admission-change and end frames of a
-producer. Server notices are covered by one frame of each kind (membership, leadership, cluster
-parameters, runtime and control plane) across the three levels, whose reports print the level and
-the kind beside the text.
+producer. Server notices are covered by a frame of each kind (membership, leadership, cluster
+parameters, runtime, control plane and licensing) across the three levels, whose reports print the
+level and the kind beside the text. The two runtime frames also carry the error of a graph node, an
+ingestor's decode rejection and a record too large for an emitter's destination, and their reports
+print its class and the node's kind and name. The node inspection a `SHOW NODES` returns is covered
+by a node that reports its held memory, a node that gave no figures and a node that is lost; the
+report prints a line for every kind of holder, state included, by the holder's name.
 
 `A <runtime> client reads every frame of the conformance corpus the Rust encoder wrote` holds the Go
 reader and the TypeScript reader on Node.js and Bun to the same report. Together with the live
@@ -453,8 +457,9 @@ for the outstanding-outcome deadline or a producer close that cannot drain that 
 - The Go and TypeScript clients decode server notices, with their level and kind, only from the
   corpus: a live probe skips the notices its session receives, which arrive whenever its node sees
   a cluster event rather than at a point the report could fix. Binding hosts read notices through
-  the shared host runtime, and each host suite's cluster tier reads the runtime notice of a junction
-  error with its class and node; no probe reports notices.
+  the shared host runtime, and each host suite's cluster tier reads the runtime notices of a junction
+  error and of a record too large for an emitter's destination, each with its class and node; no
+  probe reports notices.
 
 
 Historical run results and audit findings are retained on [Client Wire 14](https://app.clickup.com/t/86bc1ahyr).

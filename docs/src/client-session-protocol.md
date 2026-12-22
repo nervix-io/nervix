@@ -276,7 +276,8 @@ for a set of requests, replies, and events chosen to reach what live traffic doe
 extreme values, nested lists, and every refusal of a domain clock attachment, together with
 `corpus.report`, the reading of those bytes that every other reader must reproduce.
 `just test-client-wire` checks that the checked-in bytes are exactly what the encoder writes, and
-`just update-client-wire-corpus` regenerates them for review.
+`just update-client-wire-corpus` regenerates them for review. The report prints an enumerated value
+by its schema name, so a reader that lost a value or took it for another prints a different report.
 
 The registered client representation properties also compare complete generated current values
 through the production codecs. Separate targets verify malformed bytes under fixed limits; Arrow
@@ -3050,12 +3051,14 @@ The JSON projection names the verdict `lost`: `null`, or an object with `incarna
 A row of a live node carries its `held_memory`, which the answering node asked that node for when
 the command ran: a `NodeHeldMemoryReport` with the required total and a line, holder and bytes, for
 each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`, `WaitingForRoom`,
-`Deliveries`, `Emitters`, `Generators`), or a `NodeHeldMemoryUnavailable` with the reason, display
-text only, when the node gave no figures. The total counts a buffer that batches share once; a line
-counts what holders of its kind hold now, so a batch that two kinds hold counts in both and the lines
-need not add up to the total. A row of a node that is not live carries none. The JSON projection
+`Deliveries`, `Emitters`, `Generators`, `State`), or a `NodeHeldMemoryUnavailable` with the reason,
+display text only, when the node gave no figures. The total counts a buffer that batches share once;
+a line counts what holders of its kind hold now, so a batch that two kinds hold counts in both and
+the lines need not add up to the total. `State` counts what stateful processors, materialized relays
+and loaded lookup tables keep. A row of a node that is not live carries none. The JSON projection
 names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holder":…,"bytes":…}]}}` or
-`{"Unavailable":{"reason":…}}`. A decoder accepts lines of any holder it knows in any order.
+`{"Unavailable":{"reason":…}}`, with each `holder` under its schema name, such as `"State"`. A
+decoder accepts lines of any holder it knows in any order.
 
 Typed property choices preserve the differences between a detected value, no GPU device and an
 undetected value with its recorded reason. The GPU inventory retains its per-device model and
