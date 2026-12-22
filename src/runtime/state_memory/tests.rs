@@ -113,6 +113,7 @@ fn resident_state_counts_a_shared_backing_until_its_last_owner_or_snapshot_relea
             let key = branch(tenant);
             let owner = ReplicatedWindowProcessorState::counted(
                 RuntimeStatePlacement {
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                     domain: domain.clone(),
                     state: RuntimeState::WindowProcessor {
                         schema: SchemaFingerprint::from_digest([3; 32]),
@@ -263,6 +264,7 @@ fn deduplicator_key_and_index_memory_follows_both_branches_and_held_publications
     let node = DomainNodeRef::node_in(domain.clone(), ModelKind::Deduplicator, name("seen"));
     let mut branches = ["east", "west"].map(|tenant| {
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::Deduplicator {
                 schema: SchemaFingerprint::from_digest([2; 32]),

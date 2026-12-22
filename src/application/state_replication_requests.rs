@@ -81,6 +81,7 @@ impl SessionServiceImpl {
                 let service = state_sync_service.clone();
                 async move {
                     let subject = RemoteOperationSubject::state(&request.placement);
+                    let after = request.after;
                     let placement = match RuntimeStatePlacement::from_remote(request.placement) {
                         Ok(placement) => placement,
                         Err(reason) => {
@@ -104,7 +105,7 @@ impl SessionServiceImpl {
                     let snapshot = service
                         .inner
                         .runtime
-                        .answer_state_sync_request(admitted, request.after_lsm)
+                        .answer_state_sync_request(admitted, after)
                         .await;
                     let described = match snapshot {
                         Ok(Some(source)) => Ok(Some(

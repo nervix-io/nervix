@@ -329,6 +329,7 @@ impl ProcessorBranchFixture {
             runtime.publish_state_assignment(
                 DomainNodeRef::node_in(domain.clone(), kind, processor.clone()),
                 ScheduledStateAssignment {
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                     identity: ScheduledStateIdentity {
                         schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
                         inferencer_model: None,
