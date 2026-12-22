@@ -256,6 +256,7 @@ impl MessageErrorRouteTask {
                     &self.route.error_relay,
                     &self.target.services,
                     &batch,
+                    OwnerEntry::Produced,
                 ),
             )
             .await
@@ -656,6 +657,7 @@ impl Runtime {
                     &route.key.error_relay,
                     services,
                     &delivery.batch,
+                    OwnerEntry::Produced,
                 ),
             )
             .await;

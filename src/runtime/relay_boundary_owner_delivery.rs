@@ -91,6 +91,45 @@ impl RelayBoundaryServices {
             .await
     }
 
+    /// Moves `batch` on to the owner of `unit` on another node: another node delivered it to the
+    /// relay's owner here, and the route moved the owner before this node's buffer took it in. The
+    /// relay already accepted the batch, so it passes this node's gates as the owner's fan-out does,
+    /// see [`OwnerEntry::Accepted`], and this node counts it until the owner it moves on to has
+    /// counted it in turn.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained channel serializes sequence and publication changes",
+            key = "delivery channel incarnation and sequence",
+            bound = "one admitted delivery is serialized against channel replacement and its \
+                     dispatch gate"
+        )
+    )]
+    pub(in crate::runtime) async fn forward_accepted_to_owner(
+        &self,
+        domain: &DomainName,
+        relay: &RelayName,
+        batch: &RelayRecordBatch,
+        unit: Unit,
+    ) -> OwnerDelivery {
+        let branch = self.channels.bind_relay(&batch.key, unit);
+        self.remote_ack_timing
+            .keep_alive_while_pending(
+                batch,
+                self.deliver_to_owner(
+                    domain,
+                    relay,
+                    unit,
+                    batch,
+                    &branch,
+                    None,
+                    OwnerEntry::Accepted,
+                ),
+            )
+            .await
+    }
+
     /// Delivers `batch` to the owner of `unit` on another node through the channels of the branch
     /// incarnation `branch`, as [`Self::dispatch_to_owner`] does, for the producer whose own
     /// lifetime `producer_lifetime` names when it has one.
@@ -106,7 +145,15 @@ impl RelayBoundaryServices {
         self.remote_ack_timing
             .keep_alive_while_pending(
                 batch,
-                self.deliver_to_owner(domain, relay, unit, batch, branch, producer_lifetime),
+                self.deliver_to_owner(
+                    domain,
+                    relay,
+                    unit,
+                    batch,
+                    branch,
+                    producer_lifetime,
+                    OwnerEntry::Produced,
+                ),
             )
             .await
     }
@@ -119,21 +166,13 @@ impl RelayBoundaryServices {
         batch: &RelayRecordBatch,
         branch: &RelayBranchChannels,
         producer_lifetime: Option<&CancellationToken>,
+        entry: OwnerEntry,
     ) -> OwnerDelivery {
         // A batch on its way to the relay's owner on another node waits for that owner to take
         // it, through every gate, encoding and attempt, until the delivery ends.
         let _waiting = self.fanout.held_messages().wait_for_room(batch);
-        let unit_gate = self.unit_dispatch_gate(unit);
         let dispatch_gate = self.fanout.dispatch_gate();
-        let permits = async {
-            let unit = match &unit_gate {
-                Some(gate) => Some(gate.acquire_dispatch().await),
-                None => None,
-            };
-            let relay = dispatch_gate.acquire_dispatch().await;
-            let branches = self.fanout.acquire_branch_dispatch_gates(&batch.key).await;
-            (unit, relay, branches)
-        };
+        let permits = self.pass_owner_gates(&dispatch_gate, unit, &batch.key, entry);
         let permits = match producer_lifetime {
             Some(lifetime) => lifetime.run_until_cancelled(permits).await,
             None => Some(permits.await),

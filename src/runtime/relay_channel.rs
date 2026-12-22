@@ -86,7 +86,8 @@ struct RelayDispatchGateEngagement {
 /// what it accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum RelayDispatchGateHold {
-    /// Producers wait; an owner's fan-out and a routed delivery go on with the current routes.
+    /// Producers wait; an owner's fan-out, a routed delivery and a batch another node delivered to
+    /// the owner here go on with the current routes.
     Producers,
     /// Producers, an owner's fan-out and a routed delivery all wait, so the routes they read
     /// can change.
