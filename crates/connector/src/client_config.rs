@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** The resolved configuration entries of a client and the resource mounts they read
 //!   files from, template rendering of configuration values, lookup of required, optional and
-//!   boolean keys, the TLS file paths and PEM material a client names, and the parsed retry policy
-//!   with its doubling delay.
+//!   boolean keys, the TLS file paths and PEM material a client names, what an operator is shown for
+//!   a TLS file the node cannot read, and the parsed retry policy with its doubling delay.
 //! - **Depends on.** The vocabulary's configuration entries, the template engine and the
 //!   filesystem.
 //! - **Must not know.** How a resource mount is resolved, how retry backoff is scheduled, or any
@@ -19,9 +19,9 @@
     )
 )]
 
-use std::{collections::BTreeMap, fs, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, fs, io, path::PathBuf, time::Duration};
 
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use nervix_primitives::sync::Arc;
 use tempfile::TempDir;
 use thiserror::Error;
@@ -63,6 +63,7 @@ pub enum ClientConfigError {
     RenderTemplate { key: String },
     #[error("TLS client authentication requires both 'tls_cert_file' and 'tls_key_file'")]
     IncompleteTlsIdentity,
+    /// The node could not read a TLS file the client names. The filesystem's error is beneath.
     #[error("failed to read {label} '{path}'")]
     ReadTlsFile { label: String, path: PathBuf },
     /// The client of `connector` names no value for the required `key`; the connector is named by
@@ -77,6 +78,21 @@ pub enum ClientConfigError {
     /// A deadline key's value breaks the vocabulary's deadline rule, which the cause beneath names.
     #[error("invalid client config key '{key}'")]
     InvalidDeadline { key: &'static str },
+}
+
+impl ClientConfigError {
+    /// What an operator is shown for a TLS file the node could not read: the file, then the
+    /// filesystem's reason. Nothing for a report of any other failure.
+    ///
+    /// That reason is the most specific cause of the failure and names no file, so whoever shows
+    /// an operator one cause of a report shows this description for such a file instead.
+    pub fn unreadable_tls_file<C>(report: &Report<C>) -> Option<String> {
+        let Some(unreadable @ Self::ReadTlsFile { .. }) = report.downcast_ref::<Self>() else {
+            return None;
+        };
+        let reason = report.downcast_ref::<io::Error>()?;
+        Some(format!("{unreadable}: {reason}"))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -135,13 +151,12 @@ pub(crate) fn client_identity_pem(tls: &ClientTlsPaths) -> ClientConfigResult<Op
     }
 }
 
+/// The bytes of the TLS file at `path`, which the client uses as its `label`. A file the node
+/// cannot read keeps the filesystem's error beneath the file it names.
 pub fn read_tls_file(path: &PathBuf, label: &str) -> ClientConfigResult<Vec<u8>> {
-    fs::read(path).map_err(|source| {
-        Report::new(ClientConfigError::ReadTlsFile {
-            label: label.to_string(),
-            path: path.clone(),
-        })
-        .attach_printable(source.to_string())
+    fs::read(path).change_context_lazy(|| ClientConfigError::ReadTlsFile {
+        label: label.to_string(),
+        path: path.clone(),
     })
 }
 
@@ -240,6 +255,9 @@ pub fn next_retry_delay(
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use error_stack::{AttachmentKind, FrameKind};
+    use meticulous::{OptionExt as _, ResultExt as _};
+
     use super::*;
 
     #[test]
@@ -304,11 +322,71 @@ mod tests {
         ));
     }
 
+    /// A TLS file the node cannot read keeps the filesystem's error beneath the file it names, so
+    /// a caller tells a missing file from any other failure without reading text, and nothing
+    /// copies that error into text beside it.
+    #[test]
+    fn a_tls_file_that_cannot_be_read_keeps_its_io_error_beneath_the_file_it_names() {
+        let directory = tempfile::tempdir().assured("a temporary directory can be created");
+        let missing = directory.path().join("missing.pem");
+        for (path, kind) in [
+            (missing, io::ErrorKind::NotFound),
+            (directory.path().to_path_buf(), io::ErrorKind::IsADirectory),
+        ] {
+            let Err(unread) = read_tls_file(&path, "TLS CA certificate") else {
+                panic!("'{}' is no file to read", path.display());
+            };
+            assert!(matches!(
+                unread.current_context(),
+                ClientConfigError::ReadTlsFile { label, path: named }
+                    if label == "TLS CA certificate" && *named == path
+            ));
+            let cause = unread
+                .downcast_ref::<io::Error>()
+                .assured("the filesystem's error stays typed beneath the file");
+            assert_eq!(cause.kind(), kind);
+            for frame in unread.frames() {
+                assert!(
+                    !matches!(
+                        frame.kind(),
+                        FrameKind::Attachment(AttachmentKind::Printable(_))
+                    ),
+                    "the cause is no text beside the file: {unread:?}"
+                );
+            }
+            let described = format!(
+                "failed to read TLS CA certificate '{}': {cause}",
+                path.display()
+            );
+            assert_eq!(format!("{unread:#}"), described);
+
+            // Whatever a connector and its host put above the failure, an operator reads the same.
+            let refused = unread
+                .change_context(crate::TlsClientConfigError::ReadCaCertificate { path })
+                .change_context(OfflineClientConfigError::key("tls_ca_file"))
+                .attach_printable("a connector's own description");
+            assert_eq!(
+                ClientConfigError::unreadable_tls_file(&refused),
+                Some(described)
+            );
+        }
+    }
+
+    /// Only a TLS file the node cannot read has this description: another client configuration
+    /// failure has none, whatever is beneath it, and neither has an I/O error of something else.
+    #[test]
+    fn another_failure_is_no_unreadable_tls_file() {
+        let interrupted = || Report::new(io::Error::from(io::ErrorKind::ConnectionReset));
+        let another_key =
+            interrupted().change_context(ClientConfigError::InvalidDeadline { key: "timeout_ms" });
+        assert_eq!(ClientConfigError::unreadable_tls_file(&another_key), None);
+        assert_eq!(ClientConfigError::unreadable_tls_file(&interrupted()), None);
+    }
+
     /// A required key a client leaves out names the client's connector by the kind's display, the
     /// one spelling every diagnostic uses, whichever connector reads it.
     #[test]
     fn a_missing_required_key_names_its_connector_by_the_kinds_display() {
-        use meticulous::ResultExt as _;
         use strum::IntoEnumIterator as _;
 
         let present = [nervix_models::ClientConfigEntry {

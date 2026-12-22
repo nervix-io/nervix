@@ -31,15 +31,15 @@ use std::{pin::pin, time::Duration};
 use async_trait::async_trait;
 use error_stack::{FrameKind, Report, ResultExt as _};
 use nervix_connector::{
-    BackoffHint, BrokerIngestorConnector, ClientResourceMounts, EntityVerificationError,
-    HostAnnouncement, IngestMetadataRow, IngestorAckPolicy, IngestorAcknowledgementOutcome,
-    IngestorAcknowledgementSupport, IngestorBatch, IngestorBatchAcknowledgement,
-    IngestorBatchRequest, IngestorCapabilities, IngestorConnector, IngestorError, IngestorHost,
-    IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult, IngestorLoopHost,
-    IngestorLoopServices, IngestorMessage, IngestorPoll, IngestorReadBudget, IngestorReadHold,
-    IngestorReadOutcome, IngestorResult, IngestorResume, IngestorResumeOutcome, IngestorSettlement,
-    IngestorSettlementOperation, IngestorSettlementOutcome, IngestorSuspendCause,
-    PacedIngestorConnector, ParsedRetryPolicy, physical_time::actual_utc_now,
+    BackoffHint, BrokerIngestorConnector, ClientConfigError, ClientResourceMounts,
+    EntityVerificationError, HostAnnouncement, IngestMetadataRow, IngestorAckPolicy,
+    IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport, IngestorBatch,
+    IngestorBatchAcknowledgement, IngestorBatchRequest, IngestorCapabilities, IngestorConnector,
+    IngestorError, IngestorHost, IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult,
+    IngestorLoopHost, IngestorLoopServices, IngestorMessage, IngestorPoll, IngestorReadBudget,
+    IngestorReadHold, IngestorReadOutcome, IngestorResult, IngestorResume, IngestorResumeOutcome,
+    IngestorSettlement, IngestorSettlementOperation, IngestorSettlementOutcome,
+    IngestorSuspendCause, PacedIngestorConnector, ParsedRetryPolicy, physical_time::actual_utc_now,
 };
 use nervix_models::{
     ConnectorOutcome, IngestorEntityCapabilities, MessageErrorClass, PositionClass, QuiescedIntake,
@@ -484,10 +484,14 @@ impl IngestorStatus {
 ///
 /// The contract's own context names only the operation that failed, such as a resume. The cause a
 /// connector reports beneath it, such as a refused connection or a conflicting client identity, is
-/// what the ingestor's transient status shows.
+/// what the ingestor's transient status shows. The most specific cause of a TLS file the node could
+/// not read names no file, so that status shows the file with it.
 fn ingestor_failure_reason(error: &Report<IngestorError>) -> String {
     if let Some(verification) = EntityVerificationError::description(error) {
         return verification;
+    }
+    if let Some(unreadable) = ClientConfigError::unreadable_tls_file(error) {
+        return unreadable;
     }
     let mut cause = None;
     for frame in error.frames() {

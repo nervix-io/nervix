@@ -270,8 +270,9 @@ connection error.
 
 Attachments are not contexts, and the rendered chain does not show them. A printable attachment
 carries the description a connector or a task gives its own failure, and one reader uses it: an
-emitter shows the first printable attachment of a failure as its transient error, and only without
-one the outermost context. A typed attachment carries a value for one consumer, as an emitter attaches
+emitter shows the first printable attachment of a failure as its transient error. Without one it
+shows a cause its host names itself, such as a TLS file the node cannot read, and otherwise the
+outermost context. A typed attachment carries a value for one consumer, as an emitter attaches
 the retry delay its receiver stated for the emitter host to read. Neither replaces a context: a
 caller decides from contexts and typed fields.
 
@@ -468,6 +469,11 @@ its emitter attached, which for the HTTP emitter is the description of the whole
 consensus proposal's message is its context followed by the storage or Raft error beneath it. A
 node and the benchmark command return their report from `main`, so the process that exits with it
 prints the report's debug form: every context, with its attachments.
+
+The most specific cause of a TLS file the node cannot read is the operating system's reason, which
+names no file. An ingestor's status therefore shows the file and then that reason, such as
+`failed to read TLS CA certificate '/etc/nervix/ca.pem': No such file or directory (os error 2)`.
+So does the status of an emitter that attached no description of its own.
 
 ```mermaid
 sequenceDiagram
@@ -1280,7 +1286,8 @@ The pool puts failures shared with the ingestor beneath `RedisCommandPoolError::
 opens the client and `RedisCommandPoolError::Connection` when it dials. Both entities keep
 `RedisClientError::MissingConfig { key: "addr" }` for a missing address. The node wraps a pool open
 failure with the client it could not open (`SharedClientError::Open`) and attaches its deepest cause,
-so `DESCRIBE EMITTER` shows the reason `DESCRIBE INGESTOR` shows for the same client. A checkout waits
+or, for a TLS file it cannot read, the file followed by that cause. `DESCRIBE EMITTER` therefore shows
+the reason `DESCRIBE INGESTOR` shows for the same client. A checkout waits
 within its own deadline while `bb8` opens connections in the background. A timeout reports the
 authentication or permission refusal Redis last gave if the pool has no established connection. Other
 timeouts keep
@@ -2933,6 +2940,15 @@ The shared HTTP client builder adds `HttpClientConfigError::Tls` above the
 Sentry and OTEL HTTP therefore retain that owner's CA-file or client-identity classification
 instead of rebuilding the TLS failure from text. Native-root loading remains the TLS owner's
 diagnostic; its bundled roots still permit client construction when the native store is empty.
+
+That TLS owner and the connectors that build their TLS themselves read the files a client names
+through the connector contract's `read_tls_file`. A file the node cannot read is
+`ClientConfigError::ReadTlsFile`, which names the file and what the client uses it for, above the
+filesystem's `io::Error`. A caller tells a missing file from one the node may not read by that
+error's kind, and nothing copies the error into text beside it.
+`ClientConfigError::unreadable_tls_file` is what an operator is shown for such a file: the file, then
+the reason. The ingestor host and the emitter host read it for the status they show, and a pooled
+Redis client attaches it. Neither frame quotes what a file holds.
 
 An HTTP polling request whose response exceeds `MAX BODY SIZE` fails that poll with a typed
 `ResponseTooLarge` cause where no `ON RESPONSE` arm tests the body; where one does, the poll raises

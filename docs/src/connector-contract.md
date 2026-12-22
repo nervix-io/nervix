@@ -6013,6 +6013,8 @@ the typed cause and rendering only non-sensitive configuration or transport deta
 
 Client template compilation and rendering keep the template engine's typed error beneath
 `ClientConfigError`; the resource resolver adds `RuntimeResourceError` above that same report.
+A TLS file the node cannot read keeps the filesystem's error the same way, beneath
+`ClientConfigError::ReadTlsFile`, which names the file.
 NATS subject subscription, flush and connection failures likewise keep the actual driver error
 as a context, with the ingestor operation above it. Printable attachments do not replace these
 causes. An unadmitted ingest batch, a closed channel and a refused permit are ownership or
