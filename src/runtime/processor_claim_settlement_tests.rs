@@ -649,6 +649,20 @@ impl<'unit> DrivenClaims<'unit> {
         );
     }
 
+    /// The report that a read of the unit's catalog failed, as each one does on a node no holder
+    /// answers on.
+    async fn failed_catalog_read(&mut self) -> ClaimProgress {
+        let report = timeout(WAIT, self.reports.recv())
+            .await
+            .expect("a unit that may owe a holder a forget reads its catalog without input");
+        let Some(ProcessorNodeCommand::PartitionClaim(failed @ ClaimProgress::CatalogRead(Err(_)))) =
+            report
+        else {
+            panic!("the read of a catalog no holder answers reports its failure");
+        };
+        failed
+    }
+
     /// The next report that a stored lifecycle names a key, or that a holder was asked to forget
     /// one. The catalog reads and claims of the test's node fail, and it skips their reports.
     async fn next_settlement(&mut self) -> ClaimProgress {
@@ -881,15 +895,7 @@ async fn a_restored_unit_tells_the_holders_that_still_name_its_keys_to_forget_th
     let instances = unit.restored_branches(&[(&beta, 4)]).await;
     let mut claims = DrivenClaims::begin(&unit, instances);
     // No holder answers on this node, so the read the unit started itself reports its failure.
-    let read = timeout(WAIT, claims.reports.recv())
-        .await
-        .expect("a unit that restored a claimed key reads its catalog at once");
-    assert!(matches!(
-        read,
-        Some(ProcessorNodeCommand::PartitionClaim(
-            ClaimProgress::CatalogRead(Err(_))
-        ))
-    ));
+    claims.failed_catalog_read().await;
 
     let outcome = claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta, &zeta]))));
     assert!(outcome.released.is_empty());
@@ -923,6 +929,30 @@ async fn a_restored_unit_tells_the_holders_that_still_name_its_keys_to_forget_th
             claimed: 0,
         })
     );
+}
+
+/// A restored unit reads its catalog to learn which holders it owes a forget, and no input waits
+/// for that read. So when the read fails, the unit reads the catalog again by itself.
+#[nervix_primitives::test]
+async fn a_restored_unit_reads_its_catalog_again_after_a_failed_read() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let instances = unit.restored_branches(&[(&beta, 4)]).await;
+    let mut claims = DrivenClaims::begin(&unit, instances);
+
+    let failed = claims.failed_catalog_read().await;
+    claims.progress(failed);
+    let next_attempt = claims
+        .moves
+        .next_retry()
+        .expect("the unit tries the failed read again");
+    nervix_primitives::time::sleep_until(next_attempt).await;
+    claims
+        .moves
+        .retry_due(&unit.runtime, &unit.domain, &claims.template);
+    claims.failed_catalog_read().await;
 }
 
 /// A crash can bring back a copy of a key that had moved away before it, and a later partition
@@ -1508,6 +1538,41 @@ async fn a_unit_that_stops_runs_the_input_of_a_claim_that_waits_for_its_lifecycl
         .expect("the processor task joins");
     assert_eq!(unit.stored(), named_branches(&[&beta]));
     unit.until_window_holds(&beta, &[20]).await;
+}
+
+/// A unit that ends and cannot store its lifecycle settles none of its installed claims. Nothing
+/// stored names their keys, so a restart would not bring their branches back: the keys stay with
+/// their holders, and the input goes back to its source, which sends it again.
+#[nervix_primitives::test]
+async fn a_unit_that_cannot_store_its_last_lifecycle_refuses_the_input_of_its_installed_claims() {
+    let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let beta = tenant("beta");
+    let partition = unit.follow_partition();
+    partition.replace(1, [(beta.clone(), 4)]);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let completion = unit.send(&input, &beta, 20).await;
+    report_catalog(&processor, &[&beta]).await;
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+
+    let placement = unit.lifecycle_placement();
+    // Without the identity its state is stored under, the unit has no place for its lifecycle.
+    unit.runtime.clear_state_identities(&unit.domain);
+    processor.shutdown.send_replace(true);
+    assert!(
+        matches!(ack_outcome(completion).await, AckOutcome::NoAck(_)),
+        "input whose branch no stored lifecycle names goes back to its source"
+    );
+    held.release();
+    timeout(WAIT, processor.task)
+        .await
+        .expect("the processor task stops")
+        .expect("the processor task joins");
+    let stored = unit
+        .runtime
+        .stored_runtime_state_snapshot(&placement)
+        .expect("the state store reads the lifecycle");
+    assert!(stored.is_none(), "the unit stored no lifecycle");
 }
 
 /// A unit handed to another node while an installed claim waits for its lifecycle runs the key's
