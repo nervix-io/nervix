@@ -362,6 +362,7 @@ impl Runtime {
                 ingestor.runtime_key(),
                 IngestorRuntime {
                     shutdown: StdArc::new(shutdown),
+                    cut: CancellationToken::new(),
                     parametrized: Vec::new(),
                     tasks: Vec::new(),
                     endpoint_intake: None,

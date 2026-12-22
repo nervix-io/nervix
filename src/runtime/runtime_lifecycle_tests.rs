@@ -284,6 +284,7 @@ async fn ingestor_units_that_take_long_to_stop_are_waited_for_together_until_the
             ),
             IngestorRuntime {
                 shutdown: StdArc::new(shutdown),
+                cut: CancellationToken::new(),
                 parametrized: Vec::new(),
                 tasks: vec![slow_task(stopping, &finished)],
                 endpoint_intake: None,

@@ -111,6 +111,7 @@ pub(super) fn admission_worker(
         },
         ack_timeout: WAIT,
         allowance: None,
+        cut: CancellationToken::new(),
     }
 }
 
@@ -149,8 +150,9 @@ async fn runtime_report_chain_admitted_client_batch_log() {
         .domain_clock_lifecycle(&domain)
         .assured("the fixture retains routing while withdrawing its clock publication")
         .mark_missing();
+    let (_running, mut stop) = watch::channel(false);
     let mut logs = ReportLogObserver::new();
-    let outcome = logs.observe(intake.admit(batch)).await;
+    let outcome = logs.observe(intake.admit(batch, &mut stop)).await;
     let AdmissionResult::Admitted { completion, .. } = outcome else {
         panic!("a decoded batch that fails during dispatch was already admitted");
     };

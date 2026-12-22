@@ -63,7 +63,9 @@ use nervix_models::{
 use nervix_primitives::{sync::atomic::AtomicU64, time::uuid_v7};
 
 use super::{
-    ingestors::connector::{IngestorInstance, RuntimeIngestorHostSpec, StartedIngestor},
+    ingestors::connector::{
+        IngestorInstance, RuntimeIngestorHostSpec, StartedIngestor, until_stopped,
+    },
     *,
 };
 use crate::runtime_schema::{ClientBatchLimits, IpcMessages};
@@ -314,6 +316,9 @@ struct ClientIntake {
     ack_timeout: Duration,
     /// This execution's allowance admits each batch before decoding it.
     allowance: Option<UnitAllowance>,
+    /// The unit's [`IngestorRuntime::cut`], which ends the dispatch of an admitted batch. A batch
+    /// that is not admitted yet needs none: any stop leaves it to its producer.
+    cut: CancellationToken,
 }
 
 /// Whether an execution may admit a batch right now, as its quiesce publication decides.
@@ -435,6 +440,9 @@ enum AdmissionResult {
         refusal: ClientSubmissionRefusal,
         detail: Option<String>,
     },
+    /// An enforced stop ended the dispatch of the admitted batch, so whether any of it entered the
+    /// graph is unknown.
+    Interrupted,
 }
 
 /// A batch an attachment queued and the endpoint has not handed its worker yet.
@@ -912,6 +920,7 @@ impl IngestorInstance<RuntimeIngestorHostSpec> for ClientProducerConnector {
             readiness,
             connector_host,
             unit,
+            cut,
             ..
         } = host;
         let Self(ClientProducerConnectorPlan { plan, generation }) = *self;
@@ -956,6 +965,7 @@ impl IngestorInstance<RuntimeIngestorHostSpec> for ClientProducerConnector {
             schema: plan.schema,
             ack_timeout: plan.policy.ack_timeout,
             allowance,
+            cut,
         };
         let submissions = ClientSubmissions {
             jobs: receiver,
@@ -1311,6 +1321,16 @@ impl Endpoint {
         else {
             return;
         };
+        self.answer_interrupted(attachment, submission);
+    }
+
+    /// Answers a batch whose dispatch ended before it finished: whether any of it entered the graph
+    /// is unknown.
+    fn answer_interrupted(
+        &mut self,
+        attachment: ClientAttachmentId,
+        submission: ClientSubmissionId,
+    ) {
         self.window_used = self
             .window_used
             .checked_sub(1)
@@ -1379,6 +1399,7 @@ impl Endpoint {
                     detail,
                 );
             }
+            AdmissionResult::Interrupted => self.answer_interrupted(attachment, submission),
         }
     }
 
@@ -1804,9 +1825,8 @@ impl ClientIntake {
             let allowance = self
                 .wait_for_allowance(&job, &mut submissions.shutdown)
                 .await;
-            let stopped = matches!(allowance, BatchAllowance::Stopped);
             let result = match allowance {
-                BatchAllowance::Admitted => self.admit(job).await,
+                BatchAllowance::Admitted => self.admit(job, &mut submissions.shutdown).await,
                 BatchAllowance::Rejected(rejection) => self.consume_rejected(&rejection).await,
                 BatchAllowance::Refused(refusal) => AdmissionResult::Refused {
                     refusal,
@@ -1827,7 +1847,8 @@ impl ClientIntake {
             if !reported {
                 return;
             }
-            if stopped {
+            // A stop that a wait of this batch already saw on the receiver changes it no more.
+            if *submissions.shutdown.borrow() {
                 submissions.refuse_untaken_jobs();
                 return;
             }
@@ -1839,8 +1860,8 @@ impl ClientIntake {
     ///
     /// A batch whose framing its decoder refuses is not charged: decoding refuses it with nothing
     /// dispatched. The wait is on the boundary's timer, and the allowance is asked again when it
-    /// ends. A stop ends the wait; a quiesce does not, and the fence the worker checks once the
-    /// batch is admitted refuses it if a quiesce engaged meanwhile.
+    /// ends. A stop ends the costing and the wait; a quiesce does not, and the fence the worker
+    /// checks once the batch is admitted refuses it if a quiesce engaged meanwhile.
     async fn wait_for_allowance(
         &mut self,
         job: &AdmissionJob,
@@ -1867,7 +1888,11 @@ impl ClientIntake {
             now: actual_utc_now(),
             ack_timing: self.request.context.handles.remote_ack_timing(),
         };
-        let costs = allowance.costs(run, &[metadata], Some(rows)).await;
+        let payloads = [metadata];
+        let costing = allowance.costs(run, &payloads, Some(rows));
+        let Some(costs) = until_stopped(shutdown, costing).await else {
+            return BatchAllowance::Refused(self.stopped_refusal());
+        };
         let cost = match costs {
             Ok(mut costs) => costs
                 .pop()
@@ -1976,21 +2001,34 @@ impl ClientIntake {
             .verified("only an execution with a RATE LIMIT allowance rejects a batch through it");
         // The batch's answer is its rejection, so what the ingestor's arms send of it waits for
         // nothing the producer waits for. A client batch has no transport payload or metadata.
-        allowance
-            .reject(
-                rejection,
-                RefusedPayload {
-                    bytes: None,
-                    metadata: None,
-                    acks: AckSet::empty(),
-                },
-            )
-            .await;
+        let handling = allowance.reject(
+            rejection,
+            RefusedPayload {
+                bytes: None,
+                metadata: None,
+                acks: AckSet::empty(),
+            },
+        );
+        if self.cut.run_until_cancelled(handling).await.is_none() {
+            debug!(
+                domain = self.request.context.domain.as_str(),
+                ingestor = self.request.context.ingestor.as_str(),
+                "an enforced stop ended what the ingestor's arms sent of a rejected client batch"
+            );
+        }
         root.no_ack(format!("rate limit rejection {rejection}"));
         AdmissionResult::Admitted {
             completion,
             ack_timeout: self.ack_timeout,
         }
+    }
+
+    /// What the producer of a batch this execution had not admitted when it stopped is told: what
+    /// the admission fence would refuse it with under the ingestor's quiesce, and otherwise that
+    /// the ingestor is suspended, so it sends the batch again once the ingestor runs again.
+    fn stopped_refusal(&self) -> ClientSubmissionRefusal {
+        let quiesced = self.request.quiesce.client_intake_state().refusal();
+        quiesced.unwrap_or(ClientSubmissionRefusal::Suspended)
     }
 }
 
@@ -2052,17 +2090,26 @@ impl ClientSubmissions {
 
 impl ClientIntake {
     /// Validates one batch and dispatches it into the graph under a new ACK root.
-    async fn admit(&self, job: AdmissionJob) -> AdmissionResult {
+    ///
+    /// The batch is not admitted while it is validated, and no drain waits for it, so any `stop`
+    /// ends that and leaves the batch to its producer. Once admitted it is work in motion, which
+    /// only an enforced stop cuts.
+    async fn admit(&self, job: AdmissionJob, stop: &mut watch::Receiver<bool>) -> AdmissionResult {
         let payload_bytes = job.body.len();
         let limits = ClientBatchLimits {
             max_bytes: job.max_batch_bytes,
             max_rows: NonZeroUsize::new(job.max_batch_rows.get().arch_into())
                 .assured("an attachment grants a positive row limit"),
         };
-        let decoded = self
+        let decoding = self
             .schema
-            .decode_client_batch(self.runtime.executor(), job.body, limits)
-            .await;
+            .decode_client_batch(self.runtime.executor(), job.body, limits);
+        let Some(decoded) = until_stopped(stop, decoding).await else {
+            return AdmissionResult::Refused {
+                refusal: self.stopped_refusal(),
+                detail: None,
+            };
+        };
         let batch = match decoded {
             Ok(batch) => batch,
             Err(error) => {
@@ -2099,10 +2146,12 @@ impl ClientIntake {
             acks: root.attached(),
             ingested_at: actual_utc_now(),
         };
-        let dispatched = self
-            .request
-            .dispatch_client_batch(&self.runtime, batch)
-            .await;
+        let dispatch = self.request.dispatch_client_batch(&self.runtime, batch);
+        let Some(dispatched) = self.cut.run_until_cancelled(dispatch).await else {
+            // The root goes with the batch, as an interrupted request's does: what is left of its
+            // outcome is that nobody knows it.
+            return AdmissionResult::Interrupted;
+        };
         // The batch's rows are in the graph, which counts them from here on.
         drop(work);
         match dispatched {

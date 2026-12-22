@@ -308,15 +308,110 @@ Feature: Planned operations and the requests Nervix has in hand
       """
       ingestor 'batch_intake': steps and batches in hand (1)
       """
-    When ingestor "acknowledged_intake" leaves the dispatch pause
-    And ingestor "batch_intake" leaves the dispatch pause
-    Then endpoint request "cut request" answers HTTP 503 with "outcome_unknown" cause "interrupted"
+    # Neither pause was released, so the enforcement alone ended the work and answered its senders.
+    And endpoint request "cut request" answers HTTP 503 with "outcome_unknown" cause "interrupted"
     And batch "cut batch" has an unknown outcome because "interrupted"
 
     Examples:
       | cluster_size | request_node |
       | 1            | node-1       |
       | 3            | node-3       |
+
+  # The pause has ended, and the ingestor delivers the request it kept for its end. The enforcement
+  # ends that delivery before the request's row reached the graph.
+  @requests_in_hand_enforced_kept_request
+  Scenario Outline: STOP ENFORCE AFTER cuts <kind> request a pause kept while it is delivered and lists it on <cluster_size> nodes
+    Given entity gate deadline is configured as "30s"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( id STRING );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( id string );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge in-hand-cut-kept-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT kept ON edge PATH '/kept';
+      CREATE HTTP ENDPOINT INGESTOR kept_intake FROM kept
+        <mode>
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      START;
+      """
+    And the entity gate for domain "{{domain}}" pauses after engagement
+    When these Plexus commands begin executing in the background
+      """
+      ALTER HTTP ENDPOINT INGESTOR kept_intake SET FILTER WHERE input.id != 'none';
+      """
+    Then the entity gate pause for domain "{{domain}}" is reached
+    When endpoint request "kept" is posted on node "<request_node>" host "in-hand-cut-kept-{{test_id}}.example.com" path "/kept"
+      """
+      {"id":"before"}
+      """
+    Then within "30s" node "<request_node>" eventually reports describe ingestor "kept_intake" as "nervix_ingestor_quiesce_buffered_records: 1"
+    Given ingestor "kept_intake" pauses inside dispatch
+    When the entity gate pause for domain "{{domain}}" is released
+    Then the background Plexus execution succeeds
+    And ingestor "kept_intake" reaches the dispatch pause
+    When these Plexus commands begin executing in the background
+      """
+      STOP ENFORCE AFTER 5s;
+      """
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And the last command output contains
+      """
+      ingestor 'kept_intake': steps and batches in hand (1)
+      """
+    And endpoint request "kept" answers HTTP 503 with "outcome_unknown" cause "interrupted"
+
+    Examples:
+      | kind              | mode                          | cluster_size | request_node |
+      | an acknowledged   | MODE ACK MAX 8 ACK TIMEOUT 5m | 1            | node-1       |
+      | an acknowledged   | MODE ACK MAX 8 ACK TIMEOUT 5m | 3            | node-3       |
+      | an unacknowledged | MODE NO ACK                   | 1            | node-1       |
+      | an unacknowledged | MODE NO ACK                   | 3            | node-3       |
+
+  # The node has no place to decode the batch, so Nervix has not admitted it, and no stop waits for
+  # it. The ingestor leaves it to its producer and ends without waiting for a place.
+  @requests_in_hand_undecoded_client_batch @client_ingestor
+  Scenario Outline: A STOP leaves a client batch that still waits to be decoded to its producer and finishes on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA order_in (order_id STRING, amount I64);
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR orders_in
+        FROM SCHEMA order_in
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND
+        TIMESTAMP NOW
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      START;
+      """
+    And <session> is connected to the leader node
+    When within "30s" <session> opens producer "source" on ingestor "orders_in" expecting fields "order_id STRING, amount I64"
+    And these Plexus commands are executed on the leader node
+      """
+      DESCRIBE INGESTOR orders_in;
+      """
+    Then the last command output owner is saved as placeholder "batch_owner"
+    When data-path execution is saturated on every node
+    And producer "source" submits batch "undecoded" with rows
+      | order_id | amount |
+      | o-1      | 1      |
+    Then within "30s" a data-path job waits for a place on node "{{batch_owner}}"
+    When these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And batch "undecoded" is not admitted because "suspended"
+
+    Examples:
+      | session                 | cluster_size |
+      | client "app"            | 1            |
+      | WebSocket session "app" | 3            |
 
   # The alteration of the ingestor pauses the ingestor; the alteration of the parametrizer pauses the
   # whole domain while its execution is rebuilt. Each waits for the request and then goes through.

@@ -78,6 +78,8 @@ pub(super) struct UnfoldingDomain {
     delivered: RelaySubscriptionReceiver<RelayRecordBatch>,
     /// The parametrized entrypoints the hosts this fixture made feed.
     entrypoints: Vec<Arc<IngestorRouteRuntime>>,
+    /// Ends what the hosts this fixture made have in hand, as an enforced stop of the unit does.
+    cut: CancellationToken,
 }
 
 impl UnfoldingDomain {
@@ -119,6 +121,7 @@ impl UnfoldingDomain {
             ingestor,
             delivered,
             entrypoints: Vec::new(),
+            cut: CancellationToken::new(),
         }
     }
 
@@ -220,6 +223,7 @@ impl UnfoldingDomain {
             parametrized_senders: entrypoints.senders,
             quiesce,
             shutdown,
+            cut: self.cut.clone(),
             unit: Unit::SINGLE,
             readiness: self.runtime.prepare_ingestor_readiness(
                 &self.domain,

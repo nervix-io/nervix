@@ -302,11 +302,12 @@ fn a_stop_meets_a_batch_on_its_way_into_the_graph() {
             .inner
             .ingestor_quiescence
             .insert(unit.clone(), worker.request.quiesce.clone());
-        let (shutdown, _) = watch::channel(false);
+        let (shutdown, mut stop) = watch::channel(false);
         runtime.inner.ingestors.insert(
             unit,
             IngestorRuntime {
                 shutdown: StdArc::new(shutdown),
+                cut: CancellationToken::new(),
                 parametrized: Vec::new(),
                 tasks: Vec::new(),
                 endpoint_intake: None,
@@ -314,7 +315,8 @@ fn a_stop_meets_a_batch_on_its_way_into_the_graph() {
             },
         );
         let batch = tests::submitted_row(&runtime).await;
-        let admission = nervix_primitives::task::spawn(async move { worker.admit(batch).await });
+        let admission =
+            nervix_primitives::task::spawn(async move { worker.admit(batch, &mut stop).await });
 
         let_the_raced_work_go_on().await;
         runtime.engage_domain_stop_intake(&domain);

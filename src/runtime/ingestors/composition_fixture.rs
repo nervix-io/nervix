@@ -357,6 +357,7 @@ impl ComposingNode {
             self.ingestor().runtime_key(),
             IngestorRuntime {
                 shutdown: StdArc::new(shutdown),
+                cut: CancellationToken::new(),
                 parametrized: Vec::new(),
                 tasks: Vec::new(),
                 endpoint_intake: None,
@@ -495,6 +496,7 @@ impl ComposingNode {
             parametrized_senders: HashMap::from_iter([(named("events"), self.entry.clone())]),
             quiesce,
             shutdown,
+            cut: CancellationToken::new(),
             unit: ingestor.unit,
             readiness: self.runtime.prepare_ingestor_readiness(
                 &self.domain,
