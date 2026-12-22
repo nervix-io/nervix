@@ -489,7 +489,7 @@ recovery nothing can announce, the operation uses its own declared retry interva
 is pending. Include child completion as an input and preserve every announcement the waiter
 depends on. Committed state and typed interconnect messages carry live events. Give channels
 declared capacities and keep the cooperative budget call in each loop. A node reads its files
-again only when SIGHUP asks it to ([Reloading Node Files](node-settings.md#reloading-node-files)),
+again only when SIGHUP asks it to ([Node File Reload](node-file-reload.md)),
 so no file reload watches or polls them.
 
 A wait that keeps a future pinned across the passes of its `select!` polls that future only inside
@@ -917,6 +917,28 @@ ingestor allocation. A retained route refuses later requests, including after a 
 the same identity starts. Configuration withdrawal removes the route, while ingestor withdrawal
 retains the endpoint definition so it can report unavailable intake.
 
+A source that stops while its ingestor's quiesce is engaged, as the rebuild of a paused domain
+stops it, hands over instead of unbinding. It first names a stand-in as its lifetime's successor,
+then closes and empties its own lifetime as unbind does, and one publication puts the stand-in in
+its place on every route it was bound to. The stand-in is a lifetime of the same identity whose
+intake holds the ingestor's quiesce control, request policy and counters, never its graph: what it
+admits the quiesce decides, retaining it in the pause buffer or refusing it as the mode declares,
+and nothing it admits is dispatched live. A request that finds the stopped lifetime closed or empty
+borrows from its successor instead, so a request that resolved its route while the source ran and
+completed its body after the stop is decided the same way. Once the quiesce has ended, an HTTP
+request the stand-in takes waits in the pause buffer for the ingestor's next source, while a
+WebSocket upgrade or frame is refused, so its connection reaches the next source anew. Such a
+request can arrive after the next source's replay loop found the buffer empty, so that loop
+registers for the buffer's retention notification before it looks at the buffer again and never
+misses one. That next
+source replaces every stand-in of its identity when it binds, without ending them, and its replay
+delivers what the quiesce kept, including what a request still holding a stand-in left there.
+Removing the ingestor's quiesce control, which discards what it kept, ends and withdraws its
+stand-ins. A paused domain's rebuild keeps the domain's routes published from the stop of its
+execution to the installation of the next one, whose publication replaces the domain's definitions
+and keeps each stand-in on a route the domain still publishes; a rebuild that ends without
+installing withdraws them as a stop does.
+
 The unit that stops its source waits for the closed tracker to empty before stopping its routes.
 An admitted request holds its token through decoding and the handoff to those routes. A request
 retained in a pause buffer gives ownership to that buffer. A response still waiting on a graph
@@ -959,10 +981,15 @@ scenarios join the active, order and stressed lifecycle selections and reach the
 entity-gate and root-lifecycle blocking owners; the restore selection retains its existing scope.
 The bounded outcome-body property checks the public projection separately.
 
-Unit regressions and the registered Bolero operation sequence exercise the production owner and
-retained lifetimes. Shuttle races whole-domain publication with resolution, unbind with admitted
-requests and replacement, domain teardown with retained routes, a stopping domain's withdrawal with
-a retained request, and a called-off stop's restoration with an unbind. These checks treat publication
+Unit regressions and the registered Bolero operation sequence, which includes a source's hand-over
+to a stand-in and the ending of an ingestor's stand-ins, exercise the production owner and retained
+lifetimes. Shuttle races whole-domain publication with resolution, unbind with admitted requests and
+replacement, a hand-over with a request that holds the stopping source, domain teardown with
+retained routes, a stopping domain's withdrawal with a retained request, and a called-off stop's
+restoration with an unbind. Two further Shuttle checks race a request the quiesce let in live with
+a pause that publishes itself in the domain's clock before the quiesce engages, so that the request
+takes its ingestion time wherever the pause lands, and a request a stand-in keeps after the quiesce
+ended with the next source's replay loop, which it always wakes. These checks treat publication
 operations as opaque scheduling points. Both publications reuse the primitive boundary's existing
 implementation: no new memory-ordering protocol is introduced, and Loom does not model their
 internals. Listener ownership and network primitives retain their existing contracts; Turmoil is

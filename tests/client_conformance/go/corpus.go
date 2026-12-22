@@ -2298,7 +2298,8 @@ func nodeInspectionLines(value *session.NodeInspection) ([]string, error) {
 				if !report.Lines(line, position) || line.Holder() == nil || line.Bytes() == nil {
 					return nil, errors.New("a held memory line lacks its holder or bytes")
 				}
-				lines = append(lines, fmt.Sprintf("NODE_HELD_LINE holder=%d bytes=%d", *line.Holder(), *line.Bytes()))
+				lines = append(lines, fmt.Sprintf("NODE_HELD_LINE holder=%s bytes=%d",
+					session.EnumNamesNodeHeldMemoryHolder[*line.Holder()], *line.Bytes()))
 			}
 		case session.NodeHeldMemoryNodeHeldMemoryUnavailable:
 			unavailable := new(session.NodeHeldMemoryUnavailable)

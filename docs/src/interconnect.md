@@ -538,7 +538,7 @@ using a different trust set from its peers will have its new connections refused
 restart, check voters and connectivity from the cluster status before returning it to service.
 
 For a renewal under the same CA, install the certificate and key together and then send the node
-SIGHUP, which [reloads its files](node-settings.md#reloading-node-files). If the candidate fails
+SIGHUP, which [reloads its files](node-file-reload.md). If the candidate fails
 validation, the node keeps the active bundle and logs the refusal. Plan a trust-anchor change across
 all nodes, including any that are offline when the other nodes change.
 
@@ -3568,7 +3568,7 @@ connection, or the deadline its caller named passes first, which fails the excha
 describes what it means for commits.
 
 Interconnect certificate, key, and CA files are one credential bundle, which a node reads again only
-when SIGHUP asks it to [reload its files](node-settings.md#reloading-node-files). The operator
+when SIGHUP asks it to [reload its files](node-file-reload.md). The operator
 signals once every file is installed, so a multi-file update cannot install a mixed generation. A
 candidate replaces the active bundle only when it is complete and valid, and only when every other
 file the reload reads passed its check too. Valid means it passes every check startup makes, as

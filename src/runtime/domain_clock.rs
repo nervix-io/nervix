@@ -48,7 +48,7 @@ use super::{ObservedDomainTick, Runtime, local_save::NodeSave};
 
 #[path = "domain_lifecycle.rs"]
 mod lifecycle;
-pub(super) use lifecycle::{DomainIngestionRead, DomainTaskState};
+pub(super) use lifecycle::DomainTaskState;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(crate) enum DomainClockAccessError {

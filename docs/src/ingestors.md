@@ -539,13 +539,21 @@ The shared mode vocabulary is:
   request or WebSocket frame gets the outcome of its graph acknowledgement. A disconnected
   client’s waiting body is removed before it can reach the graph.
 - Both endpoint buffer forms refuse overflow, with HTTP 503 or WebSocket close code 1013. Each
-  serving ingestor keeps its buffered bodies in arrival order ahead of new live input. A stop
-  discards the pause buffer with its session and refuses the requests still waiting to enter the
-  graph.
+  serving ingestor keeps its buffered bodies in arrival order ahead of new live input. A `STOP`, a
+  `DROP INGESTOR` or the node's shutdown discards the pause buffer with its session and refuses the
+  requests still waiting to enter the graph. A rebuild that stops the ingestor while the pause
+  holds keeps the buffer for the ingestor's next run.
 
 A read already in progress when an ingestor quiesces ends without losing what it took from
 the transport: under `SUSPEND` those payloads still dispatch before the ingestor suspends, and under
 `BUFFER` and `DROP` the mode decides on them like any payload received during the quiesce.
+
+A pause holds intake through each ingestor's quiesce, never through the domain's clock. A payload an
+ingestor took in before its quiesce engaged runs on into the graph and takes its ingestion time as it
+gets there, from the logical time the paused domain keeps running, and the pause's drain waits for
+it. That covers an endpoint request whose body was still being decoded when a statement paused the
+domain, which is delivered as its answer promised, and a broker batch on its way to the graph, which
+is neither refused nor sent back for redelivery.
 
 An ingestor accepts only the modes it can honor, and completion of its body offers only those.
 `SET QUIESCE` parses every body and refuses one the stored ingestor does not honor:
@@ -4427,6 +4435,19 @@ or replacing its ingestor ends that exact intake, including signaling data intak
 acknowledgement wait returns HTTP 503 or the equivalent WebSocket outcome frame. A request admitted
 before the ending may still finish. The next payload on a retained ended route closes with 1013.
 Open a new connection for a replacement ingestor.
+
+A statement that pauses a domain can rebuild the domain's execution, which stops the domain's
+ingestors on every node; an endpoint ingestor runs again only once the domain does. The endpoint
+keeps its route meanwhile, and the ingestor's quiesce, which stays engaged across the stop, answers
+in the ingestor's place as its `ON QUIESCE` mode declares: `BUFFER` keeps the request, answering 202
+at once under `RESPOND IMMEDIATE`, and `REJECT` answers 503 with `Retry-After`. The same holds for a
+request whose route was resolved while the stopped ingestor still ran, such as one still uploading
+its body when the ingestor stopped, and for each frame of a WebSocket connection opened before the
+stop. The ingestor's next run delivers what `BUFFER` kept. If the pause ends before that run
+starts, an HTTP request waits in the buffer for it and is answered once it is delivered, a new
+WebSocket upgrade is answered 503, and an established connection closes with 1013 on its next frame,
+so its client reaches the next run on a new connection. An ingestor whose input the statement
+replaces ends its quiesce instead, which refuses with 503 what it would have kept.
 Stopping a domain withdraws only its routes and intakes; other domains on the same host and path
 continue receiving requests. A withdrawn route returns HTTP 404.
 
