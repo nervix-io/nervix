@@ -6095,6 +6095,11 @@ test-chaos-correlator-takeover:
 test-chaos-graceful-stop:
     exec bash scripts/chaos/tests/graceful-stop-self-test.sh
 
+# Run the stopped-intake option checks, its fixture generator and its verdict without the other external
+# harness checks.
+test-chaos-stopped-intake:
+    exec bash scripts/chaos/tests/stopped-intake-self-test.sh
+
 # Run the key-failures option checks, its fixture generator and its strict verdict with expected
 # failures without the other external harness checks.
 test-chaos-key-failures:

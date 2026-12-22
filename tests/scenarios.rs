@@ -809,6 +809,9 @@ struct ScenarioWorld {
     emitter_clock_installed_at: Option<Instant>,
     /// When a client's background Plexus execution finished, which its task records itself.
     background_plexus_finished_at: Option<StdArc<OnceLock<Instant>>>,
+    /// When a step saw a domain's planned move at its armed commit pause, by domain, until the
+    /// scenario releases that pause.
+    held_handoff_commits: BTreeMap<nervix_models::DomainName, Instant>,
     /// The questions a stopping domain's owner had asked its nodes when a step counted them.
     counted_stop_questions: Option<u64>,
     /// The process incarnation each node answered its application progress under when the
@@ -19647,7 +19650,8 @@ async fn given_ownership_handoff_commit_pause(world: &mut ScenarioWorld, domain:
 /// The handoff reaches its commit pause once every participant confirmed its prepared moves, which
 /// takes a gate engagement, a drain, a capture, a preparation and the confirmations. The wait also
 /// ends the moment the background command finishes, so a handoff that failed before its commit
-/// reports its own outcome rather than this deadline.
+/// reports its own outcome rather than this deadline. The step records when it saw the pause, which
+/// a later step measures the commit's wait from.
 #[then(expr = "the ownership handoff commit pause for domain {string} is reached")]
 async fn then_ownership_handoff_commit_pause_is_reached(world: &mut ScenarioWorld, domain: String) {
     let domain = nervix_models::DomainName::try_from(expand_placeholders(world, &domain).as_str())
@@ -19663,6 +19667,7 @@ async fn then_ownership_handoff_commit_pause_is_reached(world: &mut ScenarioWorl
         .await
         .is_ok()
         {
+            world.held_handoff_commits.insert(domain, Instant::now());
             return;
         }
         if let Some(background) = world.background_plexus.as_ref()
@@ -19694,9 +19699,59 @@ async fn when_ownership_handoff_commit_pause_is_released(
 ) {
     let domain = nervix_models::DomainName::try_from(expand_placeholders(world, &domain).as_str())
         .assured("the scenario domain is valid");
+    world.held_handoff_commits.remove(&domain);
     world
         .fault_injection
         .release_ownership_handoff_commit_pause(&domain);
+}
+
+/// The commit of a planned move must still wait at its pause once `deadlines` entity gate deadlines
+/// have passed since a step saw it there. The move engaged its hold before it reached the pause, so
+/// a deadline of that length on the hold has passed by then too. The step reads the deadline the
+/// scenario configured and measures from the recorded instant, so a slow host can only lengthen the
+/// wait. A command that ends meanwhile fails the step with its outcome.
+#[then(
+    expr = "the ownership handoff commit pause for domain {string} is still held after {int} \
+            entity gate deadlines"
+)]
+async fn then_ownership_handoff_commit_pause_is_still_held_after(
+    world: &mut ScenarioWorld,
+    domain: String,
+    deadlines: u32,
+) {
+    let domain = nervix_models::DomainName::try_from(expand_placeholders(world, &domain).as_str())
+        .assured("the scenario domain is valid");
+    let Some(gate_deadline) = world.cluster_config.runtime_parameters.entity_gate_deadline else {
+        panic!("the scenario configures no entity gate deadline to measure the commit pause by");
+    };
+    let Some(reached_at) = world.held_handoff_commits.get(&domain).copied() else {
+        panic!(
+            "no step saw the ownership handoff of domain '{domain}' at its commit pause since the \
+             scenario last released it"
+        );
+    };
+    let must_outlast = gate_deadline
+        .checked_mul(deadlines)
+        .assured("a scenario holds a commit for a few of the deadlines it configures");
+    let held_until = reached_at
+        .checked_add(must_outlast)
+        .assured("a scenario holds a commit for seconds");
+    let handoff = world
+        .background_plexus
+        .as_mut()
+        .verified("the handoff at its commit pause runs under a background command");
+    if let Ok(outcome) = nervix_primitives::time::timeout_at(held_until, handoff).await {
+        panic!(
+            "the command of domain '{domain}' ended {:?} after its handoff reached the commit \
+             pause, which had to hold it for {must_outlast:?}: {outcome:?}",
+            reached_at.elapsed()
+        );
+    }
+    append_cucumber_log_line(&format!(
+        "ownership handoff of domain '{domain}' still held at its commit pause after {:?}, past \
+         {deadlines} entity gate deadlines of {gate_deadline:?}",
+        reached_at.elapsed()
+    ));
 }
 
 /// Counts the ownership-handoff preparation reconciliations a node completes from now on. A
@@ -27916,6 +27971,23 @@ fn then_last_command_output_reports_backoff_in_range(
 /// How often a wait for a node's `DESCRIBE DOMAIN` output asks again.
 const DESCRIBE_DOMAIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// The node a wait for a domain's description asks.
+enum DescribingNode {
+    /// The node the step names.
+    Named(String),
+    /// Whichever node leads when the wait asks, so leadership may move while the wait lasts.
+    Leader,
+}
+
+impl DescribingNode {
+    async fn node_id(&self, world: &ScenarioWorld) -> String {
+        match self {
+            Self::Named(node_id) => node_id.clone(),
+            Self::Leader => current_leader_node(world).await,
+        }
+    }
+}
+
 /// Runs `DESCRIBE DOMAIN` on a node until its output holds the docstring as one fragment, as `the
 /// last command output contains` reads it. Some of what a domain reports arrives after its status
 /// does: a stopped domain's stop report is committed only once every node's teardown has ended.
@@ -27926,8 +27998,30 @@ async fn then_within_duration_describe_domain_contains(
     node_id: String,
     #[step] step: &Step,
 ) {
-    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
-    let node_id = expand_placeholders(world, &node_id);
+    let node = DescribingNode::Named(expand_placeholders(world, &node_id));
+    await_domain_description(world, &duration, node, step).await;
+}
+
+/// The same wait on the node that leads. Only the leader owns a domain's stop, so only its
+/// description names the work a stopping domain still waits for.
+#[then(expr = "within {string} DESCRIBE DOMAIN on the leader node contains")]
+async fn then_within_duration_describe_domain_on_leader_contains(
+    world: &mut ScenarioWorld,
+    duration: String,
+    #[step] step: &Step,
+) {
+    await_domain_description(world, &duration, DescribingNode::Leader, step).await;
+}
+
+/// Asks `node` for the description of the scenario's domain until it holds the step's docstring,
+/// and fails after `duration` with what it last answered.
+async fn await_domain_description(
+    world: &mut ScenarioWorld,
+    duration: &str,
+    node: DescribingNode,
+    step: &Step,
+) {
+    let duration = parse_duration_text(duration).expect("step duration must be a valid duration");
     let expanded = expand_placeholders(world, docstring(step));
     let expected = expanded.trim();
     assert!(
@@ -27937,6 +28031,7 @@ async fn then_within_duration_describe_domain_contains(
     let deadline = PhaseDeadline::after(duration);
     loop {
         nervix_primitives::task::consume_budget().await;
+        let node_id = node.node_id(world).await;
         match run_plexus_commands_on_node(world, &node_id, "DESCRIBE DOMAIN;").await {
             Ok(output) => {
                 let found = output.contains(expected);
