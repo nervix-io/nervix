@@ -356,6 +356,15 @@ impl Runtime {
             if !desired_passive_only && !matches!(delta, ExecutionDelta::Unchanged) {
                 self.release_unassigned_graph_state(&domain.domain, local_node_id);
             }
+            // A test build can hold the installation here, where it holds only a part of the
+            // revision: the first domain the revision changes is applied, and the next is not.
+            #[cfg(feature = "testing")]
+            if !already_applied {
+                self.inner
+                    .fault_injection
+                    .pause_runtime_installation_after_a_domain_if_armed(local_node_id)
+                    .await;
+            }
             if let nervix_models::DomainStatus::Running = domain_status {
                 let build = || RuntimeError::build_domain_execution(&domain.domain);
                 self.purge_stale_runtime_state(&domain.domain)
