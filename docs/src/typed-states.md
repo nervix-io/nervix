@@ -361,12 +361,13 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX DEC ORDER` archive signature identifies the current Model layout. It keeps
+The registry's `NERVIX DEC JSONR` archive signature identifies the current Model layout. It keeps
 the ordered `ON RESPONSE` arms of HTTP poll ingestors and emitters, each with its body condition and
 code program, the `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required
 `ANY` action.
 Expressions carry the conversion function and its optional written type, and a call of `SUM`,
-`AVG`, `sum` or `mean` its optional written result type, including in statements preserved by
+`AVG`, `sum` or `mean` and each `JSON_VALUE` and `TRY_JSON_VALUE` read its optional written
+result type, including in statements preserved by
 transactions. The layout also carries an inferencer's state declaration and the
 `INPUTS` bindings that read a state field whole,
 the shared and per-use client settings blocks and the order of entries in each block,
@@ -400,7 +401,7 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_cca7d721126a998e_` keyspaces and `ClusterState`
+Consensus's `raft_2466e4b4501c7f8f_` keyspaces and `ClusterState`
 metadata encoding 109 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
@@ -1253,6 +1254,9 @@ Server endpoint configuration and ingestor availability are distinct states. The
 table contains configured definitions; a bound ingestor lifetime contains an optional prepared intake.
 Ingestor ending publishes absence through that lifetime before removing its route binding. A retained
 request or WebSocket cannot interpret absence as a replacement ingestor with the same node identity.
+An ending inside the ingestor's quiesce names a stand-in lifetime as its successor and replaces the
+binding with it in one publication; the stand-in's intake holds the quiesce and never the graph, so
+a request that follows the successor reaches the quiesce, not a replacement.
 A lease loaded before ending may complete; later admission sees absence. Domain replacement and
 teardown end the domain's lifetimes and replace all of its route definitions together, preserving
 other domains. Unbind names the exact binding allocation so a preceding ingestor's close cannot end

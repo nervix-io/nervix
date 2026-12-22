@@ -1751,8 +1751,9 @@ Emitter expressions use the same typed surface as other runtime nodes:
 - `CAST` converts a typed value and `PARSE` reads a value from text. Their `TRY_` forms yield
   a typed null on conversion failure. Write the result type in a `::<TYPE>` argument in
   `VALUES` and envelope expressions.
-- JSON extraction: `JSON_VALUE(doc, '$.path' AS TYPE)`, `TRY_JSON_VALUE(doc, '$.path' AS TYPE)`,
-  and `JSON_EXISTS(doc, '$.path')`
+- JSON extraction: `JSON_VALUE::<TYPE>(doc, '$.path')`, `TRY_JSON_VALUE::<TYPE>(doc, '$.path')`,
+  and `JSON_EXISTS(doc, '$.path')`. As for a conversion, write the result type in a `::<TYPE>`
+  argument in `VALUES` and envelope expressions.
 - built-ins: string, null-handling, numeric, regex, and contextual functions such as `lower`, `coalesce`, `abs`, `regexp_substr`, `now`, and `uuid_v4`
 
 See [Expression Functions](filter-map-functions.md) for the full function reference.

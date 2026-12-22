@@ -1400,6 +1400,61 @@ static void test_node_preview_retains_committed_facts(void) {
     REQUIRE(nodes == NULL);
 }
 
+/* Reads the decimal number after the next `marker` at or after `*at`, and moves `*at` past it. */
+static bool suite_next_number(const uint8_t *data, size_t length, const char *marker, size_t *at,
+                              uint64_t *number) {
+    size_t wanted = strlen(marker);
+    for (; *at + wanted < length; ++*at) {
+        if (memcmp(data + *at, marker, wanted) != 0) continue;
+        *at += wanted;
+        size_t digits = *at;
+        for (*number = 0; *at < length && data[*at] >= '0' && data[*at] <= '9'; ++*at) {
+            *number = *number * 10 + (uint64_t)(data[*at] - '0');
+        }
+        return *at > digits;
+    }
+    return false;
+}
+
+/* A materialized relay keeps its last row as state, on whichever node owns it, so that node reports
+ * a nonzero `State` line. A reply also shows every node's figure in the server's own text, and both
+ * must agree. */
+static void test_state_memory_is_the_state_line_of_the_node_that_holds_it(void) {
+    nx_session *session = suite_connect(NULL, NULL);
+    suite_completed(session, "CREATE RELAY c_remembered SCHEMA suite_row UNPARAMETRIZED "
+        "WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
+    suite_completed(session,
+        "CREATE CLIENT PRODUCER INGESTOR c_remember_in FROM SCHEMA suite_row "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+        "TIMESTAMP NOW TO c_remembered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+    nx_producer *producer = suite_producer(session, "c_remember_in");
+    uint64_t submission = suite_submit(producer, suite_build(producer, 1401));
+    REQUIRE(nx_submission_outcome_result(suite_rejoin(producer, submission)) == NX_SUBMISSION_COMPLETED);
+    bool held = false;
+    for (int attempt = 0; attempt < 120 && !held; ++attempt) {
+        size_t mark = suite_mark();
+        nx_outcome *outcome = suite_completed(session, "SHOW NODES;");
+        nx_node_inspection *nodes = NULL;
+        suite_check(nx_outcome_node_inspection(outcome, &nodes));
+        HOLD(nx_node_inspection, nodes);
+        const uint8_t *json = NULL, *message = NULL;
+        size_t json_len = 0, message_len = 0, typed_at = 0, shown_at = 0;
+        nx_node_inspection_json(nodes, &json, &json_len);
+        nx_outcome_message(outcome, &message, &message_len);
+        uint64_t typed = 0, shown = 0;
+        while (suite_next_number(json, json_len, "{\"holder\":\"State\",\"bytes\":", &typed_at, &typed)) {
+            REQUIRE(suite_next_number(message, message_len, " state=", &shown_at, &shown));
+            REQUIRE(typed == shown);
+            held = held || typed > 0;
+        }
+        REQUIRE(!suite_next_number(message, message_len, " state=", &shown_at, &shown));
+        suite_cleanup_to(mark);
+        struct timespec pause = {0, 250000000};
+        if (!held) nanosleep(&pause, NULL);
+    }
+    suite_require(held, "a node held the relay's state within 30 seconds");
+}
+
 /* A reorderer that is not running yet refuses the read, which then has no table. */
 static void suite_await_held_rows(nx_session *session) {
     for (int attempt = 0; attempt < 480; ++attempt) {
@@ -2277,6 +2332,56 @@ static void test_b17_runtime_notices_report_the_class_and_node_of_a_junction_err
     suite_cross_thread(held, suite_release_nx_notice); /* any thread releases a reference */
 }
 
+/* The emitter refuses the record before it sends anything, so nothing listens at its client's
+ * address. */
+static void test_b17_a_record_too_large_for_its_destination_is_a_destination_limit_notice(void) {
+    nx_session *session = suite_connect(NULL, NULL);
+    suite_completed(session, "CREATE RELAY c_audit_rows SCHEMA suite_row UNPARAMETRIZED;");
+    suite_completed(session, "CREATE SCHEMA c_audit_event (facility U8, severity U8, message STRING);");
+    suite_completed(session, "CREATE SYSLOG CODEC c_audit_codec TO SCHEMA c_audit_event;");
+    suite_completed(session, "CREATE SYSLOG CLIENT c_audit_collector "
+        "CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:1' };");
+    /* A datagram carries at most 65,507 bytes, and the message alone is longer than that. */
+    suite_completed(session,
+        "CREATE SYSLOG COLLECTOR EMITTER c_audit_log FROM c_audit_rows TO c_audit_collector "
+        "MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING c_audit_codec "
+        "SET facility = CAST::< U8 >(1), severity = CAST::< U8 >(3), message = repeat('x', 65508) "
+        "FLUSH IMMEDIATE;");
+    suite_completed(session,
+        "CREATE CLIENT PRODUCER INGESTOR c_audit_in FROM SCHEMA suite_row "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+        "TIMESTAMP NOW TO c_audit_rows INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+    suite_submit_failing(suite_producer(session, "c_audit_in"), 2201);
+    nx_cancel *deadline = suite_deadline(120000);
+    nx_notice *found = NULL;
+    const uint8_t *error_class = NULL, *node_kind = NULL, *node = NULL, *message = NULL;
+    size_t error_class_len = 0, node_kind_len = 0, node_len = 0, message_len = 0;
+    for (size_t attempt = 0; attempt < 64 && found == NULL; ++attempt) {
+        nx_notice *notice = NULL;
+        suite_check(nx_session_next_notice(session, deadline, &notice));
+        HOLD(nx_notice, notice);
+        if (nx_notice_error(notice, &error_class, &error_class_len, &node_kind, &node_kind_len,
+                            &node, &node_len) &&
+            suite_equal(node, node_len, "c_audit_log")) {
+            found = notice;
+        } else {
+            suite_drop(notice);
+        }
+    }
+    REQUIRE(found != NULL);
+    REQUIRE(nx_notice_kind_of(found) == NX_NOTICE_KIND_RUNTIME);
+    REQUIRE(nx_notice_level_of(found) == NX_NOTICE_LEVEL_ERROR);
+    /* The class names the destination's own limit, not the general `limit` it refines. */
+    REQUIRE(suite_equal(error_class, error_class_len, "destination_limit"));
+    REQUIRE(suite_equal(node_kind, node_kind_len, "emitter"));
+    char expected[192];
+    int length = snprintf(expected, sizeof expected,
+        "emitter 'c_audit_log' message error in domain '%s'", suite_env("NERVIX_PROBE_DOMAIN"));
+    REQUIRE(length > 0 && (size_t)length < sizeof expected);
+    nx_notice_message(found, &message, &message_len);
+    REQUIRE(suite_contains(message, message_len, expected));
+}
+
 static void test_b12_exact_fields_and_typed_open_refusals(void) {
     nx_session *session = suite_connect(NULL, NULL);
     const char *domain = suite_env("NERVIX_PROBE_DOMAIN");
@@ -2766,6 +2871,7 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     {"cluster", "test_completion_pages_have_utf8_byte_ranges", test_completion_pages_have_utf8_byte_ranges}, \
     {"cluster", "test_entity_labels_retain_exact_values_and_revision_views", test_entity_labels_retain_exact_values_and_revision_views}, \
     {"cluster", "test_node_preview_retains_committed_facts", test_node_preview_retains_committed_facts}, \
+    {"cluster", "test_state_memory_is_the_state_line_of_the_node_that_holds_it", test_state_memory_is_the_state_line_of_the_node_that_holds_it}, \
     {"cluster", "test_drop_report_says_what_the_dropped_entity_discarded", test_drop_report_says_what_the_dropped_entity_discarded}, \
     {"cluster", "test_decimal_columns_carry_their_digits_through_a_producer", test_decimal_columns_carry_their_digits_through_a_producer}, \
     {"cluster", "test_stop_report_says_how_the_stop_ended_and_what_it_cut", test_stop_report_says_how_the_stop_ended_and_what_it_cut}, \
@@ -2779,6 +2885,7 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     {"cluster", "test_b1_an_upload_completes_again_under_its_identity_and_refuses_another_archive", test_b1_an_upload_completes_again_under_its_identity_and_refuses_another_archive}, \
     {"cluster", "test_b11_read_the_attached_clock_before_ticks_and_project_it", test_b11_read_the_attached_clock_before_ticks_and_project_it}, \
     {"cluster", "test_b17_runtime_notices_report_the_class_and_node_of_a_junction_error", test_b17_runtime_notices_report_the_class_and_node_of_a_junction_error}, \
+    {"cluster", "test_b17_a_record_too_large_for_its_destination_is_a_destination_limit_notice", test_b17_a_record_too_large_for_its_destination_is_a_destination_limit_notice}, \
     {"cluster", "test_b12_exact_fields_and_typed_open_refusals", test_b12_exact_fields_and_typed_open_refusals}, \
     {"cluster", "test_b13_builders_copy_every_level_and_batches_keep_their_owners", test_b13_builders_copy_every_level_and_batches_keep_their_owners}, \
     {"cluster", "test_b14_take_or_release_each_submission_and_read_its_outcome_class", test_b14_take_or_release_each_submission_and_read_its_outcome_class}, \

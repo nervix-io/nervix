@@ -53,6 +53,11 @@ tier = "cluster"
 
 [[test]]
 host = "python"
+identity = "cluster/test_inspection.py::test_state_memory_is_the_state_line_of_the_node_that_holds_it"
+tier = "cluster"
+
+[[test]]
+host = "python"
 identity = "cluster/test_inspection.py::test_held_rows_name_the_columns_of_their_ordering_key"
 tier = "cluster"
 
@@ -72,8 +77,18 @@ identity = "RubySuite::InspectionTest#test_node_preview_retains_committed_facts"
 tier = "cluster"
 
 [[test]]
+host = "ruby"
+identity = "RubySuite::InspectionTest#test_state_memory_is_the_state_line_of_the_node_that_holds_it"
+tier = "cluster"
+
+[[test]]
 host = "java"
 identity = "io.nervix.client.suite.InspectionTests#nodePreviewRetainsCommittedFacts"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.InspectionTests#stateMemoryIsTheStateLineOfTheNodeThatHoldsIt"
 tier = "cluster"
 
 [[test]]
@@ -82,8 +97,18 @@ identity = "test_node_preview_retains_committed_facts"
 tier = "cluster"
 
 [[test]]
+host = "c"
+identity = "test_state_memory_is_the_state_line_of_the_node_that_holds_it"
+tier = "cluster"
+
+[[test]]
 host = "cpp"
 identity = "test_node_preview_retains_committed_facts"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_state_memory_is_the_state_line_of_the_node_that_holds_it"
 tier = "cluster"
 
 [[test]]
@@ -304,6 +329,11 @@ tier = "cluster"
 [[test]]
 host = "python"
 identity = "cluster/test_notices.py::test_a_failed_row_reaches_the_session_as_a_runtime_notice_with_its_class_and_node"
+tier = "cluster"
+
+[[test]]
+host = "python"
+identity = "cluster/test_notices.py::test_a_record_too_large_for_its_destination_is_a_destination_limit_notice"
 tier = "cluster"
 
 [[test]]
@@ -703,6 +733,11 @@ tier = "cluster"
 
 [[test]]
 host = "java"
+identity = "io.nervix.client.suite.NoticeTests#aRecordTooLargeForItsDestinationIsADestinationLimitNotice"
+tier = "cluster"
+
+[[test]]
+host = "java"
 identity = "io.nervix.client.suite.NoticeTests#noticeWaitsEndAtTheirDeadlineOrCancellation"
 tier = "cluster"
 
@@ -928,6 +963,11 @@ tier = "cluster"
 
 [[test]]
 host = "ruby"
+identity = "RubySuite::NoticesTest#test_a_record_too_large_for_its_destination_is_a_destination_limit_notice"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
 identity = "RubySuite::NoticesTest#test_notice_waits_end_at_their_deadline_or_from_another_thread"
 tier = "cluster"
 
@@ -1075,6 +1115,11 @@ tier = "cluster"
 
 [[test]]
 host = "c"
+identity = "test_b17_a_record_too_large_for_its_destination_is_a_destination_limit_notice"
+tier = "cluster"
+
+[[test]]
+host = "c"
 identity = "test_b12_exact_fields_and_typed_open_refusals"
 tier = "cluster"
 
@@ -1213,6 +1258,11 @@ tier = "cluster"
 [[test]]
 host = "cpp"
 identity = "test_b17_runtime_notices_report_the_class_and_node_of_a_junction_error"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_b17_a_record_too_large_for_its_destination_is_a_destination_limit_notice"
 tier = "cluster"
 
 [[test]]

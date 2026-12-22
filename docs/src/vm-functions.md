@@ -135,11 +135,14 @@ Window routes have their own lowering in `window.rs`, described under
 
 `SemanticScopePolicy` decides what a bare read or write means. A scope the route kind does not
 expose is a typed `FrontendError`, never a fabricated name that later fails name resolution.
-Lowering settles each conversion's type, and the result type of each `SUM`, `AVG`, `sum` and
-`mean`, from its written argument or the declared assignment field. The whole result of each
-conditional arm shares the assignment's type context. Conditions,
-operands and arguments receive no assignment type. Window routes and inspection use the same rule
-with the output schema captured for that graph. Lowering also translates these surface forms.
+Lowering settles the type of each conversion and of each `JSON_VALUE` or `TRY_JSON_VALUE` read,
+and the result type of each `SUM`, `AVG`, `sum` and `mean`, from its written argument or the
+declared assignment field. A read takes the field's type through the schema type its Arrow type
+represents, the vocabulary's one inverse of `ParseAsType::arrow_data_type`, so a field the read
+cannot fill, such as a `DATETIME` one, is refused exactly as the same written type is. The whole
+result of each conditional arm shares the assignment's type context. Conditions, operands and
+arguments receive no assignment type. Window routes and inspection use the same rule with the
+output schema captured for that graph. Lowering also translates these surface forms.
 
 | Surface form | Lowered to |
 | --- | --- |
@@ -1138,8 +1141,10 @@ The reference owns each family's contract. These notes describe its implementati
   - `CASE`, `IF`, `coalesce`, `nullif`, `greatest`, `least`, `clamp` and the list functions of any
     element type take one exact decimal type, whose unscaled integers order as its numbers do.
   - The compiler refuses everything else: arithmetic, conversions to and from every type, a
-    `JSON_VALUE` target, and every numeric function, aggregate and sketch. Arrow counts a decimal as
-    a number, so each of those rules decides it by name before it asks `DataType::is_numeric`.
+    `JSON_VALUE` or `TRY_JSON_VALUE` read of one, whether its type argument writes the type or the
+    field it fills declares it, and every numeric function, aggregate and sketch. Arrow counts a
+    decimal as a number, so each of those rules decides it by name before it asks
+    `DataType::is_numeric`.
 - **Strings.**
   - `length`, `bit_length`, `octet_length`, and `trim` read or copy contiguous slices.
   - `LIKE` and `ILIKE` are Arrow kernels behind a pattern-length bound.

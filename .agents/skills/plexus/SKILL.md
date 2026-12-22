@@ -720,13 +720,14 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     a duration only through `to_duration`, each with a full unit name (`'second'`), and a result
     outside its type fails the message;
   - write `NOT (a > b)` to negate a comparison and `CAST::<I8>(-128)` to convert a negative value;
-  - `CAST` changes a type and `PARSE` reads text. Their `TRY_` forms yield null on conversion
-    failure. Omit `::<TYPE>` only for the full value or conditional result of a declared assignment.
-    Both are strict: a value converts only when nothing is lost, so round a fraction with
-    `floor`, `ceil`, `trunc` or `round` before casting it to an integer, cast only `0` or `1` to
-    `BOOL`, and expect a float out of range, untrimmed text and `t`/`yes` booleans to fail. The error
-    shows the value unless the operand reads a sensitive field.
-    See [Conversions](../../../docs/src/filter-map-functions.md#conversions);
+  - `CAST` changes a type, `PARSE` reads text, and `JSON_VALUE` reads one value of a JSON document.
+    Their `TRY_` forms yield null on failure. Omit `::<TYPE>` on any of them only for the full value
+    or conditional result of a declared assignment. `CAST` and `PARSE` are strict: a value converts
+    only when nothing is lost, so round a fraction with `floor`, `ceil`, `trunc` or `round` before
+    casting it to an integer, cast only `0` or `1` to `BOOL`, and expect a float out of range,
+    untrimmed text and `t`/`yes` booleans to fail. The error shows the value unless the operand reads
+    a sensitive field. See [Conversions](../../../docs/src/filter-map-functions.md#conversions) and
+    [JSON Documents](../../../docs/src/filter-map-functions.md#json-documents);
   - `SUM`, `AVG`, `sum`, and `mean` return the type of the field they fill, or the type written
     after the name in a filter, an operand, or an argument (`SUM::<I64>(input.small) > 1000`). A
     sum of integers returns any integer type, a sum of floats and an average `F32` or `F64`; any

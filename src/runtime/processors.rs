@@ -1664,12 +1664,12 @@ mod tests {
                 Expression::JsonValue {
                     document: Box::new(input_field(document)),
                     path: path.clone(),
-                    target: ParseAsType::F32,
+                    target: None,
                 },
                 Expression::TryJsonValue {
                     document: Box::new(input_field(document)),
                     path: path.clone(),
-                    target: ParseAsType::F32,
+                    target: Some(ParseAsType::F32),
                 },
                 Expression::JsonExists {
                     document: Box::new(input_field(document)),

@@ -5686,7 +5686,11 @@ scheduled, so a capped hint reads shorter there.
   ends that exact lifetime before withdrawing it, so a retained route cannot attach to a replacement
   ingestor. A request already holding an intake may finish. Configured routes without a live intake
   reject with HTTP 503, and after signaling an established WebSocket closes with 1013 on its next
-  refused payload.
+  refused payload. A lifetime that ends inside its ingestor's quiesce, as the rebuild of a paused
+  domain ends it, leaves a stand-in that admits only into that quiesce: a request on the route, or
+  one still holding the ended intake, follows `ON QUIESCE`, and the ingestor's next lifetime delivers
+  what the quiesce kept. Once the quiesce has ended, an HTTP request the stand-in takes waits there
+  for that next lifetime, and an established WebSocket closes with 1013 on its next payload.
   Domain teardown removes only that domain's definitions and ends its bound lifetimes, preserving
   other domains publishing the same host and path. The host continues to own quiesce, buffering,
   decoding, routing, flush cadence, and error reporting.
@@ -6014,6 +6018,8 @@ the typed cause and rendering only non-sensitive configuration or transport deta
 
 Client template compilation and rendering keep the template engine's typed error beneath
 `ClientConfigError`; the resource resolver adds `RuntimeResourceError` above that same report.
+A TLS file the node cannot read keeps the filesystem's error the same way, beneath
+`ClientConfigError::ReadTlsFile`, which names the file.
 NATS subject subscription, flush and connection failures likewise keep the actual driver error
 as a context, with the ingestor operation above it. Printable attachments do not replace these
 causes. An unadmitted ingest batch, a closed channel and a refused permit are ownership or

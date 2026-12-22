@@ -212,6 +212,13 @@ Pointer/length accessors preserve empty values and embedded NUL bytes. No bindin
 typed result from the display message. The registered host suites exercise exact values, staged
 inspection and revert, and views retained after their outcome is released.
 
+`Outcome::node_inspection()` supplies an independently retained `NodeInspection` for `SHOW NODES`:
+the node names in order and the lossless JSON of the verified envelope, the one projection of a
+node's held memory. Each held-memory line names its holder there by its schema name, such as
+`"State"`. No binding derives a figure from the display message. The registered host suites hold every
+node's `State` line to the figure the text of the same reply shows, after a materialized relay keeps
+a row.
+
 `Outcome::drop_report()` and `Outcome::stop_report()` supply independently retained views of the
 typed reports a `DROP` and a `STOP` return beside their text. Every native binding exposes the same
 facts: each dropped entity with its kind, its name and a full-width count per discarded kind, and the

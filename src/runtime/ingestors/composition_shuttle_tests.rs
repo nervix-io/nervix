@@ -102,14 +102,18 @@ impl IngestorInstance for FakeRequestConnector {
 }
 
 async fn codec_request(runtime: &Runtime, binding: &EndpointIngestBinding) -> AckOutcome {
-    let intake = &binding.intake;
+    let graph = binding
+        .graph
+        .as_ref()
+        .assured("a running endpoint ingestor binds the intake of its graph");
+    let intake = &graph.intake;
     let payload = payload(1);
     let body_size = NoIngestMetadata(payload.len());
     let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &body_size);
     let (root, completion) = intake.context.handles.tracked_root();
     let mut collector = intake.collector(runtime, intake.context.output_routes.metadata.clone(), 1);
     let mut decoding = BatchDecoding::new(
-        &binding.codec,
+        &graph.codec,
         [BatchPayload::Lent(&payload)],
         64,
         RefusedPayloadBytes::Discard,
@@ -180,7 +184,13 @@ fn shuttle_each_request_gets_its_own_acknowledgement_through_the_shared_intake()
             });
             let client = nervix_primitives::task::spawn({
                 let runtime = node.runtime.clone();
-                async move { batch_request(&runtime, &binding.intake).await }
+                async move {
+                    let graph = binding
+                        .graph
+                        .as_ref()
+                        .assured("a running endpoint ingestor binds the intake of its graph");
+                    batch_request(&runtime, &graph.intake).await
+                }
             });
             let mut rows = Vec::new();
             for _ in 0..2 {
