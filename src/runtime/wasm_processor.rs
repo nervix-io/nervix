@@ -1116,6 +1116,7 @@ mod tests {
 
     fn placement() -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("events").expect("valid domain"),
             state: RuntimeState::WasmProcessor {
                 schema: SchemaFingerprint::from_digest([7; 32]),

@@ -5,7 +5,9 @@ use std::{
     pin::pin,
 };
 
-use nervix_models::{ClusterNodeIncarnation, ClusterNodeName};
+use nervix_models::{
+    CheckpointLineage, CheckpointRevision, ClusterNodeIncarnation, ClusterNodeName,
+};
 use nervix_primitives::sync::{
     Arc, Notify,
     blocking::{Mutex, MutexGuard},
@@ -55,6 +57,7 @@ struct Shared {
 
 #[derive(Debug, Default)]
 struct ReplicationState {
+    lineage: Option<CheckpointLineage>,
     progress: ReplicaProgress,
     announcement: Announcement,
     /// The newest revision the owner offered, which a replica that says it can take offers again
@@ -155,6 +158,7 @@ impl ReplicationState {
         self.announcement = Announcement::Offering { revision };
         Some(Announcer {
             shared: shared.clone(),
+            lineage: self.lineage,
             finished: false,
         })
     }
@@ -168,6 +172,36 @@ impl CheckpointReplication {
                 progressed: Notify::new(),
                 announced: Notify::new(),
             }),
+        }
+    }
+
+    /// A changed committed owner history has no progress or outstanding offers in common with
+    /// the preceding one, even if its first local revision is smaller.
+    pub fn set_lineage(&self, lineage: CheckpointLineage) {
+        let mut state = self.shared.state();
+        if state.lineage == Some(lineage) {
+            return;
+        }
+        *state = ReplicationState {
+            lineage: Some(lineage),
+            ..ReplicationState::default()
+        };
+        drop(state);
+        self.shared.progressed.notify_waiters();
+        self.shared.announced.notify_one();
+    }
+
+    /// Accept a replica report only for the history this owner currently publishes. The line
+    /// check and progress update share one guard, so a late report cannot cross a line reset.
+    pub fn record_in_line(&self, replica: &ClusterNodeName, revision: CheckpointRevision) {
+        let mut state = self.shared.state();
+        if state.lineage != Some(revision.lineage) {
+            return;
+        }
+        let raised = state.progress.record(replica, revision.lsm);
+        drop(state);
+        if raised {
+            self.shared.progressed.notify_waiters();
         }
     }
 
@@ -435,6 +469,7 @@ impl Drop for CheckpointReplication {
 #[derive(Debug)]
 pub struct Announcer {
     shared: Arc<Shared>,
+    lineage: Option<CheckpointLineage>,
     finished: bool,
 }
 
@@ -453,6 +488,11 @@ pub enum AnnouncerStep {
 }
 
 impl Announcer {
+    /// The committed history this announcer was created to offer.
+    pub fn lineage(&self) -> Option<CheckpointLineage> {
+        self.lineage
+    }
+
     /// The next step while `replicas` are the placement's replicas.
     ///
     /// Each step offers the revision only to the replicas it was not offered to yet, and records
@@ -462,6 +502,10 @@ impl Announcer {
     /// announcement ended and starts another announcer, so no offer is left without one.
     pub fn next(&mut self, replicas: &BTreeSet<ClusterNodeName>) -> AnnouncerStep {
         let mut state = self.shared.state();
+        if state.lineage != self.lineage {
+            self.finished = true;
+            return AnnouncerStep::Finished;
+        }
         let Announcement::Offering { revision } = state.announcement else {
             // The replicated state is gone. Only this announcer hands the announcement back to
             // idle, and it finishes when it does.
@@ -492,7 +536,9 @@ impl Drop for Announcer {
             return;
         }
         let mut state = self.shared.state();
-        if let Announcement::Offering { .. } = state.announcement {
+        if state.lineage == self.lineage
+            && let Announcement::Offering { .. } = state.announcement
+        {
             state.announcement = Announcement::Idle;
         }
     }

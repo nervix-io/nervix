@@ -126,6 +126,21 @@ pub(in crate::application) fn requires_leader(statement: &Statement) -> bool {
     )
 }
 
+/// Whether a statement this node answers itself reads graph definitions or domains, and so waits
+/// until this node has caught up with a majority and published the registry view of that revision.
+/// The cluster diagnostics describe this node's own recovery, and answer at once.
+pub(in crate::application) fn waits_for_admitted_view(statement: &Statement) -> bool {
+    !requires_leader(statement)
+        && !matches!(
+            statement,
+            Statement::ShowClusterStatus(_)
+                | Statement::ShowNodes(_)
+                | Statement::DescribeCluster(_)
+                | Statement::DescribeLicense(_)
+                | Statement::ShowTransactions(_)
+        )
+}
+
 pub(in crate::application) fn is_persistent_statement(statement: &Statement) -> bool {
     statement.is_model_mutation()
         || matches!(

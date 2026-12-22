@@ -27,11 +27,10 @@ work; changing the interval changes their retry pace, not the work of healthy co
 
 The leader's maintenance, archive retention and restore staging maintenance have no polling rate
 either: each runs when what it reads changes and at the exact instant something it keeps becomes
-due. A failed registry synchronization after a leadership change is retried on
-`--control-plane-leadership-sync-retry`, 250 milliseconds by default. A restore staging round that
-finds no room for its working set in the `bulk` memory class is skipped and retried on
-`--control-plane-restore-staging-memory-retry-interval`, one second by default; a larger `bulk`
-class makes such skips rarer, and the interval changes only how soon a skipped round runs again.
+due. A restore staging round that finds no room for its working set in the `bulk` memory class is
+skipped and retried on `--control-plane-restore-staging-memory-retry-interval`, one second by
+default; a larger `bulk` class makes such skips rarer, and the interval changes only how soon a
+skipped round runs again.
 
 ## The Two Inputs
 

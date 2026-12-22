@@ -213,6 +213,7 @@ fn running_state() -> InferencerStatePlan {
 /// An unpublished, unreplicated publication for one unparametrized test inferencer.
 fn publication() -> Arc<ReplicatedInferencerState> {
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: nervix_models::DomainName::parse("inference").assured("a valid domain"),
         state: RuntimeState::Inferencer {
             schema: nervix_models::SchemaFingerprint::from_digest([7; 32]),

@@ -205,6 +205,14 @@ impl DomainSchedule {
         self
     }
 
+    /// The Models this schedule commits, one for each of its nodes.
+    pub fn models(&self) -> crate::ModelIndex {
+        self.nodes
+            .values()
+            .map(|node| node.config.as_ref().clone())
+            .collect()
+    }
+
     /// Installs the source observations and shared grouping this schedule commits.
     #[must_use]
     pub fn with_partition_topology(mut self, topology: crate::PartitionTopology) -> Self {

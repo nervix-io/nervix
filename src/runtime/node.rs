@@ -193,6 +193,9 @@ pub(in crate::runtime) struct RuntimeInner {
     pub(in crate::runtime) active_domain_alters: entity_gate::DomainAlterations,
     pub(in crate::runtime) state_identities:
         DashMap<DomainNodeUnitRef, SharedStateAssignment, RandomState>,
+    /// Checkpoint histories projected from one admitted Raft state before schedule installation.
+    pub(in crate::runtime) checkpoint_lineages:
+        DashMap<DomainNodeUnitRef, super::CheckpointLineageHandle, RandomState>,
     /// Immutable routes retain the state installed for each replication relationship. Frames and
     /// announcers share those handles with the executing tasks until cold teardown retires them.
     pub(in crate::runtime) state_replication_routing:

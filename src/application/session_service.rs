@@ -75,12 +75,7 @@ use super::{
     tls::HttpsListenerCertificates,
     transaction::{SessionTransactionBindingError, TransactionRecovery},
 };
-use crate::{
-    cluster,
-    registry::{Registry, RegistryError},
-    resource::ResourceStore,
-    runtime::Runtime,
-};
+use crate::{cluster, registry::RegistryError, resource::ResourceStore, runtime::Runtime};
 
 mod runtime_application;
 mod state_table_completion;
@@ -205,8 +200,6 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) consensus: Proposer,
     /// Membership changes requested by authenticated cluster commands.
     pub(in crate::application) consensus_administrator: Administrator,
-    /// Also held by the application and by the registry reconciliation tasks it spawns.
-    pub(in crate::application) registry: Arc<Registry>,
     /// Also held by the application startup that opened it, and published by the runtime.
     pub(in crate::application) resource_store: StdArc<ResourceStore>,
     /// Also held by the HTTPS server, which reads the current certificate on every accept, and by
@@ -360,7 +353,6 @@ pub(in crate::application) fn create_registry_error_response(
             }
         }
         RegistryError::NotFound { .. }
-        | RegistryError::StoredModelKindMismatch { .. }
         | RegistryError::DeleteInUse { .. }
         | RegistryError::InvalidModel { .. } => {
             failed_at(format!("{err}"), find_identifier_span(query, model_id))
@@ -1486,17 +1478,12 @@ impl SessionServiceImpl {
                 )
             })
             .map_err(|_| ChoiceStatus::StaleContext)?;
-        let models = self
-            .inner
-            .registry
-            .resulting_models(domain, &queued.models)
-            .inspect_err(|error| {
-                nervix_recovery::Reported::reported(
-                    Err::<(), _>(error),
-                    "resolve configured choices",
-                )
-            })
-            .map_err(|_| ChoiceStatus::LookupFailed)?;
+        // A node that has not installed an admitted revision yet has no Models to offer choices
+        // from, and says so rather than wait inside an interactive lookup.
+        let Some(view) = self.inner.runtime_admission.registry_view() else {
+            return Err(ChoiceStatus::LookupFailed);
+        };
+        let models = view.resulting_models(domain, &queued.models);
         let resources = self.inner.consensus.current_resources().await;
         let staged_resources = queued.resource_suggestions("");
         let resolved = ConfiguredChoices::new(domain.clone(), models, resources, staged_resources)
@@ -1564,13 +1551,13 @@ impl SessionServiceImpl {
             }
             let models = if selected_exists {
                 match domain.as_ref() {
-                    Some(selected) => match self
-                        .inner
-                        .registry
-                        .resulting_models(selected, &queued.models)
-                    {
-                        Ok(models) => models.into_iter().collect::<ModelIndex<_>>(),
-                        Err(_) => {
+                    // Without an admitted revision there are no Models to complete from yet.
+                    Some(selected) => match self.inner.runtime_admission.registry_view() {
+                        Some(view) => view
+                            .resulting_models(selected, &queued.models)
+                            .into_iter()
+                            .collect::<ModelIndex<_>>(),
+                        None => {
                             return SuggestOutcome {
                                 status: SuggestionStatus::LookupFailed,
                                 continuation: None,
