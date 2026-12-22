@@ -527,7 +527,8 @@ impl StateReplicationRouting {
         if !assignment.names(placement) || !assignment.assigned_to(local) {
             return None;
         }
-        let state = match published.routes.get(placement) {
+        let route = published.routes.get(placement);
+        let state = match route {
             Some(route) => Some(route.current_state()?),
             None => None,
         };
@@ -535,10 +536,18 @@ impl StateReplicationRouting {
             owners.primary.as_ref() == Some(local)
                 || (owners.primary.is_none() && owners.executors.contains(local))
         });
-        let placement = placement.clone();
-        placement
-            .checkpoint_lineage
-            .store(assignment.checkpoint_lineage);
+        let mut placement = placement.clone();
+        // A local request may share the live owner's history handle. Describe the actual live
+        // history when it has one, and give the request its own handle so an older assignment
+        // cannot relabel the owner's state while a schedule is being installed.
+        let lineage = if owner {
+            route.map_or(assignment.checkpoint_lineage, |route| {
+                route.placement.checkpoint_lineage.current()
+            })
+        } else {
+            assignment.checkpoint_lineage
+        };
+        placement.checkpoint_lineage = lineage.into();
         Some(StateReplicationRequest {
             placement,
             state,

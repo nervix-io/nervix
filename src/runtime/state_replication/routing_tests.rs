@@ -305,6 +305,48 @@ pub(super) fn install(
 }
 
 #[test]
+fn an_assigned_request_cannot_relabel_the_live_owners_checkpoint_history() {
+    let routes = StateReplicationRouting::default();
+    let placement = placed(0, 0, 1);
+    let owner_history = nervix_models::CheckpointLineage::new(77);
+    let requested_history = nervix_models::CheckpointLineage::new(66);
+    placement.checkpoint_lineage.store(owner_history);
+    let mut assignment = (*assigned(1)).clone();
+    assignment.checkpoint_lineage = requested_history;
+    let slot = Arc::new(ArcSwapOption::from(Some(StdArc::new(assignment))));
+    routes.register_unit_assignment(&placement.unit_ref(), &slot);
+    let request = routes
+        .assigned_request(&placement, &named("node-1"))
+        .expect("an assigned owner can read its stored copy without a live route");
+    assert_eq!(
+        request.placement.checkpoint_lineage.current(),
+        requested_history
+    );
+    assert_eq!(placement.checkpoint_lineage.current(), owner_history);
+
+    install(&routes, &slot, &placement);
+    let request = routes
+        .assigned_request(&placement, &named("node-1"))
+        .expect("the live owner can answer during assignment installation");
+    assert_eq!(
+        request.placement.checkpoint_lineage.current(),
+        owner_history
+    );
+    assert_eq!(placement.checkpoint_lineage.current(), owner_history);
+
+    let mut current = (*assigned(1)).clone();
+    current.checkpoint_lineage = owner_history;
+    slot.store(Some(StdArc::new(current)));
+    let request = routes
+        .assigned_request(&placement, &named("node-1"))
+        .expect("the owner serves the copy once its assignment catches up");
+    assert_eq!(
+        request.placement.checkpoint_lineage.current(),
+        owner_history
+    );
+}
+
+#[test]
 fn retained_routes_end_before_replacement_and_never_attach_to_the_successor() {
     let routes = StateReplicationRouting::default();
     let placement = placed(0, 0, 1);
