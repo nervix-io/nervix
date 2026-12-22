@@ -497,12 +497,11 @@ fn a_decimal_takes_comparisons_only() {
 
 #[test]
 fn json_value_reads_no_decimal() {
-    // A read refuses a DECIMAL whether its type argument writes one or the field it fills is one.
+    // A program takes a read's type from its type argument; the frontend's table of unreadable
+    // types holds a read that takes the type of the decimal field it fills to the same refusal.
     for source in [
         "SET result = JSON_VALUE::<DECIMAL<10, 2>>(input.text, '$.price')",
         "SET result = TRY_JSON_VALUE::<DECIMAL<10, 2>>(input.text, '$.price')",
-        "SET result = JSON_VALUE(input.text, '$.price')",
-        "SET result = TRY_JSON_VALUE(input.text, '$.price')",
     ] {
         let message = refusal(source, price());
         assert!(
