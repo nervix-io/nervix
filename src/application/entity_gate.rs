@@ -49,7 +49,10 @@ use super::{
     transaction::{QuiescenceAttempt, TransactionStepImpactRecorder},
 };
 use crate::{
-    registry::{EntityHoldDrain, EntityHoldOrder, EntityHoldPhase, RecordCarriers},
+    registry::{
+        EntityGateEngagementOrder, EntityHoldDrain, EntityHoldOrder, EntityHoldPhase,
+        RecordCarriers,
+    },
     runtime::{DomainDrainStatus, EntityDrainStatus, EntityGateLease, HeldEntityDrain},
 };
 
@@ -349,7 +352,7 @@ pub(in crate::application) enum EntityGateParticipants<'a> {
 }
 
 /// What one cluster-wide entity gate holds: the relays and entities of a domain it fences, why,
-/// which nodes it asks to hold them, and where the records it waits for can be.
+/// which nodes it asks to hold them and in which order, and where the records it waits for can be.
 #[derive(Clone, Copy)]
 pub(in crate::application) struct ClusterEntityGateScope<'a> {
     pub(in crate::application) domain: &'a DomainName,
@@ -360,6 +363,9 @@ pub(in crate::application) struct ClusterEntityGateScope<'a> {
     /// Where the records of the ingestors the gate holds can wait to be finished. These nodes are
     /// asked to deliver them for as long as a participant waits for their acknowledgements.
     pub(in crate::application) carriers: &'a RecordCarriers,
+    /// The order in which the gate engages the nodes that hold it: a node that hands batches to the
+    /// owner of a relay the gate closes goes before that owner.
+    pub(in crate::application) engagement_order: &'a EntityGateEngagementOrder,
 }
 
 /// What one phase of a hold, an alteration's or a planned move's, engages of the subgraph pause
@@ -1193,7 +1199,8 @@ impl SessionServiceImpl {
         nodes
     }
 
-    /// Engages one gate over the whole of `scope` at once, on every node that takes part.
+    /// Engages one gate over the whole of `scope` on every node that takes part, one node after
+    /// another in the scope's engagement order.
     pub(in crate::application) async fn engage_cluster_entity_gates(
         &self,
         scope: ClusterEntityGateScope<'_>,
@@ -1210,8 +1217,9 @@ impl SessionServiceImpl {
             purpose,
             participants,
             carriers,
+            engagement_order,
         } = scope;
-        let nodes = self.entity_gate_nodes(participants).await;
+        let nodes = engagement_order.arrange(&self.entity_gate_nodes(participants).await, relays);
         let coordination = self
             .inner
             .interconnect
@@ -2058,6 +2066,7 @@ mod tests {
                     purpose: EntityGatePurpose::OwnershipHandoff,
                     participants: EntityGateParticipants::AvailableAmong(&elsewhere),
                     carriers: &RecordCarriers::default(),
+                    engagement_order: &EntityGateEngagementOrder::default(),
                 },
                 deadline,
                 None,
@@ -2084,6 +2093,7 @@ mod tests {
                         &coordinator_and_elsewhere,
                     ),
                     carriers: &RecordCarriers::default(),
+                    engagement_order: &EntityGateEngagementOrder::default(),
                 },
                 deadline,
                 None,
@@ -2137,6 +2147,7 @@ mod tests {
                     purpose: EntityGatePurpose::OwnershipHandoff,
                     participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
                     carriers: &RecordCarriers::default(),
+                    engagement_order: &EntityGateEngagementOrder::default(),
                 },
                 deadline,
                 None,
@@ -2208,6 +2219,7 @@ mod tests {
                     purpose: EntityGatePurpose::OwnershipHandoff,
                     participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
                     carriers: &RecordCarriers::default(),
+                    engagement_order: &EntityGateEngagementOrder::default(),
                 },
                 deadline,
                 None,
@@ -2385,6 +2397,7 @@ mod tests {
                     purpose: EntityGatePurpose::ModelAlteration,
                     participants: EntityGateParticipants::AvailableAmong(&only_the_coordinator),
                     carriers: &RecordCarriers::default(),
+                    engagement_order: &EntityGateEngagementOrder::default(),
                 },
                 &order,
                 deadline,

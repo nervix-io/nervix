@@ -81,7 +81,7 @@ pub(crate) use domain_activation_plan::{
     DomainActivationPlan, PlannedCodec, PlannedCodecWireFormat, PlannedSignalingProtocol,
 };
 pub(crate) use entity_gate::{
-    EntityGatePlan, entity_pause_relays_for_schedule, gate_boundary,
+    EntityGateEngagementOrder, EntityGatePlan, entity_pause_relays_for_schedule, gate_boundary,
     ownership_handoff_gate_participants, ownership_handoff_relays, scheduled_impact_coverage,
 };
 pub(crate) use entity_hold_order::{EntityHoldDrain, EntityHoldOrder, EntityHoldPhase};
