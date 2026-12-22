@@ -47,7 +47,7 @@ use aws_sdk_sqs::{
     error::ProvideErrorMetadata,
     types::{MessageAttributeValue, SendMessageBatchRequestEntry},
 };
-pub use connection::{EmptyCaFile, InvalidSqsClientKey};
+pub use connection::InvalidSqsClientKey;
 use connection::{FailedRequest, SqsClientConfig, SqsRequest, SqsServiceClient};
 use error_stack::{Report, ResultExt as _};
 pub use ingestor::{

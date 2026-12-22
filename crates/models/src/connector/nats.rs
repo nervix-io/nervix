@@ -64,7 +64,8 @@ pub const NATS_MAX_PULL_BYTES_KEY: &str = "max_pull_bytes";
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
     use crate::{
         ClientConfigBlock, ClientConfigEntity, ClientConfigFile as F, ClientConfigKey as K,
-        ClientConfigReaders, ClientConfigSchema, ClientConfigValue as V, IngestorEntityKind,
+        ClientConfigReaders, ClientConfigSchema, ClientConfigValue as V, EmitterEntityKind,
+        IngestorEntityKind,
     };
     ClientConfigSchema::new(
         &[
@@ -78,7 +79,19 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
                 )]),
             ),
             K::optional("nkey_seed", V::String).secret(),
-            K::TIMEOUT,
+            // A SUBJECT ingestor has no wait this limit ends, and a STREAM emitter's answers end at
+            // its statement's `ACK TIMEOUT`, so neither may use a client that sets it.
+            K::TIMEOUT.in_block(
+                ClientConfigBlock::Global,
+                ClientConfigReaders::Only(&[
+                    ClientConfigEntity::Ingestor(IngestorEntityKind::Nats(
+                        NatsIngestorEntity::Stream,
+                    )),
+                    ClientConfigEntity::Emitter(EmitterEntityKind::Nats(
+                        NatsEmitterEntity::Subject,
+                    )),
+                ]),
+            ),
             K::TLS_CA,
             K::TLS_CERT,
             K::TLS_KEY,

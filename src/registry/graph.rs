@@ -1109,6 +1109,7 @@ fn parse_as_to_dataflow_label(ty: &ParseAsType) -> String {
         ParseAsType::Bytes => "BYTES".to_string(),
         ParseAsType::Datetime => "DATETIME".to_string(),
         ParseAsType::Duration => "DURATION".to_string(),
+        ParseAsType::Decimal(decimal) => decimal.to_string(),
         ParseAsType::F32 => "F32".to_string(),
         ParseAsType::F64 => "F64".to_string(),
         ParseAsType::Array { element, len } => {
