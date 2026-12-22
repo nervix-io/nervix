@@ -221,8 +221,6 @@ start_server() {
     local suites="$2"
     local groups="$3"
     local log="${tmp_dir}/server-${name}.log"
-    # The server starts in the background, so the loop below can read its log before the server's
-    # shell opened it. The log exists from here on, and an empty one is read again.
     : >"${log}"
     # -www answers from the server itself; without it s_server ends a connection when its closed
     # standard input does, before the handshake can complete or fail.

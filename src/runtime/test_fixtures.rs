@@ -360,6 +360,7 @@ pub(super) fn branch_lifecycle_snapshot(
         });
     }
     PersistedRuntimeStateEntry {
+        lineage: nervix_models::CheckpointLineage::new(0),
         lsm,
         payload: encode_branch_lru_snapshot(&entries)
             .expect("a current branch lifecycle checkpoint encodes"),
@@ -614,6 +615,7 @@ pub(super) fn publish_state_identity(
     runtime.publish_state_assignment(
         nervix_models::DomainNodeRef::node_in(domain.clone(), kind, identifier.into()),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: super::ScheduledStateIdentity {
                 inferencer_model: None,
                 schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
