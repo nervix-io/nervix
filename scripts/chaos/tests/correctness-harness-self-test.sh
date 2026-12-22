@@ -267,6 +267,24 @@ jq -e '.symptoms == [] and .error_events.count == 0 and .error_events.expected_c
     "${tmp_dir}/strict.json" >/dev/null || fail 'an expected error event was not counted apart'
 expect_symptom 'an event no expected text names still fails' error-events '.count == 1' \
     "${tmp_dir}/output-exact.ndjson" "${noisy[@]}" --expected-error-event "processor branch 'other' stopped"
+# A badly damaged run reports more error events, and loses more records, than one argument of a
+# process can hold, 128 KiB on Linux. The verdict still names them.
+for host in nervix-1 nervix-2; do
+    {
+        cat "${tmp_dir}/quiet-${host}.log"
+        seq -f '500 [events] runtime ERROR: processor branch %g stopped and answered none of the records it held' 2000
+    } >"${tmp_dir}/flood-${host}.log"
+done
+mapfile -t flood < <(events_inputs flood)
+expect_symptom 'thousands of error events fail' error-events '.count == 4000 and (.distinct | length) == 2000' \
+    "${tmp_dir}/output-exact.ndjson" "${flood[@]}"
+jq -nc 'range(4000) | {event_id: "run-of-many-records-\(.)-lost", branch_name: "alpha", sequence: ., content: "payload"}' \
+    >"${tmp_dir}/accepted-many.ndjson"
+: >"${tmp_dir}/output-none.ndjson"
+expect_status 'thousands of lost records fail' 1 "${strict}" --output "${tmp_dir}/output-none.ndjson" \
+    --result "${tmp_dir}/strict.json" --source "many=${tmp_dir}/accepted-many.ndjson"
+jq -e '.symptoms == [{name: "missing-records", sources: [{source: "many", count: 4000}]}]' "${tmp_dir}/strict.json" \
+    >/dev/null || fail 'thousands of lost records were not named'
 printf '400 observer: the notice follow ended\n' >>"${tmp_dir}/quiet-nervix-2.log"
 expect_status 'a quiet window with a gap cannot be judged' 2 strict_verdict "${tmp_dir}/output-exact.ndjson" "${quiet[@]}"
 printf '400 observer: the notice follow ended\n' >>"${tmp_dir}/events-nervix-2.log"
