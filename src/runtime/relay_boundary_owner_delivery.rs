@@ -28,7 +28,7 @@
 )]
 
 use super::*;
-use crate::runtime::remote_dispatch::RemoteDispatchError;
+use crate::runtime::{relay_channel::RelayDispatchPermit, remote_dispatch::RemoteDispatchError};
 
 /// How a delivery of a batch to the owner of its relay unit on another node ended.
 #[derive(Debug)]
@@ -60,7 +60,84 @@ enum DepartedOwnerWait {
     BoundPassed,
 }
 
+/// How a batch passes the relay's gates on its way into an owner's buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum OwnerEntry {
+    /// A producer's batch, which every engaged gate holds back.
+    Produced,
+    /// A batch another node delivered to the relay's owner here and was told this node took in.
+    /// The relay already accepted it, so it passes the gates as the owner's own fan-out does: only
+    /// a hold that changes the routes the relay hands its batches on by keeps it back, and a hold
+    /// that waits for the relay to empty lets it through, so the relay empties by taking it in and
+    /// handing it on.
+    Accepted,
+}
+
+/// The permits a batch holds while it passes the relay's gates, as its [`OwnerEntry`] takes them.
+pub(super) enum OwnerEntryPermits<'gate> {
+    Produced {
+        _unit: Option<RelayDispatchPermit<'gate>>,
+        _relay: RelayDispatchPermit<'gate>,
+        _branches: Vec<OwnedRelayDispatchPermit>,
+    },
+    Accepted {
+        _permits: OwnerHandOnPermits,
+    },
+}
+
 impl RelayBoundaryServices {
+    /// Takes the permits `entry` passes the relay's gates with on its way into the owner's buffer
+    /// of `unit`, on this node or on another: a producer's batch enters the gate of `unit`, the
+    /// relay's gate `relay_gate` and the gates of its branch, and a batch the relay already accepted
+    /// takes the hand-on of the first two, as the owner's fan-out does.
+    pub(super) async fn pass_owner_gates<'gate>(
+        &'gate self,
+        relay_gate: &'gate RelayDispatchGate,
+        unit: Unit,
+        key: &Option<BranchKey>,
+        entry: OwnerEntry,
+    ) -> OwnerEntryPermits<'gate> {
+        match entry {
+            OwnerEntry::Produced => {
+                let unit_permit = match self.unit_dispatch_gate(unit) {
+                    Some(gate) => Some(gate.acquire_dispatch().await),
+                    None => None,
+                };
+                let relay_permit = relay_gate.acquire_dispatch().await;
+                let branch_permits = self.fanout.acquire_branch_dispatch_gates(key).await;
+                OwnerEntryPermits::Produced {
+                    _unit: unit_permit,
+                    _relay: relay_permit,
+                    _branches: branch_permits,
+                }
+            }
+            OwnerEntry::Accepted => {
+                let permits = self
+                    .acquire_owner_hand_on(unit, None)
+                    .await
+                    .verified("a wait that no owner's stop ends returns only once it took hand-on");
+                OwnerEntryPermits::Accepted { _permits: permits }
+            }
+        }
+    }
+
+    /// Takes in a batch another node delivered to this relay's owner here, as a node's handler of
+    /// that delivery does: what counts the batch before the handler reports its admission, and its
+    /// entry into the owner's buffer once it has.
+    #[cfg(all(test, feature = "shuttle"))]
+    pub(super) fn inject_owner_delivery<'a>(
+        &'a self,
+        unit: Unit,
+        batch: &'a RelayRecordBatch,
+    ) -> impl std::future::Future<Output = RelayDispatchResult> + 'a {
+        let received = self.begin_received_admission(unit);
+        async move {
+            let _received = received;
+            self.enqueue_owner_batch_as(batch, unit, OwnerEntry::Accepted)
+                .await
+        }
+    }
+
     /// Delivers `batch` to the owner of `unit` on another node.
     ///
     /// The owner reports the batch's records alive to their sources once it has admitted them, and
