@@ -103,7 +103,10 @@ prepare() {
     [[ -n "${name}" && "${owner}" =~ ^[0-9]+:[0-9]+$ ]] || { usage; exit 2; }
     mkdir -p "${directory}"
     local status=0
-    # The dollars in this script belong to the helper's shell.
+    # The dollars in this script belong to the helper's shell. A privileged container sees the
+    # host's device nodes as they were when it started, so a loop device the kernel adds for this
+    # mount has no node in it yet: the helper creates the node of the free device first. Another
+    # mount can take that device in between, so the attachment is tried again, at most five times.
     # shellcheck disable=SC2016
     storage_helper 120 '
         set -eu
@@ -112,7 +115,14 @@ prepare() {
         truncate -s "$2M" "${image}"
         mkfs.ext4 -q -F "${image}"
         mkdir -p "${mount_point}"
-        mount -o loop,noatime "${image}" "${mount_point}"
+        attempt=1
+        until device="$(losetup --find)" \
+            && { [ -b "${device}" ] || mknod "${device}" b 7 "${device#/dev/loop}"; } \
+            && mount -o loop,noatime "${image}" "${mount_point}"; do
+            [ "${attempt}" -lt 5 ] || exit 1
+            attempt=$((attempt + 1))
+            sleep 1
+        done
         mkdir -p "${mount_point}/node" "${mount_point}/probe"
         chown "$3" "${mount_point}/node"
         findmnt --noheadings --output SOURCE,FSTYPE,OPTIONS "${mount_point}"
