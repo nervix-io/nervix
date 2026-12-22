@@ -1462,6 +1462,7 @@ impl SessionServiceImpl {
                     + self.inner.runtime.entity_gate_deadline();
                 let hold_order = model_gate.hold_order(expected_schedule.as_ref());
                 let carriers = model_gate.record_carriers(expected_schedule.as_ref());
+                let engagement_order = model_gate.engagement_order(expected_schedule.as_ref());
                 let gate = match Box::pin(self.engage_cluster_entity_gates_in_order(
                     ClusterEntityGateScope {
                         domain: &domain,
@@ -1470,6 +1471,7 @@ impl SessionServiceImpl {
                         purpose: gate_purpose,
                         participants: EntityGateParticipants::EveryAvailableNode,
                         carriers: &carriers,
+                        engagement_order: &engagement_order,
                     },
                     &hold_order,
                     deadline,
