@@ -106,6 +106,7 @@ fn fixture_emitter(
         staged_batches: Vec::new(),
         staged_rows: 0,
         staged_bytes: 0,
+        staging_removal_hold: ConfiguredStagingRemovalHold::default(),
     }
 }
 

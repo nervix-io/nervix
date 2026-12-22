@@ -2000,3 +2000,82 @@ Feature: Iceberg emission
       | cluster_size |
       | 1            |
       | 3            |
+
+  # The catalog applies a commit before the emitter removes the staging file that held its rows, so
+  # by then the rows are in the table. A drop that ends the emitter while it removes that file finds
+  # the rows already acknowledged: the sender hears them done, and the drop discards nothing.
+  @iceberg_drop_during_staging_removal
+  Scenario Outline: DROP EMITTER while an Iceberg emitter removes the staging file of a commit its catalog applied leaves the rows acknowledged and discards nothing, on <cluster_size> nodes
+    Given Iceberg dependencies are running
+    And a <cluster_size> node nervix cluster is started
+    And Iceberg table "cleanup_drop_{{test_id}}" exists at "s3://nervix-iceberg/tables/cleanup_drop_{{test_id}}" with columns
+      """
+      user_id I64
+      action STRING
+      """
+    And Iceberg emitter "iceberg_cleanup" holds the removal of the staging files of its first applied commit
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA notification (user_id I64, action STRING);
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR notifications_in
+        FROM SCHEMA notification
+          MODE ACK PARALLEL MAX 4 ACK TIMEOUT 10m RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND
+        TIMESTAMP NOW
+        TO notifications
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      CREATE S3 CLIENT s3_main
+        CONFIG {
+          'endpoint' = '{{rustfs_addr}}',
+          'region' = 'us-east-1',
+          'access_key_id' = 'rustfsadmin',
+          'secret_access_key' = 'rustfsadmin',
+          'path_style_access' = true
+        };
+      CREATE ICEBERG_REST CLIENT iceberg_catalog
+        CONFIG {
+          'uri' = '{{iceberg_rest_addr}}',
+          'warehouse' = 's3://nervix-iceberg/warehouse'
+        };
+      CREATE ICEBERG TABLE EMITTER iceberg_cleanup FROM notifications
+        TO s3_main TABLE 'cleanup_drop_{{test_id}}' NAMESPACE '{{domain}}' LOCATION 's3://nervix-iceberg/tables/cleanup_drop_{{test_id}}' CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'user_id' = input.user_id, 'action' = input.action } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      START;
+      """
+    And client "app" is connected to node "node-1"
+    When client "app" opens producer "input" on ingestor "notifications_in" expecting fields "user_id I64, action STRING"
+    And producer "input" submits batch "rows" with rows
+      | user_id | action |
+      | 91      | first  |
+      | 92      | second |
+    Then within "90s" Iceberg emitter "iceberg_cleanup" holds the removal of the staging files of a commit its catalog applied
+    And within "30s" the Iceberg table "cleanup_drop_{{test_id}}" holds exactly these rows
+      """
+      {"user_id":91,"action":"first"}
+      {"user_id":92,"action":"second"}
+      """
+    # The emitter waits at the hold until the drop ends its commit there.
+    Given client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    And within "15s" client "operator" executes these Plexus commands
+      """
+      DROP EMITTER iceberg_cleanup;
+      """
+    Then the last command output contains
+      """
+      emitter 'iceberg_cleanup' discarded nothing, state removed
+      """
+    And batch "rows" completes
+    And within "30s" the Iceberg table "cleanup_drop_{{test_id}}" holds exactly these rows
+      """
+      {"user_id":91,"action":"first"}
+      {"user_id":92,"action":"second"}
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

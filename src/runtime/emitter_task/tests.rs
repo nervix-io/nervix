@@ -1889,3 +1889,266 @@ async fn a_pooled_client_that_refuses_its_configuration_is_not_opened_again() {
         "a pool that could not open without judging its configuration is opened again"
     );
 }
+
+/// What a drop does to the work an emitter gave up while the emitter reports it: the rows of a
+/// buffered batch it offers to its error arms, and the staged rows its connector handed back for a
+/// commit it gave up too.
+#[cfg(not(feature = "shuttle"))]
+mod given_up_work_and_a_drop {
+    use nervix_connector::EmitterRecordAcknowledgementServices;
+    use nervix_primitives::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::runtime::entity_drop::DiscardedWorkCounts;
+
+    /// How many rows the given-up commit staged.
+    const STAGED_ROWS: u64 = 3;
+
+    /// How the emitter answered the acknowledgements of the commit it gave up, which its connector
+    /// handed back as one handle.
+    #[derive(Default)]
+    struct CommitAnswers {
+        acknowledged: AtomicUsize,
+        rejected: AtomicUsize,
+    }
+
+    impl CommitAnswers {
+        fn acknowledged(&self) -> usize {
+            self.acknowledged.load(Ordering::Acquire)
+        }
+
+        fn rejected(&self) -> usize {
+            self.rejected.load(Ordering::Acquire)
+        }
+    }
+
+    /// The handle the connector handed back for the given-up commit, recording each answer.
+    struct RecordedCommit(Arc<CommitAnswers>);
+
+    impl EmitterRecordAcknowledgementServices for RecordedCommit {
+        fn acknowledge(&self) {
+            self.0.acknowledged.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn keep_alive(&self) {}
+
+        fn reject(&self, _reason: String) {
+            self.0.rejected.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn is_empty(&self) -> bool {
+            false
+        }
+    }
+
+    /// The state of an emitter that gave up `batch`, which it buffered, and a commit of
+    /// [`STAGED_ROWS`] rows its connector staged, after an attempt that failed with no time left
+    /// to retry: none of it was offered to the emitter's error arms yet. `answers` records how the
+    /// commit's acknowledgements are answered.
+    async fn state_after_giving_up(
+        context: &EmitterConnectorContext,
+        batch: RelayRecordBatch,
+        answers: &Arc<CommitAnswers>,
+    ) -> EmitterTaskState {
+        let mut buffer = EmitterBatchBuffer::default();
+        buffer.set_flush_policy(RuntimeFlushPolicy::Immediate {
+            minimum: nervix_models::DataPlaneSettings::default().immediate_flush_minimum(),
+        });
+        buffer
+            .retain_without_cadence(EmitterPublishBatch::from_batch(
+                batch,
+                Timestamp::from_unix_nanos(100),
+            ))
+            .assured("the test buffer has a flush policy");
+        let mut give_up = EmitterGiveUp::new(Some(Duration::ZERO));
+        give_up.record_failure(
+            &mut buffer,
+            &Report::new(EmitterRuntimeError::PublishBatch)
+                .attach_printable("the destination refused the commit"),
+        );
+        give_up.collect(&mut buffer).await;
+        give_up.collect_staged(
+            Some(EmitterRecordAcknowledgements::new(RecordedCommit(
+                Arc::clone(answers),
+            ))),
+            STAGED_ROWS,
+        );
+        EmitterTaskState::new(
+            EmitterConnectorState::Unavailable {
+                external_code: None,
+                retry_open: None,
+                reason: "the destination refused the commit".to_string(),
+            },
+            buffer,
+            RuntimeReconnectBackoff::default(),
+            give_up,
+            context,
+        )
+    }
+
+    /// What a drop reports when it released `records` records as done.
+    fn undelivered(records: u64) -> DiscardedWorkCounts {
+        let mut released = DiscardedWorkCounts::default();
+        released.add(DiscardedWorkKind::UndeliveredRecords, records);
+        released
+    }
+
+    /// Spends what is left of the running task's cooperative budget, so the task's next
+    /// cooperative wait suspends it.
+    fn spend_cooperative_budget(context: &mut std::task::Context<'_>) {
+        // 300 polls exceed a native task's budget.
+        let spent = (0..300).any(|_| {
+            let mut unit = std::pin::pin!(nervix_primitives::task::consume_budget());
+            unit.as_mut().poll(context).is_pending()
+        });
+        assert!(spent, "300 cooperative waits spend a task's whole budget");
+    }
+
+    /// A drop can arrive while the emitter reports the rows of a batch it gave up, after its
+    /// connector handed back the staged rows of a commit it gave up too. The drop releases every
+    /// given-up row as done once, the staged rows included, and counts them as undelivered, and
+    /// the release that ends the dropped emitter finds none of them left.
+    #[nervix_primitives::test]
+    async fn a_drop_while_given_up_rows_are_reported_releases_the_given_up_commit_once() {
+        let context = emitter_context();
+        let routing = DomainRouting::new(DomainRoutingSnapshot::default());
+        let mut routing = DomainRoutingCache::new(routing.shared());
+        let output_metrics = output_metrics(&context);
+        let node = ModelName::from(&context.emitter);
+        let source_filters = HashMap::default();
+        let drop_requested = CancellationToken::new();
+        let mut batch_context = EmitterBatchContext {
+            node_drop: NodeDrop::new(
+                drop_requested.clone(),
+                DiscardedWorkKind::UndeliveredRecords,
+            ),
+            ..batch_context(
+                &context,
+                &mut routing,
+                &output_metrics,
+                &node,
+                &source_filters,
+                &[],
+            )
+        };
+        let HeldInput { batch, messages } = held_input(2);
+        let answers = Arc::new(CommitAnswers::default());
+        let mut state = state_after_giving_up(&context, batch, &answers).await;
+
+        {
+            let mut delivering =
+                std::pin::pin!(state.deliver_given_up(&context, &mut batch_context));
+            std::future::poll_fn(|poll_context| {
+                spend_cooperative_budget(poll_context);
+                assert!(
+                    delivering.as_mut().poll(poll_context).is_pending(),
+                    "the emitter waits while it reports the rows it gave up"
+                );
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop_requested.cancel();
+            assert!(
+                delivering.await,
+                "the emitter delivered what it gave up, as the drop releases it"
+            );
+        }
+
+        assert_eq!(
+            batch_context.node_drop.take_released(),
+            undelivered(2 + STAGED_ROWS),
+            "the drop counts both given-up rows and every staged row of the given-up commit once"
+        );
+        assert_eq!(
+            state.give_up.release_as_done(),
+            0,
+            "the release that ends the dropped emitter finds nothing it gave up left"
+        );
+        assert_eq!(
+            answers.acknowledged(),
+            1,
+            "the drop released the given-up commit as done once"
+        );
+        assert_eq!(
+            answers.rejected(),
+            0,
+            "the drop won, so giving up failed nothing"
+        );
+        for (row, message) in messages.into_iter().enumerate() {
+            assert_eq!(
+                message.tracker.outstanding(),
+                1,
+                "row {row}: the emitter answered its own share once and no other holder's"
+            );
+            message.other_holder.ack_success();
+            assert_eq!(
+                message.completion.wait().await,
+                AckOutcome::Ack,
+                "row {row}: the source hears the row done"
+            );
+        }
+    }
+
+    /// When the emitter has reported everything it gave up before the drop arrives, giving up has
+    /// won: the given-up rows and the staged rows of the given-up commit keep their failure, each
+    /// answered once, and the drop that follows releases and counts none of them.
+    #[nervix_primitives::test]
+    async fn a_drop_after_given_up_rows_were_reported_keeps_the_given_up_commit_failed() {
+        let context = emitter_context();
+        let routing = DomainRouting::new(DomainRoutingSnapshot::default());
+        let mut routing = DomainRoutingCache::new(routing.shared());
+        let output_metrics = output_metrics(&context);
+        let node = ModelName::from(&context.emitter);
+        let source_filters = HashMap::default();
+        let drop_requested = CancellationToken::new();
+        let mut batch_context = EmitterBatchContext {
+            node_drop: NodeDrop::new(
+                drop_requested.clone(),
+                DiscardedWorkKind::UndeliveredRecords,
+            ),
+            ..batch_context(
+                &context,
+                &mut routing,
+                &output_metrics,
+                &node,
+                &source_filters,
+                &[],
+            )
+        };
+        let HeldInput { batch, messages } = held_input(2);
+        let answers = Arc::new(CommitAnswers::default());
+        let mut state = state_after_giving_up(&context, batch, &answers).await;
+
+        assert!(
+            state.deliver_given_up(&context, &mut batch_context).await,
+            "the emitter delivered what it gave up"
+        );
+        drop_requested.cancel();
+
+        assert_eq!(
+            state.give_up.release_as_done(),
+            0,
+            "the release that ends the dropped emitter finds nothing it gave up left"
+        );
+        assert_eq!(
+            batch_context.node_drop.take_released(),
+            DiscardedWorkCounts::default(),
+            "the drop counts nothing that giving up already answered"
+        );
+        assert_eq!(
+            answers.rejected(),
+            1,
+            "giving up failed the given-up commit once"
+        );
+        assert_eq!(
+            answers.acknowledged(),
+            0,
+            "the drop releases nothing giving up already failed"
+        );
+        for (row, message) in messages.into_iter().enumerate() {
+            let AckOutcome::NoAck(_) = message.completion.wait().await else {
+                panic!("row {row}: the given-up row fails, as no error arm handles it");
+            };
+        }
+    }
+}
