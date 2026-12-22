@@ -193,6 +193,7 @@ impl RuntimeStateStore {
         let checkpoint = StoredCheckpoint::decode(&raw)?;
         let metadata = match &checkpoint {
             StoredCheckpoint::Inline(entry) => CheckpointMetadata {
+                lineage: entry.lineage,
                 lsm: entry.lsm,
                 length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
                 digest: *blake3::hash(&entry.payload).as_bytes(),
@@ -424,6 +425,7 @@ pub(super) mod tests {
 
     fn placement() -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("orders").assured("domain is valid"),
             kind: ModelKind::Relay,
             identifier: ModelName::parse("state").assured("relay is valid"),
@@ -467,6 +469,7 @@ pub(super) mod tests {
                 authority,
                 placement,
                 CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: revision,
                     length: u64::try_from(bytes.len()).verified("fixture length fits"),
                     digest: *blake3::hash(bytes).as_bytes(),
@@ -572,6 +575,7 @@ pub(super) mod tests {
             let mut chunk = chunk_prefix(
                 &key,
                 &CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 8,
                     length: u64::try_from(bytes.len()).assured("the fixture length fits"),
                     digest: *blake3::hash(&bytes).as_bytes(),
@@ -810,6 +814,7 @@ pub(super) mod tests {
                 placement.identifier.clone(),
             ),
             ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),

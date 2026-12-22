@@ -1,7 +1,9 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{ClusterNodeIncarnation, ClusterNodeName};
+use nervix_models::{
+    CheckpointLineage, CheckpointRevision, ClusterNodeIncarnation, ClusterNodeName,
+};
 use nervix_primitives::sync::Arc;
 
 use super::{Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch};
@@ -29,6 +31,41 @@ fn offered(revision: u64, lagging: &[&str]) -> AnnouncerStep {
         revision,
         lagging: nodes(lagging),
     }
+}
+
+#[test]
+fn a_new_owner_history_discards_high_old_progress_and_late_acknowledgements() {
+    let replication = CheckpointReplication::new();
+    let replica = node("node-2");
+    let former = CheckpointLineage::new(10);
+    let current = CheckpointLineage::new(11);
+    replication.set_lineage(former);
+    replication.record_in_line(&replica, CheckpointRevision::new(former, 50));
+    assert_eq!(
+        replication.with_progress(|progress| progress.held(&replica)),
+        Some(50)
+    );
+    let former_announcer = replication
+        .offer(50)
+        .assured("the former owner has an offer in flight");
+
+    replication.set_lineage(current);
+    replication.record_in_line(&replica, CheckpointRevision::new(former, 51));
+    assert_eq!(
+        replication.with_progress(|progress| progress.held(&replica)),
+        None
+    );
+    let mut announcer = replication
+        .offer(2)
+        .assured("the new owner can offer its lower number");
+    drop(former_announcer);
+    assert_eq!(announcer.lineage(), Some(current));
+    assert_eq!(announcer.next(&nodes(&["node-2"])), offered(2, &["node-2"]));
+    replication.record_in_line(&replica, CheckpointRevision::new(current, 2));
+    assert_eq!(
+        replication.with_progress(|progress| progress.held(&replica)),
+        Some(2)
+    );
 }
 
 #[test]
@@ -632,5 +669,63 @@ fn bolero_replica_progress_keeps_the_monotonic_quorum_contract() {
         .for_each(|bytes: &[u8]| {
             let mut property = ReplicationProperty::new();
             property.run(Operation::decode(bytes));
+        });
+}
+
+#[test]
+fn bolero_replica_progress_follows_owner_history_after_crash_and_replacement() {
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(256)
+        .for_each(|bytes: &[u8]| {
+            let replication = CheckpointReplication::new();
+            let replica = node("node-2");
+            let mut lineage = 1_u64;
+            let mut held = None::<u64>;
+            replication.set_lineage(CheckpointLineage::new(lineage));
+            for step in bytes.as_chunks::<3>().0 {
+                match step[0] % 4 {
+                    0 => {
+                        // A crashed owner or a replacement starts a later committed history.
+                        lineage += 1;
+                        held = None;
+                        replication.set_lineage(CheckpointLineage::new(lineage));
+                    }
+                    1 => {
+                        let lsm = u64::from(step[1]);
+                        held = Some(held.map_or(lsm, |previous| previous.max(lsm)));
+                        replication.record_in_line(
+                            &replica,
+                            CheckpointRevision::new(CheckpointLineage::new(lineage), lsm),
+                        );
+                    }
+                    2 => {
+                        // An acknowledgement sent before the transition arrives afterward.
+                        replication.record_in_line(
+                            &replica,
+                            CheckpointRevision::new(
+                                CheckpointLineage::new(lineage - 1),
+                                u64::from(step[1]),
+                            ),
+                        );
+                    }
+                    _ => {
+                        // The new history may begin at a lower local revision than the old one.
+                        let lsm = u64::from(step[1] % 4);
+                        lineage += 1;
+                        held = Some(lsm);
+                        replication.set_lineage(CheckpointLineage::new(lineage));
+                        replication.record_in_line(
+                            &replica,
+                            CheckpointRevision::new(CheckpointLineage::new(lineage), lsm),
+                        );
+                    }
+                }
+                assert_eq!(
+                    replication.with_progress(|progress| progress.held(&replica)),
+                    held,
+                    "only reports from the current committed history count"
+                );
+            }
         });
 }

@@ -21,6 +21,7 @@ use nervix_execution::{
 use nervix_primitives::sync::Arc;
 
 use super::{SnapshotStagingError, StagedArtifact};
+use crate::node_files::{NodeFile, NodeFileOperation as Op};
 
 /// An immutable mapping shared with inspection jobs that can outlive their caller's borrow.
 #[derive(Debug, Clone)]
@@ -64,14 +65,18 @@ impl StagedArtifact {
                 cancellation
                     .check()
                     .change_context(SnapshotStagingError::Cancelled)?;
+                let files = self.files;
                 let (file, path) = self.file.into_parts();
-                path.close()
+                files
+                    .attempt(NodeFile::StagedArtifact, Op::Remove, || path.close())
                     .map_err(Report::new)
                     .change_context(SnapshotStagingError::Read)?;
                 // SAFETY: close successfully removed the private temporary file's name. The only remaining
                 // file handle is owned here, never cloned or handed to a writer, and is dropped
                 // after creating this read-only mapping. Its bytes and length cannot change.
-                let bytes = unsafe { memmap2::Mmap::map(&file) }
+                let mapped = unsafe { memmap2::Mmap::map(&file) };
+                let bytes = files
+                    .attempt(NodeFile::StagedArtifact, Op::Map, || mapped)
                     .map_err(Report::new)
                     .change_context(SnapshotStagingError::Read)?;
                 cancellation

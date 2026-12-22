@@ -175,7 +175,7 @@ owns its pending receipt futures and an optional first driver failure; the `ACK`
 confirmation settings. An empty receipt collection means there are no outstanding receipts,
 and an absent failure means none has been observed. These are task-owned execution values,
 never persisted state or substitutes for a missing publishing mode. The
-[connector contract](./connector-contract.md#finishing-an-emitter) owns their completion semantics.
+[connector contract](./connector-contract.md#the-confirmation-window) owns their completion semantics.
 
 RabbitMQ's volatile confirmation owner distinguishes a completely answered window, a deadline,
 and a lost channel with the answers collected before it. A positive driver acknowledgement and a
@@ -361,12 +361,13 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX BODYRULES` archive signature identifies the current Model layout. It keeps
+The consensus stored-shape marker identifies the current Model layout. It keeps
 the ordered `ON RESPONSE` arms of HTTP poll ingestors and emitters, each with its body condition and
 code program, the `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required
 `ANY` action.
 Expressions carry the conversion function and its optional written type, and a call of `SUM`,
-`AVG`, `sum` or `mean` its optional written result type, including in statements preserved by
+`AVG`, `sum` or `mean` and each `JSON_VALUE` and `TRY_JSON_VALUE` read its optional written
+result type, including in statements preserved by
 transactions. The layout also carries an inferencer's state declaration and the
 `INPUTS` bindings that read a state field whole,
 the shared and per-use client settings blocks and the order of entries in each block,
@@ -386,7 +387,8 @@ mappings, a `REDIS PUBSUB` ingestor's subscription, which is either a `CHANNEL` 
 that header state, inferencer state bindings with their initial expressions, an inferencer's
 required working memory, the typed `payload` expression scope, the `list_range` call that
 selects consecutive list items, an emitter's `INSTANCES` declaration, the `DURATION` type with the duration literals expressions, subscription
-bindings and branch selections hold, a WASM processor's required `MAX TABLE ELEMENTS`, an
+bindings and branch selections hold, the `DECIMAL` type with its checked precision and scale, a WASM
+processor's required `MAX TABLE ELEMENTS`, an
 emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action, and the
 error arms each route, each node with routes but a generator, and each emitter writes.
 Placement coverage is one semantic choice: a corridor with named endpoints or a domain-wide
@@ -399,8 +401,8 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_a94c7b077f0ed4a3_` keyspaces and `ClusterState`
-metadata encoding 107 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
+Consensus's `raft_23f7911e7cfc5e69_` keyspaces and `ClusterState`
+metadata encoding 110 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units and the Raft revision that established each unit's current owner, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
 domain, resource and user labels, the one label edit that sets and removes keys, node selector statements, placement node rules,
@@ -417,9 +419,10 @@ parametrizer whose count changed, and the statements a transaction keeps, includ
 `ALTER INGESTOR` and `ALTER EMITTER` operations, `SHOW INFERENCER ... STATE` and a `RESET WASM PROCESSOR ... STATE` that takes
 its domain from the transaction, a `START` command's execution with the revision of the start it committed and a durable
 transaction request's refusal of a queued `START` or `STOP`. The runtime state store's
-`content-addressed-checkpoint-pieces` format identifies the checkpoints it keeps, including the
+`lineaged-checkpoint-pieces` format identifies the checkpoints it keeps, including the
 unsigned 64-bit instance identity, the unit every branch-aggregated metric series carries, chunk
-sets named by their revision and digest, and handoff and forced-recovery preparations that
+sets named by their local revision and digest, the committed owner history that orders checkpoint
+revisions, and handoff and forced-recovery preparations that
 reference stored copies instead of embedding payloads.
 Inherited schedules also retain configuration-fenced source sets, common grouping and suspended
 producers. Inherited keys carry the external coordinate, admitting epoch and actual unit through
@@ -1252,6 +1255,9 @@ Server endpoint configuration and ingestor availability are distinct states. The
 table contains configured definitions; a bound ingestor lifetime contains an optional prepared intake.
 Ingestor ending publishes absence through that lifetime before removing its route binding. A retained
 request or WebSocket cannot interpret absence as a replacement ingestor with the same node identity.
+An ending inside the ingestor's quiesce names a stand-in lifetime as its successor and replaces the
+binding with it in one publication; the stand-in's intake holds the quiesce and never the graph, so
+a request that follows the successor reaches the quiesce, not a replacement.
 A lease loaded before ending may complete; later admission sees absence. Domain replacement and
 teardown end the domain's lifetimes and replace all of its route definitions together, preserving
 other domains. Unbind names the exact binding allocation so a preceding ingestor's close cannot end

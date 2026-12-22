@@ -31,15 +31,15 @@ use std::{pin::pin, time::Duration};
 use async_trait::async_trait;
 use error_stack::{FrameKind, Report, ResultExt as _};
 use nervix_connector::{
-    BackoffHint, BrokerIngestorConnector, ClientResourceMounts, EntityVerificationError,
-    HostAnnouncement, IngestMetadataRow, IngestorAckPolicy, IngestorAcknowledgementOutcome,
-    IngestorAcknowledgementSupport, IngestorBatch, IngestorBatchAcknowledgement,
-    IngestorBatchRequest, IngestorCapabilities, IngestorConnector, IngestorError, IngestorHost,
-    IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult, IngestorLoopHost,
-    IngestorLoopServices, IngestorMessage, IngestorPoll, IngestorReadBudget, IngestorReadHold,
-    IngestorReadOutcome, IngestorResult, IngestorResume, IngestorResumeOutcome, IngestorSettlement,
-    IngestorSettlementOperation, IngestorSettlementOutcome, IngestorSuspendCause,
-    PacedIngestorConnector, ParsedRetryPolicy, physical_time::actual_utc_now,
+    BackoffHint, BrokerIngestorConnector, ClientConfigError, ClientResourceMounts,
+    EntityVerificationError, HostAnnouncement, IngestMetadataRow, IngestorAckPolicy,
+    IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport, IngestorBatch,
+    IngestorBatchAcknowledgement, IngestorBatchRequest, IngestorCapabilities, IngestorConnector,
+    IngestorError, IngestorHost, IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult,
+    IngestorLoopHost, IngestorLoopServices, IngestorMessage, IngestorPoll, IngestorReadBudget,
+    IngestorReadHold, IngestorReadOutcome, IngestorResult, IngestorResume, IngestorResumeOutcome,
+    IngestorSettlement, IngestorSettlementOperation, IngestorSettlementOutcome,
+    IngestorSuspendCause, PacedIngestorConnector, ParsedRetryPolicy, physical_time::actual_utc_now,
 };
 use nervix_models::{
     ConnectorOutcome, IngestorEntityCapabilities, MessageErrorClass, PositionClass, QuiescedIntake,
@@ -56,7 +56,10 @@ use super::{
 };
 use crate::{
     metrics::{IngestorInteractionMetrics, TaskFailureBinding},
-    runtime::ingestor_quiesce::{IngestorQuiesceObservation, LiveDeliveryEnd},
+    runtime::{
+        endpoint::EndpointGraphIntake,
+        ingestor_quiesce::{IngestorQuiesceObservation, LiveDeliveryEnd},
+    },
 };
 
 #[path = "connector_acknowledgement.rs"]
@@ -484,10 +487,14 @@ impl IngestorStatus {
 ///
 /// The contract's own context names only the operation that failed, such as a resume. The cause a
 /// connector reports beneath it, such as a refused connection or a conflicting client identity, is
-/// what the ingestor's transient status shows.
+/// what the ingestor's transient status shows. The most specific cause of a TLS file the node could
+/// not read names no file, so that status shows the file with it, as it does for a damaged one.
 fn ingestor_failure_reason(error: &Report<IngestorError>) -> String {
     if let Some(verification) = EntityVerificationError::description(error) {
         return verification;
+    }
+    if let Some(unusable) = ClientConfigError::unusable_tls_file(error) {
+        return unusable;
     }
     let mut cause = None;
     for frame in error.frames() {
@@ -719,28 +726,31 @@ impl RuntimeIngestorHost {
     pub(super) fn request_intake(&self, plan: &EndpointRequestPlan) -> EndpointIngestBinding {
         EndpointIngestBinding {
             request: self.quiesce.endpoint_request_policy(plan),
-            intake: RequestIntake {
-                context: IngestGroupContext {
-                    handles: self.handles.clone(),
-                    domain: self.domain.clone(),
-                    ingestor: self.ingestor.clone(),
-                    timestamp_source: self.timestamp_source.clone(),
-                    output_routes: self.output_routes.clone(),
-                    filter_where: self.filter_where.clone(),
-                },
-                quiesce: self.quiesce.clone(),
-                metrics: self.metrics.clone(),
-                parametrized_senders: self.parametrized_senders.clone(),
-            },
-            codec: self.codec.clone(),
-            decode_rejections: self.decode_rejections.clone(),
+            quiesce: self.quiesce.clone(),
             header_values_dropped: self.interactions.header_values_dropped.clone(),
-            unfolding_refused: self.interactions.unfolding_refused.clone(),
             requests: self.interactions.reads.endpoint_requests().assured(
                 "only an endpoint ingestor binds request intake, and its unit's entity reads an \
                  endpoint, which registers the unit's request children",
             ),
-            work: self.work.clone(),
+            graph: Some(EndpointGraphIntake {
+                intake: RequestIntake {
+                    context: IngestGroupContext {
+                        handles: self.handles.clone(),
+                        domain: self.domain.clone(),
+                        ingestor: self.ingestor.clone(),
+                        timestamp_source: self.timestamp_source.clone(),
+                        output_routes: self.output_routes.clone(),
+                        filter_where: self.filter_where.clone(),
+                    },
+                    quiesce: self.quiesce.clone(),
+                    metrics: self.metrics.clone(),
+                    parametrized_senders: self.parametrized_senders.clone(),
+                },
+                codec: self.codec.clone(),
+                decode_rejections: self.decode_rejections.clone(),
+                unfolding_refused: self.interactions.unfolding_refused.clone(),
+                work: self.work.clone(),
+            }),
         }
     }
 
@@ -1765,7 +1775,7 @@ impl IngestorLoopServices for RuntimeIngestorHost {
 
     async fn wait_for_quiesce_change(&mut self) {
         self.quiesce
-            .wait_for_change_since(&mut self.quiesce_observation)
+            .wait_for_change_or_delivery(&mut self.quiesce_observation)
             .await;
     }
 

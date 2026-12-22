@@ -353,6 +353,10 @@ function typeName(fieldType: wire.FieldType | null): string {
       const list = member(type.shape(new wire.ListFieldType()) as wire.ListFieldType | null);
       return `LIST<${typeName(list.element())}>`;
     }
+    case wire.FieldTypeShape.DecimalFieldType: {
+      const decimal = member(type.shape(new wire.DecimalFieldType()) as wire.DecimalFieldType | null);
+      return `DECIMAL<${decimal.precision()},${decimal.scale()}>`;
+    }
     default:
       throw new Error(`undeclared field type shape ${type.shapeType()}`);
   }
@@ -454,6 +458,8 @@ function renderValue(cell: wire.Cell): string {
       return `datetime:${wide(value(new wire.DatetimeCell()).unixNanos())}`;
     case wire.CellValue.DurationCell:
       return `duration:${wide(value(new wire.DurationCell()).nanoseconds())}`;
+    case wire.CellValue.DecimalCell:
+      return `decimal:${hex(member(value(new wire.DecimalCell()).unscaledArray()))}`;
     case wire.CellValue.ListCell: {
       const list = value(new wire.ListCell());
       const elements: string[] = [];
@@ -1224,6 +1230,8 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
           return commandLines(`REPLY ${id} COMMAND`, member(reply.body(new wire.CommandOutcome()) as wire.CommandOutcome | null));
         case wire.ReplyBody.WasmStateRecord:
           return wasmStateRecordLines(id, member(reply.body(new wire.WasmStateRecord()) as wire.WasmStateRecord | null));
+        case wire.ReplyBody.DescribeRecord:
+          return describeRecordLines(id, member(reply.body(new wire.DescribeRecord()) as wire.DescribeRecord | null));
         case wire.ReplyBody.RequestRejected: {
           const rejected = member(reply.body(new wire.RequestRejected()) as wire.RequestRejected | null);
           return [
@@ -1715,7 +1723,9 @@ function wasmFingerprint(fingerprint: wire.Fingerprint | null): string {
   return hex(bytes);
 }
 
-function statePlacement(unit: wire.StateInspectionUnit | wire.WasmStateBranchRecord): string {
+function statePlacement(
+  unit: wire.StateInspectionUnit | wire.WasmStateBranchRecord | wire.DescribeUnitRecord | wire.DescribeParametrizerUnit,
+): string {
   let placement = 'single';
   switch (unit.unitType()) {
     case wire.PlacementUnit.SingleUnit: break;
@@ -1776,6 +1786,125 @@ function wasmStateRecordLines(id: bigint, record: wire.WasmStateRecord): string[
       return [`REPLY ${id} WASM_STATE_COMPLETED branches=${counts.branches()} rows=${counts.rows()} bytes=${counts.bytes()} continuation=${value.continuation() ?? 'none'}`];
     }
     default: throw new Error(`unknown WASM state record ${record.bodyType()}`);
+  }
+}
+
+/** A `DESCRIBE_LINE` for each line a reader prints for one part of a `DESCRIBE`, as UTF-8 bytes. */
+function describeLines(
+  length: number,
+  line: (index: number, encoding: flatbuffers.Encoding) => string | Uint8Array | null,
+): string[] {
+  const lines: string[] = [];
+  for (let l = 0; l < length; l += 1) lines.push(`DESCRIBE_LINE ${text(bytesOf((encoding) => line(l, encoding)))}`);
+  return lines;
+}
+
+/** The typed reason a refused part of a description carries. */
+function describeRefusal(refused: wire.StateInspectionRefused | null): string {
+  return wire.StateInspectionRejection[member(member(refused).reason())];
+}
+
+/**
+ * One part of a streamed `DESCRIBE` under the request it answers: its kind, the typed facts it
+ * carries, then each line a reader prints for it. The request's terminal outcome follows the last
+ * part as an ordinary command outcome.
+ */
+function describeRecordLines(id: bigint, record: wire.DescribeRecord): string[] {
+  switch (record.bodyType()) {
+    case wire.DescribeRecordBody.DescribeStarted: {
+      const start = member(record.body(new wire.DescribeStarted()) as wire.DescribeStarted | null);
+      const entity = member(start.entity());
+      const node = member(entity.node());
+      return [
+        `REPLY ${id} DESCRIBE_STARTED statement=${start.statement()} units=${start.unitCount()}`,
+        `STATE domain=${entity.domain()} kind=${wire.ModelKind[member(node.kind())]} name=${node.name()}`,
+        ...describeLines(start.linesLength(), (index, encoding) => start.lines(index, encoding)),
+      ];
+    }
+    case wire.DescribeRecordBody.DescribeUnitRecord: {
+      const unit = member(record.body(new wire.DescribeUnitRecord()) as wire.DescribeUnitRecord | null);
+      const lines = [`REPLY ${id} DESCRIBE_UNIT placement=${statePlacement(unit)} owner=${unit.owner() ?? 'none'}`];
+      switch (unit.resultType()) {
+        case wire.DescribeUnitResult.StateInspectionCounts: {
+          const counts = member(unit.result(new wire.StateInspectionCounts()) as wire.StateInspectionCounts | null);
+          const memory = counts.residentMemory();
+          const resident = memory === null ? 'none' : `private:${memory.privateBytes()},shared_input:${memory.sharedInputBytes()}`;
+          lines.push(`DESCRIBE_COUNTS branches=${counts.branches()} rows=${counts.rows()} bytes=${counts.bytes()} resident_memory=${resident}`);
+          break;
+        }
+        case wire.DescribeUnitResult.InferencerUnitFacts: {
+          const facts = member(unit.result(new wire.InferencerUnitFacts()) as wire.InferencerUnitFacts | null);
+          lines.push(`DESCRIBE_INFERENCER branches=${facts.branches()} state_bytes=${facts.stateBytes()} sessions=${facts.sessions()} session_bytes=${facts.sessionBytes()} published_revision=${optionalNumber(facts.publishedRevision())} persisted_revision=${optionalNumber(facts.persistedRevision())}`);
+          for (let r = 0; r < facts.replicasLength(); r += 1) {
+            const replica = member(facts.replicas(r));
+            lines.push(`DESCRIBE_REPLICA node=${replica.node()} replicated_revision=${optionalNumber(replica.replicatedRevision())}`);
+          }
+          break;
+        }
+        case wire.DescribeUnitResult.StateInspectionRefused:
+          lines.push(`DESCRIBE_REFUSED reason=${describeRefusal(unit.result(new wire.StateInspectionRefused()) as wire.StateInspectionRefused | null)}`);
+          break;
+        default: throw new Error(`unknown description unit result ${unit.resultType()}`);
+      }
+      return [...lines, ...describeLines(unit.linesLength(), (index, encoding) => unit.lines(index, encoding))];
+    }
+    case wire.DescribeRecordBody.DescribeMetricsRecord: {
+      const metrics = member(record.body(new wire.DescribeMetricsRecord()) as wire.DescribeMetricsRecord | null);
+      return [
+        `REPLY ${id} DESCRIBE_METRICS`,
+        ...describeLines(metrics.linesLength(), (index, encoding) => metrics.lines(index, encoding)),
+      ];
+    }
+    case wire.DescribeRecordBody.DescribeDetailsRecord: {
+      const details = member(record.body(new wire.DescribeDetailsRecord()) as wire.DescribeDetailsRecord | null);
+      return [
+        `REPLY ${id} DESCRIBE_DETAILS`,
+        ...describeLines(details.linesLength(), (index, encoding) => details.lines(index, encoding)),
+      ];
+    }
+    case wire.DescribeRecordBody.DescribeParametrizerOwner: {
+      const owner = member(record.body(new wire.DescribeParametrizerOwner()) as wire.DescribeParametrizerOwner | null);
+      const lines = [`REPLY ${id} DESCRIBE_PARAMETRIZER_OWNER owner=${owner.owner() ?? 'none'}`];
+      for (let u = 0; u < owner.unitsLength(); u += 1) {
+        const unit = member(owner.units(u));
+        const node = member(unit.node());
+        let result: string;
+        switch (unit.resultType()) {
+          case wire.ParametrizerUnitResult.ParametrizerUnitCounts: {
+            const counts = member(unit.result(new wire.ParametrizerUnitCounts()) as wire.ParametrizerUnitCounts | null);
+            result = `held=${counts.held()} claiming=${counts.claiming()} waiting=${counts.waiting()} claimed=${counts.claimed()}`;
+            break;
+          }
+          case wire.ParametrizerUnitResult.StateInspectionRefused:
+            result = `refused=${describeRefusal(unit.result(new wire.StateInspectionRefused()) as wire.StateInspectionRefused | null)}`;
+            break;
+          default: throw new Error(`unknown parametrizer unit result ${unit.resultType()}`);
+        }
+        lines.push(`DESCRIBE_PARAMETRIZER_UNIT kind=${wire.ModelKind[member(node.kind())]} name=${node.name()} placement=${statePlacement(unit)} ${result}`);
+      }
+      return [...lines, ...describeLines(owner.linesLength(), (index, encoding) => owner.lines(index, encoding))];
+    }
+    case wire.DescribeRecordBody.DescribeParametrizerTotals: {
+      const totals = member(record.body(new wire.DescribeParametrizerTotals()) as wire.DescribeParametrizerTotals | null);
+      let result: string;
+      switch (totals.resultType()) {
+        case wire.ParametrizerTotalsResult.ParametrizerKeyTotals: {
+          const keys = member(totals.result(new wire.ParametrizerKeyTotals()) as wire.ParametrizerKeyTotals | null);
+          result = `pending=${keys.pending()} claimed=${keys.claimed()}`;
+          break;
+        }
+        case wire.ParametrizerTotalsResult.StateInspectionRefused:
+          result = `refused=${describeRefusal(totals.result(new wire.StateInspectionRefused()) as wire.StateInspectionRefused | null)}`;
+          break;
+        default: throw new Error(`unknown parametrizer totals result ${totals.resultType()}`);
+      }
+      return [
+        `REPLY ${id} DESCRIBE_PARAMETRIZER_TOTALS ${result}`,
+        `DESCRIBE_LINE ${text(bytesOf((encoding) => totals.pendingLine(encoding)))}`,
+        `DESCRIBE_LINE ${text(bytesOf((encoding) => totals.claimedLine(encoding)))}`,
+      ];
+    }
+    default: throw new Error(`unknown description record ${record.bodyType()}`);
   }
 }
 
@@ -2004,7 +2133,7 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
       lines.push(`NODE_HELD_MEMORY total=${member(report.total())}`);
       for (let position = 0; position < report.linesLength(); position += 1) {
         const line = member(report.lines(position));
-        lines.push(`NODE_HELD_LINE holder=${member(line.holder())} bytes=${member(line.bytes())}`);
+        lines.push(`NODE_HELD_LINE holder=${wire.NodeHeldMemoryHolder[member(line.holder())]} bytes=${member(line.bytes())}`);
       }
     } else if (row.heldMemoryType() === wire.NodeHeldMemory.NodeHeldMemoryUnavailable) {
       const unavailable = member(row.heldMemory(new wire.NodeHeldMemoryUnavailable()) as wire.NodeHeldMemoryUnavailable | null);

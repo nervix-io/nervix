@@ -15,21 +15,33 @@ use crate::{
     errors,
 };
 
-/// One level of a field's type: its type, and the element count of a fixed-size list, which is
-/// zero for every other level.
+/// One level of a field's type: its type, the element count of a fixed-size list, which is zero
+/// for every other level, and a decimal's precision and scale, which every other level lacks.
 #[pyclass(frozen, eq, hash, module = "nervix_client")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Level {
     field_type: FieldType,
     length: u32,
+    precision: Option<u8>,
+    scale: Option<u8>,
 }
 
 #[pymethods]
 impl Level {
     #[new]
-    #[pyo3(signature = (field_type, length = 0))]
-    fn new(field_type: FieldType, length: u32) -> PyResult<Self> {
-        crate::errors::guarded_value(None, || Self { field_type, length })
+    #[pyo3(signature = (field_type, length = 0, precision = None, scale = None))]
+    fn new(
+        field_type: FieldType,
+        length: u32,
+        precision: Option<u8>,
+        scale: Option<u8>,
+    ) -> PyResult<Self> {
+        crate::errors::guarded_value(None, || Self {
+            field_type,
+            length,
+            precision,
+            scale,
+        })
     }
 
     #[getter(r#type)]
@@ -42,10 +54,27 @@ impl Level {
         crate::errors::guarded_value(None, || self.length)
     }
 
+    /// The digits a `DECIMAL` level holds in all, or `None` for any other level.
+    #[getter]
+    fn precision(&self) -> PyResult<Option<u8>> {
+        crate::errors::guarded_value(None, || self.precision)
+    }
+
+    /// The digits after the point a `DECIMAL` level holds, or `None` for any other level.
+    #[getter]
+    fn scale(&self) -> PyResult<Option<u8>> {
+        crate::errors::guarded_value(None, || self.scale)
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         crate::errors::guarded(None, || {
             let field_type = Bound::new(py, self.field_type)?;
             let field_type = field_type.as_any().repr()?;
+            if let (Some(precision), Some(scale)) = (self.precision, self.scale) {
+                return Ok(format!(
+                    "Level({field_type}, precision={precision}, scale={scale})"
+                ));
+            }
             Ok(format!("Level({field_type}, {})", self.length))
         })
     }
@@ -58,9 +87,15 @@ impl Level {
             ParseAsType::Array { len, .. } => len.get(),
             _ => 0,
         };
+        let (precision, scale) = match ty {
+            ParseAsType::Decimal(decimal) => (Some(decimal.precision()), Some(decimal.scale())),
+            _ => (None, None),
+        };
         Self {
             field_type: FieldType::from(host::FieldType::from(ty)),
             length,
+            precision,
+            scale,
         }
     }
 }
@@ -224,6 +259,39 @@ impl Fields {
                 .fields
                 .element(host::FieldType::from(field_type), length);
             match added {
+                Ok(()) => Ok(()),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
+    }
+
+    /// Adds a field of a `DECIMAL` of `precision` digits, `scale` of them after the point.
+    #[pyo3(signature = (name, precision, scale, *, nullable = false, sensitive = false))]
+    fn add_decimal(
+        &mut self,
+        py: Python<'_>,
+        name: &str,
+        precision: u8,
+        scale: u8,
+        nullable: bool,
+        sensitive: bool,
+    ) -> PyResult<()> {
+        crate::errors::guarded(None, || {
+            let added = self
+                .fields
+                .add_decimal(name, precision, scale, nullable, sensitive);
+            match added {
+                Ok(()) => Ok(()),
+                Err(failure) => Err(errors::raise(py, failure)),
+            }
+        })
+    }
+
+    /// Adds a `DECIMAL` of `precision` digits, `scale` of them after the point, as the element of
+    /// the innermost list of the last field.
+    fn element_decimal(&mut self, py: Python<'_>, precision: u8, scale: u8) -> PyResult<()> {
+        crate::errors::guarded(None, || {
+            match self.fields.element_decimal(precision, scale) {
                 Ok(()) => Ok(()),
                 Err(failure) => Err(errors::raise(py, failure)),
             }

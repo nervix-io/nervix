@@ -539,13 +539,21 @@ The shared mode vocabulary is:
   request or WebSocket frame gets the outcome of its graph acknowledgement. A disconnected
   client’s waiting body is removed before it can reach the graph.
 - Both endpoint buffer forms refuse overflow, with HTTP 503 or WebSocket close code 1013. Each
-  serving ingestor keeps its buffered bodies in arrival order ahead of new live input. A stop
-  discards the pause buffer with its session and refuses the requests still waiting to enter the
-  graph.
+  serving ingestor keeps its buffered bodies in arrival order ahead of new live input. A `STOP`, a
+  `DROP INGESTOR` or the node's shutdown discards the pause buffer with its session and refuses the
+  requests still waiting to enter the graph. A rebuild that stops the ingestor while the pause
+  holds keeps the buffer for the ingestor's next run.
 
 A read already in progress when an ingestor quiesces ends without losing what it took from
 the transport: under `SUSPEND` those payloads still dispatch before the ingestor suspends, and under
 `BUFFER` and `DROP` the mode decides on them like any payload received during the quiesce.
+
+A pause holds intake through each ingestor's quiesce, never through the domain's clock. A payload an
+ingestor took in before its quiesce engaged runs on into the graph and takes its ingestion time as it
+gets there, from the logical time the paused domain keeps running, and the pause's drain waits for
+it. That covers an endpoint request whose body was still being decoded when a statement paused the
+domain, which is delivered as its answer promised, and a broker batch on its way to the graph, which
+is neither refused nor sent back for redelivery.
 
 An ingestor accepts only the modes it can honor, and completion of its body offers only those.
 `SET QUIESCE` parses every body and refuses one the stored ingestor does not honor:
@@ -959,18 +967,18 @@ Common expression patterns include:
 - arithmetic expressions such as `(amount + fee) / divisor`
 - explicit conversions such as `PARSE(raw)` in an assignment to an `I64` field.
   `TRY_PARSE(raw)` yields a typed null when the text cannot be read as an integer.
-- typed reads of JSON text held in a `STRING` field, such as
-  `JSON_VALUE(raw, '$.order.id' AS INT64)`; see
+- typed reads of JSON text held in a `STRING` field, such as `JSON_VALUE(raw, '$.order.id')` in
+  an assignment to an `I64` field, or `JSON_VALUE::<INT64>(raw, '$.order.id')` elsewhere; see
   [JSON Documents](filter-map-functions.md#json-documents)
 
 The expression type surface matches the full Nervix internal schema type set:
 
 - `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - `F32`, `F64`
-- `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`
+- `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`, `DECIMAL<p, s>`
 - `ARRAY<...>` and `VEC<...>`
 
-`DATETIME` is the internal logical timestamp type. JSON or AVRO `string` and CBOR `text` wire values require `ENCODE <field> AS RFC3339` on the codec before they can decode into the named `DATETIME` field. `DURATION` is a signed length of time, which a codec reads as ISO 8601 text or as a number of a unit its `ENCODE` rule names; see [Durations](schemas-and-codecs.md#durations).
+`DATETIME` is the internal logical timestamp type. JSON or AVRO `string` and CBOR `text` wire values require `ENCODE <field> AS RFC3339` on the codec before they can decode into the named `DATETIME` field. `DURATION` is a signed length of time, which a codec reads as ISO 8601 text or as a number of a unit its `ENCODE` rule names; see [Durations](schemas-and-codecs.md#durations). `DECIMAL<p, s>` is an exact decimal number, which no codec carries: it enters through a [client ingestor](#client-ingestors), as an Arrow decimal column; see [Decimals](schemas-and-codecs.md#decimals).
 
 ### Payload Facts
 
@@ -1112,6 +1120,13 @@ Transport-specific schemes and keys:
   `CREATE SQS CLIENT` refuses `tls_cert_file` and `tls_key_file`; see [SQS](#sqs).
 - `SYSLOG`: select `'protocol' = 'tls'`. An ingestor requires `tls_cert_file` and
   `tls_key_file`; optional `tls_client_ca_file` enables required client-certificate verification.
+
+A damaged TLS file keeps the ingestor from starting or from connecting. The answer of the statement
+that starts it, or `DESCRIBE INGESTOR`, then names the file and what is wrong with it, such as
+`TLS private key '/etc/nervix/client-key.pem' has a PEM section without an end` for a key that lost
+its line breaks. Kafka's driver names its property instead, such as `ssl.key.location`. No answer,
+status or log line shows what such a file holds. [TLS Files](./errors-and-diagnostics.md#tls-files)
+lists the kinds of damage.
 
 `HTTP REQUEST` and `PROMETHEUS QUERY` ingestors resolve endpoint names through the node's
 configured DNS resolver.
@@ -1924,8 +1939,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Acknowledgement confirmation | answered |
 | External outcomes | `SASL_AUTHENTICATION_FAILED`: misconfigured<br>`_AUTHENTICATION`: misconfigured<br>`UNSUPPORTED_SASL_MECHANISM`: misconfigured<br>`ILLEGAL_SASL_STATE`: misconfigured<br>`TOPIC_AUTHORIZATION_FAILED`: misconfigured<br>`GROUP_AUTHORIZATION_FAILED`: misconfigured<br>`CLUSTER_AUTHORIZATION_FAILED`: misconfigured<br>`TRANSACTIONAL_ID_AUTHORIZATION_FAILED`: misconfigured<br>`DELEGATION_TOKEN_AUTHORIZATION_FAILED`: misconfigured<br>`UNKNOWN_TOPIC_OR_PART`: misconfigured<br>`UNKNOWN_TOPIC_ID`: misconfigured<br>`_UNKNOWN_TOPIC`: misconfigured<br>`_UNKNOWN_PARTITION`: misconfigured |
 | Buffers | an inherited consumer group's unadmitted native partition position: at most 1 position per inherited group reader; when full, holds back what fills it<br>a read failure report after a gathered prefix: at most 1 report per ingestor instance; when full, holds back what fills it<br>messages librdkafka prefetches for one consumer across its partitions: queued.max.messages.kbytes (default 65536 KiB of 1000 bytes) and queued.min.messages per partition (default 100000); a fetch sent below the bound can overshoot it by one fetch response per broker, each at most fetch.max.bytes, which librdkafka derives as the queue bound capped at 52428800 and raised to message.max.bytes unless set: set by queued.max.messages.kbytes; when full, holds back what fills it<br>a consumer-group rebalance taken from the driver before its native reply: at most 1 partition list per Kafka consumer; when full, holds back what fills it<br>admitted synchronous control jobs waiting for or holding a connector worker: at most 2 jobs per Kafka client; when full, holds back what fills it |
-| Network waits | connector admission and local TLS file reads during client creation: unbounded<br>librdkafka threads initializing during client creation: driver default, 60 s for the driver's threads to start<br>name resolution: unbounded<br>connection setup: TCP, TLS and SASL: driver default, socket.connection.setup.timeout.ms, 30 s<br>a fetch: driver default, socket.timeout.ms, 60 s<br>a consumer-group offset commit: fixed 30s<br>metadata, partition inspection, offset lookups, watermarks and seeks including executor admission: driver default, socket.timeout.ms, 60 s per control job<br>subscribe, assign, pause, resume fetches and unsubscribe: unbounded<br>taking up or giving up a consumer-group assignment, including connector admission: unbounded<br>destroying a consumer that joined its group, for its LeaveGroup answer: driver default, 5 s per LeaveGroup request |
-| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor supplies group.id, auto.offset.reset and enable.auto.commit, and disables enable.partition.eof. The client may set allow.auto.create.topics; otherwise librdkafka's consumer default is false.<br>librdkafka uses reconnect.backoff.ms (100 ms) and reconnect.backoff.max.ms (10 s) to schedule its own broker reconnects. The host's retry policy paces its next call.<br>An inherited consumer-group reader disables automatic offset storage and stores only positions in its committed external partition set. It pauses and rewinds an unadmitted partition through connector control execution, retaining its position until that work finishes. The broker confirms that exact unread starting offset before the reader can retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader after a topology commit admits the partition.<br>Connector control execution uses the node's connector semaphore. librdkafka sends a commit again by itself while the group has no reachable coordinator, and a commit still unanswered after its caller's 30 s deadline retains its worker and the ingestor's one in-flight commit until the native call ends. Native subscribe, assign, pause, resume and unsubscribe from explicit control calls have no cancellable deadline; their caller waits socket.timeout.ms at most. A group rebalance yields its poll until the connector worker finishes the native assignment or revocation, with no separate timer and no new fetch in between.<br>While the host holds the loop, during a read allowance hold or while a payload waits for a data-path permit, a consumer-group ingestor services its group from half of max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes a waiting reader: it pauses fetching and polls through the same control turn. Each job polls once. The driver can discard its own prefetched copies; the next admitted read resumes from its unread position. No record buffer is added.<br>A consumer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s LeaveGroup timeout.<br>A fetch response is at most receive.message.max.bytes, which librdkafka derives as fetch.max.bytes + 512 and at least 100000000 unless set; a larger response fails the broker connection, which librdkafka reconnects. |
+| Network waits | connector admission and local TLS file reads during client creation: unbounded<br>librdkafka threads initializing during client creation: driver default, 60 s for the driver's threads to start<br>name resolution: unbounded<br>connection setup: TCP, TLS and SASL: driver default, socket.connection.setup.timeout.ms, 30 s<br>a fetch: driver default, socket.timeout.ms, 60 s<br>a consumer-group offset commit: fixed 30s<br>the driver giving up a commit whose deadline passed, or the last commit of a consumer it closes in MODE NO ACK: driver default, session.timeout.ms, 45 s, while it finds no coordinator, and socket.timeout.ms, 60 s, for each of at most 3 attempts to send the commit and have it answered<br>metadata, partition inspection, offset lookups, watermarks and seeks including executor admission: driver default, socket.timeout.ms, 60 s per control job<br>subscribe, assign, pause, resume fetches and unsubscribe: unbounded<br>taking up or giving up a consumer-group assignment, including connector admission: unbounded<br>destroying a consumer that joined its group, for its LeaveGroup answer: driver default, 5 s per LeaveGroup request |
+| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor supplies group.id, auto.offset.reset and enable.auto.commit, and disables enable.partition.eof. The client may set allow.auto.create.topics; otherwise librdkafka's consumer default is false.<br>librdkafka uses reconnect.backoff.ms (100 ms) and reconnect.backoff.max.ms (10 s) to schedule its own broker reconnects. The host's retry policy paces its next call.<br>An inherited consumer-group reader disables automatic offset storage and stores only positions in its committed external partition set. It pauses and rewinds an unadmitted partition through connector control execution, retaining its position until that work finishes. The broker confirms that exact unread starting offset before the reader can retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader after a topology commit admits the partition.<br>Connector control execution uses the node's connector semaphore. librdkafka sends a commit again by itself once the group has a reachable coordinator, and a commit still unanswered after its caller's 30 s deadline retains its worker and the ingestor's one in-flight commit until librdkafka ends it. Native subscribe, assign, pause, resume and unsubscribe from explicit control calls have no cancellable deadline; their caller waits socket.timeout.ms at most. A group rebalance yields its poll until the connector worker finishes the native assignment or revocation, with no separate timer and no new fetch in between.<br>While the host holds the loop, during a read allowance hold or while a payload waits for a data-path permit, a consumer-group ingestor services its group from half of max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes a waiting reader: it pauses fetching and polls through the same control turn. Each job polls once. The driver can discard its own prefetched copies; the next admitted read resumes from its unread position. No record buffer is added.<br>A consumer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s LeaveGroup timeout.<br>A fetch response is at most receive.message.max.bytes, which librdkafka derives as fetch.max.bytes + 512 and at least 100000000 unless set; a larger response fails the broker connection, which librdkafka reconnects. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#kafka-topic-ingest).
@@ -2117,9 +2132,11 @@ That costs one commit round trip per batch, which `ACK PARALLEL` spreads over ev
 batch. When a commit fails, `DESCRIBE INGESTOR` shows the outcome. A setup refusal, such as denied
 access to the consumer group, appears as `misconfigured`. A commit the broker has not answered
 within thirty seconds appears as a transient error. After a failed commit the ingestor reads the
-batch again, so its output can repeat. The status clears once a later commit is answered. A
-graceful stop's save and an ownership move wait for the answer to every commit of the work they
-drain, the move within its entity gate deadline.
+batch again, so its output can repeat. The status clears once a later commit is answered. A broker
+restart does not by itself fail a commit that was on its way: the ingestor's client finds the
+group's coordinator again and sends the commit once more. Only an outage that leaves it no time for
+that within the thirty seconds does. A graceful stop's save and an ownership move wait for the
+answer to every commit of the work they drain, the move within its entity gate deadline.
 
 Under `OFFSET BY CONSUMER GROUP`, a consumer that stops heartbeating without leaving its group,
 because its node was killed, paused or cut off from the broker, keeps its partitions until the group
@@ -2130,9 +2147,10 @@ partitions, and records flow again, only after that expiry. A graceful stop or a
 leaves the group first, so its partitions move without that wait. `OFFSET BY DOMAIN` assigns
 partitions through the domain schedule and waits for no group session.
 
-Stopping or dropping a Kafka ingestor returns without waiting for its consumers to be destroyed.
-The node destroys each one in a blocking call behind its connector semaphore, where a consumer that joined its group
-waits up to five seconds for the coordinator to answer its LeaveGroup request; see
+Stopping or dropping a Kafka ingestor returns without waiting for its consumers to be destroyed. The
+node destroys each one in a blocking call behind its connector semaphore, where a consumer that
+joined its group waits up to five seconds for the coordinator to answer its LeaveGroup request,
+under `OFFSET BY CONSUMER GROUP` in `MODE NO ACK` after it committed what it has read once more; see
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement).
 
 Under `OFFSET BY CONSUMER GROUP`, `MODE NO ACK` is the consumer's auto-commit: the consumer
@@ -2756,8 +2774,9 @@ An `amqps` connection trusts the platform roots and the PEM certificates in `tls
 verifies the broker certificate against the host `addr` names, whichever of its addresses was
 dialled. A client names `tls_cert_file` and `tls_key_file` together or not at all. With them, the
 connection presents that PEM certificate chain and its unencrypted PEM private key, PKCS #8,
-PKCS #1 or SEC1, to a broker that asks for a client certificate. A file that cannot be read, or that
-holds no PEM certificate or no private key, fails the connection as a configuration error. A broker
+PKCS #1 or SEC1, to a broker that asks for a client certificate. A file that cannot be read, that is
+damaged, or that holds no PEM certificate or no private key, fails the connection as a configuration
+error that [names the file](#tls-client-configuration). A broker
 that requires a client certificate and receives none, or one it does not accept, ends the TLS
 session with an alert: `DESCRIBE INGESTOR` shows that the broker refused the TLS session, naming the
 alert, as the transient error, and the instance tries again on its
@@ -4424,6 +4443,19 @@ or replacing its ingestor ends that exact intake, including signaling data intak
 acknowledgement wait returns HTTP 503 or the equivalent WebSocket outcome frame. A request admitted
 before the ending may still finish. The next payload on a retained ended route closes with 1013.
 Open a new connection for a replacement ingestor.
+
+A statement that pauses a domain can rebuild the domain's execution, which stops the domain's
+ingestors on every node; an endpoint ingestor runs again only once the domain does. The endpoint
+keeps its route meanwhile, and the ingestor's quiesce, which stays engaged across the stop, answers
+in the ingestor's place as its `ON QUIESCE` mode declares: `BUFFER` keeps the request, answering 202
+at once under `RESPOND IMMEDIATE`, and `REJECT` answers 503 with `Retry-After`. The same holds for a
+request whose route was resolved while the stopped ingestor still ran, such as one still uploading
+its body when the ingestor stopped, and for each frame of a WebSocket connection opened before the
+stop. The ingestor's next run delivers what `BUFFER` kept. If the pause ends before that run
+starts, an HTTP request waits in the buffer for it and is answered once it is delivered, a new
+WebSocket upgrade is answered 503, and an established connection closes with 1013 on its next frame,
+so its client reaches the next run on a new connection. An ingestor whose input the statement
+replaces ends its quiesce instead, which refuses with 503 what it would have kept.
 Stopping a domain withdraws only its routes and intakes; other domains on the same host and path
 continue receiving requests. A withdrawn route returns HTTP 404.
 

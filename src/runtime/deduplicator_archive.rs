@@ -23,7 +23,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Cancellation, ChargedBytes, Executor, MemoryClass, Reservation};
 use nervix_expiry_map::ExpiryMap;
-use nervix_models::Timestamp;
+use nervix_models::{DecimalType, Timestamp, i256};
 use nervix_primitives::sync::StdArc;
 
 use super::{
@@ -369,9 +369,11 @@ fn restored_key_fixed_bytes() -> u64 {
 /// The most restore metadata converting an archived keyspace takes: `keys` keys of `parts` parts
 /// each, whose Arrow groups hold the bytes `groups` yields. Absent when it exceeds 64 bits.
 ///
-/// A key's entry and parts have one size whatever its values. Its text and byte values are copied
-/// out of the Arrow groups that hold them, so all of them together never exceed the groups, and one
-/// key's never exceed the largest of them.
+/// A key's entry and parts have one size whatever its values, the box a decimal field's value is
+/// held in included: it is wider than the 16 bytes a narrow decimal column gives the value, so the
+/// groups do not cover it. Its text and byte values are copied out of the Arrow groups that hold
+/// them, so all of them together never exceed the groups, and one key's never exceed the largest of
+/// them.
 pub(crate) fn restored_keyspace_bytes(
     keys: u64,
     schema: &ArrowSchema,
@@ -384,7 +386,12 @@ pub(crate) fn restored_keyspace_bytes(
         .map(|field| column_depth(field.data_type()))
         .max()
         .unwrap_or(1);
-    let part_bytes = parts.checked_mul(std::mem::size_of::<ReorderKeyPart>())?;
+    let mut part_bytes = parts.checked_mul(std::mem::size_of::<ReorderKeyPart>())?;
+    for field in fields {
+        if DecimalType::of_arrow(field.data_type()).is_some() {
+            part_bytes = part_bytes.checked_add(std::mem::size_of::<i256>())?;
+        }
+    }
     let part_bytes = u64::try_from(part_bytes).ok()?;
     let key_bytes = restored_key_fixed_bytes().checked_add(part_bytes)?;
     let mut bytes = keys.checked_mul(key_bytes)?;
@@ -596,9 +603,9 @@ mod tests {
     /// A key field type, bounded to two collection levels over any supported scalar.
     fn generated_key_type(entropy: &mut Entropy<'_>, depth: usize) -> DataType {
         let bound = if depth == 0 {
-            nonzero!(15_usize)
-        } else {
             nonzero!(17_usize)
+        } else {
+            nonzero!(19_usize)
         };
         match entropy.index(bound) {
             0 => DataType::Int8,
@@ -616,12 +623,14 @@ mod tests {
             12 => DataType::Binary,
             13 => DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
             14 => DataType::Duration(TimeUnit::Nanosecond),
+            15 => DataType::Decimal128(10, 2),
+            16 => DataType::Decimal256(40, 4),
             index => {
                 let element = StdArc::new(Field::new_list_field(
                     generated_key_type(entropy, depth - 1),
                     true,
                 ));
-                if index == 15 {
+                if index == 17 {
                     DataType::List(element)
                 } else {
                     DataType::FixedSizeList(element, 2)
@@ -644,6 +653,7 @@ mod tests {
         Datetime(i64),
         Duration(i64),
         List(Vec<ExactPart>),
+        Decimal(nervix_models::i256),
     }
 
     impl From<&ReorderKeyPart> for ExactPart {
@@ -660,6 +670,7 @@ mod tests {
                 ReorderKeyPart::Datetime(value) => Self::Datetime(*value),
                 ReorderKeyPart::Duration(value) => Self::Duration(*value),
                 ReorderKeyPart::List(values) => Self::List(values.iter().map(Self::from).collect()),
+                ReorderKeyPart::Decimal(value) => Self::Decimal(**value),
             }
         }
     }
@@ -799,6 +810,38 @@ mod tests {
             }
             DataType::Duration(TimeUnit::Nanosecond) => {
                 values!(DurationNanosecondArray, entropy.any_i64())
+            }
+            // Values well within their digits: below ten to the tenth for ten digits, and any 64-bit
+            // integer for forty.
+            DataType::Decimal128(_, _) => {
+                let mut values = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    if entropy.flag() {
+                        values.push(None);
+                    } else {
+                        values.push(Some(i128::from(entropy.any_i64() % 10_000_000_000)));
+                    }
+                }
+                let array =
+                    arrow_array::Decimal128Array::from(values).with_data_type(data_type.clone());
+                let array: ArrayRef = StdArc::new(array);
+                array
+            }
+            DataType::Decimal256(_, _) => {
+                let mut values = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    if entropy.flag() {
+                        values.push(None);
+                    } else {
+                        values.push(Some(nervix_models::i256::from_i128(i128::from(
+                            entropy.any_i64(),
+                        ))));
+                    }
+                }
+                let array =
+                    arrow_array::Decimal256Array::from(values).with_data_type(data_type.clone());
+                let array: ArrayRef = StdArc::new(array);
+                array
             }
             DataType::List(field) => {
                 let mut offsets = vec![0_i32];
@@ -1043,6 +1086,93 @@ mod tests {
                 [0..1, 1..2]
             );
         }
+    }
+
+    /// A decimal column stores 16 or 32 bytes for each row, a missing value's included. A present
+    /// decimal counts the wider column's bytes, since a key part does not know its column's digits.
+    /// Each key here also counts 8 bytes for its first-seen time and 8 for its `U64`, so under 64
+    /// bytes two keys missing a narrow decimal (32 each) share a group and two missing a wide one
+    /// (48 each) do not.
+    #[nervix_primitives::test]
+    async fn decimal_keys_count_their_column_width_in_each_archive_group() {
+        for (decimal, expected) in [
+            (DataType::Decimal128(10, 2), vec![0..1, 1..2, 2..4]),
+            (DataType::Decimal256(40, 4), vec![0..1, 1..2, 2..3, 3..4]),
+        ] {
+            let schema = key_schema(&[DataType::UInt64, decimal]);
+            let price = |unscaled| {
+                ReorderKeyPart::Decimal(Box::new(nervix_models::i256::from_i128(unscaled)))
+            };
+            let mut keys = ExpiryMap::new();
+            for (id, part) in [
+                (1, price(1990)),
+                (2, price(-5)),
+                (3, ReorderKeyPart::Null),
+                (4, ReorderKeyPart::Null),
+            ] {
+                assert!(keys.insert(
+                    DeduplicatorKey::new(vec![ReorderKeyPart::UInt64(id), part]),
+                    Timestamp::from_unix_nanos(123),
+                ));
+            }
+            let generation = StdArc::new(Generation {
+                owner_bytes: 0,
+                _private: None,
+                revision: 1,
+                value: PublishedKeys {
+                    incarnation: None,
+                    keys: ReplicatedDeduplicatorState::published_keys(&keys),
+                },
+            });
+            let executor = Executor::default();
+            let stored = mapped_keyspace(&executor, 1, &generation.value, &schema).await;
+            let published = CapturedDeduplicatorKeyspace::from_generation(generation);
+            for keyspace in [published, stored] {
+                assert_eq!(keyspace.groups(&schema, 64).assured("groups fit"), expected);
+            }
+        }
+    }
+
+    /// A narrow decimal takes 16 bytes of its Arrow column and a 32-byte box of the restored key, so
+    /// the archive's groups alone do not cover a keyspace keyed by one.
+    #[nervix_primitives::test]
+    async fn keys_of_one_narrow_decimal_stay_within_their_conversion_bound() {
+        const KEYS: u64 = 2_000;
+        let schema = key_schema(&[DataType::Decimal128(10, 2)]);
+        let mut keys = ExpiryMap::new();
+        for unscaled in 0..KEYS {
+            let price = ReorderKeyPart::Decimal(Box::new(i256::from_i128(unscaled.into())));
+            let seen_at = i64::try_from(unscaled).assured("two thousand keys fit 64 bits");
+            assert!(keys.insert(
+                DeduplicatorKey::new(vec![price]),
+                Timestamp::from_unix_nanos(seen_at),
+            ));
+        }
+        let keyspace = CapturedDeduplicatorKeyspace::from_generation(StdArc::new(Generation {
+            owner_bytes: 0,
+            _private: None,
+            revision: 1,
+            value: PublishedKeys {
+                incarnation: None,
+                keys: ReplicatedDeduplicatorState::published_keys(&keys),
+            },
+        }));
+        let executor = executor();
+        let (restored, groups) =
+            archived_and_restored(&executor, &keyspace, &schema, 16 * 1024).await;
+        let charged = converted(&executor, restored, None).await.charged_bytes;
+        let most =
+            restored_keyspace_bytes(KEYS, &schema, groups).assured("a small keyspace has a bound");
+        assert!(
+            charged <= most,
+            "the conversion takes {charged} of {most} bytes"
+        );
+        let box_bytes =
+            u64::try_from(std::mem::size_of::<i256>()).assured("an integer's size fits 64 bits");
+        assert!(
+            charged > most - KEYS * box_bytes,
+            "the groups alone do not cover the keys' boxes"
+        );
     }
 
     #[test]
@@ -1295,6 +1425,8 @@ mod tests {
             DataType::Binary,
             DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
             DataType::Duration(TimeUnit::Nanosecond),
+            DataType::Decimal128(10, 2),
+            DataType::Decimal256(40, 4),
             DataType::List(StdArc::new(Field::new_list_field(DataType::Int64, true))),
         ];
         let schema = key_schema(&key_types);
@@ -1314,6 +1446,8 @@ mod tests {
             ReorderKeyPart::Bytes(vec![255; 32 * 1024 + 3]),
             ReorderKeyPart::Datetime(7),
             ReorderKeyPart::Duration(9),
+            ReorderKeyPart::Decimal(Box::new(i256::from_i128(-1_999))),
+            ReorderKeyPart::Decimal(Box::new(i256::from_i128(199_999))),
             ReorderKeyPart::Null,
         ]);
         assert_key_section_charge(&keyspace, &schema, 0..1);

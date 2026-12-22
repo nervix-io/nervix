@@ -167,16 +167,26 @@ impl Value {
                     _ => 0,
                 };
                 let kind = host::FieldType::from(ty);
-                if index == 0 {
-                    snapshot.add(
+                // A decimal level names its digits, which only the decimal forms take.
+                match (index, ty) {
+                    (0, nervix_models::ParseAsType::Decimal(decimal)) => snapshot.add_decimal(
+                        field.name.as_str(),
+                        decimal.precision(),
+                        decimal.scale(),
+                        field.optional,
+                        field.sensitive,
+                    )?,
+                    (0, _) => snapshot.add(
                         field.name.as_str(),
                         kind,
                         length,
                         field.optional,
                         field.sensitive,
-                    )?;
-                } else {
-                    snapshot.element(kind, length)?;
+                    )?,
+                    (_, nervix_models::ParseAsType::Decimal(decimal)) => {
+                        snapshot.element_decimal(decimal.precision(), decimal.scale())?
+                    }
+                    (_, _) => snapshot.element(kind, length)?,
                 }
             }
         }

@@ -11,7 +11,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::{BranchLifetime, StateOpening, StateRemoval};
 use nervix_execution::{Cancellation, Executor};
 use nervix_expiry_map::ExpiryMap;
-use nervix_models::{ModelName, Timestamp};
+use nervix_models::{ModelName, Timestamp, i256};
 use nervix_primitives::sync::Arc;
 use nervix_vm::CompiledProgram as VmCompiledProgram;
 use ordered_float::OrderedFloat;
@@ -35,7 +35,7 @@ use super::{
     published_generation::{Generation, PublishedGenerations},
     replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
     snapshot_staging::SnapshotStaging,
-    vm_compile::compile_named_key_projection,
+    vm_compile::{KeyProjectionKind, compile_named_key_projection},
 };
 
 #[derive(Debug)]
@@ -247,6 +247,9 @@ enum DeduplicatorKeyPartSnapshot {
     Datetime(i64),
     Duration(i64),
     List(#[rkyv(omit_bounds)] Vec<DeduplicatorKeyPartSnapshot>),
+    /// A decimal's unscaled integer as 32 little-endian two's complement bytes, boxed so the
+    /// archived part of every other key keeps its size.
+    Decimal(Box<[u8; 32]>),
 }
 
 /// A serialization view of the current archived keyspace root, whose entries are converted from
@@ -436,6 +439,7 @@ impl From<&ReorderKeyPart> for DeduplicatorKeyPartSnapshot {
             ReorderKeyPart::Datetime(value) => Self::Datetime(*value),
             ReorderKeyPart::Duration(value) => Self::Duration(*value),
             ReorderKeyPart::List(values) => Self::List(values.iter().map(Self::from).collect()),
+            ReorderKeyPart::Decimal(value) => Self::Decimal(Box::new(value.to_le_bytes())),
         }
     }
 }
@@ -466,6 +470,9 @@ impl From<DeduplicatorKeyPartSnapshot> for ReorderKeyPart {
             DeduplicatorKeyPartSnapshot::List(values) => {
                 Self::List(values.into_iter().map(Self::from).collect())
             }
+            DeduplicatorKeyPartSnapshot::Decimal(value) => {
+                Self::Decimal(Box::new(i256::from_le_bytes(*value)))
+            }
         }
     }
 }
@@ -484,10 +491,17 @@ pub(super) fn compile_deduplicator_key_program(
             },
         ));
     }
-    let compiled = compile_named_key_projection(processor, key, input_schema, udfs, vm_settings)
-        .change_context_lazy(|| ProcessorCompileError::DeduplicatorKeyProgram {
-            processor: processor.clone(),
-        })?;
+    let compiled = compile_named_key_projection(
+        KeyProjectionKind::Deduplicator,
+        processor,
+        key,
+        input_schema,
+        udfs,
+        vm_settings,
+    )
+    .change_context_lazy(|| ProcessorCompileError::DeduplicatorKeyProgram {
+        processor: processor.clone(),
+    })?;
     Ok(CompiledDeduplicatorKeyProgram {
         key_column_offset: 0,
         key_count: key.schema.fields.len(),
@@ -636,6 +650,7 @@ impl ReplicatedDeduplicatorState {
         published: &Generation<PublishedKeys>,
     ) -> Result<PersistedRuntimeStateEntry, Report<RuntimePersistenceError>> {
         Ok(PersistedRuntimeStateEntry {
+            lineage: self.placement.checkpoint_lineage.current(),
             lsm: published.revision,
             payload: encode_deduplicator_snapshot(&published.value)?,
         })
@@ -659,7 +674,7 @@ impl BranchSnapshotCodec for DeduplicatorSnapshotCodec {
             return Ok(None);
         };
         store
-            .persist_latest_snapshot(&state.placement, snapshot.lsm, &snapshot.payload)
+            .persist_captured_snapshot(&state.placement, &snapshot)
             .change_context(RuntimeStateOperationError::Persistence)?;
         Ok(Some(snapshot.lsm))
     }
@@ -898,7 +913,7 @@ fn generated_key_part_at_depth(
     arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
     depth: usize,
 ) -> ReorderKeyPart {
-    let kind = arbitrary.entropy().byte() % if depth == 0 { 10 } else { 11 };
+    let kind = arbitrary.entropy().byte() % if depth == 0 { 11 } else { 12 };
     match kind {
         0 => ReorderKeyPart::Null,
         1 => ReorderKeyPart::Boolean(arbitrary.entropy().flag()),
@@ -912,6 +927,10 @@ fn generated_key_part_at_depth(
         9 => {
             let bytes = std::array::from_fn(|_| arbitrary.entropy().byte());
             ReorderKeyPart::Float32(OrderedFloat(f32::from_le_bytes(bytes)))
+        }
+        10 => {
+            let decimal = arbitrary.decimal_type();
+            ReorderKeyPart::Decimal(Box::new(arbitrary.decimal_value(decimal).unscaled()))
         }
         _ => ReorderKeyPart::List(
             arbitrary.records(|value| generated_key_part_at_depth(value, depth - 1)),
@@ -1039,13 +1058,26 @@ mod tests {
     use ordered_float::OrderedFloat;
 
     use super::{
-        AdmittedKey, DeduplicatorKey, DeduplicatorKeyspace, PublishedKeys, ReorderKeyPart,
-        ReplicatedDeduplicatorState, RowAdmission, RuntimeStatePlacement,
-        decode_deduplicator_snapshot, encode_deduplicator_snapshot,
+        AdmittedKey, DeduplicatorKey, DeduplicatorKeyPartSnapshot, DeduplicatorKeyspace,
+        PublishedKeys, ReorderKeyPart, ReplicatedDeduplicatorState, RowAdmission,
+        RuntimeStatePlacement, decode_deduplicator_snapshot, encode_deduplicator_snapshot,
     };
     use crate::runtime::{BranchKey, RuntimeState, test_fixtures::string_branch_key};
 
     const MAX_TIME: Duration = Duration::from_secs(600);
+
+    /// A text and bytes were the widest payloads of a key part before a `DECIMAL` joined it, in
+    /// memory and archived, so an enum of the widest two has the size a key part had.
+    #[test]
+    fn a_decimal_makes_no_key_part_larger() {
+        let in_memory = size_of::<Result<String, Vec<u8>>>();
+        assert_eq!(size_of::<ReorderKeyPart>(), in_memory);
+        assert_eq!(size_of::<DeduplicatorKeyPartSnapshot>(), in_memory);
+        assert_eq!(
+            size_of::<rkyv::Archived<DeduplicatorKeyPartSnapshot>>(),
+            size_of::<rkyv::Archived<Result<i64, String>>>()
+        );
+    }
 
     fn empty_state() -> Arc<ReplicatedDeduplicatorState> {
         state_of(None)
@@ -1055,6 +1087,7 @@ mod tests {
     /// published in it.
     fn state_of(branch_key: Option<BranchKey>) -> Arc<ReplicatedDeduplicatorState> {
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("test").assured("the domain name is well formed"),
             state: RuntimeState::Deduplicator {
                 schema: SchemaFingerprint::from_digest([7; 32]),

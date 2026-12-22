@@ -27,11 +27,10 @@ work; changing the interval changes their retry pace, not the work of healthy co
 
 The leader's maintenance, archive retention and restore staging maintenance have no polling rate
 either: each runs when what it reads changes and at the exact instant something it keeps becomes
-due. A failed registry synchronization after a leadership change is retried on
-`--control-plane-leadership-sync-retry`, 250 milliseconds by default. A restore staging round that
-finds no room for its working set in the `bulk` memory class is skipped and retried on
-`--control-plane-restore-staging-memory-retry-interval`, one second by default; a larger `bulk`
-class makes such skips rarer, and the interval changes only how soon a skipped round runs again.
+due. A restore staging round that finds no room for its working set in the `bulk` memory class is
+skipped and retried on `--control-plane-restore-staging-memory-retry-interval`, one second by
+default; a larger `bulk` class makes such skips rarer, and the interval changes only how soon a
+skipped round runs again.
 
 ## The Two Inputs
 
@@ -418,7 +417,7 @@ them.
 | Prerequisite | Comes from | Two nodes run together when the values are | How to change it |
 | --- | --- | --- | --- |
 | Cluster identity | `--cluster-id`, `default` unless given, which the node's certificate also names | Equal | Provision it with the cluster; a node with another identity is refused |
-| Trust root | The trust anchors in `--interconnect-tls-ca` | Equal | Replace the anchors on every node; a node reloads its credentials without a restart, every `--interconnect-tls-reload-interval` (`1s`), and connections between nodes that hold different anchors are refused until both ends hold the same ones |
+| Trust root | The trust anchors in `--interconnect-tls-ca` | Equal | Replace the anchors on every node and send each node SIGHUP, which [reloads its credentials](node-file-reload.md) without a restart; connections between nodes that hold different anchors are refused until both ends hold the same ones |
 | Wire contract | The build | Equal | Run every node on a build that speaks the same contract |
 | Largest command and largest management event | The build: 1 MiB and 68 KiB | Equal | Run every node on a build with the same floors |
 | Durability promise | The build: `fsync every append` | Equal | Run every node on a build with the same promise |

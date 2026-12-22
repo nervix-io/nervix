@@ -40,7 +40,9 @@ pub(in crate::runtime) struct EndpointIntakePlan {
 ///
 /// A request is admitted and dispatched by the host on the request path, so the ingestor reads
 /// nothing itself. Starting it binds its routes; closing it, or dropping it when its task ends any
-/// other way, unbinds them, so a stopped ingestor's routes never keep receiving requests.
+/// other way, ends its intake, so a stopped ingestor's routes never keep receiving requests through
+/// it. The host decides how: an intake that ends while the ingestor's quiesce is engaged leaves a
+/// stand-in that admits only into that quiesce.
 pub(in crate::runtime) struct EndpointIntake {
     runtime: Runtime,
     routes: Vec<HttpRouteKey>,
@@ -116,10 +118,16 @@ const _: () = assert!(matches!(
 impl EndpointIntake {
     /// Binds every route to `intake`, so the requests arriving on it enter the host.
     fn bind(&mut self, intake: EndpointIngestBinding) -> EndpointBinding<EndpointIngestBinding> {
+        let context = &intake
+            .graph
+            .as_ref()
+            .assured("a starting endpoint ingestor binds the intake of its graph")
+            .intake
+            .context;
         let identity = DomainNodeRef::node_in(
-            intake.intake.context.domain.clone(),
+            context.domain.clone(),
             ModelKind::Ingestor,
-            intake.intake.context.ingestor.clone(),
+            context.ingestor.clone(),
         );
         let binding =
             self.runtime
@@ -132,10 +140,7 @@ impl EndpointIntake {
 
     fn unbind(&mut self) -> Option<EndpointBinding<EndpointIngestBinding>> {
         let binding = self.bound.take()?;
-        self.runtime
-            .inner
-            .endpoint_intake_routes
-            .unbind(&binding, &self.routes);
+        self.runtime.end_endpoint_intake(&binding, &self.routes);
         Some(binding)
     }
 }
@@ -370,6 +375,86 @@ pub(super) mod tests {
         .await
     }
 
+    /// The fixture's unpaced domain `domain` in `status`, as the committed state carries it.
+    fn fixture_domain(
+        domain: &DomainName,
+        status: DomainStatus,
+    ) -> BTreeMap<DomainName, DomainState> {
+        BTreeMap::from([(
+            domain.clone(),
+            DomainState {
+                labels: nervix_models::EntityLabels::default(),
+                id: domain.clone(),
+                config: DomainConfig {
+                    pace: DomainPace::Unpaced,
+                },
+                status,
+                start_version: 0,
+                last_start: nervix_models::DomainStartPoint::Resume,
+                clock: None,
+                stop: None,
+            },
+        )])
+    }
+
+    /// Pauses the fixture's running domain as applying a statement's pause does: the domain's
+    /// clock publishes the pause, and then every ingestor's quiesce engages.
+    fn pause_fixture_domain(runtime: &Runtime, domain: &DomainName) {
+        runtime.sync_domains(&fixture_domain(domain, DomainStatus::Paused));
+        runtime.engage_domain_ingestor_quiesce(domain);
+    }
+
+    /// The relay rows the fixture's `events` relay delivers to a new subscription of `runtime`.
+    async fn subscribe_to_fixture_events(
+        runtime: &Runtime,
+        domain: &DomainName,
+    ) -> RelaySubscriptionReceiver<RelayRecordBatch> {
+        let subscriber = RelaySubscriptionDefinition::new(
+            Arc::new(compile_schema(&CreateSchema {
+                labels: Default::default(),
+                name: named("event"),
+                fields: vec![SchemaField {
+                    name: named("user_id"),
+                    ty: ParseAsType::I64,
+                    optional: false,
+                    sensitive: false,
+                }],
+            })),
+            ResolvedParametrization::unparametrized(),
+        );
+        runtime
+            .subscribe_stream(domain, &named("events"), &subscriber)
+            .await
+            .expect("the relay accepts its subscriber")
+    }
+
+    /// The `user_id`s of the next `count` rows `delivered` receives, in the order it receives
+    /// them, each batch within ten seconds. A batch can carry several of them.
+    async fn next_user_ids(
+        delivered: &mut RelaySubscriptionReceiver<RelayRecordBatch>,
+        count: usize,
+        what: &str,
+    ) -> Vec<i64> {
+        let mut user_ids = Vec::with_capacity(count);
+        while user_ids.len() < count {
+            let rows = nervix_primitives::time::timeout(Duration::from_secs(10), delivered.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{what} reach the relay within ten seconds"))
+                .expect("the subscription remains open");
+            for row in 0..rows.record_batch().num_rows() {
+                match rows
+                    .batch
+                    .value(row, "user_id")
+                    .expect("the relay has the user_id field")
+                {
+                    Some(RuntimeValue::I64(user_id)) => user_ids.push(user_id),
+                    other => panic!("the relay row carries an I64 user_id, not {other:?}"),
+                }
+            }
+        }
+        user_ids
+    }
+
     /// Starts, on `runtime`, a running domain whose endpoint ingestors `ingestors` all read `/events`
     /// on `edge.example.com` through one codec of `wire_format`, in the order given.
     async fn start_endpoint_ingestors(
@@ -378,21 +463,7 @@ pub(super) mod tests {
         ingestors: &[EndpointIngestorFixture<'_>],
         wire_format: CodecWireFormat,
     ) -> Runtime {
-        runtime.sync_domains(&BTreeMap::from([(
-            domain.clone(),
-            DomainState {
-                labels: nervix_models::EntityLabels::default(),
-                id: domain.clone(),
-                config: DomainConfig {
-                    pace: DomainPace::Unpaced,
-                },
-                status: DomainStatus::Running,
-                start_version: 0,
-                last_start: nervix_models::DomainStartPoint::Resume,
-                clock: None,
-                stop: None,
-            },
-        )]));
+        runtime.sync_domains(&fixture_domain(domain, DomainStatus::Running));
 
         let schema = named::<SchemaName>("event");
         let wire_schema = named::<WireSchemaName>("event_wire");
@@ -511,6 +582,9 @@ pub(super) mod tests {
             .intake()
             .as_deref()
             .assured("the fixture starts its endpoint ingestor")
+            .graph
+            .as_ref()
+            .assured("the fixture's running ingestor has its graph")
             .intake
             .context
             .output_routes
@@ -907,6 +981,143 @@ pub(super) mod tests {
                 .value(0, "user_id")
                 .expect("the relay has the user_id field"),
             Some(RuntimeValue::I64(7))
+        );
+        runtime.shutdown().await;
+    }
+
+    /// A statement that pauses the domain publishes the pause in the domain's clock before it
+    /// engages the ingestors' quiesce. A request the ingestor let in just before then takes its
+    /// ingestion time once its body is decoded, after the clock already shows the pause. The pause
+    /// holds new intake through the quiesce and lets work admitted before it run on, so the request
+    /// is answered as accepted and its row reaches the relay while the domain is paused.
+    #[nervix_primitives::test]
+    async fn a_request_admitted_before_a_pause_reaches_its_relay_while_the_domain_is_paused() {
+        let domain = domain("default");
+        let ingestor = named::<IngestorName>("event_ingestor");
+        let executor = single_worker_executor();
+        let runtime = Runtime::with_executor(executor.clone());
+        attach_loopback_cluster(
+            &runtime,
+            &ClusterNodeName::parse("node-1").expect("valid node name"),
+        )
+        .await;
+        let runtime =
+            start_endpoint_ingestor(runtime, &domain, &ingestor, unfolding_wire_format()).await;
+        let mut delivered = subscribe_to_fixture_events(&runtime, &domain).await;
+        let route = runtime
+            .resolve_endpoint("edge.example.com", "/events")
+            .into_route()
+            .expect("the endpoint is installed");
+        // The request is admitted and then waits for a data-path permit to decode its body, before
+        // it takes its ingestion time.
+        let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
+        let cancellation = CancellationToken::new();
+        let mut request = std::pin::pin!(route.dispatch(
+            &runtime,
+            br#"{"user_id":7}"#,
+            IngestMetadataRow::headers(&NoIngestHeaders, &nervix_connector::NoIngestMetadata(0)),
+            &cancellation,
+        ));
+        nervix_primitives::time::timeout(Duration::from_secs(10), async {
+            loop {
+                assert!(futures_util::poll!(request.as_mut()).is_pending());
+                if executor
+                    .snapshot()
+                    .semaphore(CpuSemaphore::DataPath)
+                    .waiting
+                    > 1
+                {
+                    break;
+                }
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request is admitted and queues behind the fixture's job");
+
+        pause_fixture_domain(&runtime, &domain);
+        filled.release().await;
+        assert!(
+            request.await.is_accepted(),
+            "the request admitted before the pause is accepted"
+        );
+        assert_eq!(
+            next_user_ids(&mut delivered, 1, "the request admitted before the pause").await,
+            vec![7]
+        );
+        runtime.shutdown().await;
+    }
+
+    /// A statement that pauses the domain can rebuild it, which stops the endpoint's ingestor; the
+    /// ingestor runs again only once the domain does. Its quiesce stays engaged across that stop,
+    /// and a request that reaches the endpoint meanwhile follows the ingestor's `ON QUIESCE` mode,
+    /// whichever copy of the ingestor its route led to: this one's `BUFFER` keeps it and answers it
+    /// as accepted. That holds for a request whose route was resolved while the stopped copy still
+    /// ran, as one still uploading its body at the stop does, and for one that arrives after the
+    /// stop. The ingestor's next copy delivers both.
+    #[nervix_primitives::test]
+    async fn requests_reaching_an_ingestor_stopped_inside_its_quiesce_are_kept_for_its_next_copy() {
+        let domain = domain("default");
+        let ingestor = named::<IngestorName>("event_ingestor");
+        let runtime = Runtime::default();
+        attach_loopback_cluster(
+            &runtime,
+            &ClusterNodeName::parse("node-1").expect("valid node name"),
+        )
+        .await;
+        let runtime =
+            start_endpoint_ingestor(runtime, &domain, &ingestor, event_wire_format()).await;
+        let mut delivered = subscribe_to_fixture_events(&runtime, &domain).await;
+        let uploading = runtime
+            .resolve_endpoint("edge.example.com", "/events")
+            .into_route()
+            .expect("the endpoint is installed");
+
+        pause_fixture_domain(&runtime, &domain);
+        runtime
+            .stop_ingestor_unit(&domain, &ingestor, Unit::SINGLE, RouteStop::Finish)
+            .await
+            .expect("the paused domain's rebuild stops the ingestor");
+        let cancellation = CancellationToken::new();
+        let metadata =
+            IngestMetadataRow::headers(&NoIngestHeaders, &nervix_connector::NoIngestMetadata(0));
+        assert!(
+            uploading
+                .dispatch(&runtime, br#"{"user_id":1}"#, metadata, &cancellation)
+                .await
+                .is_accepted(),
+            "a request routed to the copy that stopped inside its quiesce is kept by that quiesce"
+        );
+        let arriving = runtime
+            .resolve_endpoint("edge.example.com", "/events")
+            .into_route()
+            .expect("the endpoint keeps its route while its ingestor is stopped in its quiesce");
+        assert_eq!(
+            arriving.refusal(),
+            None,
+            "the quiesce's BUFFER takes a request that arrives while the ingestor is stopped"
+        );
+        assert!(
+            arriving
+                .dispatch(&runtime, br#"{"user_id":2}"#, metadata, &cancellation)
+                .await
+                .is_accepted(),
+            "a request that arrives while the ingestor is stopped is kept by its quiesce"
+        );
+
+        // The domain runs again: the ingestor's next copy starts, and then the pause ends.
+        runtime.sync_domains(&fixture_domain(&domain, DomainStatus::Running));
+        runtime
+            .start_missing_domain_ingestors(&domain)
+            .await
+            .expect("the ingestor's next copy starts");
+        runtime.release_domain_ingestor_quiesce(&domain);
+        let mut users = next_user_ids(&mut delivered, 2, "the kept requests").await;
+        users.sort_unstable();
+        assert_eq!(
+            users,
+            vec![1, 2],
+            "the next copy delivers each kept request"
         );
         runtime.shutdown().await;
     }

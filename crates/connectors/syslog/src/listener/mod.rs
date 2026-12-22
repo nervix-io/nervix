@@ -105,7 +105,6 @@ impl ConfiguredStreamAccept {
     }
 }
 
-const SYSLOG: &str = "syslog";
 mod settings;
 pub use settings::{
     SyslogIntakeQueueCapacity, SyslogListenerSettings, SyslogListenerSettingsError,
@@ -374,8 +373,11 @@ impl IngestorConnector for SyslogListenerIngestor {
         async move {
             let tls_acceptor = match &plan.client.transport {
                 SyslogListenerTransport::Tls { files, .. } => {
-                    let config = tls_server_config(files, &host.tls_policy())
-                        .change_context(IngestorError::Open { connector: SYSLOG })?;
+                    let config = tls_server_config(files, &host.tls_policy()).change_context(
+                        IngestorError::Open {
+                            connector: Self::connector_name(),
+                        },
+                    )?;
                     Some(TlsAcceptor::from(config))
                 }
                 SyslogListenerTransport::Udp | SyslogListenerTransport::Tcp { .. } => None,
@@ -419,7 +421,9 @@ impl IngestorConnector for SyslogListenerIngestor {
                             addr: self.bind_addr,
                             source,
                         })
-                        .change_context(IngestorError::Resume { connector: SYSLOG })
+                        .change_context(IngestorError::Resume {
+                            connector: Self::connector_name(),
+                        })
                     })?;
                     listener.listener = Some(socket);
                 }
@@ -430,7 +434,9 @@ impl IngestorConnector for SyslogListenerIngestor {
         let listener = self
             .bind_listener()
             .await
-            .change_context(IngestorError::Resume { connector: SYSLOG })?;
+            .change_context(IngestorError::Resume {
+                connector: Self::connector_name(),
+            })?;
         self.listener = Some(listener);
         Ok(IngestorResume::Ready)
     }
@@ -495,6 +501,12 @@ impl BrokerIngestorConnector for SyslogListenerIngestor {
 }
 
 impl SyslogListenerIngestor {
+    /// The one name every failure of this ingestor carries, as the vocabulary displays the
+    /// connector of its entity.
+    fn connector_name() -> &'static str {
+        Self::KIND.connector().keyword()
+    }
+
     fn on_listener_error(&mut self, error: Report<SyslogListenerError>) -> Report<IngestorError> {
         if matches!(
             error.current_context(),
@@ -506,7 +518,9 @@ impl SyslogListenerIngestor {
         } else {
             self.drop_listener();
         }
-        error.change_context(IngestorError::Read { connector: SYSLOG })
+        error.change_context(IngestorError::Read {
+            connector: Self::connector_name(),
+        })
     }
 
     async fn bind_listener(&self) -> error_stack::Result<SyslogListener, SyslogListenerError> {

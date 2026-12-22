@@ -735,6 +735,65 @@ static void test_boundary_fields_and_arguments(void) {
     HOLD(nx_cancel, longest);
 }
 
+static void test_boundary_decimal_fields_text_and_words(void) {
+    nx_fields *fields = nx_fields_new();
+    HOLD(nx_fields, fields);
+    // ANCHOR: decimal_fields
+    /* DECIMAL<10, 2> holds ten digits, two of them after the point. */
+    suite_check(nx_fields_add_decimal(fields, suite_bytes("price"), 5, 10, 2, false, false));
+    /* VEC<DECIMAL<40, 4>> is a list, then its decimal element. */
+    suite_check(nx_fields_add(fields, suite_bytes("fees"), 4, NX_TYPE_LIST, 0, false, false));
+    suite_check(nx_fields_element_decimal(fields, 40, 4));
+    // ANCHOR_END: decimal_fields
+    /* A decimal names its digits, so a bare NX_TYPE_DECIMAL level names none and is refused. */
+    suite_kind(nx_fields_add(fields, suite_bytes("bare"), 4, NX_TYPE_DECIMAL, 0, false, false),
+               NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_fields_add_decimal(fields, suite_bytes("wide"), 4, 77, 2, false, false),
+               NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_fields_add_decimal(fields, suite_bytes("odd"), 3, 10, 11, false, false),
+               NX_ERROR_INVALID_ARGUMENT);
+    suite_check(nx_fields_add(fields, suite_bytes("more"), 4, NX_TYPE_LIST, 0, false, false));
+    suite_kind(nx_fields_element(fields, NX_TYPE_DECIMAL, 0), NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_fields_element_decimal(fields, 0, 0), NX_ERROR_INVALID_ARGUMENT);
+
+    // ANCHOR: decimal_text_and_words
+    /* 19.90 under DECIMAL<10, 2> is the unscaled integer 1990 in 16 native-order bytes. */
+    uint8_t words[16];
+    suite_check(nx_decimal_words(suite_bytes("19.9"), 4, 10, 2, words, sizeof words));
+    size_t text_len = 0;
+    suite_check(nx_decimal_text(words, sizeof words, 10, 2, NULL, 0, &text_len));
+    uint8_t text[16];
+    REQUIRE(text_len <= sizeof text);
+    suite_check(nx_decimal_text(words, sizeof words, 10, 2, text, sizeof text, &text_len));
+    REQUIRE(suite_equal(text, text_len, "19.90"));
+    // ANCHOR_END: decimal_text_and_words
+    __int128 unscaled = 0;
+    memcpy(&unscaled, words, sizeof unscaled);
+    REQUIRE(unscaled == 1990);
+    uint8_t wide[32];
+    suite_check(nx_decimal_words(suite_bytes("-0.0001"), 7, 40, 4, wide, sizeof wide));
+    for (size_t i = 0; i < sizeof wide; ++i) REQUIRE(wide[i] == 0xff);
+    suite_check(nx_decimal_text(wide, sizeof wide, 40, 4, text, sizeof text, &text_len));
+    REQUIRE(suite_equal(text, text_len, "-0.0001"));
+    /* Text is read exactly: a digit the scale would lose, or one too many before the point, is
+     * refused rather than rounded, and words of the other width or with too many digits too. */
+    suite_kind(nx_decimal_words(suite_bytes("19.999"), 6, 10, 2, words, sizeof words),
+               NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_decimal_words(suite_bytes("100000000"), 9, 10, 2, words, sizeof words),
+               NX_ERROR_INVALID_ARGUMENT);
+    suite_kind(nx_decimal_words(suite_bytes("19.9"), 4, 10, 2, wide, sizeof wide),
+               NX_ERROR_INVALID_ARGUMENT);
+    unscaled = (__int128)10000000000;
+    memcpy(words, &unscaled, sizeof unscaled);
+    suite_kind(nx_decimal_text(words, sizeof words, 10, 2, text, sizeof text, &text_len),
+               NX_ERROR_INVALID_ARGUMENT);
+    /* A buffer below the text's length is refused after the length it needs is written. */
+    suite_check(nx_decimal_words(suite_bytes("19.9"), 4, 10, 2, words, sizeof words));
+    suite_kind(nx_decimal_text(words, sizeof words, 10, 2, text, 2, &text_len),
+               NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(text_len == 5);
+}
+
 /* ABI enums are signed discriminants: every named state is positive and distinguishable from
  * the others in its domain. The live cases below hold returned states to their actual meaning;
  * this boundary case also holds the full header vocabulary to those representation guarantees. */
@@ -809,7 +868,7 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_submission_uncertainty, NX_UNCERTAINTY_INTERRUPTED, NX_UNCERTAINTY_OWNER_LOST,
         NX_UNCERTAINTY_SESSION_LOST);
     DOMAIN(nx_inspection_column_scope, NX_INSPECTION_COLUMN_PARTITION, NX_INSPECTION_COLUMN_BRANCH,
-        NX_INSPECTION_COLUMN_STATE);
+        NX_INSPECTION_COLUMN_STATE, NX_INSPECTION_COLUMN_ORDERING_KEY);
     DOMAIN(nx_settlement, NX_SETTLEMENT_CONFIRMED, NX_SETTLEMENT_STALE_REFERENCE,
         NX_SETTLEMENT_WRONG_CONSUMER, NX_SETTLEMENT_INVALID_REASON, NX_SETTLEMENT_CONSUMER_ENDED);
     DOMAIN(nx_discarded_work_kind, NX_DISCARDED_UNDELIVERED_RECORDS, NX_DISCARDED_HELD_ROWS,
@@ -1341,6 +1400,61 @@ static void test_node_preview_retains_committed_facts(void) {
     REQUIRE(nodes == NULL);
 }
 
+/* Reads the decimal number after the next `marker` at or after `*at`, and moves `*at` past it. */
+static bool suite_next_number(const uint8_t *data, size_t length, const char *marker, size_t *at,
+                              uint64_t *number) {
+    size_t wanted = strlen(marker);
+    for (; *at + wanted < length; ++*at) {
+        if (memcmp(data + *at, marker, wanted) != 0) continue;
+        *at += wanted;
+        size_t digits = *at;
+        for (*number = 0; *at < length && data[*at] >= '0' && data[*at] <= '9'; ++*at) {
+            *number = *number * 10 + (uint64_t)(data[*at] - '0');
+        }
+        return *at > digits;
+    }
+    return false;
+}
+
+/* A materialized relay keeps its last row as state, on whichever node owns it, so that node reports
+ * a nonzero `State` line. A reply also shows every node's figure in the server's own text, and both
+ * must agree. */
+static void test_state_memory_is_the_state_line_of_the_node_that_holds_it(void) {
+    nx_session *session = suite_connect(NULL, NULL);
+    suite_completed(session, "CREATE RELAY c_remembered SCHEMA suite_row UNPARAMETRIZED "
+        "WITH MATERIALIZED STATE LAST BY TIMESTAMP;");
+    suite_completed(session,
+        "CREATE CLIENT PRODUCER INGESTOR c_remember_in FROM SCHEMA suite_row "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+        "TIMESTAMP NOW TO c_remembered INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+    nx_producer *producer = suite_producer(session, "c_remember_in");
+    uint64_t submission = suite_submit(producer, suite_build(producer, 1401));
+    REQUIRE(nx_submission_outcome_result(suite_rejoin(producer, submission)) == NX_SUBMISSION_COMPLETED);
+    bool held = false;
+    for (int attempt = 0; attempt < 120 && !held; ++attempt) {
+        size_t mark = suite_mark();
+        nx_outcome *outcome = suite_completed(session, "SHOW NODES;");
+        nx_node_inspection *nodes = NULL;
+        suite_check(nx_outcome_node_inspection(outcome, &nodes));
+        HOLD(nx_node_inspection, nodes);
+        const uint8_t *json = NULL, *message = NULL;
+        size_t json_len = 0, message_len = 0, typed_at = 0, shown_at = 0;
+        nx_node_inspection_json(nodes, &json, &json_len);
+        nx_outcome_message(outcome, &message, &message_len);
+        uint64_t typed = 0, shown = 0;
+        while (suite_next_number(json, json_len, "{\"holder\":\"State\",\"bytes\":", &typed_at, &typed)) {
+            REQUIRE(suite_next_number(message, message_len, " state=", &shown_at, &shown));
+            REQUIRE(typed == shown);
+            held = held || typed > 0;
+        }
+        REQUIRE(!suite_next_number(message, message_len, " state=", &shown_at, &shown));
+        suite_cleanup_to(mark);
+        struct timespec pause = {0, 250000000};
+        if (!held) nanosleep(&pause, NULL);
+    }
+    suite_require(held, "a node held the relay's state within 30 seconds");
+}
+
 /* A reorderer that is not running yet refuses the read, which then has no table. */
 static void suite_await_held_rows(nx_session *session) {
     for (int attempt = 0; attempt < 480; ++attempt) {
@@ -1362,6 +1476,85 @@ static void suite_await_held_rows(nx_session *session) {
     suite_require(false, "the reorderer held both rows within 120 seconds");
 }
 
+/* A producer's schema names each decimal level's digits, its builder takes unscaled words in
+ * native byte order, and a value with more digits than its field is refused before it is sent. */
+static void test_decimal_columns_carry_their_digits_through_a_producer(void) {
+    nx_session *session = suite_connect(NULL, NULL);
+    const char *domain = suite_env("NERVIX_PROBE_DOMAIN");
+    suite_completed(session, "CREATE SCHEMA c_quote ( price DECIMAL<10, 2>, fees VEC<DECIMAL<40, 4>> );");
+    suite_completed(session, "CREATE RELAY c_quotes SCHEMA c_quote UNPARAMETRIZED;");
+    suite_completed(session,
+        "CREATE CLIENT PRODUCER INGESTOR c_quotes_in FROM SCHEMA c_quote "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+        "TIMESTAMP NOW TO c_quotes INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+    nx_fields *fields = nx_fields_new();
+    HOLD(nx_fields, fields);
+    suite_check(nx_fields_add_decimal(fields, suite_bytes("price"), 5, 10, 2, false, false));
+    suite_check(nx_fields_add(fields, suite_bytes("fees"), 4, NX_TYPE_LIST, 0, false, false));
+    suite_check(nx_fields_element_decimal(fields, 40, 4));
+    nx_producer *producer = NULL;
+    const char *name = "c_quotes_in";
+    suite_check(nx_session_open_ingestor(session, suite_bytes(domain), strlen(domain),
+                  suite_bytes(name), strlen(name), fields, 1, 1u << 20,
+                  suite_deadline(120000), &producer));
+    HOLD(nx_producer, producer);
+    nx_schema *schema = NULL;
+    suite_check(nx_producer_schema(producer, &schema));
+    HOLD(nx_schema, schema);
+    // ANCHOR: decimal_digits
+    nx_type type = NX_TYPE_U8;
+    uint32_t length = 0;
+    suite_check(nx_schema_field_level(schema, NX_PART_ROWS, 0, 0, &type, &length));
+    REQUIRE(type == NX_TYPE_DECIMAL);
+    uint8_t precision = 0, scale = 0;
+    suite_check(nx_schema_field_level_decimal(schema, NX_PART_ROWS, 0, 0, &precision, &scale));
+    REQUIRE(precision == 10 && scale == 2);
+    // ANCHOR_END: decimal_digits
+    suite_check(nx_schema_field_level_decimal(schema, NX_PART_ROWS, 1, 1, &precision, &scale));
+    REQUIRE(precision == 40 && scale == 4);
+    suite_kind(nx_schema_field_level_decimal(schema, NX_PART_ROWS, 1, 0, &precision, &scale),
+               NX_ERROR_TYPE);
+    suite_kind(nx_schema_field_level_decimal(schema, NX_PART_ROWS, 1, 2, &precision, &scale),
+               NX_ERROR_INVALID_ARGUMENT);
+
+    // ANCHOR: decimal_column
+    uint8_t prices[32];
+    suite_check(nx_decimal_words(suite_bytes("19.99"), 5, 10, 2, prices, 16));
+    suite_check(nx_decimal_words(suite_bytes("-0.05"), 5, 10, 2, prices + 16, 16));
+    uint8_t fees[32];
+    suite_check(nx_decimal_words(suite_bytes("0.0001"), 6, 40, 4, fees, sizeof fees));
+    uint64_t lists[] = {0, 1, 1};
+    nx_batch_builder *builder = NULL;
+    suite_check(nx_batch_builder_new(schema, 2, &builder));
+    HOLD(nx_batch_builder, builder);
+    suite_check(nx_batch_builder_fixed(builder, 0, 0, prices, sizeof prices));
+    suite_check(nx_batch_builder_offsets(builder, 1, 0, lists, 3));
+    suite_check(nx_batch_builder_fixed(builder, 1, 1, fees, sizeof fees));
+    nx_batch *batch = NULL;
+    suite_check(nx_batch_builder_finish(builder, &batch));
+    HOLD(nx_batch, batch);
+    // ANCHOR_END: decimal_column
+    uint8_t copied[32];
+    suite_check(nx_batch_fixed(batch, 0, 0, copied, sizeof copied));
+    REQUIRE(memcmp(copied, prices, sizeof copied) == 0);
+    nx_submission_outcome *outcome = suite_rejoin(producer, suite_submit(producer, batch));
+    REQUIRE(nx_submission_outcome_result(outcome) == NX_SUBMISSION_COMPLETED);
+
+    /* Eleven digits do not fit DECIMAL<10, 2>; Arrow would carry them, so the binding refuses. */
+    __int128 too_many = (__int128)10000000000;
+    memcpy(prices, &too_many, sizeof too_many);
+    nx_batch_builder *refused = NULL;
+    suite_check(nx_batch_builder_new(schema, 2, &refused));
+    HOLD(nx_batch_builder, refused);
+    suite_check(nx_batch_builder_fixed(refused, 0, 0, prices, sizeof prices));
+    suite_check(nx_batch_builder_offsets(refused, 1, 0, lists, 3));
+    suite_check(nx_batch_builder_fixed(refused, 1, 1, fees, sizeof fees));
+    nx_batch *none = NULL;
+    suite_kind(nx_batch_builder_finish(refused, &none), NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(none == NULL);
+    suite_check(nx_producer_close(producer, suite_deadline(120000)));
+}
+
 /* Two rows reorderer c_held holds back until its route's hourly flush, published through a
  * client ingestor whose producer stays open with their submission pending. */
 static nx_producer *suite_rows_held_by_a_reorderer(nx_session *session, const char *domain) {
@@ -1374,7 +1567,8 @@ static nx_producer *suite_rows_held_by_a_reorderer(nx_session *session, const ch
         "TIMESTAMP NOW TO c_readings INHERIT ALL UNPARAMETRIZED "
         "FLUSH IMMEDIATE;");
     suite_completed(session,
-        "CREATE REORDERER c_held FROM c_readings BY input.id MAX TIME 1h UNPARAMETRIZED "
+        "CREATE REORDERER c_held FROM c_readings BY SCHEMA c_reading INHERIT id MAX TIME 1h "
+        "UNPARAMETRIZED "
         "TO c_ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;");
     nx_fields *fields = nx_fields_new();
     HOLD(nx_fields, fields);
@@ -2138,6 +2332,56 @@ static void test_b17_runtime_notices_report_the_class_and_node_of_a_junction_err
     suite_cross_thread(held, suite_release_nx_notice); /* any thread releases a reference */
 }
 
+/* The emitter refuses the record before it sends anything, so nothing listens at its client's
+ * address. */
+static void test_b17_a_record_too_large_for_its_destination_is_a_destination_limit_notice(void) {
+    nx_session *session = suite_connect(NULL, NULL);
+    suite_completed(session, "CREATE RELAY c_audit_rows SCHEMA suite_row UNPARAMETRIZED;");
+    suite_completed(session, "CREATE SCHEMA c_audit_event (facility U8, severity U8, message STRING);");
+    suite_completed(session, "CREATE SYSLOG CODEC c_audit_codec TO SCHEMA c_audit_event;");
+    suite_completed(session, "CREATE SYSLOG CLIENT c_audit_collector "
+        "CONFIG { 'protocol' = 'udp', 'addr' = '127.0.0.1:1' };");
+    /* A datagram carries at most 65,507 bytes, and the message alone is longer than that. */
+    suite_completed(session,
+        "CREATE SYSLOG COLLECTOR EMITTER c_audit_log FROM c_audit_rows TO c_audit_collector "
+        "MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING c_audit_codec "
+        "SET facility = CAST::< U8 >(1), severity = CAST::< U8 >(3), message = repeat('x', 65508) "
+        "FLUSH IMMEDIATE;");
+    suite_completed(session,
+        "CREATE CLIENT PRODUCER INGESTOR c_audit_in FROM SCHEMA suite_row "
+        "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
+        "TIMESTAMP NOW TO c_audit_rows INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;");
+    suite_submit_failing(suite_producer(session, "c_audit_in"), 2201);
+    nx_cancel *deadline = suite_deadline(120000);
+    nx_notice *found = NULL;
+    const uint8_t *error_class = NULL, *node_kind = NULL, *node = NULL, *message = NULL;
+    size_t error_class_len = 0, node_kind_len = 0, node_len = 0, message_len = 0;
+    for (size_t attempt = 0; attempt < 64 && found == NULL; ++attempt) {
+        nx_notice *notice = NULL;
+        suite_check(nx_session_next_notice(session, deadline, &notice));
+        HOLD(nx_notice, notice);
+        if (nx_notice_error(notice, &error_class, &error_class_len, &node_kind, &node_kind_len,
+                            &node, &node_len) &&
+            suite_equal(node, node_len, "c_audit_log")) {
+            found = notice;
+        } else {
+            suite_drop(notice);
+        }
+    }
+    REQUIRE(found != NULL);
+    REQUIRE(nx_notice_kind_of(found) == NX_NOTICE_KIND_RUNTIME);
+    REQUIRE(nx_notice_level_of(found) == NX_NOTICE_LEVEL_ERROR);
+    /* The class names the destination's own limit, not the general `limit` it refines. */
+    REQUIRE(suite_equal(error_class, error_class_len, "destination_limit"));
+    REQUIRE(suite_equal(node_kind, node_kind_len, "emitter"));
+    char expected[192];
+    int length = snprintf(expected, sizeof expected,
+        "emitter 'c_audit_log' message error in domain '%s'", suite_env("NERVIX_PROBE_DOMAIN"));
+    REQUIRE(length > 0 && (size_t)length < sizeof expected);
+    nx_notice_message(found, &message, &message_len);
+    REQUIRE(suite_contains(message, message_len, expected));
+}
+
 static void test_b12_exact_fields_and_typed_open_refusals(void) {
     nx_session *session = suite_connect(NULL, NULL);
     const char *domain = suite_env("NERVIX_PROBE_DOMAIN");
@@ -2612,6 +2856,7 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
 
 #define SUITE_CONTRACT_TESTS \
     {"boundary", "test_boundary_fields_and_arguments", test_boundary_fields_and_arguments}, \
+    {"boundary", "test_boundary_decimal_fields_text_and_words", test_boundary_decimal_fields_text_and_words}, \
     {"boundary", "test_boundary_public_enumeration_domains", test_boundary_public_enumeration_domains}, \
     {"boundary", "test_boundary_notice_reads_refuse_a_missing_session_or_result", test_boundary_notice_reads_refuse_a_missing_session_or_result}, \
     {"boundary", "test_boundary_silent_peer_deadline", test_boundary_silent_peer_deadline}, \
@@ -2626,7 +2871,9 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     {"cluster", "test_completion_pages_have_utf8_byte_ranges", test_completion_pages_have_utf8_byte_ranges}, \
     {"cluster", "test_entity_labels_retain_exact_values_and_revision_views", test_entity_labels_retain_exact_values_and_revision_views}, \
     {"cluster", "test_node_preview_retains_committed_facts", test_node_preview_retains_committed_facts}, \
+    {"cluster", "test_state_memory_is_the_state_line_of_the_node_that_holds_it", test_state_memory_is_the_state_line_of_the_node_that_holds_it}, \
     {"cluster", "test_drop_report_says_what_the_dropped_entity_discarded", test_drop_report_says_what_the_dropped_entity_discarded}, \
+    {"cluster", "test_decimal_columns_carry_their_digits_through_a_producer", test_decimal_columns_carry_their_digits_through_a_producer}, \
     {"cluster", "test_stop_report_says_how_the_stop_ended_and_what_it_cut", test_stop_report_says_how_the_stop_ended_and_what_it_cut}, \
     {"cluster", "test_inspection_retains_typed_state_after_its_outcome_is_released", test_inspection_retains_typed_state_after_its_outcome_is_released}, \
     {"cluster", "test_b7_subscription_gap_end_and_variant_accessors", test_b7_subscription_gap_end_and_variant_accessors}, \
@@ -2638,6 +2885,7 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     {"cluster", "test_b1_an_upload_completes_again_under_its_identity_and_refuses_another_archive", test_b1_an_upload_completes_again_under_its_identity_and_refuses_another_archive}, \
     {"cluster", "test_b11_read_the_attached_clock_before_ticks_and_project_it", test_b11_read_the_attached_clock_before_ticks_and_project_it}, \
     {"cluster", "test_b17_runtime_notices_report_the_class_and_node_of_a_junction_error", test_b17_runtime_notices_report_the_class_and_node_of_a_junction_error}, \
+    {"cluster", "test_b17_a_record_too_large_for_its_destination_is_a_destination_limit_notice", test_b17_a_record_too_large_for_its_destination_is_a_destination_limit_notice}, \
     {"cluster", "test_b12_exact_fields_and_typed_open_refusals", test_b12_exact_fields_and_typed_open_refusals}, \
     {"cluster", "test_b13_builders_copy_every_level_and_batches_keep_their_owners", test_b13_builders_copy_every_level_and_batches_keep_their_owners}, \
     {"cluster", "test_b14_take_or_release_each_submission_and_read_its_outcome_class", test_b14_take_or_release_each_submission_and_read_its_outcome_class}, \

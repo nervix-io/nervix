@@ -85,6 +85,7 @@ host_enum! { InspectionColumnScope from InspectionColumnScope {
     Partition = 1 as "PARTITION",
     Branch = 2 as "BRANCH",
     State = 3 as "STATE",
+    OrderingKey = 4 as "ORDERING_KEY",
 } }
 host_enum! { InspectionStage from InspectionStage {
     Live = 1 as "LIVE",
@@ -190,6 +191,7 @@ U8 = 1 as "U8",
         FixedList = 15 as "FIXED_LIST",
         List = 16 as "LIST",
         Duration = 17 as "DURATION",
+        Decimal = 18 as "DECIMAL",
 } }
 
 host_enum! { Part from Part {

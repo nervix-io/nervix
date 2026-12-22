@@ -198,6 +198,16 @@ use `Long.toUnsignedString` when displaying them.
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:inspection}}
 ```
 
+A reorderer's `pending` table ends with the key each held row is ordered by, in columns of scope
+`InspectionColumnScope.ORDERING_KEY`. Their `displayName()` is `ordering_key.<field>`, and each
+keeps its key schema's field name even when the held row has a field of the same name, which stays
+`state.<field>`. A `WHERE` condition reads them the same way. See
+[Inspect Held Rows](processors.md#inspect-held-rows).
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:ordering_key}}
+```
+
 
 ## Complete A Statement
 
@@ -227,6 +237,15 @@ at a time, with offsets into the next level.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:read_rows}}
+```
+
+A `DECIMAL` field's level names its `Digits`, the precision and scale. `Event.decimals` and
+`Batch.decimals` read a decimal column as `java.math.BigDecimal` values, each exactly its number with
+every digit of its scale, `19.99` with scale 2 for a `DECIMAL<10, 2>`, and `null` for a null or
+withheld cell. `fixed` copies the unscaled integers, 16 bytes each up to 38 digits and 32 above.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:read_decimals}}
 ```
 
 An `INTERRUPTED` event reports a session gap; the client restores its desired subscription in the
@@ -367,7 +386,17 @@ attachment, ACK window and retry policy. The fields fixture in the suite declare
 
 Build a batch by copying whole column levels through `BatchBuilder`, or import canonical IPC with
 `Batch.fromIpc`. A `DURATION` field is `FieldType.DURATION`, and `BatchBuilder.fixed` takes its
-signed nanoseconds as native-order bytes. Submitting a batch returns an identity. `pending()` lists
+signed nanoseconds as native-order bytes. A `DECIMAL` field is described with `Fields.addDecimal`,
+or `elementDecimal` inside a list, and its column takes each value's unscaled integer, the number
+times ten to its scale, as native-order bytes of its `Digits.width()`: 16 up to 38 digits and 32
+above. `finish` refuses a value with more digits than its field holds with an
+`InvalidArgumentException`, before anything is sent.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/boundary/BoundaryTests.java:decimal_columns}}
+```
+
+Submitting a batch returns an identity. `pending()` lists
 the identities still held and includes an outcome once it is known. `submitIpc` submits bytes
 produced by other Arrow tooling.
 
@@ -519,7 +548,8 @@ Unsigned 64-bit identities, counts, offsets and waits retain their bits in `long
 ## Arrow Interop
 
 The library exchanges canonical Arrow IPC bytes. `Batch.fromIpc` validates the exact Arrow schema,
-in which a `DURATION` field is `Duration(Nanosecond)`, one batch and row count; `ipc` copies a
+in which a `DURATION` field is `Duration(Nanosecond)` and a `DECIMAL<p, s>` a `Decimal128(p, s)`
+up to 38 digits or a `Decimal256(p, s)` above, one batch and row count; `ipc` copies a
 stream and `ipcBuffer` exposes a retained direct view. Arrow Java is an optional application
 dependency and is not required to load the client jar. The suite round-trips through the client's
 own reader without an Arrow Java dependency.

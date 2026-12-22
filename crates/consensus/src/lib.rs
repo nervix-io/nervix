@@ -147,6 +147,7 @@ mod membership_interruption;
 #[cfg(feature = "testing")]
 pub use membership_interruption::InterruptedMembership;
 use membership_interruption::MembershipInterruption;
+mod partition_topology;
 #[cfg(test)]
 mod planning_parameter_fence_tests;
 mod raft_record;
@@ -891,6 +892,8 @@ pub enum ConsensusConflict {
     /// not run there.
     #[error("node '{}' does not run the MQTT ingestor instance whose session retirement it paid", .payer.as_str())]
     MqttSessionRetirementPayer { payer: ClusterNodeName },
+    #[error("partition topology for domain '{domain}' is waiting for an admitted transaction step")]
+    PartitionTopologyCommitPending { domain: DomainName },
 }
 
 impl From<String> for ConsensusConflict {
@@ -1423,6 +1426,9 @@ pub struct ConsensusRuntimeState {
     pub parameters: Option<ClusterParameterRecord>,
     pub revision: u64,
     pub schedule: ClusterSchedule,
+    /// One Raft-ordered checkpoint history for each placed unit whose owner has an admitted run.
+    pub checkpoint_lineages:
+        BTreeMap<nervix_models::DomainNodeUnitRef, nervix_models::CheckpointLineage>,
     pub domains: BTreeMap<DomainName, DomainState>,
     pub domain_clock_authorities: BTreeMap<DomainName, DomainClockAuthority>,
     /// The MQTT session retirements each domain's ingestor instances owe, by domain. A domain that
@@ -2153,6 +2159,39 @@ impl StateMachineData {
         }
     }
 
+    /// The committed owner history of each placed unit. A node record for a server that owns no
+    /// unit does not change any of these histories.
+    fn checkpoint_lineages(
+        &self,
+    ) -> BTreeMap<nervix_models::DomainNodeUnitRef, nervix_models::CheckpointLineage> {
+        let mut checkpoint_lineages = BTreeMap::new();
+        for (domain, _) in self.schedule.schedules() {
+            for (unit, placement) in self.schedule.units(domain) {
+                let Some(owner) = placement.actual.execution_node() else {
+                    continue;
+                };
+                let Some(admitted_run) = self.node_records.get(owner) else {
+                    continue;
+                };
+                let key = nervix_models::DomainNodeUnitRef::new(
+                    nervix_models::DomainNodeRef::node_in(
+                        domain.clone(),
+                        unit.node.kind,
+                        unit.node.identifier.clone(),
+                    ),
+                    unit.unit,
+                );
+                checkpoint_lineages.insert(
+                    key,
+                    nervix_models::CheckpointLineage::new(
+                        placement.owner_revision.max(admitted_run.revision),
+                    ),
+                );
+            }
+        }
+        checkpoint_lineages
+    }
+
     /// What every node applies from this state: the schedule, the domains, their clock authorities
     /// and the MQTT session retirements their ingestor instances owe, under the runtime revision.
     fn runtime_state(&self) -> ConsensusRuntimeState {
@@ -2160,14 +2199,22 @@ impl StateMachineData {
             parameters: self.parameters,
             revision: self.runtime_revision,
             schedule: (&self.schedule).into(),
+            checkpoint_lineages: self.checkpoint_lineages(),
             domains: (&self.domains).into(),
             domain_clock_authorities: (&self.domain_clock_authorities).into(),
             mqtt_session_retirements: self.schedule.owed_session_retirements(),
         }
     }
 
-    fn record_runtime_revision(&mut self, revision: u64, applied: &AppliedConsensusCommand) {
-        if applied.schedule_changed || applied.domains_changed {
+    fn record_runtime_revision(
+        &mut self,
+        revision: u64,
+        applied: &AppliedConsensusCommand,
+        checkpoint_lineages_changed: bool,
+    ) {
+        // Inspectors keep a continuation across an unrelated server's return. The runtime
+        // installer still wakes when an actual owner's admitted run changes its checkpoint line.
+        if applied.schedule_changed || applied.domains_changed || checkpoint_lineages_changed {
             self.runtime_revision = revision;
         }
     }
@@ -4996,8 +5043,7 @@ impl Proposer {
 
     /// Publish external partition topology against the schedule it was derived from.
     ///
-    /// This narrow update is allowed while a domain mutation owns broader model work. The broader
-    /// plan states what it read and will conflict if this metadata changed it.
+    /// A transaction with an admitted step left to commit defers this publication for its domain.
     pub async fn update_partition_topology(
         &self,
         tenure: LeaderTenure,
@@ -7403,15 +7449,7 @@ fn apply_consensus_command_at(
             changes.schedule_changed = true;
         }
         ConsensusCommand::UpdatePartitionTopology { tenure, change } => {
-            if context.leader_term != tenure.term {
-                return AppliedConsensusCommand::conflict(
-                    "partition observation leader tenure changed".to_string(),
-                );
-            }
-            if let Err(refusal) = state.apply_domain_change(change) {
-                return AppliedConsensusCommand::conflict(refusal.current_context().clone());
-            }
-            changes.schedule_changed = true;
+            return partition_topology::apply(state, tenure, change, context);
         }
         ConsensusCommand::ApplyAutomaticDomainSchedule { fence, change } => {
             if let Err(reason) = validate_domain_mutation(state, change.domain(), None) {
@@ -8803,9 +8841,13 @@ fn transaction_schedule_rollback(
             reason: reason.to_string(),
         }));
     }
+    let raft_revision = match &state.last_applied_log_id {
+        Some(log_id) => log_id.index,
+        None => 0,
+    };
     state
         .schedule
-        .after(domain, &rollback.writes)
+        .after(domain, &rollback.writes, raft_revision)
         .change_context_lazy(|| TransactionMutationError::EffectMismatch {
             id: transaction.id.clone(),
         })
@@ -8938,19 +8980,19 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        AdmissionRefusal, AdmissionRefusalReason, AppliedEntryContext, AutomaticScheduleFence,
-        ClusterSchedule, CommandExecution, CommandExecutionAdmissionPolicy,
+        AdmissionRefusal, AdmissionRefusalReason, AppliedConsensusCommand, AppliedEntryContext,
+        AutomaticScheduleFence, ClusterSchedule, CommandExecution, CommandExecutionAdmissionPolicy,
         CommandExecutionDisposition, CommandExecutionEffect, CommandExecutionRequestConflict,
         CommandExecutionResult, CommandExecutionState, ConsensusCommand, ConsensusConflict,
         ConsensusResponse, DomainChange, DomainReadConflict, FjallLogReader, FjallStore,
         GossipNode, GossipState, IncomingSnapshotTransfer, IncompatibleVoter, LeaderTenure,
         MembershipMutation, MembershipSnapshot, NewcomerRefusal, ProtocolOriginError, RefusedRuns,
         ResourceRecords, SnapshotChunkPart, SnapshotMeta, SnapshotTransferError,
-        SnapshotTransferIds, StateMachineData, StoredMembership, TransactionApplicationOutcome,
-        TransactionCommandResult, TransactionCommitAdmissionFailure, TransactionMutationError,
-        TransactionOutcome, TransactionStatement, TransactionStatementRequest,
-        TransactionStepEffect, TransactionStepResult, TypeConfig, UserRecord,
-        apply_consensus_command, apply_consensus_command_at, io_error, storage_decode,
+        SnapshotTransferIds, StateMachineChanges, StateMachineData, StoredMembership,
+        TransactionApplicationOutcome, TransactionCommandResult, TransactionCommitAdmissionFailure,
+        TransactionMutationError, TransactionOutcome, TransactionStatement,
+        TransactionStatementRequest, TransactionStepEffect, TransactionStepResult, TypeConfig,
+        UserRecord, apply_consensus_command, apply_consensus_command_at, io_error, storage_decode,
         validate_protocol_origin,
     };
     use crate::{
@@ -11579,6 +11621,48 @@ mod tests {
     }
 
     #[test]
+    fn partition_topology_waits_until_the_last_admitted_step_commits() {
+        let mut state = StateMachineData::default();
+        let before = vhost_schedule("tenant", 1);
+        let after = vhost_schedule("tenant", 2);
+        let observed = vhost_schedule("tenant", 3);
+        let impact = admitted_model_step(
+            &mut state,
+            &before,
+            &DomainWrites::between(Some(&before), Some(&after)),
+        );
+        let observation = |state: &StateMachineData| ConsensusCommand::UpdatePartitionTopology {
+            tenure: LeaderTenure {
+                leader_id: ClusterNodeName::parse("node-1").assured("valid fixture node"),
+                term: 0,
+            },
+            change: schedule_change(state, "tenant", Some(&observed)),
+        };
+
+        let proposal = observation(&state);
+        let deferred = apply_consensus_command(&mut state, &proposal);
+        assert_eq!(
+            deferred.response,
+            ConsensusResponse::Conflict(ConsensusConflict::PartitionTopologyCommitPending {
+                domain: domain("tenant"),
+            }),
+        );
+        assert!(!deferred.schedule_changed);
+        assert_eq!(state.schedule.scheduled(&domain("tenant")), Some(before));
+
+        let change = captured_inputs(&state, "tenant").model_change(Some(&after));
+        let transaction = advance_model_step(&mut state, impact, change)
+            .result
+            .expect("the admitted step retains the schedule it read");
+        assert!(matches!(transaction.state, TransactionState::Committing(_)));
+
+        let proposal = observation(&state);
+        let applied = apply_consensus_command(&mut state, &proposal);
+        assert_eq!(applied.response, ConsensusResponse::Applied);
+        assert_eq!(state.schedule.scheduled(&domain("tenant")), Some(observed));
+    }
+
+    #[test]
     fn automatic_schedule_publication_rejects_a_stale_leader_tenure() {
         let proposed = scheduled_domain("tenant");
         let mut state = StateMachineData::default();
@@ -11816,7 +11900,7 @@ mod tests {
                 mutation: None,
             },
         );
-        state.record_runtime_revision(41, &domain_change);
+        state.record_runtime_revision(41, &domain_change, false);
         assert_eq!(state.runtime_revision, 41);
 
         let user_change = apply_consensus_command(
@@ -11832,7 +11916,7 @@ mod tests {
                 }),
             },
         );
-        state.record_runtime_revision(42, &user_change);
+        state.record_runtime_revision(42, &user_change, false);
         assert_eq!(state.runtime_revision, 41);
 
         let change = schedule_change(&state, "tenant", Some(&scheduled_domain("tenant")));
@@ -11844,8 +11928,23 @@ mod tests {
                 mutation: None,
             },
         );
-        state.record_runtime_revision(43, &changed);
+        state.record_runtime_revision(43, &changed, false);
         assert_eq!(state.runtime_revision, 43);
+
+        let placement_only = AppliedConsensusCommand::applied(StateMachineChanges {
+            placement_changed: true,
+            ..StateMachineChanges::default()
+        });
+        state.record_runtime_revision(44, &placement_only, false);
+        assert_eq!(
+            state.runtime_revision, 43,
+            "an unrelated node return does not invalidate an inspection continuation"
+        );
+        state.record_runtime_revision(45, &placement_only, true);
+        assert_eq!(
+            state.runtime_revision, 45,
+            "an owner's new checkpoint history wakes the runtime installer"
+        );
     }
 
     /// A domain whose one ingestor, `events`, reads the persistent MQTT topic `topic` with one

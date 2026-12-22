@@ -20,7 +20,7 @@ use meticulous::ResultExt as _;
 #[cfg(not(feature = "shuttle"))]
 use super::process_exit::{ExitBound, ExitStep, ProcessExit as _, ServerProcess, fatal};
 use super::{
-    AppError, Application, Args, Command, TerminationSignals, TracingGuard,
+    AppError, Application, Args, Command, ProcessSignals, TracingGuard,
     cli_completions::print_completions,
 };
 #[cfg(not(feature = "shuttle"))]
@@ -53,7 +53,7 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
     let args = Args::parse();
     // Registered before any other thread exists, so neither SIGINT nor SIGTERM can end the process
     // by its default action at any later point in its life.
-    let termination_signals = TerminationSignals::register()?;
+    let termination_signals = ProcessSignals::register()?;
     // A diagnostic node installs its deadlock detector before any tracked lock or runtime worker
     // exists, and after the signals, so the detector's threads never see one by its default action.
     #[cfg(feature = "deloxide")]
@@ -148,7 +148,10 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
             shutdown_fatal_timeout = %humantime::format_duration(application.settings.shutdown.fatal_shutdown_timeout()),
             "the fatal shutdown timeout was resolved"
         );
-        termination_signals.supervise(application.shutdown.clone())?;
+        termination_signals.supervise(
+            application.shutdown.clone(),
+            application.file_reloads.clone(),
+        )?;
         let running =
             application.run_with_tracing(Some(&tracing_guard), Some(protected_blocking.clone()));
         #[cfg(feature = "testing")]
@@ -187,7 +190,7 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
 /// ([`OnnxRuntimeTelemetry`](crate::runtime::OnnxRuntimeTelemetry)), as the native one does.
 pub async fn run_cli(
     args: Args,
-    termination_signals: TerminationSignals,
+    termination_signals: ProcessSignals,
     tracing: &TracingGuard,
 ) -> Result<(), Report<AppError>> {
     match args.subcommand.clone() {
@@ -199,7 +202,10 @@ pub async fn run_cli(
         None => {}
     }
     let application = Application::try_from(args)?;
-    termination_signals.supervise(application.shutdown.clone())?;
+    termination_signals.supervise(
+        application.shutdown.clone(),
+        application.file_reloads.clone(),
+    )?;
     application.run_with_tracing(Some(tracing), None).await
 }
 

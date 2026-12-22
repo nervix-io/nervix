@@ -135,11 +135,14 @@ Window routes have their own lowering in `window.rs`, described under
 
 `SemanticScopePolicy` decides what a bare read or write means. A scope the route kind does not
 expose is a typed `FrontendError`, never a fabricated name that later fails name resolution.
-Lowering settles each conversion's type, and the result type of each `SUM`, `AVG`, `sum` and
-`mean`, from its written argument or the declared assignment field. The whole result of each
-conditional arm shares the assignment's type context. Conditions,
-operands and arguments receive no assignment type. Window routes and inspection use the same rule
-with the output schema captured for that graph. Lowering also translates these surface forms.
+Lowering settles the type of each conversion and of each `JSON_VALUE` or `TRY_JSON_VALUE` read,
+and the result type of each `SUM`, `AVG`, `sum` and `mean`, from its written argument or the
+declared assignment field. A read takes the field's type through the schema type its Arrow type
+represents, the vocabulary's one inverse of `ParseAsType::arrow_data_type`, so a field the read
+cannot fill, such as a `DATETIME` one, is refused exactly as the same written type is. The whole
+result of each conditional arm shares the assignment's type context. Conditions, operands and
+arguments receive no assignment type. Window routes and inspection use the same rule with the
+output schema captured for that graph. Lowering also translates these surface forms.
 
 | Surface form | Lowered to |
 | --- | --- |
@@ -355,6 +358,8 @@ Registers are typed. The types are:
 - the fourteen scalar types: eight integer widths, two float widths, `Boolean`, `Utf8`, `Binary`,
   and `Duration`, a signed count of nanoseconds
 - `Datetime`, a nanosecond UTC timestamp
+- `Decimal`, with the precision and scale of its type, held in 128 bits up to 38 digits and in 256
+  above
 - `Generic`, for lists
 
 The register spaces are `Input`, `Temp`, `Condition`, and `Output`. An `Instruction` carries its
@@ -494,6 +499,8 @@ All paths are relative to the repository root.
 | `crates/simd-kernels/src/checked.rs`, `benches/checked_lanes.rs` | Checked integer addition, subtraction and multiplication in vector registers at the selected SIMD level, returning each lane's value together with the failure words, and their measurement beside the lane loop they replaced |
 | `crates/simd-kernels/src/division.rs`, `division/lanes.rs`, `benches/constant_division.rs` | Constant integer divisors prepared once per call, exact reciprocal quotient and remainder kernels, and comparisons with scalar reciprocal and checked division loops |
 | `crates/nervix-vm/src/datetime.rs` and `datetime/` | Fixed-unit datetime kernels, calendar arithmetic, time zones, formats, and the `DURATION` operators and conversions in `datetime/duration.rs` |
+| `crates/nervix-vm/src/decimal.rs` | The comparison of two `DECIMAL` operands of any digits and either width, and the members of an `IN` set moved to the digits of its operand |
+| `crates/decimal/src/lib.rs` | A decimal's digits, its value, canonical text and stored bytes, and how two values of any digits compare and a value moves to other digits |
 | `crates/nervix-vm/src/text_column.rs` | The bounded builder for `STRING` and `BYTES` values whose length an argument chooses |
 | `crates/nervix-vm/src/text_search.rs`, `regexp.rs` | Splitting, joining, `LIKE`, `contains_any`, NFC normalization, and regular expressions with their caches |
 | `crates/nervix-vm/src/membership.rs`, `extremum.rs`, `count.rs` | `IN` sets, `greatest`, `least`, and `clamp`, and integer counts read without narrowing |
@@ -619,6 +626,8 @@ is reported before the probe takes its nonscalar fallback.
 A `TypedArray` has one variant per scalar register type, plus these:
 
 - `Datetime`, a nanosecond UTC timestamp array
+- `Decimal128` and `Decimal256`, the two widths a decimal is stored in, each array carrying its
+  precision and scale
 - `Generic`, for lists
 - `Uninitialized`, for an output no assignment has written yet
 
@@ -633,6 +642,7 @@ Each Plexus type has one Arrow representation, and the VM executes over all of t
 | `BYTES` | `Binary`. Its values may be empty or hold any octets, and are never read as UTF-8 without an explicit conversion. |
 | `DATETIME` | `Timestamp(Nanosecond, "+00:00")`. RFC 3339 is only a wire representation of it. |
 | `DURATION` | `Duration(Nanosecond)`: signed nanoseconds. The literal form `1h 30m` is only how text shows it. |
+| `DECIMAL<p, s>` | `Decimal128(p, s)` up to 38 digits and `Decimal256(p, s)` above: the unscaled integer. Two pairs of digits are two types. |
 | `ARRAY<T, n>`, `VEC<T>` | `FixedSizeList` and `List` of the element type |
 
 Execution checks the schema once and then works through these steps:
@@ -879,7 +889,7 @@ about vector instructions it supports.
 | --- | --- | --- |
 | Arrow compute kernel | Boolean logic, `STRING`/`BYTES`/`DATETIME`/`DURATION` comparisons, `LIKE`/`ILIKE`, `contains`/`starts_with`/`ends_with`, `CASE`/`coalesce`/`nullif` selection, filter/take/zip/interleave, UTC `date_part`, `bitwise_and`/`or`/`xor`, list `sum` of floats in their own type per row | Whatever Arrow 58.4's kernels do; Nervix adds none of its own |
 | Explicit SIMD lanes | Checked `+` and `-` over `I8`, `U8`, `I16`, `U16`, `I32`, `U32`, `I64`, and `U64`, and through the `I64` lanes over `DURATION` and `DATETIME`, checked `*` below 64 bits, integer column-by-scalar `/` and `%` below 64 bits, and `I64` column-by-scalar `/` | `nervix-simd-kernels` selects the vector instructions once per process, with a scalar fallback, and every level computes the same lanes; the [SIMD kernels 07 report](https://app.clickup.com/t/86bc85vc3) and [08 report](https://app.clickup.com/t/86bc85vcf) inspect the generated code |
-| One pass over value buffers | Conversions between numbers, `BOOL` and `DATETIME`, integer division by a column, `U64` column-by-scalar `/` and `%` and `I64` column-by-scalar `%` with a prepared reciprocal, checked `*` over `I64` and `U64`, checked float arithmetic, numeric comparisons, fixed-width `IN`, `abs`/`sign`/negation, `ceil`/`floor`/`round`/`trunc`, `sqrt`, shifts, classification, fixed-unit `date_trunc`/`date_bin`/`date_add`/`date_diff`, `to_unix`/`from_unix`, `DURATION` negation, `duration_floor`/`duration_ceil`/`duration_round`/`to_duration`, `length`/`octet_length`/`bit_length`, ASCII `lower`/`upper`, list `count` | Written so LLVM may auto-vectorize the loop for the target CPU; no claim that it does |
+| One pass over value buffers | Conversions between numbers, `BOOL` and `DATETIME`, integer division by a column, `U64` column-by-scalar `/` and `%` and `I64` column-by-scalar `%` with a prepared reciprocal, checked `*` over `I64` and `U64`, checked float arithmetic, numeric comparisons, fixed-width `IN`, `DECIMAL` comparisons, `abs`/`sign`/negation, `ceil`/`floor`/`round`/`trunc`, `sqrt`, shifts, classification, fixed-unit `date_trunc`/`date_bin`/`date_add`/`date_diff`, `to_unix`/`from_unix`, `DURATION` negation, `duration_floor`/`duration_ceil`/`duration_round`/`to_duration`, `length`/`octet_length`/`bit_length`, ASCII `lower`/`upper`, list `count` | Written so LLVM may auto-vectorize the loop for the target CPU; no claim that it does |
 | Library with runtime SIMD dispatch | JSON structure (simd-json), base64 (base64-simd), hexadecimal (faster-hex), `sha256` (AWS-LC through the [cryptography boundary](cryptography.md#digests-and-randomness), with CPU instruction detection) | The library selects instructions at run time; `xxh3_64` selects them when the binary is built |
 | Irregular, per row | Transcendental math, `round(value, digits)`, zoned and calendar datetimes, datetime formatting and parsing, conversions that read or write text, Unicode case mapping and NFC, regular expressions, Aho-Corasick, substring and padding functions, `md5`, IP and URL parsing, JSON path walk and conversion, most list functions, UUIDs | Batch API with optimized substeps; scalar work per row |
 
@@ -1118,6 +1128,23 @@ The reference owns each family's contract. These notes describe its implementati
     alone or as a list element, a `JSON_VALUE` target, and every numeric function and aggregate.
   - A folded operator or conversion applies the lane contract of its kernel, as [Folding, Sharing,
     And Scalar Values](#folding-sharing-and-scalar-values) describes.
+- **Decimals.** A `DECIMAL<p, s>` is an unscaled integer in an Arrow `Decimal128(p, s)` or
+  `Decimal256(p, s)` array, with a scalar register type that carries its digits.
+  - `=`, `!=`, the four orderings, `BETWEEN` and `IS [NOT] DISTINCT FROM` take two decimals of any
+    digits and compare their numbers. Arrow's comparison kernels refuse two different pairs of
+    digits, so the VM has one of its own. It resolves once per batch which operand moves to the
+    other's scale and by which power of ten. A row then costs one integer comparison, after one
+    multiplication where the scales differ. A product that overflows 256 bits lies beyond every
+    number the other side holds, so its sign decides and no comparison fails.
+  - An `IN` set moves each member to the operand's digits when it is prepared. A member the operand's
+    digits cannot hold equals no value of it and is left out.
+  - `CASE`, `IF`, `coalesce`, `nullif`, `greatest`, `least`, `clamp` and the list functions of any
+    element type take one exact decimal type, whose unscaled integers order as its numbers do.
+  - The compiler refuses everything else: arithmetic, conversions to and from every type, a
+    `JSON_VALUE` or `TRY_JSON_VALUE` read of one, whether its type argument writes the type or the
+    field it fills declares it, and every numeric function, aggregate and sketch. Arrow counts a
+    decimal as a number, so each of those rules decides it by name before it asks
+    `DataType::is_numeric`.
 - **Strings.**
   - `length`, `bit_length`, `octet_length`, and `trim` read or copy contiguous slices.
   - `LIKE` and `ILIKE` are Arrow kernels behind a pattern-length bound.
@@ -1590,20 +1617,27 @@ expiry of a branch, and a window whose routes are all gone, clear rows the windo
 
 An internal type reaches every layer that lists the types, and a statement Nervix accepts must not
 fail later in a corner that forgot it. Treat this as the checklist for a new internal type, the
-way `DURATION` was added. Every step lands in the same change, except that a boundary may first
-refuse the type and carry it in a later change, as the codecs, WASM guests and UDFs did.
+way `DURATION` and `DECIMAL` were added. Every step lands in the same change, except that a
+boundary may first refuse the type and carry it in a later change, as the codecs, WASM guests and
+UDFs did for `DURATION` and do for `DECIMAL`.
 
-1. **Vocabulary.** Add the `ParseAsType` variant, its place in `scalar_variants()`, its `Display`
-   and canonical spelling, and its one Arrow data type in `arrow_data_type()`. A value of the type
-   that crosses layers as a scalar, such as a literal, a branch key field or a binding, is one
-   semantic vocabulary type, as `DurationValue` is, never a raw integer.
+1. **Vocabulary.** Add the `ParseAsType` variant, its `ScalarKind`, its `Display` and canonical
+   spelling, and its one Arrow data type in `arrow_data_type()`. A value of the type that crosses
+   layers as a scalar, such as a literal, a branch key field or a binding, is one semantic
+   vocabulary type, as `DurationValue` and `DecimalValue` are, never a raw integer. A type with
+   parameters, as `DECIMAL<p, s>` is, holds them checked in the variant, so no Model holds digits
+   outside its bounds, and its `ScalarKind` names the kind apart from the parameters: an editor
+   offers the kind and asks for the parameters, a generator draws them, and a list of every type
+   without parameters is `ScalarKind::parameterless`. Two parameterizations are two types, and the
+   reverse Arrow mapping reads the parameters back and refuses an Arrow type no parameterization
+   is.
 2. **Language.** Add the type keyword to the shared token definition, the schema type parser and the
    types an expression may declare in a cast or a JSON read. A literal for the type is one shared
    grammar primitive, read by expressions, relay bindings and the branch selection of a state read
    alike, with positive, negative and completion-context tests and a clean `just
    plexus-completion-walk`.
 3. **Stored shapes and the interconnect.** A new `ParseAsType` or `Literal` variant changes the
-   registry's Model archive header, the consensus keyspace namespace (its [stored-shape
+   consensus keyspace namespace (its [stored-shape
    marker](./consensus-storage-and-replication.md#keyspace-names-and-the-stored-shape-marker)), the
    consensus `ClusterState` metadata encoding and the interconnect's `WIRE_CONTRACT` fingerprint in
    the same change. Every other archived enum the type reaches either changes its own marker, as
@@ -1614,13 +1648,24 @@ refuse the type and carry it in a later change, as the codecs, WASM guests and U
    comparisons, its place in the ordered types if it orders, its set elements, list item
    selection and extremes, window ordering, and the conversions it performs or refuses, with
    their rules in `conversion.rs`. Decide every catch-all arm the type would otherwise fall into
-   in silence: a generic array, a conversion kernel, a JSON target.
+   in silence: a generic array, a conversion kernel, a JSON target. A register type with parameters
+   carries them, and a register bank that stores two Arrow widths, as a decimal's 128 and 256 bits
+   do, admits each array by the width its parameters choose. A bank for such a type exists only in
+   the programs that hold a value of it, as `DecimalBank` does, because every run of a program sets
+   up and drops the banks it has. Arrow counts a decimal as a number, so every rule that asks
+   `DataType::is_numeric` decides decimals explicitly before it.
 5. **Runtime values.** Add the `RuntimeValue` variant with its remote, serializable, backup and
    key-text forms, its retained size, the reverse Arrow mapping, the IPC field layouts a peer's
    stream is held to, the client Row encoder, deduplication and reorder key parts, and window
-   argument values. Add it to the projection of runtime values into a program's input columns, which
-   is how a program reads it from materialized state, a branch key or a lookup: a type missing there
-   compiles and then fails every message.
+   argument values. A payload wider than every existing variant is boxed, as a decimal's is, so no
+   existing type's value, key or message grows. Every measure that sizes a key group, a page or the
+   room of a restore counts the width of the type's column and the box beside it: a measure that
+   falls back to the eight bytes of the other scalars lets a group outgrow its bound. When Arrow
+   builds the type's column without checking its values, as it does a decimal's digits, every
+   decoder of a stream the node did not write checks them before any owner reads one. Add it to the
+   projection of runtime values into a program's input columns, which is how a program reads it from
+   materialized state, a branch key or a lookup: a type missing there compiles and then fails every
+   message.
 6. **Decisions.** Every boundary either carries the type in a representation it declares or refuses
    it when the statement is created, with a typed error naming the field: codecs and their wire
    bindings, WASM guest schemas, UDF signatures, inferencer tensors, header writes and envelope
@@ -1637,9 +1682,11 @@ refuse the type and carry it in a later change, as the codecs, WASM guests and U
      operations that mean something for the type and their per-row errors.
 8. **Clients.** Add the session cell to `session.fbs`, its row views and its text and JSON
    renderings, the host `FieldType`, every binding with its typed stub and the C header, every
-   conformance probe and host suite, the conformance ledger and the client-wire corpus. The web
-   console's schema and UDF editors list `scalar_variants()`; check the forms that offer a choice by
-   type.
+   conformance probe and host suite, the conformance ledger and the client-wire corpus. A type
+   with parameters names them in the field type, not in each cell, so a cell never contradicts its
+   schema, and a host declares such a field with its parameters. The web console's schema and UDF
+   editors list `ScalarKind::ALL`, asking for the parameters of a kind that has them; check the
+   forms that offer a choice by type.
 9. **Generators and properties.** Add the type to every generator in `nervix-arbitrary` and to the
    generators and oracles that enumerate the value variants themselves (interconnect, backup,
    runtime-state, generated-batch and client properties), keep it out of the domains of the

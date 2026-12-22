@@ -342,6 +342,7 @@ impl IngestorSpec {
     /// Where this unit's domain offsets live as node-owned state.
     pub(super) fn domain_offset_placement(&self) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: self.domain.clone(),
             state: RuntimeState::KafkaOffset,
             kind: ModelKind::Ingestor,

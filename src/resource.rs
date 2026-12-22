@@ -46,6 +46,8 @@ use tar::{
 use tokio::io::AsyncReadExt;
 use tracing::warn;
 
+use crate::node_files::{NodeFile, NodeFileOperation as Op, NodeFiles};
+
 mod settings;
 pub use settings::{
     ResourceMaxArchiveBytes, ResourceMaxExtractedBytes, ResourceMaxFileCount, ResourceSettings,
@@ -66,6 +68,9 @@ pub struct ResourceStore {
     limits: nervix_primitives::sync::StdArc<
         nervix_primitives::publication::ArcSwap<ResourceStoreLimits>,
     >,
+    /// The node's handle on the files it owns, which every storage operation of the store runs
+    /// through.
+    files: NodeFiles,
 }
 
 /// Per-version disk bounds applied independently to the staged archive and extracted tree.
@@ -90,6 +95,7 @@ pub struct ResourceArchiveReader {
     remaining: u64,
     archive_bytes: u64,
     executor: Executor,
+    files: NodeFiles,
 }
 
 /// One temporary archive assembled from bounded, admitted chunks on blocking threads.
@@ -100,6 +106,7 @@ pub struct ResourceArchiveStager {
     archive_bytes: u64,
     max_archive_bytes: u64,
     executor: Executor,
+    files: NodeFiles,
 }
 
 /// A complete temporary archive whose byte count and digest describe the staged file.
@@ -138,6 +145,7 @@ pub(crate) struct ResourceBundleStager {
     extracted_bytes: u64,
     limits: ResourceStoreLimits,
     executor: Executor,
+    files: NodeFiles,
 }
 
 enum StagedBundleEntry {
@@ -165,6 +173,7 @@ enum ArchiveWriteFailure {
 
 struct ArchiveStagingWriter<'a> {
     file: fs::File,
+    files: &'a NodeFiles,
     hasher: Hasher,
     written: u64,
     limit: u64,
@@ -198,6 +207,8 @@ struct PendingInstall {
     content_root: PathBuf,
     created_by_node: ClusterNodeName,
     created_at: Timestamp,
+    /// The node's handle on the files the installation writes.
+    files: NodeFiles,
 }
 
 /// Where an archive to install is read from.
@@ -215,9 +226,12 @@ enum ArchiveSource {
 
 impl ArchiveSource {
     /// The exact size of the archive.
-    fn length(&self) -> Result<u64, Report<ResourceStoreError>> {
+    fn length(&self, files: &NodeFiles) -> Result<u64, Report<ResourceStoreError>> {
         match self {
-            Self::File(path) => Ok(fs::metadata(path)
+            Self::File(path) => Ok(files
+                .attempt(NodeFile::ResourceArchive, Op::Inspect, || {
+                    fs::metadata(path)
+                })
                 .change_context(ResourceStoreError::ReadArchive)?
                 .len()),
             Self::Section { length, .. } => Ok(*length),
@@ -225,12 +239,14 @@ impl ArchiveSource {
     }
 
     /// A reader of exactly the archive's bytes.
-    fn open(&self) -> Result<io::Take<fs::File>, Report<ResourceStoreError>> {
+    fn open(&self, files: &NodeFiles) -> Result<io::Take<fs::File>, Report<ResourceStoreError>> {
         match self {
             Self::File(path) => {
-                let file = fs::File::open(path).change_context(ResourceStoreError::ReadArchive)?;
-                let length = file
-                    .metadata()
+                let file = files
+                    .attempt(NodeFile::ResourceArchive, Op::Open, || fs::File::open(path))
+                    .change_context(ResourceStoreError::ReadArchive)?;
+                let length = files
+                    .attempt(NodeFile::ResourceArchive, Op::Inspect, || file.metadata())
                     .change_context(ResourceStoreError::ReadArchive)?
                     .len();
                 Ok(file.take(length))
@@ -240,9 +256,13 @@ impl ArchiveSource {
                 offset,
                 length,
             } => {
-                let mut file =
-                    fs::File::open(path).change_context(ResourceStoreError::ReadArchive)?;
-                file.seek(io::SeekFrom::Start(*offset))
+                let mut file = files
+                    .attempt(NodeFile::ResourceArchive, Op::Open, || fs::File::open(path))
+                    .change_context(ResourceStoreError::ReadArchive)?;
+                files
+                    .attempt(NodeFile::ResourceArchive, Op::Seek, || {
+                        file.seek(io::SeekFrom::Start(*offset))
+                    })
                     .change_context(ResourceStoreError::ReadArchive)?;
                 Ok(file.take(*length))
             }
@@ -353,6 +373,7 @@ impl ResourceArchiveReader {
             .file
             .take()
             .assured("an archive reader returns its file after every completed storage job");
+        let files = self.files.clone();
         let read = self
             .executor
             .run_blocking(reservation, move |charge, cancellation| {
@@ -363,7 +384,9 @@ impl ResourceArchiveReader {
                     match usize::try_from(wanted) {
                         Ok(wanted) => {
                             let mut bytes = vec![0_u8; wanted];
-                            match file.read_exact(&mut bytes) {
+                            match files.attempt(NodeFile::ResourceArchive, Op::Read, || {
+                                file.read_exact(&mut bytes)
+                            }) {
                                 Ok(()) => Ok(ChargedBytes::from_owned(bytes, charge)),
                                 Err(cause) => Err(Report::new(cause)
                                     .change_context(ResourceStoreError::ArchiveTruncated)),
@@ -418,6 +441,7 @@ impl ResourceArchiveStager {
             .hasher
             .take()
             .assured("an archive stager returns its hasher after every completed storage job");
+        let files = self.files.clone();
         let write = self
             .executor
             .run_blocking(reservation, move |_charge, cancellation| {
@@ -426,7 +450,9 @@ impl ResourceArchiveStager {
                 let result = if cancellation.is_cancelled() {
                     Err(Report::new(ResourceStoreError::Cancelled))
                 } else {
-                    match file.write_all(&chunk) {
+                    match files.attempt(NodeFile::ResourceArchive, Op::Write, || {
+                        file.write_all(&chunk)
+                    }) {
                         Ok(()) => {
                             hasher.update(&chunk);
                             Ok(())
@@ -467,15 +493,18 @@ impl ResourceArchiveStager {
             .take()
             .assured("an unfinished archive stager owns its hasher");
         let archive_bytes = self.archive_bytes;
+        let files = self.files.clone();
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 if cancellation.is_cancelled() {
                     return Err(Report::new(ResourceStoreError::Cancelled));
                 }
                 let mut file = file;
-                file.flush()
+                files
+                    .attempt(NodeFile::ResourceArchive, Op::Write, || file.flush())
                     .change_context(ResourceStoreError::WriteArchive)?;
-                file.sync_all()
+                files
+                    .attempt(NodeFile::ResourceArchive, Op::Sync, || file.sync_all())
                     .change_context(ResourceStoreError::WriteArchive)?;
                 let hash = hasher.finalize();
                 Ok(StagedResourceArchive {
@@ -514,6 +543,7 @@ impl ResourceBundleStager {
             .assured("an unfinished resource bundle stager owns its staging tree");
         let destination = root.join(&relative);
         let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let files = self.files.clone();
         self.executor
             .run_blocking(
                 reservation,
@@ -522,15 +552,22 @@ impl ResourceBundleStager {
                         .check()
                         .map_err(|_| Report::new(ResourceStoreError::Cancelled))?;
                     if let Some(parent) = destination.parent() {
-                        fs::create_dir_all(parent)
+                        files
+                            .attempt(NodeFile::ResourceDirectory, Op::Create, || {
+                                fs::create_dir_all(parent)
+                            })
                             .change_context(ResourceStoreError::CreateResourceDir)?;
                     }
-                    let file = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(destination)
+                    let file = files
+                        .attempt(NodeFile::ResourceContent, Op::Create, || {
+                            OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&destination)
+                        })
                         .change_context(ResourceStoreError::CreateResourceDir)?;
-                    file.sync_all()
+                    files
+                        .attempt(NodeFile::ResourceContent, Op::Sync, || file.sync_all())
                         .change_context(ResourceStoreError::WriteArchive)
                 },
             )
@@ -576,16 +613,21 @@ impl ResourceBundleStager {
             .assured("an unfinished resource bundle stager owns its staging tree");
         let destination = root.join(relative);
         let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let files = self.files.clone();
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 cancellation
                     .check()
                     .map_err(|_| Report::new(ResourceStoreError::Cancelled))?;
-                let mut file = OpenOptions::new()
-                    .append(true)
-                    .open(destination)
+                let mut file = files
+                    .attempt(NodeFile::ResourceContent, Op::Open, || {
+                        OpenOptions::new().append(true).open(&destination)
+                    })
                     .change_context(ResourceStoreError::WriteArchive)?;
-                file.write_all(&chunk)
+                files
+                    .attempt(NodeFile::ResourceContent, Op::Write, || {
+                        file.write_all(&chunk)
+                    })
                     .change_context(ResourceStoreError::WriteArchive)
             })
             .await
@@ -611,10 +653,11 @@ impl ResourceBundleStager {
             .take()
             .assured("an unfinished resource bundle stager owns its staging tree");
         let limits = self.limits;
+        let files = self.files.clone();
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
-                let result = build_bundle_archive(&root, limits, cancellation);
-                let cleanup = remove_tree_after_failure(&root);
+                let result = build_bundle_archive(&files, &root, limits, cancellation);
+                let cleanup = remove_tree_after_failure(&files, &root);
                 match (result, cleanup) {
                     (Ok(archive), Ok(())) => Ok(archive),
                     (Err(error), Ok(())) => Err(error),
@@ -635,9 +678,10 @@ impl ResourceBundleStager {
             .root
             .take()
             .assured("an unfinished resource bundle stager owns its staging tree");
+        let files = self.files.clone();
         self.executor
             .run_blocking(reservation, move |_charge, _cancellation| {
-                remove_tree_after_failure(&root)
+                remove_tree_after_failure(&files, &root)
             })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)??;
@@ -658,13 +702,14 @@ impl Drop for ResourceBundleStager {
             return;
         };
         let executor = self.executor.clone();
+        let files = self.files.clone();
         drop(runtime.spawn(async move {
             let cleanup: Result<(), Report<ResourceStoreError>> = async {
                 let reservation = executor
                     .charge_nothing(MemoryClass::Bulk);
                 executor
                     .run_blocking(reservation,
-                        move |_charge, _cancellation| remove_tree_after_failure(&root),
+                        move |_charge, _cancellation| remove_tree_after_failure(&files, &root),
                     )
                     .await
                     .change_context(ResourceStoreError::JoinBlockingTask)??;
@@ -700,22 +745,39 @@ impl ResourceStore {
         Self::open_with_limits(root, executor, ResourceStoreLimits::default())
     }
 
+    /// A store no node owns, as a tool or a test opens one: a fault of its storage keeps its
+    /// ordinary error.
     pub fn open_with_limits(
         root: impl AsRef<Path>,
         executor: Executor,
         limits: ResourceStoreLimits,
     ) -> Result<Self, Report<ResourceStoreError>> {
+        Self::open_for_node(root, executor, limits, NodeFiles::unowned())
+    }
+
+    /// The store of a node, whose storage faults reach the node's owner through `files`.
+    pub fn open_for_node(
+        root: impl AsRef<Path>,
+        executor: Executor,
+        limits: ResourceStoreLimits,
+        files: NodeFiles,
+    ) -> Result<Self, Report<ResourceStoreError>> {
         if executor.limits().bulk_chunk_bytes.as_u64() == 0 {
             return Err(Report::new(ResourceStoreError::EmptyArchiveChunk));
         }
         let root = root.as_ref().to_path_buf();
-        fs::create_dir_all(&root).change_context(ResourceStoreError::CreateRoot)?;
+        files
+            .attempt(NodeFile::ResourceDirectory, Op::Create, || {
+                fs::create_dir_all(&root)
+            })
+            .change_context(ResourceStoreError::CreateRoot)?;
         Ok(Self {
             root,
             executor,
             limits: nervix_primitives::sync::StdArc::new(
                 nervix_primitives::publication::ArcSwap::from_pointee(limits),
             ),
+            files,
         })
     }
 
@@ -788,6 +850,7 @@ impl ResourceStore {
     ) -> Result<ResourceBundleStager, Report<ResourceStoreError>> {
         let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
         let parent = self.root.clone();
+        let files = self.files.clone();
         let root = self
             .executor
             .run_blocking(
@@ -796,10 +859,13 @@ impl ResourceStore {
                     cancellation
                         .check()
                         .map_err(|_| Report::new(ResourceStoreError::Cancelled))?;
-                    let directory = tempfile::Builder::new()
-                        .prefix(".upload-")
-                        .suffix(".staging")
-                        .tempdir_in(parent)
+                    let directory = files
+                        .attempt(NodeFile::ResourceDirectory, Op::Create, || {
+                            tempfile::Builder::new()
+                                .prefix(".upload-")
+                                .suffix(".staging")
+                                .tempdir_in(&parent)
+                        })
                         .change_context(ResourceStoreError::CreateResourceDir)?;
                     Ok(directory.keep())
                 },
@@ -813,6 +879,7 @@ impl ResourceStore {
             extracted_bytes: 0,
             limits: self.limits(),
             executor: self.executor.clone(),
+            files: self.files.clone(),
         })
     }
 
@@ -823,16 +890,20 @@ impl ResourceStore {
     ) -> Result<ResourceArchiveStager, Report<ResourceStoreError>> {
         let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
         let parent = self.root.clone();
+        let files = self.files.clone();
         let opened = self
             .executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 if cancellation.is_cancelled() {
                     return Err(Report::new(ResourceStoreError::Cancelled));
                 }
-                let temporary = tempfile::Builder::new()
-                    .prefix(".archive-")
-                    .suffix(".staging")
-                    .tempfile_in(parent)
+                let temporary = files
+                    .attempt(NodeFile::ResourceArchive, Op::Create, || {
+                        tempfile::Builder::new()
+                            .prefix(".archive-")
+                            .suffix(".staging")
+                            .tempfile_in(&parent)
+                    })
                     .change_context(ResourceStoreError::WriteArchive)?;
                 let (file, path) = temporary.into_parts();
                 Ok(OpenArchiveStager { path, file })
@@ -846,6 +917,7 @@ impl ResourceStore {
             archive_bytes: 0,
             max_archive_bytes: self.limits().max_archive_bytes,
             executor: self.executor.clone(),
+            files: self.files.clone(),
         })
     }
 
@@ -853,9 +925,10 @@ impl ResourceStore {
     pub async fn cleanup_abandoned_staging(&self) -> Result<(), Report<ResourceStoreError>> {
         let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
         let root = self.root.clone();
+        let files = self.files.clone();
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
-                cleanup_staging_paths(&root, 2, cancellation)
+                cleanup_staging_paths(&files, &root, 2, cancellation)
             })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)??;
@@ -928,9 +1001,10 @@ impl ResourceStore {
         let install_root = self.version_root(id);
         let staging_root = self.staging_root(id);
         let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
+        let files = self.files.clone();
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
-                remove_resource_paths(&install_root, &staging_root, cancellation)
+                remove_resource_paths(&files, &install_root, &staging_root, cancellation)
             })
             .await
             .change_context(ResourceStoreError::JoinBlockingTask)??;
@@ -945,6 +1019,7 @@ impl ResourceStore {
     ) -> Result<ResourceArchiveReader, Report<ResourceStoreError>> {
         let reservation = self.executor.charge_nothing(MemoryClass::Bulk);
         let archive_path = self.archive_path(id);
+        let files = self.files.clone();
         let opened = self
             .executor
             .run_blocking(
@@ -953,10 +1028,13 @@ impl ResourceStore {
                     if cancellation.is_cancelled() {
                         return Err(Report::new(ResourceStoreError::Cancelled));
                     }
-                    let file = fs::File::open(archive_path)
+                    let file = files
+                        .attempt(NodeFile::ResourceArchive, Op::Open, || {
+                            fs::File::open(&archive_path)
+                        })
                         .change_context(ResourceStoreError::ReadArchive)?;
-                    let archive_bytes = file
-                        .metadata()
+                    let archive_bytes = files
+                        .attempt(NodeFile::ResourceArchive, Op::Inspect, || file.metadata())
                         .change_context(ResourceStoreError::ReadArchive)?
                         .len();
                     Ok(OpenArchive {
@@ -972,11 +1050,14 @@ impl ResourceStore {
             remaining: opened.archive_bytes,
             archive_bytes: opened.archive_bytes,
             executor: self.executor.clone(),
+            files: self.files.clone(),
         })
     }
 
     /// Read an installed manifest, or report ordinary absence when this copy is not installed.
-    /// Other filesystem and decoding failures retain their typed causes.
+    /// Other filesystem and decoding failures retain their typed causes, and a fault of the
+    /// storage itself also reaches the node's owner. A manifest that decodes badly from a healthy
+    /// disk is an ordinary failure.
     pub async fn read_manifest(
         &self,
         id: &ResourceId,
@@ -992,19 +1073,26 @@ impl ResourceStore {
         let manifest_path = self.manifest_path(id);
         let chunk_bytes = usize::try_from(self.executor.limits().bulk_chunk_bytes.as_u64())
             .change_context(ResourceStoreError::ReadFile)?;
+        let files = self.files.clone();
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 if cancellation.is_cancelled() {
                     return Err(Report::new(ResourceStoreError::Cancelled));
                 }
-                let file = match fs::File::open(manifest_path) {
+                let opened = files.attempt(NodeFile::ResourceManifest, Op::Open, || {
+                    fs::File::open(&manifest_path)
+                });
+                let file = match opened {
                     Ok(file) => file,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
                     Err(error) => {
                         return Err(Report::new(error).change_context(ResourceStoreError::ReadFile));
                     }
                 };
-                let reader = std::io::BufReader::with_capacity(chunk_bytes, file);
+                let reader = std::io::BufReader::with_capacity(
+                    chunk_bytes,
+                    files.reader(NodeFile::ResourceManifest, file),
+                );
                 let manifest = serde_json::from_reader(reader)
                     .change_context(ResourceStoreError::SerializeManifest)?;
                 Ok(Some(manifest))
@@ -1092,6 +1180,7 @@ impl ResourceStore {
             content_root,
             created_by_node,
             created_at,
+            files: self.files.clone(),
         };
         let reservation = self
             .executor
@@ -1199,6 +1288,7 @@ impl ResourceStore {
             content_root: paths.content_root,
             created_by_node,
             created_at,
+            files: self.files.clone(),
         })
     }
 
@@ -1334,10 +1424,11 @@ fn install_archive(
     expected_resource: Option<&ResourceVersion>,
     cancellation: &Cancellation,
 ) -> Result<ResourceManifest, Report<ResourceStoreError>> {
+    let files = &install.files;
     let result = (|| {
-        let declared_archive_bytes = source.length()?;
+        let declared_archive_bytes = source.length(files)?;
         if install.staging_root.exists() {
-            remove_tree(&install.staging_root, cancellation)?;
+            remove_tree(files, &install.staging_root, cancellation)?;
         }
         if declared_archive_bytes > limits.max_archive_bytes {
             return Err(Report::new(ResourceStoreError::ArchiveQuotaExceeded {
@@ -1345,10 +1436,14 @@ fn install_archive(
                 limit: limits.max_archive_bytes,
             }));
         }
-        fs::create_dir_all(&install.content_root)
+        files
+            .attempt(NodeFile::ResourceDirectory, Op::Create, || {
+                fs::create_dir_all(&install.content_root)
+            })
             .change_context(ResourceStoreError::CreateResourceDir)?;
 
         install_archive_into_staging(
+            files,
             &install,
             ArchiveInstallPlan {
                 source,
@@ -1365,7 +1460,7 @@ fn install_archive(
         Ok(manifest) => Ok(manifest),
         Err(error) => {
             if install.staging_root.exists()
-                && let Err(cleanup_error) = remove_tree_after_failure(&install.staging_root)
+                && let Err(cleanup_error) = remove_tree_after_failure(files, &install.staging_root)
             {
                 return Err(cleanup_error.attach_printable(error.to_string()));
             }
@@ -1375,6 +1470,7 @@ fn install_archive(
 }
 
 fn install_archive_into_staging(
+    files: &NodeFiles,
     install: &PendingInstall,
     plan: ArchiveInstallPlan<'_>,
     cancellation: &Cancellation,
@@ -1384,6 +1480,7 @@ fn install_archive_into_staging(
     let mut buffer = vec![0_u8; buffer_bytes];
     let staged_archive_path = install.staging_root.join("archive.tar");
     let (root_checksum, archive_bytes) = copy_archive_to_staging(
+        files,
         plan.source,
         &staged_archive_path,
         plan.limits.max_archive_bytes,
@@ -1398,6 +1495,7 @@ fn install_archive_into_staging(
     }
 
     let (entries, total_bytes, file_count) = extract_archive(
+        files,
         &staged_archive_path,
         &install.content_root,
         plan.limits,
@@ -1423,29 +1521,39 @@ fn install_archive_into_staging(
     let manifest = ResourceManifest { resource, entries };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .change_context(ResourceStoreError::SerializeManifest)?;
-    let mut manifest_file = fs::File::create(install.staging_root.join("manifest.json"))
+    let mut manifest_file = files
+        .attempt(NodeFile::ResourceManifest, Op::Create, || {
+            fs::File::create(install.staging_root.join("manifest.json"))
+        })
         .change_context(ResourceStoreError::WriteManifest)?;
-    manifest_file
-        .write_all(&manifest_bytes)
+    files
+        .attempt(NodeFile::ResourceManifest, Op::Write, || {
+            manifest_file.write_all(&manifest_bytes)
+        })
         .change_context(ResourceStoreError::WriteManifest)?;
-    manifest_file
-        .sync_all()
+    files
+        .attempt(NodeFile::ResourceManifest, Op::Sync, || {
+            manifest_file.sync_all()
+        })
         .change_context(ResourceStoreError::WriteManifest)?;
-    sync_directories_recursive(&install.staging_root, cancellation)?;
+    sync_directories_recursive(files, &install.staging_root, cancellation)?;
 
     cancellation
         .check()
         .map_err(|_| Report::new(ResourceStoreError::Cancelled))?;
     if install.install_root.exists() {
-        remove_tree(&install.install_root, cancellation)?;
+        remove_tree(files, &install.install_root, cancellation)?;
     }
-    fs::rename(&install.staging_root, &install.install_root)
+    files
+        .attempt(NodeFile::ResourceDirectory, Op::Rename, || {
+            fs::rename(&install.staging_root, &install.install_root)
+        })
         .change_context(ResourceStoreError::RenameResourceDir)?;
     let parent = install
         .install_root
         .parent()
         .assured("a version directory always has a resource parent");
-    sync_directory(parent)?;
+    sync_directory(files, parent)?;
     Ok(manifest)
 }
 
@@ -1469,13 +1577,15 @@ impl ArchiveStagingWriter<'_> {
     ) -> Result<StagedResourceArchive, Report<ResourceStoreError>> {
         let Self {
             file,
+            files,
             hasher,
             written,
             failure: _,
             limit: _,
             cancellation: _,
         } = self;
-        file.sync_all()
+        files
+            .attempt(NodeFile::ResourceArchive, Op::Sync, || file.sync_all())
             .change_context(ResourceStoreError::WriteArchive)?;
         Ok(StagedResourceArchive {
             path,
@@ -1504,7 +1614,10 @@ impl std::io::Write for ArchiveStagingWriter<'_> {
             self.failure = Some(ArchiveWriteFailure::QuotaExceeded { actual: next });
             return Err(io::Error::other("resource archive staging quota exceeded"));
         }
-        let written = self.file.write(bytes)?;
+        let file = &mut self.file;
+        let written = self
+            .files
+            .attempt(NodeFile::ResourceArchive, Op::Write, || file.write(bytes))?;
         self.hasher.update(&bytes[..written]);
         self.written = self
             .written
@@ -1524,28 +1637,35 @@ impl std::io::Write for ArchiveStagingWriter<'_> {
                 "resource archive construction was cancelled",
             ));
         }
-        self.file.flush()
+        let file = &mut self.file;
+        self.files
+            .attempt(NodeFile::ResourceArchive, Op::Write, || file.flush())
     }
 }
 
 /// Non-security BLAKE3: identifies a controlled upload bundle; authentication owns upload access.
 fn build_bundle_archive(
+    files: &NodeFiles,
     root: &Path,
     limits: ResourceStoreLimits,
     cancellation: &Cancellation,
 ) -> Result<StagedResourceArchive, Report<ResourceStoreError>> {
-    let entries = collect_staged_bundle_entries(root, limits, cancellation)?;
+    let entries = collect_staged_bundle_entries(files, root, limits, cancellation)?;
     let archive_parent = root
         .parent()
         .assured("a bundle staging tree is created inside the resource-store root");
-    let temporary = tempfile::Builder::new()
-        .prefix(".archive-")
-        .suffix(".staging")
-        .tempfile_in(archive_parent)
+    let temporary = files
+        .attempt(NodeFile::ResourceArchive, Op::Create, || {
+            tempfile::Builder::new()
+                .prefix(".archive-")
+                .suffix(".staging")
+                .tempfile_in(archive_parent)
+        })
         .change_context(ResourceStoreError::WriteArchive)?;
     let (file, path) = temporary.into_parts();
     let writer = ArchiveStagingWriter {
         file,
+        files,
         hasher: Hasher::new(),
         written: 0,
         limit: limits.max_archive_bytes,
@@ -1581,9 +1701,16 @@ fn build_bundle_archive(
                 header.set_mode(0o644);
                 header.set_entry_type(TarEntryType::Regular);
                 header.set_cksum();
-                let file =
-                    fs::File::open(full_path).change_context(ResourceStoreError::ReadFile)?;
-                archive.append_data(&mut header, relative, file)
+                let file = files
+                    .attempt(NodeFile::ResourceContent, Op::Open, || {
+                        fs::File::open(&full_path)
+                    })
+                    .change_context(ResourceStoreError::ReadFile)?;
+                archive.append_data(
+                    &mut header,
+                    relative,
+                    files.reader(NodeFile::ResourceContent, file),
+                )
             }
         };
         if let Err(cause) = result {
@@ -1601,6 +1728,7 @@ fn build_bundle_archive(
 }
 
 fn collect_staged_bundle_entries(
+    files: &NodeFiles,
     root: &Path,
     limits: ResourceStoreLimits,
     cancellation: &Cancellation,
@@ -1610,7 +1738,14 @@ fn collect_staged_bundle_entries(
         file_count: 0,
         total_bytes: 0,
     };
-    collect_staged_bundle_entries_recursive(root, root, limits, cancellation, &mut inventory)?;
+    collect_staged_bundle_entries_recursive(
+        files,
+        root,
+        root,
+        limits,
+        cancellation,
+        &mut inventory,
+    )?;
     if inventory.file_count == 0 {
         return Err(Report::new(ResourceStoreError::EmptyBundle));
     }
@@ -1621,37 +1756,56 @@ fn collect_staged_bundle_entries(
 }
 
 fn collect_staged_bundle_entries_recursive(
+    files: &NodeFiles,
     root: &Path,
     current: &Path,
     limits: ResourceStoreLimits,
     cancellation: &Cancellation,
     inventory: &mut StagedBundleInventory,
 ) -> Result<(), Report<ResourceStoreError>> {
-    for entry in fs::read_dir(current).change_context(ResourceStoreError::ReadDirectory)? {
+    let mut listing = files
+        .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+            fs::read_dir(current)
+        })
+        .change_context(ResourceStoreError::ReadDirectory)?;
+    while let Some(entry) = files
+        .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+            listing.next().transpose()
+        })
+        .change_context(ResourceStoreError::ReadDirectory)?
+    {
         cancellation
             .check()
             .map_err(|_| Report::new(ResourceStoreError::Cancelled))?;
-        let entry = entry.change_context(ResourceStoreError::ReadDirectory)?;
         let path = entry.path();
         let relative = path
             .strip_prefix(root)
             .map_err(|_| Report::new(ResourceStoreError::InvalidResourcePath))?
             .to_path_buf();
-        let file_type = entry
-            .file_type()
+        let file_type = files
+            .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+                entry.file_type()
+            })
             .change_context(ResourceStoreError::ReadDirectory)?;
         if file_type.is_dir() {
             inventory
                 .entries
                 .push(StagedBundleEntry::Directory { relative });
-            collect_staged_bundle_entries_recursive(root, &path, limits, cancellation, inventory)?;
+            collect_staged_bundle_entries_recursive(
+                files,
+                root,
+                &path,
+                limits,
+                cancellation,
+                inventory,
+            )?;
             continue;
         }
         if !file_type.is_file() {
             return Err(Report::new(ResourceStoreError::UnsupportedArchiveEntry));
         }
-        let size = entry
-            .metadata()
+        let size = files
+            .attempt(NodeFile::ResourceContent, Op::Inspect, || entry.metadata())
             .change_context(ResourceStoreError::ReadFile)?
             .len();
         let next_file_count = inventory.file_count.checked_add(1).ok_or_else(|| {
@@ -1691,23 +1845,27 @@ fn collect_staged_bundle_entries_recursive(
 
 /// Non-security BLAKE3: checks upload/replication consistency, not author authenticity.
 fn copy_archive_to_staging(
+    files: &NodeFiles,
     source: &ArchiveSource,
     destination: &Path,
     max_archive_bytes: u64,
     buffer: &mut [u8],
     cancellation: &Cancellation,
 ) -> Result<(String, u64), Report<ResourceStoreError>> {
-    let mut source = source.open()?;
-    let mut destination =
-        fs::File::create(destination).change_context(ResourceStoreError::WriteArchive)?;
+    let mut source = source.open(files)?;
+    let mut destination = files
+        .attempt(NodeFile::ResourceArchive, Op::Create, || {
+            fs::File::create(destination)
+        })
+        .change_context(ResourceStoreError::WriteArchive)?;
     let mut hasher = Hasher::new();
     let mut total = 0_u64;
     loop {
         cancellation
             .check()
             .map_err(|_| Report::new(ResourceStoreError::Cancelled))?;
-        let read = source
-            .read(buffer)
+        let read = files
+            .attempt(NodeFile::ResourceArchive, Op::Read, || source.read(buffer))
             .change_context(ResourceStoreError::ReadArchive)?;
         if read == 0 {
             break;
@@ -1726,28 +1884,39 @@ fn copy_archive_to_staging(
                 limit: max_archive_bytes,
             }));
         }
-        destination
-            .write_all(&buffer[..read])
+        files
+            .attempt(NodeFile::ResourceArchive, Op::Write, || {
+                destination.write_all(&buffer[..read])
+            })
             .change_context(ResourceStoreError::WriteArchive)?;
         hasher.update(&buffer[..read]);
         total = next_total;
     }
-    destination
-        .sync_all()
+    files
+        .attempt(NodeFile::ResourceArchive, Op::Sync, || {
+            destination.sync_all()
+        })
         .change_context(ResourceStoreError::WriteArchive)?;
     Ok((encode_hex(hasher.finalize().as_bytes()), total))
 }
 
 /// Non-security BLAKE3: records extracted-file consistency inside the admitted archive.
 fn extract_archive(
+    files: &NodeFiles,
     archive_path: &Path,
     content_root: &Path,
     limits: ResourceStoreLimits,
     buffer: &mut [u8],
     cancellation: &Cancellation,
 ) -> Result<(Vec<ResourceManifestEntry>, u64, u64), Report<ResourceStoreError>> {
-    let file = fs::File::open(archive_path).change_context(ResourceStoreError::ReadArchive)?;
-    let mut archive = TarArchive::new(file);
+    let file = files
+        .attempt(NodeFile::ResourceArchive, Op::Open, || {
+            fs::File::open(archive_path)
+        })
+        .change_context(ResourceStoreError::ReadArchive)?;
+    // The staged copy is the node's own file: a fault reading it is a storage fault, whatever
+    // the archive parser makes of the error it receives.
+    let mut archive = TarArchive::new(files.reader(NodeFile::ResourceArchive, file));
     let archive_entries = archive
         .entries()
         .change_context(ResourceStoreError::InvalidArchive)?;
@@ -1778,7 +1947,10 @@ fn extract_archive(
             if entry.size() != 0 {
                 return Err(Report::new(ResourceStoreError::InvalidArchive));
             }
-            fs::create_dir_all(&output_path)
+            files
+                .attempt(NodeFile::ResourceDirectory, Op::Create, || {
+                    fs::create_dir_all(&output_path)
+                })
                 .change_context(ResourceStoreError::CreateResourceDir)?;
             contents.insert(manifest_path, ResourceEntryContent::Directory);
             continue;
@@ -1814,10 +1986,17 @@ fn extract_archive(
         }
 
         if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent).change_context(ResourceStoreError::CreateResourceDir)?;
+            files
+                .attempt(NodeFile::ResourceDirectory, Op::Create, || {
+                    fs::create_dir_all(parent)
+                })
+                .change_context(ResourceStoreError::CreateResourceDir)?;
         }
-        let mut output =
-            fs::File::create(&output_path).change_context(ResourceStoreError::CreateResourceDir)?;
+        let mut output = files
+            .attempt(NodeFile::ResourceContent, Op::Create, || {
+                fs::File::create(&output_path)
+            })
+            .change_context(ResourceStoreError::CreateResourceDir)?;
         let mut hasher = Hasher::new();
         let mut remaining = size;
         while remaining != 0 {
@@ -1836,8 +2015,10 @@ fn extract_archive(
             if read == 0 {
                 return Err(Report::new(ResourceStoreError::ArchiveTruncated));
             }
-            output
-                .write_all(&buffer[..read])
+            files
+                .attempt(NodeFile::ResourceContent, Op::Write, || {
+                    output.write_all(&buffer[..read])
+                })
                 .change_context(ResourceStoreError::CreateResourceDir)?;
             hasher.update(&buffer[..read]);
             remaining = remaining
@@ -1847,8 +2028,8 @@ fn extract_archive(
                 )
                 .verified("the tar entry reader cannot return more bytes than requested");
         }
-        output
-            .sync_all()
+        files
+            .attempt(NodeFile::ResourceContent, Op::Sync, || output.sync_all())
             .change_context(ResourceStoreError::CreateResourceDir)?;
         contents.insert(
             manifest_path,
@@ -1886,44 +2067,74 @@ fn sanitize_archive_path(path: &Path) -> Result<PathBuf, Report<ResourceStoreErr
 }
 
 fn sync_directories_recursive(
+    files: &NodeFiles,
     root: &Path,
     cancellation: &Cancellation,
 ) -> Result<(), Report<ResourceStoreError>> {
-    for entry in fs::read_dir(root).change_context(ResourceStoreError::ReadDirectory)? {
+    let mut listing = files
+        .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+            fs::read_dir(root)
+        })
+        .change_context(ResourceStoreError::ReadDirectory)?;
+    while let Some(entry) = files
+        .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+            listing.next().transpose()
+        })
+        .change_context(ResourceStoreError::ReadDirectory)?
+    {
         cancellation
             .check()
             .map_err(|_| Report::new(ResourceStoreError::Cancelled))?;
-        let entry = entry.change_context(ResourceStoreError::ReadDirectory)?;
-        if entry
-            .file_type()
+        if files
+            .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+                entry.file_type()
+            })
             .change_context(ResourceStoreError::ReadDirectory)?
             .is_dir()
         {
-            sync_directories_recursive(&entry.path(), cancellation)?;
+            sync_directories_recursive(files, &entry.path(), cancellation)?;
         }
     }
-    sync_directory(root)
+    sync_directory(files, root)
 }
 
-fn sync_directory(path: &Path) -> Result<(), Report<ResourceStoreError>> {
-    let directory = fs::File::open(path).change_context(ResourceStoreError::WriteManifest)?;
-    directory
-        .sync_all()
+fn sync_directory(files: &NodeFiles, path: &Path) -> Result<(), Report<ResourceStoreError>> {
+    let directory = files
+        .attempt(NodeFile::ResourceDirectory, Op::Open, || {
+            fs::File::open(path)
+        })
+        .change_context(ResourceStoreError::WriteManifest)?;
+    files
+        .attempt(NodeFile::ResourceDirectory, Op::Sync, || {
+            directory.sync_all()
+        })
         .change_context(ResourceStoreError::WriteManifest)
 }
 
 fn cleanup_staging_paths(
+    files: &NodeFiles,
     root: &Path,
     remaining_namespace_levels: u8,
     cancellation: &Cancellation,
 ) -> Result<(), Report<ResourceStoreError>> {
-    for entry in fs::read_dir(root).change_context(ResourceStoreError::ReadDirectory)? {
+    let mut listing = files
+        .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+            fs::read_dir(root)
+        })
+        .change_context(ResourceStoreError::ReadDirectory)?;
+    while let Some(entry) = files
+        .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+            listing.next().transpose()
+        })
+        .change_context(ResourceStoreError::ReadDirectory)?
+    {
         cancellation
             .check()
             .map_err(|_| Report::new(ResourceStoreError::Cancelled))?;
-        let entry = entry.change_context(ResourceStoreError::ReadDirectory)?;
-        let file_type = entry
-            .file_type()
+        let file_type = files
+            .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+                entry.file_type()
+            })
             .change_context(ResourceStoreError::ReadDirectory)?;
         let path = entry.path();
         let is_staging = entry
@@ -1931,58 +2142,87 @@ fn cleanup_staging_paths(
             .to_str()
             .is_some_and(|name| name.starts_with('.') && name.ends_with(".staging"));
         if is_staging {
-            remove_tree(&path, cancellation)?;
+            remove_tree(files, &path, cancellation)?;
         } else if file_type.is_dir() && remaining_namespace_levels != 0 {
             let next_level = remaining_namespace_levels
                 .checked_sub(1)
                 .verified("the zero namespace-depth branch was handled above");
-            cleanup_staging_paths(&path, next_level, cancellation)?;
+            cleanup_staging_paths(files, &path, next_level, cancellation)?;
         }
     }
     Ok(())
 }
 
 fn remove_resource_paths(
+    files: &NodeFiles,
     install_root: &Path,
     staging_root: &Path,
     cancellation: &Cancellation,
 ) -> Result<(), Report<ResourceStoreError>> {
     if install_root.exists() {
-        remove_tree(install_root, cancellation)?;
+        remove_tree(files, install_root, cancellation)?;
     }
     if staging_root.exists() {
-        remove_tree(staging_root, cancellation)?;
+        remove_tree(files, staging_root, cancellation)?;
     }
     Ok(())
 }
 
-fn remove_tree(root: &Path, cancellation: &Cancellation) -> Result<(), Report<ResourceStoreError>> {
-    remove_tree_inner(root, Some(cancellation))
+fn remove_tree(
+    files: &NodeFiles,
+    root: &Path,
+    cancellation: &Cancellation,
+) -> Result<(), Report<ResourceStoreError>> {
+    remove_tree_inner(files, root, Some(cancellation))
 }
 
-fn remove_tree_after_failure(root: &Path) -> Result<(), Report<ResourceStoreError>> {
-    remove_tree_inner(root, None)
+fn remove_tree_after_failure(
+    files: &NodeFiles,
+    root: &Path,
+) -> Result<(), Report<ResourceStoreError>> {
+    remove_tree_inner(files, root, None)
 }
 
 fn remove_tree_inner(
+    files: &NodeFiles,
     root: &Path,
     cancellation: Option<&Cancellation>,
 ) -> Result<(), Report<ResourceStoreError>> {
-    let metadata =
-        fs::symlink_metadata(root).change_context(ResourceStoreError::DeleteResourceDir)?;
+    let metadata = files
+        .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+            fs::symlink_metadata(root)
+        })
+        .change_context(ResourceStoreError::DeleteResourceDir)?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return fs::remove_file(root).change_context(ResourceStoreError::DeleteResourceDir);
+        return files
+            .attempt(NodeFile::ResourceContent, Op::Remove, || {
+                fs::remove_file(root)
+            })
+            .change_context(ResourceStoreError::DeleteResourceDir);
     }
-    for entry in fs::read_dir(root).change_context(ResourceStoreError::DeleteResourceDir)? {
+    let mut listing = files
+        .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+            fs::read_dir(root)
+        })
+        .change_context(ResourceStoreError::DeleteResourceDir)?;
+    while let Some(entry) = files
+        .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+            listing.next().transpose()
+        })
+        .change_context(ResourceStoreError::DeleteResourceDir)?
+    {
         if let Some(cancellation) = cancellation {
             cancellation
                 .check()
                 .map_err(|_| Report::new(ResourceStoreError::Cancelled))?;
         }
-        let entry = entry.change_context(ResourceStoreError::DeleteResourceDir)?;
-        remove_tree_inner(&entry.path(), cancellation)?;
+        remove_tree_inner(files, &entry.path(), cancellation)?;
     }
-    fs::remove_dir(root).change_context(ResourceStoreError::DeleteResourceDir)
+    files
+        .attempt(NodeFile::ResourceDirectory, Op::Remove, || {
+            fs::remove_dir(root)
+        })
+        .change_context(ResourceStoreError::DeleteResourceDir)
 }
 
 fn sanitize_relative_path(path: &str) -> Result<PathBuf, Report<ResourceStoreError>> {
@@ -2156,5 +2396,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 mod failure_tests;
 #[cfg(test)]
 mod layout_properties;
+#[cfg(all(test, feature = "testing"))]
+mod storage_fault_tests;
 #[cfg(test)]
 mod tests;

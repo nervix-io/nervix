@@ -8,6 +8,7 @@
 use std::{collections::VecDeque, num::NonZeroUsize, time::Duration};
 
 use ahash::HashMap;
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
@@ -15,7 +16,7 @@ use nervix_models::{
     CorrelatorMatchPolicy, FieldName, FieldPath, InferencerExecutionMode,
     InferencerTensorDeclaration, MessageErrorClass, MessageErrorOperation, ModelKind, ModelName,
     NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName, ResourceName, RouteConstruction,
-    Timestamp,
+    Timestamp, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -290,7 +291,7 @@ pub(super) enum RelayProcessorOperationTemplate {
     },
     Reorderer {
         output_routes: RelayProcessorOutputsTemplate,
-        order_by: Vec<nervix_models::Expression>,
+        order_by: crate::registry::ProcessorKeyPlan,
         max_time: Duration,
         compiled_program: Option<CompiledReordererProgram>,
     },
@@ -402,7 +403,7 @@ pub(super) enum RelayProcessorOperationNode {
     },
     Reorderer {
         output_routes: RelayProcessorOutputsNode,
-        order_by: Vec<nervix_models::Expression>,
+        order_by: crate::registry::ProcessorKeyPlan,
         max_time: Duration,
         compiled_program: Option<Box<CompiledReordererProgram>>,
         output_buffers: Vec<ReordererOutputBuffer>,
@@ -924,7 +925,7 @@ pub(super) struct CompiledReordererProgram {
     pub(super) program: Arc<VmCompiledProgram>,
     pub(super) key_column_offset: usize,
     pub(super) key_count: usize,
-    /// What each `BY` part reports when it cannot be computed for a row.
+    /// What each `SET` assignment of the key reports when it cannot be computed for a row.
     pub(super) part_errors: KeyPartErrors,
 }
 
@@ -1265,6 +1266,10 @@ pub(super) enum ReorderKeyPart {
     /// A `DURATION`, as its signed count of nanoseconds.
     Duration(i64),
     List(Vec<ReorderKeyPart>),
+    /// A `DECIMAL`, as its unscaled integer, boxed so every other part keeps its size. A key column
+    /// has one decimal type, so its scale is the column's, and equal numbers are equal integers
+    /// that order as the numbers do.
+    Decimal(Box<i256>),
 }
 
 impl ReorderKeyPart {
@@ -1273,6 +1278,7 @@ impl ReorderKeyPart {
         let capacity = match self {
             Self::Utf8(value) => value.capacity(),
             Self::Bytes(value) => value.capacity(),
+            Self::Decimal(_) => return super::state_memory::slots::<i256>(1),
             Self::List(values) => {
                 let slots = super::state_memory::slots::<Self>(values.capacity());
                 return values
@@ -1305,7 +1311,8 @@ impl ReorderKeyPart {
             | Self::Float32(_)
             | Self::Float64(_)
             | Self::Datetime(_)
-            | Self::Duration(_) => 0,
+            | Self::Duration(_)
+            | Self::Decimal(_) => 0,
         }
     }
 
@@ -1320,10 +1327,17 @@ impl ReorderKeyPart {
         }
     }
 
+    /// What a present decimal adds to the estimated Arrow payload of archived keys. A part does not
+    /// know its column's digits, so the wider column's bytes bound the narrower one's.
+    pub(super) fn projected_decimal_bytes() -> u64 {
+        nervix_models::DecimalWidth::Bits256.bytes().arch_into()
+    }
+
     /// A field's contribution to the estimated Arrow payload when grouping archived keys.
     pub(super) fn projected_bytes(&self) -> u64 {
         match self {
             Self::Utf8(_) | Self::Bytes(_) => self.value_bytes(),
+            Self::Decimal(_) => Self::projected_decimal_bytes(),
             Self::List(values) => values
                 .iter()
                 .map(Self::projected_bytes)
@@ -1650,12 +1664,12 @@ mod tests {
                 Expression::JsonValue {
                     document: Box::new(input_field(document)),
                     path: path.clone(),
-                    target: ParseAsType::F32,
+                    target: None,
                 },
                 Expression::TryJsonValue {
                     document: Box::new(input_field(document)),
                     path: path.clone(),
-                    target: ParseAsType::F32,
+                    target: Some(ParseAsType::F32),
                 },
                 Expression::JsonExists {
                     document: Box::new(input_field(document)),

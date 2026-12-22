@@ -703,7 +703,13 @@ impl SessionServiceImpl {
             }
         }
 
-        for (domain, graph) in self.inner.registry.active_graphs() {
+        for (domain, graph) in self.committed_graphs().await {
+            let graph = match graph {
+                Ok(graph) => graph,
+                Err(error) => {
+                    return command_error(format!("cannot resolve domain '{domain}': {error:#}"));
+                }
+            };
             let inputs = self.inner.consensus.domain_planning_inputs(&domain).await;
             let Some(_) = inputs.state() else {
                 continue;
@@ -933,10 +939,22 @@ impl SessionServiceImpl {
         'drain: loop {
             let mut handled_this_iteration = false;
 
-            for (domain, graph) in self.inner.registry.active_graphs() {
+            for (domain, graph) in self.committed_graphs().await {
                 if failed_domains.contains(&domain) {
                     continue;
                 }
+                let graph = match graph {
+                    Ok(graph) => graph,
+                    Err(error) => {
+                        unmoved.record(StoppingNodeUnmoved::CouldHaveMoved);
+                        failed_domains.insert(domain.clone());
+                        outcomes.push(format!(
+                            "- domain={} owner={node_id} failed: {error:#}",
+                            domain.as_str()
+                        ));
+                        continue;
+                    }
+                };
                 let Some(_alter_guard) = self.inner.runtime.try_begin_domain_alter(&domain) else {
                     unmoved.record(StoppingNodeUnmoved::CouldHaveMoved);
                     failed_domains.insert(domain.clone());

@@ -119,6 +119,109 @@ Feature: Creating a graph node that brings running ones together moves them and 
       | 1     | node-1      | node-1      | contains         |
       | 3     | node-2      | node-3      | does not contain |
 
+  # The creation pauses the running domain and rebuilds its execution on every node. The rebuild
+  # stops the endpoint's ingestor, which runs again only once the domain does. While the domain is
+  # paused the endpoint is quiesced, so a post follows the ingestor's ON QUIESCE mode whichever copy
+  # of the ingestor it reaches: BUFFER keeps it and answers 202, and the next copy delivers it.
+  @creation_moves_endpoint_pause
+  Scenario Outline: An HTTP endpoint keeps the posts of two branches while a creation pauses its domain and rebuilds its ingestor on <nodes> nodes
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And a <nodes> node nervix cluster is started
+    And Kafka topic "creation_moves_{{test_id}}" exists with 2 partitions
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE SCHEMA audit ( tenant STRING, audited I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY orders SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY audits SCHEMA audit PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge creation-moves-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/in';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE
+        TO audits SET tenant = input.tenant, audited = input.seq
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      START;
+      RELOCATE RELAY orders ONTO NODE <orders_node> IGNORE PREFERENCES;
+      RELOCATE RELAY audits ONTO NODE <audits_node> IGNORE PREFERENCES;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION observed_orders TO orders;
+      CREATE SUBSCRIPTION observed_audits TO audits;
+      """
+    And http payload is posted to host "creation-moves-{{test_id}}.example.com" path "/in"
+      """
+      {"tenant":"eta","seq":1}
+      """
+    And http payload is posted to host "creation-moves-{{test_id}}.example.com" path "/in"
+      """
+      {"tenant":"acme","seq":2}
+      """
+    And the teardown of domain "{{domain}}" on node "node-1" holds
+    And these Plexus commands begin executing in the background
+      """
+      CREATE KAFKA TOPIC INGESTOR reader
+        FROM broker TOPIC 'creation_moves_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE
+        TO audits SET tenant = input.tenant, audited = input.seq
+        PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      """
+    # Node 1 has stopped the endpoint's ingestor and holds the rebuild before its new execution.
+    Then the teardown of domain "{{domain}}" on node "node-1" reaches its hold
+    When http payload is posted to host "creation-moves-{{test_id}}.example.com" path "/in"
+      """
+      {"tenant":"eta","seq":3}
+      """
+    And http payload is posted to host "creation-moves-{{test_id}}.example.com" path "/in"
+      """
+      {"tenant":"acme","seq":4}
+      """
+    And the teardown of domain "{{domain}}" on node "node-1" leaves its hold
+    And http payload is posted to host "creation-moves-{{test_id}}.example.com" path "/in"
+      """
+      {"tenant":"eta","seq":5}
+      """
+    And http payload is posted to host "creation-moves-{{test_id}}.example.com" path "/in"
+      """
+      {"tenant":"acme","seq":6}
+      """
+    Then within "90s" the background Plexus execution reaches a successful outcome
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"eta" | "seq":1
+      "tenant":"eta" | "audited":1
+      "tenant":"acme" | "seq":2
+      "tenant":"acme" | "audited":2
+      "tenant":"eta" | "seq":3
+      "tenant":"eta" | "audited":3
+      "tenant":"acme" | "seq":4
+      "tenant":"acme" | "audited":4
+      "tenant":"eta" | "seq":5
+      "tenant":"eta" | "audited":5
+      "tenant":"acme" | "seq":6
+      "tenant":"acme" | "audited":6
+      """
+
+    Examples:
+      | nodes | orders_node | audits_node |
+      | 1     | node-1      | node-1      |
+      | 3     | node-2      | node-3      |
+
   # A stopped domain keeps its schedule, so a creation moves its graph nodes through the same plan.
   @creation_moves_stopped_domain
   Scenario Outline: A new <kind> that joins two relays of a stopped domain is created on 3 nodes
@@ -162,10 +265,9 @@ Feature: Creating a graph node that brings running ones together moves them and 
   # The default scheduler of a three-node test cluster deals the pairs of partition and instance over
   # every cluster node, wherever the partitions run already. Every partition of orders runs on one
   # cluster node at first, so creating the Kafka reader, which writes orders alone, moves at least two
-  # of them. The Pulsar reader then brings both relays together, and they run apart. The leader
-  # commits what it observes of the Kafka topic about a second after the reader is created. The next
-  # creation waits for that, because it is refused if the topology it planned its moves from changes
-  # before it commits.
+  # of them. The Pulsar reader then brings both relays together, and they run apart. Its creation
+  # can run as the leader observes the first reader's topic. The admitted creation keeps the plan
+  # it is already committing.
   @creation_moves_default_scheduler
   Scenario Outline: The default scheduler answers the creation of Kafka and Pulsar ingestors with an instance for each partition in a <domain> domain on <nodes> nodes with <replicas> replicas
     Given Kafka is running
@@ -200,7 +302,6 @@ Feature: Creating a graph node that brings running ones together moves them and 
         TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       """
-    And within "30s" the partitions the leader observed for ingestor "kafka_reader" are committed as epoch 0
     And within "60s" these Plexus commands complete on the leader node
       """
       CREATE PULSAR TOPIC INGESTOR pulsar_reader

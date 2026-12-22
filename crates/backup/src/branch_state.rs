@@ -253,7 +253,7 @@ impl ArchiveRecord for WindowStateDescriptor {
             reason = "the record header fences the one supported window state descriptor shape"
         )
     )]
-    const VERSION: u16 = 6;
+    const VERSION: u16 = 7;
 
     fn encode(&self) -> Result<Vec<u8>, Report<ArchiveWriteError>> {
         let mut rows = Vec::with_capacity(self.rows.len());

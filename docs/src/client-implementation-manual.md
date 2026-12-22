@@ -96,7 +96,9 @@ A client that selects runtime errors by their class or by the node that produced
 `Runtime` notice that reports an error of a graph node carries one, and a `Runtime` notice about a
 failure that is no classified error, such as a connector failure the node recovered from, carries
 none. A `NoticeError` without its class or node, or with an undeclared `ErrorClass`, is a protocol
-violation under F-4.
+violation under F-4. A record larger than its destination takes arrives as `DestinationLimit`, never
+as the `Limit` that class [refines](errors-and-diagnostics.md#the-message-error-record), so a client
+that handles every limit selects both.
 
 A `Membership` notice describes the serving node's observation of a join, leave or incarnation
 change. A command's application progress is internal node-to-node traffic; its client-visible
@@ -183,10 +185,12 @@ archive; see [Restore Streams](#restore-streams).
 
 ## Transports And Authentication
 
-- **T-1.** A native client MUST open a session as the bidirectional gRPC stream
-  `/nervix.session.Session/Exchange` over HTTP/2, and an upload as the client stream
-  `/nervix.session.Session/UploadResource`. Each message MUST be one raw frame, not a protocol
-  buffer, and uncompressed. It SHOULD set its gRPC message size limits to the frame limit.
+- **T-1.** A native client MUST use HTTP/2 and the `nervix.session.Session` service. `Exchange`
+  is bidirectional, `UploadResource` and `RestoreBackup` are client streams, and
+  `DownloadBackup` is a server stream. Each gRPC message MUST carry exactly one uncompressed
+  FlatBuffers frame of the root for that method. The client SHOULD set its gRPC message size
+  limits to the frame limit. [Native gRPC](./client-session-protocol.md#native-grpc) lists the
+  method paths, frame roots and server certificate configuration.
 - **T-2.** A server address MUST be an `http` or `https` origin whose path is `/` and that has no
   query, fragment, or user information, as an advertised `grpc_uri` is. A client that started over
   `https` MUST NOT follow a redirect or a seed to `http`.
@@ -235,9 +239,9 @@ archive; see [Restore Streams](#restore-streams).
   transport liveness; they do not establish an application request deadline. A close caused by
   those bounds remains a transport failure under the existing recovery rules.
 - **T-9.** A client MUST treat an upload, restore or download call that ends with `UNAVAILABLE`
-  before its reply or its last frame as a call that failed in transport. A node that stops ends
-  every such call it has not answered that way, and the call's outcome is then uncertain as U-5,
-  W-5 and A-6 describe.
+  before its reply or its last frame as a transport failure. On shutdown, a node uses that status
+  even when an upload or restore had already been admitted. Recover uploads under U-5, restores
+  under W-5, and downloads under A-6.
 
 ## Requests, Replies, And Cancellation
 
@@ -490,8 +494,13 @@ reset. A genuine reset failure arrives as `RequestFailed` and follows the failur
   commands under their original references. It MUST have sent every clock attach and subscription
   of the new session before it sends the transaction attach, because a session that holds a
   transaction refuses both.
-- **D-6.** A client MUST treat `SessionEnding`, the end of the transport, and a protocol violation
-  alike: every request in flight ends without a reply, and every command among them is uncertain.
+- **D-6.** A client MUST end the exchange on `SessionEnding`, transport loss, or a protocol
+  violation. Each outstanding request without a terminal reply loses that exchange. A durable
+  command that may have been admitted is uncertain and is recovered under its original reference.
+  In particular, `SessionEnding(ServerShuttingDown)` followed by gRPC status `OK` or a normal
+  WebSocket close confirms the session ended. A command's own terminal reply establishes its
+  outcome. [Graceful stop](./client-session-protocol.md#node-stop-and-restart-as-a-client-observes-them)
+  describes both the final frame and the transport-loss case for a client that cannot read it.
 
 ## Transactions
 
@@ -617,10 +626,13 @@ fields of the branch key in key order. Every later batch is positional against t
   - only a nullable field holds `NullCell`;
   - every other cell holds exactly the cell type of its field's declared type, and a fixed-length
     list holds exactly its declared number of elements;
+  - a `DecimalCell` holds 16 bytes for a field whose precision is at most 38 and 32 above it, and
+    its unscaled integer has no more digits than the field's precision;
   - a list element is never `NullCell` or `RedactedCell`.
 - **R-3.** A client MUST NOT convert a value to another type while reading it. An integer keeps its
   width and signedness, a `DATETIME` is signed nanoseconds since the Unix epoch in UTC, a `DURATION`
-  is a signed count of nanoseconds, never a unit-converted or floating-point length, a `STRING`
+  is a signed count of nanoseconds, never a unit-converted or floating-point length, a `DECIMAL` is
+  its exact number, its cell's unscaled integer under its field's scale, never a float, a `STRING`
   is UTF-8 that may contain NUL, and a `BYTES` value is raw octets that may be empty or not UTF-8.
 - **R-4.** A client MUST keep a null value, a withheld value, and a present value distinct in its
   data model. A presentation MAY render a withheld value as a placeholder such as `"<masked>"`.
@@ -637,6 +649,7 @@ fields of the branch key in key order. Every later batch is positional against t
 | `BYTES` | `BytesCell` | Raw octets |
 | `DATETIME` | `DatetimeCell` | Signed Unix nanoseconds in UTC |
 | `DURATION` | `DurationCell` | Signed nanoseconds |
+| `DECIMAL<p, s>` | `DecimalCell` | The unscaled integer, two's complement little-endian: 16 bytes for `p` up to 38, 32 above; the field's `DecimalFieldType` gives `p` and `s` |
 | Fixed-length list | `ListCell` | Exactly the declared number of elements, each a cell of the element type |
 | Variable-length list | `ListCell` | Any number of elements, each a cell of the element type |
 
@@ -658,6 +671,7 @@ lists, a NaN with a payload, infinity, and nullable and sensitive branch key fie
 | C and C++ | Strings may contain NUL, and the binding never terminates them. | Use the length every accessor returns; never treat a value as a C string. |
 | Python | A `memoryview` borrows memory it does not own. | Keep the object that owns the buffer alive for as long as the view is used. |
 | Python | `datetime.timedelta` holds whole microseconds. | Keep a `DURATION` as an `int` of nanoseconds. |
+| Every runtime | A binary float holds most decimal fractions only approximately, and a 256-bit decimal exceeds every primitive integer. | Read a `DECIMAL` into the runtime's exact decimal type, `decimal.Decimal`, `BigDecimal` or `java.math.BigDecimal`, from its canonical text or its unscaled integer and scale, never through a float. |
 | Every runtime | A borrowed value reads the frame it was verified in. | Keep the frame alive, and unchanged, while any borrowed value is used, and copy what must outlive it. |
 
 ## Domain Clock Attachment
@@ -1066,10 +1080,12 @@ examples, including explicit C cleanup and C++ custom-deleter ownership:
   uses any frame or value borrowed from that event, and MUST release every reference exactly once.
   It MAY release a reference on any thread.
 - **B-4.** A host MUST read every string as a pointer and a length. Strings are never terminated and
-  may contain NUL. It MUST build an `nx_connect_options` handle for each connection policy, and
-  MAY release it after `nx_session_connect` returns because the binding copies its values. The
-  host MUST keep the handle unmodified while that call runs. The client validates its URL and
-  deadline bounds, and a session begun over HTTPS MUST NOT fall back to an HTTP seed or redirect.
+  may contain NUL. The host sets additional seeds, certificate trust, TLS requirements and timing
+  through `nx_connect_options`. It MUST keep the handle unmodified while `nx_session_connect`
+  runs and MAY release it when the call returns because the binding copies its values.
+  `NX_TLS_REQUIRED` requires an HTTPS address. A session begun over HTTPS retains that
+  requirement for seeds, redirects and reconnects. See [Connect](./client-library-c.md#connect)
+  for connection options and their bounds.
 - **B-5.** A host MUST NOT call the binding from a thread that is driving a Tokio runtime.
 - **B-6.** A host SHOULD read a batch one column at a time with the column accessors. For a string
   or bytes column it first passes a null data buffer to learn the size it needs.
@@ -1276,8 +1292,10 @@ it. A CPython host follows these rules instead:
   and `uncertainty` raise `TypeMismatchError` otherwise.
 - **N-5.** A host that exchanges Arrow data through the PyCapsule interface MUST give a submission
   the producer's field names in order, exactly its types, `timestamp[ns, tz=+00:00]` for a
-  `DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or in any list
-  element. The package refuses anything else with `InvalidArgumentError` before it sends a batch. A
+  `DATETIME`, `duration[ns]` for a `DURATION`, `decimal128(p, s)` up to 38 digits and
+  `decimal256(p, s)` above for a `DECIMAL<p, s>`, holding no value with more digits than `p`, and no
+  null in a required field or in any list element. The package refuses anything else with
+  `InvalidArgumentError` before it sends a batch. A
   rows event's Arrow export marks every sensitive field nullable and reads a withheld value as a
   null; a host MUST read `states` to tell a withheld value from a null.
 - **N-6.** A host MUST treat `FatalError` as a defect in the client, never as an outcome of the call:
@@ -1399,8 +1417,8 @@ each suite holds only the fatal kind and its exception class.
 
 | Rules | Executable evidence |
 | --- | --- |
-| F-1 to F-7 | `the_checked_in_corpus_is_what_the_encoder_writes_and_reads`, the frame and transfer tests of `nervix-client-wire` such as `a_union_discriminant_without_its_member_is_refused`, `parts_must_belong_to_the_transfer_and_arrive_in_order`, and `corrupting_a_row_batch_never_panics`; the scenario `A <runtime> client reads every frame of the conformance corpus the Rust encoder wrote` for Go, Node.js, and Bun |
-| F-8, D-6 | `a_frame_the_contract_does_not_describe_ends_the_exchange` and `a_session_ending_frame_closes_the_waiters_of_its_exchange` and `a_foreign_command_reply_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` and `a_command_answered_by_a_reply_of_another_kind_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` in `nervix-client-core`; `A native session is told its node is shutting down before its call ends` in `session_protocol.feature` |
+| F-1 to F-7 | `the_checked_in_corpus_is_what_the_encoder_writes_and_reads`, the frame and transfer tests of `nervix-client-wire` such as `a_union_discriminant_without_its_member_is_refused`, `parts_must_belong_to_the_transfer_and_arrive_in_order`, and `corrupting_a_row_batch_never_panics`; the scenario `A <runtime> client reads every frame of the conformance corpus the Rust encoder wrote` for Go, Node.js, and Bun, whose report holds every part of the corpus's streamed `DESCRIBE` exchanges under its request identity, before that request's terminal outcome |
+| F-8, D-6 | `a_frame_the_contract_does_not_describe_ends_the_exchange` and `a_session_ending_frame_closes_the_waiters_of_its_exchange` and `a_foreign_command_reply_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` and `a_command_answered_by_a_reply_of_another_kind_interrupts_every_waiter_and_leaves_its_own_reference_uncertain` in `nervix-client-core`; `A native session is told its node is shutting down before its call ends` and `A native session whose admitted command still runs is told its node is shutting down before its call ends` in `session_protocol.feature` |
 | F-3, F-4, F-7, F-8, D-6, E-3 (console) | `an_unreadable_reply_preserves_the_whole_command_and_issue_order`, `an_unreadable_split_reply_preserves_the_whole_command_and_issue_order`, `an_unreadable_joined_reply_keeps_its_command`, `an_unreadable_visual_create_keeps_waiting_for_its_own_outcome` and `an_unreadable_split_visual_create_keeps_waiting_for_its_own_outcome` in `nervix-web-console`; `An unreadable REPL reply interrupts the session and recovers its command once` and `An unreadable visual Create reply interrupts the session and recovers its command once` in `unreadable_replies.feature`, each for decoder refusal and split-transfer failure on one and three nodes |
 | T-1 to T-6 | `Authentication, framing and protocol failures end a native session with their status` and `The console WebSocket closes a connection that sends something other than a session frame` in `session_protocol.feature`; `Repeated refused credentials are paced for <username> on <cluster_size> nodes` in `client_traffic.feature`; `non_frame_messages_end_the_connection_with_a_close_code` |
 | T-3a | Every scenario of `backup_restore.feature` in the web console suite; `a_console_download_answers_its_request_and_closes_normally`, `a_console_restore_is_answered_once_its_declared_bytes_arrived`, `a_console_restore_whose_client_leaves_early_is_not_answered`, `a_second_request_on_a_console_download_breaks_the_call`, `a_console_download_stops_at_its_client_close_while_frames_remain`, and the shutdown cases in `nervix-server`; `each_console_websocket_refuses_the_frames_of_another_call` in `nervix-client-wire` |
@@ -1435,7 +1453,7 @@ each suite holds only the fatal kind and its exception class.
 | B-9 | `a_retained_clock_event_outlives_a_reference_released_on_another_thread`, `a_session_reads_every_clock_event_kind_and_bounds_its_wait`, and `a_restoration_failure_names_its_domain_and_carries_no_clock` in `nervix-client-ffi`; the clock cases of `client_conformance.feature` for C, C++, Java, and Ruby; the C11 and C++17 application suites' named `test_b*` cases for these rules, with both programs' public header references checked by Clang |
 | B-11 | `a_clock_attached_after_start_is_read_before_its_first_tick`, `every_state_reports_only_the_fields_and_projections_it_carries`, `a_refused_attach_leaves_the_session_following_what_it_followed`, `an_attach_cancelled_after_it_was_sent_is_resolved_by_executing_it_again`, `several_domains_are_read_apart_until_a_detach_or_an_end_withdraws_one`, `an_interrupted_attachment_reads_its_last_clock_without_a_tick_until_it_is_restored`, and `a_domain_clock_outlives_references_released_on_another_thread_and_its_session` in `nervix-client-ffi`; the clock cases of `client_conformance.feature` for the C ABI in process, C, C++, Java, and Ruby; the C11 and C++17 application suites' named `test_b*` cases for these rules, with both programs' public header references checked by Clang |
 | B-12 to B-16 | `A <runtime> client publishes typed batches through a client ingestor and acknowledges their output through a client emitter` in `client_conformance.feature` for the C ABI in process, C, C++, Java, and Ruby; `a_producer_reports_its_description_and_takes_every_outcome_class`, `a_refused_open_names_its_refusal_and_a_host_argument_is_checked_first`, `a_consumer_reads_and_settles_a_delivery_and_a_lost_confirmation_is_uncertain`, `a_reconnect_interrupts_a_consumer_expires_its_deliveries_and_restores_only_open_handles`, `every_kind_of_column_reads_back_from_the_batch_and_from_its_stream`, `a_builder_refuses_what_a_column_cannot_hold`, and `bolero_host_columns_round_trip_through_builder_and_stream` in `nervix-client-ffi`; the C11 and C++17 application suites' named `test_b*` cases for these rules, with both programs' public header references checked by Clang |
-| B-17 | `a_runtime_notice_reads_its_level_kind_text_and_the_error_it_reports`, `a_notice_that_reports_no_classified_error_writes_none`, `a_retained_notice_outlives_a_reference_released_on_another_thread` and `a_session_reads_notices_in_order_past_a_gap_and_from_the_next_session` in `nervix-client-ffi`; the C11 and C++17 application suites' `test_boundary_notice_reads_refuse_a_missing_session_or_result` and `test_b17_runtime_notices_report_the_class_and_node_of_a_junction_error`, and the C++17 suite's `test_cpp_owned_notices_are_routed_by_kind_and_read_on_another_thread`, through the `@client_suite_c` and `@client_suite_cpp` one-/three-node outlines of `client_suites.feature` |
+| B-17 | `a_runtime_notice_reads_its_level_kind_text_and_the_error_it_reports`, `a_notice_that_reports_no_classified_error_writes_none`, `a_retained_notice_outlives_a_reference_released_on_another_thread` and `a_session_reads_notices_in_order_past_a_gap_and_from_the_next_session` in `nervix-client-ffi`; the C11 and C++17 application suites' `test_boundary_notice_reads_refuse_a_missing_session_or_result`, `test_b17_runtime_notices_report_the_class_and_node_of_a_junction_error` and `test_b17_a_record_too_large_for_its_destination_is_a_destination_limit_notice`, and the C++17 suite's `test_cpp_owned_notices_are_routed_by_kind_and_read_on_another_thread`, through the `@client_suite_c` and `@client_suite_cpp` one-/three-node outlines of `client_suites.feature` |
 | B-18, N-6, J-6, R-6 (Ruby gem) | `a_panic_in_a_call_returns_the_fatal_failure_or_a_neutral_value` in `nervix-client-ffi`; `a_panic_in_a_call_poisons_its_session_and_raises_fatal_error` and `every_failure_kind_raises_its_exception` in `nervix-client-python`; `a_panic_in_a_native_call_becomes_the_fatal_failure` and `every_failure_kind_keeps_its_classification_and_message` in `nervix-client-jvm`; the embedded Ruby boundary test of `nervix-client-ruby`, whose blocking work and method panic raise `FatalError`; `a_panic_in_a_session_task_fails_its_waiting_and_later_calls_with_the_fatal_failure` in `nervix-client-core`; the fatal kind and exception class in each suite's vocabulary tests |
 | N-1 to N-5 | The three outlines of `client_conformance.feature` for CPython over the Python package, on one and three nodes, whose probe also checks a retained frame view, a wait cancelled from another thread and Arrow data pyarrow builds and reads; the package's pytest suite, `tests/client_conformance/python/suite`, whose boundary tier `just test-client-python-api` runs and whose cluster tier is `A <runtime> client's suite passes its cluster tests over <transport> on <cluster_size> nodes` in `client_suites.feature`, with `with` blocks, collection-driven lifetimes, threads, typed exceptions and Arrow exchange with pyarrow and polars; `a_wait_releases_the_gil_and_another_python_thread_cancels_it`, `every_failure_kind_raises_its_exception`, `a_frame_view_keeps_its_event_alive`, `an_ended_restoration_and_a_refused_one_say_why`, `a_producer_outlives_its_session`, `a_with_block_releases_its_object_and_a_view_outlives_the_release` and `a_pycapsule_round_trip_keeps_every_column_kind_at_its_bounds` in `nervix-client-python`; `bolero_host_columns_round_trip_through_the_arrow_c_data_interface` and `bolero_typed_field_descriptions_round_trip` in `nervix-client-host` |
 | J-1 to J-5 | The inventoried JUnit 5 suite in `tests/client_conformance/java/suite` and the [JVM guide](client-library-jvm.md), with the `@client_suite_java` one-/three-node outlines; Java 21's three conformance probe outlines; `BoundaryTests` checks columns, Cleaner release and cancellation from another Java thread; `nervix-client-jvm` embeds the JVM to check every host failure kind, restoration messages/waits, and registered complete JNI field/column properties. The Java row probe checks native Cleaner release and derived-buffer retention after its session closes. |
@@ -1445,6 +1463,8 @@ each suite holds only the fatal kind and its exception class.
 | W-4, W-5 (console attempt history) | `an_unrecorded_request_failure_cannot_settle_an_earlier_possibly_admitted_restore`, `an_initial_unrecorded_request_failure_is_definitive`, and `a_recorded_or_report_bearing_failure_settles_an_earlier_possibly_admitted_restore` in `nervix-web-console`; `A console restore whose completed reply was lost stays unknown after an unrecorded request failure` in `backup_restore.feature`, on one and three nodes, followed by complete recorded-outcome recovery with the original start and archive |
 | F-8, D-6, E-3, W-3, W-5: unreadable native restore replies | The structural/size rejection and typed-cause owner tests, replacement, refusal, archive and retry controls in `crates/client-core/src/tests/session/restore_codec.rs`; all eight native/CLI one-/three-node examples in `client_restore_codec_rejection.feature`, whose peer waits for a real completed restore before replacing its reply and whose recovery repeats the original execution. The native cases also read the shared failure kind and original reference through the C ABI. |
 | W-5: uncertainty across restore attempts | The scripted real-gRPC owner cases in `restore_codec/restore_uncertainty.rs` cover later archive-open/read failures, stream and request refusals and expired references after transport loss or `OutcomeUnknown`, with definitive and recovered-outcome controls. `A later archive failure keeps the <client> restore uncertain on <cluster_size> nodes` in `client_restore_uncertainty.feature` checks the native client, C ABI classification and CLI status 3 after a real completed restore loses its answer and its archive, then recovers that execution. |
+| Errors of runtime notices | The corpus frames `server_notice_runtime.nxsm` and `server_notice_runtime_destination_limit.nxsm`, whose class, node kind and node name the Rust, Go, Node.js and Bun readers print; `a_runtime_notice_keeps_the_class_and_node_of_every_error_it_reports` in `nervix-client-wire`; every host suite's cluster tests of a junction's `evaluation` error and of a record too large for an emitter's destination, `destination_limit`, through `client_suites.feature` on one and three nodes |
+| Reading cluster nodes: held memory | The corpus frame `server_command_nodes.nxsm`, whose held-memory lines, one for each kind of holder, the same four readers print by holder name with their bytes; `the_projection_names_every_holder_of_held_memory_with_its_bytes` in `nervix-client-wire`; every host suite's cluster test that a node holding a materialized relay's row reports a nonzero `State` line, equal to the `state` figure in the text of the same reply |
 
 The [client representation properties](https://github.com/nervix-io/nervix/blob/main/tests/client-representation-coverage.md)
 add complete generated-value evidence for F-1 to F-7, R-1 to R-5 and B-1 to B-7. They preserve
@@ -1633,7 +1653,8 @@ in order, the four membership flags, the optional loss verdict, the optional hel
 optional committed record per node. For a verdict, retain its full-width incarnation and term and its
 exact time. For held memory, retain the reported full-width total and every line's holder and bytes
 in the order received, or the unavailability reason; a line whose holder the client does not know
-is a decode error, as any undeclared choice is. A row without one
+is a decode error, as any undeclared choice is. A client that looks for one kind of memory, such as
+`State`, MUST select its line by the typed holder, never by its position. A row without a verdict
 is not lost, whatever its flags say: clients MUST NOT derive a loss from the live flag. For a record,
 retain its full-width revision, optional CPU count and byte limit, typed detection values and
 reasons, exact tags, and the per-device and execution-provider order. Read the typed fields from
@@ -1672,8 +1693,9 @@ Every `SHOW ... STATE` statement and `DESCRIBE LICENSE` return this envelope; [S
 Inspection](./state-inspection.md) describes what each read means. Clients MUST retain
 `CommandOutcome.state` independently of the command message and preserve its
 `Page`-or-`Table`-or-`Rejected` distinction: for `StateTablePage`, the table name, scoped flat
-columns (`Partition`, `Branch`, `State`), unparametrized row frames, returned row count and
-continuation; for `StateInspectionPage` (`DESCRIBE LICENSE`, `SHOW OPERATIONS`, WASM), complete
+columns (`Partition`, `Branch`, `State`, `OrderingKey`), unparametrized row frames, returned row
+count and continuation. A column's scope, not its name, tells its meaning: an `OrderingKey` column
+may share its name with a `State` column; for `StateInspectionPage` (`DESCRIBE LICENSE`, `SHOW OPERATIONS`, WASM), complete
 counts, unit identities, owners/replicas, captured origins, section schemas, watermark positions,
 row frames and continuation; for `Rejected`, the typed reason and optional detail. A refused
 inspection has an unsuccessful command disposition while retaining its typed reason and detail.
@@ -1716,6 +1738,12 @@ During a repartition, `DESCRIBE PARAMETRIZER` follows this exchange. Each progre
 one owner's units or a consecutive piece of that owner's answer. Use the unit's entity and
 partition together as its identity. Totals arrive after all the progress records. The terminal
 message contains the entire report in entity and partition order.
+
+The conformance corpus holds such exchanges for a deduplicator, an inferencer and a parametrizer
+during a repartition: every kind of part, with the refusals each carries, under one request
+identity and followed by the one terminal outcome. Its report prints each part with that identity,
+so a reader that drops a part, files one under another request, or takes one for the answer does
+not reproduce it.
 
 A `SHOW WASM PROCESSOR ... STATE` read sends `WasmStateRecord` replies before the terminal
 command outcome. Clients MUST keep the request open through those records and apply them in order.

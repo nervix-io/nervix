@@ -303,8 +303,10 @@ fn extract_branch_json_literal(expr: &Expression, expected: &ParseAsType) -> Opt
         | ParseAsType::U32
         | ParseAsType::U64 => extract_branch_integer_literal(inner, expected),
         ParseAsType::F32 | ParseAsType::F64 => extract_branch_float_literal(inner, expected),
+        // No literal writes a DECIMAL yet, so a decimal key field is never fixed by one.
         ParseAsType::Bytes
         | ParseAsType::Datetime
+        | ParseAsType::Decimal(_)
         | ParseAsType::Array { .. }
         | ParseAsType::Vec { .. } => None,
     }
@@ -362,12 +364,17 @@ fn extract_float_literal(expr: &Expression) -> Option<f64> {
 /// Builds the ordered flat columns of a `StateTablePage`:
 /// - when parametrized: `partition` (`U32`), every `branch.<field>`, then every `state.<column>`.
 /// - when unparametrized: every `state.<column>`.
+///
+/// A reorderer's `pending` table ends with every `ordering_key.<field>` of `ordering_key`, the
+/// fields of the key its rows are ordered by, which every other table leaves empty.
 pub(crate) fn state_table_columns(
     parametrized: bool,
     branch_fields: &[SchemaField],
     state_fields: &[SchemaField],
+    ordering_key: &[SchemaField],
 ) -> Vec<StateTableColumn> {
-    let capacity = usize::from(parametrized) + branch_fields.len() + state_fields.len();
+    let capacity =
+        usize::from(parametrized) + branch_fields.len() + state_fields.len() + ordering_key.len();
     let mut columns = Vec::with_capacity(capacity);
     if parametrized {
         columns.push(StateTableColumn {
@@ -389,6 +396,12 @@ pub(crate) fn state_table_columns(
     for field in state_fields {
         columns.push(StateTableColumn {
             scope: StateTableColumnScope::State,
+            field: field.clone(),
+        });
+    }
+    for field in ordering_key {
+        columns.push(StateTableColumn {
+            scope: StateTableColumnScope::OrderingKey,
             field: field.clone(),
         });
     }
@@ -613,7 +626,7 @@ mod tests {
         let branch = vec![field("tenant", ParseAsType::String)];
         let state = vec![field("txn_id", ParseAsType::I64)];
 
-        let param_cols = state_table_columns(true, &branch, &state);
+        let param_cols = state_table_columns(true, &branch, &state, &[]);
         assert_eq!(
             param_cols
                 .iter()
@@ -622,7 +635,7 @@ mod tests {
             vec!["partition", "branch.tenant", "state.txn_id"]
         );
 
-        let unparam_cols = state_table_columns(false, &[], &state);
+        let unparam_cols = state_table_columns(false, &[], &state, &[]);
         assert_eq!(
             unparam_cols
                 .iter()

@@ -92,6 +92,80 @@ unsafe fn write_element(fields: *mut Fields, field_type: i32, length: u32) -> Re
 
 /// # Safety
 ///
+/// `fields` is a live field list no other thread uses, and a non-null `name` addresses
+/// `name_len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_fields_add_decimal(
+    fields: *mut Fields,
+    name: *const u8,
+    name_len: usize,
+    precision: u8,
+    scale: u8,
+    nullable: bool,
+    sensitive: bool,
+) -> *mut Failure {
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_added_decimal(
+                fields, name, name_len, precision, scale, nullable, sensitive,
+            )
+        })
+    })
+}
+
+/// # Safety
+///
+/// As [`nx_fields_add_decimal`].
+unsafe fn write_added_decimal(
+    fields: *mut Fields,
+    name: *const u8,
+    name_len: usize,
+    precision: u8,
+    scale: u8,
+    nullable: bool,
+    sensitive: bool,
+) -> Result<(), Failure> {
+    // SAFETY: the caller guarantees a live field list no other thread uses and a readable name.
+    let (fields, name) = unsafe {
+        (
+            abi::handle_mut(fields, "fields")?,
+            abi::text(name, name_len, "name")?,
+        )
+    };
+    fields.add_decimal(name, precision, scale, nullable, sensitive)
+}
+
+/// # Safety
+///
+/// `fields` is a live field list no other thread uses.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_fields_element_decimal(
+    fields: *mut Fields,
+    precision: u8,
+    scale: u8,
+) -> *mut Failure {
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe { write_element_decimal(fields, precision, scale) })
+    })
+}
+
+/// # Safety
+///
+/// As [`nx_fields_element_decimal`].
+unsafe fn write_element_decimal(
+    fields: *mut Fields,
+    precision: u8,
+    scale: u8,
+) -> Result<(), Failure> {
+    // SAFETY: the caller guarantees a live field list no other thread uses.
+    let fields = unsafe { abi::handle_mut(fields, "fields") }?;
+    fields.element_decimal(precision, scale)
+}
+
+/// # Safety
+///
 /// A non-null `fields` is a field list this library returned that has not been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_fields_free(fields: *mut Fields) {

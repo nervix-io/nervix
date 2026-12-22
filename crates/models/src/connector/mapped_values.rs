@@ -129,7 +129,10 @@ impl MappedValueType {
                 if self == Self::Column
                     && matches!(
                         actual,
-                        DataType::Binary | DataType::Duration(TimeUnit::Nanosecond)
+                        DataType::Binary
+                            | DataType::Duration(TimeUnit::Nanosecond)
+                            | DataType::Decimal128(_, _)
+                            | DataType::Decimal256(_, _)
                     )
                 {
                     return true;

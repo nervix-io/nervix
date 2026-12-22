@@ -24,6 +24,10 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("batch_size", "1000"),
     ("byte_size_literal", "1MiB"),
     ("completed_resource_version", "1"),
+    // A decimal's digits: drawn so the pair is declared, a scale no larger than the precision, so
+    // the walk reaches what follows the type rather than the refusal of its digits.
+    ("decimal_precision", "10"),
+    ("decimal_scale", "2"),
     ("instance_count", "2"),
     ("instance_index", "0"),
     ("integer_literal", "1"),
@@ -126,7 +130,6 @@ const FREE_FORM_FILLERS: &[(&str, &str)] = &[
     ("ref:expression_target", "nx_out = 1"),
     ("ref:expression_udf", "nx_udf()"),
     ("rate_limit_measure", "payload.bytes"),
-    ("reorder_by", "input.nx_field"),
     ("routing_key_expression", "input.nx_field"),
     ("set_assignments", "nx_out = 1"),
     ("string_expression", "'nx_value'"),

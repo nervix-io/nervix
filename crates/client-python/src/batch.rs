@@ -123,6 +123,25 @@ fn arrow_value<'py>(
             .assured(TYPED)
             .value(row)
             .into_bound_py_any(py),
+        ParseAsType::Decimal(decimal) => {
+            let unscaled = match decimal.width() {
+                nervix_models::DecimalWidth::Bits128 => nervix_models::i256::from_i128(
+                    array
+                        .as_primitive_opt::<types::Decimal128Type>()
+                        .assured(TYPED)
+                        .value(row),
+                ),
+                nervix_models::DecimalWidth::Bits256 => array
+                    .as_primitive_opt::<types::Decimal256Type>()
+                    .assured(TYPED)
+                    .value(row),
+            };
+            // A batch's decimal columns were held to their digits where they were built or read.
+            match nervix_models::DecimalValue::new(unscaled, decimal.digits()) {
+                Ok(value) => values::decimal(py, value),
+                Err(refusal) => Err(pyo3::exceptions::PyValueError::new_err(refusal.to_string())),
+            }
+        }
         ParseAsType::Bool => array
             .as_boolean_opt()
             .assured(TYPED)
@@ -198,7 +217,8 @@ impl Batch {
 
     /// The rows of column `index` as Python values: an `int`, `float`, `bool`, `str` or `bytes`
     /// for a scalar, the nanoseconds since the Unix epoch for a `DATETIME`, the signed nanoseconds
-    /// of a `DURATION`, a `list` for a list, and `None` for a null.
+    /// of a `DURATION`, a `decimal.Decimal` for a `DECIMAL`, a `list` for a list, and `None` for a
+    /// null.
     fn column<'py>(&self, py: Python<'py>, index: usize) -> PyResult<Bound<'py, PyList>> {
         crate::errors::guarded(None, || {
             let field = match self.batch.schema().field(host::Part::Rows, index) {

@@ -117,7 +117,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "a94c7b077f0ed4a3", "_", $role)
+        concat!("raft_", "23f7911e7cfc5e69", "_", $role)
     };
 }
 
@@ -294,7 +294,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 107,
+    ClusterState = 110,
 }
 
 #[derive(Debug)]
@@ -601,6 +601,12 @@ impl StateMachineData {
         let EntryPayload::Normal(command) = &entry.payload else {
             return AppliedConsensusCommand::applied(StateMachineChanges::default());
         };
+        let earlier_lineages = matches!(
+            command,
+            ConsensusCommand::AnnounceNodeRecord { .. }
+                | ConsensusCommand::FenceNodeAdmission { .. }
+        )
+        .then(|| self.checkpoint_lineages());
         let applied = apply_consensus_command_at(
             self,
             command,
@@ -608,7 +614,9 @@ impl StateMachineData {
                 leader_term: entry.log_id.leader_id.term,
             },
         );
-        self.record_runtime_revision(entry.log_id.index, &applied);
+        let checkpoint_lineages_changed =
+            earlier_lineages.is_some_and(|earlier| earlier != self.checkpoint_lineages());
+        self.record_runtime_revision(entry.log_id.index, &applied, checkpoint_lineages_changed);
         applied
     }
 

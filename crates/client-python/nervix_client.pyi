@@ -8,6 +8,7 @@ seconds.
 """
 
 from collections.abc import Buffer
+from decimal import Decimal
 from types import TracebackType
 from typing import ClassVar, Final, Protocol, Self, final
 
@@ -167,6 +168,7 @@ class FieldType:
     FIXED_LIST: ClassVar[FieldType]
     LIST: ClassVar[FieldType]
     DURATION: ClassVar[FieldType]
+    DECIMAL: ClassVar[FieldType]
     def __int__(self) -> int: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
@@ -550,11 +552,21 @@ class Suggestion:
 
 @final
 class Level:
-    def __init__(self, field_type: FieldType, length: int = 0) -> None: ...
+    def __init__(
+        self,
+        field_type: FieldType,
+        length: int = 0,
+        precision: int | None = None,
+        scale: int | None = None,
+    ) -> None: ...
     @property
     def type(self) -> FieldType: ...
     @property
     def length(self) -> int: ...
+    @property
+    def precision(self) -> int | None: ...
+    @property
+    def scale(self) -> int | None: ...
     def __repr__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
@@ -595,6 +607,16 @@ class Fields:
         sensitive: bool = False,
     ) -> None: ...
     def element(self, field_type: FieldType, length: int = 0) -> None: ...
+    def add_decimal(
+        self,
+        name: str,
+        precision: int,
+        scale: int,
+        *,
+        nullable: bool = False,
+        sensitive: bool = False,
+    ) -> None: ...
+    def element_decimal(self, precision: int, scale: int) -> None: ...
 
 # ---- Subscription events ----------------------------------------------------------------------
 
@@ -629,7 +651,7 @@ class RestorationFailure:
     @property
     def retry_after_nanos(self) -> int | None: ...
 
-_Cell = int | float | bool | str | bytes | list[_Cell] | Redacted | None
+_Cell = int | float | bool | str | bytes | Decimal | list[_Cell] | Redacted | None
 
 @final
 class Event:
@@ -958,6 +980,7 @@ class InspectionColumnScope:
     PARTITION: ClassVar[InspectionColumnScope]
     BRANCH: ClassVar[InspectionColumnScope]
     STATE: ClassVar[InspectionColumnScope]
+    ORDERING_KEY: ClassVar[InspectionColumnScope]
     def __int__(self) -> int: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...

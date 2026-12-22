@@ -407,6 +407,8 @@ fn every_registered_filler_lexes() {
     for label in [
         "batch_size",
         "byte_size_literal",
+        "decimal_precision",
+        "decimal_scale",
         "column_name",
         "config_key",
         "config_value",
@@ -426,7 +428,6 @@ fn every_registered_filler_lexes() {
         "string_literal",
         "time_rate",
         "timestamp",
-        "reorder_by",
         "key_expression",
         "timestamp_expression",
         "value_expression",

@@ -183,6 +183,49 @@ unsafe fn write_field_level(
 ///
 /// `schema` is a live schema this library returned; non-null out-parameters are writable.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn nx_schema_field_level_decimal(
+    schema: *const Schema,
+    part: i32,
+    index: usize,
+    level: usize,
+    precision: *mut u8,
+    scale: *mut u8,
+) -> *mut Failure {
+    abi::guarded(None, || {
+        // SAFETY: the header's contract is this function's.
+        abi::outcome(unsafe {
+            write_field_level_decimal(schema, part, index, level, precision, scale)
+        })
+    })
+}
+
+/// # Safety
+///
+/// As [`nx_schema_field_level_decimal`].
+unsafe fn write_field_level_decimal(
+    schema: *const Schema,
+    part: i32,
+    index: usize,
+    level: usize,
+    precision: *mut u8,
+    scale: *mut u8,
+) -> Result<(), Failure> {
+    // SAFETY: the caller guarantees a live schema.
+    let schema = unsafe { abi::handle(schema, "schema") }?;
+    let field = schema.field(abi::part(part)?, index)?;
+    let decimal = TypeLevels::of(&field.ty).decimal(level)?;
+    // SAFETY: the caller guarantees writable out-parameters.
+    unsafe {
+        abi::write(precision, decimal.precision());
+        abi::write(scale, decimal.scale());
+    }
+    Ok(())
+}
+
+/// # Safety
+///
+/// `schema` is a live schema this library returned; non-null out-parameters are writable.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn nx_schema_parametrizer(
     schema: *const Schema,
     name: *mut *const u8,

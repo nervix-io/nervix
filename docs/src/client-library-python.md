@@ -228,6 +228,16 @@ These are exact session Row/Cell bytes, including types, nulls and redaction; th
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:inspection}}
 ```
 
+A reorderer's `pending` table ends with the key each held row is ordered by, in columns of scope
+`InspectionColumnScope.ORDERING_KEY`. Their `display_name` is `ordering_key.<field>`, and each
+keeps its key schema's field name even when the held row has a field of the same name, which stays
+`state.<field>`. A `WHERE` condition reads them the same way. See
+[Inspect Held Rows](processors.md#inspect-held-rows).
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:ordering_key}}
+```
+
 
 ## Complete A Statement
 
@@ -262,7 +272,11 @@ reads each column as Python values: an `int`, `float`, `bool`, `str` or `bytes`,
 since the Unix epoch for a `DATETIME`, the signed nanoseconds of a `DURATION` as an `int`, a `list`
 for a list, `None` for a null, and `REDACTED` for a value the server withheld because its field is
 sensitive. `states` tells the three apart, and the branch key is read from its own `Part`. Keep a
-duration as its `int`: a `datetime.timedelta` holds whole microseconds and would lose the rest.
+duration as its `int`: a `datetime.timedelta` holds whole microseconds and would lose the rest. A
+`DECIMAL` reads as a `decimal.Decimal` holding exactly its number with every digit of its scale,
+`Decimal('19.90')` for a `DECIMAL<10, 2>`; its field's `Level` names the `precision` and `scale`,
+and `fixed` copies its unscaled integers, 16 bytes each up to 38 digits and 32 above. Compute with a
+`decimal.Context` whose precision covers the field's digits, since the default holds 28.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_subscriptions.py:read_rows}}
@@ -453,6 +467,14 @@ names its length.
 {{#include ../../tests/client_conformance/python/suite/boundary/test_descriptions.py:describe_fields}}
 ```
 
+A `DECIMAL` field names its digits: `add_decimal` adds one, and `element_decimal` adds one as the
+element of a list. Digits no decimal declares, more than 76 or a scale above the precision, raise
+`InvalidArgumentError`.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/boundary/test_descriptions.py:describe_decimal_fields}}
+```
+
 `Session.open_ingestor` opens a producer with the credit you ask for, in batches and bytes. The
 producer's `grant` is the credit the server granted and the largest batch it takes, its `policy` how
 batches are acknowledged and retried, and `state` and `admission` whether it is attached and whether
@@ -471,7 +493,11 @@ An open the cluster cannot serve raises `RejectedError`, and its `open_refusal` 
 Build a batch with a `BatchBuilder` for the producer's `schema`, one level of a column at a time:
 `states` for a nullable column, `offsets` for each list level, and `fixed` or `varlen` for the
 values. A `DURATION` field is `FieldType.DURATION`, and `fixed` takes its signed nanoseconds as
-64-bit integers in native byte order. Every call copies what it is given. `Producer.submit` waits
+64-bit integers in native byte order. A `DECIMAL` column takes each value's unscaled integer, the
+number times ten to its scale, in native byte order: 16 bytes up to 38 digits and 32 above, such as
+`int(value.scaleb(2)).to_bytes(16, sys.byteorder, signed=True)` for a `DECIMAL<10, 2>`. A value with
+more digits than its field holds raises `InvalidArgumentError` before the batch is sent. Every call
+copies what it is given. `Producer.submit` waits
 for credit and returns the submission's id, and `pending` lists what the producer holds.
 
 ```python
@@ -690,8 +716,10 @@ a copy.
 `Producer.submit` also takes Arrow data that exports itself through the interface, such as a pyarrow
 record batch or table, and `Batch.from_arrow` imports it for a schema. Arrow data must
 have the producer's field names in order, exactly its types, `timestamp[ns, tz=+00:00]` for a
-`DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or a list element;
-anything else raises `InvalidArgumentError` before a batch is sent (N-5).
+`DATETIME`, `duration[ns]` for a `DURATION`, `decimal128(p, s)` up to 38 digits and
+`decimal256(p, s)` above for a `DECIMAL<p, s>`, holding no value with more digits than `p`, and no
+null in a required field or a list element; anything else raises `InvalidArgumentError` before a
+batch is sent (N-5).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_arrow.py:from_arrow}}

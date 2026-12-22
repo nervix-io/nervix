@@ -289,6 +289,7 @@ mod nats_authentication;
 mod nats_delivery;
 mod nats_stream_consumers;
 mod node_capabilities;
+mod node_file_reload;
 mod node_loss;
 mod node_memory;
 mod node_record;
@@ -297,11 +298,13 @@ mod paced_replication;
 mod paced_simulation;
 mod parametrizer_repartition;
 mod password_credentials;
+mod planned_move_hold_request;
 mod postgres_fixtures;
 mod postgres_rules;
 mod process_cluster;
 mod process_fatal_shutdown;
 mod process_native_panic;
+mod process_node_files;
 mod processor_state_inspection;
 mod pulsar_delivery;
 mod pulsar_emission;
@@ -338,6 +341,7 @@ mod wasm_state_inspection;
 mod web_console_command_retry;
 mod web_console_connections;
 mod web_console_event_waits;
+mod web_console_page;
 mod web_console_request_window;
 mod web_console_restore_faults;
 mod web_console_unreadable;
@@ -914,6 +918,8 @@ struct ScenarioWorld {
     silent_interconnect_peers: Vec<nervix_primitives::net::TcpStream>,
     last_interconnect_attempt_error: Option<String>,
     server_process: Option<ServerProcess>,
+    /// What the node file reload scenarios keep between steps.
+    node_file_reload: node_file_reload::ReloadScenario,
     /// The native libraries of the scenario's server process: the ONNX Runtime library it was
     /// configured with and its dynamic loader's record.
     native_libraries: native_libraries::NativeLibraryWorld,
@@ -5200,9 +5206,10 @@ async fn start_ready_server_process_with_launch(
     world.server_process = Some(process);
 }
 
-/// Replaces the server process's interconnect private key with a FIFO that nothing writes to, and
-/// waits until the node's next reread of its interconnect TLS files waits to open it. That read
-/// never returns while the process lives, as a read from storage that stopped answering would.
+/// Replaces the server process's interconnect private key with a FIFO that nothing writes to, asks
+/// the node to reload its files, and waits until that reload's read of its interconnect TLS files
+/// waits to open the FIFO. That read never returns while the process lives, as a read from storage
+/// that stopped answering would.
 #[when("a read of the server process's interconnect TLS files never returns")]
 async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
     let process = world
@@ -5212,6 +5219,9 @@ async fn when_server_process_tls_read_never_returns(world: &mut ScenarioWorld) {
     process
         .replace_interconnect_private_key_with_fifo()
         .unwrap_or_else(|error| panic!("the private key could not become a FIFO: {error}"));
+    process
+        .send_signal(nix::sys::signal::Signal::SIGHUP)
+        .unwrap_or_else(|error| panic!("{error}"));
     process
         .wait_for_a_thread_opening_a_fifo()
         .await
@@ -6522,6 +6532,24 @@ fn then_server_process_log_does_not_contain(world: &mut ScenarioWorld, fragment:
         "nervix-server logged {fragment:?}\n{}",
         process.log_tail()
     );
+}
+
+#[then(expr = "the server process log shows neither {string} nor its bytes")]
+fn then_server_process_log_shows_neither(world: &mut ScenarioWorld, secret: String) {
+    let process = world
+        .server_process
+        .as_ref()
+        .expect("a nervix-server process must be started first");
+    assert!(
+        process.has_exited(),
+        "a line is only known to be absent from the log of a process that has exited"
+    );
+    let log = process
+        .log()
+        .unwrap_or_else(|error| panic!("the server process log is unreadable: {error}"));
+    for line in log.lines() {
+        assert_shows_neither_text_nor_bytes("the server process log", line, &secret);
+    }
 }
 
 /// Nothing the process loaded wrote to the cache directory its environment named, as ONNX
@@ -9976,6 +10004,31 @@ async fn then_leader_purged_covered_log_beyond_stopped_node(
     await_covered_log_purge(&observer, &duration, stopped_head).await;
 }
 
+/// The leader still holds every entry after the log head saved for the stopped node, so that node
+/// catches up by replaying the log rather than by installing a snapshot.
+#[then(expr = "the leader node still holds its raft log beyond stopped node {string}")]
+async fn then_leader_still_holds_log_beyond_stopped_node(
+    world: &mut ScenarioWorld,
+    stopped_node_id: String,
+) {
+    let stopped_node_id = expand_placeholders(world, &stopped_node_id);
+    let stopped_head = world
+        .saved_raft_log_heads
+        .get(&stopped_node_id)
+        .copied()
+        .verified("the scenario saved this follower's log head before stopping it");
+    let leader = running_leader_node(world).await;
+    let retention = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&leader))
+        .raft_log_retention();
+    assert!(
+        retention.purged_index <= stopped_head,
+        "the leader purged entries stopped node '{stopped_node_id}' still needs, so it would \
+         install a snapshot: {retention:?}"
+    );
+}
+
 #[then(
     expr = "within {string} the leader node has purged its covered raft log and reports fewer \
             retained bytes"
@@ -12581,16 +12634,28 @@ async fn given_node_has_resource_directory_containing(
     placeholder: String,
     #[step] step: &Step,
 ) {
-    let base_dir = world
-        .cluster()
-        .node_base_dir(&node_id)
-        .expect("node base dir should exist");
-    let resource_dir = base_dir.join("fixtures").join(&placeholder);
-    if resource_dir.exists() {
-        std::fs::remove_dir_all(&resource_dir).expect("old fixture directory should be removed");
-    }
-    std::fs::create_dir_all(&resource_dir).expect("fixture directory should be created");
+    let resource_dir = fresh_resource_directory(world, &node_id, &placeholder);
+    write_resource_files(&resource_dir, step);
+}
 
+#[given(expr = "the server process has resource directory {string} containing")]
+async fn given_server_process_has_resource_directory_containing(
+    world: &mut ScenarioWorld,
+    placeholder: String,
+    #[step] step: &Step,
+) {
+    let base_dir = world
+        .server_process
+        .as_ref()
+        .expect("a nervix-server process must be started first")
+        .root()
+        .to_path_buf();
+    let resource_dir = fresh_resource_directory_under(world, &base_dir, &placeholder);
+    write_resource_files(&resource_dir, step);
+}
+
+/// Writes the files a docstring describes: a JSON object of each one's path and its content.
+fn write_resource_files(resource_dir: &Path, step: &Step) {
     let files: BTreeMap<String, String> =
         serde_json::from_str(docstring(step)).expect("fixture docstring must be valid JSON");
     for (relative_path, contents) in files {
@@ -12601,10 +12666,6 @@ async fn given_node_has_resource_directory_containing(
         std::fs::create_dir_all(parent).expect("fixture parent directory should be created");
         std::fs::write(destination, contents).expect("fixture file should be written");
     }
-
-    world
-        .placeholders
-        .insert(placeholder, resource_dir.display().to_string());
 }
 
 /// An empty fixture directory under `node_id`'s base directory, named by `placeholder`, which the
@@ -12618,6 +12679,15 @@ fn fresh_resource_directory(
         .cluster()
         .node_base_dir(node_id)
         .expect("node base dir should exist");
+    fresh_resource_directory_under(world, &base_dir, placeholder)
+}
+
+/// An empty fixture directory under `base_dir`, which commands read as `{{placeholder}}` as well.
+fn fresh_resource_directory_under(
+    world: &mut ScenarioWorld,
+    base_dir: &Path,
+    placeholder: &str,
+) -> PathBuf {
     let resource_dir = base_dir.join("fixtures").join(placeholder);
     if resource_dir.exists() {
         std::fs::remove_dir_all(&resource_dir).expect("old fixture directory should be removed");
@@ -12701,16 +12771,7 @@ async fn given_resource_directory_additionally_contains(
         .get(&placeholder)
         .map(PathBuf::from)
         .unwrap_or_else(|| panic!("resource directory placeholder '{placeholder}' must exist"));
-    let files: BTreeMap<String, String> =
-        serde_json::from_str(docstring(step)).expect("fixture docstring must be valid JSON");
-    for (relative_path, contents) in files {
-        let destination = resource_dir.join(PathBuf::from(relative_path));
-        let parent = destination
-            .parent()
-            .expect("fixture file must have a parent directory");
-        std::fs::create_dir_all(parent).expect("fixture parent directory should be created");
-        std::fs::write(destination, contents).expect("fixture file should be written");
-    }
+    write_resource_files(&resource_dir, step);
 }
 
 /// Removes every file of a resource directory, so a connector that reads one of them again finds
@@ -18863,6 +18924,66 @@ async fn when_payload_decoding_hold_is_released(world: &mut ScenarioWorld, codec
     world.fault_injection.release_payload_decoding_hold(&codec);
 }
 
+/// The node and the domain a scenario names for a hold of that domain's teardown on that node.
+fn scenario_domain_teardown(
+    world: &ScenarioWorld,
+    domain: &str,
+    node_id: &str,
+) -> (nervix_models::ClusterNodeName, nervix_models::DomainName) {
+    let domain = expand_placeholders(world, domain);
+    let domain = nervix_models::DomainName::try_from(domain.as_str())
+        .assured("the scenario uses an identifier-shaped domain name");
+    let node_id = expand_placeholders(world, node_id);
+    (crate::common::cluster::node_name(&node_id), domain)
+}
+
+/// Holds the next rebuild of the domain that the node begins once the rebuild has stopped the
+/// domain's ingestors and taken its execution out of the node, before it ends the execution's
+/// tasks.
+#[given(expr = "the teardown of domain {string} on node {string} holds")]
+#[when(expr = "the teardown of domain {string} on node {string} holds")]
+async fn given_domain_teardown_hold_on_node(
+    world: &mut ScenarioWorld,
+    domain: String,
+    node_id: String,
+) {
+    let (node, domain) = scenario_domain_teardown(world, &domain, &node_id);
+    world.fault_injection.pause_domain_teardown_on(node, domain);
+}
+
+#[then(expr = "the teardown of domain {string} on node {string} reaches its hold")]
+async fn then_domain_teardown_hold_is_reached_on_node(
+    world: &mut ScenarioWorld,
+    domain: String,
+    node_id: String,
+) {
+    let (node, domain) = scenario_domain_teardown(world, &domain, &node_id);
+    let reached = nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_domain_teardown_pause_on(&node, &domain),
+    )
+    .await;
+    assert!(
+        reached.is_ok(),
+        "the rebuild of domain {domain} on node {node} did not reach its armed teardown hold \
+         within sixty seconds"
+    );
+}
+
+#[when(expr = "the teardown of domain {string} on node {string} leaves its hold")]
+async fn when_domain_teardown_hold_is_released_on_node(
+    world: &mut ScenarioWorld,
+    domain: String,
+    node_id: String,
+) {
+    let (node, domain) = scenario_domain_teardown(world, &domain, &node_id);
+    world
+        .fault_injection
+        .release_domain_teardown_pause_on(&node, &domain);
+}
+
 #[given(
     expr = "the entity gate response from node {string} for domain {string} pauses after \
             engagement"
@@ -22009,17 +22130,51 @@ async fn when_these_plexus_commands_begin_executing_in_the_background_as(
     world.named_background_plexus.insert(name, execution);
 }
 
+/// Begins a named background execution as
+/// [`when_these_plexus_commands_begin_executing_in_the_background_as`] does, in a session on
+/// `node_id` instead of on the leader every node agrees on: a node cut off from consensus names no
+/// leader, so no leader is agreed on while it runs.
+#[when(
+    expr = "these Plexus commands begin executing in the background on node {string} as {string}"
+)]
+async fn when_these_plexus_commands_begin_executing_in_the_background_on_node_as(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    name: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let name = expand_placeholders(world, &name);
+    assert!(
+        !world.named_background_plexus.contains_key(&name),
+        "background Plexus execution '{name}' is already active"
+    );
+    let commands = expand_placeholders(world, docstring(step));
+    let execution = begin_background_plexus_on_node(world, &node_id, &commands).await;
+    world.named_background_plexus.insert(name, execution);
+}
+
 /// Runs `commands` one after another in a session of their own on the current leader and the
 /// active domain, in a task the scenario owns.
 async fn begin_background_plexus_on_leader(
     world: &mut ScenarioWorld,
     commands: &str,
 ) -> AbortOnDropHandle<Result<String, String>> {
-    let statements = plexus_statements(commands);
     let leader = current_leader_node(world).await;
+    begin_background_plexus_on_node(world, &leader, commands).await
+}
+
+/// Runs `commands` one after another in a session of their own on `node_id` and the active domain,
+/// in a task the scenario owns.
+async fn begin_background_plexus_on_node(
+    world: &mut ScenarioWorld,
+    node_id: &str,
+    commands: &str,
+) -> AbortOnDropHandle<Result<String, String>> {
+    let statements = plexus_statements(commands);
     let mut session = world
         .cluster()
-        .open_session(&leader, &world.domain)
+        .open_session(node_id, &world.domain)
         .await
         .expect("failed to open background Plexus session");
     let routes = world.cluster().leader_routes();
@@ -23256,12 +23411,23 @@ async fn open_recorded_web_console_page(
     url: &str,
     initial_session: web_console_connections::InitialSession,
 ) -> Result<(), String> {
+    open_web_console_in_browser(world, url, initial_session, chromium_launch_options()).await
+}
+
+/// Opens the console at `url` in a browser of its own, started with `launch`, and waits until the
+/// console runs.
+async fn open_web_console_in_browser(
+    world: &mut ScenarioWorld,
+    url: &str,
+    initial_session: web_console_connections::InitialSession,
+    launch: LaunchOptions,
+) -> Result<(), String> {
     let playwright = Playwright::launch()
         .await
         .map_err(|error| error.to_string())?;
     let browser = playwright
         .chromium()
-        .launch_with_options(chromium_launch_options())
+        .launch_with_options(launch)
         .await
         .map_err(|error| error.to_string())?;
     let context = browser
@@ -23276,14 +23442,13 @@ async fn open_recorded_web_console_page(
     web_console_connections::record_console_connections(&page, initial_session)
         .await
         .map_err(|error| error.to_string())?;
-    page.goto(url, None)
-        .await
-        .map_err(|error| error.to_string())?;
-    world.browser_page = Some(page);
+    // The world holds the page before it loads, so a page that fails to is read as evidence and its
+    // browser is closed.
+    world.browser_page = Some(page.clone());
     world.browser_context = Some(context);
     world.browser = Some(browser);
     world.playwright = Some(playwright);
-    Ok(())
+    web_console_page::load_console(world, &page, url).await
 }
 
 async fn close_browser(world: &mut ScenarioWorld) {
@@ -27407,6 +27572,53 @@ async fn when_these_plexus_commands_fail_with(
     }
 }
 
+/// Sends every statement of the table to the leader on its own and requires each to be refused with
+/// its row's diagnostic. Every row is tried, so one failure names all the statements that were
+/// accepted or were refused with another message.
+#[when("each of these Plexus statements is refused with its diagnostic")]
+async fn when_each_plexus_statement_is_refused(world: &mut ScenarioWorld, #[step] step: &Step) {
+    world.last_command_error = None;
+    world.last_command_output = None;
+    world.last_server_error = None;
+    world.active_session = None;
+    world.active_session_node = None;
+    world.active_session_has_subscription = false;
+
+    let table = step
+        .table
+        .as_ref()
+        .expect("the step lists statements with their diagnostics");
+    let [header, refusals @ ..] = table.rows.as_slice() else {
+        panic!("the table names its columns");
+    };
+    assert_eq!(header.as_slice(), ["statement", "diagnostic"]);
+    assert!(
+        !refusals.is_empty(),
+        "the table lists at least one statement"
+    );
+    let mut unmet = Vec::new();
+    for refusal in refusals {
+        nervix_primitives::task::consume_budget().await;
+        let [statement, diagnostic] = refusal.as_slice() else {
+            panic!("a row holds one statement and one diagnostic: {refusal:?}");
+        };
+        let statement = expand_placeholders(world, statement);
+        let diagnostic = expand_placeholders(world, diagnostic);
+        match execute_plexus_commands_on_leader(world, &statement).await {
+            Ok(_) => unmet.push(format!("{statement}\n  was accepted")),
+            Err(error) => {
+                if !error.contains(&diagnostic) {
+                    unmet.push(format!(
+                        "{statement}\n  expected {diagnostic:?}\n  got {error}"
+                    ));
+                }
+                world.last_command_error = Some(error);
+            }
+        }
+    }
+    assert!(unmet.is_empty(), "{}", unmet.join("\n\n"));
+}
+
 #[when(
     expr = "within {string} these Plexus commands on node {string} eventually fail with {string}"
 )]
@@ -31503,6 +31715,40 @@ async fn then_last_command_error_does_not_contain(world: &mut ScenarioWorld, #[s
     );
 }
 
+/// Asserts that what `shown_by` shows holds `secret` neither as text nor as the numbers of its
+/// bytes, which is how a parser's error can repeat what it read. Whitespace counts for neither,
+/// because a rendering may break a line anywhere.
+fn assert_shows_neither_text_nor_bytes(shown_by: &str, shown: &str, secret: &str) {
+    let without_whitespace: String = shown.split_whitespace().collect();
+    assert!(
+        !without_whitespace.contains(secret),
+        "{shown_by} shows {secret:?}: {shown}"
+    );
+    let numbers: Vec<String> = secret.bytes().map(|byte| byte.to_string()).collect();
+    assert!(
+        !without_whitespace.contains(&numbers.join(",")),
+        "{shown_by} shows the bytes of {secret:?}: {shown}"
+    );
+}
+
+#[then(expr = "the last command output shows neither {string} nor its bytes")]
+async fn then_last_command_output_shows_neither(world: &mut ScenarioWorld, secret: String) {
+    let output = world
+        .last_command_output
+        .as_deref()
+        .expect("a command output must exist before assertion");
+    assert_shows_neither_text_nor_bytes("the command output", output, &secret);
+}
+
+#[then(expr = "the last command error shows neither {string} nor its bytes")]
+async fn then_last_command_error_shows_neither(world: &mut ScenarioWorld, secret: String) {
+    let error = world
+        .last_command_error
+        .as_deref()
+        .expect("a command error must exist before assertion");
+    assert_shows_neither_text_nor_bytes("the command error", error, &secret);
+}
+
 /// Every whitespace-separated field of the first `SHOW CLUSTER STATUS` schedule line naming the
 /// unit of `kind` `name` in `domain`.
 fn scheduled_node_status_fields<'a>(
@@ -33616,6 +33862,8 @@ async fn then_within_duration_node_eventually_reports_describe_stream_as(
     #[step] step: &Step,
 ) {
     let timeout = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    let expected = expand_placeholders(world, &expected);
     let commands = expand_placeholders(world, docstring(step));
     let deadline = Instant::now() + timeout;
 
@@ -34512,15 +34760,15 @@ async fn when_observed_nats_request_is_answered(
 }
 
 /// Another socket listens on the port the scenario drew for its ZeroMQ ingest address before any
-/// statement names it, as a port Docker publishes for a container, or a server bound to that port
-/// explicitly, would: a listener with `SO_REUSEADDR` on every address, which the port's hold does
-/// not keep out.
+/// statement names it, as a server bound to that address and port explicitly would. The port's hold
+/// keeps out a listener on every address, such as the one Docker publishes a container's port on,
+/// but not this one.
 #[given("another socket listens on the port the scenario drew for its ZeroMQ ingest address")]
 async fn given_another_socket_listens_on_the_zeromq_ingest_port(world: &mut ScenarioWorld) {
     let port = world
         .zeromq_ingest
         .drawn_port(NodeBoundListener::ZeroMqPull);
-    let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let socket = match nervix_primitives::net::TcpListener::bind(address).await {
         Ok(socket) => socket,
         Err(error) => panic!("another listener could not take {address}: {error}"),
@@ -34530,12 +34778,13 @@ async fn given_another_socket_listens_on_the_zeromq_ingest_port(world: &mut Scen
         .push(PortTaker::Listener { _socket: socket });
 }
 
-/// Another UDP socket binds the port the scenario drew for its syslog ingest address on every
-/// address before any statement names it. No hold keeps a UDP socket out.
+/// Another UDP socket binds the port the scenario drew for its syslog ingest address before any
+/// statement names it, on the address the scenario's first node binds. The port's hold keeps out a
+/// UDP socket on every address, but not this one.
 #[given("another socket binds UDP on the port the scenario drew for its syslog ingest address")]
 async fn given_another_socket_binds_udp_on_the_syslog_ingest_port(world: &mut ScenarioWorld) {
     let port = world.syslog_ingest.drawn_port(NodeBoundListener::Syslog);
-    let address = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let socket = match nervix_primitives::net::UdpSocket::bind(address).await {
         Ok(socket) => socket,
         Err(error) => panic!("another UDP socket could not take {address}: {error}"),

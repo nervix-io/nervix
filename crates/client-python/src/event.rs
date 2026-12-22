@@ -235,8 +235,8 @@ impl Event {
 
     /// The cells of `column` of `part` as Python values: an `int`, `float`, `bool`, `str` or
     /// `bytes` for a scalar, the nanoseconds since the Unix epoch for a `DATETIME`, the signed
-    /// nanoseconds of a `DURATION`, a `list` for a list, `None` for a null, and `REDACTED` for a
-    /// value the server withheld.
+    /// nanoseconds of a `DURATION`, a `decimal.Decimal` for a `DECIMAL`, a `list` for a list,
+    /// `None` for a null, and `REDACTED` for a value the server withheld.
     #[pyo3(signature = (column, part = Part::Rows))]
     fn column<'py>(
         &self,
@@ -246,9 +246,16 @@ impl Event {
     ) -> PyResult<Bound<'py, PyList>> {
         crate::errors::guarded(None, || {
             let cells = self.cells(py, part, column)?;
+            let decimal = match self.event.schema() {
+                Ok(schema) => match schema.field(host::Part::from(part), column) {
+                    Ok(field) => field.ty.innermost_decimal(),
+                    Err(failure) => return Err(errors::raise(py, failure)),
+                },
+                Err(failure) => return Err(errors::raise(py, failure)),
+            };
             let mut converted = Vec::with_capacity(cells.len());
             for cell in cells {
-                converted.push(values::cell(py, cell)?);
+                converted.push(values::cell(py, cell, decimal)?);
             }
             PyList::new(py, converted)
         })

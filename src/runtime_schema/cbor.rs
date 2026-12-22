@@ -692,6 +692,9 @@ pub(super) fn append_to_arrow(
                 None
             }
         ),
+        ParseAsType::Decimal(_) => Err(Report::new(RuntimeSchemaError::CodecDecimal {
+            location: location.to_runtime_location(),
+        })),
         ParseAsType::Duration => {
             let Some(wire_value) = duration_wire_value(value) else {
                 return Err(incompatible());

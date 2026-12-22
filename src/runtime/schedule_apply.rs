@@ -53,6 +53,15 @@ pub(in crate::runtime) enum ScheduleDeltaApplication {
     RebuildRequired,
 }
 
+/// The domain and ownership facts carried by one committed runtime revision.
+pub(crate) struct CommittedRuntimeFacts<'a> {
+    pub(crate) domains: &'a BTreeMap<DomainName, DomainState>,
+    pub(crate) domain_clock_authorities: &'a BTreeMap<DomainName, DomainClockAuthority>,
+    pub(crate) mqtt_session_retirements:
+        &'a BTreeMap<DomainName, nervix_models::OwedSessionRetirements>,
+    pub(crate) checkpoint_lineages: &'a BTreeMap<DomainNodeUnitRef, CheckpointLineage>,
+}
+
 /// What one entity swap replaces on this node, beside the revision it installs.
 struct SwapTargets<'a> {
     entities: &'a [NodeRef],
@@ -124,13 +133,18 @@ impl Runtime {
         let revision_plan = installed
             .plan(schedule)
             .change_context(RuntimeError::PlanScheduleRevision)?;
+        let mqtt_session_retirements = BTreeMap::new();
+        let checkpoint_lineages = BTreeMap::new();
         let application = self
             .apply_planned_cluster_state(
                 local_node_id,
                 revision,
-                domains,
-                domain_clock_authorities,
-                &BTreeMap::new(),
+                CommittedRuntimeFacts {
+                    domains,
+                    domain_clock_authorities,
+                    mqtt_session_retirements: &mqtt_session_retirements,
+                    checkpoint_lineages: &checkpoint_lineages,
+                },
                 &revision_plan,
             )
             .await;
@@ -152,9 +166,7 @@ impl Runtime {
         &self,
         local_node_id: &ClusterNodeName,
         revision: u64,
-        domains: &BTreeMap<DomainName, DomainState>,
-        domain_clock_authorities: &BTreeMap<DomainName, DomainClockAuthority>,
-        mqtt_session_retirements: &BTreeMap<DomainName, nervix_models::OwedSessionRetirements>,
+        facts: CommittedRuntimeFacts<'_>,
         revision_plan: &PlannedClusterRevision,
     ) -> error_stack::Result<(), RuntimeError> {
         let mut application = self.inner.schedule_application.lock().await;
@@ -162,11 +174,13 @@ impl Runtime {
             return Ok(());
         }
 
-        Box::pin(self.capture_stop_teardowns(domains)).await;
-        self.sync_committed_domains(revision, domains, domain_clock_authorities);
+        self.install_checkpoint_lineages(facts.checkpoint_lineages, revision_plan, local_node_id);
+
+        Box::pin(self.capture_stop_teardowns(facts.domains)).await;
+        self.sync_committed_domains(revision, facts.domains, facts.domain_clock_authorities);
         // An MQTT instance this application starts reads what it owes its broker session from
         // the same committed state.
-        self.sync_mqtt_session_retirements(mqtt_session_retirements);
+        self.sync_mqtt_session_retirements(facts.mqtt_session_retirements);
         // A failed application records nothing, so the same revision is applied again rather than
         // being suppressed as one this node already holds.
         Box::pin(self.apply_cluster_schedule_locked(
@@ -354,6 +368,8 @@ impl Runtime {
                 }
                 self.release_domain_ingestor_quiesce(&domain.domain);
                 self.release_domain_stop_intake(&domain.domain);
+                // A pause whose drain ended a key and then ran out resumes the units it left.
+                self.continue_held_row_orderings(&domain.domain);
             }
         }
         self.retain_assigned_wasm_modules(local_node_id, revision_plan);
@@ -752,7 +768,7 @@ impl Runtime {
                     .map(|state| state.clone());
                 if let Some(local_replica) = local_replica {
                     let read = ReplicatedMaterializedRelayState::read(&local_replica);
-                    let after_lsm = read.current_lsm();
+                    let after = read.current_revision();
                     let Some(installer) =
                         ReplicatedMaterializedRelayState::current_installer(&local_replica)
                     else {
@@ -766,7 +782,7 @@ impl Runtime {
                             previous_owner,
                             &read,
                             &installer,
-                            Some(after_lsm),
+                            Some(after),
                         )
                         .await
                         .change_context_lazy(|| ExecutionBuildError::RefreshPromotedReplica {
@@ -1840,16 +1856,22 @@ impl Runtime {
                     .cloned()
                     .collect::<Vec<_>>();
                 let required_acks = replica_nodes.len();
+                let offsets_placement = self
+                    .state_placement_for_unit(
+                        domain,
+                        RuntimeStateKind::KafkaOffset,
+                        node.kind(),
+                        node.identifier.clone(),
+                        *unit,
+                        None,
+                    )
+                    .change_context_lazy(|| ExecutionBuildError::AssignState {
+                        node: node.identity(),
+                        state: RuntimeStateKind::KafkaOffset,
+                    })?;
                 let assignment = self
                     .replicated_kafka_offset_state(
-                        RuntimeStatePlacement {
-                            domain: domain.clone(),
-                            state: RuntimeState::KafkaOffset,
-                            kind: node.kind(),
-                            identifier: node.identifier.clone(),
-                            unit: *unit,
-                            branch_key: None,
-                        },
+                        offsets_placement,
                         scheduled.primary_node.clone(),
                         replica_nodes,
                         required_acks,
@@ -1901,17 +1923,24 @@ impl Runtime {
             if node.keeps(OwnershipStateComponent::BranchAggregated)
                 && let Some(primary) = aggregate_primary
             {
+                let aggregate_placement = self
+                    .state_placement_for_unit(
+                        domain,
+                        RuntimeStateKind::BranchAggregated,
+                        node.kind(),
+                        node.identifier.clone(),
+                        *unit,
+                        None,
+                    )
+                    .change_context_lazy(|| ExecutionBuildError::AssignState {
+                        node: node.identity(),
+                        state: RuntimeStateKind::BranchAggregated,
+                    })?;
                 let aggregate = self
                     .replicated_branch_aggregated_state(
-                        RuntimeStatePlacement {
-                            domain: domain.clone(),
-                            state: RuntimeState::BranchAggregated,
-                            kind: node.kind(),
-                            identifier: node.identifier.clone(),
-                            unit: *unit,
-                            branch_key: None,
-                        },
+                        aggregate_placement,
                         Some(primary.clone()),
+                        executes_locally,
                     )
                     .change_context_lazy(|| ExecutionBuildError::AssignState {
                         node: node.identity(),

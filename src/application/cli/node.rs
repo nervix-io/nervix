@@ -71,14 +71,16 @@ pub struct NodeArgs {
         help = "HTTPS address advertised to native session clients"
     )]
     pub grpc_https_advertise_addr: Option<String>,
-    /// PEM certificate chain presented to native session clients in HTTPS mode; loaded at startup.
+    /// PEM certificate chain presented to native session clients in HTTPS mode; read at startup
+    /// and again on each SIGHUP file reload.
     #[arg(
         value_name = super::value_kind::PATH,
         long = "client-session-grpc-server-tls-cert",
         env = "NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT"
     )]
     pub grpc_tls_cert: Option<PathBuf>,
-    /// Matching PEM private key for the native session certificate; loaded at startup.
+    /// Matching PEM private key for the native session certificate; read at startup and again on
+    /// each SIGHUP file reload.
     #[arg(
         value_name = super::value_kind::PATH,
         long = "client-session-grpc-server-tls-key",
@@ -135,9 +137,21 @@ pub struct NodeArgs {
     pub web_console_advertise_addr: Option<String>,
     #[arg(value_name = super::value_kind::ADDR, long, env = "NERVIX_WEB_CONSOLE_HTTPS_LISTEN_ADDR")]
     pub web_console_https_listen_addr: Option<String>,
-    #[arg(value_name = super::value_kind::PATH, long, env = "NERVIX_WEB_CONSOLE_TLS_CERT")]
+    #[arg(
+        value_name = super::value_kind::PATH,
+        long,
+        env = "NERVIX_WEB_CONSOLE_TLS_CERT",
+        help = "PEM certificate chain the web console's HTTPS listener presents; read at startup \
+                and again on each SIGHUP file reload"
+    )]
     pub web_console_tls_cert: Option<PathBuf>,
-    #[arg(value_name = super::value_kind::PATH, long, env = "NERVIX_WEB_CONSOLE_TLS_KEY")]
+    #[arg(
+        value_name = super::value_kind::PATH,
+        long,
+        env = "NERVIX_WEB_CONSOLE_TLS_KEY",
+        help = "Matching PEM private key for the web console certificate; read at startup and \
+                again on each SIGHUP file reload"
+    )]
     pub web_console_tls_key: Option<PathBuf>,
     #[arg(value_name = super::value_kind::NAME, long, env = "NERVIX_CLUSTER_ID", default_value = "default")]
     pub cluster_id: String,
@@ -167,11 +181,29 @@ pub struct NodeArgs {
     pub interconnect_listen_addr: Option<String>,
     #[arg(value_name = super::value_kind::ADDR, long, env = "NERVIX_INTERCONNECT_ADVERTISE_ADDR")]
     pub interconnect_advertise_addr: Option<String>,
-    #[arg(value_name = super::value_kind::PATH, long, env = "NERVIX_INTERCONNECT_TLS_CA")]
+    #[arg(
+        value_name = super::value_kind::PATH,
+        long,
+        env = "NERVIX_INTERCONNECT_TLS_CA",
+        help = "PEM CA certificates the interconnect trusts, for its peers and for this node's \
+                own chain; read at startup and again on each SIGHUP file reload"
+    )]
     pub interconnect_tls_ca: PathBuf,
-    #[arg(value_name = super::value_kind::PATH, long, env = "NERVIX_INTERCONNECT_TLS_CERT")]
+    #[arg(
+        value_name = super::value_kind::PATH,
+        long,
+        env = "NERVIX_INTERCONNECT_TLS_CERT",
+        help = "PEM certificate of this node on the interconnect, followed by its intermediates; \
+                read at startup and again on each SIGHUP file reload"
+    )]
     pub interconnect_tls_cert: PathBuf,
-    #[arg(value_name = super::value_kind::PATH, long, env = "NERVIX_INTERCONNECT_TLS_KEY")]
+    #[arg(
+        value_name = super::value_kind::PATH,
+        long,
+        env = "NERVIX_INTERCONNECT_TLS_KEY",
+        help = "PEM private key of this node's interconnect certificate; read at startup and \
+                again on each SIGHUP file reload"
+    )]
     pub interconnect_tls_key: PathBuf,
     #[arg(long, env = "NERVIX_ALLOW_BOOTSTRAP", default_value_t = false)]
     pub allow_bootstrap: bool,
@@ -198,9 +230,9 @@ pub struct NodeArgs {
         long,
         env = "NERVIX_STORAGE_KEYS_FILE",
         conflicts_with = "storage_keys",
-        help = "A storage key document file, re-read when it or a secret file it references \
-                changes; the node runs without storage keys when neither this nor --storage-keys \
-                is given"
+        help = "A storage key document file, read with every secret file it references at \
+                startup and again on each SIGHUP file reload; the node runs without storage \
+                keys when neither this nor --storage-keys is given"
     )]
     pub storage_keys_file: Option<PathBuf>,
     #[arg(
@@ -208,9 +240,9 @@ pub struct NodeArgs {
         long,
         env = "NERVIX_STORAGE_KEYS",
         hide_env_values = true,
-        help = "A storage key document given inline, fixed until the node restarts; a command \
-                line or environment value may be visible to other processes, so prefer \
-                --storage-keys-file"
+        help = "A storage key document given inline, fixed until the node restarts, whose secret \
+                files each SIGHUP file reload reads again; a command line or environment value \
+                may be visible to other processes, so prefer --storage-keys-file"
     )]
     pub storage_keys: Option<String>,
     #[arg(
@@ -219,7 +251,8 @@ pub struct NodeArgs {
         env = "NERVIX_DNS_RESOLVER_CONFIG",
         default_value = nervix_dns::SYSTEM_RESOLVER_CONFIGURATION,
         help = "A resolv.conf-format file naming the name servers, search list and options the \
-                node's resolver uses for peers, connectors and sessions"
+                node's resolver uses for peers, connectors and sessions; read at startup and \
+                again on each SIGHUP file reload"
     )]
     pub dns_resolver_config: PathBuf,
     #[arg(
@@ -227,7 +260,8 @@ pub struct NodeArgs {
         long,
         env = "NERVIX_DNS_HOSTS_FILE",
         default_value = nervix_dns::SYSTEM_HOSTS_FILE,
-        help = "A hosts-format file consulted before DNS"
+        help = "A hosts-format file consulted before DNS; read at startup and again on each \
+                SIGHUP file reload"
     )]
     pub dns_hosts_file: PathBuf,
     #[arg(

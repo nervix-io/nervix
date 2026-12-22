@@ -234,7 +234,6 @@ nervix-vm = { workspace = true }
 nervix-wasm = { workspace = true }
 nix = { workspace = true, features = ["fs"] }
 nonzero_ext = { workspace = true }
-notify = { workspace = true }
 num-rational = { workspace = true }
 nvml-wrapper = { workspace = true }
 opentelemetry = { workspace = true }
@@ -440,6 +439,7 @@ members = [
   "crates/tls",
   "crates/dataflow-graph",
   "crates/deadlock",
+  "crates/decimal",
   "crates/dns",
   "crates/duration-interchange",
   "crates/execution",
@@ -577,6 +577,9 @@ aws-smithy-runtime-api = { version = "1.18", features = ["client"] }
 base64 = "0.22"
 base64-simd = "0.8"
 bb8 = "0.9.1"
+bigdecimal = { version = "0.4.11", default-features = false, features = [
+  "std",
+] }
 blake3 = "1"
 bolero = "=0.13.4"
 byte-unit = "5.2"
@@ -741,6 +744,7 @@ nervix-crypto = { package = "nervix-crypto", path = "crates/crypto" }
 nervix-crypto-policy = { path = "crates/crypto/policy" }
 nervix-dataflow-graph = { package = "nervix-dataflow-graph", path = "crates/dataflow-graph" }
 nervix-deadlock = { package = "nervix-deadlock", path = "crates/deadlock" }
+nervix-decimal = { package = "nervix-decimal", path = "crates/decimal" }
 nervix-dns = { package = "nervix-dns", path = "crates/dns" }
 nervix-duration-interchange = { package = "nervix-duration-interchange", path = "crates/duration-interchange" }
 nervix-execution = { package = "nervix-execution", path = "crates/execution" }
@@ -772,9 +776,6 @@ nix = "0.30"
 # Compile-time checked non-zero literals, so a constant that must not be zero is rejected by the
 # compiler rather than by a runtime guard.
 nonzero_ext = "0.3"
-# File-change notifications (inotify, FSEvents, kqueue) that start a re-read of the storage key
-# document and its secret files.
-notify = "8"
 nvml-wrapper = "0.13.0"
 opendal = "0.58"
 # The Reqwest transport an Iceberg object-store operator carries in its context, built over the
@@ -847,7 +848,9 @@ rcgen-pq = { package = "rcgen", version = "0.14.10", default-features = false }
 # name's size, and skips a name that is not UTF-8 instead of panicking (upstream PRs
 # confluentinc/librdkafka#5706 and fede1024/rust-rdkafka#884). And it gives every failed
 # OAUTHBEARER OIDC token request a message, which librdkafka needs to report the failure and ask
-# again; without one a client stayed without a token, silently.
+# again; without one a client stayed without a token, silently. And it lets an offset commit that was
+# never sent wait for its group's coordinator; librdkafka took it for a failure of that coordinator,
+# so a broker restart could hold a commit back for a whole group session, and a lost broker forever.
 # Its `fips` feature builds librdkafka, and libcurl's Rustls backend beneath its OIDC token
 # requests, on aws-lc-fips-sys, the FIPS module aws-lc-rs selects with its own `fips`, and takes
 # precedence over `aws-lc` as aws-lc-rs's does, so a FIPS server links that module alone.

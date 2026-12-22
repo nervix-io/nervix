@@ -133,8 +133,8 @@ pub enum AppError {
         "--web-console-tls-cert and --web-console-tls-key require --web-console-https-listen-addr"
     )]
     MissingWebConsoleHttpsListenAddress,
-    #[error("failed to open registry")]
-    OpenRegistry,
+    #[error("failed to open the node database")]
+    OpenNodeDatabase,
     #[error("failed to open resource store")]
     OpenResourceStore,
     #[error("failed to start consensus")]
@@ -218,13 +218,13 @@ pub enum AppError {
     Serve,
     #[error("failed to initialize tracing")]
     InitTracing,
-    #[error("failed to register termination signal handlers")]
-    RegisterTerminationSignals,
+    #[error("failed to register process signal handlers")]
+    RegisterProcessSignals,
     #[cfg(feature = "deloxide")]
     #[error("failed to start the diagnostic node's deadlock diagnostics")]
     StartDeadlockDiagnostics,
-    #[error("failed to start termination signal supervision")]
-    SuperviseTerminationSignals,
+    #[error("failed to start process signal supervision")]
+    SuperviseProcessSignals,
     #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
     #[error("failed to start process fatal shutdown supervision")]
     SuperviseFatalShutdown,

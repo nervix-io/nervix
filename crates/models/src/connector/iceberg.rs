@@ -201,6 +201,12 @@ pub const ICEBERG_STORE_ENCODINGS: StoreEncodings = {
                 reason: "no Iceberg type holds a DURATION losslessly",
             },
         ),
+        ScalarEncoding::new(
+            S::Decimal,
+            E::Rejected {
+                reason: "an Iceberg emitter writes no DECIMAL",
+            },
+        ),
     ];
     StoreEncodings::new(VALUES, "list", VALUES)
 };

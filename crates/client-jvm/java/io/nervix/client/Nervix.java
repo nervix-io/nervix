@@ -2,7 +2,10 @@ package io.nervix.client;
 
 import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.List;
@@ -50,7 +53,7 @@ public final class Nervix {
         public int code() { return code; }
     }
     public enum FieldType implements Coded {
-        U8(1), I8(2), U16(3), I16(4), U32(5), I32(6), U64(7), I64(8), F32(9), F64(10), BOOL(11), STRING(12), BYTES(13), DATETIME(14), FIXED_LIST(15), LIST(16), DURATION(17);
+        U8(1), I8(2), U16(3), I16(4), U32(5), I32(6), U64(7), I64(8), F32(9), F64(10), BOOL(11), STRING(12), BYTES(13), DATETIME(14), FIXED_LIST(15), LIST(16), DURATION(17), DECIMAL(18);
         private final int code;
         FieldType(int code) { this.code = code; }
         public int code() { return code; }
@@ -125,7 +128,7 @@ public final class Nervix {
     }
     /** Which scope a flat state-table column belongs to. */
     public enum InspectionColumnScope implements Coded {
-        PARTITION(1), BRANCH(2), STATE(3);
+        PARTITION(1), BRANCH(2), STATE(3), ORDERING_KEY(4);
         private final int code;
         InspectionColumnScope(int code) { this.code = code; }
         public int code() { return code; }
@@ -626,16 +629,35 @@ public final class Nervix {
             return values == null ? null : new Reopen(ReopenReason.of(values[0]), optional(OpenRefusal.values(), values[1]));
         }
     }
-    public record FieldLevel(FieldType type, long length) {}
+    /** The digits of a DECIMAL level: {@code precision} digits in all, {@code scale} of them after the point. */
+    public record Digits(int precision, int scale) {
+        /** The bytes one unscaled integer of these digits takes in a copied column: 16 up to 38 digits, 32 above. */
+        public int width() { return precision <= 38 ? 16 : 32; }
+    }
+    /** One level of a field's type; {@code digits} is a DECIMAL level's precision and scale, and null for every other level. */
+    public record FieldLevel(FieldType type, long length, Digits digits) {
+        public FieldLevel {
+            Objects.requireNonNull(type);
+            if ((type == FieldType.DECIMAL) != (digits != null)) {
+                throw new IllegalArgumentException("a DECIMAL level, and only a DECIMAL level, names its digits");
+            }
+        }
+        /** A level of any type but DECIMAL, which names no digits. */
+        public FieldLevel(FieldType type, long length) { this(type, length, null); }
+    }
     public static final class Field {
         private final String name;
         private final List<FieldLevel> levels;
         private final boolean nullable;
         private final boolean sensitive;
-        Field(String name, int[] kinds, long[] lengths, boolean nullable, boolean sensitive) {
+        Field(String name, int[] kinds, long[] lengths, int[] precisions, int[] scales, boolean nullable, boolean sensitive) {
             this.name = name; this.nullable = nullable; this.sensitive = sensitive;
             var values = new FieldLevel[kinds.length];
-            for (int index = 0; index < kinds.length; index++) values[index] = new FieldLevel(FieldType.of(kinds[index]), lengths[index]);
+            for (int index = 0; index < kinds.length; index++) {
+                var type = FieldType.of(kinds[index]);
+                var digits = type == FieldType.DECIMAL ? new Digits(precisions[index], scales[index]) : null;
+                values[index] = new FieldLevel(type, lengths[index], digits);
+            }
             this.levels = List.of(values);
         }
         public String name() { return name; }
@@ -777,6 +799,12 @@ public final class Nervix {
             write(p -> Native.fieldsAdd(p, Objects.requireNonNull(name), type.code(), length, nullable, sensitive)); return this;
         }
         public Fields element(FieldType type, long length) { write(p -> Native.fieldsElement(p, type.code(), length)); return this; }
+        /** Adds a field of a DECIMAL of {@code precision} digits, {@code scale} of them after the point. */
+        public Fields addDecimal(String name, int precision, int scale, boolean nullable, boolean sensitive) {
+            write(p -> Native.fieldsAddDecimal(p, Objects.requireNonNull(name), precision, scale, nullable, sensitive)); return this;
+        }
+        /** Adds a DECIMAL of {@code precision} digits, {@code scale} of them after the point, as the element of the innermost list of the last field. */
+        public Fields elementDecimal(int precision, int scale) { write(p -> Native.fieldsElementDecimal(p, precision, scale)); return this; }
         public Schema schema() { return read(p -> new Schema(Native.fieldsSchema(p))); }
     }
     public static final class Schema extends Handle {
@@ -804,6 +832,12 @@ public final class Nervix {
         public long[] offsets(int column, int level) { return read(p -> Native.batchOffsets(p, column, level)); }
         public byte[] fixed(int column, int level) { return read(p -> Native.batchFixed(p, column, level)); }
         public Varlen varlen(int column, int level) { return read(p -> (Varlen) Native.batchVarlen(p, column, level)); }
+        /** The values of a DECIMAL level of {@code column}, each exactly its number; null for a null row of level 0. */
+        public BigDecimal[] decimals(int column, int level) {
+            Digits digits;
+            try (var schema = schema()) { digits = decimalDigits(schema.fields(Part.ROWS).get(column), level); }
+            return Nervix.decimals(fixed(column, level), digits, level == 0 ? states(column) : null);
+        }
     }
     public static final class Session extends Handle {
         private Session(long pointer) { super(pointer); }
@@ -1046,6 +1080,37 @@ public final class Nervix {
         public byte[] fixed(Part part, int column) { return read(p -> Native.eventFixed(p, part.code(), column)); }
         public Varlen varlen(Part part, int column) { return read(p -> (Varlen) Native.eventVarlen(p, part.code(), column)); }
         public byte[] cell(Part part, int row, int column) { return read(p -> Native.eventCell(p, part.code(), row, column)); }
+        /** The values of a DECIMAL column of {@code part}, each exactly its number; null for a null or withheld cell. */
+        public BigDecimal[] decimals(Part part, int column) {
+            Digits digits;
+            try (var schema = schema()) { digits = decimalDigits(schema.fields(part).get(column), 0); }
+            return Nervix.decimals(fixed(part, column), digits, states(part, column));
+        }
+    }
+    /** The digits of level {@code level} of {@code field}, refused when that level holds no DECIMAL. */
+    private static Digits decimalDigits(Field field, int level) {
+        var digits = field.levels().get(level).digits();
+        if (digits == null) throw new IllegalArgumentException("level " + level + " of field " + field.name() + " holds no DECIMAL");
+        return digits;
+    }
+    /**
+     * The values of a copied DECIMAL column: each value's unscaled integer, in native byte order, read under its digits'
+     * scale; a cell whose state is not VALUE reads as null.
+     */
+    static BigDecimal[] decimals(byte[] words, Digits digits, byte[] states) {
+        int width = digits.width();
+        var values = new BigDecimal[words.length / width];
+        boolean little = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+        for (int index = 0; index < values.length; index++) {
+            if (states != null && states[index] != CellState.VALUE.code()) continue;
+            var bigEndian = new byte[width];
+            for (int position = 0; position < width; position++) {
+                int source = index * width + (little ? width - 1 - position : position);
+                bigEndian[position] = words[source];
+            }
+            values[index] = new BigDecimal(new BigInteger(bigEndian), digits.scale());
+        }
+        return values;
     }
     public static final class ClockEvent extends Handle {
         private ClockEvent(long pointer) { super(pointer); }

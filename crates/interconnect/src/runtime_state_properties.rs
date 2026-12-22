@@ -26,10 +26,11 @@ use crate::{
     DescribeIngestorRequest, DomainDrainStatusEnvelope, DrainExchange, DrainProgress,
     DrainQuestion, DrainStatus, DrainUpdate, DrainWatch, DuplexCodec,
     EmitterPublishingDrainStateEnvelope, EmitterPublishingDrainStatusEnvelope, EntityDrainRequest,
-    EntityDrainStatusEnvelope, EntityGatePurpose, EntityGateReleaseRequest, EntityGateRequest,
-    OwnershipHandoffFailure, OwnershipHandoffResponse, PartitionTransitionDrainRequest,
-    PartitionTransitionDrainStatus, PausedDomainDrainRequest, PrepareOwnershipHandoffStateRequest,
-    RecordDeliveryRequest, RemoteOperationSubject, TransportError, UnitPartitionHoldings,
+    EntityDrainStatusEnvelope, EntityDrainStep, EntityGatePurpose, EntityGateReleaseRequest,
+    EntityGateRequest, OwnershipHandoffFailure, OwnershipHandoffResponse,
+    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
+    PrepareOwnershipHandoffStateRequest, RecordDeliveryRequest, RemoteOperationSubject,
+    TransportError, UnitPartitionHoldings,
     backup::{BackupCutDrainRequest, BackupCutDrainStep, BackupDrainStatus},
     domain_stop::{
         StopDrainRequest, StopDrainStatus, StopDrainStep, StopReportAnswer, StopReportRequest,
@@ -239,6 +240,7 @@ impl<'a> Messages<'a> {
 
     fn snapshot(&mut self) -> StateSnapshotEnvelope {
         StateSnapshotEnvelope {
+            lineage: nervix_models::CheckpointLineage::new(self.number()),
             lsm: self.number(),
             length: self.number(),
             digest: self.digest(),
@@ -295,6 +297,7 @@ impl<'a> Messages<'a> {
         let mut revised = Vec::with_capacity(count);
         for _ in 0..count {
             revised.push(BranchCheckpointRevision {
+                lineage: nervix_models::CheckpointLineage::new(self.number()),
                 branch_key: self.arbitrary.remote_branch_key(),
                 state: self.state(),
                 lsm: self.number(),
@@ -358,43 +361,58 @@ impl<'a> Messages<'a> {
                     },
                 };
                 Message::Fetch(FetchStateCheckpoint {
+                    lineage: nervix_models::CheckpointLineage::new(self.number()),
                     placement: self.placement(),
                     lsm: self.number(),
                     read,
                 })
             }
             3 => {
-                let after_lsm = if self.arbitrary.entropy().flag() {
-                    Some(self.number())
+                let after = if self.arbitrary.entropy().flag() {
+                    Some(nervix_models::CheckpointRevision::new(
+                        nervix_models::CheckpointLineage::new(self.number()),
+                        self.number(),
+                    ))
                 } else {
                     None
                 };
                 Message::KafkaSync(SyncKafkaOffsets {
                     placement: self.placement(),
-                    after_lsm,
+                    after,
                 })
             }
             4 => Message::KafkaDescribe(DescribeKafkaOffsets {
                 placement: self.placement(),
-                after_lsm: self.number(),
+                after: nervix_models::CheckpointRevision::new(
+                    nervix_models::CheckpointLineage::new(self.number()),
+                    self.number(),
+                ),
             }),
             5 => {
                 let result = match self.arbitrary.entropy().byte() % 3 {
                     0 => Ok(KafkaOffsetRevision::Current),
-                    1 => Ok(KafkaOffsetRevision::Advanced(self.number())),
+                    1 => Ok(KafkaOffsetRevision::Advanced(
+                        nervix_models::CheckpointRevision::new(
+                            nervix_models::CheckpointLineage::new(self.number()),
+                            self.number(),
+                        ),
+                    )),
                     _ => Err(self.failure()),
                 };
                 Message::KafkaResponse(result)
             }
             6 => {
-                let after_lsm = if self.arbitrary.entropy().flag() {
-                    Some(self.number())
+                let after = if self.arbitrary.entropy().flag() {
+                    Some(nervix_models::CheckpointRevision::new(
+                        nervix_models::CheckpointLineage::new(self.number()),
+                        self.number(),
+                    ))
                 } else {
                     None
                 };
                 Message::SyncRequest(StateSyncRequest {
                     placement: self.placement(),
-                    after_lsm,
+                    after,
                 })
             }
             7 => {
@@ -406,6 +424,7 @@ impl<'a> Messages<'a> {
                 Message::SyncResponse(StateSyncResponse { result })
             }
             8 => Message::Ack(StateReplicationAck {
+                lineage: nervix_models::CheckpointLineage::new(self.number()),
                 placement: self.placement(),
                 lsm: self.number(),
             }),
@@ -413,7 +432,10 @@ impl<'a> Messages<'a> {
                 let checkpoint = if self.arbitrary.entropy().flag() {
                     OfferedCheckpoint::Described(self.snapshot())
                 } else {
-                    OfferedCheckpoint::Revision(self.number())
+                    OfferedCheckpoint::Revision(nervix_models::CheckpointRevision::new(
+                        nervix_models::CheckpointLineage::new(self.number()),
+                        self.number(),
+                    ))
                 };
                 Message::Available(StateCheckpointAvailable {
                     placement: self.placement(),
@@ -427,6 +449,7 @@ impl<'a> Messages<'a> {
                     None
                 };
                 Message::Changed(BranchCheckpointsChanged {
+                    lifecycle_lineage: nervix_models::CheckpointLineage::new(self.number()),
                     lifecycle: self.placement(),
                     lifecycle_lsm,
                     catalog: self.cursor(),
@@ -994,7 +1017,10 @@ fn runtime_state_wire_variant_boundaries() {
                     };
                     Message::SyncRequest(StateSyncRequest {
                         placement: placement.clone(),
-                        after_lsm: Some(u64::MAX),
+                        after: Some(nervix_models::CheckpointRevision::new(
+                            nervix_models::CheckpointLineage::new(0),
+                            u64::MAX,
+                        )),
                     })
                     .check(&executor)
                     .await;
@@ -1004,6 +1030,7 @@ fn runtime_state_wire_variant_boundaries() {
                     ] {
                         nervix_primitives::task::consume_budget().await;
                         Message::Fetch(FetchStateCheckpoint {
+                            lineage: nervix_models::CheckpointLineage::new(0),
                             placement: placement.clone(),
                             lsm: u64::MAX,
                             read,
@@ -1037,6 +1064,7 @@ fn runtime_state_wire_variant_boundaries() {
             nervix_primitives::task::consume_budget().await;
             Message::SyncResponse(StateSyncResponse {
                 result: Ok(Some(StateSnapshotEnvelope {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: u64::MAX,
                     length,
                     digest: [u8::MAX; 32],
@@ -1074,6 +1102,7 @@ fn runtime_state_wire_variant_boundaries() {
             revised: states
                 .into_iter()
                 .map(|state| BranchCheckpointRevision {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     branch_key: nervix_models::RemoteBranchKey::Direct(fields.clone().into()),
                     state,
                     lsm: u64::MAX,
@@ -1127,12 +1156,27 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
             };
             let entity = DrainWatch::Entity(EntityDrainRequest {
                 coordination: coordination.clone(),
+                gate: CoordinationIdentity::new(
+                    coordination.coordinator().clone(),
+                    messages.number(),
+                    messages.number(),
+                ),
                 domain: domain.clone(),
+                step: match messages.arbitrary.entropy().byte() % 3 {
+                    0 => EntityDrainStep::EmptyRelays,
+                    1 => EntityDrainStep::HandOn,
+                    _ => EntityDrainStep::Settle,
+                },
             });
+            let mut ending_orderings = Vec::new();
+            for _ in 0..messages.arbitrary.entropy().count(3) {
+                ending_orderings.push(messages.arbitrary.rule_name());
+            }
             let paused = DrainWatch::PausedDomain(PausedDomainDrainRequest {
                 coordination: coordination.clone(),
                 domain: domain.clone(),
                 revision: messages.number(),
+                ending_orderings,
             });
             let step = match messages.arbitrary.entropy().byte() % 3 {
                 0 => BackupCutDrainStep::Quiet,

@@ -4,9 +4,10 @@
 
 The client session protocol is the public boundary between a client and a Nervix node. It carries
 Plexus commands and their outcomes, transaction attachment and inspection, completion and choice
-lookups, domain selection and the observations that follow it, Row subscriptions, domain clock
-attachments, producers that submit batches to client ingestors, resource uploads, backup downloads, and restore streams. The CLI, the web console, the Rust client, every host of the
-shared Rust binding, and independent implementations in other languages all speak it.
+lookups, domain selection and the observations that follow it, row subscriptions, and domain clock
+attachments. It also carries producer and consumer batches, resource uploads, backup downloads,
+and restore streams. The CLI, web console, Rust client, host bindings, and independent clients in
+other languages all speak it.
 
 The protocol owns framing, verification, the session limits, request correlation, cancellation,
 typed dispositions, the redirect to the leader, the lifecycle of a session, and delivery of the
@@ -273,10 +274,12 @@ know rather than skipping it.
 
 The conformance corpus in `crates/client-wire/conformance` pins the bytes the Rust encoder writes
 for a set of requests, replies, and events chosen to reach what live traffic does not, such as
-extreme values, nested lists, and every refusal of a domain clock attachment, together with
-`corpus.report`, the reading of those bytes that every other reader must reproduce.
+extreme values, nested lists, every refusal of a domain clock attachment, and every kind of part a
+streamed `DESCRIBE` sends before its one terminal outcome, together with `corpus.report`, the
+reading of those bytes that every other reader must reproduce.
 `just test-client-wire` checks that the checked-in bytes are exactly what the encoder writes, and
-`just update-client-wire-corpus` regenerates them for review.
+`just update-client-wire-corpus` regenerates them for review. The report prints an enumerated value
+by its schema name, so a reader that lost a value or took it for another prints a different report.
 
 The registered client representation properties also compare complete generated current values
 through the production codecs. Separate targets verify malformed bytes under fixed limits; Arrow
@@ -336,9 +339,12 @@ address and provisioned identity. The Kubernetes deployment runs the listener in
 
 The node validates the complete identity at startup, before opening its stores or listeners.
 Missing material, unreadable files, unusable PEM and mismatched keys fail startup with a typed
-cause; TLS files supplied in HTTP mode are refused. Certificates are loaded once, so rotation
-requires restarting the node. A running listener retains the loaded identity. Client trust remains
-explicit: the native client uses the supplied CA, while the browser uses its own trust store.
+cause; TLS files supplied in HTTP mode are refused. The node reads the certificate and key again
+only when SIGHUP asks it to [reload its files](node-file-reload.md), and presents
+a renewed pair to every handshake after the reload applied it, without a restart; a session already
+established keeps the identity it negotiated, and a pair that fails its checks leaves the listener
+presenting the one it had. Client trust remains explicit: the native client uses the supplied CA,
+while the browser uses its own trust store.
 
 Native listeners, console TLS and HTTPS VHOSTs capture the committed outward cipher/group policy
 for each new handshake. Changes apply without restarting them; established sessions retain their
@@ -361,9 +367,10 @@ the WebSocket connection and never carry a frame.
 
 `--web-console-advertise-addr` names the externally reachable host and port. Its advertised scheme
 is HTTPS when the HTTPS console listener is configured and HTTP otherwise. Without an explicit
-address, the HTTPS listener's address is preferred. The certificate and key are loaded once at
-startup; rotation requires a restart. Console HTTPS configuration is independent of native gRPC
-TLS configuration.
+address, the HTTPS listener's address is preferred. The certificate and key are loaded at startup
+and read again only when SIGHUP asks the node to [reload its files](node-file-reload.md);
+a renewed pair reaches every handshake after the reload applied it, without a restart. Console
+HTTPS configuration is independent of native gRPC TLS configuration.
 
 The console session is served only by the leader. A console session whose node observes that another
 node leads is ended with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader's
@@ -469,7 +476,11 @@ names.
 | The node began to stop, during an upload | `UNAVAILABLE` | — |
 | The node began to stop, during a download or a restore | `UNAVAILABLE` | Close `1001` |
 | Frame without a valid request identity | `SessionEnding` with `ProtocolViolated`, then the end of the stream | The same `SessionEnding`, then a normal close |
-| Session ended by the server | The end of the stream, with status `OK` | A normal close |
+| Graceful session ending by the server | `SessionEnding`, then status `OK` | `SessionEnding`, then a normal close |
+
+The ending describes the session. Each request's outcome comes from its own reply. See
+[Node Stop And Restart As A Client Observes Them](#node-stop-and-restart-as-a-client-observes-them)
+for what the client recovers when a node stops.
 
 ## Requests, Lanes, And Cancellation
 
@@ -1621,9 +1632,19 @@ Plexus type has exactly one cell type, `DATETIME` travels as signed nanoseconds 
 `BYTES` travels as raw octets. The batch a client producer submits and an emitter consumer receives
 is Arrow, where a `DURATION` field is a `Duration(Nanosecond)` column of the same signed counts; a
 duration column of another unit or an integer column is another schema and is refused. The text a
-client renders a row in writes a duration as its literal, such as `"1h 30m"`. A sensitive field is
-written as `RedactedCell` in every row, whether or not it held a value, so the frame reveals neither
-the value nor its nullness. A null in a nullable field is `NullCell`; a list element is never null
+client renders a row in writes a duration as its literal, such as `"1h 30m"`. A `DECIMAL<p, s>`
+field's type is a `DecimalFieldType` naming its precision and scale, and each value travels as a
+`DecimalCell` holding only its unscaled integer, the value times ten to its scale, in two's
+complement little-endian order: 16 bytes for a precision up to 38, 32 above it. The cell repeats no
+digits, so it cannot contradict its schema; a reader combines the cell with its field's type, and
+holding a batch to its schema refuses a decimal cell of another width than its field's or with more
+digits than its precision. Text writes a decimal in its canonical form, `"19.90"`, every digit of
+its scale written, and the JSON projection of an inspection writes its unscaled integer, which the
+section's schema scales. The batch a client producer submits and an emitter consumer receives is
+Arrow, where a decimal field is a `Decimal128` column up to 38 digits and a `Decimal256` column
+above, of exactly the field's precision and scale; a value with more digits than the precision
+refuses the batch as invalid data. A sensitive field is written as `RedactedCell` in every row,
+whether or not it held a value, so the frame reveals neither the value nor its nullness. A null in a nullable field is `NullCell`; a list element is never null
 or redacted. A null fixed array has no visible elements: physical child nulls masked by its Arrow
 validity are not encoded.
 
@@ -2370,18 +2391,17 @@ same upload installed, so an upload that opened more than one call can report `R
 own installation. An upload whose identity nothing used before, answered by the only call it
 opened, reports `Executed`.
 
-An upload is identified by its upload identity, not by an execution reference. The identity is
-chosen by the client, at most 128 bytes of ASCII letters, digits, `-`, `_`, and `.`, and is durable
-under the key of the authenticated user, the domain, and the resource. The first complete body
+The client chooses one upload identity per logical upload. It is 1 to 128 bytes of ASCII letters,
+digits, `-`, `_`, and `.`. The durable key includes the authenticated user, domain, resource,
+and this identity. The first complete body
 admitted under a key binds it to that archive's digest and takes the next version number of the
 resource. Repeating the same identity with the same archive joins the installation or reports its
 recorded outcome, with the same version, and the reply's origin says whether this call installed it
 (`Executed`) or found it recorded (`Recovered`). The same identity with another archive fails as
 `IdentityConflict`, carrying the version already assigned to that identity and a diagnostic naming
-the digest conflict. The client must keep that identity bound to its original archive; another
-logical upload takes a fresh identity. Upload identities never expire. Because the digest is
-computed from the body, recovering an uncertain upload means sending the whole archive again; the
-protocol has no request that asks for an upload's outcome without it.
+the digest conflict. A retry keeps the identity and original archive together. A new logical
+upload takes a fresh identity. Upload identities never expire. To recover an uncertain outcome,
+send the whole archive again so the server can verify its digest.
 
 Uploads are leader operations. A follower reads the start frame, answers `LeaderRedirect`, and reads
 no chunk. The leader refuses what a stream gets wrong with a typed failure:
@@ -2657,27 +2677,26 @@ do not make it the earlier restore's recorded result.
 [Shutdown And Recovery](./shutdown.md) owns the phases of a node stop. This section describes what a
 client sees at each ending and what it recovers.
 
-**Graceful stop.** When a node begins to stop, it closes admission on its session gRPC and console
-listeners and ends the sessions they carry. Every request a session had not yet admitted is decided
-cancelled before admission and never begins an effect. Work that was admitted keeps running only
-until the node turns off, and no reply follows for it from that node: a command, a transaction
-commit or a restore then ends there, its replicated progress survives, and the leader that follows,
-or the node after its restart, continues it. A command whose node stops is never answered with a
-refusal of its own about the stop. Subscriptions and domain clock attachments stop with their
-session. Every session, native
-or console, receives `SessionEnding` with reason `ServerShuttingDown` after the control frames it
-had already queued; a native session's call then ends with status `OK`, and a console session's
-WebSocket with a normal close. An upload, a restore or a download call on the native listener ends
-at once with `UNAVAILABLE` and is not admitted, unless an upload's installation already began or a
-restore already had its whole archive; either goes on without its call. A backup download or a
-restore stream on a console WebSocket of its own ends at once with close code `1001`, and a restore
-admitted with its whole archive goes on without its call. The node keeps a gRPC connection open
-after admission closes only so that these endings reach the client: it takes no new call on it, and
-it cuts a connection still open two seconds after admission closed, which a native client that
-reads nothing sees as a transport loss. Either way the client reconnects to another node and
-repeats each outstanding command under its execution reference, which joins the admitted work or
-returns its retained outcome, and sends again each upload, restore or download whose call did not
-answer.
+**Graceful stop.** When a node stops accepting work, it ends every native and console session.
+After any control frames already queued, its last frame is `SessionEnding` with reason
+`ServerShuttingDown`. The native exchange then ends with gRPC status `OK`, and the console
+WebSocket closes normally. Subscriptions and domain clock attachments on that exchange end with it.
+The node gives a native connection the configured shutdown task grace period to deliver the ending
+(two seconds by default), then cuts connections that are still open. A client that cannot read the
+ending observes a transport loss.
+
+Requests still waiting for admission are cancelled before they can take effect. An admitted
+command or transaction commit can keep running after the exchange ends. If it is still running
+when the node goes away, the next leader or the restarted node resumes it from replicated progress.
+After either kind of session ending, a client recovers an unanswered command under its original
+execution reference. It can join work already admitted or read its retained outcome.
+
+Separate gRPC upload, restore, and backup download calls end at once with `UNAVAILABLE`.
+Separate console backup download and restore connections close with code `1001`. An upload
+whose installation began, or a restore admitted with its whole archive, continues without its
+call. The client retries an unanswered upload or restore under the same upload identity or
+execution reference, or fetches a backup using its original backup execution reference. The shutdown
+[operational sequence](./shutdown.md#stopping-intake) describes listener admission and teardown.
 
 The shutdown outlines in `session_protocol.feature` verify both client observations on one and
 three nodes. Reading clients receive their ending and an `OK` end of call, including while an
@@ -2941,6 +2960,10 @@ The protocol makes a client's view of its own work explicit rather than inferred
 - **Leadership.** `LeadershipObserved` tells every session which node leads and where to reach it.
   `LeaderWriteReady` tells native sessions when their serving leader can write again after
   refusing a write. `SHOW CLUSTER STATUS` shows each node's availability.
+- **Authentication and traffic.** The serving node counts authentication attempts by transport and
+  outcome. Its traffic metrics cover sessions, requests, rejections, cancellations and transfer
+  parts. [Client Traffic](./metrics-and-observability.md#client-traffic) owns the metric names and
+  labels.
 - **Producers.** A client learns every batch's outcome and every admission change and end of its
   producers. `SHOW INGESTORS` and `DESCRIBE INGESTOR` show each client ingestor's attached and
   forwarded producers, its outstanding batches and bytes, and the batches holding its window, and
@@ -2960,14 +2983,9 @@ does not fit a frame, a failed revert at a clean close, a failed remote subscrip
 credentials a listener judged and refused are logged at `warn`. A failed revert at a clean close names its transaction and renders the
 revert's whole cause chain, so a lease the leader could not confirm, a lost leadership and a
 storage failure read differently. Session opening and closing, individual requests, and rows are
-not logged, and no log line carries a payload value. Each node exports the traffic its client
-listeners carry: the sessions it serves and has served, the requests they decode by kind, the
-rejections and cancellations that end requests, the transfer parts of large replies, and the
-authentication attempts it judged by outcome, each by transport; see
-[Client Traffic](./metrics-and-observability.md#client-traffic). They count traffic and carry no
-session, request, execution or user identity, so a client that pairs its own replies with its
-requests still logs their identities itself. Producer counts are exported by the node that
-executes the client ingestor, not per session.
+not logged, and no log line carries a payload value. Traffic metrics carry no session, request,
+execution or user identity. A client that pairs its own replies with its requests logs those
+identities itself. The node that executes the client ingestor exports its producer counts.
 
 ## Retained Subscription And Producer Dependencies
 
@@ -3046,12 +3064,14 @@ The JSON projection names the verdict `lost`: `null`, or an object with `incarna
 A row of a live node carries its `held_memory`, which the answering node asked that node for when
 the command ran: a `NodeHeldMemoryReport` with the required total and a line, holder and bytes, for
 each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`, `WaitingForRoom`,
-`Deliveries`, `Emitters`, `Generators`), or a `NodeHeldMemoryUnavailable` with the reason, display
-text only, when the node gave no figures. The total counts a buffer that batches share once; a line
-counts what holders of its kind hold now, so a batch that two kinds hold counts in both and the lines
-need not add up to the total. A row of a node that is not live carries none. The JSON projection
+`Deliveries`, `Emitters`, `Generators`, `State`), or a `NodeHeldMemoryUnavailable` with the reason,
+display text only, when the node gave no figures. The total counts a buffer that batches share once;
+a line counts what holders of its kind hold now, so a batch that two kinds hold counts in both and
+the lines need not add up to the total. `State` counts what stateful processors, materialized relays
+and loaded lookup tables keep. A row of a node that is not live carries none. The JSON projection
 names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holder":…,"bytes":…}]}}` or
-`{"Unavailable":{"reason":…}}`. A decoder accepts lines of any holder it knows in any order.
+`{"Unavailable":{"reason":…}}`, with each `holder` under its schema name, such as `"State"`. A
+decoder accepts lines of any holder it knows in any order.
 
 Typed property choices preserve the differences between a detected value, no GPU device and an
 undetected value with its recorded reason. The GPU inventory retains its per-device model and
@@ -3121,11 +3141,14 @@ is exactly one `Page` (`StateInspectionPage`), `Table` (`StateTablePage`), or `R
 `StateTablePage` answers `SHOW ... STATE <table>` for materialized relays, deduplicators,
 reorderers, correlators, window processors and inferencers. It carries the table `name`, an
 ordered list of `StateTableColumn` values (each pairing `StateTableColumnScope` — `Partition`,
-`Branch`, or `State` — with its unmodified `RowField`, rendered as `partition`, `branch.<field>`,
-or `state.<column>`), bounded unparametrized `NXRB` RowBatch `frames` conforming positionally to
-those columns, `rows` counting the rows returned in this page, and an optional `continuation`.
-Columns appear in scope order (`Partition` -> `Branch` -> `State`) with unique names within each
-scope; unparametrized nodes carry only `State` columns.
+`Branch`, `State` or `OrderingKey` — with its unmodified `RowField`, rendered as `partition`,
+`branch.<field>`, `state.<column>` or `ordering_key.<field>`), bounded unparametrized `NXRB`
+RowBatch `frames` conforming positionally to those columns, `rows` counting the rows returned in
+this page, and an optional `continuation`. Columns appear in scope order (`Partition` -> `Branch`
+-> `State` -> `OrderingKey`) with unique names within each scope, so a column of one scope may share
+its name with a column of another; unparametrized nodes carry no `Partition` or `Branch` columns.
+Only a reorderer's `pending` table carries `OrderingKey` columns: the fields of the key each held
+row is ordered by, in the key schema's order.
 
 `StateInspectionPage` answers `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and `SHOW WASM PROCESSOR ...
 STATE`. It contains complete counts, unit count, ordered unit entries and an optional continuation.

@@ -54,10 +54,18 @@ pub(super) enum CommandPausePoint {
     Admission(ClusterNodeName),
     ClientInspectionAdmission(DomainName),
     RuntimeInstallation(ClusterNodeName),
+    /// A node's build of the registry view of an admitted revision, after it built one domain and
+    /// before it builds the next or publishes the view.
+    RegistryViewBuild(ClusterNodeName),
     /// A command's confirmation that every live HTTPS listener installed its runtime revision.
     HttpsListenerConfirmation(ClusterNodeName),
     BackgroundReconciliation(ClusterNodeName),
     DomainTeardown(DomainName),
+    /// The teardown of the next rebuild of a domain that one node begins.
+    NodeDomainTeardown {
+        node: ClusterNodeName,
+        domain: DomainName,
+    },
     InitialClusterParameters(ClusterNodeName),
     ForcedRecoveryMissingSchedule(ClusterNodeName),
     RuntimePreparation(ClusterNodeName),
@@ -108,6 +116,12 @@ pub(super) enum CommandPausePoint {
     MaterializedRowRelease(DomainNodeRef),
     MaterializedRowTake(DomainNodeRef),
     MaterializedCheckpointSeal(DomainNodeRef),
+    /// A participant holding a coordinator's request for the hold of a planned move, before it
+    /// judges whether that coordinator leads.
+    PlannedMoveHoldRequest {
+        domain: DomainName,
+        participant: ClusterNodeName,
+    },
     OwnershipHandoffCommit(DomainName),
     OwnershipHandoffActivation(DomainName),
     OwnershipHandoffRelease(DomainName),

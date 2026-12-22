@@ -305,6 +305,7 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
         domain: &domain,
         template: &template,
         domain_clock: &domain_clock,
+        held_rows: &continuing_held_rows(),
     };
     let input = batch_for(&runtime, &domain, &beta);
     let dispatched = dispatch_processor_node_input_beside_builds(
@@ -927,6 +928,7 @@ mod shuttle_checks {
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
+                    held_rows: &continuing_held_rows(),
                 };
                 let input = batch_for(&runtime, &domain, &beta);
                 let dispatched = dispatch_processor_node_input_beside_builds(

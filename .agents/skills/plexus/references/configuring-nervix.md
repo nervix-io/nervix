@@ -210,7 +210,7 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Accept typed batches an application publishes and apply the initial parametrization | `CLIENT PRODUCER INGESTOR ... FROM SCHEMA` |
 | Filter, transform, or fan out records without changing branch identity | `JUNCTION` |
 | Suppress repeated keys for a time bound, and no longer than their branch lives | `DEDUPLICATOR` with `DEDUPLICATE ON SCHEMA <schema>` and a key construction |
-| Order records by expressions within a time bound | `REORDERER` |
+| Order records by a named key within a time bound | `REORDERER` with `BY SCHEMA <schema>` and a key construction |
 | Produce width/step aggregates | `WINDOW PROCESSOR` |
 | Run an ONNX model | `INFERENCER`; read `Runtime Nodes` → `Execution` for when the model runs and how a `BATCH` model takes its batch from `COLLECT FOR` |
 | Carry ONNX state between rows of each branch | `INFERENCER` with `STATE SCHEMA`, `INITIALIZE` and `SAVE`; read `Runtime Nodes` → `Carried state` for the schema, initialization, port binding and reset contract |
@@ -298,7 +298,8 @@ connection, retry and deadline limits.
   binds a text field with `ENCODE field AS ISO8601`, or an integer or float field (AVRO `long` or
   `double`, never `int` or `float`) with `NANOS`, `MICROS`, `MILLIS` or `SECONDS`, the last three
   with an optional `ROUND`, `CEIL` or `FLOOR`. A JAQ or protobuf codec sees a `DURATION` as ISO 8601
-  text.
+  text. No wire type binds a `DECIMAL` yet: a codec whose internal schema holds one, alone or as a
+  list element, is refused, and a decimal travels only as a client endpoint's Arrow column.
 - AVRO arrays declare their item type, `array<item>`, nested exactly as deep as the internal
   `ARRAY`/`VEC` layers, and the item binds the innermost element as a scalar field would. JSON and
   CBOR arrays stay bare; a `DATETIME` element in any format, a `BYTES` element carried as text and

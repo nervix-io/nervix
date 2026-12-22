@@ -60,19 +60,23 @@ pub(in crate::application) fn rule_list(rules: &[PlacementName]) -> String {
 }
 
 impl SessionServiceImpl {
-    /// `domain`'s committed schedule judged against its node rules, by the committed records of
-    /// the live nodes this node observes. `None` for a domain with no schedule, no graph or no
-    /// node rule. It reads no cluster parameter, so a node that still initializes reports it.
+    /// `domain`'s committed schedule judged against the node rules of its own committed Models, by
+    /// the committed records of the live nodes this node observes. `None` for a domain with no
+    /// schedule or no node rule. It reads no cluster parameter, so a node that still initializes
+    /// reports it.
     pub(in crate::application) async fn node_rule_judgement(
         &self,
         domain: &DomainName,
     ) -> Option<Result<NodeRuleJudgement, Report<RegistryError>>> {
-        let graph = self.inner.registry.active_graph(domain)?;
+        let inputs = self.inner.consensus.domain_planning_inputs(domain).await;
+        let scheduled = inputs.scheduled()?;
+        let graph = match self.committed_graph(&scheduled.schedule) {
+            Ok(graph) => graph,
+            Err(error) => return Some(Err(error)),
+        };
         if !graph.has_node_rules() {
             return None;
         }
-        let inputs = self.inner.consensus.domain_planning_inputs(domain).await;
-        let scheduled = inputs.scheduled()?;
         let (records, candidates) = self.capture_node_rule_inputs(&inputs).await;
         let activity = match inputs.state() {
             Some(state) => crate::registry::ScheduleActivity::of(&state.status),
@@ -88,6 +92,7 @@ impl SessionServiceImpl {
         domain: &DomainName,
         describe: &DescribePlacement,
     ) -> CommandResult {
+        let view = self.read_view().await;
         let not_found =
             || command_error(format!("placement '{}' not found", describe.name.as_str()));
         let judgement = match self.node_rule_judgement(domain).await {
@@ -103,20 +108,12 @@ impl SessionServiceImpl {
         };
         let rule = &judgement.plans()[index];
         let mut lines = vec![format!("placement: {}", rule.name.as_str())];
-        match self
-            .inner
-            .registry
-            .get::<CreatePlacement>(domain, &describe.name)
-        {
-            Ok(Some(placement)) => {
-                match placement.to_canonical_plexus() {
-                    Ok(form) => lines.push(format!("form: {form}")),
-                    Err(error) => return command_error(format!("{error:#}")),
-                }
-                super::describe_output::append_entity_label_lines(&mut lines, &placement.labels);
+        if let Some(placement) = view.get::<CreatePlacement>(domain, &describe.name) {
+            match placement.to_canonical_plexus() {
+                Ok(form) => lines.push(format!("form: {form}")),
+                Err(error) => return command_error(format!("{error:#}")),
             }
-            Ok(None) => {}
-            Err(error) => return command_error(format!("{error:#}")),
+            super::describe_output::append_entity_label_lines(&mut lines, &placement.labels);
         }
         let schedule = self.inner.consensus.current_schedule().await;
         lines.extend(describe_node_rule_lines(
@@ -159,10 +156,14 @@ impl SessionServiceImpl {
     }
 
     /// The breaking units of every scheduled domain. A domain whose rules cannot be judged is left
-    /// without annotations, and the failure is logged.
+    /// without annotations, and the failure is logged. A node that has not installed an admitted
+    /// revision yet judges no graph and annotates nothing.
     pub(in crate::application) async fn node_rule_annotations(&self) -> NodeRuleAnnotations {
-        let schedule = self.inner.consensus.current_schedule().await;
         let mut annotations = NodeRuleAnnotations::default();
+        if self.inner.runtime_admission.registry_view().is_none() {
+            return annotations;
+        }
+        let schedule = self.inner.consensus.current_schedule().await;
         for domain in schedule.domains.keys() {
             nervix_primitives::task::consume_budget().await;
             let Some(judged) = self.node_rule_judgement(domain).await else {
@@ -446,11 +447,15 @@ pub(in crate::application) struct NodeRuleObservation {
 impl SessionServiceImpl {
     /// Exports the placement gauges of every domain with node rules, from this node's applied
     /// state and observed liveness, and, on the leader, logs each unit that begins or stops
-    /// breaking a node rule.
+    /// breaking a node rule. A node that has not installed an admitted revision yet judges no
+    /// graph and observes nothing.
     pub(in crate::application) async fn observe_node_rule_units(
         &self,
         observation: &mut NodeRuleObservation,
     ) {
+        if self.inner.runtime_admission.registry_view().is_none() {
+            return;
+        }
         let schedule = self.inner.consensus.current_schedule().await;
         let leads = self.inner.consensus.current_leader().await.as_ref()
             == Some(self.inner.consensus.local_node_id());

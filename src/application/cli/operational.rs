@@ -27,8 +27,6 @@ pub struct OperationalArgs {
     pub control_plane_resource_replication_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = HealthProbeInterval::NAME, env = "NERVIX_CONTROL_PLANE_HEALTH_PROBE_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.health_probe_interval()).to_string(), HealthProbeInterval::DERIVATION))]
     pub control_plane_health_probe_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = LeadershipSyncRetry::NAME, env = "NERVIX_CONTROL_PLANE_LEADERSHIP_SYNC_RETRY", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.leadership_sync_retry()).to_string(), LeadershipSyncRetry::DERIVATION))]
-    pub control_plane_leadership_sync_retry: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RuntimeStateRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RUNTIME_STATE_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.runtime_state_retry_interval()).to_string(), RuntimeStateRetryInterval::DERIVATION))]
     pub control_plane_runtime_state_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = RestoreStagingMemoryRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_STAGING_MEMORY_RETRY_INTERVAL", help = format!("Retry a restore staging round that bulk memory had no room for, while one is owed; {}", capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_staging_memory_retry_interval()).to_string(), RestoreStagingMemoryRetryInterval::DERIVATION)))]
@@ -49,10 +47,6 @@ pub struct OperationalArgs {
     pub control_plane_model_inspection_timeout: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = LeaderKafkaPartitionWatchInterval::NAME, env = "NERVIX_CONTROL_PLANE_KAFKA_PARTITION_WATCH_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.kafka_partition_watch_interval()).to_string(), LeaderKafkaPartitionWatchInterval::DERIVATION))]
     pub control_plane_kafka_partition_watch_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = InterconnectTlsReloadInterval::NAME, env = "NERVIX_INTERCONNECT_TLS_RELOAD_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.tls_reload_interval()).to_string(), InterconnectTlsReloadInterval::DERIVATION))]
-    pub control_plane_tls_reload_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = StorageKeysReloadInterval::NAME, env = "NERVIX_STORAGE_KEYS_RELOAD_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.storage_keys_reload_interval()).to_string(), StorageKeysReloadInterval::DERIVATION))]
-    pub storage_keys_reload_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::BYTES, long = StorageKeysMaxDocumentBytes::NAME, env = "NERVIX_STORAGE_KEYS_MAX_DOCUMENT_BYTES", help = capability_help(HumanBytes(ubyte::ByteUnit::Byte(NodeOperationalCapabilities::default().control_plane.storage_keys_max_document_bytes().get())).to_string(), StorageKeysMaxDocumentBytes::DERIVATION))]
     pub storage_keys_max_document_bytes: Option<HumanBytes>,
     #[arg(value_name = super::value_kind::COUNT, long = StorageKeysMaxEntries::NAME, env = "NERVIX_STORAGE_KEYS_MAX_ENTRIES", help = capability_help(NodeOperationalCapabilities::default().control_plane.storage_keys_max_entries().to_string(), StorageKeysMaxEntries::DERIVATION))]
@@ -131,9 +125,6 @@ impl OperationalArgs {
                 health_probe_interval: self
                     .control_plane_health_probe_interval
                     .map(|value| value.0),
-                leadership_sync_retry: self
-                    .control_plane_leadership_sync_retry
-                    .map(|value| value.0),
                 runtime_state_retry_interval: self
                     .control_plane_runtime_state_retry_interval
                     .map(|value| value.0),
@@ -161,10 +152,6 @@ impl OperationalArgs {
                     .map(|value| value.0),
                 kafka_partition_watch_interval: self
                     .control_plane_kafka_partition_watch_interval
-                    .map(|value| value.0),
-                tls_reload_interval: self.control_plane_tls_reload_interval.map(|value| value.0),
-                storage_keys_reload_interval: self
-                    .storage_keys_reload_interval
                     .map(|value| value.0),
                 storage_keys_max_document_bytes: positive_bytes::<StorageKeysMaxDocumentBytes>(
                     self.storage_keys_max_document_bytes,
@@ -214,9 +201,6 @@ impl OperationalArgs {
             control_plane_health_probe_interval: Some(HumanDuration(
                 settings.control_plane.health_probe_interval(),
             )),
-            control_plane_leadership_sync_retry: Some(HumanDuration(
-                settings.control_plane.leadership_sync_retry(),
-            )),
             control_plane_runtime_state_retry_interval: Some(HumanDuration(
                 settings.control_plane.runtime_state_retry_interval(),
             )),
@@ -250,12 +234,6 @@ impl OperationalArgs {
             )),
             control_plane_kafka_partition_watch_interval: Some(HumanDuration(
                 settings.control_plane.kafka_partition_watch_interval(),
-            )),
-            control_plane_tls_reload_interval: Some(HumanDuration(
-                settings.control_plane.tls_reload_interval(),
-            )),
-            storage_keys_reload_interval: Some(HumanDuration(
-                settings.control_plane.storage_keys_reload_interval(),
             )),
             storage_keys_max_document_bytes: Some(HumanBytes(ubyte::ByteUnit::Byte(
                 settings
@@ -313,10 +291,6 @@ impl OperationalArgs {
             self.control_plane_health_probe_interval,
         );
         command_line.optional(
-            LeadershipSyncRetry::NAME,
-            self.control_plane_leadership_sync_retry,
-        );
-        command_line.optional(
             RuntimeStateRetryInterval::NAME,
             self.control_plane_runtime_state_retry_interval,
         );
@@ -355,14 +329,6 @@ impl OperationalArgs {
         command_line.optional(
             LeaderKafkaPartitionWatchInterval::NAME,
             self.control_plane_kafka_partition_watch_interval,
-        );
-        command_line.optional(
-            InterconnectTlsReloadInterval::NAME,
-            self.control_plane_tls_reload_interval,
-        );
-        command_line.optional(
-            StorageKeysReloadInterval::NAME,
-            self.storage_keys_reload_interval,
         );
         command_line.optional(
             StorageKeysMaxDocumentBytes::NAME,

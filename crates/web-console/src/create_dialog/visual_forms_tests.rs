@@ -16,15 +16,14 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{ChoiceTarget, ChoiceValue};
 use nervix_models::{
     DomainName, FieldName, HttpIngestorEntity, KafkaIngestorEntity, ModelKind, ModelName,
-    MqttIngestorEntity, NatsIngestorEntity, NodeRef, ParseAsType, PrometheusIngestorEntity,
+    MqttIngestorEntity, NatsIngestorEntity, NodeRef, PrometheusIngestorEntity,
     PulsarIngestorEntity, RabbitMqIngestorEntity, RedisIngestorEntity, RequestedResourceVersion,
-    ResourceName, SqsIngestorEntity, SyslogIngestorEntity, WebsocketsIngestorEntity,
+    ResourceName, ScalarKind, SqsIngestorEntity, SyslogIngestorEntity, WebsocketsIngestorEntity,
     ZeroMqIngestorEntity,
 };
 
 use super::{
     ChoiceControl, CreateDialog, CreateDialogProps, CreateDispatch, CreateKind, CreateSignals,
-    ProcessorFamily,
     client_draft::{ClientConfigDraft, ClientTransport},
     codec_draft::{CodecFormatDraft, CodecFormatKind},
     open_form_controls,
@@ -106,9 +105,9 @@ fn hash_map_and_roto_udf_forms_render_current_model_controls() {
                 name: "value".to_string(),
                 ..UdfArgumentDraft::default()
             };
-            argument.ty.scalar = Some(ParseAsType::I64);
+            argument.ty.scalar = Some(ScalarKind::I64);
             draft.arguments.push(argument);
-            draft.returns.scalar = Some(ParseAsType::I64);
+            draft.returns.scalar = Some(ScalarKind::I64);
             draft.code = "fn reflect(value: I64Column) -> I64Column { value }".to_string();
         });
         let udf = render();
@@ -1785,10 +1784,11 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
                 kind: CreateKind::Model(ModelKind::Reorderer),
                 prerequisite: "Choose the reorderer’s parametrization before its input relays",
                 unnamed: "Choose the reorderer’s parametrizer before its input relays",
-                heading: "Ordered BY expressions",
+                heading: "Ordered BY assignments",
                 parametrization_label: "Reorderer parametrization",
                 statement: "CREATE REORDERER keyed_orders",
-                keys: "BY input.id, lower(input.note)\n  MAX TIME 10m\n  PARAMETRIZED BY by_tenant",
+                keys: "BY SCHEMA order_key\n  SET id = input.id,\n      note = \
+                       lower(input.note)\n  MAX TIME 10m\n  PARAMETRIZED BY by_tenant",
             },
         ];
         for form in forms {
@@ -1874,27 +1874,20 @@ fn deduplicator_and_reorderer_forms_edit_ordered_keys_after_their_node_branch() 
             assert!(rendered.contains(form.heading));
             assert!(rendered.contains(form.parametrization_label));
 
-            let named = family == ProcessorFamily::Deduplicator;
-            let id_expression = if named { "id = input.id" } else { "input.id" };
-            if named {
-                assert!(rendered.contains("create-processor-key-schema"));
-                select_choice(
-                    signals,
-                    ChoiceControl::DeduplicatorKeySchema,
-                    ChoiceValue::Model(node(ModelKind::Schema, "order_key")),
-                );
-            }
+            let id_expression = "id = input.id";
+            assert!(rendered.contains("create-processor-key-schema"));
+            assert!(
+                open_form_controls(signals, form.kind).contains(&ChoiceControl::ProcessorKeySchema)
+            );
+            select_choice(
+                signals,
+                ChoiceControl::ProcessorKeySchema,
+                ChoiceValue::Model(node(ModelKind::Schema, "order_key")),
+            );
             draft.update(|state| {
                 state.name = "keyed_orders".to_string();
                 let keyed = state.keyed_mut().assured("a keyed form holds its keys");
-                keyed.expressions = vec![
-                    if named {
-                        "note = lower(input.note)"
-                    } else {
-                        "lower(input.note)"
-                    }
-                    .into(),
-                ];
+                keyed.expressions = vec!["note = lower(input.note)".into()];
                 keyed.add();
                 *keyed
                     .active_expression_mut()

@@ -38,7 +38,7 @@ impl RuntimeStateStore {
     pub(in crate::runtime) async fn publish_checkpoint_artifact(
         &self,
         placement: &RuntimeStatePlacement,
-        revision: u64,
+        revision: nervix_models::CheckpointRevision,
         artifact: Arc<crate::runtime::StagedArtifact>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let writer = self.checkpoint_stream_writer();
@@ -55,12 +55,14 @@ impl RuntimeStateStore {
         // rather than losing the checkpoint.
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
-                let file = std::fs::File::open(artifact.path())
+                let file = artifact
+                    .open_at(0)
                     .change_context(RuntimePersistenceError::RestoreRead)?;
                 writer.publish_checkpoint_stream(
                     &placement,
                     CheckpointMetadata {
-                        lsm: revision,
+                        lineage: revision.lineage,
+                        lsm: revision.lsm,
                         length: artifact.length(),
                         digest: artifact.digest(),
                     },
@@ -115,7 +117,10 @@ impl CheckpointStreamWriter {
             }
             let placement_key = namespace.key(placement)?;
             let current = writer.selected(&writer.db.snapshot(), &placement_key)?;
-            if current.lsm.is_some_and(|revision| revision >= metadata.lsm) {
+            if current
+                .revision
+                .is_some_and(|revision| revision >= metadata.revision())
+            {
                 return Ok(());
             }
             let prefix = chunk_prefix(&placement_key, &metadata);
@@ -160,7 +165,7 @@ impl CheckpointStreamWriter {
             writer.select_header(
                 &placement_key,
                 current,
-                metadata.lsm,
+                metadata.revision(),
                 StoredCheckpoint::Segmented(metadata).encode()?,
                 Some(metadata),
             )?;
@@ -184,6 +189,7 @@ pub(super) mod tests {
 
     fn metadata(revision: u64, bytes: &[u8]) -> CheckpointMetadata {
         CheckpointMetadata {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: revision,
             length: u64::try_from(bytes.len()).verified("fixture fits"),
             digest: *blake3::hash(bytes).as_bytes(),
@@ -203,6 +209,7 @@ pub(super) mod tests {
         )
         .assured("store opens");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("orders").assured("domain parses"),
             kind: nervix_models::ModelKind::Relay,
             identifier: nervix_models::ModelName::parse("state").assured("relay parses"),

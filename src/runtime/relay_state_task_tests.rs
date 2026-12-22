@@ -20,7 +20,9 @@ use nervix_interconnect::{
     PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, ReleasedKey,
     RemoteOperationFailure, RuntimeState,
 };
-use nervix_models::{ModelKind, ModelName, NodeRef, ParseAsType, SchemaFingerprint, Timestamp};
+use nervix_models::{
+    ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType, SchemaFingerprint, Timestamp,
+};
 use nervix_primitives::{
     task::spawn,
     time::{sleep, timeout},
@@ -60,6 +62,7 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
     let schema = test_schema(&[("value", ParseAsType::I64)]);
     let mut assignment = runtime.replicated_materialized_stream_state(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),
@@ -119,8 +122,11 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
         .await
         .expect("materialized batch should queue");
     // No unit of the previous count answers in this runtime, so the batch waits for the catalog
-    // of the rows they hold, holding its work.
-    let counters = runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Relay, &relay));
+    // of the rows they hold, holding its work. It is the work of this unit, whose move waits for it.
+    let counters = runtime.unit_quiesce_counters(
+        &domain,
+        NodeUnitRef::new(NodeRef::new(ModelKind::Relay, &relay), unit),
+    );
     timeout(Duration::from_secs(30), async {
         while counters.outstanding_work() == 0 {
             sleep(Duration::from_millis(10)).await;
@@ -230,6 +236,7 @@ async fn prepare_holder(runtime: &Runtime, sibling_value: Option<i64>) -> Prepar
     let schema = test_schema(&[("value", ParseAsType::I64)]);
     let mut assignment = runtime.replicated_materialized_stream_state(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),
@@ -459,6 +466,7 @@ async fn a_materialized_unit_deletes_the_row_of_the_branch_its_partition_removes
     let schema = test_schema(&[("value", ParseAsType::I64)]);
     let mut assignment = runtime.replicated_materialized_stream_state(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),
@@ -558,6 +566,7 @@ fn shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed()
                 let schema = test_schema(&[("value", ParseAsType::I64)]);
                 let mut assignment = runtime.replicated_materialized_stream_state(
                     RuntimeStatePlacement {
+                        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                         domain: domain.clone(),
                         state: RuntimeState::MaterializedRelay {
                             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -639,6 +648,7 @@ async fn a_materialized_relay_keeps_its_rows_while_its_partition_table_cannot_be
     let schema = test_schema(&[("value", ParseAsType::I64)]);
     let mut assignment = runtime.replicated_materialized_stream_state(
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),
