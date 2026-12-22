@@ -16,7 +16,7 @@
 
 use leptos::prelude::*;
 use nervix_models::{
-    AvroType, CborType, JsonType, ParametrizerPartitionsKind, ParseAsType, WireSchemaStrictness,
+    AvroType, CborType, JsonType, ParametrizerPartitionsKind, ScalarKind, WireSchemaStrictness,
 };
 use strum::IntoEnumIterator as _;
 
@@ -112,26 +112,66 @@ fn SchemaFieldEditor(signals: CreateSignals, index: usize) -> impl IntoView {
                 <legend>"Scalar type"</legend>
                 <div class="create-type-options">
                     <For
-                        each=move || { ParseAsType::scalar_variants().to_vec() }
-                        key=|ty| ty.to_string()
-                        children=move |ty| {
-                            let label = ty.to_string();
-                            let selected = ty.clone();
+                        each=move || { ScalarKind::ALL.to_vec() }
+                        key=|kind| kind.to_string()
+                        children=move |kind| {
+                            let label = kind.to_string();
                             view! {
                                 <button type="button" data-type=label.clone()
                                     class:active=move || {
                                         let drafts = signals.structured.get();
-                                        drafts.schema.fields.get(index).is_some_and(|field| field.ty.scalar.as_ref() == Some(&selected))
+                                        drafts.schema.fields.get(index).is_some_and(|field| field.ty.scalar == Some(kind))
                                     }
                                     disabled=move || signals.progress.get().is_pending()
                                     on:click=move |_| {
-                                        signals.structured.update(|drafts| drafts.schema.set_field_scalar(index, ty.clone()));
+                                        signals.structured.update(|drafts| drafts.schema.set_field_scalar(index, kind));
                                         signals.edit();
                                     }>{label.clone()}</button>
                             }
                         }
                     />
                 </div>
+                <Show when=move || {
+                    let drafts = signals.structured.get();
+                    drafts.schema.fields.get(index).is_some_and(|field| field.ty.scalar == Some(ScalarKind::Decimal))
+                } fallback=|| ()>
+                    <div class="create-field-row create-decimal-digits">
+                        <label class="create-field">
+                            <span>"Precision"</span>
+                            <input class="create-decimal-precision" type="number" min="1" max="76"
+                                prop:value=move || {
+                                    let drafts = signals.structured.get();
+                                    match drafts.schema.fields.get(index) {
+                                        Some(field) => field.ty.decimal.precision.clone(),
+                                        None => String::new(),
+                                    }
+                                }
+                                disabled=move || signals.progress.get().is_pending()
+                                on:input=move |event| {
+                                    let value = event_target_value(&event);
+                                    signals.structured.update(|drafts| drafts.schema.set_decimal_precision(index, value));
+                                    signals.edit();
+                                } />
+                        </label>
+                        <label class="create-field">
+                            <span>"Scale"</span>
+                            <input class="create-decimal-scale" type="number" min="0" max="76"
+                                prop:value=move || {
+                                    let drafts = signals.structured.get();
+                                    match drafts.schema.fields.get(index) {
+                                        Some(field) => field.ty.decimal.scale.clone(),
+                                        None => String::new(),
+                                    }
+                                }
+                                disabled=move || signals.progress.get().is_pending()
+                                on:input=move |event| {
+                                    let value = event_target_value(&event);
+                                    signals.structured.update(|drafts| drafts.schema.set_decimal_scale(index, value));
+                                    signals.edit();
+                                } />
+                        </label>
+                    </div>
+                </Show>
             </fieldset>
             <div class="create-type-layers">
                 <span>"Collection layers · inner to outer"</span>

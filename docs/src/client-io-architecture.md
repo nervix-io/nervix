@@ -315,8 +315,10 @@ admission to make a mismatched stream fit.
 
 The output is likewise one canonical stream of the announced output schema. The client checks its
 row count against the delivery's member count. DATETIME uses the existing Unix-nanosecond Arrow
-representation and DURATION its signed-nanosecond `Duration(Nanosecond)` representation; strings,
-bytes and lists retain their exact representations and typed nulls.
+representation and DURATION its signed-nanosecond `Duration(Nanosecond)` representation. A DECIMAL
+of up to 38 digits uses `Decimal128` and one of more `Decimal256`, under its field's exact precision
+and scale; a value with more digits than that precision is `invalid data`, refused before any row of
+its batch is read. Strings, bytes and lists retain their exact representations and typed nulls.
 Read the [schema mapping](./schemas-and-codecs.md) and
 [manual rules P-3 and E-3](./client-implementation-manual.md#producers) before writing IPC with
 another language's Arrow tools. The generic wire crate carries opaque IPC bytes and does not
