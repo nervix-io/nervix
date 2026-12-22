@@ -43,6 +43,7 @@ Usage:
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-endpoint --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run kept-connections --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run mixed-instability --image IMAGE [--seed N] [--duration 30m] [--policy POLICY]
       [--coverage LIST] [--plan FILE] [--max-memory-bytes N] [--max-recovery-backlog N] [--max-pending N]
   just chaos replay RUN_DIRECTORY [--artifacts DIR] [--run-id ID] [--timeout SECONDS]
@@ -228,6 +229,11 @@ paused-endpoint  Posts to an HTTP endpoint that keeps its records during a pause
                  while statements pause and rebuild its domain thirty times, judged strictly: every
                  post answered, none with 404 or 503, and every record answered 202 delivered
                  exactly once (one-node, three-node by default)
+kept-connections  WebSocket clients that send frames through every node while thirty statements pause
+                 and rebuild their domain or drop some of the ingestors that answer them, judged
+                 strictly: every connection open until its client closes it, every upgrade accepted,
+                 every frame answered as completed, and every record delivered exactly once and in
+                 order (one-node, three-node by default)
 EOF
 }
 
@@ -276,7 +282,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | relocated-chain | paused-endpoint | acknowledgements | inferencer-errors)
+            stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | observed-handoff | relocated-chain | paused-endpoint | kept-connections | acknowledgements | inferencer-errors)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)

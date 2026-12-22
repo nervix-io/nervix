@@ -92,7 +92,9 @@ Bolero obligation, and none of those discharges a suite.
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
 | `continuous-load.sh`, `observe-nodes.sh`, `observe-clock.sh` | The paced producer, the listener observer and the domain-clock observer, each running inside a container |
 | `connector-metrics.sh`, `connector_metrics.py` | The held input boundary and maintained-parser evidence checks for fresh connector counters and progress after an owner crash |
-| `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client and the [paused-endpoint](#paused-endpoint) scenario's posts, which run inside the pinned Python image and write their ledgers to their logs |
+| `endpoint-client.py` | The [endpoints](#endpoints) scenario's HTTP and WebSocket client, the [paused-endpoint](#paused-endpoint) scenario's posts and the [kept-connections](#kept-connections) scenario's connections, which run inside the pinned Python image and write their ledgers to their logs |
+| `endpoint-statements.sh` | What the [paused-endpoint](#paused-endpoint) and [kept-connections](#kept-connections) scenarios share: the client's ledger and its end, one statement at a time with its record, the restarts of an ingestor in the node logs and the output at rest |
+| `kept-connections-frames.jq` | What became of every connection and frame of the [kept-connections](#kept-connections) scenario's client |
 | `binding_client.py`, `binding_evidence.py`, `binding-scenario.sh`, `binding-image.sh`, `install_binding.py` | The binding endpoint scenario's Python-package producer/consumer, its exact effect and settlement verdict, fault coordination, source/wheel identity checks and offline image preparation |
 | `docker-event-recording.sh` | The run's live Docker event recording and its marker windows |
 | `output-boundary.sh`, `consumer-group.sh`, `startup-status.sh`, `image-package-check.sh`, `image-identity.sh`, `tool-images.sh`, `select-subnet.sh`, `require-jq.sh` | Kafka end-offset observations and the output boundary, the ingestor consumer group's members and the nodes that run them, startup status publication, the image-package check, image identity rules, the tool image pins, network selection and the jq requirement |
@@ -174,7 +176,7 @@ digest:
 | Apache Kafka | 3.9.1 | Multi-architecture index digest | The broker, and topic and consumer-group administration |
 | kcat | 1.7.1 | Its single linux/amd64 manifest, the only one published | The continuous loads, the baseline producer and the topic readers |
 | Alpine | 3.22.6 | Multi-architecture index digest | Listener, readiness and metrics probes, the listener observer, link probes and Docker event markers |
-| Python | 3.13.18 on Alpine 3.24 | Multi-architecture index digest | The [endpoints](#endpoints) scenario's HTTP and WebSocket client and the three-node [leader crash](#crash-scenarios)'s TLS probe, which use only the standard library |
+| Python | 3.13.18 on Alpine 3.24 | Multi-architecture index digest | The clients of the [endpoints](#endpoints), [paused-endpoint](#paused-endpoint) and [kept-connections](#kept-connections) scenarios and the three-node [leader crash](#crash-scenarios)'s TLS probe, which use only the standard library |
 | PostgreSQL | 17.11 on Alpine 3.24 | Multi-architecture index digest | The [lifetimes](#lifetimes) scenario's database for its pooled table emitters, with its data on a tmpfs |
 | Pumba | 1.2.1 | Multi-architecture index digest | Every process and network fault |
 | Pumba nettools | The helper published with Pumba 1.2.1 | Multi-architecture index digest | `tc` and `iptables` inside a node's network namespace |
@@ -341,6 +343,7 @@ half of the range. The manifest records the subnet, the dynamic range and the no
 | `load`, `state-load`, `paced-load`, `life-load` | kcat | The continuous loads |
 | `endpoint-binding` | Prepared Python binding image | The [binding endpoints](#binding-endpoints) scenario's package client |
 | `endpoint-load`, `endpoint-websocket` | Python | The [endpoints](#endpoints) scenario's HTTP and WebSocket clients |
+| `paused-endpoint-load`, `kept-connections-load` | Python | The clients of the [paused-endpoint](#paused-endpoint) and [kept-connections](#kept-connections) scenarios |
 | `tls-probe` | Python | The three-node [leader crash](#crash-scenarios)'s disposable TLS probes of the web console's HTTPS listeners |
 | `postgres` | PostgreSQL | The [lifetimes](#lifetimes) scenario's database, with its data on a tmpfs |
 | `observer` | Alpine | The independent listener observer |
@@ -467,7 +470,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `relocated-chain`, `observed-handoff` and `paused-endpoint` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `relocated-chain`, `observed-handoff`, `paused-endpoint` and `kept-connections` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -504,6 +507,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
+| `just test-chaos-kept-connections` | The option rules of [kept-connections](#kept-connections), its record generator, its statements, its client against a stub endpoint that refuses an upgrade, answers a frame as failed, sends a ping and closes connections in every way the client tells apart, what it reads from the client's ledger, when a run exercised its statements, and its verdict on connections that lasted, closed connections, a refused upgrade, an untrue answer, a frame that failed, one without an answer, a lost, repeated and overtaking record and a refused statement |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
 | `just coverage-chaos-baseline IMAGE [NODES] [TIMEOUT] [RUN_ID]` | The complete baseline controller under kcov against a prebuilt image; use a fresh run ID for each collection |
@@ -1015,6 +1019,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
+| `kept-connections` | 1 or 3 | None; thirty statements, one at a time, that pause and rebuild the domain of two WebSocket endpoints or drop one of the ingestors that answer them | 1 s, and WebSocket frames at up to 60 a second through each node, each sent once | 180, 1,200 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
 can be observed:
@@ -4100,6 +4105,101 @@ option rules, the record generator, the statement, the client's posts mode again
 the answers by status, when a run exercised the pause, the count of restarts and the verdict, without
 Docker.
 
+### Kept Connections
+
+```bash
+just chaos run kept-connections --image nervix:al2023
+just chaos run kept-connections --image nervix:al2023 --nodes 1
+just chaos run kept-connections --image <image of the base revision> --nodes 3 \
+    --expect-failure connection-closed,failed-but-delivered
+```
+
+This is the chaos reproduction of [Graceful Lifecycle: Keep a WebSocket endpoint's connections
+through a statement that pauses and rebuilds its domain](https://app.clickup.com/t/1k5v1m7943w). A
+WebSocket client must not notice that a statement rebuilds the ingestor it sends to, nor that one of
+several ingestors reading its endpoint is dropped. Its connection must stay open, every frame must be
+taken once and in order, and no answer may say that a delivered record failed.
+
+**The graph.** `fixtures/kept-connections.plexus` runs in its own domain, `chaos_kept`, with two
+`WEBSOCKETS ENDPOINT`s on one host. The ingestor of `/answered` runs in `MODE ACK` with `ON QUIESCE
+BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME` and answers a frame once its record has reached the
+output. The one of `/streamed` runs in `MODE NO ACK` with `RESPOND IMMEDIATE` and answers nothing.
+Both write into a relay parametrized by branch, with two partitions, and an emitter in `MODE ACK
+SEQUENTIAL` delivers every record to `chaos_kept_output`, so the output keeps the order of each
+branch. Six more ingestors read `/answered`, `chaos_kept_extra_1` to `chaos_kept_extra_6`. Each takes
+and answers every frame too, and writes its copy into a relay nothing reads. Endpoint ingestors serve
+on every node.
+
+**The client.** `endpoint-client.py connections` runs in the pinned Python image, with three workers
+for every node. Each sends at most one record every 50 ms and none twice, on the branches `alpha` and
+`beta` in turn:
+
+- The `answered` worker keeps one connection to `/answered` and waits for the answer to each frame.
+- The `streamed` worker keeps one connection to `/streamed` and only sends.
+- The `reopened` worker opens a connection to `/answered` for every record, waits for its answer and
+  closes the connection.
+
+A worker whose connection the endpoint ended records that and opens another one. Every upgrade, every
+frame with its answer and every end of a connection is one line of the client's ledger. The endpoint
+reads the frames of a connection in order, so once it ends a connection that its client closed, it
+has read every frame sent on it.
+
+**The sequence.**
+
+1. The graph is installed and `START` follows. The client starts, and within 60 seconds each worker
+   must have ten frames taken.
+2. Thirty statements follow, one at a time through the packaged CLI, with a second between them. Most
+   are `ALTER PARAMETRIZER chaos_kept_branch SET MAX BRANCHES` with a value of its own, as in [Paused
+   Endpoint](#paused-endpoint): each must answer `quiesce level: DOMAIN_PAUSE`, and the rebuild stops
+   every endpoint ingestor on every node and starts it again once the domain resumes. Statements 5,
+   15 and 25 are a plain `DROP INGESTOR` of one extra ingestor. Statements 10, 20 and 30 drop one in
+   a transaction that also changes `MAX BRANCHES`, so the drop falls inside the pause.
+3. Three seconds after the last answer the client closes its connections and stops. The output must
+   then come to rest as in [Paused Endpoint](#paused-endpoint).
+4. Every node's log since the scenario began is kept, and the stops and starts of
+   `chaos_kept_answered_source` in it are counted.
+
+A run judges nothing unless it exercised the statements: every change of `MAX BRANCHES` that
+succeeded answered `DOMAIN_PAUSE`, frames of all three kinds of worker were in motion during every
+statement, every drop met a connection that was open before it, which its client went on with or the
+endpoint ended, and a node logged a stop of the endpoint's ingestor. A run without them fails as an
+injection failure.
+
+**The verdict.** `verify-kept-connections.jq` judges the client's ledger, as
+`kept-connections-frames.jq` summarizes it, every statement, the order of the output, and the [strict
+verdict](#the-strict-verdict) of the output over the records the endpoints took. Those are the
+records answered `completed`, and the ones sent to `/streamed` on a connection the client closed:
+
+| Symptom | When |
+| --- | --- |
+| `connection-closed` | The endpoint ended a connection before its client closed it |
+| `upgrade-refused` | A new connection was refused, although the pause buffer had room |
+| `failed-but-delivered` | A frame was answered as failed, although its record arrived |
+| `failed-frames` | A frame was answered as failed, and its record did not arrive |
+| `unanswered-frames` | A connection to `/answered` ended before the answer to its last frame |
+| `reordered-records` | A record arrived before an earlier one of the same connection and branch |
+| `statement-refused` | A statement failed |
+| `missing-records`, `duplicate-records`, `changed-records`, `unexpected-records` | A record the endpoints took did not arrive exactly once with its content, or a record nobody sent arrived |
+
+The record of a frame that failed, stayed without an answer or was sent on a connection that
+`/streamed` ended may or may not arrive. Its own symptom judges it, and if it arrives, it must arrive
+once and unchanged like every other record.
+
+**On the base revision.** A connection keeps the ingestor it opened with. Once a rebuild has stopped
+that ingestor, the connection's next frame is refused and the connection closes with 1013. An upgrade
+between the end of the pause and the start of the next ingestor is answered 503. After a plain `DROP
+INGESTOR`, the connections that were open before it are told `processing_failed` for every further
+frame, although the remaining ingestors take the frame and deliver its record. A frame that waits out
+a pause at an ingestor the statement drops inside that pause gets no answer at all, although the
+others deliver it, and its connection ends after a minute without a close. The window for the 503
+is short, so the red run expects only `connection-closed` and `failed-but-delivered`.
+
+**Evidence.** `kept-connections/` keeps the client's ledger, its summary in `frames.json`, each
+statement's answer and `statements.ndjson`, the restarts of the ingestor, the settle observations, the
+node logs, the accepted and delivered ledgers, `delivery.json` and `verdict.json`.
+`results/kept-connections-progress.json` summarizes them. `just test-chaos-kept-connections` checks
+the scenario without Docker.
+
 ### Burst Loads
 
 `burst-load.sh` produces a backlog: every line of a fixture as one Kafka message, with one kcat
@@ -4617,14 +4717,14 @@ shards:
 
 | Shard | Entries, with budgets in minutes |
 | ---: | --- |
-| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7 |
+| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7; `kept-connections-1` 12 |
 | 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12 |
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14 |
 | 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each |
 | 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12 |
-| 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20 |
+| 8 | `stateful-1` 20; `stateful-1-cluster-restart` 22; `stateful-3` 20; `stateful-3-owner-crash` 20; `kept-connections-3` 12 |
 | 9 | `stateful-3-owner-pause` 20; `stateful-3-owner-partition` 25; `stateful-3-cluster-restart` 22; `domain-time-3-voter-partition` 25 |
 | 10 | `backup-cycles-1` 10; `backup-cycles-3` 12; `restore-into-fresh-cluster` 12; `backup-under-owner-crash` 14; `restore-under-leader-crash` 12; `restore-under-owner-crash` 11; `restore-staging-volume` 11 |
 | 11 | `backup-under-leader-crash` 14; `backup-under-partition` 15; `rolling-restart-during-backup-stream` 20; `restore-under-leader-partition` 20; `restore-reclamation-under-owner-crash` 19 |
@@ -4673,6 +4773,14 @@ A few soak entries need explanation:
   They join soak shards 4 and 7, the lightest, with 12 minutes each. On a developer worker, runs
   against the image of the base revision took under six minutes, the verifier self-check included.
   The first runs on the CI worker against the image of the fix measure them again.
+- **`kept-connections-1` and `kept-connections-3`.** The chaos reproduction of [Graceful Lifecycle:
+  Keep a WebSocket endpoint's connections through a statement that pauses and rebuilds its
+  domain](https://app.clickup.com/t/1k5v1m7943w), on one node and on three, so a statement that cuts
+  a WebSocket connection or fails a delivered message cannot return unnoticed. They join soak shards
+  1 and 8, the lightest, with 12 minutes each. On a developer worker, runs against the image of the
+  base revision took 1 minute 57 seconds on one node and 3 minutes 2 seconds on three, without the
+  verifier self-check. The first runs on the CI worker against the image of the fix measure them
+  again.
 - **The repartition entries.** The [repartition](#repartition) runs join smoke shard 4 and soak
   shards 12, 13 and 15 to 18 with about two and a half times their duration.
   `repartition-holder-crash` first took 7 minutes 58 seconds on the CI worker, so it has 20

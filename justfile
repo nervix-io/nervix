@@ -6121,6 +6121,11 @@ test-chaos-observed-handoff:
 test-chaos-paused-endpoint:
     exec bash scripts/chaos/tests/paused-endpoint-self-test.sh
 
+# Run the kept-connections option checks, its record generator, its statements, its client's
+# connections mode and its verdict without the other external harness checks.
+test-chaos-kept-connections:
+    exec bash scripts/chaos/tests/kept-connections-self-test.sh
+
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:
     #!/usr/bin/env bash
