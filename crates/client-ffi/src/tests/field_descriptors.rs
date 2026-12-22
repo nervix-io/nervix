@@ -1,8 +1,9 @@
 //! Field descriptions through the binding's field descriptor ABI, as a host makes and reads them.
 //!
 //! A host describes a field one type level at a time with `nx_fields_add` and
-//! `nx_fields_element`, and reads one back with `nx_schema_field` and the level accessors as
-//! `nx_type` integers. Both directions are compared with the header's own `nx_type` values, written
+//! `nx_fields_element`, a `DECIMAL` level with `nx_fields_add_decimal` and
+//! `nx_fields_element_decimal`, and reads one back with `nx_schema_field` and the level accessors
+//! as `nx_type` integers, a decimal level's digits with `nx_schema_field_level_decimal`. Both directions are compared with the header's own `nx_type` values, written
 //! out here rather than taken from the binding's conversions, so a type the binding maps wrong in
 //! both directions still fails.
 //!
@@ -26,12 +27,13 @@ use std::{
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, Entropy};
-use nervix_models::{FieldName, ParseAsType, SchemaField};
+use nervix_models::{DecimalDigits, DecimalType, FieldName, ParseAsType, ScalarKind, SchemaField};
 
 use super::{ROWS, endpoints::HostFields, failure_kind, field, name, succeeded};
 use crate::{
-    FailureKind, FieldType, Schema, nx_fields_add, nx_fields_element, nx_fields_new,
-    nx_schema_field, nx_schema_field_count, nx_schema_field_level, nx_schema_field_levels,
+    FailureKind, FieldType, Schema, nx_fields_add, nx_fields_add_decimal, nx_fields_element,
+    nx_fields_element_decimal, nx_fields_new, nx_schema_field, nx_schema_field_count,
+    nx_schema_field_level, nx_schema_field_level_decimal, nx_schema_field_levels,
 };
 
 /// The header's `nx_type` of a FIXED_LIST level.
@@ -40,11 +42,14 @@ const FIXED_LIST: i32 = 15;
 /// The header's `nx_type` of a LIST level.
 const LIST: i32 = 16;
 
-/// The header's `nx_type` of a DURATION level, the last type it declares.
+/// The header's `nx_type` of a DURATION level.
 const DURATION: i32 = 17;
 
+/// The header's `nx_type` of a DECIMAL level, the last type it declares.
+const DECIMAL: i32 = 18;
+
 /// The first integer past the types the header declares.
-const PAST_LAST_TYPE: i32 = DURATION + 1;
+const PAST_LAST_TYPE: i32 = DECIMAL + 1;
 
 /// The most lists the header lets one field nest.
 const MAX_LISTS: usize = 32;
@@ -91,17 +96,27 @@ fn header_type(ty: &ParseAsType) -> i32 {
         ParseAsType::Bytes => 13,
         ParseAsType::Datetime => 14,
         ParseAsType::Duration => DURATION,
+        ParseAsType::Decimal(_) => DECIMAL,
         ParseAsType::Array { .. } => FIXED_LIST,
         ParseAsType::Vec { .. } => LIST,
     }
 }
 
-/// One type level as a host passes or reads it: an `nx_type`, and the element count of a
-/// FIXED_LIST level, which is zero for every other level.
+/// The digits a host passes or reads for a DECIMAL level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HostDigits {
+    precision: u8,
+    scale: u8,
+}
+
+/// One type level as a host passes or reads it: an `nx_type`, the element count of a FIXED_LIST
+/// level, which is zero for every other level, and the digits of a DECIMAL level, which a host
+/// passes through the decimal calls and every other level lacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HostLevel {
     field_type: i32,
     length: u32,
+    digits: Option<HostDigits>,
 }
 
 impl HostLevel {
@@ -111,9 +126,17 @@ impl HostLevel {
             ParseAsType::Array { len, .. } => len.get(),
             _ => 0,
         };
+        let digits = match ty {
+            ParseAsType::Decimal(decimal) => Some(HostDigits {
+                precision: decimal.precision(),
+                scale: decimal.scale(),
+            }),
+            _ => None,
+        };
         Self {
             field_type: header_type(ty),
             length,
+            digits,
         }
     }
 
@@ -132,29 +155,62 @@ impl HostLevel {
     }
 
     /// A level no field can have: a type that is no `nx_type`, an element count on a scalar or
-    /// LIST level, or a FIXED_LIST of no elements or of more than `INT32_MAX`.
+    /// LIST level, a FIXED_LIST of no elements or of more than `INT32_MAX`, a DECIMAL passed as a
+    /// bare type, which names no digits, or a DECIMAL of digits no decimal declares.
     fn invalid(entropy: &mut Entropy<'_>) -> Self {
-        match entropy.byte() % 5 {
-            0 => Self {
-                field_type: unknown_type(entropy),
-                length: length_within(entropy, 0..=u32::MAX),
-            },
-            1 => Self {
-                field_type: header_type(&scalar(entropy)),
-                length: length_within(entropy, 1..=u32::MAX),
-            },
-            2 => Self {
-                field_type: LIST,
-                length: length_within(entropy, 1..=u32::MAX),
-            },
-            3 => Self {
-                field_type: FIXED_LIST,
-                length: 0,
-            },
+        match entropy.byte() % 7 {
+            0 => Self::bare(unknown_type(entropy), length_within(entropy, 0..=u32::MAX)),
+            1 => Self::bare(
+                header_type(&scalar(entropy)),
+                length_within(entropy, 1..=u32::MAX),
+            ),
+            2 => Self::bare(LIST, length_within(entropy, 1..=u32::MAX)),
+            3 => Self::bare(FIXED_LIST, 0),
+            4 => Self::bare(
+                FIXED_LIST,
+                length_within(entropy, OVERSIZED_FIXED_LENGTH..=u32::MAX),
+            ),
+            5 => Self::bare(DECIMAL, length_within(entropy, 0..=u32::MAX)),
             _ => Self {
-                field_type: FIXED_LIST,
-                length: length_within(entropy, OVERSIZED_FIXED_LENGTH..=u32::MAX),
+                field_type: DECIMAL,
+                length: 0,
+                digits: Some(undeclared_digits(entropy)),
             },
+        }
+    }
+
+    /// A level passed through `nx_fields_add` or `nx_fields_element`, naming no digits.
+    fn bare(field_type: i32, length: u32) -> Self {
+        Self {
+            field_type,
+            length,
+            digits: None,
+        }
+    }
+}
+
+/// Digits no decimal declares: no precision, more than 76, or a scale above the precision.
+fn undeclared_digits(entropy: &mut Entropy<'_>) -> HostDigits {
+    let max = u64::from(DecimalDigits::MAX_PRECISION);
+    match entropy.byte() % 3 {
+        0 => HostDigits {
+            precision: 0,
+            scale: entropy.byte(),
+        },
+        1 => {
+            let precision = entropy.between(max + 1..=u64::from(u8::MAX));
+            HostDigits {
+                precision: u8::try_from(precision).verified("the range ends at u8::MAX"),
+                scale: entropy.byte(),
+            }
+        }
+        _ => {
+            let precision = entropy.between(1..=max - 1);
+            let scale = entropy.between(precision + 1..=u64::from(u8::MAX));
+            HostDigits {
+                precision: u8::try_from(precision).verified("a precision below 76 fits in a u8"),
+                scale: u8::try_from(scale).verified("the range ends at u8::MAX"),
+            }
         }
     }
 }
@@ -251,9 +307,34 @@ impl HostField {
                     &mut length,
                 )
             });
+            let mut precision = 0;
+            let mut scale = 0;
+            // SAFETY: as above.
+            let read = unsafe {
+                nx_schema_field_level_decimal(
+                    schema,
+                    ROWS,
+                    index,
+                    level,
+                    &mut precision,
+                    &mut scale,
+                )
+            };
+            let digits = if level_type == DECIMAL {
+                succeeded(read);
+                Some(HostDigits { precision, scale })
+            } else {
+                assert_eq!(
+                    failure_kind(read),
+                    FailureKind::Type,
+                    "level {level} of field {index} holds no DECIMAL to read digits of"
+                );
+                None
+            };
             levels.push(HostLevel {
                 field_type: level_type,
                 length,
+                digits,
             });
         }
         match levels.first() {
@@ -276,22 +357,13 @@ impl HostField {
     fn pass_level(&self, list: &HostFields, position: usize) {
         let level = self.levels[position];
         let failure = if position == 0 {
+            let name = NameArgument::Bytes(self.name.clone());
             // SAFETY: the list is live and only this thread uses it, and the name addresses its
             // length.
-            unsafe {
-                nx_fields_add(
-                    list.0,
-                    self.name.as_ptr(),
-                    self.name.len(),
-                    level.field_type,
-                    level.length,
-                    self.nullable,
-                    self.sensitive,
-                )
-            }
+            unsafe { add_level(list, &name, level, self.nullable, self.sensitive) }
         } else {
             // SAFETY: the list is live and only this thread uses it.
-            unsafe { nx_fields_element(list.0, level.field_type, level.length) }
+            unsafe { element_level(list, level) }
         };
         succeeded(failure);
     }
@@ -317,12 +389,75 @@ impl HostField {
     }
 }
 
-/// Any scalar the vocabulary has.
+/// Starts a field on `list` with `level` as a host does: a DECIMAL level through
+/// `nx_fields_add_decimal`, every other level through `nx_fields_add`.
+///
+/// # Safety
+///
+/// The list is live and only this thread uses it, and a non-null name addresses its length.
+unsafe fn add_level(
+    list: &HostFields,
+    name: &NameArgument,
+    level: HostLevel,
+    nullable: bool,
+    sensitive: bool,
+) -> *mut crate::Failure {
+    // SAFETY: the caller's guarantees are this call's.
+    unsafe {
+        match level.digits {
+            Some(digits) => nx_fields_add_decimal(
+                list.0,
+                name.pointer(),
+                name.len(),
+                digits.precision,
+                digits.scale,
+                nullable,
+                sensitive,
+            ),
+            None => nx_fields_add(
+                list.0,
+                name.pointer(),
+                name.len(),
+                level.field_type,
+                level.length,
+                nullable,
+                sensitive,
+            ),
+        }
+    }
+}
+
+/// Continues the last field on `list` with `level`, a DECIMAL level through
+/// `nx_fields_element_decimal`.
+///
+/// # Safety
+///
+/// The list is live and only this thread uses it.
+unsafe fn element_level(list: &HostFields, level: HostLevel) -> *mut crate::Failure {
+    // SAFETY: the caller's guarantees are this call's.
+    unsafe {
+        match level.digits {
+            Some(digits) => nx_fields_element_decimal(list.0, digits.precision, digits.scale),
+            None => nx_fields_element(list.0, level.field_type, level.length),
+        }
+    }
+}
+
+/// Any scalar the vocabulary has: each kind, a `DECIMAL` of digits at either end of each width or
+/// anywhere between.
 fn scalar(entropy: &mut Entropy<'_>) -> ParseAsType {
-    let scalars = ParseAsType::scalar_variants();
-    let count = NonZeroUsize::new(scalars.len()).assured("the vocabulary has scalar types");
-    let index = entropy.index(count);
-    scalars[index].clone()
+    let kinds = NonZeroUsize::new(ScalarKind::ALL.len()).assured("the vocabulary has scalar kinds");
+    let kind = ScalarKind::ALL[entropy.index(kinds)];
+    let max = u64::from(DecimalDigits::MAX_PRECISION);
+    let widest_narrow = u64::from(DecimalDigits::MAX_PRECISION_IN_128_BITS);
+    let precision = match entropy.byte() % 3 {
+        0 => entropy.pick([1, widest_narrow, widest_narrow + 1, max]),
+        _ => entropy.between(1..=max),
+    };
+    let scale = entropy.boundary_biased(0..=precision);
+    let decimal =
+        DecimalType::new(precision, scale).verified("the digits drawn are within the bounds");
+    kind.with_decimal(decimal)
 }
 
 /// An element count from `range`, either end as likely as the rest.
@@ -512,7 +647,7 @@ fn unknown_type(entropy: &mut Entropy<'_>) -> i32 {
     match entropy.byte() % 4 {
         0 => entropy.pick([0, PAST_LAST_TYPE, -1, i32::MIN, i32::MAX]),
         1 => {
-            let last_type = u64::from(DURATION.unsigned_abs());
+            let last_type = u64::from(DECIMAL.unsigned_abs());
             let low_byte = entropy.between(1..=last_type);
             let high_bytes = entropy.between(1..=0x7f_ffff);
             let shifted = high_bytes
@@ -605,21 +740,11 @@ impl Refused {
             } => {
                 // SAFETY: the list is live and only this thread uses it, and a non-null name
                 // addresses its length.
-                unsafe {
-                    nx_fields_add(
-                        list.0,
-                        name.pointer(),
-                        name.len(),
-                        level.field_type,
-                        level.length,
-                        *nullable,
-                        *sensitive,
-                    )
-                }
+                unsafe { add_level(list, name, *level, *nullable, *sensitive) }
             }
             Self::Element(level) => {
                 // SAFETY: the list is live and only this thread uses it.
-                unsafe { nx_fields_element(list.0, level.field_type, level.length) }
+                unsafe { element_level(list, *level) }
             }
         };
         assert_eq!(
@@ -746,7 +871,7 @@ fn refusals(bytes: &[u8]) {
     for _ in 0..arbitrary.entropy().count(MORE_LISTS) {
         let level = HostLevel::valid_list(arbitrary.entropy());
         // SAFETY: the list is live and only this thread uses it.
-        succeeded(unsafe { nx_fields_element(list.0, level.field_type, level.length) });
+        succeeded(unsafe { element_level(&list, level) });
     }
     match list.schema_fields() {
         Ok(read) => panic!("a list whose last field lacks its element reads as {read:?}"),
@@ -789,7 +914,15 @@ fn every_scalar_and_list_shape_round_trips_at_the_header_bounds() {
     let names = ["a", "z9", "_", "-", "~", ".", "0", "a.b-c~d_e"];
     let longest = "x".repeat(MAX_NAME_BYTES);
     let mut fields = Vec::new();
-    for (index, scalar) in ParseAsType::scalar_variants().iter().enumerate() {
+    let decimals = [(1, 0), (38, 38), (39, 0), (76, 76)].map(|(precision, scale)| {
+        DecimalType::new(precision, scale).assured("the digits at each width's ends are declared")
+    });
+    let mut scalars: Vec<ParseAsType> = ScalarKind::ALL
+        .iter()
+        .filter_map(|kind| kind.parameterless())
+        .collect();
+    scalars.extend(decimals.map(ParseAsType::Decimal));
+    for (index, scalar) in scalars.iter().enumerate() {
         let mut deep = scalar.clone();
         for depth in 0..MAX_LISTS {
             let element = Box::new(deep);
@@ -846,27 +979,12 @@ fn every_invalid_description_is_refused_at_the_header_bounds() {
     let deep = HostField::of(&fields[1]);
     let scalar = HostLevel::outermost(&ParseAsType::U32);
     let invalid_levels = [
-        HostLevel {
-            field_type: 0,
-            length: 0,
-        },
-        HostLevel {
-            field_type: PAST_LAST_TYPE,
-            length: 0,
-        },
-        HostLevel {
-            field_type: -1,
-            length: 0,
-        },
-        HostLevel {
-            field_type: i32::MIN,
-            length: 0,
-        },
+        HostLevel::bare(0, 0),
+        HostLevel::bare(PAST_LAST_TYPE, 0),
+        HostLevel::bare(-1, 0),
+        HostLevel::bare(i32::MIN, 0),
         // Its low byte is STRING.
-        HostLevel {
-            field_type: 0x10c,
-            length: 0,
-        },
+        HostLevel::bare(0x10c, 0),
         HostLevel {
             length: 1,
             ..scalar
@@ -875,21 +993,31 @@ fn every_invalid_description_is_refused_at_the_header_bounds() {
             length: u32::MAX,
             ..scalar
         },
+        HostLevel::bare(LIST, 1),
+        HostLevel::bare(FIXED_LIST, 0),
+        HostLevel::bare(FIXED_LIST, OVERSIZED_FIXED_LENGTH),
+        HostLevel::bare(FIXED_LIST, u32::MAX),
+        HostLevel::bare(DECIMAL, 0),
         HostLevel {
-            field_type: LIST,
-            length: 1,
+            digits: Some(HostDigits {
+                precision: 0,
+                scale: 0,
+            }),
+            ..HostLevel::bare(DECIMAL, 0)
         },
         HostLevel {
-            field_type: FIXED_LIST,
-            length: 0,
+            digits: Some(HostDigits {
+                precision: DecimalDigits::MAX_PRECISION + 1,
+                scale: 0,
+            }),
+            ..HostLevel::bare(DECIMAL, 0)
         },
         HostLevel {
-            field_type: FIXED_LIST,
-            length: OVERSIZED_FIXED_LENGTH,
-        },
-        HostLevel {
-            field_type: FIXED_LIST,
-            length: u32::MAX,
+            digits: Some(HostDigits {
+                precision: 10,
+                scale: 11,
+            }),
+            ..HostLevel::bare(DECIMAL, 0)
         },
     ];
     let invalid_names = [
@@ -933,16 +1061,7 @@ fn every_invalid_description_is_refused_at_the_header_bounds() {
     for position in 0..MAX_LISTS {
         deep.pass_level(&list, position);
     }
-    for level in [
-        HostLevel {
-            field_type: LIST,
-            length: 0,
-        },
-        HostLevel {
-            field_type: FIXED_LIST,
-            length: 1,
-        },
-    ] {
+    for level in [HostLevel::bare(LIST, 0), HostLevel::bare(FIXED_LIST, 1)] {
         Refused::Element(level).refused_by(&list);
     }
     Refused::Add {

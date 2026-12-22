@@ -80,8 +80,8 @@ pub use backoff_hint::{BackoffHint, BackoffHintSource};
 pub use bounded_body::{BodyChunk, BoundedBody, ReadBody};
 pub use client_config::{
     ClientConfigError, ClientConfigResult, ClientResourceMounts, ClientTlsPaths,
-    OfflineClientConfigError, ParsedRetryPolicy, ResolvedClientConfig, client_config_value,
-    client_tls_paths, next_retry_delay, optional_bool_client_config_value,
+    OfflineClientConfigError, ParsedRetryPolicy, ResolvedClientConfig, TlsFile, UnreadHostTrust,
+    client_config_value, client_tls_paths, next_retry_delay, optional_bool_client_config_value,
     optional_client_config_value, read_tls_file, render_client_config_template,
 };
 pub use client_deadline::{ConfiguredDeadline, DeadlineElapsed};
@@ -143,7 +143,7 @@ pub use ingestor::{
     IngestorSuspendCause, PacedIngestorConnector, RefusedPollAnswer,
 };
 pub use nervix_execution::{HeldBytes, HeldLine};
-pub use nervix_tls::OutwardTlsPolicy;
+pub use nervix_tls::{OutwardTlsPolicy, PemDamage};
 pub use partition_inspector::PartitionInspectorHost;
 pub use pool_minimum::{KeptPool, PoolMinimum};
 pub use pooled_client::{
@@ -157,8 +157,8 @@ pub use session_retirement::{
     SessionRetirement, SessionRetirementRecordError, SessionRetirementServices,
 };
 pub use tls::{
-    HostTrustReading, ReplacementCaTls, RustlsClientConfigProvider, ServerCertificateTrust,
-    TlsClientConfigError,
+    DriverTlsFiles, DriverTrust, HostTrustReading, ReplacementCaTls, RustlsClientConfigProvider,
+    ServerCertificateTrust, TlsClientConfigError,
 };
 pub use websocket_signaling::{
     WebsocketDataFrame, WebsocketSignalingDelivery, WebsocketSignalingHost,
