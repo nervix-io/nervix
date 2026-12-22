@@ -273,8 +273,9 @@ know rather than skipping it.
 
 The conformance corpus in `crates/client-wire/conformance` pins the bytes the Rust encoder writes
 for a set of requests, replies, and events chosen to reach what live traffic does not, such as
-extreme values, nested lists, and every refusal of a domain clock attachment, together with
-`corpus.report`, the reading of those bytes that every other reader must reproduce.
+extreme values, nested lists, every refusal of a domain clock attachment, and every kind of part a
+streamed `DESCRIBE` sends before its one terminal outcome, together with `corpus.report`, the
+reading of those bytes that every other reader must reproduce.
 `just test-client-wire` checks that the checked-in bytes are exactly what the encoder writes, and
 `just update-client-wire-corpus` regenerates them for review.
 
