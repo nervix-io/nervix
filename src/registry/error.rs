@@ -673,6 +673,42 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         ingestor: ModelName,
     },
+    /// No codec family reads or writes a `DECIMAL`, at the top level or as a list element, so a
+    /// codec whose internal schema holds one, a JAQ or protobuf view included, is refused before
+    /// any of it is compiled.
+    #[error(
+        "codec '{codec}' in domain '{domain}' cannot carry DECIMAL field '{field}': no codec \
+         reads or writes a DECIMAL"
+    )]
+    CodecDecimalField {
+        domain: DomainName,
+        codec: ModelName,
+        field: FieldName,
+    },
+    /// The guest protocol has no `DECIMAL` type, so a WASM processor whose input or output schema
+    /// holds one, alone or as a list element, is refused before its guest is loaded.
+    #[error(
+        "WASM processor '{processor}' in domain '{domain}' cannot pass DECIMAL field '{field}' to \
+         its guest: a WASM guest does not read or write a DECIMAL"
+    )]
+    WasmDecimalField {
+        domain: DomainName,
+        processor: ModelName,
+        field: FieldName,
+    },
+    /// No column bridge reads a `DECIMAL` argument, so the UDF is refused before it compiles.
+    #[error(
+        "UDF '{udf}' in domain '{domain}' cannot take DECIMAL argument '{argument}': a UDF does \
+         not read a DECIMAL"
+    )]
+    UdfDecimalArgument {
+        domain: DomainName,
+        udf: ModelName,
+        argument: FieldName,
+    },
+    /// No column bridge writes a `DECIMAL` result, so the UDF is refused before it compiles.
+    #[error("UDF '{udf}' in domain '{domain}' cannot return a DECIMAL: a UDF does not write one")]
+    UdfDecimalReturn { domain: DomainName, udf: ModelName },
     #[error("parametrizer '{parametrizer}' in domain '{domain}' uses BYTES in field '{field}'")]
     BranchFieldContainsBytes {
         domain: DomainName,
