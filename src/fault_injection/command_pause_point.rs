@@ -61,6 +61,11 @@ pub(super) enum CommandPausePoint {
     HttpsListenerConfirmation(ClusterNodeName),
     BackgroundReconciliation(ClusterNodeName),
     DomainTeardown(DomainName),
+    /// The teardown of the next rebuild of a domain that one node begins.
+    NodeDomainTeardown {
+        node: ClusterNodeName,
+        domain: DomainName,
+    },
     InitialClusterParameters(ClusterNodeName),
     ForcedRecoveryMissingSchedule(ClusterNodeName),
     RuntimePreparation(ClusterNodeName),

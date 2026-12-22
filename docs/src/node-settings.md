@@ -1614,7 +1614,7 @@ the physical clock of node 'node-1' is beyond this node's clock-skew-tolerance o
 the cluster already has its largest membership of 316 members
 ```
 
-The trust root follows the credentials a node holds. A [file reload](#reloading-node-files) that
+The trust root follows the credentials a node holds. A [file reload](node-file-reload.md) that
 changes the trust anchors republishes the record, and the node's later handshakes carry the new
 fingerprint. Two nodes that hold different anchors cannot open a connection between them: during a
 rotation that has reached some nodes and not others, the connections a reload replaces are refused
@@ -1646,50 +1646,12 @@ archive limits continue to bound allocation. See [Entity Labels](entity-labels.m
 
 ## Reloading Node Files
 
-A node reads the files it was started with again only when it receives SIGHUP. Nothing else starts
-a reload: not a changed file, not elapsed time, and not an earlier attempt that failed. Finish
-installing every file, then send SIGHUP to the one server process that should read them; a signal
-reaches only its own process.
-
-A reload reads every applicable input, whatever its timestamps say:
-
-| Input | Files |
-| --- | --- |
-| Interconnect credentials | `--interconnect-tls-ca`, `--interconnect-tls-cert`, `--interconnect-tls-key` |
-| Client session certificate, when the listener speaks HTTPS | `--client-session-grpc-server-tls-cert`, `--client-session-grpc-server-tls-key` |
-| Web console certificate, when the console listens on HTTPS | `--web-console-tls-cert`, `--web-console-tls-key` |
-| Name resolution | `--dns-resolver-config`, `--dns-hosts-file`; an explicit `--dns-name-server` list still replaces the file's name servers |
-| Storage keys | `--storage-keys-file` and every secret file the document names, also when the document is given inline |
-
-The node checks every input in one round before it changes anything, with the checks it makes as it
-starts: the interconnect credentials as [Peer Identity And
-Authentication](interconnect.md#peer-identity-and-authentication) lists them, a listener's
-certificate chain and the key that matches its leaf under the [outward TLS
-policy](cryptography.md), the resolver configuration with the node's resolver grammar and limits,
-and the storage-key document and every secret it names, each present and valid. Then it applies the
-whole set from what it read, without opening any file again, or, when any input failed, applies
-nothing: one failed input keeps every other input as it was too. The interconnect checks its
-credentials once more as it publishes them, against the clock, so a reload applies them first and a
-refusal there still leaves everything as it was.
-
-What a reload changes takes effect for new handshakes and lookups. Established client sessions and
-console connections keep running on the certificate they authenticated with, and a lookup under way
-finishes with the configuration it began with. A new interconnect certificate retires the
-connections between nodes gracefully, as [Cluster Interconnect](interconnect.md) describes, and new
-trust anchors republish the node's trust root. Files that hold what the node uses already change
-nothing at all: the connections, the resolver's answer cache and the adopted keys stay as they are.
-
-Each attempt logs one outcome at `info` or `warn`, naming the node: `node file reload applied` with
-the inputs it changed, `node file reload found no change`, `node file reload refused; the node keeps
-every file it had` with each input that failed and its reason, or `node file reload abandoned
-because the node is stopping`. A reason names an input by its role and never shows the bytes read,
-a secret, an inline document or a path to a secret. Signals that arrive while an attempt runs are
-served together by one more attempt; a signal that arrives while the node starts is held until it
-can serve it; and once the node's stop was requested, a signal reloads nothing. A stop never waits
-for an attempt that is still reading: the node abandons it, and a read the operating system keeps
-blocked, such as one of a named pipe or of an unresponsive network file system, ends with the
-process, which exits within its task grace period as [Process Exit](shutdown.md#process-exit)
-describes.
+A node reads the files its options name, its interconnect credentials, its listener certificates,
+its resolver files and its storage-key source, as it starts and again only when its process
+receives SIGHUP; nothing else starts a reload. A reload checks every file in one round and applies
+the whole set or none of it. [Node File Reload](node-file-reload.md) owns the contract: the options
+that take part, the checks and the apply, the outcomes the node logs, and the checklist for an
+option that adds a file a node reads.
 
 ## Typed Definitions And Defaults
 
@@ -1737,8 +1699,10 @@ The session listener's `--client-session-grpc-server-tls-cert` and `--client-ses
 group, with `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_CERT` and `NERVIX_CLIENT_SESSION_GRPC_SERVER_TLS_KEY` as their environment variables. They
 have no default and are both required in HTTPS mode; HTTP mode refuses them. Resolution produces
 an HTTP transport or an HTTPS transport carrying both paths. Material is validated and loaded
-once before startup opens listeners; changing it requires a node restart. Console TLS paths have
-the same startup lifetime. TLS algorithm policy remains separate from these node-specific files.
+before startup opens listeners, and read again only when SIGHUP asks the node to [reload its
+files](node-file-reload.md), which presents a renewed pair to every later handshake without a
+restart. Console TLS paths follow the same lifetime. TLS algorithm policy remains separate from
+these node-specific files.
 
 The edge converts each group once, and the application carries the result: a `NodeIdentity` and a
 `NodeSettings` holding every group. The shutdown coordinator is derived from the shutdown timeout

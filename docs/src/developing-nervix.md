@@ -312,7 +312,7 @@ or a certificate identity that disagrees with their protocol identity are reject
 resource transfer, and relay traffic use independent connection pools on this listener; bounded
 rkyv is the internal control encoding, while relay batches remain Arrow IPC.
 The server reads all three interconnect PEM files again only when SIGHUP asks it to [reload its
-files](node-settings.md#reloading-node-files). It applies a changed bundle only when the complete
+files](node-file-reload.md). It applies a changed bundle only when the complete
 replacement passes certificate, identity, and lifetime validation and every other file the reload
 reads passes too; an incomplete or invalid update leaves the active bundle in service until a later
 SIGHUP reads a corrected one.
@@ -1410,7 +1410,7 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_a022b5b8dfd304e2_*` consensus namespace
+This revision requires the `raft_14b5f029c251b212_*` consensus namespace
 and `ClusterState` encoding 108. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.

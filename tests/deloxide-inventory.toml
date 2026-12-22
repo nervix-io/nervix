@@ -5696,6 +5696,15 @@ workloads = [
 ]
 
 [[owner]]
+path = "src/runtime/ingestor_quiesce_endpoint.rs"
+workloads = [
+  "scenario.endpoint-pause-websocket",
+  "stress.endpoint-pause-websocket",
+  "scenario.endpoint-metadata-buffer",
+  "stress.endpoint-metadata-buffer",
+]
+
+[[owner]]
 path = "src/runtime/materialized_state.rs"
 workloads = [
   "scenario.runtime-settings-materialized-capacity",

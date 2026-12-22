@@ -417,7 +417,7 @@ them.
 | Prerequisite | Comes from | Two nodes run together when the values are | How to change it |
 | --- | --- | --- | --- |
 | Cluster identity | `--cluster-id`, `default` unless given, which the node's certificate also names | Equal | Provision it with the cluster; a node with another identity is refused |
-| Trust root | The trust anchors in `--interconnect-tls-ca` | Equal | Replace the anchors on every node and send each node SIGHUP, which [reloads its credentials](node-settings.md#reloading-node-files) without a restart; connections between nodes that hold different anchors are refused until both ends hold the same ones |
+| Trust root | The trust anchors in `--interconnect-tls-ca` | Equal | Replace the anchors on every node and send each node SIGHUP, which [reloads its credentials](node-file-reload.md) without a restart; connections between nodes that hold different anchors are refused until both ends hold the same ones |
 | Wire contract | The build | Equal | Run every node on a build that speaks the same contract |
 | Largest command and largest management event | The build: 1 MiB and 68 KiB | Equal | Run every node on a build with the same floors |
 | Durability promise | The build: `fsync every append` | Equal | Run every node on a build with the same promise |

@@ -343,7 +343,7 @@ arguments of a call, the elements of an `IN` set, and the elements of `[...]`.
 ### Reserved Words
 
 These words are reserved in expressions: `WHERE`, `SET`, `INHERIT`, `ALL`, `EXCEPT`, `LEAK`,
-`SENSITIVE`, `INVOKE`, `AS`, `CAST`, `TRY_CAST`, `PARSE`, `TRY_PARSE`, `JSON_VALUE`, `TRY_JSON_VALUE`, `JSON_EXISTS`, `AND`, `OR`,
+`SENSITIVE`, `INVOKE`, `CAST`, `TRY_CAST`, `PARSE`, `TRY_PARSE`, `JSON_VALUE`, `TRY_JSON_VALUE`, `JSON_EXISTS`, `AND`, `OR`,
 `NOT`, `TRUE`, `FALSE`, `NULL`, `IF`, `CASE`, `WHEN`, `THEN`, `ELSE`, `END`, `IN`, `BETWEEN`, `IS`,
 `DISTINCT`, `FROM`, and `UDF`. Wherever a keyword could stand, a reserved word reads as that
 keyword, so a bare field, a call, or a `SET`, `DEFAULT` or `INHERIT` field named with one is written
@@ -908,8 +908,8 @@ each naming a path to one value in the document:
 
 | Form | Result | A document or value that cannot be read |
 | --- | --- | --- |
-| `JSON_VALUE(<document>, '<path>' AS <type>)` | Optional `<type>` | Reports a per-message error that names the defect and yields null for that message, which takes the [error handling](#errors) of its context |
-| `TRY_JSON_VALUE(<document>, '<path>' AS <type>)` | Optional `<type>` | Yields a typed null, and the message continues without an error |
+| `JSON_VALUE[::<type>](<document>, '<path>')` | Optional `<type>` | Reports a per-message error that names the defect and yields null for that message, which takes the [error handling](#errors) of its context |
+| `TRY_JSON_VALUE[::<type>](<document>, '<path>')` | Optional `<type>` | Yields a typed null, and the message continues without an error |
 | `JSON_EXISTS(<document>, '<path>')` | `BOOL`, optional exactly when `<document>` is | Reports a per-message error, as `JSON_VALUE` does |
 
 `<document>` is any `STRING` expression; any other type rejects the statement when it is applied,
@@ -918,11 +918,23 @@ in all three forms and reports nothing. `<path>` is a string literal in single o
 parsed and checked when the statement is parsed, so a malformed path rejects the statement; see
 [Paths](#paths). `JSON_VALUE`, `TRY_JSON_VALUE`, and `JSON_EXISTS` are [reserved](#reserved-words).
 
+`JSON_VALUE` and `TRY_JSON_VALUE` take the `<type>` they read the way a conversion takes its type
+([Where The Type Comes From](#where-the-type-comes-from)). When the read is the whole value
+assigned to a declared field, or a whole result arm of an `IF` or `CASE` in that position, the
+field supplies its type. Write the type as `::<TYPE>` after the name whenever the read is in a
+filter, a function argument, an operator operand, an `IN` set, or an emitter's `VALUES`; you can
+also write it for a whole assignment, and the result must then match the field's declared type
+exactly. A read whose type is neither written nor supplied rejects the statement when it is
+applied, with `JSON_VALUE needs a result type here. Write JSON_VALUE::<I64>(...) with the intended
+type`. Completion offers `(` and `::<` after `JSON_VALUE` and `TRY_JSON_VALUE` and the declared
+types after `::<`, and `SHOW CREATE` preserves whether you wrote a type.
+
 ```plexus,ignore
-SET customer_id = JSON_VALUE(input.payload, '$.customer.id' AS I64),
-    tags = JSON_VALUE(input.payload, '$.tags' AS VEC<STRING>),
-    first_quantity = TRY_JSON_VALUE(input.payload, '$.items[0].qty' AS U32),
+SET customer_id = JSON_VALUE(input.payload, '$.customer.id'),
+    tags = JSON_VALUE(input.payload, '$.tags'),
+    first_quantity = TRY_JSON_VALUE(input.payload, '$.items[0].qty'),
     has_note = JSON_EXISTS(input.payload, '$.note')
+WHERE JSON_VALUE::<I64>(input.payload, '$.customer.id') > 0
 ```
 
 A value read from a document keeps the document's sensitivity, as every function result does.
@@ -963,11 +975,12 @@ otherwise, so `$["plain"]` appears as `$.plain`.
 
 ### Declared Types
 
-`<type>` is a scalar type written with the same spellings as in [Conversions](#conversions), or a
-`VEC<...>` or `ARRAY<..., n>` of declared types written as a schema field declares them, nested to
-any depth, such as `VEC<VEC<I32>>` or `ARRAY<F32, 2, 3>`, where `ARRAY<F32, 2, 3>` is two arrays of
-three and every fixed length is from 1 to 2,147,483,647. JSON has no date or byte type, so
-`DATETIME` and `BYTES`, including as elements, reject the statement with an error such as
+`<type>`, whether written or the type of the field the read fills, is a scalar type written with the
+same spellings as in [Conversions](#conversions), or a `VEC<...>` or `ARRAY<..., n>` of declared
+types written as a schema field declares them, nested to any depth, such as `VEC<VEC<I32>>` or
+`ARRAY<F32, 2, 3>`, where `ARRAY<F32, 2, 3>` is two arrays of three and every fixed length is from 1
+to 2,147,483,647. JSON has no date or byte type, so `DATETIME` and `BYTES`, including as elements,
+reject the statement with an error such as
 `JSON_VALUE cannot read DATETIME, which no JSON value is; read the text as STRING and convert it
 explicitly`; read the text as a `STRING` and convert it with [`parse_datetime`](#reading-text) or
 [`base64_decode`](#bytes-encodings-and-hashes). JSON has no duration either, and no function reads
@@ -1021,11 +1034,11 @@ JSON null; `JSON_EXISTS` tells the two apart. Test the forms together to classif
 failing the message:
 
 ```plexus,ignore
-SET amount = TRY_JSON_VALUE(input.payload, '$.amount' AS F64),
+SET amount = TRY_JSON_VALUE(input.payload, '$.amount'),
     amount_state = CASE
       WHEN is_null(input.payload) THEN 'no document'
-      WHEN NOT is_null(TRY_JSON_VALUE(input.payload, '$.amount' AS F64)) THEN 'read'
-      WHEN NOT is_null(TRY_JSON_VALUE(input.payload, '$.amount' AS STRING)) THEN 'text'
+      WHEN NOT is_null(TRY_JSON_VALUE::<F64>(input.payload, '$.amount')) THEN 'read'
+      WHEN NOT is_null(TRY_JSON_VALUE::<STRING>(input.payload, '$.amount')) THEN 'text'
       ELSE 'missing, null, or unreadable'
     END
 ```
@@ -1035,7 +1048,7 @@ To tell a malformed document from a missing value, route the message through `JS
 
 As with `TRY_CAST`, the result of `TRY_JSON_VALUE` and `JSON_VALUE` is optional, so it initializes a
 required field only through an expression that is never null, such as
-`coalesce(TRY_JSON_VALUE(input.payload, '$.qty' AS U32), CAST::<U32>(0))`, and a statement that assigns
+`coalesce(TRY_JSON_VALUE::<U32>(input.payload, '$.qty'), CAST::<U32>(0))`, and a statement that assigns
 it to a required field directly is rejected when it is applied. `TRY_JSON_VALUE` suppresses only the
 failures of reading its document: a failure of its document expression still fails the message.
 
@@ -2534,7 +2547,7 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | `[NOT] BETWEEN ... AND ...` | `BOOL` | [Ranges](#ranges) |
 | `IF ... END`, `CASE ... END` | the result type | [Conditional Expressions](#conditional-expressions) |
 | `CAST[::<type>](value)`, `TRY_CAST[::<type>](value)`, `PARSE[::<type>](text)`, `TRY_PARSE[::<type>](text)` | Declared or written type | [Conversions](#conversions) |
-| `JSON_VALUE`, `TRY_JSON_VALUE` | optional declared type | [JSON Documents](#json-documents) |
+| `JSON_VALUE[::<type>](document, path)`, `TRY_JSON_VALUE[::<type>](document, path)` | Optional declared or written type | [JSON Documents](#json-documents) |
 | `JSON_EXISTS` | `BOOL` | [JSON Documents](#json-documents) |
 | `coalesce`, `nullif` | `T` | [Null Handling](#null-handling) |
 | `is_null` | `BOOL`, never null | [Null Handling](#null-handling) |
@@ -2697,8 +2710,8 @@ CREATE JUNCTION describe_access
         internal = ip_in_network(ip_unmap(output.client_address), '10.0.0.0/8'),
         host = url_host(input.url),
         campaign = url_query_value(input.url, 'utm_campaign'),
-        customer_id = TRY_JSON_VALUE(input.payload, '$.customer.id' AS I64),
-        tags = JSON_VALUE(input.payload, '$.tags' AS VEC<STRING>),
+        customer_id = TRY_JSON_VALUE(input.payload, '$.customer.id'),
+        tags = JSON_VALUE(input.payload, '$.tags'),
         logged_at = parse_datetime('%d/%b/%Y:%H:%M:%S %z', input.logged),
         local_hour = date_part('hour', output.logged_at, 'Europe/Berlin'),
         latency_band = CASE

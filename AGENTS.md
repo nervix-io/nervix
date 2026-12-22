@@ -191,7 +191,11 @@ ownership. State the target contract and name any contradiction and the layer it
   request resolves it once, and a WebSocket connection keeps its selected route and signaling
   protocol. An ingestor's close or drop ends its exact intake lifetime before the binding is withdrawn,
   so retained routes reject further intake and cannot attach to a replacement ingestor; a request
-  admitted before that ending may finish through the intake it borrowed.
+  admitted before that ending may finish through the intake it borrowed. A copy that ends inside its
+  ingestor's quiesce instead leaves a stand-in on its routes that admits only into that quiesce,
+  which outlives the copy: a request reaching the stand-in, or still holding the ended intake, follows
+  the ingestor's `ON QUIESCE` mode, and what the mode keeps reaches the next copy only through the
+  quiesce. A pause holds new intake through the quiesce alone, never through the domain's clock.
 - Every server-side runtime entity that binds a configured listening port runs on every live node,
   with a listener independent of leadership and placement that stays present across every cluster
   event: leader changes, node joins, node restarts and recovery.
@@ -635,6 +639,10 @@ own contract.
 - Setting declarations, defaults, derivations, fixed contracts, validation, carriers, change
   procedures, capability sizing and enforcement. [Node Settings](docs/src/node-settings.md)
   Operator node and cluster sizing and settings during a roll belong in [Sizing A Node](docs/src/sizing.md).
+- The files `nervix-server` options name and the node reads again on SIGHUP: which take part, the
+  first read, request admission, the round of checks and the all-or-nothing apply, outcomes and
+  their logs, overlapping signals and the stop, the renewal the Kubernetes operator drives, and the
+  checklist for a new node-local file input. [Node File Reload](docs/src/node-file-reload.md)
 - TLS providers, security digests, randomness, password and key derivation, signatures, fixed
   interconnect TLS, outward policy and paths, non-approved hashes and their purpose records,
   cryptography dependencies in the `nervix-server` graph, authored-cryptography check,
@@ -1291,7 +1299,9 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
   pass that wakes on its own publication converges.
 - Wait for an input that can clear a failed step, and include each child task's completion in
   the wait. A node reads its files again only when SIGHUP asks it to; nothing watches or polls
-  them. Send live events only through committed state or the interconnect, and preserve any
+  them, and no periodic check is kept beside the signal ([Node File
+  Reload](docs/src/node-file-reload.md)). Send live events only through committed state or the
+  interconnect, and preserve any
   announcement the waiter depends on. Declare each channel's capacity and keep the cooperative
   budget call in every loop.
 - Declare each timer's purpose at its source operation. Existing polls carry a narrow expectation
@@ -1399,6 +1409,15 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
 - Server command-line, startup settings or initialization changes update the operator's generated
   startup command, chart and example in the same delivery, verified by the server image
   deployment check. [Kubernetes operator](docs/src/installation-kubernetes.md#deployment-qualification)
+- A node reads each file a `nervix-server` option names as it starts and again only when SIGHUP
+  asks it to reload its files; one round checks every such file and the node applies the whole set
+  or none of it. A new option whose file a running node keeps using joins that reload in the same
+  change: one check shared with startup, an apply that cannot fail once checked, no change for a
+  file that holds what the node uses, a typed refusal that names the input by its role and never a
+  secret or its path, help that says SIGHUP rereads the file, and the documentation and evidence the
+  [checklist](docs/src/node-file-reload.md#adding-a-node-local-file-input) lists. A new option whose
+  file the node never reads again, such as a directory it writes, says in its help when the node
+  reads or writes it.
 - `nervix::hidden_tunable` rejects governed numeric constants and literals choosing durations,
   capacities, channel capacities or permit counts outside definitions, group defaults, typed
   derivations or fixed contracts. It rejects duration multiplication or division by numeric

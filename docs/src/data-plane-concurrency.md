@@ -489,7 +489,7 @@ recovery nothing can announce, the operation uses its own declared retry interva
 is pending. Include child completion as an input and preserve every announcement the waiter
 depends on. Committed state and typed interconnect messages carry live events. Give channels
 declared capacities and keep the cooperative budget call in each loop. A node reads its files
-again only when SIGHUP asks it to ([Reloading Node Files](node-settings.md#reloading-node-files)),
+again only when SIGHUP asks it to ([Node File Reload](node-file-reload.md)),
 so no file reload watches or polls them.
 
 A wait that keeps a future pinned across the passes of its `select!` polls that future only inside
@@ -917,6 +917,28 @@ ingestor allocation. A retained route refuses later requests, including after a 
 the same identity starts. Configuration withdrawal removes the route, while ingestor withdrawal
 retains the endpoint definition so it can report unavailable intake.
 
+A source that stops while its ingestor's quiesce is engaged, as the rebuild of a paused domain
+stops it, hands over instead of unbinding. It first names a stand-in as its lifetime's successor,
+then closes and empties its own lifetime as unbind does, and one publication puts the stand-in in
+its place on every route it was bound to. The stand-in is a lifetime of the same identity whose
+intake holds the ingestor's quiesce control, request policy and counters, never its graph: what it
+admits the quiesce decides, retaining it in the pause buffer or refusing it as the mode declares,
+and nothing it admits is dispatched live. A request that finds the stopped lifetime closed or empty
+borrows from its successor instead, so a request that resolved its route while the source ran and
+completed its body after the stop is decided the same way. Once the quiesce has ended, an HTTP
+request the stand-in takes waits in the pause buffer for the ingestor's next source, while a
+WebSocket upgrade or frame is refused, so its connection reaches the next source anew. Such a
+request can arrive after the next source's replay loop found the buffer empty, so that loop
+registers for the buffer's retention notification before it looks at the buffer again and never
+misses one. That next
+source replaces every stand-in of its identity when it binds, without ending them, and its replay
+delivers what the quiesce kept, including what a request still holding a stand-in left there.
+Removing the ingestor's quiesce control, which discards what it kept, ends and withdraws its
+stand-ins. A paused domain's rebuild keeps the domain's routes published from the stop of its
+execution to the installation of the next one, whose publication replaces the domain's definitions
+and keeps each stand-in on a route the domain still publishes; a rebuild that ends without
+installing withdraws them as a stop does.
+
 The unit that stops its source waits for the closed tracker to empty before stopping its routes.
 An admitted request holds its token through decoding and the handoff to those routes. A request
 retained in a pause buffer gives ownership to that buffer. A response still waiting on a graph
@@ -959,10 +981,15 @@ scenarios join the active, order and stressed lifecycle selections and reach the
 entity-gate and root-lifecycle blocking owners; the restore selection retains its existing scope.
 The bounded outcome-body property checks the public projection separately.
 
-Unit regressions and the registered Bolero operation sequence exercise the production owner and
-retained lifetimes. Shuttle races whole-domain publication with resolution, unbind with admitted
-requests and replacement, domain teardown with retained routes, a stopping domain's withdrawal with
-a retained request, and a called-off stop's restoration with an unbind. These checks treat publication
+Unit regressions and the registered Bolero operation sequence, which includes a source's hand-over
+to a stand-in and the ending of an ingestor's stand-ins, exercise the production owner and retained
+lifetimes. Shuttle races whole-domain publication with resolution, unbind with admitted requests and
+replacement, a hand-over with a request that holds the stopping source, domain teardown with
+retained routes, a stopping domain's withdrawal with a retained request, and a called-off stop's
+restoration with an unbind. Two further Shuttle checks race a request the quiesce let in live with
+a pause that publishes itself in the domain's clock before the quiesce engages, so that the request
+takes its ingestion time wherever the pause lands, and a request a stand-in keeps after the quiesce
+ended with the next source's replay loop, which it always wakes. These checks treat publication
 operations as opaque scheduling points. Both publications reuse the primitive boundary's existing
 implementation: no new memory-ordering protocol is introduced, and Loom does not model their
 internals. Listener ownership and network primitives retain their existing contracts; Turmoil is
@@ -2935,6 +2962,24 @@ room is its own. The hand-on flag follows the same protocol as the producer flag
 stores it before its fence reads the dispatch count with a read-modify-write, and a hand-on raises
 the count with a read-modify-write before it reads the flag.
 
+A coordinated hold, and a WASM state reset's gate, engage their cluster nodes one after another,
+each once the one before has confirmed its part, and a cluster node confirms once no batch keeps a
+permit of the gates it closed. A producer that delivers to the owner of a relay unit on another
+cluster node keeps its own node's permit until the owner admits the batch, and the owner admits the
+batches of one sender one after another, each once the one before has entered the relay. Once the
+owner's gate is closed, an earlier batch can wait at it, and the producer's next batch behind it,
+with the permit its own node's fence waits for. The hold therefore engages every cluster node that
+hands batches to the owner of a relay it closes before that owner, while what the node still sends
+can enter the relay. The coordinator reads who hands batches to whom from the schedule the hold
+covers, unit by unit, so a partition that runs beside the partition it writes into orders nothing,
+and a graph node that runs on every cluster node hands batches from each of them. Every other
+cluster node keeps name order. Cluster nodes that hand batches to each other, directly or through
+others, cannot each go after the others: once every cluster node still to go waits for another, the
+first by name goes that only such cluster nodes hand batches to, so a cluster node outside them
+still goes before the one it hands batches to. Such a hold can still wait out its deadline until a
+sender waits for its turn before it takes a permit, which is the relay channel's work in
+[Relay Capacity 02](https://app.clickup.com/t/86bd1z226).
+
 A local schedule swap engages its holds upstream first, because every part it stops delivers what
 it holds before it ends, with no limit of its own. Before any engagement it stops the generator
 units it replaces and the ingestor units whose rows reach a relay it holds. It then engages one hold
@@ -4648,6 +4693,7 @@ A family of names means each member runs independently through the recipe.
 | Broker ingestor rate-limit hold (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector_read.rs`, `src/runtime/ingestors/connector.rs`) | `shuttle_a_spent_allowance_holds_the_broker_loop_back_through_a_quiesce_until_it_returns_or_the_ingestor_stops` runs the production broker loop while the allowance is spent and a message waits in the transport. The connector services the transport without taking the message. A quiesce change cancels that service, brings the loop back to ask for its budget again and starts fresh maintenance while the allowance remains spent. After the allowance returns, the service ends and the loop reads the waiting message. A stop cancels maintenance and closes the connector before the hold's deadline. The check observes the order of maintenance, read and close across those transitions. |
 | Relay dispatch gate and fan-out (`src/runtime/relay_channel_shuttle_tests.rs`) | `shuttle_dispatch_permits_never_overlap_a_quiescent_lease_and_release_frees_every_waiter`, `shuttle_overlapping_gate_leases_all_release_before_dispatch_resumes`, `shuttle_expired_gate_fence_frees_every_waiter_without_reporting_quiescence`, `shuttle_canceled_dispatch_returns_its_permit_to_the_gate_fence`, and `shuttle_dispatches_parked_behind_a_lease_wake_only_on_its_release` hold the fence, lease, expiry, cancellation, and waiter contract; in-flight dispatches drain before quiescence. `shuttle_capacity_shrink_keeps_buffered_batches_and_wakes_publishers_after_the_drain`, `shuttle_capacity_growth_admits_waiting_publishers_without_a_take`, `shuttle_publishers_wait_for_the_slowest_consumer_and_skip_consumers_that_leave`, and `shuttle_losing_every_consumer_delivers_or_returns_the_waiting_batch` keep queued batches across capacity changes, release waiting publishers, and return or deliver each batch when receivers leave. |
 | Relay owner fan-out (`src/runtime/relay_boundary_shuttle_tests.rs`) | `shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged` races an owner's fan-out against a swap that moves one of two attached consumers: the fan-out completes before the fence and reaches both, or waits for the swap and reaches the staying sibling, and the ingestor ACK completes either way; the batch is never refused. `shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_delivery` races a batch another node routed here against an attached consumer registering here: every consumer the batch reaches holds a share of its own, so one that fails the batch fails the ingestor ACK. `shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buffer` races three producers into a relay whose owner buffer holds one batch, its owner handing batches on one at a time, and a swap that holds producers and hand-on: the swap's fence always completes, because a producer waits for room outside the gates, and every batch then reaches the consumer exactly once and is acknowledged. |
+| Hold engagement across a relay's writer and owner (`src/runtime/relay_boundary_hold_shuttle_tests.rs`) | `shuttle_a_hold_engages_while_a_writer_on_another_cluster_node_sends_into_a_relay_it_closes` races a hold that engages on the cluster node of a relay's writer and on the relay's owner, one after the other in the order the gate decides, against the writer's batches: each keeps the writer's permit until the owner admits it, the owner admits the next one only once the one before has entered its buffer of one batch, and the owner hands batches on one at a time. Whichever of the two cluster nodes comes first by name, the writer's engages first and both fences complete, and every batch then reaches the consumer exactly once and is acknowledged. The check models the writer's channel and the owner's receiving lane; the gates, the owner buffer, owner ingress, fan-out and the order are the production ones. |
 | Local drain observation (`src/runtime/local_drain_shuttle_tests.rs`) | `shuttle_a_batch_published_while_a_drain_observes_is_never_missing_from_it`, `shuttle_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it`, and `shuttle_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it` race a batch moving from a node into a relay, from a relay into a consumer's node, and from a relay's transit into its consumer's queue against one drain observation of the production read order: the observation shows the batch, or the relay's admission when the move went against the order of its reads. `shuttle_a_message_a_flush_resumed_is_seen_by_a_drain_that_sees_the_flush_complete` races a force flush that resumes a parked message and completes its obligation against the observation: one that sees the obligation complete sees the message as admitted work. |
 | Relay subscription definitions (`src/runtime/relay_subscription.rs`) | `shuttle_an_attachment_racing_a_redefinition_is_refused_or_closed_by_it` races a subscriber's attachment against a redeclaration of the relay with a field that became sensitive: the attachment is refused, or the redeclaration closes the receiver it attached, so no subscriber describes rows by a replaced definition. |
 | Memory class order (`src/runtime/materialized_snapshot_tests.rs` and `src/application/observation/inspection_pages_tests.rs`) | `shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end` opens a container another node transferred beside work that holds the whole state-read class and then needs the whole bulk class, and `shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end` runs a state read that keeps a census beside the same work. Whichever takes room first, both end with every charge returned: neither holds bulk memory while it waits for state-read room, and the read never waits for room of a class while it holds part of it. |
