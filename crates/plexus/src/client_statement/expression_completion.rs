@@ -42,11 +42,21 @@ impl<'a> ExpressionCompletion<'a> {
         Self {
             tokens,
             ingestor: ingestor_source_kind(tokens),
-            processor_key: crate::deduplicator::key_completion(tokens)
-                .or_else(|| crate::reorderer::key_completion(tokens))
-                .or_else(|| crate::correlator::key_completion::key_completion(tokens)),
+            processor_key: Self::processor_key(tokens),
             state_table,
         }
+    }
+
+    /// The key construction the cursor is inside: a deduplicator's, a reorderer's or a
+    /// correlator side's, whichever statement the tokens write.
+    fn processor_key(tokens: &[Token]) -> Option<crate::parser_support::ProcessorKeyCompletion> {
+        if let Some(key) = crate::deduplicator::key_completion(tokens) {
+            return Some(key);
+        }
+        if let Some(key) = crate::reorderer::key_completion(tokens) {
+            return Some(key);
+        }
+        crate::correlator::key_completion::key_completion(tokens)
     }
 
     /// Whether the expression being written selects cluster nodes: a `SHOW NODES` filter or a

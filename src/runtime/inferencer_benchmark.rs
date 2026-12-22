@@ -351,7 +351,9 @@ impl InferencerBranchFixture {
             runtime.publish_state_assignment(
                 DomainNodeRef::node_in(domain.clone(), ModelKind::Inferencer, processor.clone()),
                 super::ScheduledStateAssignment {
-                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+                    // A placement opens retained state only under a committed owner run, so the fixture's
+                    // assignment names the run its first Raft entry committed.
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(1),
                     identity: super::ScheduledStateIdentity {
                         schema_fingerprint: SchemaFingerprint::from_digest([1; 32]),
                         inferencer_model: Some(InferencerModelFingerprint::from_digest([2; 32])),
