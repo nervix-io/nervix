@@ -207,6 +207,8 @@ struct PendingInstall {
     content_root: PathBuf,
     created_by_node: ClusterNodeName,
     created_at: Timestamp,
+    /// The node's handle on the files the installation writes.
+    files: NodeFiles,
 }
 
 /// Where an archive to install is read from.
@@ -1176,6 +1178,7 @@ impl ResourceStore {
             content_root,
             created_by_node,
             created_at,
+            files: self.files.clone(),
         };
         let reservation = self
             .executor
@@ -1187,11 +1190,9 @@ impl ResourceStore {
             .change_context(ResourceStoreError::BulkAdmission)?;
         let limits = self.limits();
         let chunk_bytes = self.executor.limits().bulk_chunk_bytes.as_u64();
-        let files = self.files.clone();
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 install_archive(
-                    &files,
                     install,
                     &source,
                     &root_checksum,
@@ -1285,6 +1286,7 @@ impl ResourceStore {
             content_root: paths.content_root,
             created_by_node,
             created_at,
+            files: self.files.clone(),
         })
     }
 
@@ -1412,7 +1414,6 @@ async fn write_archive_file(
 }
 
 fn install_archive(
-    files: &NodeFiles,
     install: PendingInstall,
     source: &ArchiveSource,
     declared_root_checksum: &str,
@@ -1421,6 +1422,7 @@ fn install_archive(
     expected_resource: Option<&ResourceVersion>,
     cancellation: &Cancellation,
 ) -> Result<ResourceManifest, Report<ResourceStoreError>> {
+    let files = &install.files;
     let result = (|| {
         let declared_archive_bytes = source.length(files)?;
         if install.staging_root.exists() {

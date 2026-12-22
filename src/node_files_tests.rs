@@ -91,12 +91,9 @@ impl io::Write for FullDisk {
 #[test]
 fn a_wrapped_operating_system_error_is_found_beneath_its_path() {
     let (files, faults) = recording();
-    let wrapped = io::Error::new(
-        io::ErrorKind::Other,
-        PathError {
-            source: io::Error::from_raw_os_error(libc::EROFS),
-        },
-    );
+    let wrapped = io::Error::other(PathError {
+        source: io::Error::from_raw_os_error(libc::EROFS),
+    });
     drop(files.attempt(
         NodeFile::ResourceArchive,
         NodeFileOperation::Create,
