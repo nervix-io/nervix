@@ -1165,22 +1165,37 @@ fn an_ingestor_names_the_entity_its_lookup_failed_for_and_what_failed_it() {
     );
 }
 
-/// An ingestor whose client names a TLS file the node cannot read shows that file with the reason.
-/// The reason is the most specific cause, and alone it names no file.
+/// An ingestor whose client names a TLS file the node cannot use shows that file with the reason it
+/// cannot be read, which alone names no file, or with its damage.
 #[test]
-fn an_ingestor_names_the_tls_file_its_client_cannot_read_and_why() {
+fn an_ingestor_names_the_tls_file_its_client_cannot_use_and_why() {
     let directory = tempfile::tempdir().assured("a temporary directory can be created");
+    let shown = |unusable: Report<nervix_connector::ClientConfigError>| {
+        let failure = unusable.change_context(IngestorError::Resume { connector: "fake" });
+        ingestor_failure_reason(&failure)
+    };
     let missing = directory.path().join("missing.pem");
     let unread = nervix_connector::read_tls_file(&missing, "TLS CA certificate")
-        .expect_err("nothing was written to the fixture's path")
-        .change_context(IngestorError::Resume { connector: "fake" });
+        .expect_err("nothing was written to the fixture's path");
     assert_eq!(
-        ingestor_failure_reason(&unread),
+        shown(unread),
         format!(
             "failed to read TLS CA certificate '{}': No such file or directory (os error 2)",
             missing.display()
         )
     );
+    let key = directory.path().join("client.key");
+    let on_one_line = "-----BEGIN PRIVATE KEY-----MadeUp-----END PRIVATE KEY-----";
+    std::fs::write(&key, on_one_line).assured("the fixture is writable");
+    let damaged = nervix_connector::TlsFile::read(key.clone(), "TLS private key")
+        .assured("the fixture was just written")
+        .required_private_key()
+        .expect_err("a key on one line is a section without an end");
+    let named = format!(
+        "TLS private key '{}' has a PEM section without an end",
+        key.display()
+    );
+    assert_eq!(shown(damaged), named);
 }
 
 #[nervix_primitives::test]
