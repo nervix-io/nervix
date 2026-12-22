@@ -696,9 +696,10 @@ own contract.
 - `turmoil` mode, dependency and scheduler-conflict checks, socket, certificate-clock, entropy
   and CPU seams, runner, scenario driver, failure records and replay, scenarios and their committed
   seeds and bounds, recipes and CI. [Deterministic Interconnect Simulation](docs/src/interconnect-simulation.md)
-- `scripts/chaos`, Compose deployment, fixtures, image pins, verifiers and self-tests, `justfile`
-  chaos recipes, the `Chaos` workflow and `Docker Build` chaos and diagnostic-image jobs.
-  Product contracts verified by chaos remain with their owners. [External Cluster Chaos](docs/src/cluster-chaos.md)
+- `scripts/chaos`, Compose deployment, fixtures, image pins, verifiers and self-tests, how a task
+  proves a [correctness fix](#correctness-fixes), `justfile` chaos recipes, the `Chaos` workflow
+  and `Docker Build` chaos and diagnostic-image jobs. Product contracts verified by chaos remain
+  with their owners. [External Cluster Chaos](docs/src/cluster-chaos.md)
 - All CI-affecting labels. [Developing Nervix](docs/src/developing-nervix.md#ci-labels)
 - What licensing grants and never limits, unlicensed operation, persistent and ephemeral activation,
   maintaining and obtaining a license. Update for every change to licensing behavior, free policy,
@@ -1912,6 +1913,31 @@ open questions only at the user's request or with their agreement.
   qualify resolved diagnostics. Primitive conformance compares backends. These checks and
   mode compilation supply no production-owner concurrency execution evidence. Exclusively
   owned collection or compiler-analysis changes make no concurrency claim and need no model.
+
+### Correctness fixes
+
+A correctness fix removes a way for Nervix to lose, repeat, reorder or change data it accepted,
+or to tell a source something untrue about that data. Its ClickUp task carries the
+`correctness` tag, and the fix is proven on the packaged image by the external chaos suite, as
+part of that task and never as a task of its own.
+
+- **Red first.** Before the fix is written, a chaos scenario fails on the image built from the
+  base revision, with the defect's own symptom named in its ledger or verdict. The task adds a
+  scenario the suite lacks. A load shape, source kind or verdict the reproduction needs joins
+  the one shared harness under `scripts/chaos`, never a second harness.
+- **Green after.** The same scenario, unchanged, passes five consecutive runs on the release
+  image and one on the diagnostic image built from the fix.
+- **Strict.** Its verdict admits no tolerance that could hide the symptom. An operation meant
+  to lose and repeat nothing allows no duplicate, replay duplicates included.
+- **It stays.** The scenario joins a suite, so the defect cannot return unnoticed.
+- **Recorded.** The task records on ClickUp the base and fixed revisions, the image digests,
+  the commands, and the red and green results with their artifacts.
+
+When chaos cannot reproduce the defect, the task says why and names the Shuttle, Loom, Turmoil
+or Cucumber evidence that covers it instead, and the human directing the session approves that
+exception on the task before the fix is accepted. A scenario that never failed proves nothing
+about the defect and does not count. A change that rewrites a path such a scenario covers,
+without being a fix itself, keeps that scenario green before and after.
 
 ### Property tests and fuzzing
 
