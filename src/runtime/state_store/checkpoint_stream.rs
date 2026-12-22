@@ -55,7 +55,8 @@ impl RuntimeStateStore {
         // rather than losing the checkpoint.
         self.executor
             .run_blocking(reservation, move |_charge, cancellation| {
-                let file = std::fs::File::open(artifact.path())
+                let file = artifact
+                    .open_at(0)
                     .change_context(RuntimePersistenceError::RestoreRead)?;
                 writer.publish_checkpoint_stream(
                     &placement,
