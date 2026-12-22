@@ -1061,6 +1061,112 @@ async fn the_ingestor_stopping_ends_a_poll_waiting_for_a_data_path_permit() {
     fixture.finish().await;
 }
 
+/// What a loop has under way at its host.
+#[cfg(feature = "testing")]
+#[derive(Clone, Copy, Debug)]
+enum UnderWay {
+    UnacknowledgedIntake,
+    AcknowledgedIntake,
+    PollIntake,
+    /// The delivery of a payload a pause retained.
+    Replay,
+}
+
+/// The unit's cut, which an enforced stop gives, ends whatever a loop has under way at its host,
+/// and what the loop begins at its host afterwards. All of it ends as stopped, so the loop takes it
+/// for its stop and not for a failure, and nothing of it stays counted as the unit's work.
+///
+/// The source itself is not stopped here, and the rows wait on the way to their routes, where its
+/// stop alone would let them finish.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn an_enforced_stops_cut_ends_whatever_a_loop_has_under_way() {
+    for work in [
+        UnderWay::UnacknowledgedIntake,
+        UnderWay::AcknowledgedIntake,
+        UnderWay::PollIntake,
+        UnderWay::Replay,
+    ] {
+        let mut fixture = UnfoldingDomain::start().await;
+        let quiesce = quiesce_control(
+            &fixture,
+            IngestQuiesceMode::Buffer {
+                max_size: "1MiB".to_string(),
+                overflow: IngestQuiesceOverflow::DropOldest,
+            },
+        );
+        let (_running, shutdown) = watch::channel(false);
+        let mut host = fixture
+            .host(quiesce.clone(), shutdown, WAITING_INTAKE)
+            .await;
+        if let UnderWay::Replay = work {
+            quiesce.engage(IngestorQuiesceCause::EntityHold);
+            take_in_unacknowledged(&mut host, 7)
+                .await
+                .expect("the pause buffer retains the batch");
+            quiesce.release(IngestorQuiesceCause::EntityHold);
+        }
+        let ingestor = DomainNodeRef::node_in(
+            fixture.domain.clone(),
+            ModelKind::Ingestor,
+            fixture.ingestor.clone(),
+        );
+        let faults = &fixture.runtime.inner.fault_injection;
+        faults.pause_ingestor_dispatch(ingestor.clone());
+
+        let payload = br#"{"user_id":7}"#;
+        let looped = nervix_primitives::task::spawn(async move {
+            let messages = vec![IngestorIntakeMessage {
+                payload,
+                metadata: IngestMetadataRow::headers(
+                    &NoIngestHeaders,
+                    &nervix_connector::NoIngestMetadata(0),
+                ),
+            }];
+            let ended = match work {
+                UnderWay::UnacknowledgedIntake => {
+                    IngestorLoopServices::intake_unacknowledged(&mut host, messages, None).await
+                }
+                UnderWay::AcknowledgedIntake => {
+                    IngestorLoopServices::intake_acknowledged(&mut host, messages, None)
+                        .await
+                        .map(drop)
+                }
+                UnderWay::PollIntake => {
+                    PacedIngestorLoopServices::intake_poll(&mut host, poll_of(7), NonZeroUsize::MIN)
+                        .await
+                        .map(drop)
+                }
+                UnderWay::Replay => IngestorLoopServices::replay_buffered(&mut host)
+                    .await
+                    .map(drop),
+            };
+            let begun_later = IngestorLoopServices::flush(&mut host).await;
+            [ended, begun_later]
+        });
+        nervix_primitives::time::timeout(
+            Duration::from_secs(10),
+            faults.wait_for_ingestor_dispatch_pause(&ingestor),
+        )
+        .await
+        .expect("the row reaches the way to its routes");
+        assert_eq!(fixture.admitted_work(), 1, "{work:?}");
+        fixture.cut.cancel();
+
+        let ended = nervix_primitives::time::timeout(Duration::from_secs(10), looped)
+            .await
+            .expect("the cut ends the work while its rows still wait")
+            .expect("the loop's task does not panic");
+        for ended in ended {
+            let stopped = ended.expect_err("the cut ends the work before it completes");
+            assert!(stopped.current_context().stopped(), "{work:?}: {stopped:#}");
+        }
+        assert_eq!(fixture.admitted_work(), 0, "{work:?}");
+        assert_eq!(quiesce.counters().buffered_records, 0, "{work:?}");
+        fixture.finish().await;
+    }
+}
+
 /// A new quiesce whose mode buffers what arrives takes over a batch waiting for a data-path permit:
 /// the buffer retains it, counted with its bytes, and it is delivered when the buffer drains after
 /// resume.

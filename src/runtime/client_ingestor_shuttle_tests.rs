@@ -2,7 +2,9 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariants the admission fence against a quiesce and an endpoint's answers are
-//!   held to while admissions, acknowledgements, closes and endings race.
+//!   held to while admissions, acknowledgements, closes and endings race. The invariant that a
+//!   graceful stop counts an admitted batch until its rows are in the graph, and that an enforced
+//!   one answers every batch the admission worker has exactly once.
 //! - **Depends on.** The client ingestor endpoint, the ingestor quiesce control, ACK roots and
 //!   their trackers, and the model harness's Shuttle runner.
 //! - **Must not know.** Sessions, the interconnect, or the graph behind the admission worker.
@@ -21,7 +23,7 @@ use nervix_model_harness::shuttle::{check_interleavings, check_random_and_pct};
 use nervix_models::{
     AckWindow, ClientEndpointContract, ClientProcessingFailure, ClientProducerEndReason,
     ClientProducerLimits, ClientProducerPolicy, ClientSubmissionOutcome, FieldName,
-    IngestQuiesceMode, ParseAsType, SchemaField,
+    IngestQuiesceMode, ParseAsType, SchemaField, StopEnding, StopRequestId,
 };
 use nervix_primitives::sync::{StdArc, mpsc, oneshot};
 // Real atomics are not Shuttle scheduling points, so each record below changes in the same
@@ -275,27 +277,14 @@ const LOOKS: usize = 1024;
 fn a_stop_meets_a_batch_on_its_way_into_the_graph() {
     shuttle::future::block_on(async {
         let runtime = Runtime::default();
-        let domain = domain("tenant");
-        let ingestor = named::<IngestorName>("orders_in");
-        install_unpaced_test_domain(&runtime, &domain);
-        let (orders, mut graph) = mpsc::channel(1);
-        let worker = tests::admission_worker(
-            &runtime,
-            &domain,
-            &ingestor,
-            HashMap::from_iter([(named("orders"), orders)]),
-        );
-        runtime
-            .inner
-            .domain_routings
-            .get(&domain)
-            .verified("the domain was installed above")
-            .store(StdArc::new(DomainRoutingSnapshot {
-                relay_schemas: HashMap::from_iter([(named("orders"), worker.schema.clone())]),
-                ..DomainRoutingSnapshot::default()
-            }));
+        let (worker, mut graph) = tests::worker_feeding_a_graph(&runtime);
+        let domain = worker.request.context.domain.clone();
         let unit = DomainNodeUnitRef::new(
-            DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor),
+            DomainNodeRef::node_in(
+                domain.clone(),
+                ModelKind::Ingestor,
+                worker.request.context.ingestor.clone(),
+            ),
             nervix_models::Unit::SINGLE,
         );
         runtime
@@ -336,6 +325,9 @@ fn a_stop_meets_a_batch_on_its_way_into_the_graph() {
                 assert_eq!(refusal, ClientSubmissionRefusal::Suspended);
                 false
             }
+            AdmissionResult::Interrupted => {
+                panic!("only an enforced stop cuts a batch on its way into the graph")
+            }
         };
         assert!(
             graph.try_recv().is_err(),
@@ -355,6 +347,125 @@ fn a_stop_meets_a_batch_on_its_way_into_the_graph() {
 #[test]
 fn shuttle_a_stop_counts_an_admitted_batch_until_its_rows_are_in_the_graph() {
     check_random_and_pct(a_stop_meets_a_batch_on_its_way_into_the_graph);
+}
+
+/// Two batches one producer submitted, which the admission worker of its running ingestor has in
+/// hand or waiting while an enforced stop tears the domain down.
+///
+/// The channel the ingestor's route sends to stands for the graph and has no room, so nothing but
+/// the unit's cut ends an admitted batch's way into it.
+fn an_enforced_stop_meets_a_worker_with_batches() {
+    shuttle::future::block_on(async {
+        let runtime = Runtime::default();
+        let (worker, mut graph) = tests::worker_feeding_a_graph(&runtime);
+        let domain = worker.request.context.domain.clone();
+        let unit = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                domain.clone(),
+                ModelKind::Ingestor,
+                worker.request.context.ingestor.clone(),
+            ),
+            nervix_models::Unit::SINGLE,
+        );
+        let occupied = worker
+            .request
+            .parametrized_senders
+            .get(&named::<RelayName>("orders"))
+            .cloned()
+            .assured("the fixture's route feeds this relay")
+            .try_reserve_owned()
+            .assured("the graph has one free place before anything is admitted");
+        let work = worker.request.work.clone();
+        let cut = worker.cut.clone();
+        let (handed_over, jobs) = mpsc::channel(2);
+        for id in [1, 2] {
+            let job = AdmissionJob {
+                submission: submission(id),
+                ..tests::submitted_row(&runtime).await
+            };
+            handed_over
+                .send(job)
+                .await
+                .assured("the worker's channel has room for both batches");
+        }
+        let (reports, mut reported) = mpsc::unbounded_channel();
+        let (shutdown, stopping) = watch::channel(false);
+        let running = nervix_primitives::task::spawn(worker.run(ClientSubmissions {
+            jobs,
+            reports,
+            shutdown: stopping,
+        }));
+        runtime.inner.ingestors.insert(
+            unit,
+            IngestorRuntime {
+                shutdown: StdArc::new(shutdown),
+                cut,
+                parametrized: Vec::new(),
+                tasks: vec![running],
+                endpoint_intake: None,
+                domain_offsets: None,
+            },
+        );
+
+        let_the_raced_work_go_on().await;
+        end_test_domain_stop(
+            &runtime,
+            &domain,
+            StopEnding::Enforced {
+                by: StopRequestId::Licensing,
+            },
+        );
+        runtime
+            .stop_domain_ingestors(&domain, RouteStop::Now, runtime.graceful_task_stop())
+            .await;
+
+        let mut answered = BTreeSet::new();
+        while let Some(command) = reported.recv().await {
+            let EndpointCommand::Admission(AdmissionReport {
+                submission, result, ..
+            }) = command
+            else {
+                panic!("a worker only reports the batches it was handed");
+            };
+            assert!(
+                answered.insert(submission.get().get()),
+                "a batch an enforced stop met was answered twice"
+            );
+            match result {
+                AdmissionResult::Refused { refusal, .. } => {
+                    assert_eq!(refusal, ClientSubmissionRefusal::Suspended);
+                }
+                AdmissionResult::Interrupted => {}
+                // The ending stops the domain's clock ahead of the teardown, and a batch that
+                // reads it in between fails.
+                AdmissionResult::Admitted { completion, .. } => {
+                    let outcome = completion.wait().await;
+                    assert!(
+                        matches!(outcome, AckOutcome::NoAck(_)),
+                        "a batch that never entered the graph was completed: {outcome:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            answered,
+            BTreeSet::from([1, 2]),
+            "an enforced stop left a batch without an answer"
+        );
+        assert_eq!(work.admitted_work(), 0, "a cut batch stayed in hand");
+        drop(occupied);
+        assert!(
+            graph.try_recv().is_err(),
+            "nothing of a batch an enforced stop met enters the graph after it"
+        );
+    });
+}
+
+/// An enforced stop ends a client ingestor whatever its worker has in hand: every batch has exactly
+/// one answer, none is told that it was completed, and none stays counted.
+#[test]
+fn shuttle_an_enforced_stop_answers_every_batch_a_worker_has_once_and_leaves_none_in_hand() {
+    check_random_and_pct(an_enforced_stop_meets_a_worker_with_batches);
 }
 
 /// How the model ends its producer.

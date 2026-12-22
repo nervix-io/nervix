@@ -4185,7 +4185,7 @@ record, never that processing failed only because the domain stopped.
 
 **The graph.** `fixtures/stopped-requests.plexus` runs in its own domain, `chaos_requests`. An `HTTP
 ENDPOINT` ingestor in `MODE ACK` with `ON QUIESCE REJECT` decodes each body with a JAQ program that
-counts to a large number and hands the record on unchanged, which took a little under a second on a
+counts to a large number and hands the record on unchanged, which takes about two seconds on a
 developer worker. The record then goes into a relay parametrized by branch, with two partitions, and
 an emitter delivers it to `chaos_requests_output`. The request is answered once Kafka has confirmed
 the record, so for most of the time an endpoint has a request in hand, nothing of it has reached the
@@ -4202,8 +4202,10 @@ times, or the error that ended it.
 
 1. The graph is installed and `START` follows. The client starts.
 2. Twelve rounds follow. Each waits, for at most 60 seconds, until every node has completed a
-   request since the domain started. It then makes a `STOP` through the packaged CLI while the next
-   requests are being decoded, and a `START` after every `STOP` but the last.
+   request since the domain started. It then waits until a request has completed within the last
+   300 milliseconds, whose worker posts its next one a tenth of a second after the answer, and makes
+   a `STOP` through the packaged CLI at once. The domain begins to stop a few tenths of a second
+   later, while that next request is being decoded. A `START` follows every `STOP` but the last.
 3. The client stops. The domain is stopped as well, so nothing can reach the output any more, and
    the run reads it as it stands.
 
@@ -4228,9 +4230,12 @@ requests were answered `completed`:
 | `missing-records`, `duplicate-records`, `changed-records`, `unexpected-records` | The record of a completed request did not arrive exactly once with its content, or the record of a refused or failed request arrived |
 
 A request that arrives while its domain is stopping or stopped is refused, with 404 or with 503 and
-`not_admitted`, which is no symptom. The record of a request that ended without an answer, or with
-an unknown outcome, may or may not have arrived, so the strict verdict leaves it out; its own
-symptom judges it.
+`not_admitted`, which is no symptom. Neither is a 503 without a body: that is how a node refuses a
+request on a route no ingestor serves yet, such as while a `START` brings the ingestor up. Every
+answer to a request the endpoint let in has a body, and the record of a refused one that arrives all
+the same is an unexpected record. The record of a request that ended without an answer, or with an
+unknown outcome, may or may not have arrived, so the strict verdict leaves it out; its own symptom
+judges it.
 
 **On the base revision.** The stop does not count an acknowledged request as work until its rows
 reach a relay. While every node decodes one, it finds nothing in motion and ends the domain. Each of
@@ -4244,8 +4249,8 @@ delivered exactly once.
 `statements.ndjson`, and the answers in `answers.json`, which lists the requests each `STOP` met in
 hand. It also keeps the accepted, delivered and judged ledgers, `delivery.json` and `verdict.json`.
 `results/stopped-requests-progress.json` summarizes them. `just test-chaos-stopped-requests` checks
-the option rules, the record generator, the reading of the answers, when a run exercised the stop,
-and the verdict, without Docker.
+the option rules, the record generator, when a round makes its `STOP`, the reading of the answers,
+when a run exercised the stop, and the verdict, without Docker.
 
 ### Burst Loads
 

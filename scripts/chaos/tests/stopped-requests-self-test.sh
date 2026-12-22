@@ -108,11 +108,15 @@ printf '0' >"${tmp_dir}/cli.exit"
 stopped_requests_statement "${case_dir}" 5 STOP >/dev/null
 ! stopped_requests_timed "${case_dir}" || fail 'a STOP whose answer names no time of its beginning counted as timed'
 
+# A request answered with an outcome object has that object's bytes as its body, and one without has
+# an empty body unless BODY_BYTES says otherwise.
 request() {
     jq -nc --argjson sequence "$1" --arg target "$2" --argjson started "$3" --argjson ended "$4" \
-        --argjson status "$5" --argjson outcome "$6" \
+        --argjson status "$5" --argjson outcome "$6" --argjson body_bytes "${7:-0}" \
         '{kind: "post", sequence: $sequence, worker: 0, target: $target, started_ms: $started,
-          at_ms: $ended, status: $status, retry_after: null, outcome: $outcome}'
+          at_ms: $ended, status: $status, retry_after: null,
+          body_bytes: (if $outcome == null then $body_bytes else ($outcome | tojson | length) end),
+          outcome: $outcome}'
 }
 completed='{"outcome":"completed"}'
 failed='{"outcome":"processing_failed","cause":"rejected"}'
@@ -133,6 +137,23 @@ stopped_requests_read_ledger() {
 stopped_requests_serving 100 || fail 'three nodes that each completed a request do not count as serving'
 request 5 nervix-1:8080 1200 2100 200 "${completed}" >>"${case_dir}/requests.ndjson"
 stopped_requests_serving 1000 || fail 'a node that completed a request after a refusal does not count as serving'
+
+# A STOP follows a request that has just completed: neither one that completed longer ago nor one
+# that was just refused counts, and the wait for one ends with its bound.
+now_ms="$(epoch_ms)"
+{
+    request 1 nervix-1:8080 100 "$((now_ms - stopped_requests_completion_age_ms - 1000))" 200 "${completed}"
+    request 2 nervix-2:8080 100 "$((now_ms + 60000))" 503 "${suspended}"
+} >"${case_dir}/requests.ndjson"
+! stopped_requests_just_completed || fail 'a request that completed long ago counted as just completed'
+overall_deadline=$((SECONDS + 600))
+(
+    stopped_requests_serving_bound=1
+    ! stopped_requests_await_completion
+) || fail 'the wait for a completed request ended without one'
+request 3 nervix-1:8080 100 "$((now_ms + 60000))" 200 "${completed}" >>"${case_dir}/requests.ndjson"
+stopped_requests_just_completed || fail 'a request that has just completed is not seen'
+stopped_requests_await_completion || fail 'the wait for a completed request did not end with one'
 
 # --- The answers and whether the run exercised the stop -------------------------------------------
 
@@ -157,17 +178,19 @@ statement() {
     request 9 nervix-1:8080 1950 1960 500 null
     request 10 nervix-1:8080 1950 1960 503 null
     request 11 nervix-1:8080 1300 1450 200 "${completed}"
-    printf '{"kind":"posts_finished","worker":0,"posted":11}\n'
+    request 12 nervix-1:8080 1950 1960 503 null 4
+    printf '{"kind":"posts_finished","worker":0,"posted":12}\n'
 } >"${case_dir}/requests.ndjson"
 # The domain begins to stop at 1500. Request 11 ended after the STOP was requested and before that, so
-# the stop did not meet it.
+# the stop did not meet it. No ingestor served the route of request 10, whose 503 has no body, and
+# the body of request 12 says nothing the endpoint could have said.
 statement 1 STOP 1400 1920 0 true >"${case_dir}/statements.ndjson"
 statement 2 START 1930 1940 0 false >>"${case_dir}/statements.ndjson"
 stopped_requests_answers "${case_dir}"
-jq -e '.requests == 11 and .completed == [1, 2, 11] and .refused == [5, 6] and .failed == [3, 7]
+jq -e '.requests == 12 and .completed == [1, 2, 11] and .refused == [5, 6, 10] and .failed == [3, 7]
        and .unknown == [4] and .unanswered == [8]
-       and (.unexpected | map({sequence, status})) == [{sequence: 9, status: 500}, {sequence: 10, status: 503}]
-       and .by_answer == {completed: 3, refused: 2, failed: 2, unknown: 1, unanswered: 1, unexpected: 2}
+       and (.unexpected | map({sequence, status})) == [{sequence: 9, status: 500}, {sequence: 12, status: 503}]
+       and .by_answer == {completed: 3, refused: 3, failed: 2, unknown: 1, unanswered: 1, unexpected: 2}
        and .stops == 1
        and .in_hand_at_stop == [{statement: 1, requests: 3, targets: 3,
                                  answered: {completed: 1, failed: 1, unknown: 1}}]

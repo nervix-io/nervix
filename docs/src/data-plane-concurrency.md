@@ -3080,6 +3080,12 @@ admission raises each count with a read-modify-write, and the drain reads each w
 read-modify-write after the engagement published, so one side observes the other in the C11 memory
 model, not only on processors whose read-modify-writes are full barriers.
 
+A batch that is still being validated is not admitted, so no drain waits for it, and its ingestor's
+stop ends the validation. The worker polls the stop signal beside the decoding and beside the
+computation of the batch's rate-limit cost, and refuses the batch as the fence would. An admitted
+batch is work a stop waits for. An enforced stop of the domain cuts its way into the graph, and the
+worker then reports it as of unknown outcome, because some of its rows can be in the graph already.
+
 An ingestor's host takes in input nothing acknowledges by the same order, with its unit's work count
 in place of a root. It counts the input before it reads the quiesce publication it takes the input
 in under, and it counts a payload its pause buffer hands back before the payload leaves the buffer.
@@ -3139,6 +3145,15 @@ it:
   polls the transport's hold hook beside it, and the payload counts in its unit's admitted work
   until a flush handed its rows to their routes, so a drain, a handoff and a graceful stop wait for
   it. The race holds no lock and no guard across an await
+- what an ingestor unit's source has in hand is cut by an enforced stop of its domain, and otherwise
+  only with the source's whole task, when the limit of the node's termination passes. Each unit has
+  one cancellation token for the enforced stop, its cut, which the teardown cancels once, after it
+  signalled the unit's stop. The ingestor host polls the token beside every intake, replay and
+  flush, and a client ingestor's worker beside the dispatch of every admitted batch. The work is
+  polled first, so work that completes in that poll counts as done. Work that is cut is dropped as a
+  whole, which returns its place, its memory and its count. The wait has no limit and holds no
+  guard. Each operation takes the token's own lock briefly as it begins, waits and ends, and only
+  the giving of the cut contends for it, because one task drives a unit's source
 - one processor branch serializes its own batches, while other branches remain
   independent
 - accepted branch input and programs that cannot run inline wait for a permit of their CPU

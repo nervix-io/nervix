@@ -27,10 +27,11 @@ use arrow_schema::Schema as ArrowSchema;
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIncarnation, ClusterNodeName,
     CreateParametrizer, CreateSchema, DomainConfig, DomainName, DomainPace, DomainState,
-    DomainStatus, ErrorArms, Expression, FieldName, FieldReference, FieldScope, IngestQuiesceMode,
-    IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName, ParseAsType,
-    ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization, RouteParametrization,
-    SchemaField, SchemaFingerprint, SchemaName, Timestamp,
+    DomainStatus, DomainStop, DomainStopCause, DomainStopEnding, ErrorArms, Expression, FieldName,
+    FieldReference, FieldScope, IngestQuiesceMode, IngestorName, ModelKind, ModelName,
+    NodeParametrization, ParametrizerName, ParseAsType, ProcessorOutput, ProcessorOutputs,
+    RelayName, ResolvedParametrization, RouteParametrization, SchemaField, SchemaFingerprint,
+    SchemaName, StopEnding, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -555,6 +556,27 @@ pub(super) fn install_unpaced_test_domain(runtime: &super::Runtime, domain: &Dom
         domain.clone(),
         StdArc::new(ArcSwap::from_pointee(DomainRoutingSnapshot::default())),
     );
+}
+
+/// End `domain` as the stop that ended as `ending` does, while this node still owes the report of
+/// what its teardown cut, so whatever tears the domain down next does so as that stop asks.
+pub(super) fn end_test_domain_stop(
+    runtime: &super::Runtime,
+    domain: &DomainName,
+    ending: StopEnding,
+) {
+    let ended = DomainStopEnding {
+        cause: DomainStopCause::Operator,
+        ending,
+        resolved: Vec::new(),
+        report: None,
+    };
+    let state = DomainState {
+        status: DomainStatus::Stopped,
+        stop: Some(DomainStop::Ended(ended)),
+        ..unpaced_domain_state(domain.as_str())
+    };
+    runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
 }
 
 /// Publish the routing of `domain` with the boundary services of `relays`, as a schedule that runs

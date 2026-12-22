@@ -189,14 +189,15 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
 
 `STOP ENFORCE AFTER <duration>;` ends the domain's tasks at once once its time has passed: work
 still in motion is answered "not processed", the last snapshot of every processor's branch state is
-left as it was, and the answer says the stop was enforced and lists what it cut. A window branch
-continues from that snapshot after `START`, without the rows it confirmed after it ([Window
-Acknowledgements And Recovery](processors.md#window-acknowledgements-and-recovery)). A zero duration
-enforces at once. `STOP CANCEL AFTER <duration>;` withdraws its request once its time has passed: a
-domain left with no request runs on, intake resumes, its endpoints are published again, and nothing
-is cut. The answer of a cancelled request fails, says it was cancelled and names what the stop was
-waiting for. A statement carries at most one of the two clauses; each counts from when its command
-was admitted.
+left as it was, and the answer says the stop was enforced and lists what it cut. A request or a
+client batch that an ingestor still has in hand is cut too, and its client hears that the outcome is
+unknown, because some of its records can have reached the graph already. A window branch continues
+from that snapshot after `START`, without the rows it confirmed after it ([Window Acknowledgements
+And Recovery](processors.md#window-acknowledgements-and-recovery)). A zero duration enforces at
+once. `STOP CANCEL AFTER <duration>;` withdraws its request once its time has passed: a domain left
+with no request runs on, intake resumes, its endpoints are published again, and nothing is cut. The
+answer of a cancelled request fails, says it was cancelled and names what the stop was waiting for.
+A statement carries at most one of the two clauses; each counts from when its command was admitted.
 
 A `STOP` that finds the domain stopping joins its stop as a request of its own. The earliest
 `ENFORCE` of any request ends the stop for all of them, and a `CANCEL` withdraws only its own

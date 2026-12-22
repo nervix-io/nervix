@@ -2412,6 +2412,14 @@ impl BatchSettlement {
         host.record_transport_failure(error, self.retry.after(error));
         host.report_error(format!("{error:#}"));
     }
+
+    /// Reports that the stop left `positions` of the batch unconfirmed. A transport that keeps no
+    /// position presents nothing again, so nothing is reported for it.
+    fn record_unconfirmed_stop(self, host: &IngestorLoopHost, positions: usize) {
+        if self.position_class != PositionClass::None {
+            host.record_unconfirmed_stop(positions);
+        }
+    }
 }
 
 /// A transport can be ready before the external entity it addresses has been verified.

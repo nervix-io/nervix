@@ -15,6 +15,7 @@
 
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
+use nervix_execution::CpuSemaphore;
 use nervix_models::{
     AckWindow, ClientEndpointContract, ClientProducerAdmission, ClientProducerEndReason,
     ClientProducerLimits, ClientProducerPolicy, ClientProducerRefusal, ClientSubmissionOutcome,
@@ -23,7 +24,10 @@ use nervix_models::{
 use nervix_primitives::{sync::mpsc, time::timeout};
 
 use super::*;
-use crate::runtime_ack::{AckCompletion, AckSet};
+use crate::{
+    runtime::test_fixtures::{CpuPlace, FilledCpuPlace, single_worker_executor},
+    runtime_ack::{AckCompletion, AckSet},
+};
 
 /// Generously longer than any step here takes, so only a hang reaches it.
 const WAIT: Duration = Duration::from_secs(30);
@@ -115,6 +119,33 @@ pub(super) fn admission_worker(
     }
 }
 
+/// The admission worker of the client ingestor `orders_in` of a new domain `tenant` of `runtime`,
+/// and the input of the relay its route feeds, which has room for one batch and stands for the
+/// graph.
+pub(super) fn worker_feeding_a_graph(
+    runtime: &Runtime,
+) -> (ClientIntake, mpsc::Receiver<EntrypointInput>) {
+    let domain = domain("tenant");
+    install_unpaced_test_domain(runtime, &domain);
+    let (orders, graph) = mpsc::channel(1);
+    let worker = admission_worker(
+        runtime,
+        &domain,
+        &named::<IngestorName>("orders_in"),
+        HashMap::from_iter([(named("orders"), orders)]),
+    );
+    runtime
+        .inner
+        .domain_routings
+        .get(&domain)
+        .verified("the domain was installed above")
+        .store(StdArc::new(DomainRoutingSnapshot {
+            relay_schemas: HashMap::from_iter([(named("orders"), worker.schema.clone())]),
+            ..DomainRoutingSnapshot::default()
+        }));
+    (worker, graph)
+}
+
 /// One row a producer submitted, as the admission worker takes it over.
 pub(super) async fn submitted_row(runtime: &Runtime) -> AdmissionJob {
     use crate::runtime_schema::{RuntimeValue, test_runtime_row};
@@ -162,6 +193,199 @@ async fn runtime_report_chain_admitted_client_batch_log() {
             .fields["error"],
         "failed to establish ingestion time for 'tenant.orders_in': domain 'tenant' clock is \
          unavailable to ingestor 'orders_in': domain 'tenant' is missing from this runtime"
+    );
+}
+
+/// Nothing of a batch being decoded is in the graph, so no stop waits for it: its decoding ends with
+/// the stop, and its producer hears what the admission fence would refuse it with, which tells a
+/// domain's stop from the intake a node's shutdown ends for good.
+#[nervix_primitives::test]
+async fn a_stop_ends_the_decoding_of_a_batch_and_refuses_it() {
+    for (quiesced, expected) in [
+        (None, ClientSubmissionRefusal::Suspended),
+        (
+            Some(IngestorQuiesceCause::DomainStop),
+            ClientSubmissionRefusal::Suspended,
+        ),
+        (
+            Some(IngestorQuiesceCause::Shutdown),
+            ClientSubmissionRefusal::Draining,
+        ),
+    ] {
+        let executor = single_worker_executor();
+        let runtime = Runtime::with_executor(executor.clone());
+        let (worker, mut graph) = worker_feeding_a_graph(&runtime);
+        let batch = submitted_row(&runtime).await;
+        let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
+        if let Some(cause) = quiesced {
+            worker.request.quiesce.engage(cause);
+        }
+        let (stopping, mut stop) = watch::channel(false);
+        {
+            let mut admission = std::pin::pin!(worker.admit(batch, &mut stop));
+            assert!(
+                futures_util::poll!(admission.as_mut()).is_pending(),
+                "the batch's decoding waits for the one data-path permit"
+            );
+            stopping.send_replace(true);
+
+            let outcome = timeout(WAIT, admission)
+                .await
+                .assured("the stop ends the decoding while the permit is still held");
+            let AdmissionResult::Refused { refusal, .. } = outcome else {
+                panic!("a batch whose decoding a stop ended was never admitted");
+            };
+            assert_eq!(refusal, expected, "stopped under {quiesced:?}");
+        }
+        assert_eq!(worker.request.work.admitted_work(), 0);
+        assert!(
+            graph.try_recv().is_err(),
+            "nothing of a refused batch enters the graph"
+        );
+        filled.release().await;
+    }
+}
+
+/// A worker its unit stops while it decodes a batch refuses that batch and the one handed over
+/// behind it, each once, and ends without waiting for the decoding.
+#[nervix_primitives::test]
+async fn a_worker_stopped_while_it_decodes_refuses_what_it_has_and_ends() {
+    let executor = single_worker_executor();
+    let runtime = Runtime::with_executor(executor.clone());
+    let (worker, _graph) = worker_feeding_a_graph(&runtime);
+    let decoding = submitted_row(&runtime).await;
+    let waiting = AdmissionJob {
+        submission: submission(2),
+        ..submitted_row(&runtime).await
+    };
+    let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
+    let data_path = CpuPlace::from(CpuSemaphore::DataPath);
+    let waiting_before = data_path.waiting(&executor.snapshot());
+    let (handed_over, jobs) = mpsc::channel(2);
+    for job in [decoding, waiting] {
+        handed_over
+            .send(job)
+            .await
+            .assured("the worker holds its side of the channel");
+    }
+    let (reports, mut reported) = mpsc::unbounded_channel();
+    let (stopping, shutdown) = watch::channel(false);
+    let running = nervix_primitives::task::spawn(worker.run(ClientSubmissions {
+        jobs,
+        reports,
+        shutdown,
+    }));
+    timeout(WAIT, async {
+        while data_path.waiting(&executor.snapshot()) == waiting_before {
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .assured("the first batch's decoding waits for the one data-path permit");
+    stopping.send_replace(true);
+
+    timeout(WAIT, running)
+        .await
+        .assured("the worker ends while the permit is still held")
+        .assured("the worker does not panic");
+    let mut refused = Vec::new();
+    while let Some(command) = reported.recv().await {
+        let EndpointCommand::Admission(AdmissionReport {
+            submission,
+            result: AdmissionResult::Refused { refusal, .. },
+            ..
+        }) = command
+        else {
+            panic!("a stopping worker admits nothing it has not decoded");
+        };
+        refused.push((submission, refusal));
+    }
+    assert_eq!(
+        refused,
+        vec![
+            (submission(1), ClientSubmissionRefusal::Suspended),
+            (submission(2), ClientSubmissionRefusal::Suspended),
+        ]
+    );
+    filled.release().await;
+}
+
+/// An enforced stop cuts an admitted batch on its way into the graph: whether any of it entered is
+/// unknown, and the batch no longer counts among its ingestor's work.
+#[nervix_primitives::test]
+async fn an_enforced_stop_cuts_an_admitted_batch_on_its_way_into_the_graph() {
+    let runtime = Runtime::default();
+    let (worker, _graph) = worker_feeding_a_graph(&runtime);
+    let (_running, mut stop) = watch::channel(false);
+    let taken = worker.admit(submitted_row(&runtime).await, &mut stop).await;
+    let AdmissionResult::Admitted { .. } = taken else {
+        panic!("the graph has room for the first batch");
+    };
+    let work = worker.request.work.clone();
+    assert_eq!(work.admitted_work(), 0, "the first batch is in the graph");
+    let cut = worker.cut.clone();
+    let batch = submitted_row(&runtime).await;
+    let admission =
+        nervix_primitives::task::spawn(async move { worker.admit(batch, &mut stop).await });
+    timeout(WAIT, async {
+        while work.admitted_work() == 0 {
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .assured("the second batch is admitted, and the graph has no room for it");
+    cut.cancel();
+
+    let outcome = timeout(WAIT, admission)
+        .await
+        .assured("the cut ends the batch's way into the full graph")
+        .assured("the worker does not panic");
+    let AdmissionResult::Interrupted = outcome else {
+        panic!("a batch an enforced stop cut was admitted, and its outcome is unknown");
+    };
+    assert_eq!(work.admitted_work(), 0, "a cut batch is no work in hand");
+}
+
+/// A batch an enforced stop cut has an unknown outcome, and the batch behind it takes the slot of
+/// the window it held.
+#[nervix_primitives::test]
+async fn a_batch_cut_on_its_way_into_the_graph_is_unknown_and_returns_its_slot() {
+    let mut fixture = Fixture::start();
+    fixture.install(1, 1, 1, WAIT);
+    let mut producer = fixture
+        .attach(fields(&["id"]), limits(4, 4096))
+        .await
+        .assured("an open with the right schema attaches");
+    producer.submit(1);
+    producer.submit(2);
+    let cut = fixture.next_job().await;
+    fixture.send(EndpointCommand::Admission(AdmissionReport {
+        attachment: cut.attachment,
+        submission: cut.submission,
+        result: AdmissionResult::Interrupted,
+    }));
+    assert_eq!(
+        producer.outcome().await,
+        (
+            1,
+            ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::Interrupted)
+        )
+    );
+
+    let next = fixture.next_job().await;
+    assert_eq!(next.submission, submission(2));
+    fixture.admit(&next, WAIT).ack_success();
+    assert_eq!(
+        producer.outcome().await,
+        (2, ClientSubmissionOutcome::Completed)
+    );
+    assert_eq!(
+        fixture.settled_gauges().await,
+        ClientIngestorGauges {
+            producers: 1,
+            ..ClientIngestorGauges::default()
+        },
+        "every answered batch leaves the counts"
     );
 }
 

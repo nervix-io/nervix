@@ -5,7 +5,7 @@
 # processing failed, or that its outcome is unknown, is a symptom of its own, as is a request that
 # ended without an answer, an answer of any other kind, a statement that failed and a STOP whose
 # answer does not say that every message in motion finished. A request the endpoint refused, because
-# its domain was stopping or stopped, is no symptom.
+# its domain was stopping, stopped or not serving yet after a START, is no symptom.
 def listed($name; $sequences):
     if ($sequences | length) > 0
     then {name: $name, count: ($sequences | length), sequences: $sequences[:20]}

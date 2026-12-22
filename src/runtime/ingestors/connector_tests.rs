@@ -1649,7 +1649,7 @@ async fn ingestor_loop_accepts_no_ack_messages_one_at_a_time() {
 /// Runs `policy` over three queued messages for a host whose intake of the second meets the
 /// ingestor's stop while it waits for its `RATE LIMIT` allowance.
 async fn run_policy_stopped_at_the_second_intake(
-    policy: IngestorAckPolicy,
+    policy: BrokerIngestorPolicy,
 ) -> Arc<Mutex<IngestorLoopObservations>> {
     let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
     let mut connector = empty_ingestor(observations.clone());
@@ -1661,7 +1661,7 @@ async fn run_policy_stopped_at_the_second_intake(
     run_ingestor_instance_with_retry(
         connector,
         IngestorLoopHost::new(services),
-        replayable(policy),
+        policy,
         shutdown_rx,
         nervix_connector::RetryBackoffSettings::default(),
     )
@@ -1679,7 +1679,7 @@ async fn a_stop_during_an_intake_hold_leaves_the_batch_unconfirmed_and_ends_the_
             retry: retry_policy(),
         },
     ] {
-        let observations = run_policy_stopped_at_the_second_intake(policy).await;
+        let observations = run_policy_stopped_at_the_second_intake(replayable(policy)).await;
         let observations = observations.lock();
         assert_eq!(
             observations.intake.len(),
@@ -1698,6 +1698,34 @@ async fn a_stop_during_an_intake_hold_leaves_the_batch_unconfirmed_and_ends_the_
             observations.reported_errors
         );
     }
+}
+
+/// A transport that keeps no position presents nothing again, so a stop that ends an intake of its
+/// source reports nothing there as left unconfirmed.
+#[nervix_primitives::test]
+async fn a_stop_reports_nothing_unconfirmed_on_a_transport_without_positions() {
+    let policy = BrokerIngestorPolicy::new(
+        IngestorAckPolicy::None,
+        PositionClass::None,
+        nervix_models::DataPlaneSettings::default(),
+    );
+    let observations = run_policy_stopped_at_the_second_intake(policy).await;
+    let observations = observations.lock();
+    assert_eq!(
+        observations.intake.len(),
+        2,
+        "the loop read nothing after the stop"
+    );
+    assert!(
+        observations.unconfirmed_stops.is_empty(),
+        "nothing presents the ended batch again: {:?}",
+        observations.unconfirmed_stops
+    );
+    assert!(
+        observations.reported_errors.is_empty(),
+        "a stop is no failure to report: {:?}",
+        observations.reported_errors
+    );
 }
 
 #[nervix_primitives::test]

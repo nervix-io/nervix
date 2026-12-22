@@ -19,9 +19,9 @@ CREATE WIRE JSON CODEC chaos_requests_json
   TO SCHEMA chaos_requests_record;
 
 // The program counts to a large number and hands the record on unchanged, so a request spends about
-// a second on its node after the endpoint admitted it and before its record reaches the relay.
+// two seconds on its node after the endpoint admitted it and before its record reaches the relay.
 CREATE JAQ JSON CODEC chaos_requests_costly TO SCHEMA chaos_requests_record
-  WITH JAQ TRANSFORMATIONS ON INGESTION 'reduce range(0; 10000000) as $step (.; .)';
+  WITH JAQ TRANSFORMATIONS ON INGESTION 'reduce range(0; 20000000) as $step (.; .)';
 
 CREATE SCHEMA chaos_requests_branch_key (
   branch_name STRING

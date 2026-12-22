@@ -2664,6 +2664,14 @@ counts it, and a suspension lets it dispatch, so it waits on. An ingestor whose 
 control waits on whatever the decision. A wait ends in a refusal only once the node's executor
 admits no more work, which the host treats as the ingestor's stop.
 
+An enforced stop of the domain ends more than that wait, because the operator no longer lets the
+work finish. Right after the stop signal the host ends whatever its loop has under way for a
+payload: an intake, wherever it is on its way to the routes, the delivery of a payload the pause
+buffer retained, or a flush. Each ends as stopped, so the positions stay unconfirmed in the same
+way. The cut never reaches a call into the connector: a cancelled read still returns what it took, a
+confirmation or a rejection under way runs to its outcome, and `close` ends the instance as at any
+other stop.
+
 For broker ingestors, `None` admits without an ACK root; `Sequential` requests one message and
 waits for its ACK tree; `Parallel` requests up to the declared in-flight limit within its batch
 timeout. The host takes in an acknowledged batch as one batch acknowledgement and waits for every

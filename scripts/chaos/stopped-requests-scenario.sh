@@ -5,20 +5,23 @@
 # request and by a strict delivery ledger.
 #
 # The domain chaos_requests installs fixtures/stopped-requests.plexus: an HTTP ENDPOINT ingestor in
-# MODE ACK whose codec spends about a second on every body, a relay parametrized by branch, and an
+# MODE ACK whose codec spends about two seconds on every body, a relay parametrized by branch, and an
 # emitter that delivers every record to Kafka before the request is answered. endpoint-client.py
 # posts records of the branches alpha and beta from three workers, one after another without a pause,
 # each record once and never again. On three nodes every worker posts to a node of its own, so every
 # node has a request in hand nearly all the time, and for most of that time nothing of it has reached
 # the relay yet.
 #
-# Each round waits until every node has completed a request since the domain started, then makes a
-# STOP while the next requests are being decoded, and starts the domain again. The last round leaves
-# it stopped, so once the client has ended nothing of the domain can publish any more.
+# Each round waits until every node has completed a request since the domain started, and then until
+# a request has just completed. The worker of that one posts its next a tenth of a second later, so
+# the STOP the round makes at once meets it while it is being decoded. The round then starts the
+# domain again. The last round leaves it stopped, so once the client has ended nothing of the domain
+# can publish any more.
 #
 # The senders must not notice more than a refusal. A request that arrives while the domain is
-# stopping or stopped is refused, with 404 once the stop withdrew the endpoint's route or with 503
-# and not_admitted before that. A request the endpoint admitted has one right answer, completed,
+# stopping or stopped is refused: with 404 once the stop withdrew the endpoint's route, with 503 and
+# not_admitted before that, and with a 503 that has no body while a START has published the route and
+# no ingestor serves it yet. A request the endpoint admitted has one right answer, completed,
 # since nothing is wrong with any record. The verdict (verify-stopped-requests.jq) requires exactly
 # that, a STOP that says every message in motion finished, and exactly one delivery of every
 # completed record and none of a refused one. A failing verdict names its symptoms in
@@ -36,6 +39,10 @@ stopped_requests_stops=12
 # before its input ends.
 stopped_requests_workers=3
 stopped_requests_records=30000
+# How old, in milliseconds, the newest completed request may be when a round makes its STOP. Its
+# worker posts the next request a tenth of a second after the answer, that one is being decoded for
+# about two seconds, and the domain begins to stop a few tenths of a second after the CLI starts.
+stopped_requests_completion_age_ms=300
 # External bounds, in seconds.
 stopped_requests_serving_bound=60
 stopped_requests_statement_bound=120
@@ -87,6 +94,30 @@ stopped_requests_serving() {
         [.[] | select(.kind == "post" and .status == 200 and .started_ms >= $since) | .target]
         | unique | length == $targets
     ' "${ledger}" >/dev/null
+}
+
+# True when a request has completed within the last stopped_requests_completion_age_ms.
+stopped_requests_just_completed() {
+    local ledger since_ms
+    ledger="$(stopped_requests_ledger)"
+    stopped_requests_read_ledger || return 1
+    since_ms=$(($(epoch_ms) - stopped_requests_completion_age_ms))
+    jq -e -n --argjson since "${since_ms}" '
+        any(inputs; .kind == "post" and .status == 200 and .at_ms >= $since)
+    ' "${ledger}" >/dev/null
+}
+
+# Waits until a request has just completed. A request counts as just completed for less time than
+# wait_for pauses between two looks, so this one looks again almost at once.
+stopped_requests_await_completion() {
+    local deadline=$((SECONDS + stopped_requests_serving_bound))
+    while ((SECONDS < deadline && SECONDS < overall_deadline)); do
+        if stopped_requests_just_completed; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
 }
 
 # True when the client container has exited with status zero.
@@ -146,14 +177,17 @@ stopped_requests_statement() {
 # Summarizes the endpoint's answer to every request into CASE_DIR/answers.json, by what the answer
 # says, with the requests each STOP met in hand: those the endpoint admitted, posted before the
 # domain began to stop and answered after it. A STOP that failed stopped nothing, so it met none; its
-# own symptom judges it.
+# own symptom judges it. Every answer to a request the endpoint let in has a body, so a 503 without
+# one is a refusal: no ingestor served the route. A record refused so that arrives all the same is an
+# unexpected record of the strict verdict.
 stopped_requests_answers() {
     local case_dir="$1"
     jq -s --slurpfile statements "${case_dir}/statements.ndjson" '
         def answer:
             if .status == null then "unanswered"
             elif .status == 200 and .outcome.outcome == "completed" then "completed"
-            elif .status == 404 or (.status == 503 and .outcome.outcome == "not_admitted") then "refused"
+            elif .status == 404 then "refused"
+            elif .status == 503 and (.body_bytes == 0 or .outcome.outcome == "not_admitted") then "refused"
             elif .outcome.outcome == "processing_failed" then "failed"
             elif .outcome.outcome == "outcome_unknown" then "unknown"
             else "unexpected" end;
@@ -286,6 +320,8 @@ run_stopped_requests() {
         wait_for 'every node completed a request' "${stopped_requests_serving_bound}" \
             stopped_requests_serving "${serving_since}" \
             || stopped_requests_fail product "a node completed no request within ${stopped_requests_serving_bound}s of the domain's start; see stopped-requests/requests.ndjson"
+        stopped_requests_await_completion \
+            || stopped_requests_fail product "no further request completed within ${stopped_requests_serving_bound}s; see stopped-requests/requests.ndjson"
         statement=$((statement + 1))
         stopped_requests_statement "${case_dir}" "${statement}" STOP
         if ((round < stopped_requests_stops)); then
