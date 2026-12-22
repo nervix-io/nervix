@@ -45,7 +45,6 @@ use crate::runtime_schema::RuntimeValue;
 
 mod columns;
 mod loaded_models;
-mod model_weights;
 mod session;
 mod session_memory;
 mod session_options;
@@ -276,7 +275,7 @@ fn select_onnx_runtime_library(
 /// How the one load of ONNX Runtime this process made when it started ended.
 enum StartupLoad {
     /// The library loaded, and the environment every session shares exists.
-    Loaded(Environment),
+    Loaded(StdArc<Environment>),
     /// The library did not load or its environment was not created. The start that made the load
     /// received the whole report and refused to serve.
     Failed,
@@ -298,7 +297,7 @@ static ONNX_ENVIRONMENT: OnceLock<StartupLoad> = OnceLock::new();
 pub(crate) fn onnx_environment() -> error_stack::Result<&'static Environment, OnnxEnvironmentError>
 {
     match ONNX_ENVIRONMENT.get() {
-        Some(StartupLoad::Loaded(environment)) => Ok(environment),
+        Some(StartupLoad::Loaded(environment)) => Ok(environment.as_ref()),
         Some(StartupLoad::Failed) => Err(Report::new(OnnxEnvironmentError::StartupLoadFailed)),
         None => Err(Report::new(OnnxEnvironmentError::NotLoaded)),
     }
@@ -412,7 +411,7 @@ impl OnnxRuntimeProbe {
             }
         });
         if let StartupLoad::Loaded(environment) = recorded {
-            return Ok(Ok(environment));
+            return Ok(Ok(environment.as_ref()));
         }
         // This call's own load failed and its report keeps every cause; another call's failure
         // reached only that call.
@@ -423,9 +422,10 @@ impl OnnxRuntimeProbe {
         Ok(Err(refusal))
     }
 
-    /// Opens the library at `library`, creates the process's environment in it and creates the
-    /// environment's first session ([`FirstSession`]).
-    fn open(library: PathBuf) -> error_stack::Result<Environment, OnnxEnvironmentError> {
+    /// Opens the library at `library`, creates the process's environment in it, commits it as the
+    /// one `ort` creates every session in, and creates the environment's first session
+    /// ([`FirstSession`]).
+    fn open(library: PathBuf) -> error_stack::Result<StdArc<Environment>, OnnxEnvironmentError> {
         let builder = ort::init_from(&library).map_err(|error| {
             Report::new(error).change_context(OnnxEnvironmentError::LoadLibrary { library })
         })?;
@@ -434,7 +434,7 @@ impl OnnxRuntimeProbe {
         let environment = builder
             .with_logger(StdArc::new(report_native_diagnostic))
             .with_telemetry(false)
-            .build()
+            .commit()
             .map_err(|refusal| {
                 Report::new(refusal).change_context(OnnxEnvironmentError::BuildEnvironment)
             })?;
@@ -567,9 +567,10 @@ impl OnnxRuntimeProbe {
     }
 
     /// One attempt to register the CUDA execution provider in a session builder of the process's
-    /// environment. The builder is dropped without a session; what registration loaded stays
-    /// loaded, as it would for a session.
-    fn cuda(environment: &'static Environment) -> CudaProviderRegistration {
+    /// environment, `_environment`, which `ort` creates the builder in as the one the startup
+    /// committed. The builder is dropped without a session; what registration loaded stays loaded,
+    /// as it would for a session.
+    fn cuda(_environment: &'static Environment) -> CudaProviderRegistration {
         use ort::ep::ExecutionProvider as _;
 
         match ort::ep::CUDA::is_available() {
@@ -580,7 +581,7 @@ impl OnnxRuntimeProbe {
                 return CudaProviderRegistration::RegistrationFailed;
             }
         }
-        let mut builder = match Session::builder(environment) {
+        let mut builder = match Session::builder() {
             Ok(builder) => builder,
             Err(error) => {
                 tracing::info!(%error, "the ONNX Runtime did not create a session builder");

@@ -248,7 +248,6 @@ impl BranchTemplate {
                 init,
                 execution_now,
                 None,
-                None,
             )
             .await
             .change_context_lazy(fresh)?;

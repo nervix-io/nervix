@@ -379,9 +379,9 @@ effects need an emitter whose writes are idempotent.
 
 | Signal | What it shows |
 | --- | --- |
-| `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the static state bytes per branch, the state schema and each state field's type, `INITIALIZE` value, reading input and `SAVE` output, the complete declaration, the parametrization and routes, and per unit its owner and replicas, the branches in its published state and their native tensor bytes (also shown as `private state bytes`), the model sessions its branches have loaded and the native memory those hold of their own, the loaded model they share, held once on the owner, and the working memory of their runs in progress, and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
+| `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the static state bytes per branch, the state schema and each state field's type, `INITIALIZE` value, reading input and `SAVE` output, the complete declaration, the parametrization and routes, and per unit its owner and replicas, the branches in its published state and their native tensor bytes (also shown as `private state bytes`), the loaded model sessions its branches run, each once, and the native memory those hold, and the working memory of their runs in progress, and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
 | `SHOW INFERENCER <name> STATE <table>` | Through the shared state-table envelope: the `header` table, one row per selected branch with its fingerprint, incarnation, publication and persisted revisions, tensor bytes, replica counts and persistence stage; the `state` table, one row per branch with one typed column per state field, which `WHERE state.<field>` filters |
-| Metrics | `nervix_inferencer_state_bytes`, `nervix_inferencer_sessions`, `nervix_inferencer_session_bytes`, `nervix_inferencer_model_bytes`, `nervix_inferencer_run_bytes`, `nervix_inferencer_snapshot_failures_total`, `nervix_inferencer_restored_branches_total` and `nervix_inferencer_reset_branches_total` per unit |
+| Metrics | `nervix_inferencer_state_bytes`, `nervix_inferencer_sessions`, `nervix_inferencer_session_bytes`, `nervix_inferencer_run_bytes`, `nervix_inferencer_snapshot_failures_total`, `nervix_inferencer_restored_branches_total` and `nervix_inferencer_reset_branches_total` per unit |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `inferencer` component it reset, with the cause |
 | Server log | A failed snapshot publication or persistence at `warn`, at most once per unit per snapshot interval |
 
@@ -408,7 +408,8 @@ Nervix guarantees:
 3. **A failed message changes nothing.** A message the model refuses, that fails alone, or that
    fails because its batch's outputs cannot be joined leaves the state as the preceding accepted
    message left it, and a filtered row never reaches the model.
-4. **Branch isolation.** Every branch has its own session, tensors, publications and snapshots; no
+4. **Branch isolation.** Every branch has its own tensors, publications and snapshots, and its own
+   runs of the one session its node loads of the model, each with its own inputs and outputs; no
    branch reads another's state.
 5. **Bit-exact transport.** Every snapshot, replica copy, handoff transfer, archive section and
    restore preserves each tensor's shape and every `F32` bit.

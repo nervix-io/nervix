@@ -161,7 +161,6 @@ fjall = { workspace = true }
 flatbuffers = { workspace = true }
 futures-util = { workspace = true }
 governor = { workspace = true }
-half = { workspace = true }
 hdrhistogram = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
@@ -244,7 +243,6 @@ ordered-float = { workspace = true }
 ort = { workspace = true, features = [
   "api-28",
   "cuda",
-  "half",
   "load-dynamic",
   "ndarray",
   "rocm",
@@ -623,7 +621,6 @@ gloo-net = "0.7"
 googleapis-tonic-google-cloud-kms-v1 = "0.46.0"
 governor = "0.10.4"
 h2 = "0.4.21"
-half = { version = "2.7", default-features = false }
 hdrhistogram = "7.5.4"
 headers = "0.4.1"
 # Hickory's Tokio runtime only. DNS over TLS, HTTPS and QUIC stay disabled, so name resolution adds
@@ -789,7 +786,9 @@ opentelemetry = "0.31"
 opentelemetry-proto = { version = "0.31", default-features = false }
 opentelemetry_sdk = "0.31"
 ordered-float = "4"
-ort = { version = "2.0.0-rc.15", default-features = false }
+# A session runs through `&self` on ort's main branch (pykeio/ort#685, after 2.0.0-rc.15), so the
+# one session a node loads of a model runs the model for every branch at once.
+ort = { git = "https://github.com/pykeio/ort.git", rev = "bb62cfd0ae37077e1617a7a2ad27ea56e3e9afd5", default-features = false }
 otel-prost = { package = "prost", version = "0.14" }
 parking_lot = "0.12"
 percent-encoding = "2"

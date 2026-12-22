@@ -1,125 +1,156 @@
-//! The models a node has loaded for its inferencers, each once for every session that runs it.
+//! The model sessions a node has loaded for its inferencers: one ONNX Runtime session of each
+//! model for every working memory, which every branch on the node that runs the model runs.
 //!
 //! Layer: data plane.
-//! Owns: which model a session runs, the one copy this node keeps of each model's weights and of
-//! the packed copies ONNX Runtime makes of them, that copy's count in the node's held memory, and
-//! the ONNX schema the weights are read by.
-//! Depends on: the shared loads, the weights reader, ONNX Runtime's prepacked-weights container and
-//! the node's held memory.
-//! Must not know: branches, a session's ports or runs, Models or how the counts are shown.
+//! Owns: which loaded session a branch runs, the load of a session on the thread its admitted job
+//! runs on, and that session's count in the node's held memory.
+//! Depends on: the shared loads, ONNX Runtime, the session options every Nervix session takes and
+//! the count of what a session holds.
+//! Must not know: branches, a branch's ports or runs, Models or how the counts are shown.
 //!
-//! Every inference session of a model on this node is built on the same copy: the first session's
-//! load reads the model's weights and packs what ONNX Runtime packs, and every later session is
-//! given them in place of copies of its own. Each session still has its own graph, kernels and
-//! working memory, so a branch's runs stay its own. The copy lives as long as a session that runs
-//! the model, and leaves the node's held memory with the last of them.
+//! The first branch on this node that needs a model loads its session, and every later branch that
+//! runs the model, of any inferencer, runs the same session: ONNX Runtime runs one session for
+//! several callers at once, each run with its own inputs, outputs and temporary tensors, so a
+//! branch's runs stay its own. Sessions that keep different working memory are configured apart,
+//! so each kind has a session of its own. A session lives as long as a branch that runs it, and
+//! leaves the node's held memory with the last of them.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(
         data_plane,
-        reason = "keeps the one loaded copy of each model the node's sessions run"
+        reason = "keeps the one loaded session of each model the node's branches run"
     )
 )]
 
-use nervix_execution::{HeldBytes, HeldLine, HeldMemory};
-use nervix_models::{HeldMemoryHolder, ResourceId};
-use nervix_primitives::sync::{StdArc, blocking::OnceLock};
-use ort::session::builder::PrepackedWeights;
+use std::path::Path;
 
-use super::model_weights::{ModelWeights, OnnxSchema};
+use error_stack::ResultExt as _;
+use nervix_execution::{Cancellation, HeldLine, HeldMemory};
+use nervix_models::{HeldMemoryHolder, InferencerWorkingMemory, ResourceId};
+use nervix_primitives::sync::StdArc;
+use ort::session::Session;
+
+use super::{
+    InferencerError, OnnxSessionOptions, onnx_environment,
+    session_memory::{LoadMeasure, SessionMemory},
+};
 use crate::runtime::shared_loads::{Acquired, Loading, Shared, SharedLoads};
 
-/// The model a session runs: one file of one pinned resource version. Every session of the same
-/// identity on a node runs the same copy.
+/// The model a session runs: one file of one pinned resource version.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ModelIdentity {
     pub(crate) resource: ResourceId,
     pub(crate) file: String,
 }
 
-/// What a node keeps of one model for every session that runs it.
+/// What one loaded session serves: the model it runs and the working memory it keeps. Every
+/// branch of the same key on a node runs the same session.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(in crate::runtime) struct SessionKey {
+    model: ModelIdentity,
+    working_memory: InferencerWorkingMemory,
+}
+
+impl SessionKey {
+    pub(in crate::runtime) fn new(
+        model: ModelIdentity,
+        working_memory: InferencerWorkingMemory,
+    ) -> Self {
+        Self {
+            model,
+            working_memory,
+        }
+    }
+}
+
+/// The one session of a model this node keeps for every branch that runs it, and the count of
+/// what it holds.
 pub(in crate::runtime) struct LoadedModel {
-    weights: ModelWeights,
-    prepacked: PrepackedWeights,
-    /// What the copy holds, on the node's line for models.
-    held: HeldBytes,
+    session: Session,
+    memory: SessionMemory,
 }
 
-/// The one copy of a model, shared by the sessions that run it.
-pub(in crate::runtime) type SharedModel = Shared<ModelIdentity, LoadedModel>;
-
-/// What the first session's load of a model read and packed, and what that load left allocated.
-pub(super) struct ModelParts {
-    pub(super) weights: ModelWeights,
-    pub(super) prepacked: PrepackedWeights,
-    pub(super) bytes: u64,
-}
+/// The one loaded session of a model, shared by the branches that run it.
+pub(in crate::runtime) type SharedModel = Shared<SessionKey, LoadedModel>;
 
 impl LoadedModel {
-    pub(super) fn weights(&self) -> &ModelWeights {
-        &self.weights
+    /// Loads the session of the model at `path` on the calling thread, keeping `working_memory`,
+    /// with the options [`OnnxSessionOptions`] sets on every session, and counts what the load left
+    /// on the node's `sessions` line.
+    pub(super) fn load(
+        path: &Path,
+        working_memory: InferencerWorkingMemory,
+        sessions: &HeldLine,
+        cancellation: &Cancellation,
+    ) -> error_stack::Result<Self, InferencerError> {
+        cancellation
+            .check()
+            .change_context(InferencerError::Cancelled)?;
+        let environment = onnx_environment().change_context(InferencerError::InitializeSession)?;
+        let measure = LoadMeasure::begin(working_memory);
+        let session = Self::commit(path, environment, working_memory)?;
+        let memory = measure.end(&session, sessions);
+        Ok(Self { session, memory })
     }
 
-    pub(super) fn prepacked(&self) -> &PrepackedWeights {
-        &self.prepacked
+    /// Builds the session from the file; the builder is gone before the load's measure ends.
+    fn commit(
+        path: &Path,
+        environment: &ort::environment::Environment,
+        working_memory: InferencerWorkingMemory,
+    ) -> error_stack::Result<Session, InferencerError> {
+        let mut builder = OnnxSessionOptions::inference(environment, working_memory)
+            .change_context(InferencerError::InitializeSession)?;
+        builder
+            .commit_from_file(path)
+            .change_context_lazy(|| InferencerError::LoadModel {
+                path: path.to_path_buf(),
+            })
     }
 
-    /// What the copy holds: the model's weights, the packed copies and the graph and kernels of
-    /// the session whose load read them.
-    pub(in crate::runtime) fn bytes(&self) -> u64 {
-        self.held.bytes()
+    pub(super) fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub(super) fn memory(&self) -> &SessionMemory {
+        &self.memory
     }
 }
 
-/// The models this node has loaded, at most one copy of each.
+/// The sessions this node has loaded, at most one of each key.
 #[derive(Clone)]
 pub(crate) struct LoadedModels {
-    loads: SharedLoads<ModelIdentity, LoadedModel>,
-    /// Compiled by the first load that reads a model's weights.
-    schema: StdArc<OnceLock<OnnxSchema>>,
-    models: HeldLine,
+    loads: SharedLoads<SessionKey, LoadedModel>,
+    sessions: HeldLine,
 }
 
 impl LoadedModels {
-    /// No model loaded yet, counting the copies it loads on the line for models of `held`.
+    /// No session loaded yet, counting the sessions it loads on the line for sessions of `held`.
     pub(crate) fn new(held: &HeldMemory) -> Self {
         Self {
             loads: SharedLoads::default(),
-            schema: StdArc::new(OnceLock::new()),
-            models: held.line(HeldMemoryHolder::Models),
+            sessions: held.line(HeldMemoryHolder::Sessions),
         }
     }
 
-    /// The copy of the model `identity` names, or the duty to load it. Waits while another
-    /// session's load of it runs.
-    pub(super) async fn acquire(
-        &self,
-        identity: &ModelIdentity,
-    ) -> Acquired<ModelIdentity, LoadedModel> {
-        self.loads.acquire(identity).await
+    /// The session `key` names, or the duty to load it. Waits while another branch's load of it
+    /// runs.
+    pub(super) async fn acquire(&self, key: &SessionKey) -> Acquired<SessionKey, LoadedModel> {
+        self.loads.acquire(key).await
     }
 
-    /// The schema a model's weights are read by, which the loading thread compiles once.
-    pub(super) fn schema(&self) -> StdArc<OnceLock<OnnxSchema>> {
-        StdArc::clone(&self.schema)
+    /// The line a loaded session counts on.
+    pub(super) fn sessions(&self) -> &HeldLine {
+        &self.sessions
     }
 
-    /// Publishes what the first session's load of a model left as the node's copy of it.
+    /// Publishes the session a load left as the node's session of its key.
     pub(super) fn complete(
         &self,
-        loading: Loading<ModelIdentity, LoadedModel>,
-        parts: ModelParts,
+        loading: Loading<SessionKey, LoadedModel>,
+        model: LoadedModel,
     ) -> StdArc<SharedModel> {
-        let ModelParts {
-            weights,
-            prepacked,
-            bytes,
-        } = parts;
-        loading.complete(LoadedModel {
-            weights,
-            prepacked,
-            held: self.models.hold(bytes),
-        })
+        loading.complete(model)
     }
 }

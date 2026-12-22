@@ -638,8 +638,6 @@ class InventoryTests(unittest.TestCase):
             "pulsar-broker-answers",
             "ingestor-describe-envelope",
             "inferencer-describe-envelope",
-            "inferencer-model-weights",
-            "inferencer-model-weights-malformed",
             "dns-operation-budget",
             "held-memory-wire",
             "client-endpoints-awaited-wire",

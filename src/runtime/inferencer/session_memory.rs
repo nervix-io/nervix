@@ -1,22 +1,22 @@
-//! What one native session holds, counted where ONNX Runtime takes it.
+//! What one loaded model session holds, counted where ONNX Runtime takes it.
 //!
 //! Layer: data plane.
-//! Owns: the measure of a load on the thread that runs it, and the count of a session's native
-//! memory: what its load left allocated of its own, beside the model it shares, and what its memory
-//! pool keeps for a later run.
+//! Owns: the measure of a session's load on the thread that runs it, and the count of a loaded
+//! session's native memory: what its load left allocated and what its memory pool took since, in
+//! the node's held memory and in the figures every unit whose branches run the session read.
 //! Depends on: the process allocator's counters of the calling thread, ONNX Runtime's statistics of
-//! a session's pool, the unit's inference recorder and the node's held memory.
+//! a session's pool, the units' session count and the node's held memory.
 //! Must not know: Models, tensors, what a run computes or how the count is shown.
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(data_plane, reason = "counts what a branch's native session holds")
+    nervix::layer(data_plane, reason = "counts what a node's loaded model sessions hold")
 )]
 #![cfg_attr(
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "reads a retained pool after each admitted job of a branch task"
+        reason = "reads a retained pool after the admitted jobs of a branch task"
     )
 )]
 
@@ -24,8 +24,9 @@ use std::ffi::CStr;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{HeldBytes, HeldLine};
+use nervix_execution::{HeldBytes, HeldGrowth, HeldLine};
 use nervix_models::InferencerWorkingMemory;
+use nervix_primitives::sync::StdArc;
 use nervix_recovery::Reported as _;
 use ort::{
     AsPointer as _,
@@ -34,7 +35,7 @@ use ort::{
 };
 use tikv_jemalloc_ctl::thread::{self, ThreadLocal};
 
-use crate::metrics::{InferencerSessionBytes, InferencerStateMetrics};
+use crate::metrics::InferencerSessionCount;
 
 /// Why ONNX Runtime's figures for a session's memory pool could not be read. The session runs all
 /// the same, so this only leaves its count as it was.
@@ -46,8 +47,6 @@ enum SessionPoolError {
     Refused { status: ort::ErrorCode },
     #[error("ONNX Runtime reports no byte count {statistic:?} for the session's memory pool")]
     Statistic { statistic: &'static CStr },
-    #[error("the session's memory pool reports {in_use} bytes in use of the {taken} it took")]
-    InUse { taken: u64, in_use: u64 },
 }
 
 /// What one of the process allocator's two counters of the calling thread has risen by since
@@ -112,41 +111,16 @@ impl LoadCount {
     }
 }
 
-/// What is known of the memory pool of one session that retains its working memory. The pool belongs
-/// to that session alone, so nothing another session or a thread keeps is in its figures. A thread's
-/// counters could not stand in for them: a thread keeps some scratch memory of its own after it ran
-/// a model.
-struct SessionPool {
-    /// What the pool kept for a later run when it was last read.
-    idle: u64,
-    /// What the jobs since took from the process allocator. The pool grows only by memory a job
-    /// takes, so it has grown by no more than this.
-    unread: u64,
-}
+/// What the memory pool of one session that retains its working memory has taken from the process
+/// allocator, as ONNX Runtime counts it. The pool belongs to that session alone, so nothing another
+/// session or a thread keeps is in the figure.
+struct PoolTaken;
 
-impl SessionPool {
-    /// How far the count of a session may lag what its pool took. Reading the pool's figures takes
-    /// microseconds, which small jobs share this way: one that takes less leaves the read to a
-    /// later job. ONNX Runtime grows a pool by a mebibyte or more at a time, so the job that grew it
-    /// reads it.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::constant(
-            fixed,
-            reason = "the precision docs/src/capacity-planning.md states for a session's count, \
-                      under What A Model Session Holds"
-        )
-    )]
-    const LAG: u64 = 1024 * 1024;
+impl PoolTaken {
     /// The bytes the pool has taken from the process allocator, under ONNX Runtime's name for them.
     const TAKEN: &'static CStr = c"TotalAllocated";
-    /// The bytes of the pool in use, under ONNX Runtime's name for them.
-    const IN_USE: &'static CStr = c"InUse";
 
-    /// Reads what the pool of `session` keeps for a later run: what it has taken, less what is in
-    /// use. In use are the weights the library packed, which the load already counted, and the state
-    /// tensors the branch still holds, which are its state and not its session's.
-    fn read(session: &Session) -> error_stack::Result<Self, SessionPoolError> {
+    fn read(session: &Session) -> error_stack::Result<u64, SessionPoolError> {
         let memory = MemoryInfo::new(
             AllocationDevice::CPU,
             0,
@@ -155,13 +129,7 @@ impl SessionPool {
         )
         .change_context(SessionPoolError::Open)?;
         let allocator = Allocator::new(session, memory).change_context(SessionPoolError::Open)?;
-        let statistics = PoolStatistics::read(&allocator)?;
-        let taken = statistics.bytes(Self::TAKEN)?;
-        let in_use = statistics.bytes(Self::IN_USE)?;
-        let idle = taken
-            .checked_sub(in_use)
-            .ok_or_else(|| Report::new(SessionPoolError::InUse { taken, in_use }))?;
-        Ok(Self { idle, unread: 0 })
+        PoolStatistics::read(&allocator)?.bytes(Self::TAKEN)
     }
 }
 
@@ -234,20 +202,10 @@ impl Drop for PoolStatistics {
     }
 }
 
-/// A load being measured on the thread that runs it, from before its first allocation: a session's
-/// load, and whatever that thread reads for it on the way, such as the weights of a model its
-/// session shares.
+/// A session's load being measured on the thread that runs it, from before its first allocation.
 pub(super) struct LoadMeasure {
     count: LoadCount,
     working_memory: InferencerWorkingMemory,
-}
-
-/// What a measured load left allocated beside the pool of the session it loaded, and that pool.
-pub(super) struct MeasuredLoad {
-    /// It stays allocated for as long as what the load produced lives.
-    kept: u64,
-    /// Nothing for a session that releases its working memory: it keeps none between runs.
-    pool: Option<SessionPool>,
 }
 
 impl LoadMeasure {
@@ -259,134 +217,147 @@ impl LoadMeasure {
         }
     }
 
-    /// Ends the measure on the same thread once the load has `session`.
-    pub(super) fn end(self, session: &Session) -> MeasuredLoad {
+    /// Ends the measure on the same thread once the load has `session`, and counts what the load
+    /// left allocated, in the units' figures and on the node's `sessions` line, for as long as the
+    /// returned count lives.
+    pub(super) fn end(self, session: &Session, sessions: &HeldLine) -> SessionMemory {
         let loaded = self.count.kept();
-        let pool = match self.working_memory {
+        let at_load = match self.working_memory {
             InferencerWorkingMemory::Released => None,
-            InferencerWorkingMemory::Retained => match SessionPool::read(session) {
-                Ok(pool) => Some(pool),
+            InferencerWorkingMemory::Retained => match PoolTaken::read(session) {
+                Ok(taken) => Some(taken),
                 Err(error) => {
                     Err::<(), _>(error).reported("read a loaded inference session's memory pool");
                     None
                 }
             },
         };
-        let kept = match &pool {
-            None => loaded,
-            Some(pool) => nervix_primitives::expect_lint!(
-                nervix::clamped_arithmetic,
-                "the thread counted the load and the library its pool, and a load keeps no less \
-                 than nothing however the two disagree",
-                loaded.saturating_sub(pool.idle)
-            ),
-        };
-        MeasuredLoad { kept, pool }
+        let count = StdArc::new(InferencerSessionCount::new(loaded));
+        let pool = at_load.map(|at_load| {
+            StdArc::new(SessionPool {
+                at_load,
+                grown: sessions.hold_growing(),
+                count: StdArc::clone(&count),
+            })
+        });
+        SessionMemory {
+            _loaded: sessions.hold(loaded),
+            count,
+            pool,
+        }
     }
 }
 
-impl MeasuredLoad {
-    /// Counts the session this load loaded as holding all of what the load left: a session that
-    /// loaded nothing it shares.
-    pub(super) fn into_own(
-        self,
-        metrics: &InferencerStateMetrics,
-        sessions: &HeldLine,
-    ) -> SessionMemory {
-        let Self { kept, pool } = self;
-        SessionMemory::new(kept, pool, metrics, sessions)
-    }
-
-    /// Counts the session this load loaded as holding nothing of its own beside its pool, and
-    /// returns what the load left for the model loaded with the session, whose count takes it
-    /// whole: the weights it read and the packed copies, and with them the graph and kernels of
-    /// this first session of the model.
-    pub(super) fn into_model(
-        self,
-        metrics: &InferencerStateMetrics,
-        sessions: &HeldLine,
-    ) -> (SessionMemory, u64) {
-        let Self { kept, pool } = self;
-        (SessionMemory::new(0, pool, metrics, sessions), kept)
-    }
-}
-
-/// The count of one session's native memory beside the model it runs, in the figures of its
-/// inferencer's unit and in the node's held memory. The session holds it, so the count leaves both
-/// whenever the session ends, with a panicked run included.
+/// The count of one loaded session's native memory, in the node's held memory and in the figures
+/// of every unit whose branches run the session. The session holds it, so the count of its load
+/// leaves both when the session ends.
 pub(super) struct SessionMemory {
-    /// What the session holds of its own beside its pool and the model it shares: its graph and
-    /// kernels. Nothing for the session whose load loaded the model: the model's count took that
-    /// load whole. It stays as long as the session.
-    own: u64,
+    /// What the session's load left allocated: the model's weights, its graph and kernels, the
+    /// copies ONNX Runtime packed of the weights and the pool as the load left it. It stays as long
+    /// as the session.
+    _loaded: HeldBytes,
+    /// What the units whose branches run the session read: the load, and what the pool took since.
+    count: StdArc<InferencerSessionCount>,
     /// Nothing for a session that releases its working memory: it keeps none between runs.
-    pool: Option<SessionPool>,
-    counted: InferencerSessionBytes,
-    /// The same bytes in the node's held memory, on its line for sessions.
-    held: HeldBytes,
+    pool: Option<StdArc<SessionPool>>,
 }
 
 impl SessionMemory {
-    /// Counts a session that holds `own` bytes beside `pool`, in the figures of `metrics` and on
-    /// the node's `sessions` line.
-    fn new(
-        own: u64,
-        pool: Option<SessionPool>,
-        metrics: &InferencerStateMetrics,
-        sessions: &HeldLine,
-    ) -> Self {
-        let held = match &pool {
-            None => own,
-            Some(pool) => own
-                .checked_add(pool.idle)
-                .assured("one process never holds 2^64 bytes"),
-        };
-        Self {
-            own,
-            pool,
-            counted: metrics.track_session(held),
-            held: sessions.hold(held),
-        }
+    /// What the units whose branches run the session read.
+    pub(super) fn count(&self) -> &StdArc<InferencerSessionCount> {
+        &self.count
     }
 
-    /// Begins one admitted job of the session on the calling thread. A session without a pool holds
-    /// the same after every job, so there is nothing to count.
-    pub(super) fn begin_job(&self) -> Option<ThreadCount> {
-        self.pool.as_ref().map(|_| ThreadCount::taken())
+    /// The session's pool, for a session that keeps its working memory.
+    pub(super) fn pool(&self) -> Option<&StdArc<SessionPool>> {
+        self.pool.as_ref()
     }
+}
 
-    /// Ends the job of `session` that `taken` began, on the same thread, once its runs are over and
-    /// it has dropped the tensors they answered with. Counts again what the session's pool keeps
-    /// when the jobs since the last count can have grown it by [`SessionPool::LAG`].
-    pub(super) fn end_job(&mut self, session: &Session, taken: Option<ThreadCount>) {
-        let (Some(pool), Some(taken)) = (&mut self.pool, taken) else {
-            return;
-        };
-        pool.unread = pool
-            .unread
-            .checked_add(taken.bytes())
-            .assured("one process never takes 2^64 bytes");
-        if pool.unread >= SessionPool::LAG {
-            self.recount(session);
-        }
-    }
+/// The memory pool of one session that keeps its working memory, counted by what it has taken
+/// beyond what the session's load left.
+///
+/// The pool keeps every run's working memory for the runs after it, whichever branch's they are,
+/// and never gives memory back, so what it has taken only grows. Each read of it raises the count
+/// to what it has taken: reads that branches running at once make in any order leave the count at
+/// the latest, and what the runs use at the moment of a read does not change it. The state tensors
+/// the session's runs return to the branches that carry state live in the pool too: they count
+/// here, once, and in the state line of the node's held memory alone. Such a tensor can outlive the
+/// session, as a checkpoint's can, and ONNX Runtime keeps the pool for as long as one does, so each
+/// holds the pool's count.
+pub(super) struct SessionPool {
+    /// What the pool had taken when the load ended, which the load's count holds already.
+    at_load: u64,
+    /// What it has taken since, on the node's line for sessions.
+    grown: HeldGrowth,
+    /// What the units whose branches run the session read.
+    count: StdArc<InferencerSessionCount>,
+}
 
-    /// Counts again what the pool of `session` keeps. Figures that cannot be read leave the last
-    /// count in place.
-    fn recount(&mut self, session: &Session) {
-        match SessionPool::read(session) {
-            Ok(pool) => {
-                let held = self
-                    .own
-                    .checked_add(pool.idle)
-                    .assured("one process never holds 2^64 bytes");
-                self.pool = Some(pool);
-                self.counted.set(held);
-                self.held.resize(held);
+impl SessionPool {
+    /// How far the count of a session may lag what its pool took, for each branch that runs it.
+    /// Reading the pool's figures takes microseconds, which a branch's small jobs share this way:
+    /// one that takes less leaves the read to a later job. ONNX Runtime grows a pool by a mebibyte
+    /// or more at a time, so the job that grew it reads it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "the precision docs/src/capacity-planning.md states for a session's count, \
+                      under What A Model Session Holds"
+        )
+    )]
+    const LAG: u64 = 1024 * 1024;
+
+    /// Counts again what the pool of `session` has taken, and tells whether it could. Figures that
+    /// cannot be read leave the count as it was.
+    fn read(&self, session: &Session) -> bool {
+        match PoolTaken::read(session) {
+            Ok(taken) => {
+                let grown = nervix_primitives::expect_lint!(
+                    nervix::clamped_arithmetic,
+                    "a pool that the load left larger than it reports now, which ONNX Runtime's \
+                     pool never does, has grown by nothing since",
+                    taken.saturating_sub(self.at_load)
+                );
+                let raised = self.grown.raise_to(grown);
+                if raised != 0 {
+                    self.count.add(raised);
+                }
+                true
             }
             Err(error) => {
                 Err::<(), _>(error).reported("read an inference session's memory pool");
+                false
             }
+        }
+    }
+}
+
+/// What one branch's jobs took from the process allocator since it last read the pool of the
+/// session it runs. A branch owns its own, so no other branch's jobs touch it.
+#[derive(Default)]
+pub(super) struct PoolReads {
+    unread: u64,
+}
+
+impl PoolReads {
+    /// Begins one admitted job of the branch on the calling thread.
+    pub(super) fn begin_job() -> ThreadCount {
+        ThreadCount::taken()
+    }
+
+    /// Ends the job that `taken` began, on the same thread, once its runs are over and it has
+    /// dropped the tensors they answered with. Reads the pool of `session` again when the branch's
+    /// jobs since its last read can have grown it by [`SessionPool::LAG`]: the pool grows only by
+    /// memory a job takes, so it has grown by no more than they took.
+    pub(super) fn end_job(&mut self, pool: &SessionPool, session: &Session, taken: ThreadCount) {
+        self.unread = self
+            .unread
+            .checked_add(taken.bytes())
+            .assured("one process never takes 2^64 bytes");
+        if self.unread >= SessionPool::LAG && pool.read(session) {
+            self.unread = 0;
         }
     }
 }

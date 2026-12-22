@@ -519,7 +519,6 @@ Feature: Inferencer configuration and state summaries
       partition {{stopped_partition}} private state bytes: unavailable (owner_unavailable)
       partition {{stopped_partition}} sessions: unavailable (owner_unavailable)
       partition {{stopped_partition}} session bytes: unavailable (owner_unavailable)
-      partition {{stopped_partition}} model bytes: unavailable (owner_unavailable)
       partition {{stopped_partition}} run bytes: unavailable (owner_unavailable)
       partition {{stopped_partition}} published revision: unavailable (owner_unavailable)
       partition {{stopped_partition}} persisted revision: unavailable (owner_unavailable)
@@ -586,21 +585,19 @@ Feature: Inferencer configuration and state summaries
       private state bytes: unavailable (owner_unavailable)
       sessions: unavailable (owner_unavailable)
       session bytes: unavailable (owner_unavailable)
-      model bytes: unavailable (owner_unavailable)
       run bytes: unavailable (owner_unavailable)
       published revision: unavailable (owner_unavailable)
       persisted revision: unavailable (owner_unavailable)
       """
 
   @inferencer_describe @inferencer_session_memory
-  Scenario Outline: The branches of an inferencer on one server share one loaded model, which the server counts once beside each branch's session
+  Scenario Outline: The branches of an inferencer on one server run one session of its model, which the server counts once
     # The model holds a 4 MiB table, which ONNX Runtime neither packs nor counts in its own
-    # statistics, and one run computes a 4 MiB matrix. Each branch runs a session of its own, but
-    # every session of the model on a server takes its weights from one loaded copy: two branches
-    # hold the table once. A session that retains its working memory keeps the matrix's room too,
-    # with the session. The third tenant's branch takes the place of the one that was idle longest,
-    # so there are still two sessions and still one model. A stop releases the sessions and the
-    # model with them.
+    # statistics, and one run computes a 4 MiB matrix. A server loads one session of the model and
+    # every branch on it runs that session: two branches hold the table once. A session that retains
+    # its working memory keeps the room of its runs' matrices too, in one pool for both branches.
+    # The third tenant's branch takes the place of the one that was idle longest, so there is still
+    # one session. A stop releases it.
     Given the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has ONNX fixture resource directory "onnx_model" with "models/table_score.onnx" copied from fixture "table_score.onnx"
@@ -638,8 +635,7 @@ Feature: Inferencer configuration and state summaries
       """
     Then the last cluster status owner for scheduled "inferencer" "scoring" is saved as placeholder "inference_owner"
     And within "60s" every node describes inferencer "scoring" with 0 sessions holding from 0 to 0 bytes
-    And within "60s" every node describes inferencer "scoring" with a model holding from 0 to 0 bytes
-    And node "{{inference_owner}}" eventually reports held memory "models" between 0 and 0 bytes
+    And node "{{inference_owner}}" eventually reports held memory "sessions" between 0 and 0 bytes
     When http payload is posted to node "node-1" with host "infer-sessions-{{test_id}}.example.com" path "/features"
       """
       {"tenant":"acme","vector":[1.0,10.0]}
@@ -658,13 +654,16 @@ Feature: Inferencer configuration and state summaries
       key={"tenant":"beta"} | "score":[2200.0]
       key={"tenant":"acme"} | "score":[44.0]
       """
-    And within "60s" every node describes inferencer "scoring" with 2 sessions holding from <least_bytes> to <most_bytes> bytes
-    And within "60s" every node describes inferencer "scoring" with a model holding from 4194304 to 5242880 bytes
-    And node "{{inference_owner}}" eventually reports held memory "models" between 4194304 and 5242880 bytes
+    And within "60s" every node describes inferencer "scoring" with 1 sessions holding from <least_bytes> to <most_bytes> bytes
     And node "{{inference_owner}}" eventually reports held memory "sessions" between <least_bytes> and <most_bytes> bytes
-    And node "node-1" eventually describes node "{{inference_owner}}" holding "models" between 4194304 and 5242880 bytes
-    And node "node-1" eventually shows node "{{inference_owner}}" holding "models" between 4194304 and 5242880 bytes
-    And node "{{inference_owner}}" observability metric "nervix_inferencer_sessions" with labels eventually equals 2
+    And node "node-1" eventually describes node "{{inference_owner}}" holding "sessions" between <least_bytes> and <most_bytes> bytes
+    And node "node-1" eventually shows node "{{inference_owner}}" holding "sessions" between <least_bytes> and <most_bytes> bytes
+    And node "{{inference_owner}}" observability metric "nervix_inferencer_sessions" with labels eventually equals 1
+      """
+      domain="{{active_domain}}"
+      target="scoring"
+      """
+    And node "{{inference_owner}}" observability metric "nervix_inferencer_session_bytes" with labels eventually reaches at least <least_bytes>
       """
       domain="{{active_domain}}"
       target="scoring"
@@ -677,9 +676,8 @@ Feature: Inferencer configuration and state summaries
       """
       key={"tenant":"gamma"} | "score":[66.0]
       """
-    And within "60s" every node describes inferencer "scoring" with 2 sessions holding from <least_bytes> to <most_bytes> bytes
-    And within "60s" every node describes inferencer "scoring" with a model holding from 4194304 to 5242880 bytes
-    And node "{{inference_owner}}" eventually reports held memory "models" between 4194304 and 5242880 bytes
+    And within "60s" every node describes inferencer "scoring" with 1 sessions holding from <least_bytes> to <most_bytes> bytes
+    And node "{{inference_owner}}" eventually reports held memory "sessions" between <least_bytes> and <most_bytes> bytes
     When these Plexus commands are executed on the leader node
       """
       STOP;
@@ -689,21 +687,20 @@ Feature: Inferencer configuration and state summaries
       domain="{{active_domain}}"
       target="scoring"
       """
-    And node "{{inference_owner}}" eventually reports held memory "models" between 0 and 0 bytes
     And node "{{inference_owner}}" eventually reports held memory "sessions" between 0 and 0 bytes
 
     Examples:
       | cluster_size | working_memory | least_bytes | most_bytes | tensor_type       | input_type    | output_type   |
-      | 1            | RELEASED       | 0           | 1048576    | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 1            | RELEASED       | 4194304     | 5242880    | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
       | 1            | RETAINED       | 8388608     | 33554432   | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
-      | 3            | RELEASED       | 0           | 1048576    | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
+      | 3            | RELEASED       | 4194304     | 5242880    | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
       | 3            | RETAINED       | 8388608     | 33554432   | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
 
   @inferencer_describe @inferencer_session_memory
-  Scenario Outline: Branches of a stateful inferencer on one server share its model, and each carries its own state until it ends
-    # The running sum carries two F32 values for each branch, eight bytes. Both branches run on the
-    # model's one loaded copy and each keeps its own state. The third tenant's branch takes the place
-    # of the one that was idle longest, and that branch's state goes with it.
+  Scenario Outline: Branches of a stateful inferencer on one server run one session of its model, and each carries its own state until it ends
+    # The running sum carries two F32 values for each branch, eight bytes. Both branches run the
+    # server's one session of the model and each keeps its own state. The third tenant's branch takes
+    # the place of the one that was idle longest, and that branch's state goes with it.
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -762,9 +759,8 @@ Feature: Inferencer configuration and state summaries
       key={"tenant":"acme"} | "score":[33.0]
       """
     And within "60s" every node describes inferencer "scoring" with 2 branches and 16 state bytes and <replica_count> replicas
-    And within "60s" every node describes inferencer "scoring" with 2 sessions holding from 0 to 1048576 bytes
-    And within "60s" every node describes inferencer "scoring" with a model holding from 1 to 1048576 bytes
-    And node "{{inference_owner}}" eventually reports held memory "models" between 1 and 1048576 bytes
+    And within "60s" every node describes inferencer "scoring" with 1 sessions holding from 1 to 1048576 bytes
+    And node "{{inference_owner}}" eventually reports held memory "sessions" between 1 and 1048576 bytes
     When http payload is posted to node "node-1" with host "infer-carried-{{test_id}}.example.com" path "/features"
       """
       {"tenant":"gamma","vector":[3.0,30.0]}
@@ -774,14 +770,12 @@ Feature: Inferencer configuration and state summaries
       key={"tenant":"gamma"} | "score":[33.0]
       """
     And within "60s" every node describes inferencer "scoring" with 2 branches and 16 state bytes and <replica_count> replicas
-    And within "60s" every node describes inferencer "scoring" with 2 sessions holding from 0 to 1048576 bytes
-    And within "60s" every node describes inferencer "scoring" with a model holding from 1 to 1048576 bytes
+    And within "60s" every node describes inferencer "scoring" with 1 sessions holding from 1 to 1048576 bytes
     When these Plexus commands are executed on the leader node
       """
       STOP;
       """
-    Then node "{{inference_owner}}" eventually reports held memory "models" between 0 and 0 bytes
-    And node "{{inference_owner}}" eventually reports held memory "sessions" between 0 and 0 bytes
+    Then node "{{inference_owner}}" eventually reports held memory "sessions" between 0 and 0 bytes
 
     Examples:
       | cluster_size | replica_count | tensor_type       | input_type    | output_type   | state_type    |
@@ -789,10 +783,10 @@ Feature: Inferencer configuration and state summaries
       | 3            | 1             | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> | ARRAY<F32, 2> |
 
   @inferencer_describe @inferencer_session_memory
-  Scenario Outline: Two inferencers that use the same model on one server share it, and each keeps its own sessions
-    # Both inferencers pin the same file of the same resource version. With the other servers
-    # cordoned, both run on node-1, where every branch of both takes its weights from one loaded
-    # copy of the 4 MiB table.
+  Scenario Outline: Two inferencers that use the same model on one server run one session of it
+    # Both inferencers pin the same file of the same resource version and keep the same working
+    # memory. With the other servers cordoned, both run on node-1, where every branch of both runs one
+    # session of the model, holding the 4 MiB table once. Each inferencer reports that session.
     Given the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has ONNX fixture resource directory "onnx_model" with "models/table_score.onnx" copied from fixture "table_score.onnx"
@@ -846,11 +840,9 @@ Feature: Inferencer configuration and state summaries
       key={"tenant":"acme"} | "score":[22.0]
       key={"tenant":"beta"} | "score":[2200.0]
       """
-    And within "60s" every node describes inferencer "scoring" with 2 sessions holding from 0 to 1048576 bytes
-    And within "60s" every node describes inferencer "scoring" with a model holding from 4194304 to 5242880 bytes
-    And within "60s" every node describes inferencer "scoring_again" with 2 sessions holding from 0 to 1048576 bytes
-    And within "60s" every node describes inferencer "scoring_again" with a model holding from 4194304 to 5242880 bytes
-    And node "node-1" eventually reports held memory "models" between 4194304 and 5242880 bytes
+    And within "60s" every node describes inferencer "scoring" with 1 sessions holding from 4194304 to 5242880 bytes
+    And within "60s" every node describes inferencer "scoring_again" with 1 sessions holding from 4194304 to 5242880 bytes
+    And node "node-1" eventually reports held memory "sessions" between 4194304 and 5242880 bytes
 
     Examples:
       | cluster_size | cordons                                 | tensor_type       | input_type    | output_type   |
@@ -858,7 +850,7 @@ Feature: Inferencer configuration and state summaries
       | 3            | CORDON NODE node-2; CORDON NODE node-3; | DENSE TENSOR<F32> | ARRAY<F32, 2> | ARRAY<F32, 1> |
 
   @inferencer_describe @inferencer_session_memory
-  Scenario: An inferencer moved to another server loads its model there and leaves none on the server it left
+  Scenario: An inferencer moved to another server loads its model's session there and leaves none on the server it left
     Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And node "node-1" has ONNX fixture resource directory "onnx_model" with "models/table_score.onnx" copied from fixture "table_score.onnx"
@@ -908,7 +900,7 @@ Feature: Inferencer configuration and state summaries
       key={"tenant":"acme"} | "score":[22.0]
       key={"tenant":"beta"} | "score":[2200.0]
       """
-    And node "{{former_owner}}" eventually reports held memory "models" between 4194304 and 5242880 bytes
+    And node "{{former_owner}}" eventually reports held memory "sessions" between 4194304 and 5242880 bytes
     When these Plexus commands are executed on the leader node
       """
       RELOCATE INFERENCER scoring ONTO NODE {{new_owner}} IGNORE PREFERENCES;
@@ -930,8 +922,6 @@ Feature: Inferencer configuration and state summaries
       key={"tenant":"acme"} | "score":[44.0]
       key={"tenant":"beta"} | "score":[2400.0]
       """
-    And within "60s" every node describes inferencer "scoring" with 2 sessions holding from 0 to 1048576 bytes
-    And within "60s" every node describes inferencer "scoring" with a model holding from 4194304 to 5242880 bytes
-    And node "{{new_owner}}" eventually reports held memory "models" between 4194304 and 5242880 bytes
-    And node "{{former_owner}}" eventually reports held memory "models" between 0 and 0 bytes
+    And within "60s" every node describes inferencer "scoring" with 1 sessions holding from 4194304 to 5242880 bytes
+    And node "{{new_owner}}" eventually reports held memory "sessions" between 4194304 and 5242880 bytes
     And node "{{former_owner}}" eventually reports held memory "sessions" between 0 and 0 bytes

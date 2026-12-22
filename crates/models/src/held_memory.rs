@@ -58,12 +58,10 @@ pub enum HeldMemoryHolder {
     Generators,
     /// Processor and materialized relay state, including copies retained for publication.
     State,
-    /// An inferencer's loaded models: the weights a model stores, the packed copies ONNX Runtime
-    /// makes of them and the graph of the session whose load read them, once on the node however
-    /// many sessions run the model.
-    Models,
-    /// What each inferencer branch's session holds beside the model it runs: its graph and its
-    /// kernels, and the working memory `WORKING MEMORY RETAINED` keeps between its runs.
+    /// The model sessions the node has loaded for its inferencers, each once however many branches,
+    /// units and inferencers run it: the model's weights, its graph and kernels, the copies ONNX
+    /// Runtime packs of the weights, and the pool a session that keeps its working memory keeps
+    /// for its runs, the state tensors its runs return included.
     Sessions,
     /// The working memory of inferencer model runs in progress, for as long as each runs.
     Runs,
@@ -73,7 +71,7 @@ pub enum HeldMemoryHolder {
 
 impl HeldMemoryHolder {
     /// Every kind, in the order a report lists them.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 11] = [
         Self::Ingest,
         Self::Buffers,
         Self::Relays,
@@ -82,7 +80,6 @@ impl HeldMemoryHolder {
         Self::Emitters,
         Self::Generators,
         Self::State,
-        Self::Models,
         Self::Sessions,
         Self::Runs,
         Self::Guests,
@@ -99,7 +96,6 @@ impl HeldMemoryHolder {
             Self::Emitters => "emitters",
             Self::Generators => "generators",
             Self::State => "state",
-            Self::Models => "models",
             Self::Sessions => "sessions",
             Self::Runs => "runs",
             Self::Guests => "guests",
@@ -117,10 +113,9 @@ impl HeldMemoryHolder {
             Self::Emitters => 5,
             Self::Generators => 6,
             Self::State => 7,
-            Self::Models => 8,
-            Self::Sessions => 9,
-            Self::Runs => 10,
-            Self::Guests => 11,
+            Self::Sessions => 8,
+            Self::Runs => 9,
+            Self::Guests => 10,
         }
     }
 }
@@ -234,7 +229,7 @@ mod tests {
         assert_eq!(
             report.to_string(),
             "total=40 ingest=1 buffers=2 relays=3 waiting_for_room=4 deliveries=5 emitters=6 \
-             generators=7 state=8 models=9 sessions=10 runs=11 guests=12"
+             generators=7 state=8 sessions=9 runs=10 guests=11"
         );
         assert_eq!(report.bytes_of(HeldMemoryHolder::Deliveries), Some(5));
         assert_eq!(

@@ -334,6 +334,16 @@ pub(super) struct WasmLiveInstance {
     pub(super) _unit_guests: Option<StdArc<SharedGuestTally>>,
 }
 
+impl WasmLiveInstance {
+    /// Counts this branch's guest in `unit_guests`, its execution unit's figures, for as long as
+    /// the guest lives.
+    fn counted_in(mut self, unit_guests: StdArc<SharedGuestTally>) -> Self {
+        self.guest.join_tally(StdArc::clone(unit_guests.value()));
+        self._unit_guests = Some(unit_guests);
+        self
+    }
+}
+
 /// One WASM processor unit whose guests this node counts together.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct WasmGuestUnit {
@@ -378,7 +388,6 @@ impl WasmCompiledBranchProcessor {
         init: WasmBranchInit,
         execution_now: Timestamp,
         saved: Option<RestorableGuestState<'_>>,
-        unit_guests: Option<StdArc<SharedGuestTally>>,
     ) -> error_stack::Result<WasmLiveInstance, WasmInstanceError> {
         let mut restored_bytes = None;
         let mut restored_revision = None;
@@ -397,16 +406,11 @@ impl WasmCompiledBranchProcessor {
             )
             .await;
         match instantiation {
-            Ok(mut guest) => {
-                if let Some(unit_guests) = &unit_guests {
-                    guest.join_tally(StdArc::clone(unit_guests.value()));
-                }
-                Ok(WasmLiveInstance {
-                    module,
-                    guest,
-                    _unit_guests: unit_guests,
-                })
-            }
+            Ok(guest) => Ok(WasmLiveInstance {
+                module,
+                guest,
+                _unit_guests: None,
+            }),
             Err(error) => Err(module.guest_failure(error, restored_revision)),
         }
     }
@@ -990,11 +994,10 @@ pub(super) async fn ensure_wasm_processor_instance(
                 init,
                 execution_now,
                 saved.restorable(),
-                Some(unit_guests),
             )
             .await;
         let live = match instantiation {
-            Ok(live) => live,
+            Ok(live) => live.counted_in(unit_guests),
             Err(failure) => {
                 let rejection = failure.current_context().saved_state_rejection();
                 if let Some(rejection) = rejection

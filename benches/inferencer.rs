@@ -1,10 +1,11 @@
 //! Admission of one inferencer batch, from `INPUTS` through the model to its route's dispatch, and
-//! the load of a branch's session.
+//! the binding of a branch to its node's session of the model.
 //!
 //! Layer: harness.
 //! - **Owns.** Criterion cases for one-by-one, batched and stateful inference, and for one-by-one
 //!   inference in a session that retains its working memory, at three batch sizes; and for the
-//!   first session of a model on a node and a later session that runs on the node's copy of it.
+//!   first branch of a model on a node, which loads the node's session of it, and a later branch,
+//!   which binds to that session.
 //! - **Depends on.** The production inferencer branch fixture, Criterion and the primitive runtime.
 //! - **Must not know.** Model lowering, placement, transport or acknowledgement lifecycles.
 

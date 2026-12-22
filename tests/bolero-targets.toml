@@ -2081,41 +2081,11 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/runtime/inferencer/model_weights/__fuzz__/runtime__inferencer__model_weights__tests__bolero_model_weights_share_exactly_the_initializers_sessions_can_take/corpus"
-domain_version = 1
-features = []
-id = "inferencer-model-weights"
-invariant = "The weights reader shares exactly the initializers of a generated ONNX model a session can take from it: every named, inline tensor that is no graph input and stores raw 16-, 32- or 64-bit float or integer elements, each with its exact name, element type, dimensions and bytes, in model order, and nothing else; an empty or bodiless model shares nothing."
-manifest = "Cargo.toml"
-max_input_bytes = 1024
-package = "nervix-server"
-random_iterations = 128
-source = "src/runtime/inferencer/model_weights/tests.rs"
-test = "runtime::inferencer::model_weights::tests::bolero_model_weights_share_exactly_the_initializers_sessions_can_take"
-test_target = "lib"
-
-[[target]]
-case_timeout_seconds = 10
-corpus = "src/runtime/inferencer/model_weights/__fuzz__/runtime__inferencer__model_weights__tests__bolero_model_weights_refuse_or_share_only_consistent_initializers_from_any_file/corpus"
-domain_version = 1
-features = []
-id = "inferencer-model-weights-malformed"
-invariant = "Any bytes given to the weights reader either fail to decode as an ONNX model, with a typed refusal, or yield only initializers whose element width times the product of their dimensions is exactly the length of their bytes, never a panic or an inconsistent tensor."
-manifest = "Cargo.toml"
-max_input_bytes = 1024
-package = "nervix-server"
-random_iterations = 128
-source = "src/runtime/inferencer/model_weights/tests.rs"
-test = "runtime::inferencer::model_weights::tests::bolero_model_weights_refuse_or_share_only_consistent_initializers_from_any_file"
-test_target = "lib"
-
-[[target]]
-case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/inferencer_description__tests__bolero_inferencer_descriptions_round_trip_every_field_through_the_wire/corpus"
 domain_version = 3
 features = []
 id = "inferencer-describe-envelope"
-invariant = "Current inference description requests and complete successful or refused responses preserve identity, unit, schema/model fingerprints, branch, state-byte, session, session-byte, model-byte and run-byte counts, optional full-width publication and persistence revisions, and ordered replica progress through the production bounded request codec; summaries also preserve every field through JSON."
+invariant = "Current inference description requests and complete successful or refused responses preserve identity, unit, schema/model fingerprints, branch, state-byte, session, session-byte and run-byte counts, optional full-width publication and persistence revisions, and ordered replica progress through the production bounded request codec; summaries also preserve every field through JSON."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"

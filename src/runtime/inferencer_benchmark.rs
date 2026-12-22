@@ -613,26 +613,28 @@ impl InferencerBenchmark {
     }
 }
 
-/// Which load of a model's session one measurement makes.
+/// Which load of a model one measurement makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InferencerLoadCase {
-    /// The first session of a model on a node, whose load reads the node's copy of the model.
+    /// The first branch of a model on a node, whose load loads the node's session of the model.
     First,
-    /// A later session of a model the node already holds, which runs on that copy.
+    /// A later branch of a model whose session the node already holds, which binds to it.
     Later,
 }
 
-/// Sessions of `table_score`, whose model holds a 4 MiB table, loaded as a branch's first batch
-/// loads its session, for measuring what that batch waits for.
+/// Branches of `table_score`, whose model holds a 4 MiB table, bound to its session as a branch's
+/// first batch binds it, for measuring what that batch waits for.
 pub struct InferencerLoadBenchmark {
     runtime: Runtime,
     prepared: Arc<super::inferencer::PreparedInference>,
     identity: super::inferencer::ModelIdentity,
     path: PathBuf,
     metrics: crate::metrics::InferencerStateMetrics,
-    /// The node's copies of its models, which `_retained` keeps the table model's copy in.
+    /// The node's sessions, which `_retained` keeps the table model's session in.
     models: super::inferencer::LoadedModels,
     _retained: super::inferencer::InferenceSession,
+    /// A node that holds no session of the table model, as a first load finds it.
+    unloaded: super::inferencer::LoadedModels,
 }
 
 impl InferencerLoadBenchmark {
@@ -690,6 +692,7 @@ impl InferencerLoadBenchmark {
             .load(runtime.executor(), &models, &identity, &path, &prepared)
             .await
             .assured("`just generate-test-onnx` wrote the table model");
+        let unloaded = super::inferencer::LoadedModels::new(runtime.executor().held_memory());
         Self {
             runtime,
             prepared,
@@ -698,16 +701,16 @@ impl InferencerLoadBenchmark {
             metrics,
             models,
             _retained: retained,
+            unloaded,
         }
     }
 
-    /// Loads one session as `case` says and drops it. The first session of a model loads the
-    /// node's copy with it and releases it again as it ends; a later session leaves the copy the
-    /// fixture keeps.
+    /// Binds one branch as `case` says and ends it. The first branch of a model loads the node's
+    /// session of it, which its end releases again; a later branch leaves the session the fixture
+    /// keeps.
     pub async fn load(&self, case: InferencerLoadCase) {
-        let fresh = super::inferencer::LoadedModels::new(self.runtime.executor().held_memory());
         let models = match case {
-            InferencerLoadCase::First => &fresh,
+            InferencerLoadCase::First => &self.unloaded,
             InferencerLoadCase::Later => &self.models,
         };
         let mut session = super::inferencer::InferenceSession::new(None, self.metrics.clone());

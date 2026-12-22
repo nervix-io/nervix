@@ -30,11 +30,11 @@ One live branch can hold the following at each graph node that belongs to the br
   table, bounded by `MAX MEMORY` and `MAX TABLE ELEMENTS`, charged to the node's `state_read`
   pool and counted in its held memory for as long as the branch's guest lives
   ([Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node));
-- for inferencers, the branch's own ONNX session, loaded on the branch's first admitted batch and
-  held until the branch ends. The model's weights are not the branch's: a node loads each model
-  once, and every session of it on the node runs on that copy. An inferencer declared
-  `WORKING MEMORY RETAINED` also keeps, per branch, a pool of working memory that grows with its
-  largest runs and never shrinks; `WORKING MEMORY RELEASED` keeps none between runs. See
+- for inferencers, nothing of the model's own: a node loads one ONNX session of each model, which
+  every branch on the node that runs the model runs, and holds it until the last of those branches
+  ends. An inferencer declared `WORKING MEMORY RETAINED` keeps its runs' working memory in that
+  session's pool, which every branch running the session shares, grows with what its runs at once
+  take and never shrinks; `WORKING MEMORY RELEASED` keeps none between runs. See
   [Working memory](processors.md#working-memory) and
   [What A Model Session Holds](#what-a-model-session-holds).
 
@@ -54,67 +54,62 @@ WASM code compilation is shared while mutable guest state is not. See
 
 ### What A Model Session Holds
 
-Every branch of an inferencer runs its own ONNX Runtime session, but a node loads each model once.
-The sessions of one model on a node, those of every branch and of every inferencer that pins the
-same file of the same resource version, are all built on one loaded copy of the model's weights.
-Each session keeps its own graph, kernels and working memory, so a branch's runs and the state it
-carries stay its own. The copy lives as long as a session that runs the model, and goes with the
-last of them: with its branch, when a rebind replaces the model, or when the domain stops.
+A node loads each model once: one ONNX Runtime session of it, which every branch on the node runs
+that pins the same file of the same resource version, of every inferencer that does. ONNX Runtime
+runs the session for several branches at once, each run with its own inputs, outputs and temporary
+tensors, so a branch's runs and the state it carries stay its own. Inferencers that keep different
+working memory configure their sessions apart, so a node that runs one model both ways loads it
+twice. The first branch on a node that needs the model loads the session on its first admitted
+batch; a branch that needs it while that load runs waits for it, and every later branch runs the
+loaded session without loading anything. The session lives as long as a branch that runs it, and
+goes with the last of them: with its branch, when a rebind replaces the model, or when the domain
+stops.
 
 `DESCRIBE INFERENCER` reports, for each execution unit:
 
-- `sessions:` how many sessions its branches have loaded;
-- `session bytes:` what those sessions hold of their own beside the model: their graphs and
-  kernels and, under `WORKING MEMORY RETAINED`, the working memory each keeps between runs;
-- `model bytes:` what the loaded model its sessions run holds, once however many sessions run it.
-  A model that several inferencers or units on a node run shows in each of them, and once in the
-  node's held memory;
+- `sessions:` how many sessions its branches run, each once;
+- `session bytes:` what those sessions hold. A session that several inferencers or units on a node
+  run shows in each of them, and once in the node's held memory;
 - `run bytes:` the working memory of its runs in progress.
 
-`nervix_inferencer_sessions`, `nervix_inferencer_session_bytes`, `nervix_inferencer_model_bytes`
-and `nervix_inferencer_run_bytes` give the same figures to Prometheus.
+`nervix_inferencer_sessions`, `nervix_inferencer_session_bytes` and `nervix_inferencer_run_bytes`
+give the same figures to Prometheus.
 
-Each figure is measured where its memory is allocated:
+The bytes of a session have two parts, each measured where its memory is allocated:
 
-- **The loaded model** (`model bytes:`). The weights the model stores in its own file, read once on
-  the node, the packed copies ONNX Runtime makes of some of them, and the graph and kernels of the
-  session whose load read them. ONNX Runtime does not report this, so Nervix measures it: the first
-  session of a model loads it on one thread, and the process allocator counts what that thread took
-  and kept. The figure keeps that first session's own graph and kernels for as long as the model
-  stays loaded, even after its branch ends: a tolerance of one session's own memory, which
-  `session bytes:` shows for every other session of the model.
-- **A session's own memory** (`session bytes:`). Every later session of the model is measured the
-  same way as it loads on the copy it is given: what its load kept is its own graph and kernels, and
-  any weights it loaded for itself.
-- **Retained working memory** (`session bytes:` too). Under `WORKING MEMORY RETAINED`, what each
-  session's pool keeps for a later run, as ONNX Runtime reports the pool. Nervix reads it once the
-  branch's runs have taken another 1 MiB, so the figure lags the pool by no more than that.
-- **Runs in progress** (`run bytes:`). The working memory a run is admitted with, for as long as the
-  run lasts.
+- **The loaded model.** The weights, the packed copies ONNX Runtime makes of some of them, and the
+  graph and kernels it optimized. ONNX Runtime does not report this, so Nervix measures it: a session
+  loads on one thread, and the process allocator counts what that thread took and kept.
+- **Retained working memory.** Under `WORKING MEMORY RETAINED`, what the session's pool has taken
+  since the load, as ONNX Runtime reports the pool. The pool keeps every run's working memory for
+  the runs after it, whichever branch's they are, and never gives memory back, so the figure only
+  grows while the session lives. Nervix reads it once a branch's runs have taken another 1 MiB, so
+  the figure lags the pool by no more than that for each branch that runs the session.
 
-The size of a model's file does not tell what it holds. A matrix that the model both multiplies by
-and reads rows from is held twice, packed and as stored. Weights kept in a file beside the `.onnx`
-file are not in its size, and ONNX Runtime holds a copy only of those it packs or rewrites. Load the
-model in one branch and read its figures.
+The pool also holds the state tensors the session's runs return to the branches that carry `STATE`.
+`session bytes:` includes them, `state bytes:` reports them too, and the node's held memory counts
+them once, in the session. ONNX Runtime keeps the pool for as long as one of those tensors lives, a
+checkpoint's included, and so does the node's `sessions` line.
 
-Only the weights a model stores in its own file as raw 16-, 32- or 64-bit floats or as integers are
-loaded once and given to every session; exporters store the large tensors of most models that way.
-The rest each session loads for itself, as ONNX Runtime always did, and its figures count them as its
-own: 8-bit floats, 4-bit numbers, booleans and strings, weights stored as typed values rather than
-raw bytes, and weights a run may override because the model also declares them as inputs. Weights kept in a file beside the `.onnx` file that ONNX Runtime reads as they are stored,
-such as an embedding table, are mapped from that file, so all the sessions of a node share its
-pages, and the operating system can take them back when memory runs short.
+`run bytes:` is the working memory a run is admitted with, for as long as the run lasts.
 
-The figures leave out:
+The size of a model's file does not tell what its session holds. A matrix that the model both
+multiplies by and reads rows from is held twice, packed and as stored. Weights kept in a file beside
+the `.onnx` file are not in its size, and a session holds a copy only of those that ONNX Runtime
+packs or rewrites. Load the model in one branch and read its figure.
 
-- the state tensors a branch held when its pool was read: the ones it carries, which `state bytes:`
-  reports, and the ones they had just replaced;
+The figure leaves out:
+
+- the tensors a run computes while it runs, unless the session retains them;
+- weights kept in a file beside the `.onnx` file that ONNX Runtime reads as they are stored, such as
+  an embedding table. It maps that file instead of copying it, and the operating system can take
+  its pages back when memory runs short;
 - the pool's own index, about 3% of the memory the pool took;
 - scratch memory a data-path thread keeps for itself after it ran certain quantized models, tens of
   kilobytes for each thread.
 
 The figures cover host memory, where every session runs. `nervix_jemalloc_allocated_bytes` includes
-them, and so does the node's held memory: the `models`, `sessions` and `runs` lines of
+them, and so does the node's held memory: the `sessions` and `runs` lines of
 `nervix_held_memory_by_holder_bytes`, `DESCRIBE CLUSTER` and `SHOW NODES`, each counted once in the
 total. Counting these figures makes nothing wait and refuses nothing.
 
@@ -178,14 +173,14 @@ file once, sequentially, through one bulk chunk (`--execution-bulk-chunk-bytes`,
 default) charged to the bulk budget, before it opens the library. Native calls cannot be preempted
 by dropping their awaiter; a running job retains its charge until it returns.
 
-What an inferencer's charges cover: loading a branch's session behind the data-path semaphore is
+What an inferencer's charges cover: loading a model's session behind the data-path semaphore is
 charged only an admission token of the bulk memory class, and each model run is charged its working set from the relay pool, the mapped
-input, the native copy the model reads, its public outputs and any carried state. The model each
-session holds stays outside every executor budget for as long as its branch lives, once for each
-branch, and so do the intermediate tensors a run computes. `WORKING MEMORY RELEASED` frees
-those when the run ends; `WORKING MEMORY RETAINED` keeps them in the session's pool for the branch's
-next run. Size node memory for the models and retained working memory of the branches a node runs,
-beyond the executor ceilings below. [What A Model Session Holds](#what-a-model-session-holds) says
+input, the native copy the model reads, its public outputs and any carried state. The session a
+node loads of a model stays outside every executor budget for as long as a branch runs it, once on
+the node however many branches run it, and so do the intermediate tensors a run computes.
+`WORKING MEMORY RELEASED` frees those when the run ends; `WORKING MEMORY RETAINED` keeps them in
+the session's pool for the next run of any branch. Size node memory for the models a node runs and
+their retained working memory, beyond the executor ceilings below. [What A Model Session Holds](#what-a-model-session-holds) says
 where to read both.
 
 Each semaphore has its own admission count. A job that finds every permit held waits for one, in
@@ -420,8 +415,7 @@ defaults.
 - `nervix_held_memory_bytes` is how much memory a node's graphs hold, in motion and at rest: the
   number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
   by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up,
-  and the `models`, `sessions`, `runs` and `guests` lines show what inferencers and WASM guests
-  hold.
+  and the `sessions`, `runs` and `guests` lines show what inferencers and WASM guests hold.
   The lines overlap where holders share a batch and need not add up to the total.
   The `ingest` figure includes owned Syslog frame storage, whole HTTP and Prometheus response
   bodies and the credits of the batches client producers send. The `emitters` figure includes OTLP
@@ -437,10 +431,10 @@ defaults.
   server's C libraries allocate through the same allocator, so the models ONNX Runtime loads are in
   these figures, and the memory-pressure watermarks compare against a total that holds them. Memory
   the process maps itself, such as a WASM guest's linear memory and thread stacks, is not.
-- `nervix_inferencer_model_bytes`, `nervix_inferencer_session_bytes`,
-  `nervix_inferencer_run_bytes` and `nervix_inferencer_sessions` show how much of that memory each
-  inferencer's loaded model, its sessions and its runs in progress take, and in how many sessions.
-  See [What A Model Session Holds](#what-a-model-session-holds).
+- `nervix_inferencer_session_bytes`, `nervix_inferencer_run_bytes` and
+  `nervix_inferencer_sessions` show how much of that memory the sessions each inferencer's branches
+  run and its runs in progress take, and how many sessions they run. See
+  [What A Model Session Holds](#what-a-model-session-holds).
 - `nervix_branches` counts live branches per domain, parametrizer, and physical node.
 - `nervix_branch_evictions_total` shows LRU pressure and TTL churn through its `reason` label.
 - Sustained high `nervix_relay_buffer_len` percentiles show downstream backpressure at the relay

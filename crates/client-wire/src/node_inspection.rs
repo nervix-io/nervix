@@ -51,7 +51,6 @@ wire_enum!(NODE_HELD_MEMORY_HOLDERS: HeldMemoryHolder => wire::NodeHeldMemoryHol
     Emitters,
     Generators,
     State,
-    Models,
     Sessions,
     Runs,
     Guests,

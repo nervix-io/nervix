@@ -26,15 +26,13 @@ fn units_register_all_families_at_zero_and_keep_state_bytes_per_session() {
     assert_eq!(unit.0.restored.get(), 0);
     assert_eq!(unit.0.reset.get(), 0);
     assert_eq!(unit.0.sessions.get(), 0);
-    assert_eq!(unit.0.session_bytes.get(), 0);
-    assert_eq!(unit.0.model_bytes.get(), 0);
+    assert_eq!(unit.0.session_bytes(), 0);
     assert_eq!(unit.0.run_bytes.get(), 0);
     let text = metrics.prometheus_text();
     for family in [
         STATE_BYTES,
         SESSIONS,
         SESSION_BYTES,
-        MODEL_BYTES,
         RUN_BYTES,
         SNAPSHOT_FAILURES,
         RESTORED_BRANCHES,
@@ -60,28 +58,69 @@ fn units_register_all_families_at_zero_and_keep_state_bytes_per_session() {
     assert_eq!(unit.0.bytes.get(), 0.0);
 }
 
-/// Each session counts what it holds now, and takes exactly that back when it ends.
+/// A session counts once in a unit however many of its branches run it, with what it holds now,
+/// until the last of them ends; another session counts beside it.
 #[test]
-fn a_unit_counts_its_sessions_and_what_each_holds_until_it_ends() {
+fn a_unit_counts_each_session_its_branches_run_once_with_what_it_holds_now() {
     let metrics = RuntimeMetrics::default();
     let unit = recorder(&metrics);
-    let mut first = unit.track_session(100);
-    let second = unit.track_session(40);
     let totals = |sessions, bytes| InferencerSessionTotals {
         sessions,
         bytes,
-        model_bytes: 0,
         run_bytes: 0,
     };
-    assert_eq!(unit.session_totals(), totals(2, 140));
-    first.set(250);
-    assert_eq!(unit.session_totals(), totals(2, 290));
-    first.set(30);
-    assert_eq!(unit.session_totals(), totals(2, 70));
+    let model = StdArc::new(InferencerSessionCount::new(4096));
+    let first = unit.use_session(&model);
+    let second = unit.use_session(&model);
+    assert_eq!(unit.session_totals(), totals(1, 4096));
+    model.add(1024);
+    assert_eq!(
+        unit.session_totals(),
+        totals(1, 5120),
+        "the unit reads what the session holds now"
+    );
+    let rebound = StdArc::new(InferencerSessionCount::new(512));
+    let third = unit.use_session(&rebound);
+    assert_eq!(unit.session_totals(), totals(2, 5632));
     drop(first);
-    assert_eq!(unit.session_totals(), totals(1, 40));
+    assert_eq!(unit.session_totals(), totals(2, 5632));
     drop(second);
+    assert_eq!(unit.session_totals(), totals(1, 512));
+    drop(third);
     assert_eq!(unit.session_totals(), totals(0, 0));
+    assert!(unit.0.sessions_in_use.is_empty());
+}
+
+/// Two units that run one session each count it, and each reads it grow with the other's runs.
+#[test]
+fn units_that_run_one_session_each_read_what_it_holds() {
+    let metrics = RuntimeMetrics::default();
+    let domain = "observations".parse().assured("the domain is valid");
+    let physical = "node-1".parse().assured("the node is valid");
+    let unit = |name: &str| {
+        let name = name.parse().assured("the inferencer is valid");
+        metrics.inferencer_state_metrics(&domain, &name, Unit::SINGLE, Some(&physical))
+    };
+    let (scoring, ranking) = (unit("scoring"), unit("ranking"));
+    let session = StdArc::new(InferencerSessionCount::new(100));
+    let scoring_use = scoring.use_session(&session);
+    let ranking_use = ranking.use_session(&session);
+    session.add(50);
+    assert_eq!(scoring.session_totals().bytes, 150);
+    assert_eq!(ranking.session_totals().bytes, 150);
+    let text = metrics.prometheus_text();
+    let samples = text
+        .lines()
+        .filter(|line| line.starts_with("nervix_inferencer_session_bytes{"))
+        .collect::<Vec<_>>();
+    assert_eq!(samples.len(), 2, "{text}");
+    for sample in samples {
+        assert!(sample.ends_with(" 150"), "{sample}");
+    }
+    drop(scoring_use);
+    assert_eq!(scoring.session_totals().bytes, 0);
+    assert_eq!(ranking.session_totals().bytes, 150);
+    drop(ranking_use);
 }
 
 /// A description reads a unit that runs nothing on this node as one without sessions.
@@ -95,43 +134,19 @@ fn reading_a_units_sessions_registers_nothing() {
     let totals = |sessions, bytes| InferencerSessionTotals {
         sessions,
         bytes,
-        model_bytes: 0,
         run_bytes: 0,
     };
     assert_eq!(read(), totals(0, 0));
     assert!(metrics.series.inferencer.children.is_empty());
     let unit = recorder(&metrics);
-    let session = unit.track_session(64);
+    let session = StdArc::new(InferencerSessionCount::new(64));
+    let used = unit.use_session(&session);
     assert_eq!(read(), totals(1, 64));
     drop(unit);
     assert_eq!(read(), totals(1, 64));
-    drop(session);
+    drop(used);
     assert_eq!(read(), totals(0, 0));
     assert!(metrics.series.inferencer.children.is_empty());
-}
-
-/// Sessions of one model count it once, until the last of them ends; another model counts beside
-/// it.
-#[test]
-fn a_unit_counts_each_model_its_sessions_run_once_until_the_last_of_them_ends() {
-    let metrics = RuntimeMetrics::default();
-    let unit = recorder(&metrics);
-    let model_bytes = |unit: &InferencerStateMetrics| unit.session_totals().model_bytes;
-    let first = unit.use_model(0x1000, 4096);
-    let second = unit.use_model(0x1000, 4096);
-    assert_eq!(model_bytes(&unit), 4096);
-    let rebound = unit.use_model(0x2000, 1024);
-    assert_eq!(model_bytes(&unit), 5120);
-    drop(first);
-    assert_eq!(model_bytes(&unit), 5120);
-    drop(second);
-    assert_eq!(model_bytes(&unit), 1024);
-    let again = unit.use_model(0x1000, 2048);
-    assert_eq!(model_bytes(&unit), 3072);
-    drop(rebound);
-    drop(again);
-    assert_eq!(model_bytes(&unit), 0);
-    assert!(unit.0.models.is_empty());
 }
 
 /// A run counts its working memory while it runs, beside every other run of the unit.
