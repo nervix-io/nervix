@@ -11,7 +11,7 @@
     )
 )]
 
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read};
 
 use error_stack::{Report, ResultExt as _};
 use nervix_backup::{BranchLifecycleRecord, DescribedSection, InferencerStateDescriptor};
@@ -137,10 +137,7 @@ pub(super) async fn prepare_inferencer_checkpoint(
             cancellation
                 .check()
                 .change_context(SnapshotStagingError::Cancelled)?;
-            let mut file =
-                std::fs::File::open(input.path()).change_context(SnapshotStagingError::Read)?;
-            file.seek(SeekFrom::Start(offset))
-                .change_context(SnapshotStagingError::Read)?;
+            let file = input.open_at(offset)?;
             let decoded = nervix_backup::read_tensor_values(
                 &path,
                 &mut TensorSectionReader::buffered(file.take(length), chunk_bytes, cancellation),

@@ -149,6 +149,7 @@ impl Runtime {
             restore_staging_max_bytes,
             fault_injection,
             temp_dir,
+            node_files,
             listener_accept_retry_delay,
         } = environment;
         let state_snapshot_interval = settings.state_snapshot_interval();
@@ -319,12 +320,13 @@ impl Runtime {
                 guest_wasm_state_resets: PendingGuestWasmStateResets::default(),
                 branch_expiration_scan_interval,
                 state_store,
-                snapshot_staging: SnapshotStaging::new(
+                snapshot_staging: SnapshotStaging::new_for_node(
                     temp_dir.join("snapshot-staging"),
                     executor.clone(),
                     SnapshotStagingLimits {
                         staging_bytes: settings.data_plane.snapshot_staging_bytes(),
                     },
+                    node_files,
                 ),
                 construction_parameters: nervix_primitives::sync::blocking::OnceLock::new(),
                 outward_tls,

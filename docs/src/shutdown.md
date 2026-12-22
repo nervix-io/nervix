@@ -234,6 +234,47 @@ out: the next start recovers from what really reached the disk, under the usual
 absent, a conflict, a refused memory or staging budget, a cancellation, a refusal from another
 node and bad input keep their own typed answers and stop nothing.
 
+### Storage Faults In Node-Owned Files
+
+A node owns the files of its resource store, under its data directory, and of its snapshot staging
+area, under its temporary directory. These are installed resource versions with their manifests,
+archives and content; the copies it stages for an upload, a replication or a restore; and the
+backups, received snapshots and sealed checkpoints it stages. When the storage under one of them
+fails an open, read, write, sync, seek, rename, removal, listing or mapping, the node takes the
+immediate exit path. It does not start the save phase, because the save would write to the storage
+that just failed, and the thread that saw the fault waits for the watchdog instead of continuing.
+The process ends with status `1` and the record
+`fatal failure requires immediate process exit: cause=node-owned file failed: <operation> of <file>:
+<operating system error>`, for example `read of resource manifest: Input/output error (os error 5)`.
+The record names the operation and the family of file, never a path, resource or domain.
+
+The operating-system errors that count as a storage fault are an I/O error (`EIO`), a full disk or
+filesystem quota (`ENOSPC`, `EDQUOT`), a read-only filesystem (`EROFS`), a missing device or stale
+handle (`ENXIO`, `ENODEV`, `ESTALE`), a file too large for the filesystem (`EFBIG`) and, on Linux,
+a corrupted filesystem or remote I/O error (`EUCLEAN`, `EREMOTEIO`). A disk that fills during an
+actual write is a storage fault. Everything else keeps its ordinary meaning for the operation that
+saw it and the node keeps running: an absent manifest or copy, which reconciliation fetches from
+another node; an existing target; an interrupted call; a permission or per-process limit; and every
+refusal Nervix raises itself, such as a malformed or truncated archive, a checksum that does not
+match, a configured resource or staging quota reached before the write, or a cancelled transfer.
+A fault on another node's disk, seen as a failed fetch, stays a fetch failure of the node that
+asked.
+
+Recovery is a restart on healthy storage. Startup removes the staging trees the failed process
+left, as [Abandoned Preparations And Staging](#abandoned-preparations-and-staging) describes, and
+the restarted node reclaims or fetches its resource versions as
+[Resource Versions](./resource-versions.md#failure-semantics-and-recovery) describes. A node that
+shares its process with others, as in-process tests run them, records the cause without ending the
+process, and the operation returns its ordinary error.
+
+Files the operator supplies are not node-owned either: certificates and keys, the inputs of
+[storage keys](./storage-keys.md), and a configuration candidate a reload reads keep their
+configuration errors and refusals. Files a connector keeps for itself, such as an emitter's
+staging files or a client identity it writes for its driver, remain that connector's own errors.
+Loads of installed resource content by the graph's consumers, such as a lookup's file, a WASM
+module, an ONNX model, protobuf sources or a VHOST's TLS bundle, still report an ordinary
+activation or load failure. The node's local databases follow their own [failure rules](#local-database-failures).
+
 ## Exit Status
 
 | Ending | Status |
@@ -241,7 +282,7 @@ node and bad input keep their own typed answers and stop nothing.
 | Graceful shutdown finished: every unit moved, or no other node could take the units | `0` |
 | Graceful shutdown finished, but units that could have moved did not move within the shutdown timeout, or their move failed: a cluster disruption | `1` |
 | A public listener, cluster shutdown, or storage release reported an error | `1` |
-| A controlled fatal shutdown completed, reached its deadline or required immediate exit | `1` |
+| A controlled fatal shutdown completed, reached its deadline or required immediate exit, including a [storage fault in a node-owned file](#storage-faults-in-node-owned-files) | `1` |
 | A [local database failed](#local-database-failures) to open, read, write or sync, as it closed, or in its background work | `1` |
 | The native cryptographic generator aborted inside the provider | Terminated by signal, no exit status |
 | Termination signal handlers could not be registered at startup | `1` |

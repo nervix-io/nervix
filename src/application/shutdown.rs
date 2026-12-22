@@ -429,6 +429,33 @@ impl ShutdownCoordinator {
         self.inner.fatal.record(cause, FatalAction::Immediate)
     }
 
+    /// The handle every owner of the node's own files runs its storage operations through. A
+    /// fault of that storage is the node's immediate fatal cause.
+    pub(in crate::application) fn node_files(&self) -> crate::node_files::NodeFiles {
+        let shutdown = self.clone();
+        crate::node_files::NodeFiles::owned_by(move |fault| {
+            shutdown.stop_after_node_file_fault(fault);
+        })
+    }
+
+    /// Records a storage fault in a node-owned file as an immediate fatal cause, without starting
+    /// the graceful stop, whose save would write to the storage that just failed. In a process the
+    /// native watchdog ends, the thread that saw the fault waits for that end instead of returning
+    /// to work that would touch the failed storage again. A node sharing its process records the
+    /// cause and returns, and the operation reports its ordinary error.
+    fn stop_after_node_file_fault(&self, fault: crate::node_files::NodeFileFault) {
+        let cause = FatalCause::NodeFile(fault);
+        self.inner.fatal.record(cause, FatalAction::Immediate);
+        tracing::error!(%cause, "a node-owned file failed; ending this process without saving");
+        #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+        if self.inner.fatal.supervises_process() {
+            loop {
+                // The native watchdog exits the process even if this thread is never woken.
+                nervix_primitives::thread::park();
+            }
+        }
+    }
+
     /// Starts shutdown exactly once. Every later request observes that same request, so none can
     /// restart it.
     pub fn request_stop(&self) -> ShutdownRequestOutcome {
@@ -712,6 +739,56 @@ mod tests {
 
     fn coordinator_with_timeout(timeout: Duration) -> ShutdownCoordinator {
         ShutdownCoordinator::new(timeout, ShutdownSettings::default().task_grace_period())
+    }
+
+    /// A node that shares its process records a storage fault in its own files as the immediate
+    /// fatal cause, starts no graceful stop that would save to the failed storage, and returns the
+    /// ordinary error to the operation that saw it.
+    #[nervix_primitives::test]
+    async fn a_storage_fault_in_a_node_owned_file_requires_an_immediate_exit() {
+        use crate::node_files::{NodeFile, NodeFileOperation};
+
+        let coordinator = coordinator_with_timeout(Duration::from_secs(30));
+        let files = coordinator.node_files();
+        let error = files
+            .attempt(NodeFile::ResourceManifest, NodeFileOperation::Read, || {
+                Err::<(), _>(std::io::Error::from_raw_os_error(libc::EIO))
+            })
+            .expect_err("the failed read returns its error to the in-process node");
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+
+        let report = coordinator
+            .fatal_report()
+            .expect("the storage fault is the node's fatal cause");
+        let FatalCause::NodeFile(fault) = report.primary else {
+            panic!("the primary cause names the node-owned file: {report:?}");
+        };
+        assert_eq!(fault.file, NodeFile::ResourceManifest);
+        assert_eq!(fault.operation, NodeFileOperation::Read);
+        assert_eq!(report.immediate, Some(report.primary));
+        assert_eq!(
+            coordinator.request(),
+            None,
+            "no graceful stop saves to the failed storage"
+        );
+        assert_eq!(
+            report.primary.to_string(),
+            format!(
+                "node-owned file failed: read of resource manifest: {}",
+                std::io::Error::from_raw_os_error(libc::EIO)
+            )
+        );
+
+        drop(
+            files.attempt(NodeFile::ResourceContent, NodeFileOperation::Read, || {
+                Err::<(), _>(std::io::Error::from_raw_os_error(libc::ENOENT))
+            }),
+        );
+        assert_eq!(
+            coordinator.fatal_report(),
+            Some(report),
+            "an ordinary absence changes nothing"
+        );
     }
 
     #[nervix_primitives::test(start_paused = true)]

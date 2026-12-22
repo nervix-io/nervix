@@ -250,6 +250,38 @@ impl ServerProcessCluster {
             .ok_or_else(|| io::Error::other("the process cluster has no running follower"))
     }
 
+    pub(crate) fn fail_next_node_file(
+        &self,
+        node: &str,
+        file: &str,
+        operation: &str,
+    ) -> io::Result<()> {
+        self.member(node)?.fail_next_node_file(file, operation)
+    }
+
+    pub(crate) fn resource_store_root(&self, node: &str) -> io::Result<std::path::PathBuf> {
+        Ok(self.member(node)?.resource_store_root())
+    }
+
+    pub(crate) fn is_running(&mut self, node: &str) -> io::Result<bool> {
+        self.member_mut(node)?.is_running()
+    }
+
+    /// Runs Plexus through a session on `node` itself, whose answer may describe that node only.
+    pub(crate) async fn run_commands_on(
+        &self,
+        node: &str,
+        domain: &str,
+        commands: &str,
+    ) -> io::Result<String> {
+        self.member(node)?.run_commands(domain, commands).await
+    }
+
+    /// The gRPC endpoint of the node that leads now.
+    pub(crate) async fn leader_grpc_uri(&self) -> io::Result<String> {
+        Ok(self.leader().await?.grpc_uri())
+    }
+
     /// Holds the first registry view build of one member's next start between two domains.
     pub(crate) fn hold_next_registry_view_build(&self, node: &str) -> io::Result<()> {
         self.member(node)?.hold_next_registry_view_build()
