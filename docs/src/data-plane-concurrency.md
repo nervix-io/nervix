@@ -937,6 +937,14 @@ A request or a frame borrows an intake at every seat of its route before it disp
 vacated seat takes no part: the ingestors that are left decide what the client is told, and with
 none left it is refused.
 
+A payload that waits out a pause waits in the quiesce of every ingestor it was dispatched to, and
+one of these can end for good meanwhile. The end says which of two things happened. A stop leaves
+the ingestor in place without the payload, so its refusal counts in full and the client sends the
+payload again. An ingestor that gives its input up, as when a statement drops it, is owed nothing
+any more: its refusal counts only when no other ingestor of the route is left to tell the client
+what became of the payload. Counted beside the others' success, it would have the client repeat a
+payload they delivered.
+
 A source that stops while its ingestor's quiesce is engaged, as the rebuild of a paused domain stops
 it, hands over instead of unbinding: a stand-in takes its seats, and then the source closes. The
 stand-in is a lifetime of the same identity whose intake holds the ingestor's quiesce control,
@@ -1031,14 +1039,16 @@ request the quiesce let in live with a pause that publishes itself in the domain
 quiesce engages, so that the request takes its ingestion time wherever the pause lands. One races a
 request a stand-in keeps after the quiesce ended with the next source's replay loop, which it always
 wakes. Two race a connection's frames, with and without replies, with the end of the quiesce, the
-next source's bind and its replay, and find each frame delivered once and in order. These checks
-treat publication operations as opaque scheduling points. The order the owner relies on, a seat's
-next occupant published before the previous one's closed bit, lies inside the publication and
-task-tracker implementations: no new memory-ordering protocol is introduced, and Loom does not model
-their internals. Listener ownership and network primitives retain their existing contracts; Turmoil
-is outside this owner's scope. Public scenarios cover one and three nodes, and the external chaos
-`endpoints` workload qualifies this owner against immutable images in the smoke and soak suites. The
-inventory ledger records the routing measurement and verification evidence.
+next source's bind and its replay, and find each frame delivered once and in order. One more races a
+frame that waits at two ingestors with the drop of the first and the resume of the second, which
+alone delivers and answers it. These checks treat publication operations as opaque scheduling
+points. The order the owner relies on, a seat's next occupant published before the previous one's
+closed bit, lies inside the publication and task-tracker implementations: no new memory-ordering
+protocol is introduced, and Loom does not model their internals. Listener ownership and network
+primitives retain their existing contracts; Turmoil is outside this owner's scope. Public scenarios
+cover one and three nodes, and the external chaos `endpoints` workload qualifies this owner against
+immutable images in the smoke and soak suites. The inventory ledger records the routing measurement
+and verification evidence.
 
 ## Emitter Construction Observations
 

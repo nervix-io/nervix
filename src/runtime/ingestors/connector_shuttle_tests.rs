@@ -1395,7 +1395,7 @@ fn instance_unit_handoff() {
         stop.send_replace(true);
         task.await.assured(JOIN);
         handoff.await.assured(JOIN);
-        ending.terminate();
+        ending.terminate(IngestorQuiesceEnd::Stopped);
 
         let replacement = make_control(0);
         let (

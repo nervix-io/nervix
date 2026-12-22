@@ -306,7 +306,9 @@ fn shuttle_endpoint_intake_stop_wakes_a_held_response_without_waiting_for_ingest
 
 fn every_binding_starts_before_a_shared_request_waits_for_acknowledgements() {
     shuttle::future::block_on(async {
-        use crate::runtime::endpoint::{EndpointDispatchOutcome, dispatch_endpoint_bindings};
+        use crate::runtime::endpoint::{
+            EndpointDispatchOutcome, EndpointShare, dispatch_endpoint_bindings,
+        };
         let first_window = window(1);
         let second_window = window(1);
         let (first_started, first_is_started) = oneshot::channel();
@@ -330,27 +332,30 @@ fn every_binding_starts_before_a_shared_request_waits_for_acknowledgements() {
             ),
         ];
         let response = spawn(async move {
-            dispatch_endpoint_bindings(bindings.into_iter().map(
-                |(window, started, acknowledged, done)| async move {
-                    let outcome = window
-                        .run_until(pending(), pending(), async {
-                            started
-                                .send(())
-                                .assured("the observer waits for both admissions");
-                            acknowledged
-                                .await
-                                .assured("each consumer explicitly acknowledges");
-                            EndpointRequestOutcome::Completed
+            dispatch_endpoint_bindings(
+                EndpointType::Http,
+                bindings
+                    .into_iter()
+                    .map(|(window, started, acknowledged, done)| async move {
+                        let outcome = window
+                            .run_until(pending(), pending(), async {
+                                started
+                                    .send(())
+                                    .assured("the observer waits for both admissions");
+                                acknowledged
+                                    .await
+                                    .assured("each consumer explicitly acknowledges");
+                                EndpointRequestOutcome::Completed
+                            })
+                            .await;
+                        done.send(())
+                            .assured("the observer waits for each permit release");
+                        EndpointShare::from(EndpointRequestReply {
+                            outcome,
+                            retry_after: window.retry_after,
                         })
-                        .await;
-                    done.send(())
-                        .assured("the observer waits for each permit release");
-                    EndpointDispatchOutcome::Ack(EndpointRequestReply {
-                        outcome,
-                        retry_after: window.retry_after,
-                    })
-                },
-            ))
+                    }),
+            )
             .await
         });
         first_is_started

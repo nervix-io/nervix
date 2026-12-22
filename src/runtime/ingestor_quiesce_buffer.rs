@@ -61,7 +61,8 @@ pub(super) struct EndpointRetainedQueue {
     indexed: Option<BTreeMap<EndpointPauseId, EndpointRetainedEntry>>,
     last_id: u64,
     pub(super) max_size: Option<usize>,
-    pub(super) ended: bool,
+    /// How the quiesce ended for good, after which this queue takes nothing more.
+    pub(super) ended: Option<IngestorQuiesceEnd>,
 }
 
 impl EndpointRetainedQueue {
@@ -359,14 +360,14 @@ impl IngestorQuiesceBuffer {
             .assured("the retained payloads are held in this node's memory")
     }
 
-    pub(super) fn end(&mut self) {
+    pub(super) fn end(&mut self, end: IngestorQuiesceEnd) {
         self.bytes = 0;
         self.observe_held();
         self.delivering = None;
         match &mut self.pending {
             RetainedIngestQueue::Transport(queue) => queue.clear(),
             RetainedIngestQueue::Endpoint(queue) => {
-                queue.ended = true;
+                queue.ended = Some(end);
                 queue.immediate.clear();
                 queue.indexed = None;
             }

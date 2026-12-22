@@ -4500,9 +4500,13 @@ The same holds for a request whose route was resolved while the stopped ingestor
 one still uploading its body when the ingestor stopped. An ingestor whose input the statement
 replaces ends its quiesce instead, which refuses with 503 what it would have kept.
 
-Several ingestors can read one endpoint. When a statement drops one of them, or makes it read another
-endpoint, a connection goes on with the others, and in `MODE ACK` its client is told only what those
-made of a payload.
+Several ingestors can read one endpoint. When a statement drops one of them, or makes it read
+another endpoint, a connection goes on with the others, and in `MODE ACK` its client is told only
+what those made of a payload. The same holds for a request or a frame that was waiting for the end
+of a pause when a statement dropped one of its ingestors: the dropped one never takes it, and the
+others deliver and answer it. If the dropped one was the only ingestor in `MODE ACK`, nobody is left
+to confirm a waiting frame. Its client is then told `processing_failed` even if another ingestor
+took the frame, and sending it again repeats it there.
 
 A connection goes on only while what it opened under stays the same. It closes with 1013 at its next
 payload when:

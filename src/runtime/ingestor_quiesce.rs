@@ -58,6 +58,18 @@ pub(in crate::runtime) enum IngestorQuiesceCause {
     DomainStop,
 }
 
+/// How an ingestor's quiesce ended for good, which decides what becomes of a request it still held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum IngestorQuiesceEnd {
+    /// The ingestor stopped, as with its domain or its node. It still exists and never got what
+    /// this quiesce held, so whoever sent that has to send it again.
+    Stopped,
+    /// The ingestor gave its input up: a statement dropped it, or made it read another kind of
+    /// input. Nothing is owed to it any more, so the ingestors that still read the input decide
+    /// without it.
+    InputRetired,
+}
+
 impl IngestorQuiesceCause {
     pub(super) fn as_str(self) -> &'static str {
         self.into()
@@ -1047,13 +1059,13 @@ impl IngestorQuiesceControl {
         }
     }
 
-    /// Ends this quiesce for good: drops what it still retains and refuses each request that waits
-    /// there, or arrives later. Returns how many payloads it dropped.
-    pub(super) fn terminate(&self) -> usize {
+    /// Ends this quiesce for good, as `end` says: drops what it still retains and refuses each
+    /// request that waits there, or arrives later. Returns how many payloads it dropped.
+    pub(super) fn terminate(&self, end: IngestorQuiesceEnd) -> usize {
         let dropped = {
             let mut buffer = self.buffer.lock();
             let dropped = buffer.retained_records();
-            buffer.end();
+            buffer.end(end);
             self.buffered_records.store(0, Ordering::SeqCst);
             self.buffered_bytes.store(0, Ordering::Relaxed);
             dropped
@@ -1382,13 +1394,14 @@ impl Runtime {
         domain: &DomainName,
         ingestor: &IngestorName,
         unit: Unit,
+        end: IngestorQuiesceEnd,
     ) {
         let key = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone()),
             unit,
         );
         if let Some((_, control)) = self.inner.ingestor_quiescence.remove(&key) {
-            control.terminate();
+            control.terminate(end);
         }
         // An endpoint ingestor's stand-ins admit only into the quiesce that ended here.
         self.inner.endpoint_intake_routes.end_stand_ins(&key.entity);
@@ -1407,6 +1420,7 @@ impl Runtime {
                 domain,
                 &IngestorName::from(ingestor.entity.identifier()),
                 ingestor.unit,
+                IngestorQuiesceEnd::Stopped,
             );
         }
     }
@@ -2008,7 +2022,7 @@ mod tests {
             .take_buffered()
             .assured("a released control hands out its oldest retained payload");
 
-        control.terminate();
+        control.terminate(IngestorQuiesceEnd::Stopped);
         assert_eq!(
             control.counters(),
             IngestorQuiesceCounters {

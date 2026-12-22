@@ -449,7 +449,7 @@ impl Runtime {
             .ingestor_quiesce_control(domain, ingestor, unit)
             .is_some_and(|control| !control.is_quiesced())
         {
-            self.remove_ingestor_quiescence(domain, ingestor, unit);
+            self.remove_ingestor_quiescence(domain, ingestor, unit, IngestorQuiesceEnd::Stopped);
         }
         if self
             .inner

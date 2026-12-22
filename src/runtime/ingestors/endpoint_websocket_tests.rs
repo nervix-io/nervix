@@ -446,6 +446,41 @@ async fn a_connection_goes_on_with_the_ingestors_a_drop_leaves() {
     websocket.runtime.shutdown().await;
 }
 
+/// A frame sent during a pause waits at every ingestor of its endpoint. A statement that drops one of
+/// them inside the pause leaves the frame to the others: once they delivered it, its client is told
+/// that it completed. A client told that it failed would send it again, and the others would deliver
+/// it twice.
+#[nervix_primitives::test]
+async fn a_frame_waiting_at_a_dropped_ingestor_is_answered_by_the_others() {
+    let dropped = event_ingestor();
+    let staying = named::<IngestorName>("staying_ingestor");
+    let mut websocket = WebsocketDomain::running(&[answering(&dropped), answering(&staying)]).await;
+    let connection = websocket.upgrade();
+    websocket.deliver(&connection, 1, 2).await;
+
+    websocket.pause();
+    {
+        let mut waiting = std::pin::pin!(connection.send(2));
+        assert_eq!(
+            futures_util::poll!(waiting.as_mut()),
+            std::task::Poll::Pending,
+            "the frame waits for the pause to end"
+        );
+        websocket.declare(&[answering(&staying)]).await;
+        websocket.end_pause();
+        websocket.start_next_copy().await;
+        let (told, rows) = futures_util::future::join(
+            waiting,
+            next_user_ids(&mut websocket.delivered, 1, "the frame's rows"),
+        )
+        .await;
+        assert_eq!(rows, vec![2]);
+        assert!(told.is_accepted(), "the frame's client is told {told:?}");
+    }
+    websocket.deliver(&connection, 3, 1).await;
+    websocket.runtime.shutdown().await;
+}
+
 /// Each ingestor that answers has a part in what a connection's client is told, until it ends: once
 /// a statement dropped one, a frame that the others deliver completes. After the last one was
 /// dropped, the connection's next frame is refused before any ingestor takes it. Its client would

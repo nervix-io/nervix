@@ -196,8 +196,9 @@ ownership. State the target contract and name any contradiction and the layer it
   what the mode keeps reaches the next copy only through the quiesce, oldest first. An ingestor that
   ends outside a quiesce, or whose quiesce a stop or a drop discards, ends its seats before they are
   withdrawn, so retained routes reject further intake and never reach a replacement ingestor; a
-  request admitted before that ending may finish through the intake it borrowed. An ended seat has
-  no part in an answer, which the route's other ingestors decide. A connection goes on only while
+  request admitted before that ending may finish through the intake it borrowed. An ended seat, or
+  an ingestor dropped while its quiesce held the payload, has no part in an answer the route's other
+  ingestors can give; a quiesce that a stop ended refuses in full. A connection goes on only while
   what it opened under stays unchanged: the address, the signaling protocol and whether its frames
   are answered. When one of these changes, the connection closes with 1013 at its next frame, which
   no ingestor takes. An ingestor that goes on has another seat by then, so a client that connects

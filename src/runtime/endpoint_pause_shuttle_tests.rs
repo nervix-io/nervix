@@ -2,8 +2,9 @@
 //! its ingestor.
 //!
 //! Layer: test harness.
-//! - **Owns.** Evidence that expiry and disconnect cannot replay an unadmitted request, and that a
-//!   connection's frames cross a statement that replaces its ingestor's copy once and in order.
+//! - **Owns.** Evidence that expiry and disconnect cannot replay an unadmitted request, that a
+//!   connection's frames cross a statement that replaces its ingestor's copy once and in order, and
+//!   that the ingestors a drop leaves answer a frame that waited at the dropped one too.
 //! - **Depends on.** The production pause buffer, response owner, route table and Shuttle runner.
 //! - **Must not know.** Listener sockets, graphs or elapsed wall time.
 
@@ -19,8 +20,8 @@ use meticulous::OptionExt as _;
 use nervix_connector::{IngestMetadataRow, NoIngestHeaders, NoIngestMetadata};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
-    DomainName, DomainNodeRef, EndpointPauseResponse, HttpIngestorEntity, IngestQuiesceMode,
-    IngestorEntityKind, IngestorName, ModelKind, Timestamp, Unit,
+    DomainName, DomainNodeRef, EndpointPauseResponse, EndpointType, HttpIngestorEntity,
+    IngestQuiesceMode, IngestorEntityKind, IngestorName, ModelKind, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::blocking::Mutex,
@@ -32,9 +33,10 @@ use crate::{
     metrics::RuntimeMetrics,
     runtime::{
         HttpRouteKey, RoutedEndpoint,
-        endpoint_acknowledgement::EndpointReplies,
+        endpoint::{EndpointDispatchOutcome, EndpointShare, dispatch_endpoint_bindings},
+        endpoint_acknowledgement::{EndpointReplies, EndpointRequestReply},
         endpoint_route_table::{EndpointHandoff, EndpointIntakeRoute, EndpointIntakeRoutes},
-        ingestor_quiesce::{EndpointPauseIntake, IngestorQuiesceCause},
+        ingestor_quiesce::{EndpointPauseIntake, IngestorQuiesceCause, IngestorQuiesceEnd},
     },
 };
 
@@ -344,7 +346,8 @@ async fn send_frame(
     let Some(EndpointHandoff { lease, token }) = opened.borrow_for_handoff().pop() else {
         panic!("a statement that replaces the ingestor's copy turns no frame away");
     };
-    let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(frame.len()));
+    let measured = NoIngestMetadata(frame.len());
+    let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &measured);
     let arrived = Timestamp::from_unix_nanos(1);
     let intake = match lease.intake() {
         ConnectionIntake::Copy => control.pause_endpoint(frame, metadata, arrived, None),
@@ -492,4 +495,84 @@ fn shuttle_endpoint_an_acknowledged_connections_frames_cross_a_rebuild_once_and_
     check_interleavings(|| {
         a_connections_frames_cross_a_rebuild_once_and_in_order(EndpointPauseResponse::AfterResume);
     });
+}
+
+/// What an ingestor that answers makes of a frame, as its endpoint's dispatch asks its quiesce.
+async fn answered_share(
+    control: &IngestorQuiesceControl,
+    delivered: &DeliveredFrames,
+    frame: &[u8],
+) -> EndpointShare {
+    let measured = NoIngestMetadata(frame.len());
+    let metadata = IngestMetadataRow::headers(&NoIngestHeaders, &measured);
+    let arrived = Timestamp::from_unix_nanos(1);
+    let outcome = match control.pause_endpoint(frame, metadata, arrived, None) {
+        EndpointPauseIntake::Live => {
+            delivered.lock().push(frame.to_vec());
+            EndpointRequestOutcome::Completed
+        }
+        EndpointPauseIntake::Waiting(wait) => {
+            wait.finish_until(&CancellationToken::new(), pending())
+                .await
+        }
+        EndpointPauseIntake::Refused { cause, .. } => EndpointRequestOutcome::NotAdmitted(cause),
+        EndpointPauseIntake::Buffered => {
+            panic!("an ingestor that answers a frame answers it once it was delivered")
+        }
+    };
+    EndpointShare::from(EndpointRequestReply {
+        outcome,
+        retry_after: None,
+    })
+}
+
+/// Invariant: a statement that drops one of an endpoint's ingestors inside a pause leaves a frame of
+/// that pause to the ingestor that stays. Wherever the frame lands, before or after the drop ended
+/// the quiesce of the ingestor that leaves and before or after the pause ended for the other one,
+/// the ingestor that stays delivers it once, the one that leaves never does, and its client is told
+/// that it completed.
+fn a_frame_is_answered_by_the_ingestor_a_drop_leaves() {
+    shuttle::future::block_on(async {
+        let leaving = pause_control();
+        let staying = pause_control();
+        let delivered: DeliveredFrames = Arc::new(Mutex::new(Vec::new()));
+        let sent = CancellationToken::new();
+        let dropping = {
+            let leaving = leaving.clone();
+            spawn(async move { leaving.terminate(IngestorQuiesceEnd::InputRetired) })
+        };
+        let resuming = {
+            let staying = staying.clone();
+            let delivered = delivered.clone();
+            let sent = sent.clone();
+            spawn(async move {
+                staying.release(IngestorQuiesceCause::EntityHold);
+                replay_kept_frames(&staying, &delivered, &sent).await;
+            })
+        };
+        let told = dispatch_endpoint_bindings(
+            EndpointType::Websockets,
+            [&leaving, &staying].map(|control| answered_share(control, &delivered, FRAMES[0])),
+        )
+        .await;
+        sent.cancel();
+        dropping.await.assured("the drop terminates");
+        resuming.await.assured("the staying ingestor terminates");
+        assert_eq!(
+            told,
+            EndpointDispatchOutcome::Ack(EndpointRequestReply {
+                outcome: EndpointRequestOutcome::Completed,
+                retry_after: None,
+            })
+        );
+        assert_eq!(*delivered.lock(), FRAMES[..1]);
+        assert_eq!(leaving.counters().buffered_records, 0);
+        assert_eq!(staying.counters().buffered_records, 0);
+        assert_eq!(staying.counters().dropped_total, 0);
+    });
+}
+
+#[test]
+fn shuttle_endpoint_a_frame_is_answered_by_the_ingestor_a_drop_leaves() {
+    check_interleavings(a_frame_is_answered_by_the_ingestor_a_drop_leaves);
 }

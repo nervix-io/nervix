@@ -334,7 +334,9 @@ impl EndpointPauseWait<'_> {
                 EndpointRequestOutcome::NotAdmitted(EndpointAdmissionRefusal::PauseExpired) => {
                     metrics.record_pause_refusal(EndpointPauseRefusal::Deadline);
                 }
-                EndpointRequestOutcome::NotAdmitted(EndpointAdmissionRefusal::IntakeEnded) => {
+                EndpointRequestOutcome::NotAdmitted(
+                    EndpointAdmissionRefusal::IntakeEnded | EndpointAdmissionRefusal::InputRetired,
+                ) => {
                     metrics.record_pause_refusal(EndpointPauseRefusal::IntakeEnded);
                 }
                 _ => {}
@@ -345,7 +347,7 @@ impl EndpointPauseWait<'_> {
 
     fn interruption(&self) -> EndpointRequestOutcome {
         if self.claim.abandon() || !self.claim.admitted() {
-            EndpointRequestOutcome::NotAdmitted(EndpointAdmissionRefusal::IntakeEnded)
+            EndpointRequestOutcome::NotAdmitted(self.control.undelivered_refusal())
         } else {
             EndpointRequestOutcome::Interrupted
         }

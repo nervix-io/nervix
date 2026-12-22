@@ -2177,7 +2177,7 @@ impl Runtime {
                 && let Some((_, control)) = ingestor_quiescence
                     .remove_if(&key, |_, current| Arc::ptr_eq(current, &quiesced.control))
             {
-                control.terminate();
+                control.terminate(IngestorQuiesceEnd::Stopped);
             }
         }
         hold.gates.release();

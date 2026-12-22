@@ -8,14 +8,15 @@
 use meticulous::OptionExt as _;
 use nervix_connector::IngestMetadataRow;
 use nervix_models::{EndpointPauseResponse, IngestQuiesceMode, Timestamp};
+use nervix_primitives::sync::CancellationToken;
 
 use super::{
     BufferedIngestMetadata, BufferedIngestPayload, EndpointPauseIntake, IngestorQuiesceCause,
-    IngestorQuiesceIntake,
+    IngestorQuiesceEnd, IngestorQuiesceIntake,
 };
 use crate::runtime::{
     Runtime,
-    endpoint_acknowledgement::EndpointAdmissionRefusal,
+    endpoint_acknowledgement::{EndpointAdmissionRefusal, EndpointRequestOutcome},
     test_fixtures::{domain, named, test_ingestor_quiesce_control},
 };
 
@@ -154,32 +155,57 @@ fn a_stand_in_keeps_requests_for_the_next_copy_once_the_quiesce_ends() {
     assert_eq!(control.counters().rejected_total, 0);
 }
 
-/// A stand-in whose ingestor's quiesce was removed refuses what it would have kept.
-#[test]
-fn a_stand_in_of_a_terminated_quiesce_refuses_requests() {
-    let runtime = Runtime::default();
-    let control = test_ingestor_quiesce_control(
-        &runtime,
-        &domain("default"),
-        &named("paused_ingestor"),
-        IngestQuiesceMode::EndpointBuffer {
-            max_size: "1KiB".to_string(),
-            response: EndpointPauseResponse::Immediate,
-        },
-    );
-    let metadata = IngestMetadataRow::headers(
-        &nervix_connector::NoIngestHeaders,
-        &nervix_connector::NoIngestMetadata(4),
-    );
-    control.engage(IngestorQuiesceCause::DomainPause);
-    control.terminate();
-    assert!(matches!(
-        control.hold_endpoint(b"late", metadata, Timestamp::from_unix_nanos(1), None),
-        EndpointPauseIntake::Refused {
-            cause: EndpointAdmissionRefusal::IntakeEnded,
-            retry_after: None,
-        }
-    ));
+/// A quiesce that ended for good refuses the request that waited in it and the one a stand-in brings
+/// it later, and both refusals say whether the ingestor only stopped or gave its input up: the
+/// sender is owed an answer about the first, and the endpoint's other ingestors speak for the
+/// second.
+#[nervix_primitives::test]
+async fn a_terminated_quiesce_refuses_what_waited_and_what_arrives_later() {
+    for (end, refusal) in [
+        (
+            IngestorQuiesceEnd::Stopped,
+            EndpointAdmissionRefusal::IntakeEnded,
+        ),
+        (
+            IngestorQuiesceEnd::InputRetired,
+            EndpointAdmissionRefusal::InputRetired,
+        ),
+    ] {
+        let runtime = Runtime::default();
+        let control = test_ingestor_quiesce_control(
+            &runtime,
+            &domain("default"),
+            &named("paused_ingestor"),
+            IngestQuiesceMode::EndpointBuffer {
+                max_size: "1KiB".to_string(),
+                response: EndpointPauseResponse::AfterResume,
+            },
+        );
+        let metadata = IngestMetadataRow::headers(
+            &nervix_connector::NoIngestHeaders,
+            &nervix_connector::NoIngestMetadata(4),
+        );
+        control.engage(IngestorQuiesceCause::DomainPause);
+        let EndpointPauseIntake::Waiting(waiting) =
+            control.pause_endpoint(b"held", metadata, Timestamp::from_unix_nanos(1), None)
+        else {
+            panic!("a request the pause buffer has room for waits in it");
+        };
+        assert_eq!(control.terminate(end), 1);
+        assert_eq!(
+            waiting.finish(&CancellationToken::new()).await,
+            EndpointRequestOutcome::NotAdmitted(refusal)
+        );
+        assert!(matches!(
+            control.hold_endpoint(b"late", metadata, Timestamp::from_unix_nanos(2), None),
+            EndpointPauseIntake::Refused {
+                cause,
+                retry_after: None,
+            } if cause == refusal
+        ));
+        assert_eq!(control.counters().buffered_records, 0);
+        assert_eq!(control.counters().dropped_total, 1);
+    }
 }
 
 /// A stand-in of an ingestor that declares `REJECT RETRY AFTER` refuses a request, or a connection

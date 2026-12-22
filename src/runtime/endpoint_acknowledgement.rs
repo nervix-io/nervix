@@ -223,6 +223,9 @@ pub(crate) enum EndpointAdmissionRefusal {
     PauseExpired,
     /// The intake ended before the buffered request entered the graph.
     IntakeEnded,
+    /// The ingestor gave this input up before the buffered request entered the graph, so it never
+    /// takes the request.
+    InputRetired,
 }
 
 impl EndpointAdmissionRefusal {
@@ -231,7 +234,7 @@ impl EndpointAdmissionRefusal {
     /// request's.
     fn submission(self) -> ClientSubmissionRefusal {
         match self {
-            Self::Suspended | Self::PauseExpired | Self::IntakeEnded => {
+            Self::Suspended | Self::PauseExpired | Self::IntakeEnded | Self::InputRetired => {
                 ClientSubmissionRefusal::Suspended
             }
             Self::WindowFull | Self::UnfoldingRefused | Self::PauseBufferFull => {
@@ -296,7 +299,9 @@ impl EndpointRequestOutcome {
                 EndpointIntakeOutcome::NotAdmitted
             }
             Self::NotAdmitted(
-                EndpointAdmissionRefusal::PauseExpired | EndpointAdmissionRefusal::IntakeEnded,
+                EndpointAdmissionRefusal::PauseExpired
+                | EndpointAdmissionRefusal::IntakeEnded
+                | EndpointAdmissionRefusal::InputRetired,
             ) => EndpointIntakeOutcome::NotAdmitted,
             Self::ProcessingFailed(_) | Self::Interrupted => {
                 EndpointIntakeOutcome::ProcessingFailed

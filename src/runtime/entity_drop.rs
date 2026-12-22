@@ -612,7 +612,9 @@ impl Runtime {
             if let Some((_, control)) = quiesce {
                 released.add(
                     DiscardedWorkKind::RetainedPayloads,
-                    control.terminate().arch_into(),
+                    control
+                        .terminate(IngestorQuiesceEnd::InputRetired)
+                        .arch_into(),
                 );
             }
         }

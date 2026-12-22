@@ -626,6 +626,140 @@ Feature: A WebSocket endpoint keeps its connections while a statement replaces i
       | 1     | node-1 | while the domain waits | BEGIN; DROP INGESTOR other_source; ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 2048; COMMIT; | DROP INGESTOR answering_source;                                                                    |
       | 3     | node-3 | while the domain waits | BEGIN; DROP INGESTOR other_source; ALTER PARAMETRIZER by_tenant SET MAX BRANCHES 2048; COMMIT; | DROP INGESTOR answering_source;                                                                    |
 
+  # What a client sends during a pause waits at every ingestor of its endpoint. When the statement that
+  # paused the domain drops one of them, the others still deliver what waits, and the client has to
+  # hear that: one told that its data failed sends it again, and they would deliver it twice. A held
+  # publish keeps the pause open until the data waits.
+  @websocket_endpoint_ingestor_dropped_under_a_frame
+  Scenario Outline: What waits at an ingestor a statement drops is answered by the ingestors that stay on <nodes> nodes
+    Given HTTP receiver "held" is running
+    And HTTP receiver "held" answers unscripted requests with "hold response until released"
+    And a <nodes> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY copies SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY reports SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY late_reports SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge ws-rebuild-{{test_id}}.example.com;
+      CREATE SIGNALING PROTOCOL greeting FORMAT JSON
+        ON CONNECT ACCEPT DATA SEND JAQ '{"ready":true}' WAIT JAQ '.ready == true' TIMEOUT 2m;
+      CREATE WEBSOCKETS ENDPOINT stream ON edge PATH '/stream' WITH SIGNALING PROTOCOL greeting;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR leaving_stream FROM stream MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
+        TO copies INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WEBSOCKETS ENDPOINT INGESTOR staying_stream FROM stream MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT posts ON edge PATH '/posts';
+      CREATE HTTP ENDPOINT INGESTOR leaving_posts FROM posts MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
+        TO copies INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT INGESTOR staying_posts FROM posts MODE ACK MAX 8 ACK TIMEOUT 2m
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE HTTP ENDPOINT reports_in ON edge PATH '/reports';
+      CREATE HTTP ENDPOINT INGESTOR reports_source FROM reports_in MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO reports INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE HTTP CLIENT held_api CONFIG {
+        'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 120000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM reports
+        ATTACHED
+        TO held_api METHOD 'POST' PATH '/reports'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
+        FLUSH IMMEDIATE;
+      START;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION observed TO events;
+      """
+    And endpoint websocket "sensor" is opened on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/stream"
+    Then endpoint websocket "sensor" receives a JSON frame
+      """
+      {"ready":true}
+      """
+    When a payload is sent on endpoint websocket "sensor"
+      """
+      {"ready":true}
+      """
+    And a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"eta","seq":1}
+      """
+    Then endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    When endpoint request "report" is posted on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/reports"
+      """
+      {"tenant":"eta","seq":1}
+      """
+    Then endpoint request "report" answers HTTP 202
+    And HTTP receiver "held" eventually receives at least 1 request
+    When these Plexus commands begin executing in the background as "drop"
+      """
+      BEGIN;
+      ALTER HTTP REQUEST EMITTER published ADD FROM late_reports;
+      DROP INGESTOR leaving_stream;
+      DROP INGESTOR leaving_posts;
+      COMMIT;
+      """
+    Then background Plexus execution "drop" is still running after "2s"
+    And within "30s" node "<intake>" eventually reports describe ingestor "leaving_stream" as "status: quiesced"
+    And within "30s" node "<intake>" eventually reports describe ingestor "staying_stream" as "status: quiesced"
+    When a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    And endpoint request "waiting" is posted on node "<intake>" host "ws-rebuild-{{test_id}}.example.com" path "/posts"
+      """
+      {"tenant":"zeta","seq":1}
+      """
+    Then within "15s" node "<intake>" eventually reports describe ingestor "leaving_stream" as "nervix_ingestor_quiesce_buffered_records: 1"
+    And within "15s" node "<intake>" eventually reports describe ingestor "staying_stream" as "nervix_ingestor_quiesce_buffered_records: 1"
+    And within "15s" node "<intake>" eventually reports describe ingestor "leaving_posts" as "nervix_ingestor_quiesce_buffered_records: 1"
+    And within "15s" node "<intake>" eventually reports describe ingestor "staying_posts" as "nervix_ingestor_quiesce_buffered_records: 1"
+    When HTTP receiver "held" releases its held responses with "respond 204"
+    Then within "60s" background Plexus execution "drop" reaches a successful outcome
+    And the last command output contains
+      """
+      ingestor 'leaving_stream' discarded retained payloads (1), state removed
+      """
+    And endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    And endpoint request "waiting" answers HTTP 200 with "completed" cause "none"
+    When a payload is sent on endpoint websocket "sensor"
+      """
+      {"tenant":"eta","seq":2}
+      """
+    Then endpoint websocket "sensor" acknowledges with "completed" cause "none"
+    And within "60s" the relay subscription receives the "seq" values of each "tenant" exactly once in order
+      """
+      eta: 1 2
+      acme: 1
+      zeta: 1
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | nodes | intake |
+      | 1     | node-1 |
+      | 3     | node-3 |
+
   # A transaction can drop an endpoint's ingestor and pause the domain for another change. No copy of
   # the ingestor starts after such a pause, so the endpoint must take nothing in its name: a client
   # told that its data was taken would lose it.

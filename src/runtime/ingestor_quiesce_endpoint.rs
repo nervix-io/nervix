@@ -45,6 +45,16 @@ impl IngestorQuiesceHandling {
     }
 }
 
+impl IngestorQuiesceEnd {
+    /// Why a request the ended quiesce did not deliver is refused.
+    fn refusal(self) -> EndpointAdmissionRefusal {
+        match self {
+            Self::Stopped => EndpointAdmissionRefusal::IntakeEnded,
+            Self::InputRetired => EndpointAdmissionRefusal::InputRetired,
+        }
+    }
+}
+
 impl IngestorQuiesceControl {
     /// Decides admission for a complete request. The live path only reads the pause publication
     /// and the retained count. Retention rechecks its decision under the queue lock so a request
@@ -129,9 +139,9 @@ impl IngestorQuiesceControl {
         retention: EndpointRetention,
     ) -> EndpointPauseIntake<'_> {
         let mut buffer = self.buffer.lock();
-        if buffer.endpoint().ended {
+        if let Some(end) = buffer.endpoint().ended {
             return EndpointPauseIntake::Refused {
-                cause: EndpointAdmissionRefusal::IntakeEnded,
+                cause: end.refusal(),
                 retry_after: None,
             };
         }
@@ -218,6 +228,16 @@ impl IngestorQuiesceControl {
         self.count_released(bytes);
         self.record_dropped(1);
         self.changed.notify_waiters();
+    }
+
+    /// Why a request that waited here is refused when nothing delivers it any more. A quiesce that
+    /// has not ended for good lost it to the end of the ingestor's intake on this node.
+    pub(in crate::runtime) fn undelivered_refusal(&self) -> EndpointAdmissionRefusal {
+        let ended = self.buffer.lock().endpoint().ended;
+        match ended {
+            Some(end) => end.refusal(),
+            None => EndpointAdmissionRefusal::IntakeEnded,
+        }
     }
 
     /// Whether this ingestor's quiesce lets a new endpoint request in now, or the retry delay its

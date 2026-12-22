@@ -322,7 +322,12 @@ impl Runtime {
     fn retire_endpoint_input(&self, retirement: &RetiringIngestorInput) {
         let ingestor = &retirement.previous.ingestor;
         for unit in &retirement.units {
-            self.remove_ingestor_quiescence(&ingestor.domain, &ingestor.name, *unit);
+            self.remove_ingestor_quiescence(
+                &ingestor.domain,
+                &ingestor.name,
+                *unit,
+                IngestorQuiesceEnd::InputRetired,
+            );
         }
     }
 

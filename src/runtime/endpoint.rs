@@ -306,6 +306,8 @@ enum EndpointNoAckIntake {
     /// Its quiesce refused the payload, naming the delay its sender may retry after where it
     /// declares one.
     Refused { retry_after: Option<Duration> },
+    /// It gave this input up while the payload waited in its quiesce, so it never took the payload.
+    InputRetired,
 }
 
 impl EndpointNoAckIntake {
@@ -323,7 +325,7 @@ impl EndpointNoAckIntake {
                 interrupted: true,
                 ..EndpointAdmission::default()
             },
-            Self::NotAdmitted => EndpointAdmission {
+            Self::NotAdmitted | Self::InputRetired => EndpointAdmission {
                 rejected: 1,
                 ..EndpointAdmission::default()
             },
@@ -347,7 +349,66 @@ impl EndpointNoAckIntake {
             Self::DispatchFailed | Self::Interrupted => EndpointIntakeOutcome::ProcessingFailed,
             Self::DecodeRejected => EndpointIntakeOutcome::DecodeRejected,
             Self::NotAdmitted => EndpointIntakeOutcome::NotAdmitted,
-            Self::Refused { .. } | Self::PauseBufferFull => EndpointIntakeOutcome::Refused,
+            Self::Refused { .. } | Self::PauseBufferFull | Self::InputRetired => {
+                EndpointIntakeOutcome::Refused
+            }
+        }
+    }
+}
+
+/// One ingestor's share in what the sender of a request or WebSocket frame is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EndpointShare {
+    /// What the ingestor made of the payload.
+    Decided(EndpointDispatchOutcome),
+    /// The refusal of an ingestor that gave the endpoint up while the payload waited in its
+    /// quiesce, as when a statement dropped it. It never takes the payload, and nothing is owed to
+    /// it.
+    Retired(EndpointDispatchOutcome),
+}
+
+impl From<EndpointRequestReply> for EndpointShare {
+    fn from(reply: EndpointRequestReply) -> Self {
+        let retired = EndpointRequestOutcome::NotAdmitted(EndpointAdmissionRefusal::InputRetired);
+        let told = EndpointDispatchOutcome::Ack(reply);
+        if reply.outcome == retired {
+            return Self::Retired(told);
+        }
+        Self::Decided(told)
+    }
+}
+
+impl From<EndpointNoAckIntake> for EndpointShare {
+    fn from(intake: EndpointNoAckIntake) -> Self {
+        let told = EndpointDispatchOutcome::NoAck(intake.admission());
+        if intake == EndpointNoAckIntake::InputRetired {
+            return Self::Retired(told);
+        }
+        Self::Decided(told)
+    }
+}
+
+impl EndpointShare {
+    /// Whether the ingestors that gave the endpoint up have a part in what `client` is told. The
+    /// ones that stay tell it what became of its payload, so the others have none while one of them
+    /// stays. The client of a connection waits for the answer to its frame, though: when only
+    /// ingestors that gave the endpoint up would have answered it, their refusal does.
+    fn retired_have_a_part(client: EndpointType, shares: &[Self]) -> bool {
+        let mut decided = false;
+        let mut decided_answers = false;
+        let mut retired_answers = false;
+        for share in shares {
+            match share {
+                Self::Decided(told) => {
+                    decided = true;
+                    decided_answers |= told.acknowledgement().is_some();
+                }
+                Self::Retired(told) => retired_answers |= told.acknowledgement().is_some(),
+            }
+        }
+        match client {
+            EndpointType::Http => !decided,
+            EndpointType::Websockets => !decided || (retired_answers && !decided_answers),
         }
     }
 }
@@ -513,9 +574,12 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
         // Every intake is borrowed before the first dispatch runs, so a frame its client has to send
         // again reached no ingestor.
         let handoffs = self.borrow_for_handoff();
-        dispatch_endpoint_bindings(handoffs.into_iter().map(|handoff| {
-            runtime.dispatch_endpoint_intake(handoff, payload, shutdown, protocol, pause)
-        }))
+        dispatch_endpoint_bindings(
+            self.endpoint_type(),
+            handoffs.into_iter().map(|handoff| {
+                runtime.dispatch_endpoint_intake(handoff, payload, shutdown, protocol, pause)
+            }),
+        )
         .await
     }
 
@@ -539,15 +603,29 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
 
 /// Poll every binding together: one downstream consumer may wait for another binding's batch
 /// before acknowledging its own. Preserve binding order when selecting the first failure.
-pub(super) async fn dispatch_endpoint_bindings<I>(dispatches: I) -> EndpointDispatchOutcome
+///
+/// An ingestor that gave the endpoint up while the payload waited in its quiesce leaves what
+/// `client` is told to the ingestors that stay. Told that its payload failed, a client would send
+/// it again, and they would deliver it twice.
+pub(super) async fn dispatch_endpoint_bindings<I>(
+    client: EndpointType,
+    dispatches: I,
+) -> EndpointDispatchOutcome
 where
     I: IntoIterator,
-    I::Item: std::future::Future<Output = EndpointDispatchOutcome>,
+    I::Item: std::future::Future<Output = EndpointShare>,
 {
+    let shares = futures_util::future::join_all(dispatches).await;
+    let retired_have_a_part = EndpointShare::retired_have_a_part(client, &shares);
     let mut outcome = EndpointAdmission::default();
     let mut acknowledgement: Option<EndpointRequestReply> = None;
     let mut retry_after = Vec::new();
-    for dispatched in futures_util::future::join_all(dispatches).await {
+    for share in shares {
+        let dispatched = match share {
+            EndpointShare::Decided(dispatched) => dispatched,
+            EndpointShare::Retired(refused) if retired_have_a_part => refused,
+            EndpointShare::Retired(_) => continue,
+        };
         match dispatched {
             EndpointDispatchOutcome::Ack(reply) => {
                 outcome.interrupted |= reply.outcome == EndpointRequestOutcome::Interrupted;
@@ -611,7 +689,8 @@ where
 }
 
 impl Runtime {
-    /// Dispatches one request or frame to the intake it borrowed from one seat of its route.
+    /// Dispatches one request or frame to the intake it borrowed from one seat of its route, and
+    /// returns that ingestor's share in what its sender is told.
     async fn dispatch_endpoint_intake(
         &self,
         handoff: EndpointHandoff<EndpointIngestBinding>,
@@ -619,7 +698,7 @@ impl Runtime {
         shutdown: &CancellationToken,
         protocol: ConnectorKind,
         pause: Option<&EndpointFramePause>,
-    ) -> EndpointDispatchOutcome {
+    ) -> EndpointShare {
         let EndpointPayload {
             bytes: payload,
             metadata,
@@ -698,7 +777,7 @@ impl Runtime {
                 )
             };
             binding.requests.record(outcome.counted());
-            return EndpointDispatchOutcome::Ack(EndpointRequestReply {
+            return EndpointShare::from(EndpointRequestReply {
                 outcome,
                 retry_after,
             });
@@ -730,6 +809,9 @@ impl Runtime {
                     | EndpointRequestOutcome::ProcessingFailed(_) => {
                         EndpointNoAckIntake::DispatchFailed
                     }
+                    EndpointRequestOutcome::NotAdmitted(EndpointAdmissionRefusal::InputRetired) => {
+                        EndpointNoAckIntake::InputRetired
+                    }
                     EndpointRequestOutcome::NotAdmitted(_) => {
                         EndpointNoAckIntake::Refused { retry_after: None }
                     }
@@ -741,12 +823,16 @@ impl Runtime {
                 cause: EndpointAdmissionRefusal::PauseBufferFull,
                 ..
             } => EndpointNoAckIntake::PauseBufferFull,
+            EndpointPauseIntake::Refused {
+                cause: EndpointAdmissionRefusal::InputRetired,
+                ..
+            } => EndpointNoAckIntake::InputRetired,
             EndpointPauseIntake::Refused { retry_after, .. } => {
                 EndpointNoAckIntake::Refused { retry_after }
             }
         };
         binding.requests.record(intake.counted());
-        EndpointDispatchOutcome::NoAck(intake.admission())
+        EndpointShare::from(intake)
     }
 }
 
@@ -1070,17 +1156,26 @@ mod tests {
             assert_eq!(verdict.admission(), accepted, "{verdict:?}");
             assert_eq!(verdict.counted(), counted, "{verdict:?}");
         }
-        assert_eq!(
-            EndpointNoAckIntake::NotAdmitted.admission(),
-            EndpointAdmission {
-                rejected: 1,
-                ..EndpointAdmission::default()
-            }
-        );
-        assert_eq!(
-            EndpointNoAckIntake::NotAdmitted.counted(),
-            EndpointIntakeOutcome::NotAdmitted
-        );
+        for (verdict, counted) in [
+            (
+                EndpointNoAckIntake::NotAdmitted,
+                EndpointIntakeOutcome::NotAdmitted,
+            ),
+            (
+                EndpointNoAckIntake::InputRetired,
+                EndpointIntakeOutcome::Refused,
+            ),
+        ] {
+            assert_eq!(
+                verdict.admission(),
+                EndpointAdmission {
+                    rejected: 1,
+                    ..EndpointAdmission::default()
+                },
+                "{verdict:?}"
+            );
+            assert_eq!(verdict.counted(), counted, "{verdict:?}");
+        }
         let interrupted = EndpointNoAckIntake::Interrupted;
         assert!(interrupted.admission().interrupted);
         assert!(!interrupted.admission().is_accepted());
@@ -1105,16 +1200,90 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn a_shared_http_handoff_is_uncertain_if_any_ingestor_was_interrupted() {
-        let delivered = EndpointDispatchOutcome::NoAck(EndpointNoAckIntake::Dispatched.admission());
-        let interrupted =
-            EndpointDispatchOutcome::NoAck(EndpointNoAckIntake::Interrupted.admission());
-        let response =
-            dispatch_endpoint_bindings([delivered, interrupted].map(std::future::ready)).await;
+        let response = dispatch_endpoint_bindings(
+            EndpointType::Http,
+            [
+                EndpointNoAckIntake::Dispatched,
+                EndpointNoAckIntake::Interrupted,
+            ]
+            .map(|intake| std::future::ready(EndpointShare::from(intake))),
+        )
+        .await;
         let EndpointDispatchOutcome::NoAck(admission) = response else {
             panic!("both ingestors take the request without graph acknowledgement");
         };
         assert!(admission.interrupted);
         assert!(!admission.is_accepted());
+    }
+
+    /// The share of an ingestor that answers a payload with `outcome`.
+    fn answered(outcome: EndpointRequestOutcome) -> EndpointShare {
+        EndpointShare::from(EndpointRequestReply {
+            outcome,
+            retry_after: None,
+        })
+    }
+
+    /// What a payload's sender is told when an ingestor gave the endpoint up while the payload
+    /// waited in its quiesce. The ingestors that stay decide, so what one of them delivered counts
+    /// as delivered. The refusal stands when none stays, and where a connection's client would
+    /// otherwise wait for an answer nobody gives.
+    #[nervix_primitives::test]
+    async fn an_ingestor_that_gave_the_endpoint_up_leaves_the_answer_to_the_others() {
+        let completed = answered(EndpointRequestOutcome::Completed);
+        let failed = answered(EndpointRequestOutcome::ProcessingFailed(
+            nervix_models::ClientProcessingFailure::AckTimedOut,
+        ));
+        let refusal = EndpointRequestOutcome::NotAdmitted(EndpointAdmissionRefusal::InputRetired);
+        let retired = answered(refusal);
+        let kept = EndpointShare::from(EndpointNoAckIntake::Buffered);
+        let quietly_retired = EndpointShare::from(EndpointNoAckIntake::InputRetired);
+        let told = |outcome| {
+            EndpointDispatchOutcome::Ack(EndpointRequestReply {
+                outcome,
+                retry_after: None,
+            })
+        };
+        let taken = EndpointDispatchOutcome::NoAck(EndpointNoAckIntake::Buffered.admission());
+        let both = [EndpointType::Http, EndpointType::Websockets];
+        for (clients, shares, expected) in [
+            (
+                both.as_slice(),
+                vec![retired, completed],
+                told(EndpointRequestOutcome::Completed),
+            ),
+            (
+                both.as_slice(),
+                vec![completed, retired, quietly_retired],
+                told(EndpointRequestOutcome::Completed),
+            ),
+            (
+                both.as_slice(),
+                vec![retired, failed],
+                told(EndpointRequestOutcome::ProcessingFailed(
+                    nervix_models::ClientProcessingFailure::AckTimedOut,
+                )),
+            ),
+            (both.as_slice(), vec![kept, quietly_retired], taken),
+            (both.as_slice(), vec![retired, retired], told(refusal)),
+            (&[EndpointType::Http], vec![kept, retired], taken),
+            (
+                &[EndpointType::Websockets],
+                vec![kept, retired],
+                told(EndpointRequestOutcome::ProcessingFailed(
+                    nervix_models::ClientProcessingFailure::Rejected,
+                )),
+            ),
+        ] {
+            for client in clients {
+                let answer = dispatch_endpoint_bindings(
+                    *client,
+                    shares.iter().copied().map(std::future::ready),
+                )
+                .await;
+                assert_eq!(answer, expected, "{client:?}: {shares:?}");
+            }
+        }
     }
 
     #[test]
