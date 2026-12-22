@@ -31,11 +31,12 @@ use error_stack::{Report, ResultExt as _};
 use indexmap::IndexMap;
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, PartitionTransitionAnswer,
-    PartitionTransitionRequest, RemoteOperationFailure,
+    BranchClaimRequest, PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject,
+    PartitionTransitionAnswer, PartitionTransitionRequest, RemoteOperationFailure,
+    StateClaimRequest,
 };
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeName, DomainName, NodeRef, ParametrizerName,
+    BranchKeyFingerprint, ClusterNodeName, DomainName, ModelKind, NodeRef, ParametrizerName,
     PartitionEpochNumber, Unit,
 };
 use nervix_primitives::time::Instant;
@@ -624,6 +625,11 @@ impl Runtime {
 
     /// Sends `request` to the owner of `unit` of `entity`, answering it here when this node owns
     /// the unit.
+    ///
+    /// A parametrizer's partition asks while it holds its owner's lock, and placements and activity
+    /// reports wait for that lock. The holder of a processor's or relay's key can wait for such a
+    /// report before it answers. So the two travel on streams of their own: were they to share
+    /// them, a partition could wait for a stream that only its own answer frees.
     async fn send_partition_request(
         &self,
         domain: &DomainName,
@@ -641,9 +647,14 @@ impl Runtime {
         let answer = if &owner == dispatcher.local_node_id() {
             self.answer_partition_transition(request).await
         } else {
-            dispatcher
-                .request(&owner, request)
-                .await
+            let answered = if entity.kind == ModelKind::Parametrizer {
+                dispatcher
+                    .request(&owner, BranchClaimRequest(request))
+                    .await
+            } else {
+                dispatcher.request(&owner, StateClaimRequest(request)).await
+            };
+            answered
                 .change_context_lazy(|| PartitionClaimError::Request {
                     entity: entity.clone(),
                     unit,
@@ -684,9 +695,7 @@ impl Runtime {
             .await?;
         match answer {
             PartitionTransitionAnswer::Claim(outcome) => Ok(outcome),
-            PartitionTransitionAnswer::Located(_)
-            | PartitionTransitionAnswer::CatalogShard(_)
-            | PartitionTransitionAnswer::Holdings(_) => {
+            PartitionTransitionAnswer::Located(_) | PartitionTransitionAnswer::CatalogShard(_) => {
                 Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                     entity: subject.entity.clone(),
                     unit: subject.holder,
@@ -899,10 +908,17 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_models::FieldName;
+    use nervix_interconnect::PartitionTransitionResponse;
+    use nervix_models::{FieldName, ModelName};
 
     use super::*;
-    use crate::runtime_schema::RuntimeValue;
+    use crate::{
+        runtime::{
+            parametrizer_partition::follower_tests::OwnerAndFollower,
+            test_fixtures::{domain, named},
+        },
+        runtime_schema::RuntimeValue,
+    };
 
     fn tenant(name: &str) -> BranchKey {
         BranchKey::from_fields([(
@@ -910,6 +926,57 @@ mod tests {
             RuntimeValue::String(name.to_string()),
         )])
         .assured("one field forms a branch key")
+    }
+
+    /// A partition's owner claims a key while placements and activity reports wait for that owner.
+    /// The holder of a processor's or a relay's state may wait for such a report before it answers.
+    /// So the two claims must not take streams from each other, and travel as different requests.
+    /// Each node here answers only the one it should get.
+    #[nervix_primitives::test]
+    async fn a_claim_on_a_partition_and_a_claim_on_state_travel_as_different_requests() {
+        let nodes = OwnerAndFollower::start().await;
+        let not_held = || PartitionTransitionResponse {
+            result: Ok(PartitionTransitionAnswer::Claim(
+                PartitionClaimOutcome::NotHeld,
+            )),
+        };
+        nodes
+            .owner
+            .transport
+            .register_handler::<BranchClaimRequest, _, _>(move |_context, _request| async move {
+                not_held()
+            })
+            .assured("the fixture registers no handler for a claim");
+        nodes
+            .follower
+            .transport
+            .register_handler::<StateClaimRequest, _, _>(move |_context, _request| async move {
+                not_held()
+            })
+            .assured("the fixture registers no handler for a claim");
+
+        let on_the_partition = PartitionClaimSubject {
+            domain: domain("default"),
+            entity: NodeRef::new(ModelKind::Parametrizer, named::<ModelName>("by_tenant")),
+            epoch: PartitionEpochNumber::FIRST,
+            holder: Unit::SINGLE,
+            claimant: Unit::partition(1),
+        };
+        let on_the_state = PartitionClaimSubject {
+            entity: NodeRef::new(ModelKind::Relay, named::<ModelName>("tenant_events")),
+            ..on_the_partition.clone()
+        };
+        for (claimant, subject) in [
+            (&nodes.follower, on_the_partition),
+            (&nodes.owner, on_the_state),
+        ] {
+            let outcome = claimant
+                .runtime
+                .request_partition_step(&subject, &tenant("acme"), PartitionClaimStep::Release)
+                .await
+                .expect("the node that owns the unit answers this kind of claim");
+            assert_eq!(outcome, PartitionClaimOutcome::NotHeld);
+        }
     }
 
     #[test]

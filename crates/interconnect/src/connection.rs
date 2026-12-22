@@ -241,15 +241,29 @@ const RESPONSE_LIMIT: u64 = 1024 * 1024;
     )
 )]
 const BODY_CHUNK_BYTES: usize = 16 * 1024;
+/// How many times over a peer may cancel every stream it has open before this node accepts any.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the current HTTP/2 peer contract permits at most 128 pending/local reset \
-                  streams to bound rapid-reset work"
+        reason = "the interconnect chapter's Declared Transport Policy lets a peer cancel \
+                  everything it has open twice over, which bounds rapid-reset work"
     )
 )]
-const RESET_LIMIT: usize = 128;
+const RESET_ROUNDS: usize = 2;
+/// The streams a peer may cancel before this node accepts them, and those this node may reset over
+/// its peer's errors, before the connection ends. h2 reads every frame that has arrived before it
+/// hands out a stream, so a live peer that cancels all its requests at once can reach as many
+/// cancelled streams as its connection carries.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a peer that cancels everything it has open keeps its connection, as the \
+                  interconnect chapter's Declared Transport Policy states"
+    )
+)]
+const RESET_LIMIT: usize = RESET_ROUNDS * PoolClass::MOST_STREAM_SLOTS_PER_CONNECTION;
 #[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 struct ConnectionSlotKey {
     node_id: ClusterNodeName,

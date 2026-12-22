@@ -160,7 +160,7 @@ The standard pool layout is:
 | Pool | Primary traffic | Outbound connections per peer | Streams per connection | Readiness |
 | --- | --- | ---: | ---: | --- |
 | Management | Membership, health, consensus control, clock progress, relay progress and outcomes | 1 | 64 | Preconnected |
-| Commands | Control-plane and runtime requests | 1 | 33 | Preconnected |
+| Commands | Control-plane and runtime requests | 1 | 129 | Preconnected |
 | Replication | Consensus log entries, runtime-state descriptions and acknowledgements, ownership handoff control | 1 | 8 | Preconnected |
 | Relay | Arrow record batches | 2 | 64 each | Preconnected |
 | Bulk | Resources, runtime checkpoints and snapshots, consensus snapshots | 1 | 4 | On demand |
@@ -734,8 +734,10 @@ carries for a unit whose ingestor writes `RATE LIMIT`. The fingerprint also incl
 retry policy's optional `GIVE UP AFTER`, the client emitter description a forwarded consumer
 receives with that limit, and the dataflow node status that says whether an emitter's retried
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
-the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
-key counts, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
+the partition-transition holdings question and its answer with each unit's held, claiming, waiting
+and claimed key counts, the two claim requests of a partition transition, the
+`branch_publication` request with the revision a change follows and its answer with the revision a
+follower holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
 entity gate's drain with the hold it asks about, a paused domain's with the revision that paused it,
 each step of a backup cut's, a drop's report and the delivery of the records an ingestor's hold
 waits for, with their readings and answers. It also covers the states a forced recovery reports it
@@ -865,11 +867,45 @@ The management connection reserves its 64 outbound stream slots as follows:
 | Relay cancellation | 4 |
 | Relay terminal outcomes | 4 |
 
-The Commands connection keeps its 32 shared slots and reserves one more for branch-table pages.
-When many entry routes place branches at once, all shared slots may hold placements waiting for
-a complete table. A follower can still fetch a page through the reserved slot, letting those
-placements finish. The page keeps the Commands payload bound, so large tables retain the same
-page size.
+A command keeps its slot until its answer arrives, and some commands are answered only after the
+node that answers them has sent a command of its own. So the Commands connection reserves slots for
+every kind of command that others wait for:
+
+| Use | Reserved slots | What its answer may wait for |
+| --- | ---: | --- |
+| Claims on a processor's or a relay's state | 32 | The branch's last work: its activity reports, and room in the next relay for its output |
+| Shared commands, among them branch placements and activity reports | 32 | A claim of the partition's owner on another partition, and what the owner tells its followers |
+| Claims of one partition's owner on another partition | 32 | What the other partition's owner tells its followers |
+| What a partition's owner tells its followers | 32 | The pages of the owner's complete table |
+| Branch-table pages | 1 | Nothing |
+
+Apart from the three commands named below, a command waits only for commands further down this table,
+never for one of its own kind or above it. Their waits therefore cannot form a circle, however many
+placements are in motion. The order is what rules a circle out, not the number of slots. If
+placements shared their slots with what an owner tells its followers, two nodes that place many
+branches at once could stop each other for good: every slot in both directions would hold a placement
+that waits for an owner, and every owner would wait for a slot to tell its followers. A new command
+that sends another command before it answers joins this table above everything it waits for.
+
+Three commands wait for more than that:
+
+- A stopping node asks its leader to drain it. The answer comes once the drain has ended, and the
+  drain can use every kind of command above. The node sends one such request at a time, so it holds
+  one shared slot and leaves the others to the drain.
+- A claim of one partition's owner on another partition waits for that partition's owner, which may
+  itself be waiting for a claim. This happens only when a new partition count makes partitions trade
+  keys, as from 3 partitions to 8. Their owners can then wait for each other, whatever slots are free.
+  [Branch Ownership 14](https://app.clickup.com/t/1k5v1m793x5) closes this gap.
+- A claim on a processor's state waits until the branch's last output has room in the next relay. The
+  processor that reads this relay takes no input while it waits for claims of its own, so the claims
+  of two processors in a row can wait for each other's slots. [Partition moves: Let two processors in
+  a row fetch the state of their moved branches at the same
+  time](https://app.clickup.com/t/1k5v1m796t7) closes this gap.
+
+Each reserved kind but the pages has as many slots as there are shared ones, so every placement a
+connection carries can have its own claim and its own news to followers in motion. Whoever owns a
+table answers its pages from the view it published, without waiting for anything, so one slot is
+enough for them. A page keeps the Commands payload bound, so large tables retain the same page size.
 
 The replication pool reserves two of its eight slots for the active ordered consensus-append
 stream and a replacement while the previous generation closes. The other six are shared
@@ -2121,12 +2157,35 @@ Units](partitioned-branches.md#execution-units) describes the unit. A route that
 one typed place request to that owner while retaining its one source record and acknowledgement.
 The owner serializes these requests, chooses any capacity removal, persists its registry revision,
 and publishes the removal and creation in one immutable branch-table revision. Nodes running
-entry points, processor units or generator units keep one view of that partition's table. When a
-node misses a publication, the owner asks it to resynchronize. The node reads bounded pages from
-the owner's immutable published view and installs a complete replacement only after every page
-names the same revision and total. Each page uses at most half of the configured command payload
-limit; the other half covers the enclosing reply and its accounting. The owner serves these pages
-without taking its placement lock, so it can answer while waiting for the node to finish.
+entry points, processor units or generator units keep one view of that partition's table.
+
+The owner tells these followers of a revision before it answers the request that caused it. A
+`branch_publication` request carries the news on [command slots of its
+own](#traffic-and-resource-isolation), because the owner sends it while other placements and activity
+reports wait for the owner. A single change names the revision it follows, and a follower takes it
+only into that revision. Whatever the follower did with the news, it answers with the revision of
+the owner's table it holds then, or that it holds none.
+
+The owner keeps the last revision each follower confirmed in this way, and nothing else moves it. A
+follower that confirmed the revision before a change gets the change alone. Any other follower that
+is behind has missed something. The request the owner was serving ended before the news was out, an
+answer was lost, the follower's node restarted or it was out of reach. The change alone would leave
+that out, so the follower gets the complete table instead. A follower out of reach is passed over
+and stays behind, so it gets the table once it is back: with the owner's next answer, or, when
+nothing else happens, with the owner's next expiry scan or snapshot, whichever comes first. A follower
+that fails does not keep the news from the others. An owner that restarted or took the partition over
+has a confirmation from nobody, so each follower gets the complete table before any single change.
+
+The owner stores its registry before it sends a complete table, because a follower gives up the state
+of every branch the table no longer names. The follower then reads bounded pages from the owner's
+immutable published view and installs a complete replacement only after every page names the same
+revision and total. The replacement supersedes a higher revision too: an owner that restarted
+continues from its stored registry, which can be behind what a follower last saw. A replacement never
+takes back news that reached the follower while it was reading. The follower then reads again, and
+fails if the owner has moved past the revision it had announced. Each page uses at most half of the
+configured command payload limit; the other half covers the enclosing reply and its accounting. The
+owner serves these pages without taking its placement lock, so it can answer while waiting for the
+node to finish.
 
 Activity reports distinguish entry-point input, processor input, generator input and a
 generator's own output; the last does not refresh TTL. The protocol also carries drain decisions,
@@ -3725,8 +3784,10 @@ Typed-request observations are labeled by the subquota a request uses: operation
 application health together with the other requests of that subquota, and operation `progress`
 counts replaceable domain-clock delivery
 and application progress reports, so their request counts, outcomes and latency can
-be evaluated independently. Operation `branch_table` counts the reserved Commands page reads
-separately from shared placement requests. Only unary requests are counted there; a streamed
+be evaluated independently. Operation `branch_publication` counts what partition owners tell their
+followers, `branch_table` the pages followers read, `branch_claim` the claims of one partition's
+owner on another, and `state_claim` those on a processor's or a relay's state, each apart from the
+shared placements and activity reports. Only unary requests are counted there; a streamed
 response, such as a backup section fetch, appears in the bulk-transfer byte series. A client
 producer link's opening, failure, silence, and the producers it ends or detaches are logged at
 `debug` on both ends; the owning node's client-ingestor metrics count forwarded producers apart
@@ -3928,10 +3989,19 @@ changing the interconnect unnoticed. A node remembers a stream it reset for five
 sent before it learned of the reset are dropped, and answers a frame for a stream it no longer
 remembers with `RST_STREAM(STREAM_CLOSED)`, which counts toward the connection's reset limit. A
 connection remembers at most twice the streams its peer may open at once, and at least 50, and
-beyond that forgets the stream it reset longest ago: 128 on a management or relay connection and on
-every connection a node accepts, 66 on a commands connection and 50 on a replication or bulk
+beyond that forgets the stream it reset longest ago: 258 on a commands connection and on every
+connection a node accepts, 128 on a management or relay connection and 50 on a replication or bulk
 connection. Each end announces a 4,096-byte HPACK header table, the size RFC 7541 gives every HTTP/2
 connection.
+
+A node accepts a connection before the binding names its traffic class, so it lets every peer open as
+many streams at once as the largest class uses, 129. A request that its sender gives up resets its
+stream, and one event can end every request a connection carries. h2 reads all frames that have
+arrived before it hands a stream over, so the accepting node can meet all of these streams already
+reset. Past a limit h2 takes such streams for an attack and closes the connection with
+`ENHANCE_YOUR_CALM`. Both builders set that limit, and the limit on streams a node resets over its
+peer's errors, to twice the largest class's streams, 258. A live peer that cancels everything it has
+open therefore keeps its connection.
 
 Liveness uses the running committed unavailability policy. Existing connections receive an
 update through the primitive watch channel; an outstanding ping stays outstanding while its

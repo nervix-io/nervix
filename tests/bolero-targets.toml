@@ -791,6 +791,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/parametrizer_partition/__fuzz__/runtime__parametrizer_partition__followers__tests__bolero_rounds_leave_every_current_follower_with_the_owners_table/corpus"
+domain_version = 1
+features = []
+id = "partition-follower-rounds"
+invariant = "Whatever of a parametrizer partition owner's news is lost, unanswered or cut short, and whichever node goes out of reach or restarts, every table a follower holds is one its owner had, and a follower the owner counts as current holds exactly the owner's table unless its node restarted since. A round that succeeds leaves every follower within reach current, one follower that does not answer keeps no news from the others, a follower that lacks only the change never gets the complete table, and once nothing goes wrong any more the next change leaves every follower with the owner's table."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/parametrizer_partition/follower_round_tests.rs"
+test = "runtime::parametrizer_partition::followers::tests::bolero_rounds_leave_every_current_follower_with_the_owners_table"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__endpoint_route_table__tests__bolero_endpoint_sequences_preserve_visible_routes_and_intake_lifetimes/corpus"
 domain_version = 4
 features = []
@@ -1857,10 +1872,10 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/partition_transition__properties__bolero_partition_transition_messages_round_trip/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "partition-transition-wire"
-invariant = "Every current partition claim request and answer retains its complete value through its declared class's production wire codec: both claim steps, catalog pages with and without a cursor, holdings, released rows and branches with their checkpoints, catalog keys with their fields, holdings with each unit's held, claiming, waiting and claimed counts, and a refusal."
+invariant = "Every current partition claim request and answer retains its complete value through its declared class's production wire codec, sent to a partition's owner and to the holder of a processor's or a relay's state alike: both claim steps, catalog pages with and without a cursor, holdings, released rows and branches with their checkpoints, catalog keys with their fields, holdings with each unit's held, claiming, waiting and claimed counts, and a refusal."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -1872,10 +1887,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/branch_ownership__properties__bolero_branch_ownership_messages_round_trip/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "branch-ownership-wire"
-invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, follower progress, table publication and replacement, a page query on a reserved Commands stream, and a refusal."
+invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, follower progress, a table publication with the revision it follows and a replacement, the revision a follower holds or none, a page query on a reserved Commands stream, and a refusal."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"

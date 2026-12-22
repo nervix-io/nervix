@@ -40,7 +40,8 @@ mod branch_ownership;
 pub use branch_ownership::{
     BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
     BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication,
+    BranchPublicationRequest, BranchPublicationResponse, BranchTableEntryWire,
+    BranchTablePageRequest, BranchTablePublication, HeldBranchTable,
 };
 pub mod backup;
 mod capability_publication;
@@ -113,10 +114,11 @@ pub use observation::{
 };
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{
-    PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
-    PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
-    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
-    PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    BranchClaimRequest, PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome,
+    PartitionClaimStep, PartitionClaimSubject, PartitionHoldingsRequest, PartitionHoldingsResponse,
+    PartitionKeyLocation, PartitionTransitionAnswer, PartitionTransitionDrainRequest,
+    PartitionTransitionDrainStatus, PartitionTransitionRequest, PartitionTransitionResponse,
+    ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow, StateClaimRequest,
     UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
