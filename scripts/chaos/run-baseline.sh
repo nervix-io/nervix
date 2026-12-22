@@ -163,6 +163,9 @@ declare -A scenario_verdict_symptoms=(
     [stopped-requests]='statement-refused stop-reported-cut failed-answers unknown-answers
         unanswered-requests unexpected-answers duplicate-records missing-records changed-records
         unexpected-records'
+    [paused-subscriber]='subscription-notices duplicate-records missing-records changed-records
+        unexpected-records emitter-duplicate-records emitter-missing-records emitter-changed-records
+        emitter-unexpected-records'
     [inferencer-errors]='inferencer-scores inferencer-audit inferencer-error-duplicates
         inferencer-error-records negative-acknowledgements emitter-failures'
     [credential-renewal]='reload-outcome-missing reload-outcome-repeated unchanged-reload-changed
@@ -303,7 +306,8 @@ while [[ "$#" -gt 0 ]]; do
                 record_count=180
                 overall_timeout=1800
             elif [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch \
-                || "${scenario}" == observed-handoff || "${scenario}" == paused-endpoint ]]; then
+                || "${scenario}" == observed-handoff || "${scenario}" == paused-endpoint \
+                || "${scenario}" == paused-subscriber ]]; then
                 record_count=180
                 overall_timeout=1200
             elif [[ "${scenario}" == stopped-requests ]]; then
@@ -607,7 +611,7 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | stopped-intake | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | acknowledgements | inferencer-errors) ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | paused-subscriber | acknowledgements | inferencer-errors) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | credential-renewal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -690,7 +694,7 @@ case "${repartition_state_replicas}" in
 esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | acknowledgements | inferencer-errors) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | paused-subscriber | acknowledgements | inferencer-errors) recovery_scenario=true ;;
     repartition | credential-renewal) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -1029,6 +1033,10 @@ if [[ "${scenario}" == pause-resume || "${fault}" == *-pause ]]; then
         export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
     fi
 fi
+if [[ "${scenario}" == paused-subscriber ]]; then
+    # The freeze ends well before the cluster would give the frozen node up, on a slow host too.
+    export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=30s
+fi
 # The continuous load produces one fixture record per interval.
 case "${scenario}" in
     baseline)
@@ -1041,7 +1049,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | repartition | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | observed-handoff | relocated-chain | paused-endpoint | stopped-requests | paused-subscriber | inferencer-errors | capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1116,9 +1124,12 @@ export CHAOS_PACED_LOAD_FILE="${artifact_dir}/fixtures/paced-input.ndjson"
 # ledgers to their logs.
 export CHAOS_ENDPOINT_DIR="${artifact_dir}/endpoints"
 export CHAOS_LIFE_LOAD_FILE="${artifact_dir}/fixtures/life-input.ndjson"
+export CHAOS_SUBSCRIBED_LOAD_FILE="${artifact_dir}/fixtures/subscribed-input.ndjson"
 # The stateful load produces one record a second, the paced load one every 250 ms, the endpoint
-# client one HTTP record every 250 ms and the life load one record every 500 ms.
+# client one HTTP record every 250 ms, the life load one record every 500 ms and the subscribed load
+# one every 200 ms.
 export CHAOS_LIFE_LOAD_INTERVAL_MS=500
+export CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS=200
 export CHAOS_STATE_LOAD_INTERVAL_MS=1000
 export CHAOS_PACED_LOAD_INTERVAL_MS=250
 export CHAOS_ENDPOINT_INTERVAL_MS=250
@@ -1330,6 +1341,8 @@ elif [[ "${scenario}" == paused-endpoint ]]; then
     compose_args+=(--profile paused-endpoint)
 elif [[ "${scenario}" == stopped-requests ]]; then
     compose_args+=(--profile stopped-requests)
+elif [[ "${scenario}" == paused-subscriber ]]; then
+    compose_args+=(--profile paused-subscriber)
 elif [[ "${scenario}" == binding-endpoints ]]; then
     compose_args+=(--profile binding)
 elif [[ "${scenario}" == lifetimes ]]; then
@@ -1732,7 +1745,7 @@ finish() {
     if declare -F outward_tls_stop_commit >/dev/null; then
         outward_tls_stop_commit
     fi
-    if [[ "${fault}" == *-pause || "${scenario}" == mixed-instability ]]; then
+    if [[ "${fault}" == *-pause || "${scenario}" == mixed-instability || "${scenario}" == paused-subscriber ]]; then
         # A pause fault ends with its injector; one that outlived the controller is removed, and
         # every run-owned node it left paused runs again before anything else is captured.
         mapfile -t active_injectors < <(
@@ -1984,9 +1997,9 @@ finish() {
                 reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
             fi
         elif [[ "${scenario}" == graceful-stop || "${scenario}" == key-failures || "${scenario}" == observed-handoff \
-            || "${scenario}" == credential-renewal ]]; then
-            # A graceful stop, the key failures, an observed handoff and a credential renewal run only
-            # on three nodes, and an expected failure is part of their run.
+            || "${scenario}" == paused-subscriber || "${scenario}" == credential-renewal ]]; then
+            # A graceful stop, the key failures, an observed handoff, a paused subscriber and a
+            # credential renewal run only on three nodes, and an expected failure is part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -2136,7 +2149,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful repartition endpoints lifetimes domain-time mixed graceful-stop \
-                stopped-intake alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch observed-handoff relocated-chain paused-endpoint stopped-requests inferencer-errors capability-roll parameter-return \
+                stopped-intake alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch observed-handoff relocated-chain paused-endpoint stopped-requests paused-subscriber inferencer-errors capability-roll parameter-return \
                 parameter-live prerequisite-refusal credential-renewal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2741,7 +2754,7 @@ if [[ "${uses_pumba}" == true ]]; then
     if [[ "${scenario}" == *-crash || "${scenario}" == former-owner-restart || "${scenario}" == cluster-restart \
         || "${fault}" == *-crash || "${fault}" == cluster-restart ]]; then
         pumba_preflight=(kill --signal SIGKILL impossible-chaos-preflight-target)
-    elif [[ "${scenario}" == pause-resume || "${fault}" == *-pause ]]; then
+    elif [[ "${scenario}" == pause-resume || "${scenario}" == paused-subscriber || "${fault}" == *-pause ]]; then
         pumba_preflight=(pause --duration 1s impossible-chaos-preflight-target)
     elif [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${fault}" == *-partition \
         || "${scenario}" == mixed-instability || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == relocated-chain ]]; then
@@ -2789,6 +2802,8 @@ elif [[ "${scenario}" == lifetimes ]]; then
     manifest_load life-load chaos_life_input "${CHAOS_LIFE_LOAD_INTERVAL_MS}"
 elif [[ "${scenario}" == domain-time ]]; then
     manifest_load paced-load chaos_paced_input "${CHAOS_PACED_LOAD_INTERVAL_MS}"
+elif [[ "${scenario}" == paused-subscriber ]]; then
+    manifest_load subscribed-load chaos_subscribed_input "${CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS}"
 fi
 if [[ "${scenario}" == partition-recovery ]]; then
     # shellcheck disable=SC2016
@@ -2981,6 +2996,8 @@ elif [[ "${scenario}" == paused-endpoint ]]; then
     scenario_topics=(chaos_paused_output)
 elif [[ "${scenario}" == stopped-requests ]]; then
     scenario_topics=(chaos_requests_output)
+elif [[ "${scenario}" == paused-subscriber ]]; then
+    scenario_topics=(chaos_subscribed_input chaos_subscribed_output)
 elif [[ "${scenario}" == acknowledgements ]]; then
     scenario_topics=(chaos_ack_healthy_input chaos_ack_oversized_input chaos_ack_output)
 elif [[ "${scenario}" == inferencer-errors ]]; then
@@ -3452,6 +3469,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=stopped-requests-scenario.sh
         source "${script_dir}/stopped-requests-scenario.sh"
         run_stopped_requests
+    elif [[ "${scenario}" == paused-subscriber ]]; then
+        # shellcheck source=paused-subscriber-scenario.sh
+        source "${script_dir}/paused-subscriber-scenario.sh"
+        run_paused_subscriber
     elif [[ "${scenario}" == acknowledgements ]]; then
         # shellcheck source=acknowledgements-scenario.sh
         source "${script_dir}/acknowledgements-scenario.sh"
@@ -3573,17 +3594,18 @@ phase "external ledger verification"
 ledger_args=()
 # The graceful stop, stopped intake, alteration handover, key failures, correlator comparison,
 # inferencer errors, window result, observed handoff, paused endpoint and stopped requests
-# scenarios use their own
-# domains, so their baseline paths keep a strict ledger. The
-# node-settings scenarios crash no node. Their graceful stops or parameter changes retain
-# every accepted payload, so their ledger is strict too, as is a credential renewal's, which only
-# retires connections.
+# scenarios use their own domains, so their baseline paths keep a strict ledger. A paused
+# subscriber's node may run part of the baseline graph, but its pause ends well before the cluster
+# would give the node up, so it repeats nothing either. The node-settings scenarios crash no node.
+# Their graceful stops or parameter changes retain every accepted payload, so their ledger is strict
+# too, as is a credential renewal's, which only retires connections.
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != stopped-intake \
         && "${scenario}" != alteration-handover && "${scenario}" != key-failures \
         && "${scenario}" != correlator-comparison && "${scenario}" != window-result \
         && "${scenario}" != inferencer-errors && "${scenario}" != observed-handoff \
         && "${scenario}" != paused-endpoint && "${scenario}" != stopped-requests \
+        && "${scenario}" != paused-subscriber \
         && "${node_settings_scenario}" != true \
         && "${scenario}" != credential-renewal ]]; then
     ledger_args+=(--allow-replay-duplicates)

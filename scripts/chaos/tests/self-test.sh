@@ -630,7 +630,7 @@ jq -e --slurpfile manifest "${crash_setup_dir}/manifest.json" '
 for script in "${chaos_dir}"/*.sh "${chaos_dir}"/tests/*.sh; do
     bash -n "${script}"
 done
-for script in continuous-load.sh observe-nodes.sh observe-clock.sh node-launch.sh; do
+for script in continuous-load.sh follow-relay.sh observe-nodes.sh observe-clock.sh node-launch.sh; do
     sh -n "${chaos_dir}/${script}"
 done
 
@@ -667,6 +667,8 @@ CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
 CHAOS_LIFE_LOAD_FILE="${expected}" \
 CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
+CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
+CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS="200" \
 CHAOS_ENDPOINT_INTERVAL_MS="250" \
 CHAOS_TRAFFIC_DIR="${tmp_dir}" \
 CHAOS_NODE_COUNT="3" \
@@ -676,8 +678,8 @@ CHAOS_NODE_1_ADDRESS="10.213.7.11" \
 CHAOS_NODE_2_ADDRESS="10.213.7.12" \
 CHAOS_NODE_3_ADDRESS="10.213.7.13" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
-    --profile stateful --profile paced --profile endpoints --profile paused-endpoint --profile stopped-requests --profile lifetimes \
-    --profile events --profile credential-renewal config --format json >"${compose_json}"
+    --profile stateful --profile paced --profile endpoints --profile paused-endpoint --profile stopped-requests \
+    --profile lifetimes --profile paused-subscriber --profile events --profile credential-renewal config --format json >"${compose_json}"
 
 jq -e --arg image "${placeholder_image}" \
     --arg heartbeat "${CHAOS_RAFT_HEARTBEAT_INTERVAL:-250ms}" \
@@ -699,6 +701,9 @@ jq -e --arg image "${placeholder_image}" \
     and .services["life-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["life-load"].environment.CHAOS_LOAD_INTERVAL_MS == "500"
     and .services["life-load"].environment.CHAOS_LOAD_TOPIC == "chaos_life_input"
+    and .services["subscribed-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["subscribed-load"].environment.CHAOS_LOAD_INTERVAL_MS == "200"
+    and .services["subscribed-load"].environment.CHAOS_LOAD_TOPIC == "chaos_subscribed_input"
     and .services["endpoint-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["endpoint-websocket"].labels["io.nervix.chaos.role"] == "load"
     and .services["paused-endpoint-load"].labels["io.nervix.chaos.role"] == "load"
@@ -716,6 +721,9 @@ jq -e --arg image "${placeholder_image}" \
     and .services["events-observer"].labels["io.nervix.chaos.role"] == "observer"
     and .services["events-observer"].image == $image
     and ([.services["events-observer"].volumes[] | .read_only] | all(. == true))
+    and .services["relay-subscriber"].labels["io.nervix.chaos.role"] == "observer"
+    and .services["relay-subscriber"].image == $image
+    and ([.services["relay-subscriber"].volumes[] | .read_only] | all(. == true))
     and .services["nervix-1"].environment.NERVIX_RAFT_HEARTBEAT_INTERVAL == $heartbeat
     and .services["nervix-1"].environment.NERVIX_RAFT_SNAPSHOT_ENTRY_THRESHOLD == $snapshot_entries
     and .services["nervix-1"].environment.NERVIX_RAFT_COVERED_LOG_ENTRIES_RETAINED == $covered_entries
@@ -729,7 +737,8 @@ jq -e --arg nervix "${placeholder_image}" \
     --arg postgres "${chaos_postgres_image}" '
     [.services.broker.image, .services["broker-admin"].image] == [$kafka, $kafka]
     and [.services.kcat.image, .services.load.image, .services["state-load"].image,
-         .services["paced-load"].image, .services["life-load"].image] == [$kcat, $kcat, $kcat, $kcat, $kcat]
+         .services["paced-load"].image, .services["life-load"].image, .services["subscribed-load"].image]
+        == [$kcat, $kcat, $kcat, $kcat, $kcat, $kcat]
     and [.services.probe.image, .services.observer.image] == [$probe, $probe]
     and [.services["endpoint-load"].image, .services["endpoint-websocket"].image,
          .services["paused-endpoint-load"].image, .services["stopped-requests-load"].image,
@@ -784,6 +793,8 @@ CHAOS_PACED_LOAD_FILE="${expected}" \
 CHAOS_PACED_LOAD_INTERVAL_MS="250" \
 CHAOS_LIFE_LOAD_FILE="${expected}" \
 CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
+CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
+CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS="200" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
     --profile events -f "${chaos_dir}/compose.node-settings.yaml" config --format json \
     >"${node_settings_compose_json}"
@@ -1010,6 +1021,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/observed-handoff-self-test.sh"
 "${script_dir}/paused-endpoint-self-test.sh"
 "${script_dir}/stopped-requests-self-test.sh"
+"${script_dir}/paused-subscriber-self-test.sh"
 "${script_dir}/backup-fault-self-test.sh"
 "${script_dir}/restore-self-test.sh"
 "${script_dir}/backup-state-self-test.sh"

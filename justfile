@@ -6137,6 +6137,12 @@ test-chaos-paused-endpoint:
 test-chaos-stopped-requests:
     exec bash scripts/chaos/tests/stopped-requests-self-test.sh
 
+# Run the paused-subscriber option checks, its record generator, its client and transcript, the proof
+# that gossip gave the frozen node up and its strict verdict without the other external harness
+# checks.
+test-chaos-paused-subscriber:
+    exec bash scripts/chaos/tests/paused-subscriber-self-test.sh
+
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:
     #!/usr/bin/env bash

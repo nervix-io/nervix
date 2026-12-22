@@ -301,6 +301,13 @@
           "run": ["stopped-requests", "--nodes", "3"]
         },
         {
+          "id": "paused-subscriber",
+          "shard": 15,
+          "budget_minutes": 12,
+          "note": "a client that follows a relay through a node that freezes and stays a member",
+          "run": ["paused-subscriber", "--nodes", "3"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,
