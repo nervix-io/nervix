@@ -237,6 +237,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/window-terminal.plexus`, `fixtures/generate-window-terminal.jq` | The [window-terminal](#window-terminal) domain's graph and its burst readings: two interleaved branches per source, an acknowledged and an unacknowledged one, five bursts that leave one uncounted reading in every window between two of them, and a zero-sum first window on each acknowledged branch |
 | `fixtures/returning-branch.plexus`, `fixtures/generate-returning-branch.jq` | The [returning-branch](#returning-branch) domain's graph and its records: a window under a parametrizer that holds two branches, and the readings and the touch of three keys, each record naming its step, its key's lifetime and its sequence |
 | `fixtures/relocated-chain.plexus`, `fixtures/generate-relocated-chain.jq` | The [relocated-chain](#relocated-chain) domain's graph and its burst readings: a collecting junction that feeds a window from an acknowledged and an unacknowledged source, a second window with an unacknowledged source of its own, and six interleaved branches per source |
+| `fixtures/relay-holds.plexus`, `fixtures/generate-relay-holds.jq` | The [relay-holds](#relay-holds) domain's graph and its burst records: a relay with eight partitions and room for one batch in each, fed by an acknowledged and an unacknowledged source, a deduplicator with a slow emitter behind it, and a second emitter that publishes what it reads from the relay itself |
 | `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
 | `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, parametrized WASM processor |
@@ -392,7 +393,8 @@ inspection where a verdict depends on them:
 | Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `--fault owner-pause` and other `--fault voter-pause` deployments outside `domain-time`; 1 second for the one refused process of `prerequisite-refusal` |
 | Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `--fault owner-pause` and `--fault voter-pause` |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
-| State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful` and `lifetimes`; one replica for `restore-fault` and `restore-volume` |
+| State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful` and `lifetimes`; one replica for `restore-fault`, `restore-volume` and `relay-holds` |
+| Rows that close an ingest group | 1,024 | 16 for `relay-holds` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
 | Interconnect relay receive bound | The executor's encoded relay limit | 8,192 bytes, node by node, for `capability-roll` |
 
@@ -467,7 +469,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `relocated-chain`, `observed-handoff` and `paused-endpoint` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `relocated-chain`, `relay-holds`, `observed-handoff` and `paused-endpoint` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -503,6 +505,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
 | `just test-chaos-relocated-chain` | The option rules of [relocated-chain](#relocated-chain), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on exact ledgers, readings either window passed over, a last result that is missing, a result produced twice, a window without results, negative outcomes and a refused move |
+| `just test-chaos-relay-holds` | The option rules of [relay-holds](#relay-holds), its burst generator, its choice of two branches for each partition, when a burst has settled and when it runs low, the refusals it counts in a node's log, and its verdict on exact outputs, on a lost and on repeated records, each given to its step, and on an error event |
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
@@ -1013,6 +1016,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 | `returning-branch` | 1 or 3 | SIGKILL of every node after a branch returned and its window saved a reading, while each processor's list of branches still names the key's former branch | 1 s, raised to 1 h and lowered again, and five burst steps of one source | 180, 1,200 s |
 | `relocated-chain` | 3 | Four rounds of `RELOCATE` while readings cross a slow link on their way to a window: a collecting junction together with the window it feeds, from two nodes, and a window alone | 1 s, and burst loads of one acknowledged and two unacknowledged sources | 180, 1,800 s |
+| `relay-holds` | 3 | `RELOCATE` of a full partitioned relay to the node of its sources and away again, `DRAIN NODE` of its owner, a graceful stop and start of the node that keeps a state replica of its reader, and `ALTER DEDUPLICATOR` of that reader | 1 s, and burst loads of an acknowledged and an unacknowledged source | 1,000, 1,800 s |
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
 
@@ -4100,6 +4104,96 @@ option rules, the record generator, the statement, the client's posts mode again
 the answers by status, when a run exercised the pause, the count of restarts and the verdict, without
 Docker.
 
+### Relay Holds
+
+```bash
+just chaos run relay-holds --image nervix:al2023
+just chaos run relay-holds --image <image of the base revision> \
+    --expect-failure missing-records,error-events
+```
+
+This is the chaos reproduction of [Relay Capacity 02](https://app.clickup.com/t/86bd1z226). While a
+planned operation holds or moves a full relay, the batches that wait for room in it have to go on
+waiting, and all of them have to arrive once the operation is over. No source may hear that a batch
+failed.
+
+**The graph.** `fixtures/relay-holds.plexus` runs in its own domain, `chaos_holds`. Two Kafka
+sources feed the relay `chaos_holds_incoming` on sixteen interleaved branches, two in each of its
+eight partitions: one source waits for acknowledgements and reads up to 256 records together, the
+other runs in `MODE NO ACK`. A deduplicator reads the relay, and a slow emitter publishes what it
+lets through, one record at a time. A second emitter publishes what it reads from the relay itself,
+so a record its source sent twice shows there twice, while the deduplicator drops the second one.
+Each partition of the relay has room for one batch, and the run closes an ingest group at sixteen
+rows, so every batch holds one record. A burst soon fills everything behind the relay, and the rest
+of it waits in front.
+
+**The nodes.** The leader runs both sources, both emitters and the deduplicator's output relay for
+the whole run, so no step waits for an election and their counters compare across all of it. A
+second node starts with the busy relay and keeps the one replica of the deduplicator's state. It is
+the node the run drains and stops. The third node runs the deduplicator, so everything the
+deduplicator reads comes from another node.
+
+**The steps.** A first burst of 32 records from each source creates the branches. Every other burst
+holds 600 records from each source, produced at the same time, and takes the slow emitter more than
+ten seconds. A step performs its operation while its burst is on the way. It ends once both sources
+have confirmed everything and both outputs hold every record or, where a record is lost, stand
+still:
+
+1. **`relocate`.** `RELOCATE` takes the relay to the leader, beside its sources. After another
+   burst, a second `RELOCATE` takes it back to where it came from.
+2. **`drain`.** `DRAIN NODE` of the relay's node moves the relay's partitions one after another.
+3. **`maintenance`.** The relay moves to the leader. After two bursts the drained node stops
+   gracefully. When the cluster has noticed, it places the replica of the deduplicator's state on
+   the leader, which changes the schedule of the deduplicator's node while records are on their way
+   there. Further bursts keep the relay full until that has happened. The node then starts again,
+   and `UNCORDON NODE` follows.
+4. **`alter`.** `ALTER DEDUPLICATOR` gives the deduplicator another key, which pauses the relay.
+
+**The verdict.** Each output gets its own [strict verdict](#the-strict-verdict) over the records
+both sources accepted. The negative-outcome counters of the sources and the emitters join it, and so
+do the error-event observers on the two nodes that never stop. `verify-relay-holds.jq` makes one
+verdict of both. What a refused batch leads to depends on its source:
+
+| Symptom | What a refused batch does |
+| --- | --- |
+| `missing-records` | The source without acknowledgements never learns of it, and the record is lost |
+| `negative-acknowledgements` | The other source is told that its record failed |
+| `duplicate-records` | That source then sends everything it had read together again. Whatever the second emitter had already published of it arrives twice |
+| `error-events` | Its node reports the failure |
+
+For each step the verdict also lists the records it lost and repeated, by source, how often each
+node logged each kind of refusal, and for each operation the records that were on their way when it
+was requested: those produced before and published after. These lists explain a failure and change
+no verdict. An operation that met no record on its way proves nothing, so a run without a symptom
+then fails as an injection failure.
+
+**On the base revision.** Three of the four steps refuse batches, each in its own way:
+
+| Step | Counted as | What is refused |
+| --- | --- | --- |
+| `relocate` | `owner_moved` | Batches that wait on the relay's own node when `RELOCATE` takes the relay away from it |
+| `drain` | `delivery_evicted` | Batches from another node that wait at the relay's owner when the first partition moves, on every partition that stays |
+| `drain` | `channel_retired` | Batches that wait on their source's node for their turn behind one of those |
+| `maintenance` | `routed_delivery` | Batches the relay has handed on to the deduplicator's node while that node takes over the new placement of the replica |
+
+A move of the relay to the node of its sources and the alteration lost nothing there. They stay in
+the scenario because they hold the same full relay. The verdict also counts batches that the relay's
+own task still held when a change ended it, as `owner_fan_out`. No run has shown one.
+
+Every operation that refuses batches meets some of the source without acknowledgements, so each red
+run expects `missing-records` and `error-events`. The other source has no more than one read on the
+way. Where its records stand when an operation begins differs from run to run, and so does the step
+that refuses them. `duplicate-records` joins `negative-acknowledgements` only when part of that read
+has already been published. The verdict names both when they appear.
+
+**Evidence.** `relay-holds/` keeps the node each part ran on, the partition of every candidate
+branch, each operation's answer and times in `operations.ndjson`, the node logs of every step, the
+settle observations, `steps.ndjson`, the times of the slow output, the transcripts of the observers,
+the strict verdict of each output and `verdict.json`. `results/relay-holds-progress.json` summarizes
+them. `just test-chaos-relay-holds` checks the option rules, the burst generator, the choice of
+branches, when a burst has settled, when an operation met records on their way, the counted refusals
+and the verdict, without Docker.
+
 ### Burst Loads
 
 `burst-load.sh` produces a backlog: every line of a fixture as one Kafka message, with one kcat
@@ -4617,7 +4711,7 @@ shards:
 
 | Shard | Entries, with budgets in minutes |
 | ---: | --- |
-| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7 |
+| 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7; `relay-holds` 20 |
 | 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10 |
 | 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12 |
@@ -4667,6 +4761,12 @@ A few soak entries need explanation:
   worker, runs against an image that still has the defect took under eleven minutes without the
   verifier self-check, which a suite runs once for every entry. About two of them went to moves that
   wait for their 30-second limit there. The first runs on the CI worker measure it again.
+- **`relay-holds`.** The chaos reproduction of [Relay Capacity
+  02](https://app.clickup.com/t/86bd1z226), so a relay that refuses the batches waiting for it during
+  a planned operation cannot return unnoticed. It joins the lightest shard with 20 minutes. On a
+  developer worker, a run against the image of the base revision took eight minutes without the
+  verifier self-check, which a suite runs once for every entry. The first runs on the CI worker
+  measure it again.
 - **`paused-endpoint-1` and `paused-endpoint-3`.** The chaos reproduction of [Keep every HTTP
   record while a statement pauses its domain](https://app.clickup.com/t/1k5v1m78y5u), on one node
   and on three, so an endpoint that drops or refuses posts during a pause cannot return unnoticed.

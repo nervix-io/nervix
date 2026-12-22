@@ -6105,6 +6105,11 @@ test-chaos-returning-branch:
 test-chaos-relocated-chain:
     exec bash scripts/chaos/tests/relocated-chain-self-test.sh
 
+# Run the relay-holds option checks, its burst generator, its choice of branches, the refusals it
+# counts and its strict verdict without the other external harness checks.
+test-chaos-relay-holds:
+    exec bash scripts/chaos/tests/relay-holds-self-test.sh
+
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
 # symptomatic and unjudgeable evidence, without the other external harness checks or Docker.

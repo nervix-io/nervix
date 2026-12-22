@@ -235,6 +235,13 @@
           "run": ["cluster-restart", "--nodes", "3"]
         },
         {
+          "id": "relay-holds",
+          "shard": 1,
+          "budget_minutes": 20,
+          "note": "the chaos reproduction of batches refused in front of a relay a planned operation held",
+          "run": ["relay-holds", "--nodes", "3"]
+        },
+        {
           "id": "mixed-seed-45",
           "shard": 2,
           "budget_minutes": 60,
