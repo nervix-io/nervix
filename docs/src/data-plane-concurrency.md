@@ -2894,11 +2894,6 @@ The key's next input claims it again, and the holder's copy replaces the one the
 stored, so the effect of any input that had run would be lost with it. A crash after then restores
 the key here with everything its branch stored.
 
-The unit ends the branches its partition's table does not name, but not the branch of a claim that
-still waits. A node can miss a publication of that table, and ending the branch would lose the state
-the claim has just brought. The key's first input reads a table that does not name the key again
-from the partition's owner before it runs, and the unit then compares the branch as well.
-
 That holds for a claimant whose server crashes and starts again on the same node. It does not cover
 three other failures:
 
@@ -2939,6 +2934,11 @@ earlier history, it would lose to the lifecycle before it. The store can also ke
 instead of the save's. A later one of the same unit names the claimed keys too and settles their
 claims. One of a later owner settles nothing: that owner never learned of the claims, so their
 holders keep the keys.
+
+The unit ends the branches its partition's table does not name, but not the branch of a claim that
+still waits. A node can miss a publication of that table, and ending the branch would lose the state
+the claim has just brought. The key's first input reads a table that does not name the key again
+from the partition's owner before it runs, and the unit then compares the branch as well.
 
 The end of the unit gives up a save that still waits for its place and waits for one that writes.
 The unit then stores its lifecycle itself and runs the input of the claims it had installed with the
