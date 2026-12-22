@@ -541,9 +541,10 @@ impl StateReplicationRouting {
         // history when it has one, and give the request its own handle so an older assignment
         // cannot relabel the owner's state while a schedule is being installed.
         let lineage = if owner {
-            route.map_or(assignment.checkpoint_lineage, |route| {
-                route.placement.checkpoint_lineage.current()
-            })
+            match route {
+                Some(route) => route.placement.checkpoint_lineage.current(),
+                None => assignment.checkpoint_lineage,
+            }
         } else {
             assignment.checkpoint_lineage
         };
