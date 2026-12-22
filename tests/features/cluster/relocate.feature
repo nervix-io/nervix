@@ -1086,7 +1086,24 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       {"tenant":"acme","transaction_id":"txn-2","amount":11}
       """
-    Then the relay subscription does not receive a payload within "15s"
+    # The ingestor handed relay inbound five rows by now, and the relay counts a row once it takes it.
+    # While that count stays at the three rows sent before the move, both of these wait at its hold.
+    Then node "node-1" observability metric "nervix_messages_total" with labels eventually equals 5
+      """
+      domain="{{domain}}"
+      target_kind="INGESTOR"
+      target="ingestor_txns"
+      direction="sent"
+      relay="inbound"
+      """
+    And the ownership handoff commit pause for domain "{{domain}}" is still held after 3 entity gate deadlines
+    And node "node-1" observability metric "nervix_messages_total" with labels eventually equals 3
+      """
+      domain="{{domain}}"
+      target_kind="RELAY"
+      target="inbound"
+      direction="received"
+      """
     When the ownership handoff commit pause for domain "{{domain}}" is released
     Then the background Plexus execution succeeds
     And the last command output contains
@@ -1094,7 +1111,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       relocated 1 of 1 execution unit(s) onto node 'node-2'
       """
     And within "30s" node "node-1" eventually reports status containing "- domain={{domain}} kind=deduplicator name=dedup_txns owner=node-2"
-    And within "30s" the relay subscription receives payloads containing all fragments
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       {"amount":21,"tenant":"beta","transaction_id":"txn-2"} | key={"tenant":"beta"}
       {"amount":11,"tenant":"acme","transaction_id":"txn-2"} | key={"tenant":"acme"}
@@ -1124,10 +1141,11 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       {"tenant":"beta","transaction_id":"txn-3","amount":22}
       """
-    Then within "15s" the relay subscription receives payloads
+    # A branch keeps its rows in order, so a repeated row that passed late arrives before its txn-3.
+    Then within "15s" the relay subscription receives exactly one payload for each fragment set
       """
-      {"amount":12,"tenant":"acme","transaction_id":"txn-3"}
-      {"amount":22,"tenant":"beta","transaction_id":"txn-3"}
+      {"amount":12,"tenant":"acme","transaction_id":"txn-3"} | key={"tenant":"acme"}
+      {"amount":22,"tenant":"beta","transaction_id":"txn-3"} | key={"tenant":"beta"}
       """
 
   # Leadership moves after the destination confirmed its copy of the deduplicator's state and before
