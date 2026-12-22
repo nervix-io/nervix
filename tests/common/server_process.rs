@@ -84,6 +84,9 @@ use super::{
 
 /// The identity the process runs as and its certificate names. Each process forms its own
 /// single-node cluster, so one identity serves every process.
+/// The private marker through which a scenario arms one injected node-owned file fault.
+const NODE_FILE_FAULT_TRIGGER: &str = "fail-node-file";
+
 const CLUSTER_ID: &str = "cucumber";
 const NODE_ID: &str = "node-1";
 /// How long one launch has, from its start until the process accepts commands. Reading the
@@ -332,6 +335,10 @@ impl ServerProcessOption {
                     .env(
                         "NERVIX_TEST_FATAL_IMMEDIATE_TRIGGER",
                         root.join("fail-test-generator"),
+                    )
+                    .env(
+                        "NERVIX_TEST_NODE_FILE_FAULT_TRIGGER",
+                        root.join(NODE_FILE_FAULT_TRIGGER),
                     );
             }
             Self::RegistryViewBuildHold => {
@@ -1656,6 +1663,27 @@ impl ServerProcess {
             }
         };
         std::fs::write(self.root.path().join(file), b"")
+    }
+
+    /// Arms one injected I/O error in the server's next `operation` on a node-owned `file`, as
+    /// `resource-manifest` and `read`. The request appears whole: the server polls for its marker.
+    pub(crate) fn fail_next_node_file(&self, file: &str, operation: &str) -> io::Result<()> {
+        let pending = self
+            .root
+            .path()
+            .join(format!("{NODE_FILE_FAULT_TRIGGER}.pending"));
+        std::fs::write(&pending, format!("{file} {operation}"))?;
+        std::fs::rename(pending, self.root.path().join(NODE_FILE_FAULT_TRIGGER))
+    }
+
+    /// The directory of the server's resource store, inside its data directory.
+    pub(crate) fn resource_store_root(&self) -> PathBuf {
+        self.root.path().join("db").join("resources")
+    }
+
+    /// Whether the process is still running, observing an exit that has already happened.
+    pub(crate) fn is_running(&mut self) -> io::Result<bool> {
+        Ok(self.observe_exit()?.is_none())
     }
 
     pub(crate) async fn wait_for_exit(&mut self) -> io::Result<ExitStatus> {
