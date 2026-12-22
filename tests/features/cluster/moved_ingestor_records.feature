@@ -284,9 +284,11 @@ Feature: A planned move or change of an ingestor finishes wherever its records r
     And within "60s" Kafka consumer group "held_{{test_id}}" next offset for topic "held_in_{{test_id}}" partition 0 is "at least 3"
     And the relay subscription does not receive a payload within "3s"
 
-  # Only moved junctions write into the relays between them, so the move holds no relay and every
-  # junction keeps taking in what the one before it sends on. On node-3 the last junction holds nothing
-  # when the move begins, and its server would be done with it before the records arrive.
+  # Only moved junctions write into the relays between them, so every junction keeps taking in what the
+  # one before it sends on. On node-3 the last junction holds nothing when the move begins, and its
+  # server would be done with it before the records arrive. Rows from the second junction cross to
+  # node-3 there, so the move holds the relay between the two, and the junctions before it hand on
+  # what they hold before that relay closes.
   Scenario Outline: A moved Kafka ingestor and the three junctions behind it wait for no collect time with the last junction on <last_node> on 3 nodes
     Given Kafka is running
     And the production sticky scheduler is configured
@@ -328,7 +330,7 @@ Feature: A planned move or change of an ingestor finishes wherever its records r
       """
     Then the last command output contains
       """
-      gated relays: -
+      gated relays: <gated_relays>
       unit:
       """
     When these Kafka messages are rapidly published to topic "held_in_{{test_id}}"
@@ -363,9 +365,9 @@ Feature: A planned move or change of an ingestor finishes wherever its records r
     And the relay subscription does not receive a payload within "3s"
 
     Examples:
-      | last_node |
-      | node-1    |
-      | node-3    |
+      | last_node | gated_relays |
+      | node-1    | -            |
+      | node-3    | onward       |
 
   # The relay between them runs on node-3, so the records leave the junction during the move and come
   # back to node-1 after the emitter and the reingestor there have flushed. What those two take in
