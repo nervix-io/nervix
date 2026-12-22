@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use error_stack::Report;
-use nervix_connector::{NoIngestHeaders, RetainedIngestHeaders};
+use nervix_connector::{NoIngestHeaders, RetainedIngestHeaders, WebsocketSignalingHost};
 use nervix_jaq::StatefulJaqProgram;
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_primitives::sync::{Arc, oneshot};
@@ -34,7 +34,8 @@ fn handoff_with_cancellation(capacity: usize) {
     shuttle::future::block_on(async move {
         let mut handoff = HandshakeFrames::new(capacity);
         let headers = Arc::new(RetainedIngestHeaders::capture(&NoIngestHeaders));
-        let sink = handoff.sink(headers.clone());
+        let delivery = handoff.delivery(headers.clone());
+        let host = WebsocketSignalingHost::new(&delivery);
         let (expire, mut expired) = oneshot::channel();
         let clock = nervix_primitives::task::spawn(async move {
             expire
@@ -44,9 +45,8 @@ fn handoff_with_cancellation(capacity: usize) {
         let first = WebsocketDataFrame::Text("first".to_string());
         let second = WebsocketDataFrame::Binary(vec![0, 255]);
         let deliver = async {
-            sink.accept(first.clone()).await;
-            sink.accept(second.clone()).await;
-            Ok(())
+            host.deliver_data(first.clone(), &mut ()).await?;
+            host.deliver_data(second.clone(), &mut ()).await
         };
         let handshake = async {
             nervix_primitives::select! {
@@ -84,14 +84,15 @@ fn handoff_with_cancellation(capacity: usize) {
                     WebsocketSignalingError::Timeout { .. }
                 ));
                 assert!(
-                    sink.sender.is_closed(),
+                    delivery.sender.is_closed(),
                     "failed signaling ends its exact queue"
                 );
                 let mut handoff = HandshakeFrames::new(capacity);
-                let replacement = handoff.sink(headers.clone());
-                replacement
-                    .accept(WebsocketDataFrame::Text("replacement".to_string()))
-                    .await;
+                let replacement = handoff.delivery(headers.clone());
+                WebsocketSignalingHost::new(&replacement)
+                    .deliver_data(WebsocketDataFrame::Text("replacement".to_string()), &mut ())
+                    .await
+                    .assured("the replacement's frame is delivered");
                 let message = handoff
                     .pop_front()
                     .assured("a replacement can use the released slot");
@@ -120,7 +121,8 @@ fn shuttle_a_handshake_future_dropped_before_readiness_ends_its_exact_handoff() 
         shuttle::future::block_on(async {
             let mut handoff = HandshakeFrames::new(2);
             let headers = Arc::new(RetainedIngestHeaders::capture(&NoIngestHeaders));
-            let sink = handoff.sink(headers);
+            let delivery = handoff.delivery(headers);
+            let host = WebsocketSignalingHost::new(&delivery);
             let (cancel, mut cancelled) = oneshot::channel();
             let controller = nervix_primitives::task::spawn(async move {
                 cancel
@@ -128,8 +130,8 @@ fn shuttle_a_handshake_future_dropped_before_readiness_ends_its_exact_handoff() 
                     .assured("the cancellation observer lives until its controller joins");
             });
             let negotiating = async {
-                sink.accept(WebsocketDataFrame::Text("pending".to_string()))
-                    .await;
+                host.deliver_data(WebsocketDataFrame::Text("pending".to_string()), &mut ())
+                    .await?;
                 std::future::pending::<error_stack::Result<(), WebsocketSignalingError>>().await
             };
             {
@@ -144,7 +146,7 @@ fn shuttle_a_handshake_future_dropped_before_readiness_ends_its_exact_handoff() 
                 .await
                 .assured("a panicking controller fails its model execution");
             assert!(
-                sink.sender.is_closed(),
+                delivery.sender.is_closed(),
                 "dropping the negotiating future ends its handoff before another connection can \
                  publish"
             );

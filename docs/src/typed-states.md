@@ -361,7 +361,7 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX DEC JSONR` archive signature identifies the current Model layout. It keeps
+The consensus stored-shape marker identifies the current Model layout. It keeps
 the ordered `ON RESPONSE` arms of HTTP poll ingestors and emitters, each with its body condition and
 code program, the `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required
 `ANY` action.
@@ -401,7 +401,7 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_2466e4b4501c7f8f_` keyspaces and `ClusterState`
+Consensus's `raft_8264dd49659d4c4a_` keyspaces and `ClusterState`
 metadata encoding 109 identify its stored shapes, including the continuation secret, a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,

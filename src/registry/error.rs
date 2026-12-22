@@ -482,27 +482,14 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         client: ClientName,
     },
-    #[error("failed to open registry storage")]
-    OpenStorage,
-    #[cfg(test)]
-    #[error("failed to open database")]
-    OpenDatabase,
-    #[error("failed to open keyspace")]
-    OpenKeyspace,
-    #[error("failed to load stored models")]
-    LoadStoredModels,
-    #[error("failed to encode key")]
-    EncodeKey,
-    #[error("failed to serialize model")]
-    SerializeValue,
-    #[error("failed to write model")]
-    WriteValue,
-    #[error("failed to read model")]
-    ReadValue,
-    #[error("failed to deserialize model")]
-    DeserializeValue,
-    #[error("stored model has an invalid archive header; recreate the stored data")]
-    InvalidModelArchive,
+    /// The committed Models of a domain do not build into a graph on this node. The revision was
+    /// committed, so they passed validation before it: this is a committed revision the node cannot
+    /// use, never a local copy that is merely incomplete, since the registry keeps none.
+    #[error(
+        "the committed Models of domain '{domain}' at runtime revision {revision} do not build \
+         into a graph"
+    )]
+    CommittedDomain { domain: DomainName, revision: u64 },
     #[error("ingestor '{ingestor}' in domain '{domain}' reads payload.{field} in {site}, but {kind} ingestors {}", DeclaredIngestorPayload(*.kind))]
     UndeclaredIngestorPayload {
         domain: DomainName,
@@ -845,10 +832,6 @@ pub(crate) enum RegistryError {
         processor: ModelName,
         route: RelayName,
     },
-    #[error("failed to decode key")]
-    DecodeKey,
-    #[error("failed to persist model batch")]
-    PersistBatch,
     #[error("model '{identifier}' already exists in domain '{domain}'")]
     AlreadyExists { domain: String, identifier: String },
     #[error("domain '{domain}' changed after the mutation batch was planned")]
@@ -857,21 +840,6 @@ pub(crate) enum RegistryError {
     InvalidTransactionPlan { domain: String },
     #[error("model '{identifier}' does not exist in domain '{domain}'")]
     NotFound { domain: String, identifier: String },
-    /// Stored bytes that decode to a model of a kind other than the one their key names.
-    ///
-    /// The registry writes every model under the key the model itself reports, so this is corrupt
-    /// storage rather than configuration a domain can hold. It is reported instead of read so the
-    /// stored shape is recreated rather than reinterpreted.
-    #[error(
-        "model '{identifier}' in domain '{domain}' is stored under kind {expected_kind} but \
-         decodes as {stored_kind}"
-    )]
-    StoredModelKindMismatch {
-        domain: String,
-        identifier: String,
-        expected_kind: &'static str,
-        stored_kind: &'static str,
-    },
     #[error(
         "model '{identifier}' in domain '{domain}' requires missing {expected_kind} '{reference}'"
     )]
@@ -1154,7 +1122,6 @@ impl RegistryError {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use nervix_models::{
         AlterDeduplicator, AlterDeduplicatorError, AlterDeduplicatorOperation, AlterPlacement,
@@ -1167,9 +1134,7 @@ mod tests {
     use super::*;
     use crate::registry::{
         Registry, RegistryMutation,
-        test_fixtures::{
-            avro_wire_schema_with_type, full_graph_batch, named, placement, temp_db_path,
-        },
+        test_fixtures::{avro_wire_schema_with_type, full_graph_batch, named, placement},
     };
 
     /// Asserts that `error` refuses model `identifier` with the vocabulary's own message.
@@ -1193,8 +1158,7 @@ mod tests {
 
     #[test]
     fn a_refused_model_keeps_the_vocabulary_rejection_beneath_the_refusal() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let mut models = full_graph_batch();
         models.push(Model::WireCborSchema(CreateWireSchema {
@@ -1337,7 +1301,5 @@ mod tests {
             error.downcast_ref::<AlterPlacementError>(),
             Some(&AlterPlacementError::EmptyFrom)
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 }

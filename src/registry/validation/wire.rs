@@ -834,7 +834,6 @@ fn ty_is_integer(ty: &ParseAsType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
@@ -845,13 +844,12 @@ mod tests {
 
     use super::*;
     use crate::registry::{
-        storage::Registry,
         test_fixtures::{
             avro_codec, avro_wire_schema_with_type, client_model, codec, emitter, ingestor,
             jaq_native_codec, json_wire_schema_with_type, named, protobuf_codec, relay,
-            rfc3339_json_codec_for_field, schema, syslog_client, syslog_codec, temp_db_path,
-            wire_schema,
+            rfc3339_json_codec_for_field, schema, syslog_client, syslog_codec, wire_schema,
         },
+        view::Registry,
     };
     #[derive(Debug)]
     enum CodecTypeCase {
@@ -1047,8 +1045,7 @@ mod tests {
 
     #[test]
     fn ingestor_rejects_codec_without_decode_capability() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let error = registry
@@ -1071,14 +1068,11 @@ mod tests {
             ),
             "unexpected error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn emitter_rejects_codec_without_encode_capability() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let error = registry
@@ -1101,14 +1095,11 @@ mod tests {
             ),
             "unexpected error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_incompatible_codec_schema() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -1135,14 +1126,11 @@ mod tests {
             err.current_context(),
             RegistryError::IncompatibleSchema { .. }
         ));
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn syslog_codec_accepts_an_exact_subset_of_its_field_contract() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1177,8 +1165,6 @@ mod tests {
                 ],
             )
             .expect("an exact SYSLOG field subset should be accepted");
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
@@ -1212,8 +1198,7 @@ mod tests {
                 "SYSLOG schema field 'payload' is outside the fixed field contract",
             ),
         ] {
-            let path = temp_db_path();
-            let registry = Registry::open(&path).expect("registry should open");
+            let registry = Registry::new();
             let domain = DomainName::parse("default").expect("valid domain");
             let error = registry
                 .apply_batch(
@@ -1232,14 +1217,12 @@ mod tests {
                 format!("{error:#}").contains(expected_reason),
                 "unexpected error: {error:#}"
             );
-            let _ = fs::remove_dir_all(path);
         }
     }
 
     #[test]
     fn syslog_emitter_requires_priority_and_message_fields() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let Model::Emitter(mut emitter) = emitter("emit", "events", "syslog_codec", "syslog_out")
         else {
@@ -1287,8 +1270,6 @@ mod tests {
             rendered.contains("missing required fields facility, severity"),
             "{rendered}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     /// One wire field type of any declared format.
@@ -2107,8 +2088,7 @@ mod tests {
         #[case] expected: CodecTypeExpectation,
     ) {
         let case = format!("{codec_type:?}");
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let result = registry.apply_batch(&domain, codec_type.models());
 
@@ -2134,14 +2114,11 @@ mod tests {
                 );
             }
         }
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_wire_and_internal_optionality_mismatch() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -2177,14 +2154,11 @@ mod tests {
             format!("{err:#}").contains("optionality mismatch"),
             "unexpected error: {err:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn ingestor_rejects_protobuf_codec_without_decode_capability() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let error = registry
@@ -2207,14 +2181,11 @@ mod tests {
             ),
             "unexpected error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn emitter_rejects_protobuf_codec_without_encode_capability() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let error = registry
@@ -2237,8 +2208,6 @@ mod tests {
             ),
             "unexpected error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     /// Every codec the schemaful codec properties generate is one this validation accepts, so the
