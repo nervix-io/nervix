@@ -376,22 +376,29 @@ paused. Once the disk is fast again, a rehearsal fits, and the next try publishe
 partitions.
 
 At most two tries therefore pause the readers for the same inputs, however long the failure lasts.
-Each failed try is reported once, as `partition topology could not be published for domain '…'` with
-its cause, and the leader's log names what the next try waits for. After the second one the new
-transport partitions stay unread until something the publication depends on changes. An operator who
-has repaired the cause can start the next try by setting another `ENTITY_GATE_DEADLINE`.
+A try ends with the leadership of the node that makes it, and the next leader starts with a first
+try of its own. Each failed try is reported once, as `partition topology could not be published for
+domain '…'` with its cause, and the leader's log names what the next try waits for. After the second
+one the new transport partitions stay unread until something the publication depends on changes. An
+operator who has repaired the cause can start the next try by setting another
+`ENTITY_GATE_DEADLINE`.
 
 A rehearsal tests what can be tested without pausing a reader:
 
 - It does not measure the network between the nodes, the closing of the gates, or the disk of a node
   that takes units over and owns none of them today. If one of these is the slow part, a rehearsal
   can fit too early, and the leader stops after the second failed try.
+- It follows the records an ingestor read by their acknowledgements. Records read in `MODE NO ACK`
+  have none, so it follows them through the relays, buffers and emitters that hold them, and it can
+  miss a batch that a graph node has already taken from its relay.
 - A copy that fails instead of being slow, such as one from a disk that refuses reads, ends its part
   at once. The next try then fails for the same cause and reports it.
 - While a rehearsal runs, the graph nodes it asks deliver the rows they buffer early, for at most
   one deadline in each round, and each round reads the saved state again.
 - A node whose health probes keep failing and recovering changes an input each time, and each change
   allows a try.
+- A node that stopped answering counts as available until `NODE_UNAVAILABILITY_TIMEOUT` has passed
+  and its loss is recorded. A try that needs it before then pauses the readers and fails.
 
 ## Instances
 

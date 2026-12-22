@@ -1699,6 +1699,14 @@ selections = ["deloxide", "deloxide-order", "deloxide-stress"]
 test = "runtime::processor_template::branch_lane_channel_tests::deloxide_branch_lane_channel_retirement"
 
 [[workload]]
+coverage = "The two locks of the wait for an ingestor's older acknowledgement roots, taken by tasks on several threads that begin, park and finish roots while waits open and close beside them. The waits themselves are async and stay outside the detector."
+id = "owner.older-acknowledgement-roots"
+invariant = "One fresh diagnostic process begins, parks and finishes roots on several threads beside waits that open and close. Every wait ends, no root is left on a count, and the workload records no finding."
+invocation = "owner-tests"
+selections = ["deloxide", "deloxide-order", "deloxide-stress"]
+test = "runtime_ack::older_roots::tests::deloxide_older_roots_beside_new_ones"
+
+[[workload]]
 coverage = "Every tracked lock of in-process nodes, their clients and the scenario process while a workload runs and is altered."
 examples = 2
 feature = "tests/features/cluster/deadlock_diagnostics.feature"
@@ -5980,6 +5988,7 @@ workloads = [
 [[owner]]
 path = "src/runtime_ack/older_roots.rs"
 workloads = [
+  "owner.older-acknowledgement-roots",
   "scenario.topology-publication-rehearsal",
   "stress.topology-publication-rehearsal",
 ]

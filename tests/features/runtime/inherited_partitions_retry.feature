@@ -5,6 +5,8 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
   # while something keeps the leader from publishing the grown layout. A try pauses every reader of
   # both topics, so the leader may try again only when a try could end differently. It is held while
   # both topics grow, because it stops the readers when it sees only one of them grown.
+  # Each step that waits for a failed try names the cause its scenario forces: the first publication
+  # of a domain can also fail once, harmlessly, while the domain itself is still starting.
 
   # Every checkpoint read of a handoff takes 2 s, so regrouping the readers from 12 units into 16
   # needs more than the 10 s entity gate deadline. The first try pauses the readers and fails. From
@@ -83,6 +85,10 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
     And the leader observes the topics of domain "{{domain}}"
     Then within "60s" the active session observes a server error containing
       """
+      timed out capturing ingestor
+      """
+    And the last server error contains
+      """
       partition topology could not be published for domain '{{domain}}'
       """
     And each node's ingestor quiesce cycles in domain "{{domain}}" are saved as "after_first_try"
@@ -156,6 +162,149 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
       | cluster_size | replicas |
       | 3            | 1        |
 
+  # The leadership moves while the leader has paused the readers and their state is still being
+  # copied. That try ends with its leader and the readers go on. The next leader makes a try of its
+  # own, which is too slow as well, and from then on it waits like any other leader. It is held
+  # before that try, so that the readers are seen running and a session listens to it.
+  Scenario: The next leader pauses the readers once for a publication its predecessor could not finish
+    Given Kafka is running
+    And runtime replication is configured with replica count 1 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And entity gate deadline is configured as "20s"
+    And a 3 node nervix cluster is started
+    And Kafka topic "next_first_{{test_id}}" exists with 12 partitions
+    And Kafka topic "next_second_{{test_id}}" exists with 12 partitions
+    And Kafka topic "next_output_{{test_id}}" exists with 16 partitions
+    And Kafka topic "next_output_{{test_id}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      BEGIN;
+      CREATE SCHEMA event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR first_reader
+        FROM broker TOPIC 'next_first_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC INGESTOR second_reader
+        FROM broker TOPIC 'next_second_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER next_writer FROM events INSTANCES PER PARTITION
+        TO broker TOPIC 'next_output_{{test_id}}'
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ENCODE USING event_codec PARTITION FROM BRANCH INHERIT ALL
+        FLUSH IMMEDIATE;
+      COMMIT;
+      START;
+      """
+    Then within "60s" every instance of ingestor "first_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of ingestor "second_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of emitter "next_writer" reports running on its scheduled owner
+    And the current leader node is saved as placeholder "first_leader"
+    And a node other than placeholder "first_leader" is saved as placeholder "next_leader"
+    When Kafka message is published to topic "next_first_{{test_id}}" partition 7
+      """
+      {"tenant":"alpha","seq":1}
+      """
+    And Kafka message is published to topic "next_first_{{test_id}}" partition 7
+      """
+      {"tenant":"beta","seq":1}
+      """
+    And Kafka message is published to topic "next_second_{{test_id}}" partition 2
+      """
+      {"tenant":"gamma","seq":1}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"alpha","seq":1} | none       | 7         |
+      | {"tenant":"beta","seq":1}  | none       | 7         |
+      | {"tenant":"gamma","seq":1} | none       | 2         |
+    Given every ownership handoff checkpoint read in domain "{{domain}}" takes "2s"
+    When the leader is held before it next observes the topics of domain "{{domain}}"
+    And Kafka topic "next_first_{{test_id}}" partition count is changed to 16
+    And Kafka topic "next_second_{{test_id}}" partition count is changed to 16
+    And the leader observes the topics of domain "{{domain}}"
+    Then within "30s" node "{{first_leader}}" observability metric "nervix_ingestor_suspends_total" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      cause="quiesce"
+      """
+    Given the leader holds the partition topology it observes for domain "{{domain}}"
+    When leadership is transferred to node "{{next_leader}}"
+    Then the leader holds the partition topology it observed for domain "{{domain}}"
+    When Kafka message is published to topic "next_first_{{test_id}}" partition 7
+      """
+      {"tenant":"alpha","seq":2}
+      """
+    And Kafka message is published to topic "next_first_{{test_id}}" partition 7
+      """
+      {"tenant":"beta","seq":2}
+      """
+    And Kafka message is published to topic "next_second_{{test_id}}" partition 2
+      """
+      {"tenant":"gamma","seq":2}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"alpha","seq":2} | none       | 7         |
+      | {"tenant":"beta","seq":2}  | none       | 7         |
+      | {"tenant":"gamma","seq":2} | none       | 2         |
+    When these Plexus commands are executed on the leader node
+      """
+      DESCRIBE DOMAIN;
+      """
+    And the leader publishes the partition topology it observed for domain "{{domain}}"
+    Then within "60s" the active session observes a server error containing
+      """
+      timed out capturing ingestor
+      """
+    And each node's ingestor quiesce cycles in domain "{{domain}}" are saved as "after_the_next_leader"
+    When Kafka message is published to topic "next_first_{{test_id}}" partition 7
+      """
+      {"tenant":"alpha","seq":3}
+      """
+    And Kafka message is published to topic "next_second_{{test_id}}" partition 14
+      """
+      {"tenant":"epsilon","seq":1}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                    | key base64 | partition |
+      | {"tenant":"alpha","seq":3} | none       | 7         |
+    And for "30s" no node adds an ingestor quiesce cycle in domain "{{domain}}" to those saved as "after_the_next_leader"
+    When every ownership handoff checkpoint read in domain "{{domain}}" takes "0ms"
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{next_leader}}" contains
+      """
+      partitions: 16
+      external partitions: 16
+      partition epoch: 2
+      """
+    And within "60s" every instance of ingestor "first_reader" reports running and ready on its scheduled owner
+    And within "60s" every instance of ingestor "second_reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "next_first_{{test_id}}" partition 7
+      """
+      {"tenant":"beta","seq":3}
+      """
+    Then within "30s" the observed broker receives exactly these partitioned messages
+      | payload                      | key base64 | partition |
+      | {"tenant":"beta","seq":3}    | none       | 7         |
+      | {"tenant":"epsilon","seq":1} | none       | 14        |
+    And the observed broker does not receive a payload within "500ms"
+
   # The destination takes nothing, so what the emitter holds never leaves it and no gate can drain
   # within the 10 s entity gate deadline. The leader tries again once the destination has taken what
   # the emitter held.
@@ -225,7 +374,7 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
     And the leader observes the topics of domain "{{domain}}"
     Then within "60s" the active session observes a server error containing
       """
-      partition topology could not be published for domain '{{domain}}'
+      partition topology could not be published for domain '{{domain}}': timed out draining domain '{{domain}}' for partition count change
       """
     And each node's ingestor quiesce cycles in domain "{{domain}}" are saved as "after_first_try"
     When Kafka message is published to topic "held_first_{{test_id}}" partition 7
@@ -335,11 +484,11 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
     And the leader observes the topics of domain "{{domain}}"
     Then within "60s" the active session observes a server error containing
       """
-      partition topology could not be published for domain '{{domain}}'
+      partition topology could not be published for domain '{{domain}}': raft write failed
       """
     And within "60s" the active session observes a server error containing
       """
-      partition topology could not be published for domain '{{domain}}'
+      partition topology could not be published for domain '{{domain}}': raft write failed
       """
     And each node's ingestor quiesce cycles in domain "{{domain}}" are saved as "after_second_try"
     When Kafka message is published to topic "refused_first_{{test_id}}" partition 7
@@ -459,7 +608,7 @@ Feature: Readers keep running while the cluster cannot publish their grown parti
     And the leader observes the topics of domain "{{domain}}"
     Then within "60s" the active session observes a server error containing
       """
-      partition topology could not be published for domain '{{domain}}'
+      partition topology could not be published for domain '{{domain}}': node '{{away}}' hands state over or takes it over in the new layout and is unavailable
       """
     And for "30s" no node adds an ingestor quiesce cycle in domain "{{domain}}" to those saved as "before_any_try"
     When Kafka message is published to topic "away_first_{{test_id}}" partition 7

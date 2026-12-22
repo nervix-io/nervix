@@ -135,26 +135,30 @@ fn shuttle_the_wait_outlasts_every_planned_move_and_what_it_paused() {
     });
 }
 
-/// The emitter's destination comes back at any moment around the flush the wait asked for. The wait
-/// reads the retry only after that flush, so it ends once the retry is over, and never before.
+/// The flush the wait asks an emitter for finds its destination down, so the emitter records a retry
+/// and finishes the flush with its message still in hand. The destination comes back at any moment
+/// after that. The wait reads the retry only once the flush is finished, so it ends once the retry
+/// is over, and never before.
 #[test]
 fn shuttle_a_failed_publish_holds_the_wait_up_from_the_flush_to_the_end_of_the_retry() {
     explore(|| {
         shuttle::future::block_on(async {
             let mut node = RunningNode::new();
-            let (collecting, mut flushes) = node.junction("collecting");
-            let (out, _messages) = node.failing_emitter("out", 1);
-            node.ask(&collecting);
+            let (out, _messages) = node.emitter("out", 1);
+            let mut flushes = node.flushes_of(&out);
             node.ask(&out);
             let held = Held::of(2);
+            let failed_publish = node.failed_publish("out");
             let status = node.runtime.emitter_status(&node.unit(&out));
-            let recovering = held.release(move || status.clear());
-            let flushing = {
+            let publishing = {
                 let held = held.clone();
                 spawn(async move {
                     let flush = flushes.changed().await.assured(FLUSHES_OPEN);
+                    failed_publish();
                     let finished = held.release(move || assert!(flush.complete()));
                     finished.await.assured(JOINED);
+                    let recovered = held.release(move || status.clear());
+                    recovered.await.assured(JOINED);
                     // A participant that ends counts as flushed, so it stays until the check ends.
                     flushes
                 })
@@ -163,8 +167,7 @@ fn shuttle_a_failed_publish_holds_the_wait_up_from_the_flush_to_the_end_of_the_r
             node.finish().await;
             held.assert_none_is_left();
 
-            recovering.await.assured(JOINED);
-            let mut flushes = flushing.await.assured(JOINED);
+            let mut flushes = publishing.await.assured(JOINED);
             assert!(
                 flushes.pending_completion().assured(FLUSHES_OPEN).is_none(),
                 "one wait asks each unit for one flush"

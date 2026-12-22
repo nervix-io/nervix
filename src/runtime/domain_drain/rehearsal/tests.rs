@@ -62,13 +62,47 @@ impl RunningNode {
         (node, fanout)
     }
 
-    pub(super) fn junction(&self, name: &str) -> (NodeRef, DomainForceFlushParticipant) {
+    fn junction(&self, name: &str) -> (NodeRef, DomainForceFlushParticipant) {
         let node = NodeRef::new(ModelKind::Junction, named::<ModelName>(name));
+        let flushes = self.flushes_of(&node);
+        (node, flushes)
+    }
+
+    /// The flushes the task that runs `node` is asked for.
+    pub(super) fn flushes_of(&self, node: &NodeRef) -> DomainForceFlushParticipant {
         let counters = self
             .runtime
             .node_quiesce_counters(&self.domain, node.clone());
-        let flushes = self.runtime.force_flush_participant(&self.domain, counters);
-        (node, flushes)
+        self.runtime.force_flush_participant(&self.domain, counters)
+    }
+
+    /// An emitter that holds `held` messages and has not failed to publish any.
+    pub(super) fn emitter(&self, name: &str, held: usize) -> (NodeRef, Arc<EmitterHeldMessages>) {
+        let node = NodeRef::new(ModelKind::Emitter, named::<ModelName>(name));
+        let messages = Arc::new(EmitterHeldMessages::counting(held, held));
+        let unit = self.unit(&node);
+        self.runtime
+            .inner
+            .emitter_buffers
+            .insert(unit.clone(), messages.clone());
+        self.runtime.emitter_status(&unit);
+        (node, messages)
+    }
+
+    /// Has the emitter `name` find its destination down, once the answer is called: it keeps its
+    /// messages and waits to publish them again.
+    pub(super) fn failed_publish(&self, name: &str) -> impl FnOnce() + Send + use<> {
+        let runtime = self.runtime.clone();
+        let domain = self.domain.clone();
+        let emitter = named::<EmitterName>(name);
+        move || {
+            runtime.record_emitter_transient_error_with_backoff(
+                &domain,
+                &emitter,
+                "the destination is down",
+                Duration::from_secs(60),
+            );
+        }
     }
 
     /// An emitter that holds `held` messages and waits to try a failed publish again.
@@ -77,19 +111,9 @@ impl RunningNode {
         name: &str,
         held: usize,
     ) -> (NodeRef, Arc<EmitterHeldMessages>) {
-        let node = NodeRef::new(ModelKind::Emitter, named::<ModelName>(name));
-        let messages = Arc::new(EmitterHeldMessages::counting(held, held));
-        self.runtime
-            .inner
-            .emitter_buffers
-            .insert(self.unit(&node), messages.clone());
-        self.runtime.record_emitter_transient_error_with_backoff(
-            &self.domain,
-            &named::<EmitterName>(name),
-            "the destination is down",
-            Duration::from_secs(60),
-        );
-        (node, messages)
+        let failing = self.emitter(name, held);
+        self.failed_publish(name)();
+        failing
     }
 
     /// Holds the unit of `node` as a planned move does once it drained, until the answer is called.
@@ -185,14 +209,27 @@ async fn a_unit_that_is_still_flushing_holds_the_wait_up() {
     wait.await;
 }
 
-/// The flush the wait asked for finds the destination down, so it ends without publishing.
+/// An emitter whose destination is down finishes the flush without publishing. Only the retry it
+/// recorded meanwhile tells that it still holds its messages.
 #[nervix_primitives::test]
-async fn an_emitter_holds_the_wait_up_until_its_destination_takes_what_it_holds() {
+async fn an_emitter_whose_flush_fails_holds_the_wait_up_until_its_destination_is_back() {
     let mut node = RunningNode::new();
-    let (out, _messages) = node.failing_emitter("out", 2);
+    let (out, _messages) = node.emitter("out", 2);
+    let mut flushes = node.flushes_of(&out);
     node.ask(&out);
     let mut wait = std::pin::pin!(node.finish());
     assert!(futures_util::poll!(wait.as_mut()).is_pending());
+
+    let flush = flushes
+        .pending_completion()
+        .assured(FLUSHES_OPEN)
+        .assured("the wait asks the emitter for a flush");
+    node.failed_publish("out")();
+    assert!(flush.complete());
+    assert!(
+        futures_util::poll!(wait.as_mut()).is_pending(),
+        "the emitter still holds what its destination did not take"
+    );
 
     node.runtime.emitter_status(&node.unit(&out)).clear();
     wait.await;

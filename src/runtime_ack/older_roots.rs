@@ -185,8 +185,12 @@ impl JoinedRoots {
         self.wake_a_newer_wait(release);
     }
 
-    pub(super) fn tracker(&self) -> &AckRootTracker {
-        &self.tracker
+    pub(super) fn begin_confirming(&self) {
+        self.tracker.begin_confirming();
+    }
+
+    pub(super) fn end_confirming(&self) {
+        self.tracker.end_confirming();
     }
 
     fn wake_a_newer_wait(&self, release: JoinedRelease) {

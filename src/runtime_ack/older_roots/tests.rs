@@ -1,5 +1,6 @@
 //! The wait for an ingestor's older roots, while the ingestor keeps beginning new ones.
 
+use meticulous::ResultExt as _;
 use nervix_primitives::sync::Arc;
 
 use super::{super::RootCounts, *};
@@ -216,6 +217,54 @@ async fn a_root_dropped_unanswered_leaves_the_wait_it_joined() {
     drop(older);
     wait.await;
     ingestor.assert_counts(0, 0);
+}
+
+/// Tasks on two threads keep beginning, parking and finishing roots while waits open and close beside
+/// them. Every wait ends, and in the end no root counts anywhere.
+#[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waits_open_and_close_beside_tasks_that_keep_beginning_roots() {
+    const INGESTING_TASKS: usize = 4;
+    const ROOTS_OF_A_TASK: usize = 500;
+
+    let ingestor = Arc::new(Ingestor::new());
+    let mut ingesting = Vec::with_capacity(INGESTING_TASKS);
+    for _ in 0..INGESTING_TASKS {
+        let ingestor = ingestor.clone();
+        ingesting.push(nervix_primitives::task::spawn(async move {
+            for _ in 0..ROOTS_OF_A_TASK {
+                nervix_primitives::task::consume_budget().await;
+                let (root, completion) = ingestor.begin();
+                let parked = AckParkGuard::new([&root]);
+                nervix_primitives::task::yield_now().await;
+                drop(parked);
+                root.ack_success();
+                assert_eq!(completion.wait().await, AckOutcome::Ack);
+            }
+        }));
+    }
+    while ingesting.iter().any(|task| !task.is_finished()) {
+        nervix_primitives::task::consume_budget().await;
+        finished(&ingestor.roots, ParkedRoots::Awaited).await;
+        finished(&ingestor.roots, ParkedRoots::LeftParked).await;
+    }
+    for task in ingesting {
+        task.await.assured("every root of the task is acknowledged");
+    }
+
+    ingestor.assert_no_wait_is_open();
+    ingestor.assert_counts(0, 0);
+}
+
+/// One fresh diagnostic process installs its detector before any tracked lock exists, then has
+/// several threads meet at the locks of the wait.
+#[cfg(feature = "deloxide")]
+#[test]
+fn deloxide_older_roots_beside_new_ones() {
+    let directory = std::env::var_os("NERVIX_DEADLOCK_EVIDENCE_DIRECTORY")
+        .map(nervix_deadlock::EvidenceDirectory::new);
+    nervix_deadlock::DiagnosticRun::start(directory)
+        .assured("the older roots diagnostic process starts its detector once");
+    waits_open_and_close_beside_tasks_that_keep_beginning_roots();
 }
 
 #[test]

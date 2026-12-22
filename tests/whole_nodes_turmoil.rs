@@ -5124,8 +5124,8 @@ async fn expect_no_publication(client: &Client, window: Duration, during: &str) 
 /// than it takes to lose it, so the question ends with its link and no input of the publication
 /// changes. The leader makes no other try until the node, reachable again, has answered the question
 /// asked anew. That try fails too, and then nothing but a changed input allows another: the leader
-/// stays quiet although commits would succeed again, until the node restarts. Its new run allows
-/// the try that publishes.
+/// stays quiet although commits would succeed again, until the node restarts. With the node's new run
+/// the leader tries again and publishes.
 async fn publication_rehearsal_plan(
     trace: SemanticTrace,
     faults: mpsc::Sender<FaultRequest>,
@@ -5213,17 +5213,21 @@ async fn publication_rehearsal_plan(
     .await?;
     request(&faults, Fault::Crash(held)).await?;
     request(&faults, Fault::Restart(held)).await?;
-    let third = timeout(READY, next_publication_news(&session))
+    // A try can meet the node while it still joins. That try fails, and a later one publishes.
+    let published = async {
+        loop {
+            consume_budget().await;
+            if next_publication_news(&session).await? == PublicationNews::Published {
+                return io::Result::Ok(());
+            }
+        }
+    };
+    timeout(READY, published)
         .await
-        .map_err(|_| io::Error::other("a node's new run allowed no further try"))??;
-    assert_eq!(
-        third,
-        PublicationNews::Published,
-        "nothing stands against the topology any more"
-    );
+        .map_err(|_| io::Error::other("the node's new run never let the topology through"))??;
     trace.record(
         "observer",
-        format!("the restart of {held} allowed the try that published the topology"),
+        format!("the restart of {held} let the topology be published"),
     );
     Ok(())
 }

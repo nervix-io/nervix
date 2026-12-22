@@ -69,7 +69,8 @@ fn shuttle_the_wait_ends_with_the_last_older_root_while_newer_ones_begin() {
 }
 
 /// A root that joined a wait which ended meanwhile is an older one for the next wait, and wakes it
-/// as it leaves, wherever its beginning and its end fall against the change of waits.
+/// as it leaves, wherever its beginning and its end fall against the change of waits. It leaves
+/// after the root that joined none, whose own end would wake that wait too.
 #[test]
 fn shuttle_a_root_of_an_ended_wait_wakes_the_next_one() {
     explore(|| {
@@ -91,8 +92,8 @@ fn shuttle_a_root_of_an_ended_wait_wakes_the_next_one() {
                 spawn(async move {
                     let (joined, _joined_completion) = ingestor.begin();
                     nervix_primitives::task::yield_now().await;
-                    joined.ack_success();
                     older.ack_success();
+                    joined.ack_success();
                 })
             };
 

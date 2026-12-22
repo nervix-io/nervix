@@ -138,12 +138,25 @@ pub struct AckRootTracker {
 }
 
 /// Where one root counts from its beginning until it is released.
+///
+/// Every record begins a root, so a root holds its trackers in place, with no allocation for them.
 #[derive(Debug, Clone)]
-pub(crate) struct RootCounts {
-    /// The trackers that count it directly.
-    trackers: Vec<Arc<AckRootTracker>>,
-    /// The wait for older roots that was open as it began, which counts it on that wait's tracker.
-    joined: Option<Arc<JoinedRoots>>,
+pub(crate) enum RootCounts {
+    /// Nothing but the root's completion waits for it.
+    Untracked,
+    /// A root that begins inside the graph.
+    Domain(Arc<AckRootTracker>),
+    /// The root of a record an ingestor read.
+    Ingestor {
+        domain: Arc<AckRootTracker>,
+        ingestor: Arc<AckRootTracker>,
+    },
+    /// The root of a record an ingestor read while a wait for its older roots was open. That wait
+    /// counts the root on the ingestor's tracker.
+    Joined {
+        domain: Arc<AckRootTracker>,
+        ingestor: Arc<JoinedRoots>,
+    },
 }
 
 /// Parks the acknowledgement shares of some sets for as long as it lives.
@@ -439,6 +452,35 @@ impl AckRootTracker {
         self.older_roots.clone()
     }
 
+    /// Counts a root that begins, with its own share active.
+    fn begin(&self) {
+        self.outstanding.add(1);
+        self.ownership_handoff_outstanding.add(1);
+    }
+
+    /// Counts a root whose shares were all parked and that holds an active one again.
+    fn activate(&self) {
+        self.ownership_handoff_outstanding.add(1);
+    }
+
+    /// Stops counting a root that holds no active share any more.
+    fn idle(&self) {
+        self.release_from(&self.ownership_handoff_outstanding);
+    }
+
+    /// Stops counting a root that finished.
+    fn finish(&self) {
+        self.release_from(&self.outstanding);
+    }
+
+    fn begin_confirming(&self) {
+        self.confirming.add(1);
+    }
+
+    fn end_confirming(&self) {
+        self.confirming.subtract(1);
+    }
+
     /// Takes one root off `count`, one of this tracker's, and wakes the drains that observe it and
     /// the wait for older roots.
     fn release_from(&self, count: &DrainCount) {
@@ -450,14 +492,6 @@ impl AckRootTracker {
 }
 
 impl RootCounts {
-    /// Counts of a root on each of `trackers`.
-    pub(crate) fn on(trackers: Vec<Arc<AckRootTracker>>) -> Self {
-        Self {
-            trackers,
-            joined: None,
-        }
-    }
-
     /// Where a root that begins now in an ingestor counts: on `domain`, and on `ingestor`, through
     /// the wait for the ingestor's older roots while one is open in `waits`, where those waits
     /// register.
@@ -466,79 +500,65 @@ impl RootCounts {
         ingestor: &Arc<AckRootTracker>,
         waits: &OlderRootsWaits,
     ) -> Self {
+        let domain = domain.clone();
         match waits.joining() {
-            None => Self::on(vec![domain.clone(), ingestor.clone()]),
-            Some(joined) => Self {
-                trackers: vec![domain.clone()],
-                joined: Some(joined),
+            None => Self::Ingestor {
+                domain,
+                ingestor: ingestor.clone(),
             },
+            Some(ingestor) => Self::Joined { domain, ingestor },
         }
     }
 
-    fn untracked() -> Self {
-        Self::on(Vec::new())
-    }
-
     fn is_tracked(&self) -> bool {
-        !self.trackers.is_empty() || self.joined.is_some()
+        !matches!(self, Self::Untracked)
     }
 
     /// Counts the root as it begins, with its own share active.
     fn begin(&self) {
-        for tracker in &self.trackers {
-            tracker.outstanding.add(1);
-            tracker.ownership_handoff_outstanding.add(1);
-        }
-        if let Some(joined) = &self.joined {
-            joined.begin();
-        }
+        self.count(AckRootTracker::begin, JoinedRoots::begin);
     }
 
     /// Counts the root among those an ownership handoff waits for.
     fn activate(&self) {
-        for tracker in &self.trackers {
-            tracker.ownership_handoff_outstanding.add(1);
-        }
-        if let Some(joined) = &self.joined {
-            joined.activate();
-        }
+        self.count(AckRootTracker::activate, JoinedRoots::activate);
     }
 
     /// Takes the root from those an ownership handoff waits for.
     fn idle(&self) {
-        for tracker in &self.trackers {
-            tracker.release_from(&tracker.ownership_handoff_outstanding);
-        }
-        if let Some(joined) = &self.joined {
-            joined.idle();
-        }
+        self.count(AckRootTracker::idle, JoinedRoots::idle);
     }
 
     /// Stops counting the root as outstanding.
     fn finish(&self) {
-        for tracker in &self.trackers {
-            tracker.release_from(&tracker.outstanding);
-        }
-        if let Some(joined) = &self.joined {
-            joined.finish();
-        }
+        self.count(AckRootTracker::finish, JoinedRoots::finish);
     }
 
     fn begin_confirming(&self) {
-        for tracker in &self.trackers {
-            tracker.confirming.add(1);
-        }
-        if let Some(joined) = &self.joined {
-            joined.tracker().confirming.add(1);
-        }
+        self.count(
+            AckRootTracker::begin_confirming,
+            JoinedRoots::begin_confirming,
+        );
     }
 
     fn end_confirming(&self) {
-        for tracker in &self.trackers {
-            tracker.confirming.subtract(1);
-        }
-        if let Some(joined) = &self.joined {
-            joined.tracker().confirming.subtract(1);
+        self.count(AckRootTracker::end_confirming, JoinedRoots::end_confirming);
+    }
+
+    /// Counts one step of the root everywhere it counts: `directly` on a tracker that holds it by
+    /// itself, and `joined` where a wait for older roots counts it.
+    fn count(&self, directly: impl Fn(&AckRootTracker), joined: impl Fn(&JoinedRoots)) {
+        match self {
+            Self::Untracked => {}
+            Self::Domain(domain) => directly(domain),
+            Self::Ingestor { domain, ingestor } => {
+                directly(domain);
+                directly(ingestor);
+            }
+            Self::Joined { domain, ingestor } => {
+                directly(domain);
+                joined(ingestor);
+            }
         }
     }
 }
@@ -610,11 +630,11 @@ impl AckCompletion {
 
 impl AckHandle {
     pub fn root() -> (Self, AckCompletion) {
-        Self::new_root(RootCounts::untracked(), TrackerRelease::AtResolution)
+        Self::new_root(RootCounts::Untracked, TrackerRelease::AtResolution)
     }
 
     fn tracked_root(tracker: Arc<AckRootTracker>) -> (Self, AckCompletion) {
-        Self::tracked_on(RootCounts::on(vec![tracker]), TrackerRelease::AtResolution)
+        Self::tracked_on(RootCounts::Domain(tracker), TrackerRelease::AtResolution)
     }
 
     fn tracked_on(counts: RootCounts, release: TrackerRelease) -> (Self, AckCompletion) {
@@ -1151,8 +1171,10 @@ mod tests {
     async fn tracked_root_updates_domain_and_ingestor_counters_together() {
         let domain = Arc::new(AckRootTracker::default());
         let ingestor = Arc::new(AckRootTracker::default());
-        let (acks, completion) =
-            AckSet::tracked_roots(RootCounts::on(vec![domain.clone(), ingestor.clone()]));
+        let (acks, completion) = AckSet::tracked_roots(RootCounts::Ingestor {
+            domain: domain.clone(),
+            ingestor: ingestor.clone(),
+        });
         let attached = acks.attached();
 
         assert_eq!(domain.outstanding(), 1);
@@ -1196,8 +1218,10 @@ mod tests {
     async fn a_confirmed_root_stays_counted_after_it_resolves_until_its_completion_drops() {
         let domain = Arc::new(AckRootTracker::default());
         let ingestor = Arc::new(AckRootTracker::default());
-        let (acks, mut completion) =
-            AckSet::confirmed_roots(RootCounts::on(vec![domain.clone(), ingestor.clone()]));
+        let (acks, mut completion) = AckSet::confirmed_roots(RootCounts::Ingestor {
+            domain: domain.clone(),
+            ingestor: ingestor.clone(),
+        });
         let attached = acks.attached();
 
         for tracker in [&domain, &ingestor] {
@@ -1237,7 +1261,7 @@ mod tests {
     #[test]
     fn a_confirmed_root_whose_completion_dropped_first_releases_as_it_resolves() {
         let tracker = Arc::new(AckRootTracker::default());
-        let (acks, completion) = AckSet::confirmed_roots(RootCounts::on(vec![tracker.clone()]));
+        let (acks, completion) = AckSet::confirmed_roots(RootCounts::Domain(tracker.clone()));
 
         drop(completion);
         assert_eq!(tracker.outstanding(), 1);
@@ -1252,7 +1276,7 @@ mod tests {
     async fn a_confirmed_root_resolved_while_parked_holds_no_ownership_handoff() {
         let tracker = Arc::new(AckRootTracker::default());
         let (waiting, mut completion) =
-            AckSet::confirmed_roots(RootCounts::on(vec![tracker.clone()]));
+            AckSet::confirmed_roots(RootCounts::Domain(tracker.clone()));
         let required_wait = waiting.park_guard();
         assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
 
@@ -1273,7 +1297,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_root_silent_for_longer_than_its_bound_ends_the_wait_unresolved() {
         let tracker = Arc::new(AckRootTracker::default());
-        let (acks, mut completion) = AckSet::confirmed_roots(RootCounts::on(vec![tracker.clone()]));
+        let (acks, mut completion) = AckSet::confirmed_roots(RootCounts::Domain(tracker.clone()));
 
         let outcome = completion.wait_while_alive(Duration::from_millis(10)).await;
 
@@ -1294,7 +1318,7 @@ mod tests {
     #[test]
     fn dropping_an_unresolved_confirmed_root_releases_its_counts() {
         let tracker = Arc::new(AckRootTracker::default());
-        let (acks, completion) = AckSet::confirmed_roots(RootCounts::on(vec![tracker.clone()]));
+        let (acks, completion) = AckSet::confirmed_roots(RootCounts::Domain(tracker.clone()));
 
         drop(acks);
         drop(completion);
@@ -1512,9 +1536,9 @@ mod shuttle_tests {
     }
 
     impl ObservedRoot {
-        /// Creates a root counted against `trackers` and returns its root share beside it.
-        fn tracked(trackers: Vec<Arc<AckRootTracker>>) -> (AckSet, Self) {
-            let (root, completion) = AckSet::tracked_roots(RootCounts::on(trackers));
+        /// Creates a root counted where `counts` names and returns its root share beside it.
+        fn tracked(counts: RootCounts) -> (AckSet, Self) {
+            let (root, completion) = AckSet::tracked_roots(counts);
             let observer = root
                 .handles
                 .first()
@@ -1621,11 +1645,17 @@ mod shuttle_tests {
         }
 
         fn first_ingestor_root(&self) -> (AckSet, ObservedRoot) {
-            ObservedRoot::tracked(vec![self.domain.clone(), self.first_ingestor.clone()])
+            ObservedRoot::tracked(RootCounts::Ingestor {
+                domain: self.domain.clone(),
+                ingestor: self.first_ingestor.clone(),
+            })
         }
 
         fn second_ingestor_root(&self) -> (AckSet, ObservedRoot) {
-            ObservedRoot::tracked(vec![self.domain.clone(), self.second_ingestor.clone()])
+            ObservedRoot::tracked(RootCounts::Ingestor {
+                domain: self.domain.clone(),
+                ingestor: self.second_ingestor.clone(),
+            })
         }
 
         /// Asserts at a quiescent point that the domain counts every root and that each ingestor
@@ -1676,7 +1706,8 @@ mod shuttle_tests {
         check_dfs(
             || {
                 let tracker = Arc::new(AckRootTracker::default());
-                let (root, mut observed) = ObservedRoot::tracked(vec![tracker.clone()]);
+                let (root, mut observed) =
+                    ObservedRoot::tracked(RootCounts::Domain(tracker.clone()));
                 let attachment_source = root.clone();
 
                 let attach_thread = thread::spawn(move || attachment_source.attached());
@@ -1701,7 +1732,8 @@ mod shuttle_tests {
         check_dfs(
             || {
                 let tracker = Arc::new(AckRootTracker::default());
-                let (root, mut observed) = ObservedRoot::tracked(vec![tracker.clone()]);
+                let (root, mut observed) =
+                    ObservedRoot::tracked(RootCounts::Domain(tracker.clone()));
                 let attached = root.attached();
                 let waiting = root.clone();
 
@@ -1768,7 +1800,8 @@ mod shuttle_tests {
         check_dfs(
             || {
                 let tracker = Arc::new(AckRootTracker::default());
-                let (root, mut observed) = ObservedRoot::tracked(vec![tracker.clone()]);
+                let (root, mut observed) =
+                    ObservedRoot::tracked(RootCounts::Domain(tracker.clone()));
                 let required_wait = AckParkGuard::new([&root]);
 
                 let release_thread = thread::spawn(move || drop(required_wait));
@@ -1793,7 +1826,8 @@ mod shuttle_tests {
         check_dfs(
             || {
                 let tracker = Arc::new(AckRootTracker::default());
-                let (root, mut observed) = ObservedRoot::tracked(vec![tracker.clone()]);
+                let (root, mut observed) =
+                    ObservedRoot::tracked(RootCounts::Domain(tracker.clone()));
                 let competing = root.clone();
 
                 let ack_thread = thread::spawn(move || root.ack_success());
@@ -1823,7 +1857,8 @@ mod shuttle_tests {
         check_dfs(
             || {
                 let tracker = Arc::new(AckRootTracker::default());
-                let (processing, mut observed) = ObservedRoot::tracked(vec![tracker.clone()]);
+                let (processing, mut observed) =
+                    ObservedRoot::tracked(RootCounts::Domain(tracker.clone()));
                 let waiting = processing.attached();
                 let required_wait = AckParkGuard::new([&waiting]);
 
@@ -1858,7 +1893,8 @@ mod shuttle_tests {
         check_dfs(
             || {
                 let tracker = Arc::new(AckRootTracker::default());
-                let (processing, mut observed) = ObservedRoot::tracked(vec![tracker.clone()]);
+                let (processing, mut observed) =
+                    ObservedRoot::tracked(RootCounts::Domain(tracker.clone()));
                 let waiting = processing.attached();
                 let required_wait = AckParkGuard::new([&waiting]);
 
@@ -2116,8 +2152,10 @@ mod shuttle_tests {
             || {
                 let domain = Arc::new(AckRootTracker::default());
                 let ingestor = Arc::new(AckRootTracker::default());
-                let (root, completion) =
-                    AckSet::confirmed_roots(RootCounts::on(vec![domain.clone(), ingestor.clone()]));
+                let (root, completion) = AckSet::confirmed_roots(RootCounts::Ingestor {
+                    domain: domain.clone(),
+                    ingestor: ingestor.clone(),
+                });
                 let share = root.attached();
 
                 let resolving = thread::spawn(move || {
