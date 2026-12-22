@@ -21,8 +21,8 @@ use error_stack::Report;
 use futures_util::FutureExt as _;
 use nervix_models::{
     ParametrizerPartitionEpoch, ParametrizerPartitions, PartitionEpochNumber,
-    ResolvedParametrizerPartitions, ScheduledDomain, StateInspectionBranchSelection,
-    UnitPartitionCounts,
+    ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain,
+    StateInspectionBranchSelection, UnitPartitionCounts,
 };
 use nervix_primitives::time::sleep_until;
 
@@ -289,7 +289,7 @@ impl RepartitionedUnit {
     /// partitions, in `epoch` once its count changed.
     fn route_by(&self, partitions: NonZeroU16, epoch: Option<ParametrizerPartitionEpoch>) {
         let parametrizer = self.transition.parametrizer.clone();
-        let key_schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
+        let key_schema = nervix_models::CreateSchema {
             labels: Default::default(),
             name: named("tenant_key"),
             fields: vec![nervix_models::SchemaField {
@@ -298,22 +298,34 @@ impl RepartitionedUnit {
                 optional: false,
                 sensitive: false,
             }],
-        });
+        };
         let declared = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
             labels: Default::default(),
             name: parametrizer.clone(),
-            schema: named("tenant_key"),
+            schema: key_schema.name.clone(),
             ttl: "1h".to_string(),
             partitions: ParametrizerPartitions::Direct(partitions),
             max_branches: nonzero_ext::nonzero!(1024u64),
         });
+        let node = named::<nervix_models::ClusterNodeName>("node-1");
+        // The parametrizer is scheduled as one unit per partition, each placed on this node.
+        let declared = scheduled_model(declared)
+            .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
+                parametrizer.clone(),
+                key_schema.clone(),
+                ResolvedParametrizerPartitions::Direct(partitions),
+            )))
+            .placed_on(Some(node.clone()), vec![node]);
         let mut epochs = BTreeMap::new();
         if let Some(epoch) = epoch {
             epochs.insert(parametrizer, epoch);
         }
         let scheduled = ScheduledDomain::new(
             self.domain.clone(),
-            vec![scheduled_model(key_schema), scheduled_model(declared)],
+            vec![
+                scheduled_model(nervix_models::Model::Schema(key_schema)),
+                declared,
+            ],
             Vec::new(),
         )
         .with_partition_epochs(epochs);
@@ -1226,28 +1238,33 @@ async fn a_unit_takes_its_other_keys_input_while_an_installed_claim_waits_for_it
 /// which takes no charge, at once and not at its next interval.
 #[nervix_primitives::test]
 async fn a_unit_stores_a_lifecycle_too_large_for_a_claims_save_at_once() {
-    /// The length of a tenant's name that fits a lifecycle's save into the small bulk class once,
-    /// and never twice.
-    const LONG_NAME: usize = 150_000;
+    /// The length of a tenant's name. A save holds about three times its lifecycle, so the small
+    /// bulk class has room for one that names two such keys and never for one that names three.
+    /// The store takes no state of a branch whose key is much longer.
+    const LONG_NAME: usize = 60_000;
 
     let unit = RepartitionedUnit::on(small_bulk_executor(), SNAPSHOTS_LATER);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = unit.start(&input).await;
-    let first = tenant(&"a".repeat(LONG_NAME));
-    let second = tenant(&"b".repeat(LONG_NAME));
+    // The count's change moves each of these keys from the holder to the claimant.
+    let first = tenant(&"g".repeat(LONG_NAME));
+    let second = tenant(&"t".repeat(LONG_NAME));
+    let third = tenant(&"u".repeat(LONG_NAME));
     let first_input = unit.send(&input, &first, 20).await;
-    report_catalog(&processor, &[&first, &second]).await;
+    report_catalog(&processor, &[&first, &second, &third]).await;
     report(&processor, installed_claim(&first, 4)).await;
     assert_eq!(ack_outcome(first_input).await, AckOutcome::Ack);
 
-    let second_input = unit.send(&input, &second, 30).await;
-    processor
-        .checkpoint()
-        .await
-        .expect("the processor checkpoints its branches");
-    report(&processor, installed_claim(&second, 6)).await;
-    assert_eq!(ack_outcome(second_input).await, AckOutcome::Ack);
-    assert_eq!(unit.stored(), named_branches(&[&first, &second]));
+    for (key, incarnation) in [(&second, 6), (&third, 8)] {
+        let claimed = unit.send(&input, key, 30).await;
+        processor
+            .checkpoint()
+            .await
+            .expect("the processor checkpoints its branches");
+        report(&processor, installed_claim(key, incarnation)).await;
+        assert_eq!(ack_outcome(claimed).await, AckOutcome::Ack);
+    }
+    assert_eq!(unit.stored(), named_branches(&[&first, &second, &third]));
     processor.stop().await;
 }
 
