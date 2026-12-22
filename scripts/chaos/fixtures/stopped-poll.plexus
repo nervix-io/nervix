@@ -1,0 +1,63 @@
+BEGIN;
+
+CREATE SCHEMA chaos_poll_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+
+CREATE JAQ JSON CODEC chaos_poll_unfold
+  TO SCHEMA chaos_poll_record
+  WITH JAQ TRANSFORMATIONS ON INGESTION
+    '.metric | {event_id, branch_name, sequence: (.sequence | tonumber), content}';
+
+CREATE WIRE JSON SCHEMA chaos_poll_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+
+CREATE WIRE JSON CODEC chaos_poll_json
+  FROM WIRE SCHEMA chaos_poll_wire
+  TO SCHEMA chaos_poll_record;
+
+CREATE SCHEMA chaos_poll_branch_key (
+  branch_name STRING
+);
+
+CREATE PARAMETRIZER chaos_poll_branch SCHEMA chaos_poll_branch_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+
+CREATE RELAY chaos_poll_records SCHEMA chaos_poll_record PARAMETRIZED BY chaos_poll_branch CAPACITY 64;
+
+CREATE PROMETHEUS CLIENT chaos_poll_origin
+  CONFIG {
+    'addr' = 'http://prometheus:9090',
+    'timeout_ms' = 60000
+  };
+
+CREATE KAFKA CLIENT chaos_poll_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE PROMETHEUS QUERY INGESTOR chaos_poll_source
+  FROM chaos_poll_origin QUERY 'chaos_orders' MAX BODY SIZE 256MiB EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING chaos_poll_unfold
+  TO chaos_poll_records
+    INHERIT ALL
+    PARAMETRIZED BY chaos_poll_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_poll_publisher
+  FROM chaos_poll_records
+  ATTACHED
+  TO chaos_poll_destination TOPIC 'chaos_poll_output'
+    MODE ACK PARALLEL MAX 1024 ACK TIMEOUT 2m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_poll_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;
