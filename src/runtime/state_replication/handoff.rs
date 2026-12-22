@@ -151,6 +151,71 @@ impl ActivatedRuntimeStateHandoff {
 }
 
 impl Runtime {
+    /// The recorded move that switched `unit` of `node` to this node and carries its state complete,
+    /// while one does: the schedule places the unit here under the transition the move's switch
+    /// wrote, and the moves this node applied with it still record that move.
+    pub(super) fn recorded_move_switched_to(
+        &self,
+        revision: &ExecutionRevision,
+        node: &ExecutionNode,
+        unit: nervix_models::Unit,
+        local_node_id: &ClusterNodeName,
+    ) -> Option<MoveId> {
+        let placed = node.units.get(&unit)?;
+        if placed.primary_node.as_ref() != Some(local_node_id) {
+            return None;
+        }
+        let transition = placed.ownership_transition.as_ref()?;
+        if transition.state_recovery != OwnershipStateRecoveryOutcome::Complete
+            || !transition.resets.is_empty()
+        {
+            return None;
+        }
+        // Only the switch of the move a transition's identity names writes that transition.
+        let id = MoveId::of_transition(&transition.id)?;
+        let recorded = self.inner.recorded_moves.load();
+        let record = recorded.get(id)?;
+        let moved = NodeUnitRef::new(node.identity(), unit);
+        let switched = record.domain == revision.domain
+            && record.phase == MovePhase::Switched
+            && record.units.contains_key(&moved);
+        switched.then_some(id)
+    }
+
+    /// Refuses to run `key`, which move `move_id` switched to this node, unless this node already
+    /// activated the move's copy of it. A unit never starts without the state its move carries:
+    /// the executor of the move records an explicit reset of what it cannot deliver.
+    pub(super) fn require_activated_handoff(
+        &self,
+        key: &DomainNodeUnitRef,
+        move_id: MoveId,
+    ) -> Result<(), Report<RuntimePersistenceError>> {
+        let activated_in_memory = self
+            .inner
+            .activated_runtime_state_handoffs
+            .get(key)
+            .is_some_and(|activated| activated.move_id == move_id);
+        if activated_in_memory {
+            return Ok(());
+        }
+        if let Some(store) = self.inner.state_store.as_ref()
+            && store
+                .handoff_activation(
+                    move_id,
+                    &key.entity.domain,
+                    key.entity.kind(),
+                    key.entity.identifier(),
+                    key.unit,
+                )?
+                .is_some()
+        {
+            return Ok(());
+        }
+        Err(Report::new(
+            RuntimePersistenceError::MissingOwnershipHandoffCopy,
+        ))
+    }
+
     /// Discards every copy this node prepared for a move that `recorded` no longer holds, and
     /// forgets the activations of such moves. A move's record is the only thing that keeps them:
     /// a participant's restart, the end of a hold or a leader change do not end them, and the end
