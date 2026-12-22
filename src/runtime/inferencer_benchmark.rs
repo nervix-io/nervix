@@ -347,11 +347,13 @@ impl InferencerBranchFixture {
         });
         if !model.state.is_empty() {
             // Schedule application publishes the identity a stateful branch's replicated state is
-            // keyed by before any branch binds it; a fixture branch needs the same.
+            // keyed by, with the checkpoint lineage of the owner run the schedule committed, before
+            // any branch binds it; a fixture branch needs the same. Outside unit tests a branch
+            // opens no state whose lineage names no committed run, so the fixture names the first.
             runtime.publish_state_assignment(
                 DomainNodeRef::node_in(domain.clone(), ModelKind::Inferencer, processor.clone()),
                 super::ScheduledStateAssignment {
-                    checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(1),
                     identity: super::ScheduledStateIdentity {
                         schema_fingerprint: SchemaFingerprint::from_digest([1; 32]),
                         inferencer_model: Some(InferencerModelFingerprint::from_digest([2; 32])),
