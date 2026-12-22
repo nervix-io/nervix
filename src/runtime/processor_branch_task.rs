@@ -1511,10 +1511,16 @@ async fn run_processor_branch_task(
                     .next_deadline()
                     .is_some_and(|deadline| deadline <= now))
         {
+            // What a timer releases is the unit's work from here on, unless the unit froze since the
+            // freeze was read above. Its next owner then runs the timer.
+            let Some(work) = ownership_freeze.begin_own_work(&quiesce_counters) else {
+                continue;
+            };
             beside_commands!(commands, branch, events, now, |node| {
                 branch.tick_processor(node, &execution_snapshot)
             });
             quiesce_gauges.observe(&branch, &processor);
+            drop(work);
             continue;
         }
         // Freeze rechecks are physical, so they stay a plain monotonic sleep. The branch's own
@@ -1534,6 +1540,12 @@ async fn run_processor_branch_task(
         };
         let has_buffer_deadlines = !buffer_deadlines.is_empty();
         let has_pending_materialized = branch.processor_has_pending_materialized(&processor);
+        // A planned move freezes a unit only once it holds nothing, and a frozen unit takes nothing
+        // in, so a force flush finds nothing here to release: the branch answers it at once. A later
+        // step of the same move can need the domain's next flush, which starts only once every
+        // participant answered this one. A frozen branch that still holds output is about to thaw
+        // and answers once it has.
+        let takes_force_flush = branch.processor_takes_force_flush(&processor, ownership_frozen);
         nervix_primitives::select! {
             biased;
             command = commands.recv() => {
@@ -1623,16 +1635,27 @@ async fn run_processor_branch_task(
                 }
             }, if has_pending_materialized && !ownership_frozen => {
                 materialized_wait.register_again();
+                // A frozen unit leaves its parked messages parked. They are no part of what the move
+                // copies, so their source sends them to the unit's next owner.
+                let Some(work) = ownership_freeze.begin_own_work(&quiesce_counters) else {
+                    continue;
+                };
                 beside_commands!(commands, branch, events, now, |node| {
                     branch.retry_processor_parked(node)
                 });
                 quiesce_gauges.observe(&branch, &processor);
+                drop(work);
             }
-            completion = force_flush.changed(), if !ownership_frozen => {
+            completion = force_flush.changed(), if takes_force_flush => {
                 let Ok(completion) = completion else {
                     stop_mode = Some(ProcessorBranchStopMode::Detach);
                     break;
                 };
+                // Its parked messages stay parked, as the retry arm above leaves them.
+                if ownership_frozen {
+                    completion.complete();
+                    continue;
+                }
                 let flush_snapshot = match domain_clock.snapshot() {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
