@@ -9,8 +9,9 @@
 )]
 
 use nervix_interconnect::{
-    FetchStateCheckpoint, InterconnectRequest, RequestError, StateCheckpointRead,
-    StatePlacementEnvelope, StateSnapshotEnvelope, StateSyncRequest, TransportError,
+    BranchCheckpointRevision, FetchStateCheckpoint, InterconnectRequest, RequestError,
+    RuntimeStateKind, StateCheckpointRead, StatePlacementEnvelope, StateSnapshotEnvelope,
+    StateSyncRequest, TransportError,
 };
 use nervix_primitives::{sync::oneshot, task::JoinHandle};
 use nervix_recovery::Discarded as _;
@@ -21,12 +22,30 @@ use crate::common::{
     snapshot_receive_memory::try_hold_snapshot_receive_memory,
 };
 
-/// The list of branches a parametrizer partition kept at a backup's cut, as the archive names it.
+/// The list of branches a parametrizer partition, or a processor's own unit, kept at a backup's
+/// cut, as the archive names it.
+#[derive(Debug)]
 pub(crate) struct ArchivedBranchList {
-    /// Where the partition's units keep the list.
+    /// Where the partition or the unit keeps the list.
     pub(crate) placement: StatePlacementEnvelope,
     /// The revision of the list the cut holds.
     pub(crate) revision: u64,
+}
+
+/// The branch checkpoints a scenario expects a processor's owner to keep.
+pub(crate) struct ExpectedBranchCheckpoints {
+    /// Where the processor's unit keeps the list of its branches.
+    pub(crate) lifecycle: StatePlacementEnvelope,
+    /// The state the processor keeps for a branch.
+    pub(crate) kind: RuntimeStateKind,
+    /// How many of the unit's branches have published that state.
+    pub(crate) branches: usize,
+}
+
+/// The checkpoint of one branch, as its owner stored it.
+struct StoredBranchCheckpoint {
+    placement: StatePlacementEnvelope,
+    snapshot: StateSnapshotEnvelope,
 }
 
 /// How long a probe waits for one thing a running node does, so a node that never does it fails the
@@ -234,6 +253,90 @@ impl SnapshotProbe {
             )
             .await?;
         Ok((snapshot, bytes))
+    }
+
+    /// The checkpoints `owner` lists of its branches, once it lists as many as `expected` names.
+    ///
+    /// The owner lists a branch once the branch published its state, which follows the rows the
+    /// scenario posted by up to the publication interval.
+    async fn listed_branch_checkpoints(
+        &self,
+        owner: &str,
+        expected: &ExpectedBranchCheckpoints,
+    ) -> io::Result<Vec<BranchCheckpointRevision>> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let page = self
+                .ask(
+                    owner,
+                    nervix_interconnect::BranchCheckpointListingRequest {
+                        lifecycle: expected.lifecycle.clone(),
+                        after: None,
+                    },
+                )
+                .await?
+                .result
+                .map_err(io::Error::other)?;
+            let page = match page {
+                nervix_interconnect::BranchCheckpointListing::Restarted(page)
+                | nervix_interconnect::BranchCheckpointListing::Continued(page) => page,
+                nervix_interconnect::BranchCheckpointListing::Absent => {
+                    return Err(io::Error::other(
+                        "the populated owner has no branch catalog",
+                    ));
+                }
+            };
+            if page.more {
+                return Err(io::Error::other(
+                    "the fixture must list its retained branches in one page",
+                ));
+            }
+            let revisions = page
+                .revised
+                .into_iter()
+                .filter(|entry| entry.state.kind() == expected.kind)
+                .collect::<Vec<_>>();
+            if revisions.len() == expected.branches {
+                return Ok(revisions);
+            }
+            nervix_primitives::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// The checkpoint `owner` stored of the branch it listed at `revision`.
+    async fn stored_branch_checkpoint(
+        &self,
+        owner: &str,
+        lifecycle: &StatePlacementEnvelope,
+        revision: BranchCheckpointRevision,
+    ) -> io::Result<StoredBranchCheckpoint> {
+        let listed = nervix_models::CheckpointRevision::new(revision.lineage, revision.lsm);
+        let placement = StatePlacementEnvelope {
+            state: revision.state,
+            branch_key: revision.branch_key,
+            ..lifecycle.clone()
+        };
+        let snapshot = self
+            .ask(
+                owner,
+                StateSyncRequest {
+                    placement: placement.clone(),
+                    after: None,
+                },
+            )
+            .await?
+            .result
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("the owner has no populated branch checkpoint"))?;
+        if snapshot.revision() < listed {
+            return Err(io::Error::other(
+                "the owner checkpoint is behind its catalog",
+            ));
+        }
+        Ok(StoredBranchCheckpoint {
+            placement,
+            snapshot,
+        })
     }
 
     /// What `node` answers to `request`. A request whose connection ends under it is sent again, as
@@ -472,8 +575,7 @@ impl Cluster {
         &self,
         owner: &str,
         replica: &str,
-        lifecycle: StatePlacementEnvelope,
-        kind: nervix_interconnect::RuntimeStateKind,
+        expected: ExpectedBranchCheckpoints,
     ) -> io::Result<()> {
         let probe = self.snapshot_probe(owner).await?;
         let target = self
@@ -485,72 +587,13 @@ impl Cluster {
             PeerTarget::new(target.spec.interconnect_listen_addr(), "localhost").endpoint(),
         );
         let result = nervix_primitives::time::timeout(PROBE_WAIT, async {
-            // The owner lists a branch once the branch published its state, which follows the
-            // rows the scenario posted by up to the publication interval.
-            let revisions = loop {
-                nervix_primitives::task::consume_budget().await;
-                let page = probe
-                    .ask(
-                        owner,
-                        nervix_interconnect::BranchCheckpointListingRequest {
-                            lifecycle: lifecycle.clone(),
-                            after: None,
-                        },
-                    )
-                    .await?
-                    .result
-                    .map_err(io::Error::other)?;
-                let page = match page {
-                    nervix_interconnect::BranchCheckpointListing::Restarted(page)
-                    | nervix_interconnect::BranchCheckpointListing::Continued(page) => page,
-                    nervix_interconnect::BranchCheckpointListing::Absent => {
-                        return Err(io::Error::other(
-                            "the populated owner has no branch catalog",
-                        ));
-                    }
-                };
-                if page.more {
-                    return Err(io::Error::other(
-                        "the fixture must list both retained branches in one page",
-                    ));
-                }
-                let revisions = page
-                    .revised
-                    .into_iter()
-                    .filter(|entry| entry.state.kind() == kind)
-                    .collect::<Vec<_>>();
-                if revisions.len() == 2 {
-                    break revisions;
-                }
-                nervix_primitives::time::sleep(Duration::from_millis(25)).await;
-            };
-            for revision in revisions {
-                let placement = StatePlacementEnvelope {
-                    state: revision.state,
-                    branch_key: revision.branch_key,
-                    ..lifecycle.clone()
-                };
-                let source = probe
-                    .ask(
-                        owner,
-                        StateSyncRequest {
-                            placement: placement.clone(),
-                            after: None,
-                        },
-                    )
-                    .await?
-                    .result
-                    .map_err(io::Error::other)?
-                    .ok_or_else(|| {
-                        io::Error::other("the owner has no populated branch checkpoint")
-                    })?;
-                if source.revision()
-                    < nervix_models::CheckpointRevision::new(revision.lineage, revision.lsm)
-                {
-                    return Err(io::Error::other(
-                        "the owner checkpoint is behind its catalog",
-                    ));
-                }
+            for revision in probe.listed_branch_checkpoints(owner, &expected).await? {
+                let StoredBranchCheckpoint {
+                    placement,
+                    snapshot: source,
+                } = probe
+                    .stored_branch_checkpoint(owner, &expected.lifecycle, revision)
+                    .await?;
                 let expected = probe
                     .fetch(
                         owner,
@@ -605,7 +648,34 @@ impl Cluster {
         .await
         .map_err(|_| {
             io::Error::other(format!(
-                "replica did not hold both current branch generations within {PROBE_WAIT:?}"
+                "replica did not hold every current branch generation within {PROBE_WAIT:?}"
+            ))
+        });
+        probe.shutdown().await;
+        result?
+    }
+
+    /// Wait until `owner` stored the checkpoints `expected` describes on its own disk. An owner
+    /// stores a branch's newest generation before it answers a request for it.
+    pub(crate) async fn wait_for_stored_branch_checkpoints(
+        &self,
+        owner: &str,
+        expected: ExpectedBranchCheckpoints,
+    ) -> io::Result<()> {
+        let probe = self.snapshot_probe(owner).await?;
+        let result = nervix_primitives::time::timeout(PROBE_WAIT, async {
+            for revision in probe.listed_branch_checkpoints(owner, &expected).await? {
+                nervix_primitives::task::consume_budget().await;
+                probe
+                    .stored_branch_checkpoint(owner, &expected.lifecycle, revision)
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| {
+            io::Error::other(format!(
+                "the owner did not store every current branch generation within {PROBE_WAIT:?}"
             ))
         });
         probe.shutdown().await;

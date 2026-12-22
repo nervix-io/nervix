@@ -14,7 +14,7 @@ use nervix_interconnect::{RuntimeState, RuntimeStateKind, StatePlacementEnvelope
 use nervix_models::{BranchKeyFields, ModelKind};
 
 use super::*;
-use crate::common::cluster::ArchivedBranchList;
+use crate::common::cluster::{ArchivedBranchList, ExpectedBranchCheckpoints};
 
 #[then(
     expr = "in a multi-node cluster backup {string} inferencer {string} is installed on its \
@@ -226,6 +226,37 @@ async fn window_replica_checkpoints_beside_an_older_list(
     .await;
 }
 
+/// Learns from backups where the two lists that name a correlator's branches are kept, once both
+/// lists name two branches in the same lifetimes.
+///
+/// A backup waits for every record a correlator holds, so this has to run while it holds none.
+#[given(expr = "within {string} a backup names both branches of correlator {string}")]
+async fn correlator_branches_in_a_backup(
+    world: &mut ScenarioWorld,
+    within: String,
+    entity: String,
+) {
+    let bound = parse_duration_text(&within).expect("a valid condition bound");
+    let deadline = Instant::now() + bound;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let leader = current_leader_node(world).await;
+        let lifecycles = archived_lifecycles(world, &leader).await;
+        if let Some(branches) =
+            ArchivedBranches::of_both(&lifecycles, ModelKind::Correlator, &entity)
+        {
+            world.archived_branches.insert(entity, branches);
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no backup named two branches of correlator {entity:?} within {within}; the last one \
+             names {lifecycles:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[given(
     expr = "correlator {string} has complete checkpoints for both branches on replica {string} of \
             owner {string}"
@@ -236,15 +267,63 @@ async fn correlator_replica_checkpoints(
     replica: String,
     owner: String,
 ) {
-    branch_replica_checkpoints(
-        world,
-        ModelKind::Correlator,
-        entity,
-        replica,
-        owner,
-        SurvivingBranchList::Current,
-    )
-    .await;
+    correlator_branch_checkpoints(world, 2, entity, replica, owner).await;
+}
+
+#[given(
+    expr = "correlator {string} has a complete checkpoint for its only branch with records on \
+            replica {string} of owner {string}"
+)]
+async fn correlator_replica_checkpoint(
+    world: &mut ScenarioWorld,
+    entity: String,
+    replica: String,
+    owner: String,
+) {
+    correlator_branch_checkpoints(world, 1, entity, replica, owner).await;
+}
+
+#[given(expr = "correlator {string} has stored checkpoints for both branches on owner {string}")]
+async fn correlator_stored_checkpoints(world: &mut ScenarioWorld, entity: String, owner: String) {
+    let owner = expand_placeholders(world, &owner);
+    let archived = ArchivedBranches::named_before(world, &entity);
+    world
+        .cluster()
+        .wait_for_stored_branch_checkpoints(
+            &owner,
+            archived.checkpoints(RuntimeStateKind::Correlator, 2),
+        )
+        .await
+        .expect("the owner stores the current publication of both branches");
+}
+
+/// Waits until `replica` holds the checkpoints of the `branches` branches that hold records, and
+/// until the lists a promoted replica restores them by would survive the loss of `owner`.
+async fn correlator_branch_checkpoints(
+    world: &mut ScenarioWorld,
+    branches: usize,
+    entity: String,
+    replica: String,
+    owner: String,
+) {
+    let replica = expand_placeholders(world, &replica);
+    let owner = expand_placeholders(world, &owner);
+    let archived = ArchivedBranches::named_before(world, &entity);
+    let cluster = world.cluster();
+    cluster
+        .wait_for_branch_replica_checkpoints(
+            &owner,
+            &replica,
+            archived.checkpoints(RuntimeStateKind::Correlator, branches),
+        )
+        .await
+        .expect("the replica holds the current publication of every branch with records");
+    for list in [&archived.unit, &archived.partition] {
+        cluster
+            .wait_for_surviving_branch_list(&owner, list)
+            .await
+            .expect("a promoted replica continues the branches the backup named");
+    }
 }
 
 /// Waits until the list of branches `parametrizer`'s partition keeps now would survive the loss of
@@ -343,6 +422,56 @@ fn names_every_branch(list: &BranchLifecycleRecord, lifecycle: &BranchLifecycleR
     })
 }
 
+/// Where the two lists that name a processor's branches are kept, each at the revision a backup's
+/// cut held.
+#[derive(Debug)]
+pub(crate) struct ArchivedBranches {
+    /// The list of the processor's own unit, which a promoted replica restores its branches from.
+    unit: ArchivedBranchList,
+    /// The list of the parametrizer's partition, which decides which of those branches still live.
+    partition: ArchivedBranchList,
+}
+
+impl ArchivedBranches {
+    /// The lists `lifecycles` holds for `entity`, once its unit names two branches and a partition
+    /// lists both of them in the lifetimes they have.
+    fn of_both(
+        lifecycles: &[BranchLifecycleRecord],
+        owner_kind: ModelKind,
+        entity: &str,
+    ) -> Option<Self> {
+        let unit = lifecycles.iter().find(|lifecycle| {
+            lifecycle.owner_kind == owner_kind
+                && lifecycle.entity.as_str() == entity
+                && lifecycle.branches.len() == 2
+        })?;
+        let partition = lifecycles.iter().find(|list| {
+            list.owner_kind == ModelKind::Parametrizer && names_every_branch(list, unit)
+        })?;
+        Some(Self {
+            unit: branch_list(unit),
+            partition: branch_list(partition),
+        })
+    }
+
+    /// The lists an earlier step of the scenario learned for `entity`.
+    fn named_before<'a>(world: &'a ScenarioWorld, entity: &str) -> &'a Self {
+        world
+            .archived_branches
+            .get(entity)
+            .expect("an earlier step names the branches of this processor from a backup")
+    }
+
+    /// The checkpoints of `kind` that `branches` branches of the unit have.
+    fn checkpoints(&self, kind: RuntimeStateKind, branches: usize) -> ExpectedBranchCheckpoints {
+        ExpectedBranchCheckpoints {
+            lifecycle: self.unit.placement.clone(),
+            kind,
+            branches,
+        }
+    }
+}
+
 async fn branch_replica_checkpoints(
     world: &mut ScenarioWorld,
     owner_kind: ModelKind,
@@ -352,7 +481,6 @@ async fn branch_replica_checkpoints(
     surviving: SurvivingBranchList,
 ) {
     let state_kind = match owner_kind {
-        ModelKind::Correlator => RuntimeStateKind::Correlator,
         ModelKind::Inferencer => RuntimeStateKind::Inferencer,
         ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
         _ => unreachable!("the step names one supported branch checkpoint owner"),
@@ -360,40 +488,22 @@ async fn branch_replica_checkpoints(
     let replica = expand_placeholders(world, &replica);
     let owner = expand_placeholders(world, &owner);
     let lifecycles = archived_lifecycles(world, &owner).await;
-    let lifecycle = lifecycles
-        .iter()
-        .find(|lifecycle| lifecycle.owner_kind == owner_kind && lifecycle.entity.as_str() == entity)
-        .expect("the populated branch lifecycle is archived");
-    assert_eq!(
-        lifecycle.branches.len(),
-        2,
-        "the fixture has both branch lifetimes"
-    );
-    let list = lifecycles
-        .iter()
-        .find(|list| {
-            list.owner_kind == ModelKind::Parametrizer && names_every_branch(list, lifecycle)
-        })
-        .map(branch_list)
-        .expect("the parametrizer's partition lists both branches in the lifetimes they have");
+    let archived = ArchivedBranches::of_both(&lifecycles, owner_kind, &entity)
+        .expect("the archive names both branches, in the lifetimes their partition lists");
+    let list = &archived.partition;
     let cluster = world.cluster();
     cluster
-        .wait_for_branch_replica_checkpoints(
-            &owner,
-            &replica,
-            lifecycle_placement(lifecycle),
-            state_kind,
-        )
+        .wait_for_branch_replica_checkpoints(&owner, &replica, archived.checkpoints(state_kind, 2))
         .await
         .expect("both complete replica checkpoints cover the current branch publications");
     match surviving {
         SurvivingBranchList::Current => cluster
-            .wait_for_surviving_branch_list(&owner, &list)
+            .wait_for_surviving_branch_list(&owner, list)
             .await
             .expect("a promoted replica continues both branches, whose list it holds"),
         SurvivingBranchList::Older => {
             let held = cluster
-                .held_branch_list_revision(&owner, &list)
+                .held_branch_list_revision(&owner, list)
                 .await
                 .expect("every node answers which list of branches it holds")
                 .expect("a replica keeps the list of branches it held before");

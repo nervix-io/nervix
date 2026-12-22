@@ -72,7 +72,7 @@ use nervix_primitives::{
 };
 use nervix_test_environment::workspace_root;
 use paced_interconnect::PacedInterconnect;
-pub(crate) use snapshot_receive::ArchivedBranchList;
+pub(crate) use snapshot_receive::{ArchivedBranchList, ExpectedBranchCheckpoints};
 use status::ClusterStatus;
 
 /// Cucumber node ids are fixed strings from the feature files, so they always parse.

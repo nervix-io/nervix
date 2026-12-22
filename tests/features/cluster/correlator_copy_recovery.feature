@@ -56,7 +56,7 @@ Feature: The records a correlator holds survive the loss of its server
         TO payments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE CORRELATOR settle_orders
-        LEFT FROM orders
+        LEFT FROM orders WHERE left.item != ''
         RIGHT FROM payments
         CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id
         MATCH <match_policy>
@@ -67,7 +67,7 @@ Feature: The records a correlator holds survive the loss of its server
           SET tenant = left.tenant, order_id = left.order_id, item = left.item, amount = right.amount
           FLUSH IMMEDIATE;
       CREATE CORRELATOR remind_orders
-        LEFT FROM open_orders
+        LEFT FROM open_orders WHERE left.item != ''
         RIGHT FROM payments
         CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id
         MATCH EARLIEST
@@ -106,6 +106,18 @@ Feature: The records a correlator holds survive the loss of its server
     And within "60s" node "node-1" eventually reports scheduled "correlator" "remind_orders" owner "node-3"
     And the first replica for scheduled "correlator" "settle_orders" in the last cluster status is saved as placeholder "settle_replica"
     And the first replica for scheduled "correlator" "remind_orders" in the last cluster status is saved as placeholder "remind_replica"
+    # An order that names no item is filtered out. It opens its tenant's branch and leaves nothing
+    # waiting there, so a backup, which would wait for a held order, can name both branches.
+    When http payload is posted to node "node-1" with host "correlator-copy-{{test_id}}.example.com" path "/orders"
+      """
+      [{"tenant":"acme","order_id":"o-0","item":""},{"tenant":"beta","order_id":"o-0","item":""}]
+      """
+    And http payload is posted to node "node-1" with host "correlator-copy-{{test_id}}.example.com" path "/open-orders"
+      """
+      [{"tenant":"acme","order_id":"o-0","item":""},{"tenant":"beta","order_id":"o-0","item":""}]
+      """
+    Given within "60s" a backup names both branches of correlator "settle_orders"
+    And within "60s" a backup names both branches of correlator "remind_orders"
     # Each tenant places order o-1 twice, so the match policy decides which of the two a payment
     # meets. Each request holds the records of both tenants, and each tenant's records of one request
     # reach the correlator together, so the first copy of a branch holds all of them.
@@ -232,7 +244,7 @@ Feature: The records a correlator holds survive the loss of its server
         FLUSH IMMEDIATE;
       CREATE CORRELATOR settle_orders
         LEFT FROM orders
-        RIGHT FROM payments
+        RIGHT FROM payments WHERE right.amount > 0
         CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id
         MATCH EARLIEST
         MAX TIME 1h
@@ -260,12 +272,19 @@ Feature: The records a correlator holds survive the loss of its server
       """
     Then within "60s" node "node-1" eventually reports scheduled "correlator" "settle_orders" owner "node-3"
     And the first replica for scheduled "correlator" "settle_orders" in the last cluster status is saved as placeholder "settle_replica"
-    # The payments wait for their tenant's first discount, so both read it when they arrive.
+    # Every payment waits for its tenant's first discount, so each reads it when it arrives.
     When http payload is posted to node "node-1" with host "correlator-discount-{{test_id}}.example.com" path "/discounts"
       """
       [{"tenant":"acme","percent":10},{"tenant":"beta","percent":20}]
       """
+    # A payment of nothing is filtered out. It opens its tenant's branch and leaves nothing waiting
+    # there, so a backup, which would wait for a held payment, can name both branches.
     And http payload is posted to node "node-1" with host "correlator-discount-{{test_id}}.example.com" path "/payments"
+      """
+      [{"tenant":"acme","order_id":"o-0","amount":0},{"tenant":"beta","order_id":"o-0","amount":0}]
+      """
+    Given within "60s" a backup names both branches of correlator "settle_orders"
+    When http payload is posted to node "node-1" with host "correlator-discount-{{test_id}}.example.com" path "/payments"
       """
       [
         {"tenant":"acme","order_id":"o-1","amount":1},
@@ -360,7 +379,7 @@ Feature: The records a correlator holds survive the loss of its server
         TO payments INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
       CREATE CORRELATOR settle_orders
-        LEFT FROM orders
+        LEFT FROM orders WHERE left.item != ''
         RIGHT FROM payments
         CORRELATE BY SCHEMA order_key LEFT INHERIT order_id RIGHT INHERIT order_id
         MATCH EARLIEST
@@ -387,29 +406,42 @@ Feature: The records a correlator holds survive the loss of its server
       """
     Then within "60s" node "node-1" eventually reports scheduled "correlator" "settle_orders" owner "node-3"
     And the first replica for scheduled "correlator" "settle_orders" in the last cluster status is saved as placeholder "settle_replica"
+    # An order that names no item is filtered out. It opens or renews its tenant's branch and leaves
+    # nothing waiting there, so a backup, which would wait for a held order, can name both branches.
+    When http payload is posted to node "node-1" with host "correlator-eviction-{{test_id}}.example.com" path "/orders"
+      """
+      [{"tenant":"acme","order_id":"o-0","item":""},{"tenant":"beta","order_id":"o-0","item":""}]
+      """
+    Given within "60s" a backup names both branches of correlator "settle_orders"
     When http payload is posted to node "node-1" with host "correlator-eviction-{{test_id}}.example.com" path "/orders"
       """
       [{"tenant":"acme","order_id":"o-1","item":"evicted lamp"}]
       """
     Then within "30s" a client of every node sees correlator "settle_orders" hold 1 rows
-    # The least recently active branch gives way to a new one, so beta has to be active after acme.
+    Given correlator "settle_orders" has a complete checkpoint for its only branch with records on replica "{{settle_replica}}" of owner "node-3"
+    # The least recently active branch gives way to a new one. That is acme once beta was active
+    # after it, so gamma takes the place of acme, whose order leaves with its branch.
     When physical time passes for "1s"
     And http payload is posted to node "node-1" with host "correlator-eviction-{{test_id}}.example.com" path "/orders"
       """
-      [{"tenant":"beta","order_id":"o-1","item":"desk"}]
+      [{"tenant":"beta","order_id":"o-0","item":""}]
       """
-    Then within "30s" a client of every node sees correlator "settle_orders" hold 2 rows
-    Given correlator "settle_orders" has complete checkpoints for both branches on replica "{{settle_replica}}" of owner "node-3"
-    # gamma takes the place of acme, whose order leaves with its branch.
-    When http payload is posted to node "node-1" with host "correlator-eviction-{{test_id}}.example.com" path "/orders"
+    And physical time passes for "1s"
+    And http payload is posted to node "node-1" with host "correlator-eviction-{{test_id}}.example.com" path "/orders"
       """
-      [{"tenant":"gamma","order_id":"o-1","item":"vase"}]
+      [{"tenant":"gamma","order_id":"o-0","item":""}]
       """
     Then within "30s" node "node-1" eventually reports describe relay as "not exists"
       """
       DESCRIBE RELAY orders WHERE (tenant = 'acme');
       """
-    And within "30s" a client of every node sees correlator "settle_orders" hold 2 rows
+    And within "30s" a client of every node sees correlator "settle_orders" hold 0 rows
+    Given within "60s" a backup names both branches of correlator "settle_orders"
+    When http payload is posted to node "node-1" with host "correlator-eviction-{{test_id}}.example.com" path "/orders"
+      """
+      [{"tenant":"beta","order_id":"o-1","item":"desk"},{"tenant":"gamma","order_id":"o-1","item":"vase"}]
+      """
+    Then within "30s" a client of every node sees correlator "settle_orders" hold 2 rows
     Given correlator "settle_orders" has complete checkpoints for both branches on replica "{{settle_replica}}" of owner "node-3"
     When node "node-3" is stopped
     Then node "node-1" eventually observes a stable leader

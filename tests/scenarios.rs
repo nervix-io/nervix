@@ -854,6 +854,9 @@ struct ScenarioWorld {
     /// What each node's runtime state store held for the counted domain when the cluster last
     /// stopped for a counted restart.
     stopped_revision_indexes: BTreeMap<String, StoredRevisionIndex>,
+    /// Where the lists that name the branches of a processor are kept, by the processor's name, as
+    /// a backup taken earlier in the scenario named them.
+    archived_branches: BTreeMap<String, backup::snapshot_receive::ArchivedBranches>,
     /// The last node start a scenario attempted without requiring it to succeed.
     node_start_attempt: Option<NodeStartAttempt>,
     browser_page: Option<playwright_rs::Page>,
@@ -1012,6 +1015,7 @@ impl fmt::Debug for ScenarioWorld {
                 &self.last_cluster_operation_elapsed,
             )
             .field("stopped_revision_indexes", &self.stopped_revision_indexes)
+            .field("archived_branches", &self.archived_branches)
             .field("node_start_attempt", &self.node_start_attempt)
             .field("clickhouse_table", &self.clickhouse_table)
             .field("clickhouse_tls", &self.clickhouse_tls)
