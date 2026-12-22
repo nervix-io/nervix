@@ -304,6 +304,7 @@ pub(super) fn read(
         RegisterType::Utf8
         | RegisterType::Binary
         | RegisterType::Duration
+        | RegisterType::Decimal(_)
         | RegisterType::Generic => {
             return Err(unsupported(values.data_type().clone(), target));
         }
@@ -343,6 +344,7 @@ pub(super) fn defect(
         RegisterType::Utf8
         | RegisterType::Binary
         | RegisterType::Duration
+        | RegisterType::Decimal(_)
         | RegisterType::Generic => None,
     }
 }

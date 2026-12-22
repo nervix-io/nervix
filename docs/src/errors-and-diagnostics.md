@@ -763,6 +763,12 @@ mismatch, an AVRO array nested to another depth than the internal `ARRAY` and `V
 on bytes the format carries natively. A rule whose field's innermost elements are not
 of the rule's type is the registry's `InvalidModel` refusal of the codec.
 
+A `DECIMAL`, alone or as a list element, is refused by the boundary that cannot carry it, under an
+error of its own that names the field: `RegistryError::CodecDecimalField` for any codec before its
+wire fields are compared, `WasmDecimalField` for the input and output schemas of a WASM processor,
+and `UdfDecimalArgument` and `UdfDecimalReturn` for a UDF. A store's refusal is its declared
+`RejectedType`, and an expression's is the VM's compile error.
+
 Codec compilation, decoding and encoding return `CodecError` reports. The codec context names the
 codec, and the field when one is at fault, and the typed reason stays beneath it: a
 `CodecContractError` for a declaration or use the wire format does not support, such as a missing

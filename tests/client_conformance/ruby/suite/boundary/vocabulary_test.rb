@@ -152,6 +152,7 @@ module RubySuite
           NX::FieldType::FIXED_LIST => 15,
           NX::FieldType::LIST => 16,
           NX::FieldType::DURATION => 17,
+          NX::FieldType::DECIMAL => 18,
         },
         NX::Part => {
           NX::Part::ROWS => 1,

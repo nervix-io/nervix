@@ -113,6 +113,9 @@ pub enum JsonTargetDefect {
     /// A `DURATION`, which no JSON value is and no conversion reads from text.
     #[error("DURATION, which no JSON value is")]
     NoJsonDuration,
+    /// A `DECIMAL`, which a JSON read does not produce.
+    #[error("{0}, which a JSON read does not produce")]
+    NoJsonDecimal(ParseAsType),
     /// A fixed `ARRAY` wider than an Arrow fixed-size list holds.
     #[error("an ARRAY of length {0}, which exceeds 2147483647")]
     ArrayTooWide(NonZeroU32),
@@ -149,6 +152,9 @@ impl TryFrom<&ParseAsType> for JsonTarget {
                 return Err(JsonTargetDefect::NoJsonValue(declared.clone()));
             }
             ParseAsType::Duration => return Err(JsonTargetDefect::NoJsonDuration),
+            ParseAsType::Decimal(_) => {
+                return Err(JsonTargetDefect::NoJsonDecimal(declared.clone()));
+            }
         };
         Ok(target)
     }

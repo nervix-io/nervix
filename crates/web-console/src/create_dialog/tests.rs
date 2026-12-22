@@ -19,7 +19,7 @@ use nervix_client_wire::{
 };
 use nervix_models::{
     AvroType, CborType, DomainName, FieldName, JsonType, MaterializedRelayState, ModelKind,
-    ModelName, NodeRef, ParseAsType, PlacementPolicy, RelayName, SchemaName,
+    ModelName, NodeRef, PlacementPolicy, RelayName, ScalarKind, SchemaName,
     SubscriptionDeliveryBehavior, WireSchemaStrictness,
 };
 
@@ -1490,7 +1490,7 @@ fn creation_components_render_each_typed_draft_and_accessible_status() {
             drafts.schema.fields.push(SchemaFieldDraft {
                 name: "tenant".to_string(),
                 ty: SchemaTypeDraft {
-                    scalar: Some(ParseAsType::U32),
+                    scalar: Some(ScalarKind::U32),
                     ..SchemaTypeDraft::default()
                 },
                 optional: true,
