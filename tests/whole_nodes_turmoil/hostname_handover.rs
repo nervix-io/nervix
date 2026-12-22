@@ -132,7 +132,7 @@ struct Asking {
 impl Asking {
     /// Starts asking `node`, which answers as `orders` still.
     async fn start(node: &str) -> io::Result<Self> {
-        let mut sender = connect(node).await?;
+        let mut client = EndpointClient::connect(node).await?;
         let (published, progress) = watch::channel(Progress {
             owner: Owner::Orders,
             answers: 0,
@@ -142,7 +142,7 @@ impl Asking {
             loop {
                 for path in ["/shared", "/given", "/claimed"] {
                     consume_budget().await;
-                    let status = ask(&mut sender, path).await?;
+                    let status = client.status_of(path).await?;
                     let Some(owner) = Owner::of(path, status) else {
                         return Err(io::Error::other(format!(
                             "{path} answered {status}, as neither domain would, after {} answers \
@@ -173,7 +173,7 @@ impl Asking {
     }
 
     /// Goes on asking for `duration`, and requires `owner` to answer throughout.
-    async fn finds_only(&mut self, owner: Owner, duration: Duration) -> io::Result<u64> {
+    async fn finds_only(&mut self, owner: Owner, duration: Duration) -> io::Result<()> {
         let before = *self.progress.borrow_and_update();
         if before.owner != owner {
             return Err(io::Error::other(format!(
@@ -191,7 +191,7 @@ impl Asking {
                 before.answers
             )));
         }
-        Ok(after.answers)
+        Ok(())
     }
 
     /// Goes on asking until `owner` answers.
@@ -213,45 +213,56 @@ impl Asking {
     }
 }
 
-/// One HTTP connection to `node`'s endpoint listener.
-async fn connect(node: &str) -> io::Result<SendRequest<Full<Bytes>>> {
-    let resolver = DnsResolver::simulated(DnsSettings::default());
-    let addresses = resolver
-        .resolve(node, ENDPOINT_PORT, READY)
-        .await
-        .map_err(|report| io::Error::other(report.into_error()))?;
-    let address = addresses
-        .into_iter()
-        .next()
-        .assured("the registered simulated node has one address");
-    let stream = TcpStream::connect(address).await?;
-    let (sender, connection) = http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(io::Error::other)?;
-    // The connection ends with its sender, or with the node, which the next request reports.
-    drop(spawn(connection));
-    Ok(sender)
+/// One HTTP connection to the endpoint listener of a node.
+struct EndpointClient {
+    requests: SendRequest<Full<Bytes>>,
+    /// Carries the requests and their answers until the client is dropped or the node closes the
+    /// connection, which the next request reports.
+    _connection: AbortOnDropHandle<hyper::Result<()>>,
 }
 
-/// The status of one plain POST to `path`.
-async fn ask(sender: &mut SendRequest<Full<Bytes>>, path: &str) -> io::Result<StatusCode> {
-    sender.ready().await.map_err(io::Error::other)?;
-    let request = Request::post(path)
-        .header(HOST, HOSTNAME)
-        .body(Full::new(Bytes::from_static(br#"{"tag":1}"#)))
-        .map_err(io::Error::other)?;
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(io::Error::other)?;
-    let status = response.status();
-    // The connection takes its next request once this answer was read to its end.
-    response
-        .into_body()
-        .collect()
-        .await
-        .map_err(io::Error::other)?;
-    Ok(status)
+impl EndpointClient {
+    async fn connect(node: &str) -> io::Result<Self> {
+        let resolver = DnsResolver::simulated(DnsSettings::default());
+        let addresses = resolver
+            .resolve(node, ENDPOINT_PORT, READY)
+            .await
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        let address = addresses
+            .into_iter()
+            .next()
+            .assured("the registered simulated node has one address");
+        let stream = TcpStream::connect(address).await?;
+        let (requests, connection) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            requests,
+            _connection: AbortOnDropHandle::new(spawn(connection)),
+        })
+    }
+
+    /// The status of one plain POST to `path`.
+    async fn status_of(&mut self, path: &str) -> io::Result<StatusCode> {
+        self.requests.ready().await.map_err(io::Error::other)?;
+        let request = Request::post(path)
+            .header(HOST, HOSTNAME)
+            .body(Full::new(Bytes::from_static(br#"{"tag":1}"#)))
+            .map_err(io::Error::other)?;
+        let response = self
+            .requests
+            .send_request(request)
+            .await
+            .map_err(io::Error::other)?;
+        let status = response.status();
+        // The connection takes its next request once this answer was read to its end.
+        response
+            .into_body()
+            .collect()
+            .await
+            .map_err(io::Error::other)?;
+        Ok(status)
+    }
 }
 
 pub(super) async fn hostname_handover_plan(
@@ -317,10 +328,10 @@ pub(super) async fn hostname_handover_plan(
     controls.pause_application_revision_responses_from(other.clone());
     request(&faults, Fault::Repair(returning_host)).await?;
     super::hold_progress(&controls, &other).await?;
-    let answers = asking.finds_only(Owner::Orders, HELD).await?;
+    asking.finds_only(Owner::Orders, HELD).await?;
     trace.record(
         "observer",
-        format!("{returning_host} returned and waits, and orders answers it still: {answers}"),
+        format!("{returning_host} returned and waits, and orders answers it still"),
     );
     if fault == HandoverFault::LeaderChange {
         controls.request_leadership_transfer(leader.clone(), other.clone());

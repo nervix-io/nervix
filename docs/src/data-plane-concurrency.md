@@ -1019,8 +1019,8 @@ writer of the table replaces, and both publications reuse the primitive boundary
 implementation: no new memory-ordering protocol is introduced, and Loom does not model their
 internals. Listener ownership and network primitives retain their existing contracts. The whole-node
 simulation passes a hostname on at a node that returns while the cluster's progress reaches it late
-or its leader changes
-([Whole-Node Scenarios](./interconnect-simulation.md#whole-node-scenarios)). Public scenarios cover one and three
+or its leader changes ([Whole-Node
+Scenarios](./interconnect-simulation.md#whole-node-scenarios)). Public scenarios cover one and three
 nodes. The external chaos `endpoints` workload qualifies this owner against immutable images in the
 smoke and soak suites, and `hostname-handover` holds a returning node to one whole route set at every
 moment. The inventory ledger records the routing measurement and verification evidence.

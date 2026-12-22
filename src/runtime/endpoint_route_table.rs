@@ -659,12 +659,17 @@ impl<T> EndpointRouteTable<T> {
     fn ready_hosts(&self) -> BTreeSet<String> {
         let mut ready = BTreeSet::new();
         for (host, held) in &self.held.hosts {
-            let answered = held.awaited.iter().all(|ingestor| {
-                self.lifetimes.values().any(|lifetime| {
-                    lifetime.binding.identity() == ingestor && lifetime.answers(host)
-                })
-            });
-            if answered {
+            let mut answering = BTreeSet::new();
+            for lifetime in self.lifetimes.values() {
+                if lifetime.answers(host) {
+                    answering.insert(lifetime.binding.identity());
+                }
+            }
+            if held
+                .awaited
+                .iter()
+                .all(|ingestor| answering.contains(ingestor))
+            {
                 ready.insert(host.clone());
             }
         }

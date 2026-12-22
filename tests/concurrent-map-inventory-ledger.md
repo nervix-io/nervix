@@ -318,7 +318,7 @@ the task in its next round. See
 | `StateSnapshotTasks::abandoned_last_writes` (`ArcSwap` persistent set) | an enforced stop's teardown adds its domain before it signals the domain's tasks and removes it once its snapshot tasks ended; each branch snapshot task reads it once as its branch stops | lifecycle, observer; one read per branch snapshot task stop | one domain per enforced stop teardown | reads acquire no shard; writes copy the small set | retain: immutable publication |
 | `RuntimeInner::entity_gate_holds`, `active_domain_alters` | gate engagement, exact-operation drain status, which takes a drained planned move's hold up with its handoff freeze, and release; the request for a settled hold's end, and the listing of the planned moves' holds by the handoff reconciliation, and by a question to deliver graph nodes' rows as it registers, which leaves the units those holds cover to them; ALTER exclusion and subscription to a held domain's guard release; one active-alter observation after a standalone paused-domain refusal and durable progress recheck; an alteration with affected ingestors and shared relay gates retains an intake-only operation until the full operation engages | lifecycle, control plane | distinct coordination identities for overlapping operations and pointer identity on retirement; guard drop, receiver-owned release, the deadline of a lease no coordinator took up and runtime teardown, which ends every lease the node holds, dispose of each exact operation; removing a dropped alteration guard closes that guard's release watch | the exact-operation drain `Ref` spans status observation and freeze publication; the listing copies each hold's identity and scope and keeps no guard; the orphaned-pause observation ends before consensus and takes no alteration guard; the waiter subscribes under the occupied entry and releases it before awaiting | retain: lifecycle registry |
 | `RuntimeInner::frozen_ownership_handoff_entities` | register watches per node and unit; exact-operation drained status publishes each handoff freeze; capture verifies its identity; Kafka startup binds that unit's freeze before its cold admission check; release removes that unit's freeze; observation reads retained publication | lifecycle, observer | a unit slot stays stable through repeated freezes; domain removal drops registry interest | register-before-read; publish-before-wake | retain: lifecycle registry |
-| `RuntimeInner::endpoint_intake_routes` (`ArcSwap`) and each `EndpointBindingLifetime::intake` (`ArcSwapOption`) | definitions replaced at domain install/teardown; exact lifetimes bound at source start and ended before unbind | one table load per HTTP request or WebSocket upgrade; intake borrows for preflight and payload dispatch | request retains its route; WebSocket retains its route and signaling protocol; an admitted request retains its intake lease | whole-table RCU preserves unrelated writers; ended lifetimes refuse later intake through retained tables | retain: immutable publication, Typed Ratchet 12 |
+| `RuntimeInner::endpoint_intake_routes` (`ArcSwap`) and each `EndpointBindingLifetime::intake` (`ArcSwapOption`) | definitions of every domain replaced once per installed revision and withdrawn at a domain's teardown, a held hostname's routes replaced once at its switch; exact lifetimes bound at source start and ended before unbind | one table load per HTTP request or WebSocket upgrade; intake borrows for preflight and payload dispatch | request retains its route; WebSocket retains its route and signaling protocol; an admitted request retains its intake lease | whole-table RCU preserves unrelated writers; ended lifetimes refuse later intake through retained tables | retain: immutable publication, Typed Ratchet 12 |
 | `RuntimeInner::compiled_domain_udfs`, `compiled_wasm_modules`, `domain_instantiation_errors` | domain installation; observers | lifecycle, observer | content identity | short | retain: lifecycle registry |
 | `IngestorQuiesceControl::buffer` (`Mutex<IngestorQuiesceBuffer>`) | locked only after the published decision selects buffering; a drain locks it to take the oldest payload out for delivery and again to end that delivery | per record, only while quiesced or draining what a quiesce retained | one exact unit host and its endpoints; a delivery borrows that unit control until it ends | `MAX SIZE` per instance, counting a payload out for delivery; no guard crosses an await | retain: bounded protocol (retained-payload buffer) |
 | `RelayConsumerQueue::batches` (`ConcurrentQueue`) | one push per batch per consumer; one receiver pops | per batch | receiver owns its queue | lock-free, bounded by admitted count | retain: bounded protocol (relay fan-out queue) |
@@ -545,19 +545,22 @@ HTTP resolves a borrowed host/path once; an established WebSocket keeps its rout
 protocol, including signaling data intake. The source lifetime's optional intake fences admission
 through retained routes before unbind or domain withdrawal publishes the replacement. A lease
 already admitted may finish; closing a preceding source removes only its exact allocation.
-Intakes need not implement `Clone`.
+Intakes need not implement `Clone`. An installed revision publishes the definitions of every domain
+in one replacement. A hostname that waits for its next owner keeps its routes in that replacement and
+changes whole in one more.
 
 `endpoint_requests_reuse_bound_routes` dispatches real JSON requests and observes the prepared
 output-route reference count during header capture, requiring it to stay steady across requests.
-The registered `endpoint-route-table` Bolero target exercises bind, unbind, replace, domain
-withdrawal and clear against an independent visible-route and retained-lifetime reference.
-Unit regressions cover shared intake allocations, other-domain preservation, exact unbind
-identity, teardown and retained signaling allocation.
+The registered `endpoint-route-table` Bolero target exercises whole revisions with held hostnames,
+switches, bind, unbind, hand-over, domain withdrawal and clear against an independent visible-route
+and retained-lifetime reference. Unit regressions cover shared intake allocations, other-domain
+preservation, exact unbind identity, teardown and retained signaling allocation.
 
 The production owner uses the existing opaque `ArcSwap` and `ArcSwapOption` boundary. Shuttle
-checks whole-domain publication, concurrent replacement and unbind with a retained request, and
-teardown with a retained table. Loom does not model those publication internals. Listener and
-network contracts remain with their existing owners.
+checks whole-revision publication, a held hostname's switch against requests, a hand-over and the end
+of the next owner's source, concurrent replacement and unbind with a retained request, and teardown
+with a retained table. Loom does not model those publication internals. Listener and network
+contracts remain with their existing owners.
 
 [Typed Ratchet 12](https://app.clickup.com/t/86bc9v76a) retains the validation counts, coverage,
 sanitizer-build limitations and same-host routing measurements. `just bench-endpoint-routing`
