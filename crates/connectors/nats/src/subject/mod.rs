@@ -36,8 +36,9 @@
     nervix::host_services(
         executor,
         cancellation,
-        reason = "the NATS subject emitter runs its client's credential work on its node's \
-                  bounded executor and stops its instance on a receive-limit failure"
+        reason = "the NATS subject emitter runs its client's credential work and the look at its \
+                  refused TLS files on its node's bounded executor, and stops its instance on a \
+                  receive-limit failure"
     )
 )]
 
@@ -542,12 +543,21 @@ impl NatsSubjectEmitter {
     pub(crate) async fn connect_client(
         prepared: &NatsClientOptions,
     ) -> EmitterStartResult<NatsClient> {
-        prepared
+        let connected = prepared
             .options
             .clone()
             .connect(prepared.address.clone())
-            .await
-            .map_err(Self::connection_failure)
+            .await;
+        let source = match connected {
+            Ok(client) => return Ok(client),
+            Err(source) => source,
+        };
+        match prepared.tls_files.refusal(&source).await {
+            Some(refused) => Err(refused.change_context(EmitterOpenError::Initialize {
+                connector: ConnectorKind::Nats.keyword(),
+            })),
+            None => Err(Self::connection_failure(source)),
+        }
     }
 
     /// The failure of a connection the server or the network refused. A refused login is the

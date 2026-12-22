@@ -5026,6 +5026,14 @@ workloads = [
 ]
 
 [[owner]]
+gap = "The tracked lock exists only in a testing build. It guards the short list of injected storage faults a scenario armed: every node-owned file operation takes it once to look for a matching entry, and the trigger task takes it once to arm one, each taking no other lock under it. The upload workload installs a version through the resource store, so each of its storage operations takes the lock with nothing armed. A scenario arming a fault while an operation looks is not forced; the injected-fault process scenarios in node_file_faults.feature arm before the operation they fail."
+path = "src/node_files.rs"
+workloads = [
+  "scenario.resource-upload-publication",
+  "stress.resource-upload-publication",
+]
+
+[[owner]]
 path = "src/application/session/consumers.rs"
 workloads = [
   "paced.reopen-generation",

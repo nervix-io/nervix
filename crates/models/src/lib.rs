@@ -36,6 +36,7 @@ mod construction_alteration;
 mod data_plane_settings;
 mod database_settings;
 pub use data_plane_settings::*;
+mod decimal_type;
 mod domain_clock;
 mod domain_stop;
 mod duration_text;
@@ -319,6 +320,11 @@ pub use connector::{
 /// The required byte limit of a NATS STREAM pull.
 pub use connector::{NATS_MAX_MESSAGE_SIZE_KEY, NATS_MAX_PULL_BYTES_KEY};
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
+pub use decimal_type::{
+    DecimalBytesRefusal, DecimalDigits, DecimalDigitsRefusal, DecimalRescaleRefusal,
+    DecimalScaleComparison, DecimalTextRefusal, DecimalType, DecimalUnscaledBytes, DecimalValue,
+    DecimalValueRefusal, DecimalWidth, i256,
+};
 pub use domain_clock::{
     DomainAdmissionWindow, DomainClockAdvancement, DomainClockAuthority,
     DomainClockAuthorityRevision, DomainClockBoundary, DomainClockError, DomainClockObservation,
@@ -473,8 +479,9 @@ pub use relay_access::{
     RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay, RowAcknowledgement,
 };
 pub use remote::{
-    RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeElementValue,
-    RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
+    RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteDecimal,
+    RemoteDecimalRefusal, RemoteRuntimeElementValue, RemoteRuntimeField,
+    RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
 };
 pub use remote_branch_key::{
     BranchKeyFields, InheritedBranchKeyFields, InheritedRemoteBranchKey, RemoteBranchKey,
@@ -506,8 +513,8 @@ pub use scheduled_domain::{
 pub use schema::{
     AlterSchema, AlterSchemaError, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaError,
     AlterWireSchemaOperation, AvroType, CborType, CreateAvroWireSchema, CreateCborWireSchema,
-    CreateJsonWireSchema, CreateSchema, CreateWireSchema, JsonType, ParseAsType, SchemaField,
-    WireSchemaField, WireSchemaStrictness,
+    CreateJsonWireSchema, CreateSchema, CreateWireSchema, JsonType, ParseAsType, ScalarKind,
+    SchemaField, WireSchemaField, WireSchemaStrictness,
 };
 pub use schema_fingerprint::SchemaFingerprint;
 pub use settings::{

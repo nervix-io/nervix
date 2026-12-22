@@ -594,7 +594,7 @@ fn tls_configuration_refusals_keep_their_typed_causes() {
 
 #[nervix_primitives::test]
 async fn a_pool_with_no_address_names_the_missing_key() {
-    let Err(report) = PostgresPool::open(&[], pool_bounds()).await else {
+    let Err(report) = PostgresPool::open(&[], pool_bounds(), &Executor::default()).await else {
         panic!("the address is required before the pool opens");
     };
     assert!(matches!(
@@ -1053,6 +1053,7 @@ fn refused_pool() -> PostgresPool {
     let bounds =
         ClientPoolBounds::new(0, NonZeroU32::MIN).expect("an empty minimum fits any maximum");
     PostgresPool {
+        tls_files: PostgresTlsFiles::new(&driver, Executor::default()),
         connections: policy.pool_options(bounds).connect_lazy_with(driver),
         places: ClientPlaces::new(bounds.maximum()),
         checkout: policy.checkout,

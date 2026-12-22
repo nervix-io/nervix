@@ -194,7 +194,7 @@ impl ArchiveRecord for BranchLifecycleRecord {
             reason = "the record header fences the one supported branch lifecycle shape"
         )
     )]
-    const VERSION: u16 = 6;
+    const VERSION: u16 = 7;
 
     fn encode(&self) -> Result<Vec<u8>, Report<ArchiveWriteError>> {
         StreamedBranchLifecycle {
@@ -323,6 +323,7 @@ impl StateValue {
             RemoteRuntimeValue::String(v) => Self::String(v),
             RemoteRuntimeValue::Datetime(v) => Self::Datetime(v),
             RemoteRuntimeValue::Duration(v) => Self::Duration(v),
+            RemoteRuntimeValue::Decimal(v) => Self::Decimal(v),
             RemoteRuntimeValue::F32(v) => Self::F32Bits(v.to_bits()),
             RemoteRuntimeValue::F64(v) => Self::F64Bits(v.to_bits()),
             RemoteRuntimeValue::Array(v) => {
@@ -348,6 +349,7 @@ impl StateValue {
             RemoteRuntimeElementValue::String(v) => Self::String(v),
             RemoteRuntimeElementValue::Datetime(v) => Self::Datetime(v),
             RemoteRuntimeElementValue::Duration(v) => Self::Duration(v),
+            RemoteRuntimeElementValue::Decimal(v) => Self::Decimal(v),
             RemoteRuntimeElementValue::F32(v) => Self::F32Bits(v.to_bits()),
             RemoteRuntimeElementValue::F64(v) => Self::F64Bits(v.to_bits()),
             RemoteRuntimeElementValue::Array(v) => {
@@ -373,6 +375,7 @@ impl StateValue {
             Self::String(v) => RemoteRuntimeValue::String(v),
             Self::Datetime(v) => RemoteRuntimeValue::Datetime(v),
             Self::Duration(v) => RemoteRuntimeValue::Duration(v),
+            Self::Decimal(v) => RemoteRuntimeValue::Decimal(v),
             Self::F32Bits(v) => RemoteRuntimeValue::F32(f32::from_bits(v)),
             Self::F64Bits(v) => RemoteRuntimeValue::F64(f64::from_bits(v)),
             Self::Array(v) => {
@@ -398,6 +401,7 @@ impl StateValue {
             Self::String(v) => RemoteRuntimeElementValue::String(v),
             Self::Datetime(v) => RemoteRuntimeElementValue::Datetime(v),
             Self::Duration(v) => RemoteRuntimeElementValue::Duration(v),
+            Self::Decimal(v) => RemoteRuntimeElementValue::Decimal(v),
             Self::F32Bits(v) => RemoteRuntimeElementValue::F32(f32::from_bits(v)),
             Self::F64Bits(v) => RemoteRuntimeElementValue::F64(f64::from_bits(v)),
             Self::Array(v) => RemoteRuntimeElementValue::Array(
