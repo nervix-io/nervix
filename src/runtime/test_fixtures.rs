@@ -1426,6 +1426,59 @@ fn assert_unparametrized_schedule_fixture(
     Some(ResolvedParametrization::unparametrized())
 }
 
+/// The unparametrized junction `name`, which sends each row it reads from `input` on to `output` at
+/// once, placed on node-1.
+pub(super) fn test_junction(name: &str, input: &str, output: &str) -> NodeSchedule {
+    let mut output_routes = nervix_models::ProcessorOutputs::single(named(output))
+        .with_flush_policy(nervix_models::FlushPolicy::Immediate);
+    for route in &mut output_routes.routes {
+        route.construction.inherit = Some(nervix_models::Inheritance::All);
+    }
+    scheduled_model(nervix_models::Model::Junction(
+        nervix_models::CreateJunction {
+            labels: Default::default(),
+            name: named(name),
+            from: nervix_models::ProcessorInputs::single(named(input)),
+            output_routes,
+            parametrized_by: nervix_models::NodeParametrization::unparametrized(),
+            mode: nervix_models::AckMode::Attached,
+            filter_where: None,
+            materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
+        },
+    ))
+}
+
+/// The schema `event` of one required `seq`, and the unparametrized relays `relays` of it, which
+/// junctions such as [`test_junction`] read and write in a revision.
+pub(super) fn test_event_relays(relays: &[&str]) -> Vec<NodeSchedule> {
+    let mut nodes = vec![scheduled_model(nervix_models::Model::Schema(
+        CreateSchema {
+            labels: Default::default(),
+            name: named("event"),
+            fields: vec![SchemaField {
+                name: named("seq"),
+                ty: ParseAsType::I64,
+                optional: false,
+                sensitive: false,
+            }],
+        },
+    ))];
+    for relay in relays {
+        nodes.push(scheduled_model(nervix_models::Model::Relay(
+            nervix_models::CreateRelay {
+                labels: Default::default(),
+                name: named(relay),
+                schema: named("event"),
+                buffer: NonZeroUsize::new(2).assured("two is not zero"),
+                parametrization: nervix_models::RelayParametrization::unparametrized(),
+                materialized_state: None,
+            },
+        )));
+    }
+    nodes
+}
+
 pub(super) fn install_test_domain_execution(
     runtime: &Runtime,
     domain: &DomainName,

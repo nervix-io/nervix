@@ -57,11 +57,15 @@ impl DrainCount {
         self.load_sequence(ordering).arch_into()
     }
 
-    /// Whether a drain is registered with this count, for checks that a drain which ended or was
-    /// cancelled left nothing armed.
-    #[cfg(all(test, feature = "shuttle"))]
+    /// Whether a drain is registered with this count.
     pub(crate) fn is_observed(&self) -> bool {
         self.word.load(Ordering::Acquire) & OBSERVED != 0
+    }
+
+    /// Orders what this thread did before with every update of the count: an update that came first
+    /// shows in the loads that follow, and one that comes later acquires what this thread did.
+    pub(crate) fn synchronize(&self) {
+        self.word.fetch_add(0, Ordering::AcqRel);
     }
 
     pub(crate) fn add(&self, items: usize) {
@@ -97,7 +101,7 @@ impl DrainCount {
         // Publishes the arrival in this word: a drain whose synchronized reading reaches this
         // update reads the arrival's count too, and a drain whose reading precedes it registered
         // its wake before this update, which the notification below then reaches.
-        self.word.fetch_add(0, Ordering::AcqRel);
+        self.synchronize();
         self.observers.changed.notify_waiters();
     }
 
@@ -162,7 +166,7 @@ impl DrainCountObserver<'_> {
     /// After registering for the next wake, acquire any release that came before the wait's
     /// observation. The following count load can then use the owner's ordinary read order.
     pub(crate) fn synchronize(&self) {
-        self.0.word.fetch_add(0, Ordering::AcqRel);
+        self.0.synchronize();
     }
 }
 

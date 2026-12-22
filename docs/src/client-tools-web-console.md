@@ -25,7 +25,7 @@ To serve HTTPS, configure `--web-console-https-listen-addr`, `--web-console-tls-
 port on each node; leader redirects then advertise HTTPS and the console reconnects over `wss`.
 Without an explicit advertise address, the HTTPS listen address is used. The certificate must be
 trusted by the browser and cover that host. After replacing its files, send the node SIGHUP: it
-[reloads its files](node-settings.md#reloading-node-files) and serves the new certificate to every
+[reloads its files](node-file-reload.md) and serves the new certificate to every
 later connection, without a restart.
 These options configure the console independently of the native session listener's TLS options.
 
