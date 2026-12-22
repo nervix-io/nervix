@@ -73,18 +73,12 @@ impl SessionServiceImpl {
             .described_model::<CreateInferencer>(domain, &describe.name)
             .await
         {
-            Ok(Some(model)) => model,
-            Ok(None) => {
+            Some(model) => model,
+            None => {
                 return command_error(format!(
                     "inferencer '{}' does not exist in domain '{}'",
                     describe.name.as_str(),
                     domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read inferencer '{}': {error:#}",
-                    describe.name.as_str()
                 ));
             }
         };
@@ -107,15 +101,12 @@ impl SessionServiceImpl {
             }
         }
         let state_schema = match &described.config.state {
-            Some(state) => match self
-                .described_model::<CreateSchema>(domain, state.schema.clone())
-                .await
-            {
-                Ok(schema) => schema.map(|schema| schema.config),
-                Err(error) => {
-                    return command_error(format!("failed to describe inference state: {error:#}"));
-                }
-            },
+            Some(state) => {
+                let schema = self
+                    .described_model::<CreateSchema>(domain, state.schema.clone())
+                    .await;
+                schema.map(|schema| schema.config)
+            }
             None => None,
         };
         let bytes_per_branch =

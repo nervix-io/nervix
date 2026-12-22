@@ -2,11 +2,12 @@
 //! the members that keep running.
 //!
 //! Layer: test harness.
-//! - **Owns.** Starting a plain three-process cluster, or a cluster of one or three processes with
-//!   a seeded state snapshot interval, naming its members by role in placeholders, delivering a
-//!   signal to one member and observing how it exited, restarting it from its own database,
-//!   posting HTTP payloads to one member, connecting a named client to one member, and reading
-//!   `DESCRIBE INGESTOR` through the running leader.
+//! - **Owns.** Starting a plain three-process cluster, one whose members can hold a registry view
+//!   build, or a cluster of one or three processes with a seeded state snapshot interval, naming
+//!   its members by role in placeholders, delivering a signal to one member and observing how it
+//!   exited, restarting it from its own database, with its first registry view build held between
+//!   two domains or not, posting HTTP payloads to one member, connecting a named client to one
+//!   member, and reading `DESCRIBE INGESTOR` through the running leader.
 //! - **Depends on.** The real-process cluster fixture, the scenario's placeholders, its named
 //!   clients and its Plexus statement splitting.
 //! - **Must not know.** How the server reacts to a fault; scenarios observe that through the
@@ -100,6 +101,23 @@ async fn given_plain_server_process_cluster_is_started(world: &mut ScenarioWorld
         Some(held) => ServerProcessCluster::start_holding_bootstrap_ports(&[], held).await,
         None => ServerProcessCluster::start(&[]).await,
     };
+    world.server_process_cluster = Some(
+        started.unwrap_or_else(|error| panic!("failed to start the real-process cluster: {error}")),
+    );
+}
+
+/// Starts three real processes, each of which holds the first registry view build of a start
+/// that a scenario asks to hold, between two domains of the revision it builds.
+#[given("a 3 node nervix-server process cluster is started with registry view build holds")]
+async fn given_server_process_cluster_with_registry_view_build_holds_is_started(
+    world: &mut ScenarioWorld,
+) {
+    assert!(
+        world.server_process_cluster.is_none(),
+        "a scenario starts at most one real-process cluster"
+    );
+    initialize_scenario_identity(world);
+    let started = ServerProcessCluster::start(&[ServerProcessOption::RegistryViewBuildHold]).await;
     world.server_process_cluster = Some(
         started.unwrap_or_else(|error| panic!("failed to start the real-process cluster: {error}")),
     );
@@ -331,6 +349,43 @@ async fn when_server_process_node_restarts(world: &mut ScenarioWorld, node_id: S
         .restart(&node_id)
         .await
         .unwrap_or_else(|error| panic!("server process node '{node_id}' did not rejoin: {error}"));
+}
+
+/// What a server process logs when its registry view build reaches the hold a scenario armed.
+const REGISTRY_VIEW_BUILD_HOLD_RECORD: &str =
+    "the test holds the registry view build of this node between two domains";
+
+/// Starts an exited member again from its own database with its first registry view build held
+/// after the first domain it builds, and waits until the process logs that the build reached the
+/// hold. The member is neither ready nor converged then, so a step that ends it there ends it in
+/// the middle of the build.
+#[when(
+    expr = "server process node {string} restarts from its existing database and holds its \
+            registry view build between two domains"
+)]
+async fn when_server_process_node_restarts_holding_its_registry_view_build(
+    world: &mut ScenarioWorld,
+    node_id: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let cluster = world.process_cluster_mut();
+    cluster
+        .hold_next_registry_view_build(&node_id)
+        .unwrap_or_else(|error| {
+            panic!(
+                "server process node '{node_id}' cannot hold its next registry view build: {error}"
+            )
+        });
+    cluster
+        .restart_without_waiting(&node_id)
+        .await
+        .unwrap_or_else(|error| panic!("server process node '{node_id}' did not restart: {error}"));
+    cluster
+        .wait_for_log(&node_id, REGISTRY_VIEW_BUILD_HOLD_RECORD)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("server process node '{node_id}' did not hold its registry view build: {error}")
+        });
 }
 
 /// Runs `DESCRIBE INGESTOR` through the running leader until its output holds every line of the

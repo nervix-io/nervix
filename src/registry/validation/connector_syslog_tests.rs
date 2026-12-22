@@ -13,17 +13,14 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::fs;
-
 use nervix_models::{ClientConfigSchemaError, IngestorEntity, SyslogListenerIngestor};
 
 use super::*;
 use crate::registry::{
-    storage::Registry,
     test_fixtures::{
-        client_model, codec, named, relay, schema, temp_db_path,
-        unparametrized_transforming_outputs, wire_schema,
+        client_model, codec, named, relay, schema, unparametrized_transforming_outputs, wire_schema,
     },
+    view::Registry,
 };
 
 fn syslog_client(name: &str, config: &[(&str, &str)]) -> Model {
@@ -71,8 +68,7 @@ fn syslog_listener(name: &str, client: &str) -> Model {
 
 /// Applies a listener bound to a SYSLOG client that declares `config`.
 fn apply_syslog_listener(config: &[(&str, &str)]) -> Result<(), Report<RegistryError>> {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
     let applied = registry.apply_batch(
         &domain,
@@ -85,14 +81,12 @@ fn apply_syslog_listener(config: &[(&str, &str)]) -> Result<(), Report<RegistryE
             syslog_listener("syslog_ing", "syslog_main"),
         ],
     );
-    let _ = fs::remove_dir_all(path);
     applied.map(|_| ())
 }
 
 #[test]
 fn a_syslog_ingestor_rejects_a_client_of_another_connector() {
-    let path = temp_db_path();
-    let registry = Registry::open(&path).expect("registry should open");
+    let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");
 
     let error = registry
@@ -127,8 +121,6 @@ fn a_syslog_ingestor_rejects_a_client_of_another_connector() {
         "SYSLOG LISTENER ingestor 'syslog_ing' in domain 'default' requires a SYSLOG client, but \
          client 'collector' is a KAFKA client"
     );
-
-    let _ = fs::remove_dir_all(path);
 }
 
 #[test]

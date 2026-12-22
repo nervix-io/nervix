@@ -9980,6 +9980,31 @@ async fn then_leader_purged_covered_log_beyond_stopped_node(
     await_covered_log_purge(&observer, &duration, stopped_head).await;
 }
 
+/// The leader still holds every entry after the log head saved for the stopped node, so that node
+/// catches up by replaying the log rather than by installing a snapshot.
+#[then(expr = "the leader node still holds its raft log beyond stopped node {string}")]
+async fn then_leader_still_holds_log_beyond_stopped_node(
+    world: &mut ScenarioWorld,
+    stopped_node_id: String,
+) {
+    let stopped_node_id = expand_placeholders(world, &stopped_node_id);
+    let stopped_head = world
+        .saved_raft_log_heads
+        .get(&stopped_node_id)
+        .copied()
+        .verified("the scenario saved this follower's log head before stopping it");
+    let leader = running_leader_node(world).await;
+    let retention = world
+        .fault_injection
+        .consensus_observer(&crate::common::cluster::node_name(&leader))
+        .raft_log_retention();
+    assert!(
+        retention.purged_index <= stopped_head,
+        "the leader purged entries stopped node '{stopped_node_id}' still needs, so it would \
+         install a snapshot: {retention:?}"
+    );
+}
+
 #[then(
     expr = "within {string} the leader node has purged its covered raft log and reports fewer \
             retained bytes"
@@ -22073,17 +22098,51 @@ async fn when_these_plexus_commands_begin_executing_in_the_background_as(
     world.named_background_plexus.insert(name, execution);
 }
 
+/// Begins a named background execution as
+/// [`when_these_plexus_commands_begin_executing_in_the_background_as`] does, in a session on
+/// `node_id` instead of on the leader every node agrees on: a node cut off from consensus names no
+/// leader, so no leader is agreed on while it runs.
+#[when(
+    expr = "these Plexus commands begin executing in the background on node {string} as {string}"
+)]
+async fn when_these_plexus_commands_begin_executing_in_the_background_on_node_as(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    name: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let name = expand_placeholders(world, &name);
+    assert!(
+        !world.named_background_plexus.contains_key(&name),
+        "background Plexus execution '{name}' is already active"
+    );
+    let commands = expand_placeholders(world, docstring(step));
+    let execution = begin_background_plexus_on_node(world, &node_id, &commands).await;
+    world.named_background_plexus.insert(name, execution);
+}
+
 /// Runs `commands` one after another in a session of their own on the current leader and the
 /// active domain, in a task the scenario owns.
 async fn begin_background_plexus_on_leader(
     world: &mut ScenarioWorld,
     commands: &str,
 ) -> AbortOnDropHandle<Result<String, String>> {
-    let statements = plexus_statements(commands);
     let leader = current_leader_node(world).await;
+    begin_background_plexus_on_node(world, &leader, commands).await
+}
+
+/// Runs `commands` one after another in a session of their own on `node_id` and the active domain,
+/// in a task the scenario owns.
+async fn begin_background_plexus_on_node(
+    world: &mut ScenarioWorld,
+    node_id: &str,
+    commands: &str,
+) -> AbortOnDropHandle<Result<String, String>> {
+    let statements = plexus_statements(commands);
     let mut session = world
         .cluster()
-        .open_session(&leader, &world.domain)
+        .open_session(node_id, &world.domain)
         .await
         .expect("failed to open background Plexus session");
     let routes = world.cluster().leader_routes();
@@ -33690,6 +33749,8 @@ async fn then_within_duration_node_eventually_reports_describe_stream_as(
     #[step] step: &Step,
 ) {
     let timeout = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let node_id = expand_placeholders(world, &node_id);
+    let expected = expand_placeholders(world, &expected);
     let commands = expand_placeholders(world, docstring(step));
     let deadline = Instant::now() + timeout;
 
