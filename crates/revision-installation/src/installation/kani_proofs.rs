@@ -87,7 +87,10 @@ fn a_node_never_goes_back_to_a_revision_it_passed() {
     let asked: u64 = kani::any();
     let admitted = installation.admits(asked);
     match history.installed {
-        None => kani::assert(admitted, "a node that installed nothing admits every revision"),
+        None => kani::assert(
+            admitted,
+            "a node that installed nothing admits every revision",
+        ),
         Some(installed) => {
             let expected = if history.completed == Some(installed) {
                 asked > installed
@@ -140,7 +143,10 @@ fn only_the_last_pass_lets_its_own_hostnames_switch() {
     );
 
     let failed_last = matches!(history.last, Some(LastPass { end: End::Fail, .. }));
-    kani::cover!(installation.switches(asked), "prepared hostnames are switched");
+    kani::cover!(
+        installation.switches(asked),
+        "prepared hostnames are switched"
+    );
     kani::cover!(
         failed_last && history.installed.is_some() && history.completed.is_none(),
         "a failed pass follows one that prepared hostnames"
