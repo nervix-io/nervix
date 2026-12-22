@@ -44,6 +44,7 @@ fn materialized_owner_cost() {
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
             1,
             RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: DomainName::parse("measurement").assured("valid domain"),
                 state: RuntimeState::MaterializedRelay {
                     schema: SchemaFingerprint::from_digest([7; 32]),

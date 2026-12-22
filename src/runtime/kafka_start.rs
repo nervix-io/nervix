@@ -461,12 +461,8 @@ impl Runtime {
             let (checkpoint, _charge) = self
                 .capture_kafka_start_checkpoint(&self.inner.executor, state.read(), None)
                 .await?;
-            self.persist_kafka_offset_snapshot(
-                &state.persistence(),
-                checkpoint.lsm,
-                &checkpoint.payload,
-            )
-            .await?;
+            self.persist_kafka_offset_snapshot(&state.persistence(), &checkpoint)
+                .await?;
             *durable = Some(expected);
         }
         self.kafka_start_still_admitted(&request, &admission)?;
@@ -843,7 +839,11 @@ impl Runtime {
         let copy = store
             .write_held_copy(
                 state.placement(),
-                PersistedRuntimeStateEntry { lsm: id, payload },
+                PersistedRuntimeStateEntry {
+                    lineage: nervix_models::CheckpointLineage::new(0),
+                    lsm: id,
+                    payload,
+                },
                 charge,
             )
             .await
@@ -1072,6 +1072,7 @@ mod shuttle_checks {
     fn start_racing_capture() {
         shuttle::future::block_on(async {
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: DomainName::parse("starts").assured("a fixed valid domain"),
                 state: RuntimeState::KafkaOffset,
                 kind: ModelKind::Ingestor,
