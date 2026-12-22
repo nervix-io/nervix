@@ -6064,7 +6064,9 @@ state, leaving external redelivery to each ingestor's contract.
 
 Connector-owned fallible helpers return contextual reports. Syslog TLS material and frame
 decoding create a report at the failed read or framing check; the ingestor adds its connection
-or lifecycle context before the host receives it. WebSocket signaling keeps its jaq,
+or lifecycle context before the host receives it. The Syslog collector's address attempts and
+frame writes keep the socket's error with the address or the step that failed. WebSocket signaling
+keeps its jaq,
 frame encoding, and transport causes beneath the compiled protocol or session failure, and reads its
 connect timeout through the vocabulary's guarded duration parser, keeping its `DurationTextError`
 beneath the invalid-timeout failure. The server
